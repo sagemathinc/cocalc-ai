@@ -80,3 +80,37 @@ it("without a count, reads until an empty page", async () => {
   mockPages = [page([1, 2]), page([3]), page([])];
   expect((await getVolumes(false)).map((v) => v.id)).toEqual([1, 2, 3]);
 });
+
+it("a row without a usable id or name is unreadable, never counted", async () => {
+  for (const [rows, why] of [
+    [[{}], "no id"],
+    [[{ name: "v" }], "no id"],
+    [[{ id: "x1", name: "v" }], "no id"],
+    [[{ id: 1 }], "no name"],
+    [[{ id: 1, name: "  " }], "no name"],
+  ] as const) {
+    mockPages = [() => ({ volumes: rows, count: 1 })];
+    await expect(getVolumes(false)).rejects.toThrow(why);
+  }
+});
+
+it('1 and "1" are the same volume', async () => {
+  mockPages = [() => ({ volumes: [{ id: 1, name: "a" }], count: 1 })];
+  expect(await getVolumes(false)).toEqual([{ id: 1, name: "a" }]);
+  mockPages = [
+    () => ({
+      volumes: [
+        { id: 1, name: "a" },
+        { id: "1", name: "a" },
+      ],
+      count: 2,
+    }),
+    () => ({ volumes: [], count: 2 }),
+  ];
+  await expect(getVolumes(false)).rejects.toThrow("incomplete");
+});
+
+it("without a count, a page that repeats earlier entries throws", async () => {
+  mockPages = [page([1, 2]), page([1, 2]), page([])];
+  await expect(getVolumes(false)).rejects.toThrow("repeats");
+});

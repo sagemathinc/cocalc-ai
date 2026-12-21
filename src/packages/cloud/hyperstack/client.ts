@@ -305,12 +305,13 @@ export async function createVirtualMachines(params: {
   return instances;
 }
 
+/** Every VM (complete, or it throws; see readAllPages). */
 export async function getVirtualMachines(): Promise<VirtualMachine[]> {
-  const { instances } = await call({
-    method: "get",
+  return await readAllPages<VirtualMachine>({
     url: "/core/virtual-machines",
+    field: "instances",
+    what: "VM",
   });
-  return instances;
 }
 
 export async function getVirtualMachine(id: number): Promise<VirtualMachine> {
@@ -676,58 +677,104 @@ export async function getVolumeTypes(cache = true): Promise<VolumeType[]> {
   return volume_types;
 }
 
-/** Volumes asked for per page (pages are numbered from 1). */
-export const VOLUME_LIST_PAGE_SIZE = 100;
-const VOLUME_LIST_MAX_PAGES = 1000;
+/** A list entry's id as a positive integer (a number, or digits), or
+ * undefined when it has none usable. */
+function listEntryId(id: unknown): number | undefined {
+  const n =
+    typeof id === "number"
+      ? id
+      : typeof id === "string" && /^[0-9]+$/.test(id.trim())
+        ? Number(id.trim())
+        : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
 
-/** Every volume, page by page. The list is complete or this throws: a
- * failed or unreadable page, a count that changes while it is read, or
- * pages that don't add up to the count are never read as "the others are
- * gone", so a volume missing from a partial list is never taken as
+/** Entries asked for per page of a list (pages are numbered from 1). */
+export const LIST_PAGE_SIZE = 100;
+const LIST_MAX_PAGES = 1000;
+
+/** Every entry of a paged list. The list is complete or this throws: a
+ * failed or unreadable page, an entry without an id, a count that changes
+ * while it is read, pages that don't add up to the count, or (without a
+ * count) a page that repeats earlier entries are never read as "the others
+ * are gone", so an entry missing from a partial list is never taken as
  * deleted. */
-export async function getVolumes(cache = true): Promise<VolumeDetails[]> {
-  const all: VolumeDetails[] = [];
+async function readAllPages<T extends { id?: unknown; name?: unknown }>({
+  url,
+  field,
+  what,
+  cache,
+}: {
+  url: string;
+  field: string;
+  what: string;
+  cache?: boolean;
+}): Promise<T[]> {
+  const all: T[] = [];
   const ids = new Set<unknown>();
   let count: number | undefined;
-  for (let page = 1; page <= VOLUME_LIST_MAX_PAGES; page++) {
+  for (let page = 1; page <= LIST_MAX_PAGES; page++) {
     const r = await call({
       method: "get",
-      url: "core/volumes",
-      params: { params: { page, pageSize: VOLUME_LIST_PAGE_SIZE } },
+      url,
+      params: { params: { page, pageSize: LIST_PAGE_SIZE } },
       cache,
     });
-    const volumes = r?.volumes;
-    if (!Array.isArray(volumes)) {
-      throw Error("Hyperstack volume list: an unreadable page");
+    const entries = r?.[field];
+    if (!Array.isArray(entries)) {
+      throw Error(`Hyperstack ${what} list: an unreadable page`);
     }
     if (r.count != null) {
       if (!Number.isSafeInteger(r.count) || r.count < 0) {
-        throw Error("Hyperstack volume list: an unreadable count");
+        throw Error(`Hyperstack ${what} list: an unreadable count`);
       }
       if (count != null && count !== r.count) {
         throw Error(
-          "Hyperstack volume list: the list changed while it was read",
+          `Hyperstack ${what} list: the list changed while it was read`,
         );
       }
       count = r.count;
     }
-    for (const volume of volumes) {
-      if (ids.has(volume?.id)) continue;
-      ids.add(volume?.id);
-      all.push(volume);
+    let added = 0;
+    for (const entry of entries) {
+      // (a usable numeric id, 1 and "1" being the same entry, and a name)
+      const id = listEntryId(entry?.id);
+      if (id == null) {
+        throw Error(`Hyperstack ${what} list: an unreadable entry (no id)`);
+      }
+      if (typeof entry?.name !== "string" || !entry.name.trim()) {
+        throw Error(`Hyperstack ${what} list: an unreadable entry (no name)`);
+      }
+      if (ids.has(id)) continue;
+      ids.add(id);
+      all.push({ ...entry, id });
+      added += 1;
     }
     // the end: the count is reached, or (without a count) an empty page
-    if (count != null ? ids.size >= count : volumes.length === 0) {
+    if (count != null ? ids.size >= count : entries.length === 0) {
       if (count != null && ids.size !== count) {
-        throw Error("Hyperstack volume list: more volumes than its count");
+        throw Error(`Hyperstack ${what} list: more entries than its count`);
       }
       return all;
     }
-    if (volumes.length === 0) {
-      throw Error("Hyperstack volume list: incomplete (fewer than its count)");
+    if (entries.length === 0) {
+      throw Error(`Hyperstack ${what} list: incomplete (fewer than its count)`);
+    }
+    if (count == null && added === 0) {
+      throw Error(`Hyperstack ${what} list: a page repeats earlier entries`);
     }
   }
-  throw Error("Hyperstack volume list: too many pages");
+  throw Error(`Hyperstack ${what} list: too many pages`);
+}
+
+/** Every volume (complete, or it throws; see readAllPages). */
+export async function getVolumes(cache = true): Promise<VolumeDetails[]> {
+  return await readAllPages<VolumeDetails>({
+    url: "core/volumes",
+    field: "volumes",
+    what: "volume",
+    cache,
+  });
 }
 
 export async function createVolume(params: {
