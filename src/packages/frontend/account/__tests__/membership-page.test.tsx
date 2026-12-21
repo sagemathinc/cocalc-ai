@@ -1223,8 +1223,8 @@ describe("MembershipPage", () => {
     );
   });
 
-  it("does not show unsolicited offers while impersonating", async () => {
-    impersonation = { account_id: "admin-1" };
+  it("shows the same offers while impersonating as the user sees", async () => {
+    impersonation = { active: true, subject_account_id: "account-1" };
     useMembershipSettingsData.mockReturnValue(
       baseData({
         claimablePackages: UNIVERSITY_OFFERS,
@@ -1234,19 +1234,19 @@ describe("MembershipPage", () => {
 
     render(<MembershipPage />);
 
+    const region = await screen.findByRole("region", {
+      name: "Available through Example University",
+    });
+    expect(within(region).getByText("site license panel")).toBeTruthy();
     expect(
-      await screen.findByRole("button", {
+      screen.queryByRole("button", {
         name: "Manage site license and reserved seats",
-      }),
-    ).toBeTruthy();
-    expect(
-      screen.queryByRole("region", {
-        name: "Available through Example University",
       }),
     ).toBeNull();
     expect(
-      mockEducatorOffersCard.mock.calls.at(-1)?.[0]?.siteLicenseOffers,
-    ).toBeUndefined();
+      mockEducatorOffersCard.mock.calls.at(-1)?.[0]?.siteLicenseOffers
+        ?.institution,
+    ).toBe("Example University");
   });
 
   it("keeps only the small manage button when nothing is claimable", async () => {

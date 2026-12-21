@@ -204,7 +204,8 @@ export function useSiteLicenseClaimBannerState({
   const accountActions = useActions("account");
   const accountId = useTypedRedux("account", "account_id");
   const accountReady = useTypedRedux("account", "is_ready");
-  const impersonation = useTypedRedux("account", "impersonation");
+  // Also shown while an admin impersonates: impersonation must match what
+  // the user sees.
   const isLoggedIn = useTypedRedux("account", "is_logged_in");
   const otherSettings = useTypedRedux("account", "other_settings");
   const projectMap = useTypedRedux("projects", "project_map");
@@ -250,13 +251,7 @@ export function useSiteLicenseClaimBannerState({
 
   useEffect(() => {
     setData(undefined);
-    if (
-      !enabled ||
-      !accountReady ||
-      !isLoggedIn ||
-      !accountId ||
-      impersonation != null
-    ) {
+    if (!enabled || !accountReady || !isLoggedIn || !accountId) {
       return;
     }
     let canceled = false;
@@ -303,7 +298,7 @@ export function useSiteLicenseClaimBannerState({
       );
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [accountId, accountReady, enabled, impersonation, isLoggedIn]);
+  }, [accountId, accountReady, enabled, isLoggedIn]);
 
   const allRows = data?.accountId === accountId ? data.rows : [];
   const completedKeys = new Set([
@@ -350,7 +345,6 @@ export function useSiteLicenseClaimBannerState({
       !!accountReady &&
       !!isLoggedIn &&
       !!accountId &&
-      impersonation == null &&
       data?.accountId !== accountId,
     opportunities,
     roleHint,
