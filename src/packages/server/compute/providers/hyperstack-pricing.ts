@@ -44,28 +44,59 @@ const VOLUME = "Cloud-SSD";
 
 const DECIMAL = /^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
 const PRICEBOOK_TIME =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|([+-])(\d{2}):?(\d{2}))?$/;
 
-/** A rate: a decimal (or a finite number), never blank or null as 0. */
+/** A rate: a finite decimal (or a finite number), never blank or null as 0,
+ * never too large to represent, and never a nonzero figure that underflows
+ * to 0 ("0E-9" is a real 0). */
 function parseRate(value: unknown): number | undefined {
   if (typeof value === "number") {
     return Number.isFinite(value) && value >= 0 ? value : undefined;
   }
   if (typeof value !== "string") return undefined;
   const text = value.trim();
-  return DECIMAL.test(text) ? Number(text) : undefined;
+  if (!DECIMAL.test(text)) return undefined;
+  const rate = Number(text);
+  if (!Number.isFinite(rate)) return undefined;
+  if (rate === 0 && /[1-9]/.test(text.split(/[eE]/)[0])) return undefined;
+  return rate;
 }
 
-/** A pricebook time in ms: absent is null, malformed is "invalid". The
- * pricebook's times carry no zone and are UTC, whatever the hub's zone. */
+/** A pricebook time in ms: absent (null or undefined) is null; anything
+ * else that isn't a valid calendar time is "invalid" (a blank string, or
+ * 2026-02-30, which Date.parse would move to March 2). The pricebook's
+ * times carry no zone and are UTC, whatever the hub's zone. */
 export function parsePricebookTime(
   value: string | null | undefined,
 ): number | null | "invalid" {
-  const text = `${value ?? ""}`.trim();
-  if (!text) return null;
-  if (!PRICEBOOK_TIME.test(text)) return "invalid";
-  const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text}Z`);
-  return Number.isFinite(ms) ? ms : "invalid";
+  if (value == null) return null;
+  if (typeof value !== "string") return "invalid";
+  const m = PRICEBOOK_TIME.exec(value.trim());
+  if (!m) return "invalid";
+  const [year, month, day, hour, minute] = [1, 2, 3, 4, 5].map((i) =>
+    Number(m[i]),
+  );
+  const second = Number(m[6] ?? 0);
+  const ms = Number(`0.${m[7] ?? "0"}`) * 1000;
+  const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > days ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return "invalid";
+  }
+  let offset = 0;
+  if (m[9]) {
+    const [oh, om] = [Number(m[10]), Number(m[11])];
+    if (oh > 14 || om > 59) return "invalid";
+    offset = (m[9] === "-" ? -1 : 1) * (oh * 60 + om) * 60_000;
+  }
+  return Date.UTC(year, month - 1, day, hour, minute, second, ms) - offset;
 }
 
 /** Hourly USD per unit by price name, from the entries active at `now`.
@@ -120,7 +151,7 @@ export function hyperstackFlavorPrice(
   prices: Map<string, number>,
 ): HyperstackFlavorPrice | undefined {
   const publicIp = prices.get(PUBLIC_IP);
-  if (publicIp == null) return undefined;
+  if (publicIp == null || !(publicIp > 0)) return undefined;
   const gpuCount = Number(flavor.gpu_count ?? 0);
   let instance: number | undefined;
   if (gpuCount > 0) {
@@ -138,6 +169,7 @@ export function hyperstackFlavorPrice(
       disk * Number(flavor.disk);
   }
   if (!Number.isFinite(instance) || instance <= 0) return undefined;
+  if (!Number.isFinite(instance + publicIp)) return undefined;
   return {
     instance_usd_per_hour: instance,
     public_ip_usd_per_hour: publicIp,
@@ -154,5 +186,6 @@ export function hyperstackVolumeUsdPerHour(
   if (rate == null || !(rate > 0) || !Number.isFinite(sizeGb) || sizeGb <= 0) {
     return undefined;
   }
-  return rate * sizeGb;
+  const price = rate * sizeGb;
+  return Number.isFinite(price) ? price : undefined;
 }
