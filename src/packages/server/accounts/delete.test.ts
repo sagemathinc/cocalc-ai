@@ -18,6 +18,17 @@ const deleteClusterAccountDirectoryEntryMock = jest.fn();
 const cleanupSiteLicenseAccessForAccountDeletionMock = jest.fn();
 const queueOAuthClientPurgesMock = jest.fn();
 
+const recordHostMonitoringKeyEndsMock = jest.fn(async () => [] as string[]);
+const flushApiKeyDirectoryCleanupsMock = jest.fn(async () => ({
+  done: 0,
+  failed: 0,
+}));
+jest.mock("@cocalc/server/api/monitoring-key-end", () => ({
+  recordHostMonitoringKeyEnds: (...args: any[]) =>
+    (recordHostMonitoringKeyEndsMock as any)(...args),
+  flushApiKeyDirectoryCleanups: (...args: any[]) =>
+    (flushApiKeyDirectoryCleanupsMock as any)(...args),
+}));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
   default: jest.fn(() => ({ query: poolQueryMock })),
@@ -228,6 +239,73 @@ describe("delete account", () => {
     expect(audit[1][2]).toBe("account-deletion");
     expect(audit[1][3]).toBe(ADMIN_ID);
     expect(JSON.parse(audit[1][5])).toEqual({ initiator: "admin" });
+  });
+
+  it("ends the account's host monitoring keys in the transaction that marks it deleted", async () => {
+    const MON = {
+      id: 3,
+      key_id: "key-mon",
+      capabilities: [],
+      scope: { version: 1, account: ["hosts:read-admin-view"], projects: [] },
+    };
+    const db = {
+      query: jest.fn(async (sql: string) => ({
+        rows: `${sql}`.includes("DELETE FROM api_keys") ? [MON] : [],
+        rowCount: 1,
+      })),
+    };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    recordHostMonitoringKeyEndsMock.mockClear();
+    recordHostMonitoringKeyEndsMock.mockResolvedValueOnce(["key-mon"]);
+    flushApiKeyDirectoryCleanupsMock.mockClear();
+    const { default: deleteAccount } = await import("./delete");
+    await deleteAccount(ACCOUNT_ID);
+    expect(recordHostMonitoringKeyEndsMock).toHaveBeenCalledWith(db, [MON], {
+      account_id: ACCOUNT_ID,
+      home_bay_id: expect.any(String),
+      // (a system deletion: no actor, never the owner)
+      actor_account_id: null,
+      reason: "account_deleted",
+    });
+    expect(flushApiKeyDirectoryCleanupsMock).toHaveBeenCalledWith(["key-mon"]);
+  });
+
+  it("a failed directory cleanup after commit neither fails the deletion nor skips the account's directory removal", async () => {
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    recordHostMonitoringKeyEndsMock.mockResolvedValueOnce(["key-mon"]);
+    flushApiKeyDirectoryCleanupsMock.mockRejectedValueOnce(
+      new Error("database unavailable"),
+    );
+    deleteClusterAccountDirectoryEntryMock.mockClear();
+    const { default: deleteAccount } = await import("./delete");
+    await expect(deleteAccount(ACCOUNT_ID)).resolves.toBeUndefined();
+    expect(deleteClusterAccountDirectoryEntryMock).toHaveBeenCalledWith(
+      ACCOUNT_ID,
+    );
+  });
+
+  it("a failed key-end write fails the deletion's transaction (not marked deleted; retryable)", async () => {
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    let committed = false;
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+      committed = true;
+    });
+    recordHostMonitoringKeyEndsMock.mockRejectedValueOnce(
+      new Error("central_log unavailable"),
+    );
+    flushApiKeyDirectoryCleanupsMock.mockClear();
+    const { default: deleteAccount } = await import("./delete");
+    await expect(deleteAccount(ACCOUNT_ID)).rejects.toThrow(
+      "central_log unavailable",
+    );
+    expect(committed).toBe(false);
+    expect(flushApiKeyDirectoryCleanupsMock).not.toHaveBeenCalled();
   });
 
   it("records a system deletion when no initiator is given", async () => {

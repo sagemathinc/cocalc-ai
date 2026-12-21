@@ -292,6 +292,9 @@ export class WebappConfiguration {
         site_funded_claude_enabled: to_bool(
           this.data.all.site_funded_claude_enabled,
         ),
+        site_funded_codex_enabled: to_bool(
+          this.data.all.site_funded_codex_enabled,
+        ),
         launchpad_cloudflare_tunnel_status: cloudflareStatus,
       },
     };

@@ -102,6 +102,35 @@ describe("/api/v2/auth/password-reset", () => {
     expect(mockCreateReset).not.toHaveBeenCalled();
     expect(mockSendPasswordResetEmail).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "gives a banned account the generic response and sends no email (hideAccountDetails=%s)",
+    async (requiresToken) => {
+      mockGetRequiresToken.mockResolvedValue(requiresToken);
+      mockGetClusterAccountByEmail.mockResolvedValue({
+        account_id: "00000000-0000-4000-8000-000000000001",
+        email_address: "user@example.com",
+        home_bay_id: "bay-0",
+        banned: true,
+      });
+      const { req, res } = createMocks({
+        method: "POST",
+        url: "/api/v2/auth/password-reset",
+        body: { email: "user@example.com" },
+      });
+
+      const { default: passwordReset } = await import("./password-reset");
+      await passwordReset(req, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(res._getJSONData()).toEqual({
+        success:
+          "If an account with that email exists, a password reset email has been sent.",
+      });
+      expect(mockCreateReset).not.toHaveBeenCalled();
+      expect(mockSendPasswordResetEmail).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("/api/v2/auth/redeem-password-reset", () => {

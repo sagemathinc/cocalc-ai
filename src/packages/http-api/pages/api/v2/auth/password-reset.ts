@@ -7,6 +7,7 @@
 Password reset works as follows:
 
 1. Query the database to make sure there is a user with the given email address.
+   A banned account gets the generic response and no email.
 2. If a password reset was already sent within the last XX minutes,
    return an error -- we don't want people to spam other people with
    password resets.
@@ -65,6 +66,12 @@ async function handle(
       return { success: GENERIC_RESET_MESSAGE };
     }
     return { error: `There is no account with email "${email}".` };
+  }
+  if (account.banned) {
+    // Never send a reset email for a banned account (a banned account can't
+    // sign in anyway); return the generic response in either mode.
+    logger.debug("password reset requested for a banned account; not sent");
+    return { success: GENERIC_RESET_MESSAGE };
   }
   const requiredSso = checkRequiredSSO({
     email,

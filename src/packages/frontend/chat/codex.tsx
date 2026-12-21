@@ -88,6 +88,7 @@ import { AgentCommunication } from "./agent-communication";
 import { getLatestAcpThreadIdForThread } from "./thread-session";
 import {
   getCodexPaymentSourceShortLabel,
+  displayedCodexPaymentSource,
   getCodexModelPayer,
   getCodexPaymentSourceOptions,
   getCodexPaymentSourceTooltip,
@@ -852,7 +853,9 @@ function NativeCodexConfigButton({
         )
       : selectedPaymentSource === "subscription" && selectedCredentialId
         ? "ChatGPT selection unavailable"
-        : getCodexPaymentSourceShortLabel(paymentSource?.source);
+        : getCodexPaymentSourceShortLabel(
+            displayedCodexPaymentSource(paymentSource),
+          );
   const sourceTooltip = getCodexPaymentSourceTooltip(paymentSource);
   const membershipNeedsNewThread =
     !lite &&
@@ -868,7 +871,7 @@ function NativeCodexConfigButton({
     "Start a new thread and choose CoCalc Membership before sending your first message, or continue a thread already using CoCalc Membership. Your current thread and messages will remain unchanged.";
   const chatgptAccount = getChatGptAccountInfo(codexUsageStatus);
   const sourceTooltipDetails =
-    paymentSource?.source === "site-api-key" ? (
+    displayedCodexPaymentSource(paymentSource) === "site-api-key" ? (
       <Space orientation="vertical" size={0}>
         <span>{sourceTooltip}</span>
         {siteFundedAccountStatus ? (
@@ -1095,7 +1098,9 @@ function NativeCodexConfigButton({
     : reasoningLabel;
   const displayedServiceTier = siteFundedPolicy ? undefined : serviceTierLabel;
   const paymentNeedsAttention =
-    paymentSourceLoading || paymentSource?.source === "none" || !paymentSource;
+    paymentSourceLoading ||
+    displayedCodexPaymentSource(paymentSource) === "none" ||
+    !paymentSource;
   const toggleControlsCollapsed = () => {
     setControlsCollapsed((collapsed) => {
       const next = !collapsed;

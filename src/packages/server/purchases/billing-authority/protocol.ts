@@ -301,6 +301,15 @@ export function billingAuthorityActorAccountId(
   }
 }
 
+// Hub calls whose owner_account_id names someone else's resource (here: the
+// site license package a user asks to join), passed only to route the call.
+// That owner neither pays nor is acted on, so their billing state must not
+// decide the caller's request: a frozen or offboarded package owner would
+// otherwise refuse every requester with "billing is frozen for this account".
+const HUB_API_OWNER_IS_ROUTING_ONLY = new Set([
+  "purchases.requestSiteLicensePool",
+]);
+
 export function billingAuthorityAccountIds(
   command: BillingAuthorityCommand,
 ): string[] {
@@ -333,13 +342,23 @@ export function billingAuthorityAccountIds(
       break;
     case "hub-api":
       values.push(
-        ...stringFields(command.call.args[0], [
-          "user_account_id",
-          "customer_account_id",
-          "owner_account_id",
-          "target_account_id",
-          "account_id",
-        ]),
+        ...stringFields(
+          command.call.args[0],
+          HUB_API_OWNER_IS_ROUTING_ONLY.has(command.call.name)
+            ? [
+                "user_account_id",
+                "customer_account_id",
+                "target_account_id",
+                "account_id",
+              ]
+            : [
+                "user_account_id",
+                "customer_account_id",
+                "owner_account_id",
+                "target_account_id",
+                "account_id",
+              ],
+        ),
       );
       break;
     case "commercial-seed":

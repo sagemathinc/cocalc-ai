@@ -161,16 +161,8 @@ function parseBootstrapReconcileScope(
  * "off" with no provider instance; the web UI shows it as not provisioned,
  * and so does this (as "deprovisioned", the status such a host would have).
  */
-export function hostDisplayStatus(host: {
-  status?: string | null;
-  provider_instance_id?: string | null;
-}): string {
-  const status = `${host?.status ?? ""}`;
-  if (status === "off" && !`${host?.provider_instance_id ?? ""}`.trim()) {
-    return "deprovisioned";
-  }
-  return status;
-}
+import { hostDisplayStatus } from "@cocalc/util/host-display-status";
+export { hostDisplayStatus };
 
 export function assertHostRehomeConfirmed({
   host_id,
@@ -216,6 +208,13 @@ export type HostCommandDeps = {
   HOST_CREATE_STORAGE_MODES: any;
   waitForHostCreateReady: any;
   resolveProject: any;
+  /** With an API key (--api-key-file or --api-key), `host list` runs over
+   * HTTP only, for a host monitoring key; returns false when there is no
+   * key, so the session path runs. */
+  hostListWithApiKey?: (
+    command: Command,
+    opts: Record<string, unknown>,
+  ) => Promise<boolean>;
 };
 
 function formatHostCreateProgressLine(update: {
@@ -1728,6 +1727,7 @@ export function registerHostCommand(
     HOST_CREATE_STORAGE_MODES,
     waitForHostCreateReady,
     resolveProject,
+    hostListWithApiKey,
   } = deps;
   async function resolveHostForInformationalLookup(
     ctx: any,
@@ -1783,6 +1783,7 @@ export function registerHostCommand(
         },
         command: Command,
       ) => {
+        if (await hostListWithApiKey?.(command, opts)) return;
         await withContext(command, "host list", async (ctx) => {
           const rows = await listHosts(ctx, {
             include_deleted: !!opts.includeDeleted,

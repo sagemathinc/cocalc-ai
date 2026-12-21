@@ -284,4 +284,35 @@ describe("notification delivery policy", () => {
       email_delay_ms: 7 * 60_000,
     });
   });
+
+  it("files a subscription renewal reminder under billing, whose email can't be turned off", () => {
+    const reminder = {
+      kind: "account_notice",
+      origin_kind: "system",
+      target_account_id: "subscriber",
+      summary: {
+        notice_type: "billing_subscription_renewal",
+        title: "Upcoming CoCalc Subscription Renewal - Id 7",
+        origin_label: "Messages",
+      },
+    };
+    expect(resolveNotificationDeliveryPolicy(reminder)).toMatchObject({
+      category: "billing",
+      delivery_mode: "immediate",
+    });
+    // a user who turned billing (and support) email off still gets it
+    expect(
+      resolveNotificationDeliveryPolicy({
+        ...reminder,
+        preferences: { email: { billing: "none", support: "none" } },
+      }),
+    ).toMatchObject({ category: "billing", delivery_mode: "immediate" });
+    // without the notice type, the same title fell through to Support
+    expect(
+      resolveNotificationDeliveryPolicy({
+        ...reminder,
+        summary: { ...reminder.summary, notice_type: undefined },
+      }),
+    ).toMatchObject({ category: "support" });
+  });
 });

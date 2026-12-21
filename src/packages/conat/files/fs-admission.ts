@@ -16,8 +16,9 @@ The refusal comes before the method runs, so fsClient retries it (a bounded
 number of times) whatever the method.
 
 Long-running methods (FS_LONG_RUNNING_METHODS: searches, disk usage, backups,
-tree copies, notebook import) count against a separate, smaller budget per
-project, so a big search never holds the slots that stat, read and write need.
+tree copies, notebook import, whole-file hashes) count against a separate,
+smaller budget per project, so a big search never holds the slots that stat,
+read and write need.
 
 It also counts compare-and-swap refusals (ETAG_MISMATCH), so a client stuck in a
 conflict loop shows up.
@@ -45,6 +46,7 @@ export const FS_LONG_RUNNING_METHODS: ReadonlySet<string> = new Set([
   "ouch",
   "ripgrep",
   "rustic",
+  "sha256File",
 ]);
 
 type Budget = "fs_project_max_active" | "fs_project_max_active_long";
