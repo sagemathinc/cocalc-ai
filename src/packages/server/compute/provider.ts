@@ -166,34 +166,13 @@ async function resolvedSpecFor(
   );
 }
 
-export function managedVmBootstrapScript(
-  vm: ComputeVmRow,
-  volume?: ComputeVolumeRow,
-) {
-  const keys = Array.from(
-    new Set(
-      [
-        vm.ssh_public_key,
-        ...(Array.isArray(vm.metadata?.ssh_public_keys)
-          ? vm.metadata.ssh_public_keys
-          : []),
-        ...(Array.isArray(vm.metadata?.project_ssh_public_keys)
-          ? vm.metadata.project_ssh_public_keys
-          : []),
-      ]
-        .map((key) => `${key ?? ""}`.trim())
-        .filter(Boolean),
-    ),
-  ).join("\n");
-  const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
-  const adapter = getComputeProviderAdapter(vm.provider);
-  const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
-  const volumeDevice = volume
-    ? adapter.homeVolumeDevicePath(volume)
-    : undefined;
-  const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
-  const volumeSetup = volume
-    ? `device=${volumeDevice}
+/** Shell that mounts the /home volume at device on /home/user: it is
+ * formatted only if blkid finds no filesystem (never re-formatted), mounted
+ * by filesystem UUID through fstab, and seeded from /etc/skel when new.
+ * Needs $user_uid and $user_gid. */
+export function managedVmHomeVolumeSetup(volumeDevice: string): string {
+  assertManagedVmDevicePath(volumeDevice);
+  return `device=${volumeDevice}
 for _ in $(seq 1 60); do
   test -b "$device" && break
   sleep 1
@@ -263,8 +242,96 @@ EOF
 systemctl daemon-reload
 systemctl enable --now cocalc-grow-home-filesystem.timer
 systemctl start cocalc-grow-home-filesystem.service
-`
-    : "";
+`;
+}
+
+// A device path goes into a root shell script: only /dev/disk/by-id paths
+// with plain characters are accepted.
+const DEVICE_PATH_RE = /^\/dev\/disk\/by-id\/[A-Za-z0-9._:-]+$/;
+
+export function assertManagedVmDevicePath(device: unknown): string {
+  if (typeof device !== "string" || !DEVICE_PATH_RE.test(device)) {
+    throw new Error(
+      `invalid managed VM volume device path ${JSON.stringify(device)}`,
+    );
+  }
+  return device;
+}
+
+/** The /home mount as a standalone root script, for providers that attach
+ * the volume after the instance runs ("after-create"): the bootstrap could
+ * not know the device. The mounted home then gets the authoritative SSH
+ * keys (managedVmHomeSshKeysRestore), so the controller and the user can
+ * still log in. */
+export function managedVmHomeMountScript(device: string): string {
+  return `#!/bin/bash
+set -euo pipefail
+user_uid=$(id -u user)
+user_gid=$(id -g user)
+if mountpoint -q /home/user; then
+  mounted=$(readlink -f "$(findmnt -n -o SOURCE /home/user)")
+  test "$mounted" = "$(readlink -f ${device})" && exit 0
+  echo "/home/user is already mounted from $mounted" >&2
+  exit 1
+fi
+keys=$(mktemp)
+cat /home/user/.ssh/authorized_keys >"$keys" 2>/dev/null || true
+${managedVmHomeVolumeSetup(device)}
+${managedVmHomeSshKeysRestore()}
+rm -f "$keys"
+`;
+}
+
+/** After /home is mounted, its authorized_keys is REPLACED by the
+ * authoritative list, never merged: /home survives every stop, so a merge
+ * would keep a revoked key forever. The authoritative list is what the
+ * managed key sync maintains (cocalc-restore-managed-ssh-keys installs
+ * /var/lib/cocalc-managed-vm/authorized_keys), else the root disk's file the
+ * bootstrap wrote ($keys, copied before the mount). It includes the
+ * worker's own key, so the controller keeps access. Needs $keys, $user_uid
+ * and $user_gid. */
+export function managedVmHomeSshKeysRestore(): string {
+  return `if test -x /usr/local/sbin/cocalc-restore-managed-ssh-keys; then
+  /usr/local/sbin/cocalc-restore-managed-ssh-keys
+elif test -s "$keys"; then
+  install -d -m 0700 -o "$user_uid" -g "$user_gid" /home/user/.ssh
+  install -m 0600 -o "$user_uid" -g "$user_gid" "$keys" /home/user/.ssh/authorized_keys
+else
+  echo "no authoritative SSH keys to install in /home/user" >&2
+  exit 1
+fi`;
+}
+
+export function managedVmBootstrapScript(
+  vm: ComputeVmRow,
+  volume?: ComputeVolumeRow,
+) {
+  const keys = Array.from(
+    new Set(
+      [
+        vm.ssh_public_key,
+        ...(Array.isArray(vm.metadata?.ssh_public_keys)
+          ? vm.metadata.ssh_public_keys
+          : []),
+        ...(Array.isArray(vm.metadata?.project_ssh_public_keys)
+          ? vm.metadata.project_ssh_public_keys
+          : []),
+      ]
+        .map((key) => `${key ?? ""}`.trim())
+        .filter(Boolean),
+    ),
+  ).join("\n");
+  const encodedKeys = Buffer.from(`${keys}\n`, "utf8").toString("base64");
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
+  const volumeDevice = volume
+    ? adapter.homeVolumeDevicePath(volume)
+    : undefined;
+  const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
+  const volumeSetup =
+    volume && adapter.capabilities.homeVolumeAttach === "in-spec"
+      ? managedVmHomeVolumeSetup(volumeDevice!)
+      : "";
   return `#!/bin/bash
 set -euo pipefail
 if ! getent group user >/dev/null; then
@@ -786,6 +853,91 @@ export async function detachNebiusComputeVmForIntentionalStop(
     return;
   const { creds } = await context(vm.provider, vm.region);
   await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
+}
+
+/** Attach the home volume to the VM's running instance ("after-create"
+ * providers); returns the device path the provider reported, validated. A
+ * missing path is an error, never guessed: the work is retried. */
+export async function attachProviderComputeHomeVolume(
+  vm: ComputeVmRow,
+  volume: ComputeVolumeRow,
+): Promise<string> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.volumes?.attachToRunningVm) {
+    throw new Error(
+      `${adapter.capabilities.label} cannot attach a volume to a running VM`,
+    );
+  }
+  const { creds } = await context(vm.provider, vm.region);
+  const { device } = await adapter.volumes.attachToRunningVm(vm, volume, creds);
+  if (!device) {
+    throw new Error(
+      `${adapter.capabilities.label} attached volume '${volume.name}' without reporting its device path`,
+    );
+  }
+  return assertManagedVmDevicePath(device);
+}
+
+const HOME_MOUNT_SSH_WAIT_MS = 5 * 60_000;
+
+/** Mount the attached /home volume over SSH, with the worker's identity for
+ * the VM. Waits (bounded) for SSH; idempotent. */
+export async function mountProviderComputeHomeVolume(
+  vm: ComputeVmRow,
+  host: string,
+  device: string,
+): Promise<void> {
+  const script = managedVmHomeMountScript(assertManagedVmDevicePath(device));
+  const encoded = Buffer.from(script, "utf8").toString("base64");
+  await withComputeVmControllerIdentity(vm, async ({ privateKeyPath }) => {
+    const deadline = Date.now() + HOME_MOUNT_SSH_WAIT_MS;
+    let lastError = "";
+    while (Date.now() < deadline) {
+      try {
+        await execFileAsync(
+          "ssh",
+          managedVmHomeMountSshArgs({
+            privateKeyPath,
+            destination: `${vm.ssh_user || "user"}@${host}`,
+            encoded,
+          }),
+          { timeout: 120_000, maxBuffer: 1024 * 1024 },
+        );
+        return;
+      } catch (err) {
+        lastError = `${(err as any)?.stderr || err}`.slice(0, 300);
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+      }
+    }
+    throw new Error(`could not mount /home over SSH: ${lastError}`);
+  });
+}
+
+export function managedVmHomeMountSshArgs(opts: {
+  privateKeyPath: string;
+  destination: string;
+  encoded: string;
+}): string[] {
+  if (!/^[A-Za-z0-9+/=]+$/.test(opts.encoded)) {
+    throw new Error("the home mount script must be base64");
+  }
+  return [
+    "-i",
+    opts.privateKeyPath,
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "IdentitiesOnly=yes",
+    "-o",
+    "StrictHostKeyChecking=accept-new",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "ConnectTimeout=10",
+    "--",
+    opts.destination,
+    `echo ${opts.encoded} | base64 -d | sudo bash`,
+  ];
 }
 
 export async function deleteProviderComputeVm(vm: ComputeVmRow) {

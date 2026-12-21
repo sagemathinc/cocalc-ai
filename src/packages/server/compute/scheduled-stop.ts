@@ -147,9 +147,18 @@ export async function requestScheduledVmState(opts: {
           ? vm.state
           : "starting"
         : "stopping";
+    // A new start (not a replay, which returned above, and not a repeated
+    // start of a VM already meant to run) gets a fresh set of provisioning
+    // attempts, in the same write that begins it.
+    const newStart =
+      opts.desired_state === "running" && vm.desired_state !== "running";
     const updated = await client.query<ComputeVmRow>(
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
-       stop_after_minutes=$5, stop_generation=$6, error=NULL, updated_at=NOW()
+       stop_after_minutes=$5, stop_generation=$6, error=NULL,
+       metadata=CASE WHEN $7::boolean
+         THEN COALESCE(metadata, '{}'::jsonb) - 'provision_failures'
+         ELSE metadata END,
+       updated_at=NOW()
        WHERE id=$1 RETURNING *`,
       [
         vm.id,
@@ -158,6 +167,7 @@ export async function requestScheduledVmState(opts: {
         schedule.stop_at,
         schedule.stop_after_minutes,
         schedule.stop_generation,
+        newStart,
       ],
     );
     await client.query(
