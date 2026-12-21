@@ -43,6 +43,7 @@ import {
   HYPERSTACK_SPEND_ALERT_SUBJECT,
   HYPERSTACK_SPEND_ERROR_SUBJECT,
   hyperstackSpendErrorText,
+  hyperstackSpendFromBilling,
   hyperstackSpendLimits,
   hyperstackSpendProblems,
   HYPERSTACK_SPEND_CHECK_INTERVAL_MS,
@@ -507,6 +508,36 @@ describe("amounts, durations and the outstanding reads", () => {
     expect(await runHyperstackSpendCheck()).toBe(0);
   });
 
+  it("reads a sign, a fraction and an exponent together (+1.0e2)", () => {
+    const read = hyperstackSpendFromBilling({
+      credit: {
+        credit: "+1.0e2",
+        threshold: "-1.5E+3",
+        can_create_instance: true,
+      },
+      lastDay: { total_cost: "2.50e0" },
+      usage: [
+        { active: true, exclude_billing: false, bill_per_minute: "+1.0e-2" },
+      ],
+    });
+    expect(read.credit).toBe(100);
+    expect(read.threshold).toBe(-1500);
+    expect(read.last_day_cost_usd).toBe(2.5);
+    expect(read.burn_rate_usd_per_hour).toBeCloseTo(0.6, 12);
+  });
+
+  it("an amount too small for a double reads the same as a string and as a number (-1e-400)", () => {
+    const read = (bill_per_minute: unknown) =>
+      hyperstackSpendFromBilling({
+        credit: { credit: -20, threshold: -4000, can_create_instance: true },
+        lastDay: { total_cost: 3 },
+        usage: [{ active: true, exclude_billing: false, bill_per_minute }],
+      });
+    // (both are -0: not below zero, so a rate of 0, never refused one way only)
+    expect(read("-1e-400")).toEqual(read(-1e-400));
+    expect(read("-1e-400").burn_rate_usd_per_hour).toBe(0);
+  });
+
   it("the durations: 15 min checks, 60 s reads, 1 h before alerting, 6 h reminders", async () => {
     expect(HYPERSTACK_SPEND_CHECK_INTERVAL_MS).toBe(15 * 60_000);
     expect(HYPERSTACK_SPEND_READ_TIMEOUT_MS).toBe(60_000);
@@ -575,6 +606,10 @@ describe("amounts, durations and the outstanding reads", () => {
         mockLock.mockImplementation(async ({ fn }) => fn());
       }
       await runHyperstackSpendMonitorOnce(t0 + minute * 60_000);
+      // (one clock from the first unsuccessful check at minute 0: still
+      //  quiet at 45, alerted at exactly 60)
+      if (minute === 45) expect(mockAlert).not.toHaveBeenCalled();
+      if (minute === 60) expect(mockAlert).toHaveBeenCalledTimes(1);
     }
     expect(mockAlert).toHaveBeenCalled();
     expect(
