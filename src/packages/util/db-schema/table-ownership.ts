@@ -1152,19 +1152,19 @@ export const AD_HOC_POSTGRES_TABLE_OWNERSHIP = {
     secondary_reference_fields: {
       project_id: "Project context for the call, not lifecycle ownership.",
     },
-    source: "server live-voice session schema bootstrap",
+    source: "legacy: created by the removed live-voice feature",
     migrate_to_schema: true,
     notes:
-      "Account-home provider lifecycle state. Unconfirmed sessions and their funding holds must remain durable for closure retries; account rehome needs explicit active-session handling.",
+      "Legacy. Live voice was removed in December 2026; no code reads or writes this table, and its existing rows are kept. Account-home provider lifecycle state while the feature existed.",
   }),
   ...adHocEntries(["live_voice_start_limits"], {
     ownership: "stable-bay",
     authority: "local",
     portability: "stable",
-    source: "server live-voice admission schema bootstrap",
+    source: "legacy: created by the removed live-voice feature",
     migrate_to_schema: true,
     notes:
-      "Per-bay rolling admission and provider-failure counters. Account and credential identifiers are rate-limit scopes; rows expire after the admission window.",
+      "Legacy. Live voice was removed in December 2026; no code reads or writes this table, and its existing rows are kept. Per-bay rolling admission and provider-failure counters while the feature existed.",
   }),
   ...adHocEntries(["notification_course_credit_states"], {
     ownership: "account-home",

@@ -2,7 +2,7 @@ import { Map } from "immutable";
 import type { ChatActions } from "./actions";
 import { waitForCommentAcceptance } from "./comment-send-status";
 
-describe("voice uses durable ACP acceptance", () => {
+describe("waitForCommentAcceptance waits for durable ACP acceptance", () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
@@ -51,7 +51,7 @@ describe("voice uses durable ACP acceptance", () => {
     await rejected;
   });
 
-  it("stops waiting when the voice call is cancelled", async () => {
+  it("stops waiting when the caller cancels", async () => {
     const { actions, abort } = fixture();
     const pending = waitForCommentAcceptance(
       actions,

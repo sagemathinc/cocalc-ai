@@ -1,5 +1,7 @@
 # CoCalc mobile: native agent-first application
 
+Update 2026-12-21: live voice was removed from CoCalc (not on the roadmap); the live voice parts of this plan are historical.
+
 Date: 2026-09-21
 Status: implementation in progress following user authorization on 2026-09-21.
 See [implementation progress](cocalc-mobile-progress-2026-09-21.md) for tested scope and remaining work.

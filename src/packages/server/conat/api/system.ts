@@ -1,4 +1,3 @@
-import { liveVoice as liveVoiceLocal } from "@cocalc/server/ai/live-voice";
 import { isFederatedProtectedSetting } from "@cocalc/util/ai/federated-connectors";
 import { createInterBayFederatedGateClient } from "@cocalc/conat/inter-bay/federated-gate";
 import {
@@ -9444,12 +9443,4 @@ export async function clearProviderSetupChallenge({
     throw Error("must be an admin");
   }
   return await clearProviderSetupChallenge0({ account_id, id });
-}
-
-export async function liveVoice(opts: Parameters<typeof liveVoiceLocal>[0]) {
-  if (!opts.account_id) throw Error("must be signed in");
-  const client = await getChatSpeechHomeClient(opts.account_id);
-  return client
-    ? await client.liveVoice({ ...opts, account_id: opts.account_id })
-    : await liveVoiceLocal(opts);
 }
