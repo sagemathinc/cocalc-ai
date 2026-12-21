@@ -13,6 +13,7 @@
 
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import type { CloudHomeR2Parent } from "./credentials";
+import { parseStoreConfig } from "./store-tokens";
 
 export interface CloudHomeConfig {
   r2: CloudHomeR2Parent;
@@ -47,7 +48,13 @@ export function cloudHomeConfigFromSettings(
       "managed VM /home must use its own R2 access key, not the backup key",
     );
   }
-  return config;
+  // (the storage gateway, when the site has one: credentials come from it)
+  const store = parseStoreConfig({
+    url: value("managed_vm_home_store_url"),
+    adminKey: value("managed_vm_home_store_admin_key"),
+    adminKeyId: value("managed_vm_home_store_admin_key_id"),
+  });
+  return store ? { ...config, r2: { ...config.r2, store } } : config;
 }
 
 /** The cloud /home configuration, or undefined when it isn't set up. */

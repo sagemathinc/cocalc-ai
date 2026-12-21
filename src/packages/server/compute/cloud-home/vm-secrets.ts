@@ -209,13 +209,18 @@ export function sbCloudCredsFile({
     access_key_id: string;
     secret_access_key: string;
     session_token: string;
+    /** the credential's S3 endpoint (the storage gateway's); default R2's */
+    endpoint?: string;
   };
 }): string {
   return [
     `access_key_id=${credentials.access_key_id}`,
     `secret_access_key=${credentials.secret_access_key}`,
-    `session_token=${credentials.session_token}`,
-    `s3_endpoint=https://${account_id}.r2.cloudflarestorage.com`,
+    // (a gateway credential has no session token)
+    ...(credentials.session_token
+      ? [`session_token=${credentials.session_token}`]
+      : []),
+    `s3_endpoint=${credentials.endpoint || `https://${account_id}.r2.cloudflarestorage.com`}`,
     "",
   ].join("\n");
 }
@@ -230,6 +235,7 @@ export function vmSecretsInput({
     access_key_id: string;
     secret_access_key: string;
     session_token: string;
+    endpoint?: string;
   };
   password?: string;
 }): string {

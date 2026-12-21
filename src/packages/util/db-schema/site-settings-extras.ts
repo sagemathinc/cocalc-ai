@@ -294,6 +294,9 @@ export type SiteSettingsExtrasKeys =
   | "managed_vm_home_max_volume_gb"
   | "managed_vm_home_allow_without_retention"
   | "managed_vm_home_provision_buckets"
+  | "managed_vm_home_store_url"
+  | "managed_vm_home_store_admin_key"
+  | "managed_vm_home_store_admin_key_id"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1712,6 +1715,44 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 64,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_store_url: {
+    name: "Managed VM /home: storage gateway URL",
+    desc: "https URL of the storage gateway (sb-store) that managed VM cloud /home writes through. When set with its admin key, every /home credential is minted by the gateway, which checks each write against the volume's rules and budget. Empty: credentials are minted from R2 directly.",
+    default: "",
+    valid: (val) =>
+      !`${val ?? ""}`.trim() || /^https:\/\/\S+$/.test(`${val}`.trim()),
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 66,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_store_admin_key: {
+    name: "Managed VM /home: storage gateway admin key",
+    desc: "This hub's admin key for the storage gateway (base64url, 32 bytes or more). It signs the hub's requests to the gateway and never leaves the hub.",
+    default: "",
+    password: true,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 67,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_store_admin_key_id: {
+    name: "Managed VM /home: storage gateway admin key id",
+    desc: "The id of this hub's admin key at the storage gateway (1-8 letters or digits), when the gateway knows several hubs' keys. Empty: the gateway's single admin key.",
+    default: "",
+    valid: (val) =>
+      !`${val ?? ""}`.trim() || /^[A-Za-z0-9]{1,8}$/.test(`${val}`.trim()),
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 68,
     show: cloudflare_self_mode,
     hidden: true,
   },

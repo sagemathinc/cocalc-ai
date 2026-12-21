@@ -150,6 +150,7 @@ const lastCredential = new Map<
     | "access_key_id"
     | "secret_access_key"
     | "session_token"
+    | "endpoint"
     | "expires_at"
     | "credential_id"
   > & { instance: string }
@@ -243,6 +244,7 @@ async function prepareCredentials(
       access_key_id: minted.access_key_id,
       secret_access_key: minted.secret_access_key,
       session_token: minted.session_token,
+      endpoint: minted.endpoint,
       expires_at: minted.expires_at,
       credential_id: minted.credential_id,
       instance: ctx.vm.instance,
