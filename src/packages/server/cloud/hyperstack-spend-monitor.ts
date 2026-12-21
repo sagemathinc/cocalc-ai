@@ -39,6 +39,8 @@ const REMINDER_MINUTES = 6 * 60;
 const READ_ERROR_ALERT_AFTER_MS = 60 * 60_000;
 // Alert when the balance is this close (as a fraction) to Hyperstack's limit.
 const THRESHOLD_MARGIN = 0.1;
+// A billing read that takes longer than this has failed.
+export const HYPERSTACK_SPEND_READ_TIMEOUT_MS = 60_000;
 
 export interface HyperstackSpendSnapshot {
   credit: number;
@@ -47,6 +49,92 @@ export interface HyperstackSpendSnapshot {
   can_create_instance: boolean;
   last_day_cost_usd: number;
   burn_rate_usd_per_hour: number;
+  /** an active, billed resource reports no rate: the rate may be low */
+  unpriced_active?: boolean;
+}
+
+/** A billing read that failed, by a fixed class (and the HTTP status, when
+ * there is a valid one): never the provider's own text. */
+export class HyperstackSpendReadError extends Error {
+  constructor(
+    readonly kind: string,
+    readonly status?: number,
+  ) {
+    super(`Hyperstack billing: ${kind}`);
+  }
+}
+
+function unreadable(what: string): never {
+  throw new HyperstackSpendReadError(`unreadable ${what}`);
+}
+
+function record(value: unknown, what: string): Record<string, unknown> {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) {
+    unreadable(what);
+  }
+  return value as Record<string, unknown>;
+}
+
+/** An amount: a finite number, or a decimal string; never null as 0. */
+function amount(value: unknown, what: string): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && /^-?[0-9]+(\.[0-9]+)?$/.test(value.trim())) {
+    return Number(value);
+  }
+  return unreadable(what);
+}
+
+/** The spend from the three billing answers, checked: anything missing or
+ * malformed throws, so only a valid read can clear an alert. */
+export function hyperstackSpendFromBilling({
+  credit,
+  lastDay,
+  usage,
+}: {
+  credit: unknown;
+  lastDay: unknown;
+  usage: unknown;
+}): HyperstackSpendSnapshot {
+  const c = record(credit, "credit");
+  const creditUsd = amount(c.credit, "credit");
+  const threshold = amount(c.threshold, "threshold");
+  if (typeof c.can_create_instance !== "boolean") {
+    unreadable("can_create_instance");
+  }
+  const lastDayCost = amount(
+    record(lastDay, "last-day cost").total_cost,
+    "last-day cost",
+  );
+  if (!Array.isArray(usage)) unreadable("usage");
+  let perMinute = 0;
+  let unpricedActive = false;
+  for (const entry of usage) {
+    const row = record(entry, "usage row");
+    if (typeof row.active !== "boolean") unreadable("usage row");
+    if (
+      row.exclude_billing != null &&
+      typeof row.exclude_billing !== "boolean"
+    ) {
+      unreadable("usage row");
+    }
+    // (only active, billed resources make up the current rate)
+    if (!row.active || row.exclude_billing === true) continue;
+    if (row.bill_per_minute == null) {
+      unpricedActive = true;
+      continue;
+    }
+    const rate = amount(row.bill_per_minute, "usage rate");
+    if (rate < 0) unreadable("usage rate");
+    perMinute += rate;
+  }
+  return {
+    credit: creditUsd,
+    threshold,
+    can_create_instance: c.can_create_instance as boolean,
+    last_day_cost_usd: lastDayCost,
+    burn_rate_usd_per_hour: perMinute * 60,
+    ...(unpricedActive ? { unpriced_active: true } : {}),
+  };
 }
 
 export interface HyperstackSpendLimits {
@@ -127,21 +215,43 @@ export function hyperstackSpendProblems(
       `The balance is below the limit of ${usd(limits.balance_usd)}.`,
     );
   }
+  if (snapshot.unpriced_active) {
+    problems.push(
+      "Some active resources report no rate, so the spend rate may be understated.",
+    );
+  }
   return problems;
 }
 
-/** An error as safe text: the HTTP status and a short message only. A client
- * error can carry the request (and so the API key header) or a raw body. */
+/** An error as a fixed class and, when valid, its HTTP status: a stable
+ * text (so an unchanged failure keeps an unchanged alert, and the alert's
+ * dedup holds), never the error's own message. */
 export function hyperstackSpendErrorText(err: unknown): string {
-  const status = (err as any)?.response?.status ?? (err as any)?.status;
-  const raw = `${(err as any)?.message ?? err ?? "unknown error"}`;
-  const message = raw
-    .split("\n")[0]
-    // anything that looks like a credential or header dump
-    .replace(/api[_-]?key\S*/gi, "[redacted]")
-    .replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]")
-    .slice(0, 160);
-  return status ? `HTTP ${status}: ${message}` : message;
+  const raw = (err as any)?.status ?? (err as any)?.response?.status;
+  const status =
+    Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : undefined;
+  const kind =
+    err instanceof HyperstackSpendReadError
+      ? err.kind
+      : status != null
+        ? "HTTP error"
+        : "request failed";
+  return status != null ? `${kind} (HTTP ${status})` : kind;
+}
+
+/** `promise`, or a timeout error after `ms` (the read stops being waited
+ * for, so a hung read can't hold the monitor's lock). */
+function withinTime<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new HyperstackSpendReadError("timed out")),
+        ms,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /** The account's current spend, read from the Hyperstack billing API. */
@@ -150,21 +260,11 @@ export async function readHyperstackSpend(
 ): Promise<HyperstackSpendSnapshot> {
   // merges into the client's config (only the key; nothing else is reset)
   setHyperstackConfig({ apiKey });
-  const [credit, lastDay, usage] = await Promise.all([
-    getCredit(),
-    getLastDayCost(),
-    getUsageCostHistory(),
-  ]);
-  const burnPerMinute = (usage ?? [])
-    .filter((row) => row?.active)
-    .reduce((total, row) => total + (finite(row.bill_per_minute) ?? 0), 0);
-  return {
-    credit: finite(credit?.credit) ?? 0,
-    threshold: finite((credit as any)?.threshold),
-    can_create_instance: (credit as any)?.can_create_instance !== false,
-    last_day_cost_usd: finite(lastDay?.total_cost) ?? 0,
-    burn_rate_usd_per_hour: burnPerMinute * 60,
-  };
+  const [credit, lastDay, usage] = await withinTime(
+    Promise.all([getCredit(), getLastDayCost(), getUsageCostHistory()]),
+    HYPERSTACK_SPEND_READ_TIMEOUT_MS,
+  );
+  return hyperstackSpendFromBilling({ credit, lastDay, usage });
 }
 
 // When reads started failing, in this process's memory. This assumes one
@@ -241,27 +341,59 @@ export function runsHyperstackSpendMonitor(): boolean {
   return getConfiguredBayId() === getConfiguredClusterSeedBayId();
 }
 
+// When the check last couldn't run because another process held its lock.
+let lockUnavailableSince: number | undefined;
+
+/** One run under the lock. A lock held elsewhere for longer than a read may
+ * fail is alerted like an unreadable bill: a hung check elsewhere must not
+ * silence the monitor. */
+export async function runHyperstackSpendMonitorOnce(
+  now = Date.now(),
+): Promise<void> {
+  try {
+    // several hubs of the seed bay: one check at a time
+    const ran = await withSessionAdvisoryLock({
+      lockKey: "hyperstack_spend_monitor",
+      fn: async () => {
+        const problems = await runHyperstackSpendCheck({ now });
+        if (problems) {
+          logger.warn("Hyperstack spend is above a limit", { problems });
+        }
+        return true as const;
+      },
+    });
+    if (ran) {
+      lockUnavailableSince = undefined;
+      return;
+    }
+    lockUnavailableSince ??= now;
+    if (now - lockUnavailableSince >= READ_ERROR_ALERT_AFTER_MS) {
+      await conditionAlert({
+        subject: HYPERSTACK_SPEND_ERROR_SUBJECT,
+        body: [
+          "The Hyperstack spend check has not been able to run for over an hour (another process holds its lock), so the Hyperstack spend alerts are not working.",
+        ].join("\n"),
+        reminderMinutes: REMINDER_MINUTES,
+      });
+    }
+  } catch (err) {
+    logger.warn("Hyperstack spend check failed", {
+      err: hyperstackSpendErrorText(err),
+    });
+  }
+}
+
+/** Tests only. */
+export function resetHyperstackSpendMonitorState(): void {
+  readFailingSince = undefined;
+  lockUnavailableSince = undefined;
+  started = false;
+}
+
 export function startHyperstackSpendMonitor(): void {
   if (started || !runsHyperstackSpendMonitor()) return;
   started = true;
-  const run = async () => {
-    try {
-      // several hubs of the seed bay: one check at a time
-      await withSessionAdvisoryLock({
-        lockKey: "hyperstack_spend_monitor",
-        fn: async () => {
-          const problems = await runHyperstackSpendCheck();
-          if (problems) {
-            logger.warn("Hyperstack spend is above a limit", { problems });
-          }
-        },
-      });
-    } catch (err) {
-      logger.warn("Hyperstack spend check failed", {
-        err: hyperstackSpendErrorText(err),
-      });
-    }
-  };
+  const run = () => runHyperstackSpendMonitorOnce();
   void run();
   const timer = setInterval(
     () => void run(),
