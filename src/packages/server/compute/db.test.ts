@@ -1039,6 +1039,32 @@ describe("compute VM durable state", () => {
     expect(work.rows).toEqual([{ action: "reconcile", state: "queued" }]);
   });
 
+  it("doesn't queue reconciliation for Hyperstack VMs and volumes while Hyperstack is blocked in code", async () => {
+    // (one of each besides, so the query itself is shown to queue work)
+    const hs = await insertComputeVm(
+      vmInput({ provider: "hyperstack", name: "hs-vm" }),
+    );
+    const gcp = await insertComputeVm(vmInput({ name: "gcp-vm" }));
+    const hsVol = await insertComputeVolume(
+      volumeInput({ provider: "hyperstack", name: "hs-vol" }),
+      10,
+    );
+    const gcpVol = await insertComputeVolume(
+      volumeInput({ name: "gcp-vol" }),
+      10,
+    );
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    expect(await enqueueComputeVolumeReconciliation()).toBe(1);
+    const { rows } = await getPool().query(
+      "SELECT resource_id FROM compute_resource_work ORDER BY resource_id",
+    );
+    expect(rows.map((r) => r.resource_id).sort()).toEqual(
+      [gcp.id, gcpVol.id].sort(),
+    );
+    expect(rows.map((r) => r.resource_id)).not.toContain(hs.id);
+    expect(rows.map((r) => r.resource_id)).not.toContain(hsVol.id);
+  });
+
   it("does not continuously reconcile intentionally stopped Nebius VMs", async () => {
     const vm = await insertComputeVm(vmInput({ provider: "nebius" }));
     await getPool().query(
