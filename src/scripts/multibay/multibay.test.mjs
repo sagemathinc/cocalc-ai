@@ -6438,6 +6438,107 @@ describe("cloud /home volumes on a bay other than the owner's home", () => {
     assert.equal((await volumeRow(ATTACHED, newer[0].id)).shredded, false);
   });
 
+  it("the storage meter and the kept reminder, for a volume on a bay other than its owner's home", async () => {
+    const gus = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "gus",
+    });
+    gus.client = await client(gus);
+    // kept by the system (the owner didn't choose Keep): reminded at once
+    const id = randomUUID();
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         \`INSERT INTO compute_cloud_volumes (id, vm_id, owner_account_id,
+            owning_bay_id, role, bucket, password_encrypted, state,
+            detached_from_vm_id, detached_at, kept_by, stored_bytes,
+            created_at, updated_at)
+          VALUES ($1, NULL, $2, $3, 'home', 'vm-home', 'test-ciphertext',
+            'ready', gen_random_uuid(), NOW(), 'system', 2000000000,
+            NOW(), NOW())\`,
+         [${JSON.stringify(id)}, ${JSON.stringify(gus.account_id)},
+          ${JSON.stringify(ATTACHED)}]);`,
+    );
+
+    // the attached bay measures it (only it is due; no R2 here: the size is
+    // given), and its day row names the owner
+    const measured = await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const id = ${JSON.stringify(id)};
+       await getPool().query(
+         \`UPDATE compute_cloud_volumes
+             SET measure_next_at = CASE WHEN id=$1 THEN NULL
+                                        ELSE NOW() + interval '1 day' END\`,
+         [id]);
+       const { measureCloudVolumeStorage } =
+         server("compute/cloud-home/storage.js");
+       const results = await measureCloudVolumeStorage({
+         sizer: async () => 3000000000,
+       });
+       const { rows } = await getPool().query(
+         \`SELECT owner_account_id, max_bytes::text AS max
+            FROM compute_cloud_volume_storage_days WHERE volume_id=$1\`,
+         [id]);
+       return { results, rows };`,
+      { timeoutMs: 120_000 },
+    );
+    assert.deepEqual(measured.results, [
+      { id, outcome: "measured", bytes: 3000000000 },
+    ]);
+    assert.deepEqual(measured.rows, [
+      { owner_account_id: gus.account_id, max: "3000000000" },
+    ]);
+    // the owner, on the seed, sees the measured size of the remote volume
+    const [listed] = await gus.client.call("compute.listCloudVolumes", { id });
+    assert.equal(listed?.owning_bay_id, ATTACHED);
+    assert.equal(listed.stored_bytes, 3000000000);
+
+    // the attached bay's reminder reaches the owner's home bay
+    const sent = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { remindKeptCloudVolumes } =
+         server("compute/cloud-home/expiry.js");
+       return await remindKeptCloudVolumes();`,
+      { timeoutMs: 120_000 },
+    );
+    assert.ok(sent >= 1);
+    const targets = (bay) =>
+      runInBay(
+        cluster,
+        bay,
+        `const getPool = require("@cocalc/database/pool").default;
+         const { rows } = await getPool().query(
+           \`SELECT COUNT(*)::int AS n FROM notification_targets
+             WHERE target_account_id=$1\`,
+           [${JSON.stringify(gus.account_id)}]);
+         return rows[0].n;`,
+      );
+    assert.equal(await targets(SEED), 1);
+    assert.equal(await targets(ATTACHED), 0);
+    // marked sent on the owning bay: not sent again
+    const again = await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         \`SELECT kept_reminded_at IS NOT NULL AS reminded
+            FROM compute_cloud_volumes WHERE id=$1\`,
+         [${JSON.stringify(id)}]);
+       const { remindKeptCloudVolumes } =
+         server("compute/cloud-home/expiry.js");
+       await remindKeptCloudVolumes();
+       return rows[0].reminded;`,
+      { timeoutMs: 120_000 },
+    );
+    assert.equal(again, true);
+    assert.equal(await targets(SEED), 1);
+  });
+
   it("refuses an unknown volume", async () => {
     await assert.rejects(
       carol.client.call("compute.deleteCloudVolume", {
