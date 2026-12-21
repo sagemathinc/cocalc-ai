@@ -93,7 +93,8 @@ export function parsePricebookTime(
   let offset = 0;
   if (m[9]) {
     const [oh, om] = [Number(m[10]), Number(m[11])];
-    if (oh > 14 || om > 59) return "invalid";
+    // (UTC offsets run from -14:00 to +14:00)
+    if (om > 59 || oh * 60 + om > 14 * 60) return "invalid";
     offset = (m[9] === "-" ? -1 : 1) * (oh * 60 + om) * 60_000;
   }
   return Date.UTC(year, month - 1, day, hour, minute, second, ms) - offset;
