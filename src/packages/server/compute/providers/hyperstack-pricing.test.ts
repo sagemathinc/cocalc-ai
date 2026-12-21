@@ -1,3 +1,10 @@
+/**
+ * @jest-environment ./test/los-angeles-environment.js
+ */
+
+// (run in America/Los_Angeles: in a UTC process, reading the pricebook's
+//  zone-less times as UTC can't be told apart from reading them as local)
+
 /*
  *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
  *  License: MS-RSL – see LICENSE.md for details
@@ -116,6 +123,29 @@ describe("hyperstackFlavorPrice", () => {
   });
 });
 
+describe("hyperstackFlavorPrice: the public IP", () => {
+  it("is required and must cost something; the total must be finite", () => {
+    const flavorPrices = (ip: number, gpu = 1.4) =>
+      new Map([
+        ["A100-80G-PCIe", gpu],
+        ["PublicIP", ip],
+      ]);
+    const a100 = {
+      name: "n3-A100x1",
+      cpu: 28,
+      ram: 120,
+      disk: 100,
+      gpu: "A100-80G-PCIe",
+      gpu_count: 1,
+    };
+    expect(hyperstackFlavorPrice(a100, flavorPrices(0.0067))).toBeDefined();
+    expect(hyperstackFlavorPrice(a100, flavorPrices(0))).toBeUndefined();
+    expect(
+      hyperstackFlavorPrice(a100, flavorPrices(1e308, 1e308)),
+    ).toBeUndefined();
+  });
+});
+
 describe("hyperstackPriceIndex", () => {
   it("uses only entries active now", () => {
     const prices = hyperstackPriceIndex(
@@ -167,6 +197,25 @@ describe("hyperstackPriceIndex", () => {
     );
   });
 
+  it("refuses rates too large to represent, and nonzero rates that underflow to 0", () => {
+    for (const original_value of ["1e309", "1e-400", "0.5e-330"]) {
+      expect(
+        hyperstackPriceIndex([at({ original_value })], undefined, NOW).has(
+          "L40",
+        ),
+      ).toBe(false);
+    }
+    for (const zero of ["0E-9", "0.000", "0"]) {
+      expect(
+        hyperstackPriceIndex(
+          [at({ original_value: zero })],
+          undefined,
+          NOW,
+        ).get("L40"),
+      ).toBe(0);
+    }
+  });
+
   it("never reads a missing, empty or blank rate as 0", () => {
     for (const original_value of [null, undefined, "", "   ", "abc", "-1"]) {
       expect(
@@ -199,6 +248,35 @@ describe("hyperstackPriceIndex", () => {
     expect(hyperstackPriceIndex([at({})], undefined, NOW).get("L40")).toBe(1);
   });
 
+  it("runs in a time zone other than UTC", () => {
+    expect(new Date(Date.UTC(2026, 11, 12)).getTimezoneOffset()).not.toBe(0);
+  });
+
+  it("reads only valid calendar times; absent bounds are open, blank ones invalid", () => {
+    expect(parsePricebookTime("2026-02-30T00:00:00")).toBe("invalid");
+    expect(parsePricebookTime("2026-02-29T00:00:00")).toBe("invalid");
+    expect(parsePricebookTime("2028-02-29T00:00:00")).toBe(
+      Date.UTC(2028, 1, 29),
+    );
+    expect(parsePricebookTime("2026-12-12T24:00:00")).toBe("invalid");
+    expect(parsePricebookTime("2026-12-12T00:00:00+15:00")).toBe("invalid");
+    expect(parsePricebookTime("2026-12-12T00:00:00.5")).toBe(
+      Date.UTC(2026, 11, 12, 0, 0, 0, 500),
+    );
+    expect(parsePricebookTime(null)).toBeNull();
+    expect(parsePricebookTime(undefined)).toBeNull();
+    expect(parsePricebookTime("")).toBe("invalid");
+    expect(parsePricebookTime("   ")).toBe("invalid");
+    // (a Feb 30 end doesn't keep a price active on March 1)
+    expect(
+      hyperstackPriceIndex(
+        [at({ end_time: "2026-02-30T00:00:00" })],
+        undefined,
+        Date.parse("2026-03-01T00:00:00Z"),
+      ).has("L40"),
+    ).toBe(false);
+  });
+
   it("reads zone-less pricebook times as UTC, whatever the hub's time zone", () => {
     expect(parsePricebookTime("2026-12-12T00:00:00")).toBe(
       Date.UTC(2026, 11, 12),
@@ -226,6 +304,10 @@ describe("hyperstackVolumeUsdPerHour", () => {
       ),
     ).toBeCloseTo(0.0005, 8);
     expect(hyperstackVolumeUsdPerHour(0, prices)).toBeUndefined();
+    // a price too large to represent is no price
+    expect(
+      hyperstackVolumeUsdPerHour(10, new Map([["Cloud-SSD", 1e308]])),
+    ).toBeUndefined();
     // a zero rate is no price, never a free volume
     expect(
       hyperstackVolumeUsdPerHour(10, new Map([["Cloud-SSD", 0]])),
