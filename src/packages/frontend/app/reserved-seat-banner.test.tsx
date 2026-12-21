@@ -93,7 +93,18 @@ describe("ReservedSeatBanner", () => {
     expect(screen.queryByRole("button", { name: "Claim seat" })).toBeNull();
   });
 
-  it("never shows a previous account's seat (switch, logout, impersonation)", async () => {
+  it("shows the same seat while an admin impersonates the user", async () => {
+    Object.assign(mockAccount, {
+      impersonation: { active: true, subject_account_id: "a1" },
+    });
+    jest.mocked(getClaimableMembershipPackages).mockResolvedValue([teamSeat]);
+    render(<ReservedSeatBanner />);
+    expect(
+      await screen.findByText(/reserved for ta@example\.edu/),
+    ).toBeTruthy();
+  });
+
+  it("never shows a previous account's seat (switch, logout)", async () => {
     jest.mocked(getClaimableMembershipPackages).mockResolvedValue([teamSeat]);
     const { rerender } = render(<ReservedSeatBanner />);
     await screen.findByText(/reserved for ta@example\.edu/);
@@ -101,11 +112,7 @@ describe("ReservedSeatBanner", () => {
     jest
       .mocked(getClaimableMembershipPackages)
       .mockReturnValue(new Promise(() => {}));
-    for (const change of [
-      { account_id: "b2" },
-      { is_logged_in: false },
-      { impersonation: { actor_account_id: "admin" } },
-    ]) {
+    for (const change of [{ account_id: "b2" }, { is_logged_in: false }]) {
       Object.assign(mockAccount, {
         account_id: "a1",
         is_logged_in: true,

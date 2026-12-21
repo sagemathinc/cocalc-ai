@@ -39,9 +39,9 @@ function errorText(err: unknown): string {
 export function ReservedSeatBanner() {
   const accountId = useTypedRedux("account", "account_id");
   const isLoggedIn = useTypedRedux("account", "is_logged_in");
-  const impersonation = useTypedRedux("account", "impersonation");
   // Everything below belongs to one account: shown only for that account,
-  // so nothing of a previous account (logout, switch, impersonation) shows.
+  // so nothing of a previous account (logout, switch) shows. It is also shown
+  // while an admin impersonates, so impersonation matches what the user sees.
   const [data, setData] = useState<{
     accountId: string;
     rows: ClaimableMembershipPackage[];
@@ -54,7 +54,7 @@ export function ReservedSeatBanner() {
   }>();
   const requestRef = useRef(0);
 
-  const active = !!isLoggedIn && !!accountId && impersonation == null;
+  const active = !!isLoggedIn && !!accountId;
 
   useEffect(() => {
     if (!active) return;
