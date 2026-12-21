@@ -1004,6 +1004,23 @@ describePostgres(
       });
     });
 
+    test("a detached volume's blocked reminder repeats its first alert exactly (the VM it was detached from)", async () => {
+      const k = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET vm_id=NULL, detached_from_vm_id=$2 WHERE id=$1",
+        [k.id, k.vm_id],
+      );
+      mode("orphaned");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [{ id: k.id, kind: "orphaned" }],
+      });
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain(`VM: ${k.vm_id}`);
+      await runCloudVolumeRetention(deps());
+      expect(mockAlerts.length).toBe(2);
+      expect(mockAlerts[1]).toEqual(mockAlerts[0]);
+    });
+
     test("any other failure (exit 1 'failed') keeps only a fixed class, alerts at once, retried later", async () => {
       const v = await readyVolume();
       mode("raw");

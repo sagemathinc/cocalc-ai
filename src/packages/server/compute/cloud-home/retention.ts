@@ -909,7 +909,9 @@ async function countRetentionFailure(
 export async function remindBlockedRetention(): Promise<number> {
   try {
     const { rows } = await getPool().query<RetentionVolume>(
-      `SELECT id, role, bucket, owning_bay_id, vm_id, retention_blocked,
+      `SELECT id, role, bucket, owning_bay_id,
+              -- (as the claim names it, so the alert's body is unchanged)
+              COALESCE(vm_id, detached_from_vm_id) AS vm_id, retention_blocked,
               '' AS run_id
          FROM compute_cloud_volumes
         WHERE retention_blocked IS NOT NULL AND state <> 'deleting'
