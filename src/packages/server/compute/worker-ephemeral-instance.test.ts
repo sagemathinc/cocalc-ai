@@ -51,7 +51,6 @@ jest.mock("./db", () => ({
     return vmRow;
   },
   updateComputeVmProviderObservation: async () => vmRow,
-  setComputeVmProvisionFailures: async () => vmRow,
   insertComputeInstance: async () => undefined,
   updateComputeInstance: async (_vm: any, patch: any) => {
     instanceUpdates.push(patch);

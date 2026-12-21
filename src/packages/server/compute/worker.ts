@@ -45,7 +45,6 @@ import {
   listComputeVmsForInventory,
   updateComputeInstance,
   updateComputeVmProviderObservation,
-  setComputeVmProvisionFailures,
   updateComputeVmIf,
   updateComputeVmEgressMetadata,
   updateComputeVm,
@@ -2454,6 +2453,8 @@ async function countProvisionFailures<T>(
   vm: ComputeVmRow,
   attempt: () => Promise<T>,
 ): Promise<T | void> {
+  // the start this attempt belongs to: an owner's stop or new start moves it
+  const startEpoch = vm.stop_generation ?? 0;
   try {
     return await attempt();
   } catch (err) {
@@ -2470,24 +2471,69 @@ async function countProvisionFailures<T>(
       await alertReadinessLost(current, err);
       throw err;
     }
-    const decision = provisionFailureDecision(
-      current.metadata?.provision_failures,
-      Date.now(),
+    // The count, and at the limit the stop request, in one conditional
+    // write, decided from the locked row: only while it is the same start
+    // (stop_generation unchanged since the attempt began), the same instance
+    // generation, still bringing it up and still meant to run. A stop or a
+    // new start meanwhile never inherits this failure: nothing is written,
+    // and the error propagates as any failed attempt's does.
+    const now = Date.now();
+    let decision: ReturnType<typeof provisionFailureDecision> | undefined;
+    let error = "";
+    const { vm: counted, applied } = await updateVmIf(
+      vm.id,
+      (row) => {
+        if (
+          row.desired_state !== "running" ||
+          (row.stop_generation ?? 0) !== startEpoch ||
+          row.instance_generation !== current.instance_generation ||
+          !bringingUpCurrentGeneration(row)
+        ) {
+          return false;
+        }
+        decision = provisionFailureDecision(
+          row.metadata?.provision_failures,
+          now,
+        );
+        return decision.counted;
+      },
+      (row) => {
+        const failures = {
+          count: decision!.count,
+          last_at: new Date(now).toISOString(),
+          last_error: `${err}`.slice(0, 1000),
+        };
+        if (!decision!.giveUp) {
+          return {
+            metadata: { ...(row.metadata ?? {}), provision_failures: failures },
+          };
+        }
+        // The give-up's intent, nothing terminal yet: desired "stopped" with
+        // the reason shown, and the mark that the stop is under way.
+        error = provisionFailedError(decision!.count, err);
+        return {
+          desired_state: "stopped",
+          state: "stopping",
+          error,
+          metadata: {
+            ...(row.metadata ?? {}),
+            provision_failures: { ...failures, stop_requested: true },
+          },
+        };
+      },
     );
-    const countedAt = new Date().toISOString();
-    if (decision.counted) {
-      await setComputeVmProvisionFailures(vm.id, {
-        count: decision.count,
-        last_at: countedAt,
-        last_error: `${err}`.slice(0, 1000),
-      });
-    }
-    if (!decision.giveUp) throw err;
-    return await stopAfterProvisionFailures(
-      current,
-      err,
+    if (!applied || !decision?.giveUp) throw err;
+    logger.warn("managed compute VM could not be provisioned; stopping it", {
+      vm: vm.id.slice(0, 8),
+      provider: vm.provider,
+      attempts: decision.count,
+      err: `${err}`.slice(0, 300),
+    });
+    return await finishStopAfterProvisionFailures(
+      counted!,
+      error,
       decision.count,
-      countedAt,
+      current.state,
     );
   }
 }
@@ -2530,7 +2576,36 @@ async function alertOncePerGeneration(
     }),
   );
   if (!applied) return;
-  void adminAlert({ ...alert, dedupMinutes: 24 * 60, dedupBySubject: true });
+  try {
+    await adminAlert({
+      ...alert,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+      errorOnFail: true,
+    });
+  } catch (err) {
+    // not sent: clear the mark, so the next occurrence tries again
+    logger.warn("managed compute admin alert failed", {
+      vm: vm.id.slice(0, 8),
+      subject: alert.subject,
+      err: `${err}`.slice(0, 300),
+    });
+    try {
+      await updateVmIf(
+        vm.id,
+        (row) => row.metadata?.[key] === vm.instance_generation,
+        (row) => {
+          const { [key]: _cleared, ...metadata } = row.metadata ?? {};
+          return { metadata };
+        },
+      );
+    } catch (clearErr) {
+      logger.warn("could not clear a failed admin alert's mark", {
+        vm: vm.id.slice(0, 8),
+        err: `${clearErr}`.slice(0, 300),
+      });
+    }
+  }
 }
 
 // Once per generation, until the VM is ready again (readyVmMetadata).
@@ -2580,47 +2655,6 @@ async function followNewerIntent(vm: ComputeVmRow | undefined) {
   }
 }
 
-async function stopAfterProvisionFailures(
-  vm: ComputeVmRow,
-  err: unknown,
-  attempts: number,
-  countedAt: string,
-) {
-  const error = provisionFailedError(attempts, err);
-  logger.warn("managed compute VM could not be provisioned; stopping it", {
-    vm: vm.id.slice(0, 8),
-    provider: vm.provider,
-    attempts,
-    err: `${err}`.slice(0, 300),
-  });
-  // The intent first, and nothing terminal yet, and only if this give-up is
-  // still current: the VM is still meant to run, on this generation, with
-  // the failure just counted (a new start resets the count; a delete changes
-  // the desired state). Desired "stopped" with the reason shown, and the
-  // mark that the stop is under way.
-  const { vm: stopping, applied } = await updateVmIf(
-    vm.id,
-    (row) =>
-      row.desired_state === "running" &&
-      row.instance_generation === vm.instance_generation &&
-      row.metadata?.provision_failures?.last_at === countedAt,
-    (row) => ({
-      desired_state: "stopped",
-      state: "stopping",
-      error,
-      metadata: {
-        ...(row.metadata ?? {}),
-        provision_failures: {
-          ...(row.metadata?.provision_failures ?? {}),
-          stop_requested: true,
-        },
-      },
-    }),
-  );
-  if (!applied) return await followNewerIntent(stopping);
-  await finishStopAfterProvisionFailures(stopping!, error, attempts, vm.state);
-}
-
 // The provider comes first. A failure after the create was accepted (the
 // address check, the /home attach, readiness) leaves an instance at the
 // provider, which keeps running, unbilled, unless it is stopped here: it is
@@ -2653,6 +2687,12 @@ async function finishStopAfterProvisionFailures(
   if (!current || !stillCurrent(current)) {
     return await followNewerIntent(current);
   }
+  // Before any terminal write (a lost alert would not be resent once the
+  // give-up's mark is cleared): an id the provider never confirmed means an
+  // instance may exist that the inspection could not see.
+  if (providerInstanceIdIsProvisional(current)) {
+    await alertUnconfirmedInstance(current);
+  }
   let stopped: ComputeVmRow;
   if (instanceMayExist) {
     // (stopCurrentVm itself follows an intent that changes during the stop)
@@ -2683,9 +2723,6 @@ async function finishStopAfterProvisionFailures(
     });
     if (!hasCourseVmFunding(stopped)) {
       await reconcileVmBilling(stopped, "stopped");
-    }
-    if (providerInstanceIdIsProvisional(stopped)) {
-      await alertUnconfirmedInstance(stopped);
     }
   }
   await appendComputeEvent({
