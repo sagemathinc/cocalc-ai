@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import { Command } from "commander";
 import {
   buildVmSshConfigBlock,
-  createVmOrCleanUp,
+  createVmKeepingHomeVolume,
   resolveCliRegion,
   isTransientVmPollError,
   parseTtlMinutes,
@@ -643,12 +643,13 @@ describe("vm create with a new /home volume", () => {
     );
   });
 
-  it("deletes the new /home volume when the VM is rejected", async () => {
-    const { program, createVolumeCalls, deleteVolumeCalls } = harness({
-      createVmError: new Error(
-        "compute volume is in a different provider location",
-      ),
-    });
+  it("keeps the new /home volume when the create fails, naming it by id; one per-command key", async () => {
+    const { program, createCalls, createVolumeCalls, deleteVolumeCalls } =
+      harness({
+        createVmError: new Error(
+          "compute volume is in a different provider location",
+        ),
+      });
     await assert.rejects(
       program.parseAsync([
         "node",
@@ -666,13 +667,16 @@ describe("vm create with a new /home volume", () => {
         "100",
         "--no-ssh-key",
       ]),
-      /different provider location/,
+      /different provider location.*may have been created.*id vol-id/,
     );
     assert.equal(createVolumeCalls.length, 1);
-    // (by the new volume's id; its name only confirms it)
-    assert.deepEqual(
-      deleteVolumeCalls.map((c) => [c.id_or_name, c.confirm_name]),
-      [["vol-id", "gpu-box-home"]],
+    // never deleted here: the VM may exist
+    assert.deepEqual(deleteVolumeCalls, []);
+    // asked once, and the volume's key is the VM create's key plus ":home"
+    assert.equal(createCalls.length, 1);
+    assert.equal(
+      createVolumeCalls[0].idempotency_key,
+      `${createCalls[0].idempotency_key}:home`,
     );
   });
 
@@ -1211,57 +1215,49 @@ describe("vm create: a /home volume made for the VM", () => {
     id: "11111111-1111-4111-8111-111111111111",
     name: "vm-home",
   };
-  const run = async (answers: Array<Error | { id: string }>) => {
-    const deleted: Array<{ id: string; name: string }> = [];
-    let calls = 0;
-    const result = createVmOrCleanUp({
-      createVm: async () => {
-        const answer = answers[calls++];
-        if (answer instanceof Error) throw answer;
-        return answer;
-      },
-      newHomeVolume: volume,
-      deleteVolume: async (v) => {
-        deleted.push(v);
-      },
+  const failures: Array<[string, unknown]> = [
+    ["a timeout", new Error("timeout")],
+    ["a refusal", new Error("machine not offered")],
+    ["a 502 with only a code", Object.assign(new Error(""), { code: 502 })],
+    ["a 504 with only a code", Object.assign(new Error(""), { code: 504 })],
+    ["no responders", new Error("no responders")],
+    ["aborted", new Error("aborted")],
+  ];
+  for (const [name, failure] of failures) {
+    it(`${name}: asked once, the volume is kept, and the error names its id`, async () => {
+      let calls = 0;
+      await assert.rejects(
+        createVmKeepingHomeVolume({
+          createVm: async () => {
+            calls += 1;
+            throw failure;
+          },
+          newHomeVolume: volume,
+        }),
+        new RegExp(`may have been created.*id ${volume.id}.*--confirm vm-home`),
+      );
+      assert.equal(calls, 1);
     });
-    return { result, deleted, calls: () => calls };
-  };
+  }
 
-  it("a lost reply: the same key returns the VM, and the volume is kept", async () => {
-    const r = await run([new Error("timeout"), { id: "vm-1" }]);
-    assert.deepEqual(await r.result, { id: "vm-1" });
-    assert.deepEqual(r.deleted, []);
-    assert.equal(r.calls(), 2);
-  });
-
-  it("a definite refusal: the volume is deleted by its id (a same-name volume is never touched)", async () => {
-    const r = await run([
-      new Error("machine not offered"),
-      new Error("machine not offered"),
-    ]);
-    await assert.rejects(r.result, /machine not offered/);
-    assert.deepEqual(r.deleted, [volume]);
-  });
-
-  it("an outcome still unknown: the volume is kept, and the error names its id", async () => {
-    const r = await run([new Error("timeout"), new Error("timeout")]);
-    await assert.rejects(
-      r.result,
-      new RegExp(`isn't known whether the VM was created.*id ${volume.id}`),
+  it("a success returns the VM", async () => {
+    assert.deepEqual(
+      await createVmKeepingHomeVolume({
+        createVm: async () => ({ id: "vm-1" }),
+        newHomeVolume: volume,
+      }),
+      { id: "vm-1" },
     );
-    assert.deepEqual(r.deleted, []);
   });
 
-  it("without a volume made here, nothing is deleted", async () => {
+  it("without a volume made here, the error is the create's own", async () => {
     await assert.rejects(
-      createVmOrCleanUp({
+      createVmKeepingHomeVolume({
         createVm: async () => {
           throw new Error("refused");
         },
-        deleteVolume: async () => assert.fail("no delete"),
       }),
-      /refused/,
+      /^Error: refused$/,
     );
   });
 });
