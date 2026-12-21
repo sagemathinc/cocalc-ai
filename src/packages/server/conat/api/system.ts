@@ -8035,7 +8035,8 @@ export async function getSiteFundedClaudeAvailability({
   if (!(limit("5h") > 0 && limit("7d") > 0)) {
     return {
       available: false,
-      reason: "Your CoCalc membership does not include AI usage.",
+      reason:
+        "Your CoCalc membership does not include AI usage for Claude Code. Claude Code uses your own Claude subscription or API key.",
     };
   }
   return { available: true };

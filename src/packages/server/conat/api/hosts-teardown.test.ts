@@ -120,7 +120,9 @@ describe("hosts teardown helpers", () => {
       expect(alertAdmin).not.toHaveBeenCalled();
       expect(updateHostDeprovisionedRecord).toHaveBeenCalledWith(
         expect.objectContaining({
-          nextMetadata: expect.not.objectContaining({ content_dns: expect.anything() }),
+          nextMetadata: expect.not.objectContaining({
+            content_dns: expect.anything(),
+          }),
         }),
       );
     });
@@ -263,5 +265,43 @@ describe("hosts teardown helpers", () => {
     ).rejects.toThrow("billing unavailable");
 
     expect(markHostDeleted).not.toHaveBeenCalled();
+  });
+});
+
+describe("deleting a Hyperstack project host (turned off in this version)", () => {
+  it.each([
+    ["with no runtime id", {}],
+    ["already deprovisioned", { status: "deprovisioned" }],
+    ["with a runtime", { runtime: { instance_id: "1234" } }],
+  ])("%s: refused before anything is changed", async (_what, extra: any) => {
+    removeHostSshKnownHostAliasMock.mockClear();
+    const deps = {
+      setHostDesiredStateInternal: jest.fn(async () => undefined),
+      enqueueCloudVmWork: jest.fn(async () => undefined),
+      logStatusUpdate: jest.fn(),
+      closeHostBillingSession: jest.fn(async () => undefined),
+      markHostDeleted: jest.fn(async () => undefined),
+      markHostDeprovisioning: jest.fn(async () => undefined),
+      markHostStoppedDeprovisioned: jest.fn(async () => undefined),
+      markHostProjectsUnprovisioned: jest.fn(async () => undefined),
+      clearHostRuntimeDeployments: jest.fn(async () => undefined),
+    };
+    await expect(
+      deleteHostInternalHelper({
+        id: "0b7a0c8e-1d2f-4e3a-8b9c-7d6e5f4a3b2c",
+        loadOwnedHost: async () => ({
+          id: "0b7a0c8e-1d2f-4e3a-8b9c-7d6e5f4a3b2c",
+          status: extra.status ?? "running",
+          metadata: {
+            machine: { cloud: "hyperstack" },
+            ...(extra.runtime ? { runtime: extra.runtime } : {}),
+          },
+        }),
+        normalizeProviderId: (p: any) => p,
+        ...deps,
+      } as any),
+    ).rejects.toThrow(/Hyperstack project hosts are turned off/);
+    for (const fn of Object.values(deps)) expect(fn).not.toHaveBeenCalled();
+    expect(removeHostSshKnownHostAliasMock).not.toHaveBeenCalled();
   });
 });
