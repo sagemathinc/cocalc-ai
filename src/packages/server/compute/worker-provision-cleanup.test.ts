@@ -5,15 +5,28 @@
 
 // Giving up after PROVISION_FAILURE_LIMIT failures stops a provider instance
 // that a create left behind before the VM is marked stopped and its billing
-// stops: such an instance would otherwise keep running, unbilled. Runs the
-// real work handler against a small fake provider (a list of instances).
+// stops: such an instance would otherwise keep running, unbilled. Only the
+// bring-up of the current generation gives up; a session that was ready is
+// never stopped automatically, and an owner's newer intent always wins. Runs
+// the real work handler against a small fake provider (a list of instances).
 
 import type { ComputeVmRow } from "./types";
 
-type FakeInstance = { id: string; status: "running" | "stopped" };
+type FakeInstance = {
+  id: string;
+  name: string;
+  status: "running" | "stopped";
+  ip: string;
+  privateIp?: string;
+};
 let instances: FakeInstance[] = [];
 let createCalls = 0;
 let createFailures = 0;
+// the address the provider gives a new instance (the reserved one is 1.2.3.4)
+let createdIp = "1.2.3.4";
+// "name": the instance id is its name; "assigned": the provider assigns an
+// id unlike the name; "unreported": assigned, but the create does not return it
+let instanceIds: "name" | "assigned" | "unreported" = "name";
 let providerStopError: Error | undefined;
 let inspectError: Error | undefined;
 let vmRow: any;
@@ -21,24 +34,56 @@ let vmRow: any;
 const log: string[] = [];
 const instanceUpdates: any[] = [];
 const events: any[] = [];
+const alerts: any[] = [];
 const deletedProviderVms: string[] = [];
 const desiredStateWrites: string[] = [];
+// owner writes injected at a given point of the work
 let onProvisionFailureCount: ((count: number) => void) | undefined;
+let onGiveUpInspect: (() => void) | undefined;
+let onGiveUpRecheck: (() => void) | undefined;
+let onProviderStop: (() => void) | undefined;
 
 const READINESS_ERROR = "SSH readiness timed out: connection refused";
 const STOP_ERROR = "provider stop unavailable";
 
+const givingUp = () => vmRow.metadata?.provision_failures?.stop_requested;
+
+function writeVm(patch: any) {
+  vmRow = { ...vmRow, ...patch };
+  if (patch.desired_state) desiredStateWrites.push(patch.desired_state);
+  if (patch.state === "stopped") log.push("vm:stopped");
+  return vmRow;
+}
+
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+jest.mock("@cocalc/server/messages/admin-alert", () => ({
+  __esModule: true,
+  default: async (alert: any) => {
+    alerts.push(alert);
+  },
+}));
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
-  getComputeVmById: async () => vmRow,
-  updateComputeVm: async (_id: string, patch: any) => {
-    vmRow = { ...vmRow, ...patch };
-    if (patch.desired_state) desiredStateWrites.push(patch.desired_state);
-    if (patch.state === "stopped") log.push("vm:stopped");
-    return vmRow;
+  getComputeVmById: async () => {
+    const row = vmRow;
+    // an owner write landing right after the give-up's re-check
+    if (givingUp() && log.includes("give-up:inspect") && onGiveUpRecheck) {
+      const inject = onGiveUpRecheck;
+      onGiveUpRecheck = undefined;
+      queueMicrotask(inject);
+    }
+    return row;
+  },
+  updateComputeVm: async (_id: string, patch: any) => writeVm(patch),
+  updateComputeVmIf: async (
+    _id: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
+  ) => {
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    return { vm: writeVm(updates(vmRow)), applied: true };
   },
   setComputeVmProvisionFailures: async (_id: string, value: any) => {
     const metadata = { ...(vmRow.metadata ?? {}) };
@@ -46,16 +91,6 @@ jest.mock("./db", () => ({
     else metadata.provision_failures = value;
     vmRow = { ...vmRow, metadata };
     if (value?.count != null) onProvisionFailureCount?.(value.count);
-    return vmRow;
-  },
-  requestComputeVmStopAfterProvisionFailures: async (
-    _id: string,
-    error: string,
-  ) => {
-    if (vmRow.desired_state === "running") {
-      vmRow = { ...vmRow, desired_state: "stopped", state: "stopping", error };
-      desiredStateWrites.push("stopped");
-    }
     return vmRow;
   },
   updateComputeVmProviderObservation: async () => vmRow,
@@ -67,7 +102,9 @@ jest.mock("./db", () => ({
   appendComputeEvent: async (event: any) => {
     events.push(event);
   },
-  enqueueComputeWork: async () => undefined,
+  enqueueComputeWork: async (work: any) => {
+    log.push(`enqueue:${work.action}`);
+  },
 }));
 jest.mock("./volume-db", () => ({
   ...jest.requireActual("./volume-db"),
@@ -104,20 +141,33 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
   },
 }));
 jest.mock("./provider", () => {
+  const actual = jest.requireActual("./provider");
   const { getManagedComputeProviderCapabilities } = jest.requireActual(
     "@cocalc/util/compute-vm-providers",
   );
+  const nameOf = (vm: ComputeVmRow) =>
+    vm.metadata?.provider_instance_name ?? vm.provider_instance_id;
+  // as at the provider: a provisional id (the name) is never looked up
+  const instanceOf = (vm: ComputeVmRow) =>
+    actual.providerInstanceIdIsProvisional(vm)
+      ? undefined
+      : instances.find((i) => i.id === vm.provider_instance_id);
   return {
-    ...jest.requireActual("./provider"),
+    ...actual,
     inspectProviderComputeVm: async (vm: ComputeVmRow) => {
+      if (givingUp()) {
+        log.push("give-up:inspect");
+        onGiveUpInspect?.();
+      }
       if (inspectError) throw inspectError;
-      const instance = instances.find((i) => i.id === vm.provider_instance_id);
+      const instance = instanceOf(vm);
       if (!instance) return { status: "missing", instance: undefined };
       return {
         status: instance.status,
         instance: {
           instance_id: instance.id,
-          public_ip: instance.status === "running" ? "1.2.3.4" : undefined,
+          public_ip: instance.status === "running" ? instance.ip : undefined,
+          private_ip: instance.privateIp,
           status: instance.status,
         },
       };
@@ -127,7 +177,7 @@ jest.mock("./provider", () => {
       ip: "1.2.3.4",
     }),
     releaseProviderComputePublicAddress: async () => undefined,
-    // A create of a fixed instance name: it fails while the provider has no
+    // A create of the VM's instance name: it fails while the provider has no
     // capacity for it, else adds the instance; a name in use is refused.
     createProviderComputeVm: async (vm: ComputeVmRow) => {
       createCalls += 1;
@@ -136,17 +186,23 @@ jest.mock("./provider", () => {
         createFailures -= 1;
         throw new Error("provider exploded");
       }
-      if (instances.some((i) => i.id === vm.provider_instance_id)) {
-        throw new Error(`instance '${vm.provider_instance_id}' already exists`);
+      const name = nameOf(vm);
+      if (instances.some((i) => i.name === name)) {
+        throw new Error(`instance '${name}' already exists`);
       }
-      instances.push({ id: vm.provider_instance_id!, status: "running" });
-      return { instance_id: vm.provider_instance_id, public_ip: "1.2.3.4" };
+      const id = instanceIds === "name" ? name : `${name}-id-${createCalls}`;
+      instances.push({ id, name, status: "running", ip: createdIp });
+      return {
+        instance_id: instanceIds === "unreported" ? undefined : id,
+        public_ip: createdIp,
+      };
     },
     // A stop keeps the instance (stopped) or deletes it, per the provider.
     stopProviderComputeVm: async (vm: ComputeVmRow) => {
       log.push("provider:stop");
+      onProviderStop?.();
       if (providerStopError) throw providerStopError;
-      const instance = instances.find((i) => i.id === vm.provider_instance_id);
+      const instance = instanceOf(vm);
       if (!instance) return;
       if (
         getManagedComputeProviderCapabilities(vm.provider).stopKeepsInstance
@@ -159,7 +215,7 @@ jest.mock("./provider", () => {
     detachNebiusComputeVmForIntentionalStop: async () => undefined,
     deleteProviderComputeVm: async (vm: ComputeVmRow) => {
       deletedProviderVms.push(vm.id);
-      instances = instances.filter((i) => i.id !== vm.provider_instance_id);
+      instances = instances.filter((i) => i !== instanceOf(vm));
     },
   };
 });
@@ -175,7 +231,7 @@ const rate = {
   pricing_snapshot: { version: 1, components: [] },
 };
 
-function vm(provider: "gcp" | "nebius") {
+function vm(provider: "gcp" | "nebius", overrides: any = {}) {
   return {
     id: "11111111-1111-4111-8111-111111111111",
     name: "box",
@@ -196,14 +252,41 @@ function vm(provider: "gcp" | "nebius") {
     public_ip: null,
     home_volume_id: null,
     funding_mode: "account-prepaid",
+    billing_state: "pending",
+    updated_at: new Date(T0),
+    ...overrides,
     metadata: {
       billing: {
         stopped_rate: rate,
         running_rates: { on_demand: rate },
       },
+      ...(overrides.metadata ?? {}),
     },
   };
 }
+
+// A Nebius VM whose id is provisional (its name) until the provider assigns
+// one, with a reserved address from before instance-spec addresses.
+const nebiusWithReservedAddress = () =>
+  vm("nebius", {
+    public_address_id: "addr-1",
+    metadata: { provider_instance_name: "box-instance" },
+  });
+
+// The owner's writes, as the API makes them.
+const ownerDeletes = () => {
+  vmRow = { ...vmRow, desired_state: "deleted", state: "deleting" };
+};
+const ownerStartsAgain = () => {
+  const { provision_failures: _reset, ...metadata } = vmRow.metadata;
+  vmRow = {
+    ...vmRow,
+    desired_state: "running",
+    state: "starting",
+    error: null,
+    metadata,
+  };
+};
 
 const T0 = Date.parse("2026-12-12T00:00:00Z");
 const spaced = (i: number) => T0 + i * PROVISION_FAILURE_SPACING_MS;
@@ -218,6 +301,7 @@ const work = (action: string, at: number, key = `${action}-${at}`) => {
   } as any);
 };
 const providerStops = () => log.filter((e) => e === "provider:stop").length;
+const remaining = () => instances.map(({ id, status }) => ({ id, status }));
 const giveUpError = `could not start after ${PROVISION_FAILURE_LIMIT} attempts: Error: ${READINESS_ERROR}`;
 
 beforeEach(() => {
@@ -235,50 +319,61 @@ beforeEach(() => {
   instances = [];
   createCalls = 0;
   createFailures = 0;
+  createdIp = "1.2.3.4";
+  instanceIds = "name";
   providerStopError = undefined;
   inspectError = undefined;
   onProvisionFailureCount = undefined;
+  onGiveUpInspect = undefined;
+  onGiveUpRecheck = undefined;
+  onProviderStop = undefined;
   log.length = 0;
   instanceUpdates.length = 0;
   events.length = 0;
+  alerts.length = 0;
   deletedProviderVms.length = 0;
   desiredStateWrites.length = 0;
 });
 afterEach(() => jest.useRealTimers());
+
+function expectProviderFirstStop(opts: {
+  stopKeepsInstance: boolean;
+  instanceId?: string;
+  error?: string;
+}) {
+  expect(providerStops()).toBe(1);
+  // the one instance the accepted create made: stopped, or gone
+  expect(remaining()).toEqual(
+    opts.stopKeepsInstance
+      ? [{ id: opts.instanceId ?? "box-instance", status: "stopped" }]
+      : [],
+  );
+  expect(vmRow).toMatchObject({
+    state: "stopped",
+    desired_state: "stopped",
+    billing_state: "stopped",
+    error: opts.error ?? giveUpError,
+  });
+  expect(vmRow.metadata.provision_failures).toBeUndefined();
+  expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([
+    { deleted: !opts.stopKeepsInstance, terminal_reason: "provision_failed" },
+  ]);
+  // the provider first; only then the stopped state, billing, terminal
+  const stop = log.indexOf("provider:stop");
+  expect(stop).toBeLessThan(log.indexOf("vm:stopped"));
+  expect(stop).toBeLessThan(log.lastIndexOf("billing:stopped"));
+  expect(stop).toBeLessThan(log.indexOf("instance:terminal"));
+  expect(log.lastIndexOf("billing:running")).toBeLessThan(stop);
+  expect(events.map((e) => e.action)).toContain("provision_failed");
+}
 
 // Each provider's stop: GCP keeps the stopped instance, Nebius deletes it.
 describe.each([
   ["gcp", "a stop keeps the instance", true],
   ["nebius", "a stop deletes the instance", false],
 ] as const)("%s (%s)", (provider, _label, stopKeepsInstance) => {
-  function expectStoppedOnce() {
-    expect(createCalls).toBeGreaterThanOrEqual(1);
-    expect(providerStops()).toBe(1);
-    // the one instance the accepted create made: stopped, or gone
-    if (stopKeepsInstance) {
-      expect(instances).toEqual([{ id: "box-instance", status: "stopped" }]);
-    } else {
-      expect(instances).toEqual([]);
-    }
-    expect(vmRow).toMatchObject({
-      state: "stopped",
-      desired_state: "stopped",
-      billing_state: "stopped",
-      error: giveUpError,
-    });
-    expect(vmRow.metadata.provision_failures).toBeUndefined();
-    const terminal = instanceUpdates.filter((u) => u.terminal_reason);
-    expect(terminal).toEqual([
-      { deleted: !stopKeepsInstance, terminal_reason: "provision_failed" },
-    ]);
-    // the provider first; only then the stopped state, billing, terminal
-    const stop = log.indexOf("provider:stop");
-    expect(stop).toBeLessThan(log.indexOf("vm:stopped"));
-    expect(stop).toBeLessThan(log.lastIndexOf("billing:stopped"));
-    expect(stop).toBeLessThan(log.indexOf("instance:terminal"));
-    expect(log.lastIndexOf("billing:running")).toBeLessThan(stop);
-    expect(events.map((e) => e.action)).toContain("provision_failed");
-  }
+  const expectStoppedOnce = () =>
+    expectProviderFirstStop({ stopKeepsInstance });
 
   it("an accepted create whose readiness keeps failing on later reconciles is stopped at the provider", async () => {
     vmRow = vm(provider);
@@ -295,6 +390,7 @@ describe.each([
     }
     expect(createCalls).toBe(1);
     expectStoppedOnce();
+    expect(alerts).toEqual([]);
   });
 
   it("two failed creates, then an accepted create whose readiness fails: the instance is stopped", async () => {
@@ -319,7 +415,7 @@ describe.each([
     providerStopError = new Error(STOP_ERROR);
     await expect(work("reconcile", spaced(2))).rejects.toThrow(STOP_ERROR);
     expect(providerStops()).toBe(1);
-    expect(instances).toEqual([{ id: "box-instance", status: "running" }]);
+    expect(remaining()).toEqual([{ id: "box-instance", status: "running" }]);
     // not meant to run any more, but not stopped and still billed running
     expect(vmRow.desired_state).toBe("stopped");
     expect(vmRow.state).not.toBe("stopped");
@@ -361,47 +457,232 @@ describe.each([
   });
 });
 
+describe("an instance created with the wrong public address", () => {
+  it("GCP: the mismatch and the drift that follows count; the unbilled instance is stopped", async () => {
+    vmRow = vm("gcp");
+    createdIp = "5.6.7.8";
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "unexpected public IP",
+    );
+    expect(vmRow.metadata.provision_failures.count).toBe(1);
+    await expect(work("reconcile", spaced(1))).rejects.toThrow("drifted");
+    expect(vmRow.metadata.provision_failures.count).toBe(2);
+    await work("reconcile", spaced(2));
+    await work("reconcile", spaced(3));
+    expect(createCalls).toBe(1);
+    // never billed running; stopped (its disk billed) once stopped
+    expect(log).not.toContain("billing:running");
+    expectProviderFirstStop({
+      stopKeepsInstance: true,
+      error: `could not start after ${PROVISION_FAILURE_LIMIT} attempts: Error: running VM public IP drifted from reserved address '1.2.3.4' to '5.6.7.8'`,
+    });
+  });
+
+  it("Nebius: the id the provider assigned is kept (not the address), so the instance is reached and stopped", async () => {
+    vmRow = nebiusWithReservedAddress();
+    instanceIds = "assigned";
+    createdIp = "5.6.7.8";
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "unexpected public IP",
+    );
+    expect(vmRow.provider_instance_id).toBe("box-instance-id-1");
+    expect(vmRow.public_ip).toBe("1.2.3.4");
+    await expect(work("reconcile", spaced(1))).rejects.toThrow("drifted");
+    await work("reconcile", spaced(2));
+    await work("reconcile", spaced(3));
+    expect(createCalls).toBe(1);
+    expect(log).not.toContain("billing:running");
+    expectProviderFirstStop({
+      stopKeepsInstance: false,
+      error: `could not start after ${PROVISION_FAILURE_LIMIT} attempts: Error: running VM public IP drifted from reserved address '1.2.3.4' to '5.6.7.8'`,
+    });
+  });
+
+  it("Nebius: a create that does not report the instance id is retried, not counted", async () => {
+    vmRow = nebiusWithReservedAddress();
+    instanceIds = "unreported";
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "has not reported its instance id",
+    );
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(vmRow.desired_state).toBe("running");
+    expect(log).not.toContain("billing:running");
+  });
+});
+
+describe("a session that was ready", () => {
+  it("is never stopped when its readiness fails: it stays running and billed, with one alert", async () => {
+    vmRow = vm("gcp", {
+      state: "ready",
+      ready_at: new Date(T0 - 3_600_000),
+      public_ip: "1.2.3.4",
+      billing_state: "running",
+      metadata: {
+        provider_generation_provisioning: false,
+        runtime: { private_ip: "10.0.0.1" },
+      },
+    });
+    // its private address changed, so reconcile checks its readiness again
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "running",
+        ip: "1.2.3.4",
+        privateIp: "10.0.0.2",
+      },
+    ];
+    for (let i = 0; i < PROVISION_FAILURE_LIMIT; i += 1) {
+      await expect(work("reconcile", spaced(i))).rejects.toThrow(
+        READINESS_ERROR,
+      );
+    }
+    expect(vmRow.desired_state).toBe("running");
+    expect(vmRow.billing_state).toBe("running");
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(providerStops()).toBe(0);
+    expect(log).not.toContain("billing:stopped");
+    expect(remaining()).toEqual([{ id: "box-instance", status: "running" }]);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].subject).toContain(vmRow.id);
+  });
+
+  it("(control) a replacement generation that never becomes ready is stopped", async () => {
+    // a VM that was ready, whose instance is gone (e.g. a Nebius stop): the
+    // next provision brings up a new generation
+    vmRow = vm("nebius", {
+      state: "starting",
+      ready_at: new Date(T0 - 3_600_000),
+      metadata: { provider_generation_provisioning: false },
+    });
+    await expect(work("provision", spaced(0))).rejects.toThrow(READINESS_ERROR);
+    expect(vmRow.instance_generation).toBe(2);
+    await expect(work("reconcile", spaced(1))).rejects.toThrow(READINESS_ERROR);
+    await work("reconcile", spaced(2));
+    expectProviderFirstStop({ stopKeepsInstance: false });
+    expect(alerts).toEqual([]);
+  });
+});
+
+describe("an owner's newer intent wins over the give-up", () => {
+  // Three failed creates: no instance, so the give-up only writes rows.
+  async function failThreeCreates() {
+    vmRow = vm("gcp");
+    createFailures = PROVISION_FAILURE_LIMIT;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    desiredStateWrites.length = 0;
+    await work("reconcile", spaced(2));
+  }
+  function expectNothingTerminal() {
+    expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([]);
+    expect(events.map((e) => e.action)).not.toContain("provision_failed");
+    expect(log).not.toContain("billing:stopped");
+  }
+  function expectDeleted() {
+    expect(deletedProviderVms).toEqual([vmRow.id]);
+    expect(vmRow).toMatchObject({ desired_state: "deleted", state: "deleted" });
+    expect(desiredStateWrites.slice(-1)).toEqual(["deleted"]);
+    expectNothingTerminal();
+  }
+  function expectLeftToRun() {
+    expect(vmRow).toMatchObject({
+      desired_state: "running",
+      state: "starting",
+      error: null,
+    });
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(providerStops()).toBe(0);
+    expect(deletedProviderVms).toEqual([]);
+    expectNothingTerminal();
+  }
+
+  it("a delete before the stop request", async () => {
+    onProvisionFailureCount = (count) => {
+      if (count === PROVISION_FAILURE_LIMIT) ownerDeletes();
+    };
+    await failThreeCreates();
+    expect(desiredStateWrites).not.toContain("stopped");
+    expectDeleted();
+  });
+
+  it("a new start before the stop request", async () => {
+    onProvisionFailureCount = (count) => {
+      if (count === PROVISION_FAILURE_LIMIT) ownerStartsAgain();
+    };
+    await failThreeCreates();
+    expect(desiredStateWrites).not.toContain("stopped");
+    expectLeftToRun();
+  });
+
+  it("a delete during the inspection", async () => {
+    onGiveUpInspect = ownerDeletes;
+    await failThreeCreates();
+    expect(log).toContain("give-up:inspect");
+    expectDeleted();
+  });
+
+  it("a new start during the inspection", async () => {
+    onGiveUpInspect = ownerStartsAgain;
+    await failThreeCreates();
+    expect(log).toContain("give-up:inspect");
+    expectLeftToRun();
+  });
+
+  it("a delete right after the re-check", async () => {
+    onGiveUpRecheck = ownerDeletes;
+    await failThreeCreates();
+    expectDeleted();
+  });
+
+  it("a new start right after the re-check", async () => {
+    onGiveUpRecheck = ownerStartsAgain;
+    await failThreeCreates();
+    expectLeftToRun();
+  });
+
+  it("a new start during the inspection of a created instance: it is not stopped", async () => {
+    vmRow = vm("gcp");
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    onGiveUpInspect = ownerStartsAgain;
+    await work("reconcile", spaced(2));
+    expect(providerStops()).toBe(0);
+    expect(remaining()).toEqual([{ id: "box-instance", status: "running" }]);
+    expect(vmRow).toMatchObject({ desired_state: "running" });
+    expectNothingTerminal();
+  });
+
+  it("a new start during the provider stop: the stop completes, then the start is queued, with nothing terminal", async () => {
+    vmRow = vm("gcp");
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    onProviderStop = ownerStartsAgain;
+    await work("reconcile", spaced(2));
+    expect(providerStops()).toBe(1);
+    expect(vmRow).toMatchObject({ desired_state: "running" });
+    expect(log).toContain("enqueue:start");
+    expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([]);
+    expect(events.map((e) => e.action)).not.toContain("provision_failed");
+  });
+});
+
 describe("giving up", () => {
   it("stops the instance when the provider cannot be inspected", async () => {
     vmRow = vm("gcp");
     await expect(work("provision", spaced(0))).rejects.toThrow();
     await expect(work("reconcile", spaced(1))).rejects.toThrow();
-    // the third failure is counted through a provision whose inspection works;
-    // the inspection before the stop then fails
-    onProvisionFailureCount = (count) => {
-      if (count === PROVISION_FAILURE_LIMIT) {
-        inspectError = new Error("provider API unavailable");
-      }
+    onGiveUpInspect = () => {
+      inspectError = new Error("provider API unavailable");
     };
     await work("reconcile", spaced(2));
     expect(providerStops()).toBe(1);
-    expect(instances).toEqual([{ id: "box-instance", status: "stopped" }]);
+    expect(remaining()).toEqual([{ id: "box-instance", status: "stopped" }]);
     expect(vmRow).toMatchObject({
       state: "stopped",
       desired_state: "stopped",
       billing_state: "stopped",
     });
-  });
-
-  it("a newer delete wins over the stop", async () => {
-    vmRow = vm("gcp");
-    await expect(work("provision", spaced(0))).rejects.toThrow();
-    await expect(work("reconcile", spaced(1))).rejects.toThrow();
-    // the owner deletes the VM while its last attempt fails
-    onProvisionFailureCount = (count) => {
-      if (count === PROVISION_FAILURE_LIMIT) {
-        vmRow = { ...vmRow, desired_state: "deleted" };
-      }
-    };
-    await work("reconcile", spaced(2));
-    expect(deletedProviderVms).toEqual([vmRow.id]);
-    expect(instances).toEqual([]);
-    expect(vmRow).toMatchObject({ state: "deleted", desired_state: "deleted" });
-    expect(desiredStateWrites).not.toContain("stopped");
-    expect(providerStops()).toBe(1); // remove() stops before it deletes
-    expect(instanceUpdates).not.toContainEqual(
-      expect.objectContaining({ terminal_reason: "provision_failed" }),
-    );
   });
 
   it("a replay of the same start work does not reset the count", async () => {

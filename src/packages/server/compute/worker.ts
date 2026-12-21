@@ -44,7 +44,7 @@ import {
   updateComputeInstance,
   updateComputeVmProviderObservation,
   setComputeVmProvisionFailures,
-  requestComputeVmStopAfterProvisionFailures,
+  updateComputeVmIf,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
@@ -97,6 +97,7 @@ import {
   nebiusComputeInstanceReplacementReason,
   nebiusComputeSpotPriceStopCap,
   probeProviderComputeSpot,
+  providerInstanceIdIsProvisional,
   releaseProviderComputePublicAddress,
   replaceProviderComputeInstance,
   resizeProviderComputeVolume,
@@ -2202,12 +2203,17 @@ async function reconcileVmSshAccess(vm: ComputeVmRow): Promise<void> {
 }
 
 /** A ready VM's metadata: the observed runtime, no generation in progress,
- * and no provision failures (its next failures count from zero). */
+ * no provision failures (its next failures count from zero), and no
+ * readiness-loss alert (a later loss alerts again). */
 export function readyVmMetadata(
   metadata: ComputeVmRow["metadata"] | undefined,
   runtime: ObservedRuntime,
 ) {
-  const { provision_failures: _cleared, ...rest } = metadata ?? {};
+  const {
+    provision_failures: _cleared,
+    readiness_lost_alerted_generation: _alerted,
+    ...rest
+  } = metadata ?? {};
   return {
     ...rest,
     runtime: computeRuntimeMetadata(metadata?.runtime, runtime),
@@ -2351,6 +2357,15 @@ async function provision(
   return await countProvisionFailures(vm, () => provisionOnce(vm, opts));
 }
 
+// The current generation is being brought up: the VM never became ready, or
+// a new generation (a replacement instance) is being provisioned. A session
+// that was ready and then lost its readiness is not.
+export function bringingUpCurrentGeneration(
+  vm: Pick<ComputeVmRow, "ready_at" | "metadata">,
+): boolean {
+  return !vm.ready_at || vm.metadata?.provider_generation_provisioning === true;
+}
+
 async function countProvisionFailures<T>(
   vm: ComputeVmRow,
   attempt: () => Promise<T>,
@@ -2366,19 +2381,81 @@ async function countProvisionFailures<T>(
     }
     const current = (await getComputeVmById(vm.id)) ?? vm;
     if (current.desired_state !== "running") throw err;
+    if (!bringingUpCurrentGeneration(current)) {
+      // never stopped automatically: the session (and its billing) stays
+      await alertReadinessLost(current, err);
+      throw err;
+    }
     const decision = provisionFailureDecision(
       current.metadata?.provision_failures,
       Date.now(),
     );
+    const countedAt = new Date().toISOString();
     if (decision.counted) {
       await setComputeVmProvisionFailures(vm.id, {
         count: decision.count,
-        last_at: new Date().toISOString(),
+        last_at: countedAt,
         last_error: `${err}`.slice(0, 1000),
       });
     }
     if (!decision.giveUp) throw err;
-    return await stopAfterProvisionFailures(current, err, decision.count);
+    return await stopAfterProvisionFailures(
+      current,
+      err,
+      decision.count,
+      countedAt,
+    );
+  }
+}
+
+// Once per generation, until the VM is ready again (readyVmMetadata).
+async function alertReadinessLost(vm: ComputeVmRow, err: unknown) {
+  const { applied } = await updateComputeVmIf(
+    vm.id,
+    (row) =>
+      row.instance_generation === vm.instance_generation &&
+      row.metadata?.readiness_lost_alerted_generation !==
+        row.instance_generation,
+    (row) => ({
+      metadata: {
+        ...(row.metadata ?? {}),
+        readiness_lost_alerted_generation: row.instance_generation,
+      },
+    }),
+  );
+  if (!applied) return;
+  logger.warn("managed compute VM that was ready lost its readiness", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    err: `${err}`.slice(0, 300),
+  });
+  void adminAlert({
+    subject: `Managed compute VM lost readiness: ${vm.id}`,
+    body: `VM ${vm.id} (${vm.provider}, generation ${vm.instance_generation}) was ready, and its readiness check now fails. It is left running and billed; it is not stopped automatically. Last error: ${`${err}`.slice(0, 1000)}`,
+    dedupMinutes: 24 * 60,
+    dedupBySubject: true,
+  });
+}
+
+// Marks the stop after provision failures that is under way, until its
+// terminal writes: kept if the provider stop fails, so reconcile finishes it.
+function giveUpStillCurrent(generation: number) {
+  return (row: ComputeVmRow) =>
+    row.desired_state === "stopped" &&
+    row.instance_generation === generation &&
+    row.metadata?.provision_failures?.stop_requested === true;
+}
+
+function withoutProvisionFailures(metadata: ComputeVmRow["metadata"]) {
+  const { provision_failures: _cleared, ...rest } = metadata ?? {};
+  return rest;
+}
+
+// A newer owner intent replaced this give-up: a delete goes through remove;
+// a new start (or a stop) is left to the work it queued.
+async function followNewerIntent(vm: ComputeVmRow | undefined) {
+  if (vm?.desired_state === "deleted" && !vm.deleted_at) {
+    return await remove(vm);
   }
 }
 
@@ -2386,6 +2463,7 @@ async function stopAfterProvisionFailures(
   vm: ComputeVmRow,
   err: unknown,
   attempts: number,
+  countedAt: string,
 ) {
   const error = provisionFailedError(attempts, err);
   logger.warn("managed compute VM could not be provisioned; stopping it", {
@@ -2394,17 +2472,32 @@ async function stopAfterProvisionFailures(
     attempts,
     err: `${err}`.slice(0, 300),
   });
-  // The intent first, and nothing terminal yet: desired "stopped" with the
-  // reason shown, in one write that leaves a newer delete alone. If the
-  // provider stop below fails, the VM is not left meant to run: reconcile
-  // finishes this stop (finishStopAfterProvisionFailures).
-  const stopping = await requestComputeVmStopAfterProvisionFailures(
+  // The intent first, and nothing terminal yet, and only if this give-up is
+  // still current: the VM is still meant to run, on this generation, with
+  // the failure just counted (a new start resets the count; a delete changes
+  // the desired state). Desired "stopped" with the reason shown, and the
+  // mark that the stop is under way.
+  const { vm: stopping, applied } = await updateComputeVmIf(
     vm.id,
-    error,
+    (row) =>
+      row.desired_state === "running" &&
+      row.instance_generation === vm.instance_generation &&
+      row.metadata?.provision_failures?.last_at === countedAt,
+    (row) => ({
+      desired_state: "stopped",
+      state: "stopping",
+      error,
+      metadata: {
+        ...(row.metadata ?? {}),
+        provision_failures: {
+          ...(row.metadata?.provision_failures ?? {}),
+          stop_requested: true,
+        },
+      },
+    }),
   );
-  if (!stopping) return;
-  if (stopping.desired_state === "deleted") return await remove(stopping);
-  await finishStopAfterProvisionFailures(stopping, error, attempts, vm.state);
+  if (!applied) return await followNewerIntent(stopping);
+  await finishStopAfterProvisionFailures(stopping!, error, attempts, vm.state);
 }
 
 // The provider comes first. A failure after the create was accepted (the
@@ -2415,12 +2508,15 @@ async function stopAfterProvisionFailures(
 // and deleted only if no instance remains (the provider's stop deletes it).
 // A provider stop that throws propagates with nothing terminal written and
 // billing unchanged.
+// The terminal writes are fenced on this give-up's mark: an owner's delete
+// or new start meanwhile (e.g. during the inspection) is followed instead.
 async function finishStopAfterProvisionFailures(
   vm: ComputeVmRow,
   error: string,
   attempts: number,
   oldState: ComputeVmRow["state"] = vm.state,
 ) {
+  const stillCurrent = giveUpStillCurrent(vm.instance_generation);
   let instanceMayExist = true;
   try {
     instanceMayExist =
@@ -2432,20 +2528,44 @@ async function finishStopAfterProvisionFailures(
       err: `${err}`.slice(0, 300),
     });
   }
+  const current = await getComputeVmById(vm.id);
+  if (!current || !stillCurrent(current)) {
+    return await followNewerIntent(current);
+  }
+  let stopped: ComputeVmRow;
   if (instanceMayExist) {
-    await stopCurrentVm(vm, error);
-    await updateComputeInstance(vm, {
+    // (stopCurrentVm itself follows an intent that changes during the stop)
+    await stopCurrentVm(current, error);
+    const claim = await updateComputeVmIf(vm.id, stillCurrent, (row) => ({
+      metadata: withoutProvisionFailures(row.metadata),
+    }));
+    if (!claim.applied) return;
+    stopped = claim.vm!;
+    await updateComputeInstance(stopped, {
       deleted: !getManagedComputeProviderCapabilities(vm.provider)
         .stopKeepsInstance,
       terminal_reason: "provision_failed",
     });
   } else {
     // no instance (e.g. every create failed): nothing to stop at the provider
-    await stopWithError(vm, error, "provision_failed");
+    const claim = await updateComputeVmIf(vm.id, stillCurrent, (row) => ({
+      state: "stopped",
+      stopped_at: row.stopped_at ?? new Date(),
+      error,
+      metadata: withoutProvisionFailures(row.metadata),
+    }));
+    if (!claim.applied) return await followNewerIntent(claim.vm);
+    stopped = claim.vm!;
+    await updateComputeInstance(stopped, {
+      deleted: true,
+      terminal_reason: "provision_failed",
+    });
+    if (!hasCourseVmFunding(stopped)) {
+      await reconcileVmBilling(stopped, "stopped");
+    }
   }
-  await setComputeVmProvisionFailures(vm.id, null);
   await appendComputeEvent({
-    vm,
+    vm: stopped,
     actor_kind: "worker",
     action: "provision_failed",
     idempotency_key: `provision-failed:${vm.id}:${vm.instance_generation}:${Date.now()}`,
@@ -2534,6 +2654,27 @@ async function provisionOnce(
   const latest = await getComputeVmById(provisioning.id);
   if (!latest) return;
   provisioning = latest;
+  // The provider accepted the create: its instance id goes on the VM before
+  // anything below can fail (the address check included; the address itself
+  // is not adopted here), so that reconcile and a stop reach this instance.
+  // A provisional id (the name, before the provider assigns one) is never
+  // inspected or stopped at the provider. Without a confirmed id, whether an
+  // instance exists is unknown: retry, and the next create finds it by name.
+  if (
+    runtime.instance_id &&
+    runtime.instance_id !== provisioning.provider_instance_id
+  ) {
+    provisioning = (await updateComputeVm(provisioning.id, {
+      provider_instance_id: runtime.instance_id,
+    }))!;
+  }
+  if (providerInstanceIdIsProvisional(provisioning)) {
+    throw new RetryableComputeWorkError(
+      "the provider accepted the VM but has not reported its instance id",
+      new Date(Date.now() + 5_000),
+      "provisioning",
+    );
+  }
   await updateComputeInstance(provisioning, {
     provider_instance_id:
       runtime.instance_id ?? provisioning.provider_instance_id,
@@ -3339,7 +3480,7 @@ async function reconcile(vm: ComputeVmRow) {
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
     const failures = vm.metadata?.provision_failures;
-    if (Number(failures?.count) >= PROVISION_FAILURE_LIMIT) {
+    if (failures?.stop_requested === true) {
       // a stop after provision failures whose provider stop failed: finish
       // it, with its reason (the failed work replaced the VM's error)
       return await finishStopAfterProvisionFailures(
@@ -3395,38 +3536,41 @@ async function reconcile(vm: ComputeVmRow) {
     return;
   }
   if (observed.status === "running") {
-    if (
-      vm.public_ip &&
-      observed.instance?.public_ip &&
-      observed.instance.public_ip !== vm.public_ip
-    ) {
-      throw new Error(
-        `running VM public IP drifted from reserved address '${vm.public_ip}' to '${observed.instance.public_ip}'`,
-      );
-    }
-    if (
-      vm.desired_pricing_model === "spot" &&
-      vm.effective_pricing_model === "on_demand" &&
-      !spotStandardHoldIsActive(spotState(vm))
-    ) {
-      await enqueueComputeWork({
-        resource_id: vm.id,
-        action: "probe_spot",
-        idempotency_key: `probe-spot:${vm.id}:${Date.now()}`,
-      });
-    }
     const runtimeMetadata = vm.metadata?.runtime ?? {};
-    if (
+    const needsReady =
       vm.state !== "ready" ||
       observed.instance?.public_ip !== vm.public_ip ||
-      runtimeIdentityChanged(runtimeMetadata, observed.instance ?? {})
-    ) {
-      // a running instance that never becomes ready counts as a failed
-      // provision: it is stopped after the limit, not run (and billed) forever
-      await countProvisionFailures(vm, () =>
-        markReady(vm, observed.instance ?? {}),
-      );
-    } else {
+      runtimeIdentityChanged(runtimeMetadata, observed.instance ?? {});
+    // While the current generation is being brought up, an address drift or
+    // a failed readiness check counts like a failed provision: the instance
+    // is stopped after the limit, not run (often unbilled) forever. For a
+    // session that was ready, either one alerts and never stops it.
+    const checked = await countProvisionFailures(vm, async () => {
+      if (
+        vm.public_ip &&
+        observed.instance?.public_ip &&
+        observed.instance.public_ip !== vm.public_ip
+      ) {
+        throw new Error(
+          `running VM public IP drifted from reserved address '${vm.public_ip}' to '${observed.instance.public_ip}'`,
+        );
+      }
+      if (
+        vm.desired_pricing_model === "spot" &&
+        vm.effective_pricing_model === "on_demand" &&
+        !spotStandardHoldIsActive(spotState(vm))
+      ) {
+        await enqueueComputeWork({
+          resource_id: vm.id,
+          action: "probe_spot",
+          idempotency_key: `probe-spot:${vm.id}:${Date.now()}`,
+        });
+      }
+      if (needsReady) await markReady(vm, observed.instance ?? {});
+      return true;
+    });
+    if (checked !== true) return; // stopped after provision failures
+    if (!needsReady) {
       if (vm.dns_state !== "ready") vm = await ensureVmDns(vm);
       const projectAccess = await listComputeVmProjectAccess({
         vm_id: vm.id,

@@ -468,30 +468,6 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-/** After a VM's last allowed provision failure: in one write, a VM still
- * meant to run becomes desired "stopped" (state "stopping") with the reason
- * shown. A newer intent, a delete or a stop, is left as it is; the caller
- * reads it from the returned row. */
-export async function requestComputeVmStopAfterProvisionFailures(
-  id: string,
-  error: string,
-): Promise<ComputeVmRow | undefined> {
-  const lease = computeWorkLeaseSql(3);
-  const { rows } = await pool().query<ComputeVmRow>(
-    `${lease.cte} UPDATE compute_vms
-        SET desired_state=CASE WHEN desired_state='running'
-                THEN 'stopped' ELSE desired_state END,
-            state=CASE WHEN desired_state='running'
-                THEN 'stopping' ELSE state END,
-            error=CASE WHEN desired_state='running' THEN $2 ELSE error END,
-            updated_at=NOW()
-      WHERE id=$1${lease.clause}
-      RETURNING *`,
-    [id, error, ...lease.values],
-  );
-  return requireFencedResourceUpdate(rows[0]);
-}
-
 /** Record (or with null, clear) a VM's consecutive provision failures. */
 export async function setComputeVmProvisionFailures(
   id: string,
@@ -513,57 +489,103 @@ export async function setComputeVmProvisionFailures(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-export async function updateComputeVm(
+const UPDATABLE_COMPUTE_VM_COLUMNS = new Set([
+  "state",
+  "desired_state",
+  "effective_pricing_model",
+  "funding_mode",
+  "machine_type",
+  "boot_disk_gb",
+  "cpu",
+  "ram_gb",
+  "gpu_type",
+  "gpu_count",
+  "provider_spec",
+  "os_license_hourly_price",
+  "spot_hourly_price",
+  "on_demand_hourly_price",
+  "provider_instance_id",
+  "instance_generation",
+  "public_address_id",
+  "public_address_state",
+  "public_address_updated_at",
+  "public_ip",
+  "dns_record_id",
+  "dns_state",
+  "dns_updated_at",
+  "dns_error",
+  "observed_bootstrap_revision",
+  "ready_at",
+  "stopped_at",
+  "deleted_at",
+  "error",
+  "metadata",
+  "spot_recovery_state",
+  "expires_at",
+  "billing_state",
+  "billing_updated_at",
+]);
+
+async function updateComputeVmWith(
+  db: Pick<ReturnType<typeof pool>, "query">,
   id: string,
   updates: Partial<ComputeVmRow>,
-) {
-  const allowed = new Set([
-    "state",
-    "desired_state",
-    "effective_pricing_model",
-    "funding_mode",
-    "machine_type",
-    "boot_disk_gb",
-    "cpu",
-    "ram_gb",
-    "gpu_type",
-    "gpu_count",
-    "provider_spec",
-    "os_license_hourly_price",
-    "spot_hourly_price",
-    "on_demand_hourly_price",
-    "provider_instance_id",
-    "instance_generation",
-    "public_address_id",
-    "public_address_state",
-    "public_address_updated_at",
-    "public_ip",
-    "dns_record_id",
-    "dns_state",
-    "dns_updated_at",
-    "dns_error",
-    "observed_bootstrap_revision",
-    "ready_at",
-    "stopped_at",
-    "deleted_at",
-    "error",
-    "metadata",
-    "spot_recovery_state",
-    "expires_at",
-    "billing_state",
-    "billing_updated_at",
-  ]);
-  const entries = Object.entries(updates).filter(([key]) => allowed.has(key));
-  if (!entries.length) return await getComputeVmById(id);
+): Promise<ComputeVmRow | undefined> {
+  const entries = Object.entries(updates).filter(([key]) =>
+    UPDATABLE_COMPUTE_VM_COLUMNS.has(key),
+  );
   const values = entries.map(([, value]) => value);
   const assignments = entries.map(([key], index) => `${key}=$${index + 2}`);
   const lease = computeWorkLeaseSql(values.length + 2);
-  const { rows } = await pool().query<ComputeVmRow>(
-    `${lease.cte} UPDATE compute_vms SET ${assignments.join(", ")}, updated_at=NOW()
+  const { rows } = await db.query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms SET ${[...assignments, "updated_at=NOW()"].join(", ")}
      WHERE id=$1${lease.clause} RETURNING *`,
     [id, ...values, ...lease.values],
   );
   return requireFencedResourceUpdate(rows[0]);
+}
+
+export async function updateComputeVm(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+) {
+  if (
+    !Object.keys(updates).some((key) => UPDATABLE_COMPUTE_VM_COLUMNS.has(key))
+  )
+    return await getComputeVmById(id);
+  return await updateComputeVmWith(pool(), id, updates);
+}
+
+/** updateComputeVm, applied only if `applies` holds for the row as it is
+ * now: the row is locked while `applies` and `updates` read it, so a
+ * concurrent intent (e.g. an owner's delete or start) is never overwritten.
+ * Returns the row as written, or as found when it did not apply. */
+export async function updateComputeVmIf(
+  id: string,
+  applies: (vm: ComputeVmRow) => boolean,
+  updates: (vm: ComputeVmRow) => Partial<ComputeVmRow>,
+): Promise<{ vm: ComputeVmRow | undefined; applied: boolean }> {
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 FOR UPDATE",
+      [id],
+    );
+    const current = rows[0];
+    if (!current || !applies(current)) {
+      await client.query("COMMIT");
+      return { vm: current, applied: false };
+    }
+    const vm = await updateComputeVmWith(client, id, updates(current));
+    await client.query("COMMIT");
+    return { vm, applied: true };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function addComputeVmSshPublicKey({
