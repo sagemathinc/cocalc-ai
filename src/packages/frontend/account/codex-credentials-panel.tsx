@@ -223,11 +223,28 @@ function MembershipUsageMeters({
   paymentSource?: CodexPaymentSourceInfo;
 }) {
   const status = paymentSource?.siteFundedCodex?.status?.account;
-  if (!status) {
+  if (paymentSource?.siteFundedCodex?.enabled === false) {
+    // the site does not fund AI: no membership includes any
     return (
       <Text type="secondary">
-        CoCalc Membership usage is not available for this account.
+        No membership includes AI usage on this site. AI in CoCalc uses your own
+        subscription or API key: connect a ChatGPT plan or OpenAI API key above.
       </Text>
+    );
+  }
+  if (paymentSource?.siteAiUsageLimitPositive === false) {
+    // the membership includes no AI usage
+    return (
+      <Text type="secondary">
+        AI usage is not included with your membership. Connect your own ChatGPT
+        plan or OpenAI API key above.
+      </Text>
+    );
+  }
+  if (!status) {
+    // no data: the service is off, or its status could not be read
+    return (
+      <Text type="secondary">CoCalc Membership usage is unavailable.</Text>
     );
   }
   const windows = [

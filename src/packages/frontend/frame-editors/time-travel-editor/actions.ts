@@ -47,6 +47,7 @@ import { SNAPSHOTS } from "@cocalc/util/consts/snapshots";
 import { toArchiveRelativePath } from "./archive-path";
 import type { PurgeHistoryResult } from "@cocalc/conat/hub/api/sync";
 import { purgeHistoryMessage } from "./purge-message";
+import { getSyncDocFromEditorActions } from "./save-version-as";
 type PatchId = string;
 interface GitCommitEntry {
   hash: string;
@@ -986,10 +987,3 @@ export class TimeTravelActions extends CodeEditorActions<TimeTravelState> {
 }
 
 export { TimeTravelActions as Actions };
-
-function getSyncDocFromEditorActions(actions) {
-  if (actions.path.endsWith(".course")) {
-    return actions.course_actions.syncdb;
-  }
-  return actions._syncstring;
-}

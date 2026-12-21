@@ -81,6 +81,11 @@ export type CodexAttentionContext = {
 };
 
 export type CodexAttentionHandler = {
+  /**
+   * Unused: agent questions never block a turn; every question goes through
+   * createAsyncQuestion and is answered at once with QUESTION_POSTED_NOTICE.
+   * Kept only for records stored by older runtimes; do not add callers.
+   */
   requestSyncQuestion: (opts: {
     requestId: string;
     itemId: string;

@@ -269,7 +269,7 @@ describe("AgentMessageStatus", () => {
     },
   );
 
-  it("renders an interrupt button when a handler is provided", () => {
+  it("renders an interrupt button that confirms before interrupting", async () => {
     const onInterrupt = jest.fn();
     render(
       React.createElement(AgentMessageStatus, {
@@ -284,11 +284,16 @@ describe("AgentMessageStatus", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Interrupt" }));
+    expect(onInterrupt).not.toHaveBeenCalled();
+    expect(await screen.findByText("Interrupt the agent's turn?")).toBeTruthy();
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Interrupt" }).at(-1)!,
+    );
 
     expect(onInterrupt).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps post-turn retained work visible and stoppable", () => {
+  it("keeps post-turn retained work visible and stoppable", async () => {
     const onInterrupt = jest.fn();
     render(
       React.createElement(AgentMessageStatus, {
@@ -309,6 +314,13 @@ describe("AgentMessageStatus", () => {
     expect(screen.getByText(/background command/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Stop all" }));
+    expect(onInterrupt).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("Stop this turn and all of its background work?"),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Stop all" }).at(-1)!,
+    );
     expect(onInterrupt).toHaveBeenCalledTimes(1);
   });
 

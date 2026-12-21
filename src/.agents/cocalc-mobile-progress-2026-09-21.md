@@ -1,5 +1,7 @@
 # CoCalc mobile implementation progress
 
+Update 2026-12-21: live voice was removed from CoCalc (not on the roadmap); the live voice parts of this plan are historical.
+
 Date: 2026-09-21
 Branch: `feature/cocalc-mobile`
 PR: [#671](https://github.com/sagemathinc/cocalc-ai/pull/671)

@@ -102,7 +102,7 @@ React Native development build and `EXPO_PUBLIC_MOBILE_PREVIEW=1`; a production
 bundle cannot activate it through a URL. Browser management and settings are
 intentionally unavailable for these sample agents. The preview currently covers
 idle/running conversations, earlier messages, search, pinning, dictation drafts,
-resume, and read-aloud controls; it does not simulate approvals, live voice,
+resume, and read-aloud controls; it does not simulate approvals,
 attachments, or server failures.
 
 Install the **mobile-dev-inc Maestro CLI** from
@@ -149,7 +149,7 @@ Finishing transcribes into the current draft; review/edit it and press Send.
 Recording is limited to 90 seconds (or the site's lower limit). Each completed
 agent message has **Read aloud**; **Stop read-aloud** stops playback and pending
 speech work. Both modes use the site's existing speech capabilities, billing,
-and account limits. No live voice session is started.
+and account limits.
 
 Switching away stops microphone/playback and cancels unfinished transcription.
 The text draft persists, and returning reconnects to the conversation without
@@ -171,63 +171,6 @@ check microphone permission, dictate a short task, review/send it, switch away
 while it runs, return, and try Read aloud/Stop. Also check headset routing and
 an interrupted recording. The local UI preview simulates transcription/playback;
 it never records or calls the speech provider.
-
-### Local live-voice preview
-
-Start `EXPO_PUBLIC_MOBILE_PREVIEW=1 pnpm exec expo start --dev-client --port 8081`
-for a phone (or `pnpm start:preview` on port 8082 for the simulator). Reload the
-app, return to its welcome screen, and choose **Open local UI preview → Research
-→ Live voice → Start silent simulation**. This explicit preview profile never signs in
-or uses a remote agent, microphone, audio playback, or provider connection.
-It is silent: simulated replies appear in captions.
-
-**Simulate spoken task** feeds transcript and duplicate delegation events through
-the real conversation bridge into the local fixture chat. Its delayed result
-returns through the same bridge to the simulated voice captions. Try mute/unmute,
-ending a call before the result, **Simulate disconnect**, and leaving/returning to
-the app. Accepted preview tasks continue independently of the call. Text drafts
-are preserved while the call panel replaces the composer. The extended
-`pnpm test:visual` flow covers these states in light,
-dark, and enlarged-text configurations.
-
-### Real live voice
-
-The native development build includes `react-native-webrtc`; a rebuild is needed
-for actual audio, but the local simulation works without loading that module.
-The beta gate is `COCALC_LIVE_VOICE_ENABLED=1` on account-home bays. It requires
-the site's OpenAI API key to have GPT-Live access. Paid members default to
-site-funded voice, subject to their 5-hour and 7-day AI allowances; the app
-shows only remaining percentages. Free members do not receive site-funded
-voice, but may explicitly choose their own account or project OpenAI key. An
-administrator can also use the narrower `COCALC_LIVE_VOICE_DEV=1` gate during
-development. The same service powers **Live voice** in a selected Codex thread
-in the browser web app.
-
-Keys stay on the server; audio travels directly between the phone or browser
-and OpenAI. Session admission, heartbeat, and end operations route to the
-account's home bay; ordinary agent work uses the existing project-host chat
-transport. The server reserves two minutes of site-funded usage before creating
-a call. It settles confirmed provider duration when `session.closed` arrives.
-If closure is unconfirmed, the lease and reservation remain open, the server
-retries closure, and operators receive error logs. A lost creation response
-without a provider ID requires operator reconciliation; the user cannot start
-another call while that lease is unresolved. Failed starts are limited per
-account, provider credential, and bay.
-
-CoCalc requests closure after 120 seconds, with a 25-second heartbeat lease
-and five-second server cleanup sweep. Lease records are durable across server
-restarts. These are application cleanup deadlines, not a provider-enforced
-monetary cap;
-staging must verify startup, sideband closure, final usage, network loss, and
-mobile audio routing with a real GPT-Live-enabled key before the beta flag is
-enabled for customers.
-
-Spoken task submissions and agent results live in the existing chat. Incidental
-voice captions are currently transient; full finalized-voice transcript
-reconciliation, configurable paid entitlements, and background/Bluetooth
-qualification remain later work. Ending a call never
-invokes agent interruption. Voice approval is not a substitute for the existing
-approval controls.
 
 ### iOS socket session cookies
 

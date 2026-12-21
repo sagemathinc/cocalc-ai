@@ -72,3 +72,62 @@ test.each([true, false])(
     }
   },
 );
+
+describe("cross-origin headers", () => {
+  function handlerAndRes() {
+    let handler: any;
+    init({
+      get: (_path: string, fn: any) => {
+        handler = fn;
+      },
+    } as any);
+    const headers: Record<string, string> = {};
+    const res: any = {
+      redirect: jest.fn(),
+      type: jest.fn(),
+      set: jest.fn((name: string, value: string) => {
+        headers[name.toLowerCase()] = value;
+      }),
+      send: jest.fn(),
+      sendStatus: jest.fn(),
+      status: jest.fn(() => res),
+      attachment: jest.fn(),
+    };
+    return { handler, res, headers };
+  }
+  const crossOrigin = {
+    "access-control-allow-origin": "*",
+    "cross-origin-resource-policy": "cross-origin",
+  };
+
+  it("are on the 302 to the public R2 URL", async () => {
+    jest.mocked(isPublicBlobAvailable).mockResolvedValue(true);
+    const { handler, res, headers } = handlerAndRes();
+    await handler({ query: { uuid }, path: "/blobs/a.png", headers: {} }, res);
+    expect(res.redirect).toHaveBeenCalled();
+    expect(headers).toMatchObject(crossOrigin);
+  });
+
+  it("are on a blob served from the database, and on a 304", async () => {
+    jest.mocked(isPublicBlobAvailable).mockResolvedValue(false);
+    jest.mocked(readBlobFromDatabase).mockResolvedValue(Buffer.from("x"));
+    const served = handlerAndRes();
+    await served.handler(
+      { query: { uuid }, path: "/blobs/a.png", headers: {} },
+      served.res,
+    );
+    expect(served.res.send).toHaveBeenCalled();
+    expect(served.headers).toMatchObject(crossOrigin);
+    const cached = handlerAndRes();
+    await cached.handler(
+      {
+        query: { uuid },
+        path: "/blobs/a.png",
+        headers: { "if-none-match": uuid },
+      },
+      cached.res,
+    );
+    expect(cached.res.sendStatus).toHaveBeenCalledWith(304);
+    expect(cached.headers).toMatchObject(crossOrigin);
+  });
+});

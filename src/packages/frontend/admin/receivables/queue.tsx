@@ -49,10 +49,12 @@ import {
   FULFILLMENT_LABELS,
   formatDate,
   formatMoney,
+  formatReceivableAmount,
   formatReceivablesError,
   formatShortId,
   humanizeKey,
   IndependentStateAlerts,
+  receivableAmountsByCurrency,
   StateTriplet,
   WORKFLOW_LABELS,
 } from "./shared";
@@ -213,7 +215,7 @@ function DiagnosticSummary({
     {
       label: "Open orders",
       value: metricValue(diagnostics.counts.open_orders),
-      detail: formatMoney(diagnostics.amounts.open_amount ?? "0", "usd"),
+      detail: formatReceivableAmount(diagnostics, "invoice_outstanding"),
       icon: "shopping-cart" as IconName,
     },
     {
@@ -225,7 +227,7 @@ function DiagnosticSummary({
     {
       label: "Overdue",
       value: metricValue(diagnostics.counts.overdue),
-      detail: formatMoney(diagnostics.amounts.overdue_amount ?? "0", "usd"),
+      detail: formatReceivableAmount(diagnostics, "invoice_overdue"),
       icon: "clock" as IconName,
     },
     {
@@ -237,9 +239,9 @@ function DiagnosticSummary({
     {
       label: "Provisioned, not paid",
       value: metricValue(diagnostics.counts.provisioned_not_paid),
-      detail: formatMoney(
-        diagnostics.amounts.fulfilled_unpaid_amount ?? "0",
-        "usd",
+      detail: formatReceivableAmount(
+        diagnostics,
+        "fulfilled_invoice_outstanding",
       ),
       icon: "credit-card" as IconName,
     },
@@ -856,14 +858,17 @@ export function ReceivablesQueue({
                     </ul>
                   </div>
                   <div>
-                    <Text strong>All amounts</Text>
+                    <Text strong>All amounts (per currency, never summed)</Text>
                     <ul>
-                      {Object.entries(diagnostics.amounts).map(
-                        ([key, value]) => (
-                          <li key={key}>
-                            {humanizeKey(key)}: {formatMoney(value, "usd")}
+                      {Object.entries(
+                        receivableAmountsByCurrency(diagnostics),
+                      ).flatMap(([currency, amounts]) =>
+                        Object.entries(amounts).map(([key, value]) => (
+                          <li key={`${currency}:${key}`}>
+                            {humanizeKey(key)} ({currency.toUpperCase()}):{" "}
+                            {formatMoney(value ?? "0", currency)}
                           </li>
-                        ),
+                        )),
                       )}
                     </ul>
                   </div>

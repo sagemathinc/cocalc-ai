@@ -22,7 +22,10 @@ const {
   harnessPrompt,
   harnessSessionGuidance,
 } = require("../../dist/acp/harness-context.js");
-const { harnessQuestionForm } = require("../../dist/acp/harness-questions.js");
+const {
+  harnessQuestionForm,
+  QUESTION_POSTED_NOTICE,
+} = require("../../dist/acp/harness-questions.js");
 const { PassThrough, Writable } = require("node:stream");
 const {
   harnessTransport,
@@ -441,6 +444,24 @@ function askUserQuestionForm() {
     },
   };
 }
+test("a posted question answers every Other field with the notice; other forms decline", () => {
+  assert.deepEqual(harnessQuestionForm(askUserQuestionForm()).posted(), {
+    action: "accept",
+    content: {
+      question_0_custom: QUESTION_POSTED_NOTICE,
+      question_1_custom: QUESTION_POSTED_NOTICE,
+    },
+  });
+  const noOther = askUserQuestionForm();
+  for (const id of ["question_1", "question_1_custom", "question_0_custom"])
+    delete noOther.requestedSchema.properties[id];
+  assert.deepEqual(harnessQuestionForm(noOther).posted(), {
+    action: "decline",
+  });
+  assert.deepEqual(harnessQuestionForm(questionForm()).posted(), {
+    action: "decline",
+  });
+});
 test("Claude's AskUserQuestion becomes question cards with Other, and answers map back", () => {
   const form = harnessQuestionForm(askUserQuestionForm());
   assert.equal(form.sessionId, "native-session");
@@ -1514,75 +1535,48 @@ test("retained harnesses revalidate credential authority before every turn", asy
   assert.equal(stops(), 1);
 });
 
-test("harness adapter binds durable questions to the current account, chat and execution", async (t) => {
+test("harness adapter posts questions without waiting, bound to the current account, chat and execution", async (t) => {
   const asked = [],
-    resolved = [],
     closed = [];
   const attention = {
-    requestSyncQuestion: async (q) => {
+    createAsyncQuestion: async (q) => {
       asked.push(q);
-      return { target: { answers: ["local"] } };
+      return {};
     },
-    serverRequestResolved: async (q) => resolved.push(q),
+    requestSyncQuestion: async () => {
+      throw Error("questions must never wait for an answer");
+    },
     runtimeClosed: async (context) => closed.push(context),
   };
-  const { agent, request } = adapter(t, [], attention);
-  await agent.evaluate({ ...request, prompt: "question" });
+  const { agent, request, events } = adapter(t, [], attention);
+  await agent.evaluate({ ...request, prompt: "question-ask" });
   await agent.evaluate({
     ...request,
-    prompt: "question",
+    prompt: "question-ask",
     session_id: "fixture-session",
   });
   assert.equal(asked.length, 2);
-  assert.equal(resolved.length, 2);
+  assert.deepEqual(
+    asked[0].questions.map(({ id }) => id),
+    ["question_0"],
+  );
+  assert.notEqual(asked[0].itemId, asked[1].itemId);
   assert.equal(asked[0].context.accountId, "account-a");
   assert.equal(asked[0].context.chat.thread_id, "conversation-a");
   assert.equal(asked[0].context.threadId, "fixture-session");
   assert.equal(asked[0].context.chat.harness_session_id, "fixture-session");
   assert.equal(request.chat.harness_session_id, undefined);
   assert.notEqual(asked[0].context.turnId, asked[1].context.turnId);
-  assert.equal(resolved[0].requestId, asked[0].requestId);
   assert.equal(closed[0].turnId, asked[0].context.turnId);
-});
-
-test("invalid question answers never resolve a durable attention request", async (t) => {
-  let resolved = 0;
-  const { agent, request } = adapter(t, [], {
-    requestSyncQuestion: async () => ({
-      target: { answers: ["not-an-option"] },
-    }),
-    serverRequestResolved: async () => resolved++,
-    runtimeClosed: async () => {},
-  });
-  await agent.evaluate({ ...request, prompt: "question" });
-  assert.equal(resolved, 0);
-});
-
-test("interrupting a durable harness question aborts its waiter and closes the execution context", async (t) => {
-  let ready, signal, closed;
-  const entered = new Promise((resolve) => (ready = resolve));
-  const { agent, request } = adapter(t, [], {
-    requestSyncQuestion: async (q) => {
-      signal = q.signal;
-      ready();
-      return new Promise((_resolve, reject) =>
-        q.signal.addEventListener("abort", () => reject(Error("aborted")), {
-          once: true,
-        }),
-      );
-    },
-    runtimeClosed: async (context) => {
-      closed = context;
-    },
-  });
-  const pending = agent
-    .evaluate({ ...request, prompt: "question" })
-    .catch(() => {});
-  await entered;
-  assert.equal(await agent.interruptOutstanding("fixture-session"), true);
-  await pending;
-  assert.equal(signal.aborted, true);
-  assert.equal(closed.chat.thread_id, "conversation-a");
+  // Both turns finished on their own; the agent read the notice.
+  assert.equal(events.filter((event) => event.type === "summary").length, 2);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.event?.type === "message" &&
+        event.event.text.includes("Not answered yet"),
+    ),
+  );
 });
 
 test("agent adapter persists streaming and stop before summary and reuses its session", async (t) => {
@@ -2749,42 +2743,32 @@ test("failed process cleanup can be retried without reusing the disposed client"
   await client.dispose();
   assert.equal(attempts, 2, "successful cleanup remains idempotent");
 });
-test("ACP task questions use the registered handler and exact schema response", async (t) => {
-  let called = 0;
-  const client = await start(t, [], async (questions, signal) => {
-    called++;
-    assert.equal(questions[0].id, "target");
-    assert.equal(signal.aborted, false);
-    return { target: { answers: ["local"] } };
+test("ACP task questions are posted and answered at once, never waiting for the person", async (t) => {
+  const posted = [];
+  const client = await start(t, [], async (questions) => {
+    posted.push(questions.map(({ id }) => id));
   });
   await client.open();
-  const chunks = [];
-  await client.prompt("question", async (e) => {
-    if (e.type === "message") chunks.push(e.text);
+  // Claude Code's AskUserQuestion: the agent reads the notice as the answer.
+  const asked = [];
+  await client.prompt("question-ask", async (e) => {
+    if (e.type === "message") asked.push(e.text);
   });
-  assert.deepEqual(JSON.parse(chunks.join("")), {
+  assert.deepEqual(JSON.parse(asked.join("")), {
     action: "accept",
-    content: { target: "local" },
+    content: { question_0_custom: QUESTION_POSTED_NOTICE },
   });
+  assert.match(QUESTION_POSTED_NOTICE, /Not answered yet/);
+  assert.match(QUESTION_POSTED_NOTICE, /new message/);
+  assert.match(QUESTION_POSTED_NOTICE, /do not assume an answer/i);
+  // A generic form (a tool's input) is declined at once.
+  const generic = [];
+  await client.prompt("question", async (e) => {
+    if (e.type === "message") generic.push(e.text);
+  });
+  assert.deepEqual(JSON.parse(generic.join("")), { action: "decline" });
   await client.prompt("question-wrong-session", async () => {});
-  assert.equal(called, 1);
-});
-test("cancel aborts pending ACP task questions and ignores late answers", async (t) => {
-  let questionSignal, answer;
-  let ready;
-  const entered = new Promise((resolve) => (ready = resolve));
-  const client = await start(t, [], async (_questions, signal) => {
-    questionSignal = signal;
-    ready();
-    return new Promise((resolve) => (answer = resolve));
-  });
-  await client.open();
-  const pending = client.prompt("question", async () => {});
-  await entered;
-  await client.cancel();
-  assert.equal(questionSignal.aborted, true);
-  await pending;
-  answer({ target: { answers: ["staging"] } });
+  assert.deepEqual(posted, [["question_0"], ["target"]]);
   assert.equal(client.running, false);
 });
 test("unavailable ACP question callbacks fail explicitly instead of hanging", async (t) => {
@@ -2796,106 +2780,24 @@ test("unavailable ACP question callbacks fail explicitly instead of hanging", as
   });
   assert.deepEqual(JSON.parse(chunks.join("")), { rejected: true });
 });
-for (const lateResult of ["answer", "rejection"]) {
-  test(
-    `late ${lateResult} from a cancelled question cannot affect a new pending question`,
-    { timeout: 10000 },
-    async (t) => {
-      const waiting = [];
-      const entered = [Promise.withResolvers(), Promise.withResolvers()];
-      const client = await start(t, [], async (_questions, signal) => {
-        const deferred = Promise.withResolvers();
-        const index = waiting.length;
-        waiting.push({ ...deferred, signal });
-        entered[index].resolve();
-        return deferred.promise;
-      });
-      await client.open();
-      const first = client.prompt("question", async () => {});
-      await entered[0].promise;
-      await client.cancel();
-      await first;
-      assert.equal(waiting[0].signal.aborted, true);
-
-      const chunks = [];
-      const second = client.prompt("question", async (event) => {
-        if (event.type === "message") chunks.push(event.text);
-      });
-      await entered[1].promise;
-      if (lateResult === "answer") {
-        waiting[0].resolve({ target: { answers: ["local"] } });
-      } else {
-        waiting[0].reject(Error("Old question failed after interruption"));
-      }
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(waiting[1].signal.aborted, false);
-      assert.equal(client.running, true);
-      waiting[1].resolve({ target: { answers: ["staging"] } });
-      await second;
-      assert.equal(waiting.length, 2);
-      assert.deepEqual(JSON.parse(chunks.join("")), {
-        action: "accept",
-        content: { target: "staging" },
-      });
-    },
-  );
-}
-for (const failure of ["handler rejection", "invalid answer"]) {
-  test(`${failure} releases the question slot for a valid follow-up`, async (t) => {
-    let calls = 0;
-    const client = await start(t, [], async () => {
-      calls++;
-      if (calls === 1) {
-        if (failure === "handler rejection")
-          throw Error("Private handler detail");
-        return { target: { answers: ["not-an-option"] } };
-      }
-      return { target: { answers: ["staging"] } };
-    });
-    await client.open();
-    const rejected = [];
-    await client.prompt("question", async (event) => {
-      if (event.type === "message") rejected.push(event.text);
-    });
-    assert.deepEqual(JSON.parse(rejected.join("")), { rejected: true });
-    const accepted = [];
-    await client.prompt("question", async (event) => {
-      if (event.type === "message") accepted.push(event.text);
-    });
-    assert.equal(calls, 2);
-    assert.deepEqual(JSON.parse(accepted.join("")), {
-      action: "accept",
-      content: { target: "staging" },
-    });
-  });
-}
-
-test("disposing a waiting question aborts its handler and rejects session reuse", async (t) => {
-  let ready, answer, questionSignal;
-  const entered = new Promise((resolve) => (ready = resolve));
-  const client = await start(t, [], async (_questions, signal) => {
-    questionSignal = signal;
-    ready();
-    return new Promise((resolve) => (answer = resolve));
+test("a question that cannot be posted is rejected and the next one still works", async (t) => {
+  let calls = 0;
+  const client = await start(t, [], async () => {
+    if (++calls === 1) throw Error("Private handler detail");
   });
   await client.open();
-  const pending = assert.rejects(
-    client.prompt("question", async () => {}),
-    {
-      code: "outcome_unknown",
-    },
-  );
-  await entered;
-  await client.dispose();
-  assert.equal(questionSignal.aborted, true);
-  await pending;
-  answer({ target: { answers: ["local"] } });
-  await assert.rejects(
-    client.prompt("question", async () => {}),
-    {
-      code: "unavailable",
-    },
-  );
+  const rejected = [];
+  await client.prompt("question-ask", async (event) => {
+    if (event.type === "message") rejected.push(event.text);
+  });
+  assert.deepEqual(JSON.parse(rejected.join("")), { rejected: true });
+  assert.doesNotMatch(rejected.join(""), /Private handler detail/);
+  const accepted = [];
+  await client.prompt("question-ask", async (event) => {
+    if (event.type === "message") accepted.push(event.text);
+  });
+  assert.equal(calls, 2);
+  assert.equal(JSON.parse(accepted.join("")).action, "accept");
 });
 
 for (const variant of ["optional", "pattern", "boolean"]) {
@@ -2903,7 +2805,6 @@ for (const variant of ["optional", "pattern", "boolean"]) {
     let questions = 0;
     const client = await start(t, [], async () => {
       questions++;
-      return { target: { answers: ["local"] } };
     });
     await client.open();
     const rejected = [];
@@ -2917,11 +2818,9 @@ for (const variant of ["optional", "pattern", "boolean"]) {
     await client.prompt("question", async (event) => {
       if (event.type === "message") accepted.push(event.text);
     });
+    // The valid form is posted, and declined at once (a tool's input).
     assert.equal(questions, 1);
-    assert.deepEqual(JSON.parse(accepted.join("")), {
-      action: "accept",
-      content: { target: "local" },
-    });
+    assert.deepEqual(JSON.parse(accepted.join("")), { action: "decline" });
   });
 }
 test("advertised grouped config options apply before inference and survive follow-up", async (t) => {

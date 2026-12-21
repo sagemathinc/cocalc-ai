@@ -3,6 +3,7 @@
 jest.mock("@cocalc/frontend/lite", () => ({ lite: false }));
 
 import {
+  displayedCodexPaymentSource,
   getCodexModelPayer,
   getCodexPaymentSourceOptions,
   getCodexPaymentSourceShortLabel,
@@ -63,8 +64,24 @@ describe("Codex payment source choices", () => {
       ...available,
       siteFundedCodex: { enabled: false },
     });
-    expect(options.find(({ value }) => value === "site-api-key")).toEqual(
-      expect.objectContaining({ disabled: true }),
+    const membership = options.find(({ value }) => value === "site-api-key");
+    expect(membership).toEqual(expect.objectContaining({ disabled: true }));
+    // site-funded Codex OFF: say AI is bring-your-own, not "upgrade"
+    expect(membership?.description).toMatch(
+      /AI in CoCalc uses your own ChatGPT plan or OpenAI API key/,
+    );
+    expect(
+      options.find(({ value }) => value === "auto")?.description,
+    ).not.toMatch(/Membership/);
+  });
+
+  it("with site-funded Codex ON, offers membership usage, not bring-your-own only", () => {
+    const options = getCodexPaymentSourceOptions(available);
+    expect(
+      options.find(({ value }) => value === "site-api-key")?.description,
+    ).toBe("Use the Codex allowance provided by your CoCalc membership.");
+    expect(options.find(({ value }) => value === "auto")?.description).toMatch(
+      /then your CoCalc Membership/,
     );
   });
 
@@ -172,5 +189,60 @@ describe("who pays for each model", () => {
         siteFundedCodex: { enabled: false },
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("the composer's payment label and tooltip follow site-funded Codex", () => {
+  const off = {
+    preference: "auto" as const,
+    hasSubscription: false,
+    hasProjectApiKey: false,
+    hasAccountApiKey: false,
+    hasSiteApiKey: true,
+    siteAiUsageLimitPositive: true,
+    siteFundedCodex: { enabled: false },
+    sharedHomeMode: "disabled" as const,
+  };
+  const shown = (paymentSource) => ({
+    label: getCodexPaymentSourceShortLabel(
+      displayedCodexPaymentSource(paymentSource),
+    ),
+    tooltip: getCodexPaymentSourceTooltip(paymentSource),
+  });
+
+  it("OFF, automatic falls back to the site key: no membership promise", () => {
+    const { label, tooltip } = shown({ ...off, source: "site-api-key" });
+    expect(label).not.toBe("Membership");
+    expect(label).toBe("Unconfigured");
+    expect(tooltip).not.toMatch(/your CoCalc Membership/);
+    expect(tooltip).not.toMatch(/→ CoCalc Membership/);
+    expect(tooltip).toMatch(/AI in CoCalc uses your own ChatGPT plan/);
+  });
+
+  it("OFF, no source at all: the automatic order leaves out the membership", () => {
+    const { tooltip } = shown({ ...off, hasSiteApiKey: false, source: "none" });
+    expect(tooltip).not.toMatch(/CoCalc Membership/);
+    expect(tooltip).toMatch(/AI in CoCalc uses your own ChatGPT plan/);
+  });
+
+  it("OFF, using an account API key: the automatic order leaves out the membership", () => {
+    const { label, tooltip } = shown({
+      ...off,
+      hasAccountApiKey: true,
+      source: "account-api-key",
+    });
+    expect(label).toBe("API Key");
+    expect(tooltip).not.toMatch(/CoCalc Membership/);
+  });
+
+  it("ON, a paid membership: shows and orders the membership", () => {
+    const { label, tooltip } = shown({
+      ...off,
+      siteFundedCodex: { enabled: true },
+      source: "site-api-key",
+    });
+    expect(label).toBe("Membership");
+    expect(tooltip).toMatch(/Source for the next turn: your CoCalc Membership/);
+    expect(tooltip).toMatch(/→ CoCalc Membership/);
   });
 });

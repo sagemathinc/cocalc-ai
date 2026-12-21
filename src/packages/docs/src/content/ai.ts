@@ -303,9 +303,10 @@ index, Agent Networks, workbench results, and Claude differences, see
 export const AI_CREDENTIALS_BODY = String.raw`
 ## What AI credentials are for
 
-Codex and Claude Code have separate payment settings. For Codex, choose
-membership funding where included; for either, connect a personal
-subscription or configure an API key. CoCalc-funded Claude is not available. Codex uses ChatGPT or OpenAI access; Claude Code uses Claude Pro/Max or
+Codex and Claude Code have separate payment settings. AI in CoCalc uses your
+own subscription or API key: for either, connect a personal subscription or
+configure an API key. (On a site that includes AI with a membership, Codex can
+also use that membership funding.) CoCalc-funded Claude is not available. Codex uses ChatGPT or OpenAI access; Claude Code uses Claude Pro/Max or
 Anthropic access. Connecting one provider does not connect the other.
 
 A model credential pays for agent work. It does not grant access to other
@@ -879,6 +880,10 @@ the chat to see finished work. For every agent, CoCalc notifies you when an
 agent needs your attention, for example to answer a question or approve an
 action, and when a turn fails. A turn paused by a usage limit gets a shared
 notice instead, described below.
+
+An agent's question never pauses its turn. The agent goes on with other work,
+or ends its turn, and your answer reaches it later as a new message in the
+conversation (or as guidance, if the turn is still running).
 
 In account settings, open **Communication** and find **Codex and agents** under
 **Notifications**. Its table has two rows, **Needs attention** and

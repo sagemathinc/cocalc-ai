@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 
 import { Command } from "commander";
 
+import { displayNameFromAccount } from "@cocalc/util/accounts/display-name";
+import { is_valid_uuid_string as isValidUUID } from "@cocalc/util/misc";
+
 import type {
   ClaimableMembershipPackage,
   MembershipPackageAssignment,
@@ -173,6 +176,57 @@ function parseIsoDate(value: string | undefined, flagName: string): Date {
     throw new Error(`${flagName} must be an ISO date`);
   }
   return date;
+}
+
+// For commands that give an account something it then holds: accept only a
+// UUID or an EXACT email address or full name, never the lone fuzzy match a
+// general search returns (a typo would give the seat to someone else).
+async function resolveExactAccount(
+  ctx,
+  resolveAccountByIdentifier,
+  identifier: string | undefined,
+  flagName: string,
+): Promise<string> {
+  const value = `${identifier ?? ""}`.trim();
+  if (!value) {
+    throw new Error(`${flagName} is required`);
+  }
+  if (isValidUUID(value)) {
+    return value;
+  }
+  const row = await resolveAccountByIdentifier(ctx, value);
+  const account_id = `${row?.account_id ?? ""}`.trim();
+  if (!account_id) {
+    throw new Error(`unable to resolve ${flagName}`);
+  }
+  const lower = value.toLowerCase();
+  const name = displayNameFromAccount(row ?? {}).toLowerCase();
+  const exact =
+    `${row?.email_address ?? ""}`.toLowerCase() === lower ||
+    (!!name && name === lower);
+  if (!exact) {
+    const shown =
+      displayNameFromAccount(row ?? {}) || row?.email_address || account_id;
+    throw new Error(
+      `${flagName} '${value}' is not an exact match -- did you mean ${shown} (${account_id})? Pass the account id or exact email to confirm.`,
+    );
+  }
+  return account_id;
+}
+
+// A timestamp with an explicit timezone (Z or +hh:mm), returned normalized.
+function parseZonedIsoTimestamp(value: string, flagName: string): string {
+  const normalized = `${value ?? ""}`.trim();
+  if (
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(
+      normalized,
+    )
+  ) {
+    throw new Error(
+      `${flagName} must be an ISO timestamp with a timezone, e.g. 2027-03-31T00:00:00Z`,
+    );
+  }
+  return parseIsoDate(normalized, flagName).toISOString();
 }
 
 function encodeBase64UrlJson(value: unknown): string {
@@ -1636,6 +1690,61 @@ export function registerMembershipCommand(
                 request_id,
                 action,
                 review_note: `${opts.note ?? ""}`.trim() || undefined,
+              }),
+              toIso,
+            );
+          },
+        );
+      },
+    );
+
+  siteLicense
+    .command("assign-seat")
+    .description(
+      "manager/admin: assign a site-license pool seat directly to an account (no request needed); needs an elevated (fresh-auth) CLI session",
+    )
+    .requiredOption("--package <packageId>", "site-license pool package id")
+    .requiredOption(
+      "--target-account <account>",
+      "account to give the seat: its id, or its exact email or full name",
+    )
+    .option(
+      "--expires-at <iso>",
+      "when this seat's membership ends, with a timezone (default: the pool's own end)",
+    )
+    .action(
+      async (
+        opts: {
+          package: string;
+          targetAccount: string;
+          expiresAt?: string;
+        },
+        command: Command,
+      ) => {
+        await withContext(
+          command,
+          "membership site-license assign-seat",
+          async (ctx) => {
+            const package_id = `${opts.package ?? ""}`.trim();
+            if (!isValidUUID(package_id)) {
+              throw new Error("--package must be a pool package id (a UUID)");
+            }
+            const grant_expires_at =
+              opts.expiresAt == null
+                ? undefined
+                : parseZonedIsoTimestamp(opts.expiresAt, "--expires-at");
+            const target_account_id = await resolveExactAccount(
+              ctx,
+              resolveAccountByIdentifier,
+              opts.targetAccount,
+              "--target-account",
+            );
+            return serializeAssignment(
+              await ctx.hub.purchases.assignSiteLicensePoolSeat({
+                account_id: ctx.accountId,
+                package_id,
+                target_account_id,
+                ...(grant_expires_at ? { grant_expires_at } : {}),
               }),
               toIso,
             );
