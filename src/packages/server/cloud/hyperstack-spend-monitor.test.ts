@@ -534,7 +534,8 @@ describe("amounts, durations and the outstanding reads", () => {
         usage: [{ active: true, exclude_billing: false, bill_per_minute }],
       });
     // (both are -0: not below zero, so a rate of 0, never refused one way only)
-    expect(read("-1e-400")).toEqual(read(-1e-400));
+    // (the number is built at run time: a literal that underflows is a lint error)
+    expect(read("-1e-400")).toEqual(read(Number("-1e-400")));
     expect(read("-1e-400").burn_rate_usd_per_hour).toBe(0);
   });
 
