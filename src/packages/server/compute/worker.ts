@@ -2412,7 +2412,7 @@ async function provisionOnce(
     denyCourseVmMutation(vm, "Provider generation replacement");
   // A generation that never became ready but whose instance is gone (a failed
   // start, or a stop that deleted it) is not continued: its instance row
-  // would carry the old instance's creation time (seen on lite2b as "Taking
+  // would carry the old instance's creation time (seen on the dev site as "Taking
   // longer than usual · 782m elapsed").
   const beginningNewGeneration =
     replacingReadyGeneration || (await computeInstanceGenerationEnded(vm));

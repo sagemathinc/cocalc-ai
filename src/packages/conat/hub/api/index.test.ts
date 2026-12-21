@@ -31,7 +31,7 @@ describe("hub API response handling", () => {
 });
 
 describe("compute resources with a provider error", () => {
-  // seen on lite2b: changing a stopped VM's machine succeeded, but the VM's
+  // seen on the dev site: changing a stopped VM's machine succeeded, but the VM's
   // previous "no capacity" error made the dialog report a failure
   const vm = {
     id: "vm-1",
