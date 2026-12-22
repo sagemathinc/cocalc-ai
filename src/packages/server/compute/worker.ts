@@ -3050,8 +3050,6 @@ async function start(vm: ComputeVmRow) {
         `provider VM did not enter a running state after start (status=${observed.status})`,
       );
     }
-    // the instance runs again: billed as running from now, ready or not
-    await reconcileVmBilling(vm, "running");
     if (vm.home_volume_id) {
       const volume = await getComputeVolumeById(vm.home_volume_id);
       if (!volume) throw new Error("attached compute volume is unavailable");

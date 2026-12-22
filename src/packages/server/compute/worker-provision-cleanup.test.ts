@@ -1028,9 +1028,9 @@ describe("an owner's restart of a VM that was ready", () => {
     await expect(work("start", spaced(0), "start-1")).rejects.toThrow(
       READINESS_ERROR,
     );
-    // the instance runs again, and is billed as running
+    // the instance runs again, but is billed as running only once ready
     expect(log).toContain("provider:start");
-    expect(vmRow.billing_state).toBe("running");
+    expect(vmRow.billing_state).toBe("stopped");
     for (let i = 1; i <= 2; i += 1) {
       await expect(work("reconcile", spaced(i))).rejects.toThrow(
         READINESS_ERROR,
@@ -1045,19 +1045,31 @@ describe("an owner's restart of a VM that was ready", () => {
     await work("reconcile", spaced(4));
     expectProviderFirstStop({ stopKeepsInstance: true });
     expect(alerts).toEqual([]);
+    // never ready, so never billed as running
+    expect(billingCalls.filter((c) => c.billing_state === "running")).toEqual(
+      [],
+    );
   });
 
-  it("that comes up is billed as running; losing readiness later in the same start only alerts", async () => {
+  it("that comes up is billed as running from when it is ready; losing readiness later in the same start only alerts", async () => {
     stoppedAfterReady();
     ownerRestarts();
+    // started at spaced(0), not ready yet; ready at spaced(1)
+    await expect(work("start", spaced(0), "start-1")).rejects.toThrow(
+      READINESS_ERROR,
+    );
+    expect(vmRow.billing_state).toBe("stopped");
     readinessOk = true;
-    await work("start", spaced(0), "start-1");
+    await work("reconcile", spaced(1));
     expect(vmRow).toMatchObject({ state: "ready", billing_state: "running" });
+    expect(billingCalls.filter((c) => c.billing_state === "running")).toEqual([
+      { billing_state: "running", started_at: new Date(spaced(1)) },
+    ]);
     expect(vmRow.metadata.start_awaiting_ready).toBeUndefined();
     // later, its private address changes and its readiness check fails
     readinessOk = false;
     instances[0].privateIp = "10.0.0.9";
-    for (let i = 1; i <= PROVISION_FAILURE_LIMIT; i += 1) {
+    for (let i = 2; i <= PROVISION_FAILURE_LIMIT + 1; i += 1) {
       await expect(work("reconcile", spaced(i))).rejects.toThrow(
         READINESS_ERROR,
       );
