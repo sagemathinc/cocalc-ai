@@ -1005,6 +1005,8 @@ export interface HostStorageAdmissionMetrics {
   /** The same two facts for the project pool (per-project and pool io.max). */
   project_pool_io_capped?: boolean;
   project_pool_disks_idle?: boolean;
+  /** Where the pool's normal budget for its near-cap check came from. */
+  project_pool_budget_source?: "policy" | "observed" | "missing";
   uncontained_io_full_avg10?: number;
   effective_io_full_avg10?: number;
   lifecycle_active: number;

@@ -670,6 +670,7 @@ describe("storage admission controller", () => {
       emptyPoolSamplerState,
       poolSamplerStep,
       parsePoolBudget,
+      createPoolEvidence,
     } = _test;
     const capsLine = (wiops: number, device = "8:32") =>
       `${device} rbps=125829120 wbps=52428800 riops=15000 wiops=${wiops}\n`;
@@ -772,95 +773,158 @@ describe("storage admission controller", () => {
       expect(parsePoolBudget("not json")).toBeUndefined();
     });
 
-    // A closed loop from a cold start, every 5 s sample, through the real
-    // sampler step: the gate's state sets the pool's caps (normal or
-    // protect), a start's reservation lowers them too, the caps bound the
-    // workload, and the workload's completed I/O is what the verdict sees.
+    // A closed loop from a cold start, every 5 s sample, through the async
+    // path: PoolEvidence with a project-io-status that answers after 5 s (or
+    // fails), a pool helper that applies a requested policy by the next
+    // sample, a start's reservation, and caps that bound the workload. The
+    // completed I/O is what the verdict sees next.
     const closedLoop = ({
-      demand,
+      writes = 0,
+      reads = 0,
       busy,
       seconds = 600,
-      normalWiops = () => 7500,
+      normal = () => ({ riops: 15000, wiops: 7500 }),
+      status = () => true,
       reservationUntil = 0,
-      withBudget = true,
     }: {
-      demand: number;
+      writes?: number;
+      reads?: number;
       busy: (t: number) => number;
       seconds?: number;
-      normalWiops?: (t: number) => number;
+      normal?: (t: number) => { riops: number; wiops: number };
+      status?: (t: number) => boolean;
       reservationUntil?: number;
-      withBudget?: boolean;
     }) => {
-      let mode: "normal" | "protect" = "normal";
+      let t = 0;
+      let requested: "normal" | "protect" = "normal";
+      let applied: "normal" | "protect" | undefined = "normal";
+      let applyAt: number | undefined;
+      const statusCalls: Array<{ due: number; done: Function }> = [];
       const states: Array<{ t: number; state: string }> = [];
-      let sampler = emptyPoolSamplerState();
+      const sources = new Set<string>();
+      let rios = 0;
       let wios = 0;
       let busyMs = 0;
-      let t = 0;
-      let idle = false;
-      const controller = createStorageAdmissionController({
+      const request = (mode: "normal" | "protect") => {
+        if (mode === requested && applyAt == null) return;
+        requested = mode;
+        applied = undefined;
+        applyAt = t + 2_000;
+      };
+      const capsNow = () => {
+        const n = normal(t);
+        const reduced = applied !== "normal" || t < reservationUntil;
+        // lifecycle-pool: full read budget, 60% of the write budget
+        return {
+          riops: n.riops,
+          wiops: reduced ? Math.floor(n.wiops * 0.6) : n.wiops,
+        };
+      };
+      let controller: ReturnType<typeof createStorageAdmissionController>;
+      const evidence = createPoolEvidence({
+        now: () => t,
+        read: () => {
+          const c = capsNow();
+          return {
+            diskstats: diskstatsLine("8:32", busyMs),
+            iostat: iostatLine("8:32", rios, wios),
+            iomax: `8:32 rbps=125829120 wbps=52428800 riops=${c.riops} wiops=${c.wiops}\n`,
+          };
+        },
+        maxUtilization: () => 0.5,
+        readStatus: (done) => {
+          const ok = status(t);
+          const n = normal(t);
+          statusCalls.push({
+            due: t + 5_000,
+            done: () =>
+              ok
+                ? done(
+                    null,
+                    JSON.stringify({
+                      policy_mode: "enforce",
+                      devices: [
+                        {
+                          major_minor: "8:32",
+                          limits: { rbps: 125829120, wbps: 52428800, ...n },
+                        },
+                      ],
+                    }),
+                  )
+                : done(new Error("sudo: a password is required")),
+          });
+        },
+        appliedMode: () => applied,
+        gateMode: () =>
+          controller.getStatus().pressure_state === "normal"
+            ? "normal"
+            : "protect",
+        lifecycleActive: () => (t < reservationUntil ? 1 : 0),
+        requestMode: request,
+      });
+      controller = createStorageAdmissionController({
         mode: "enforce",
         now: () => t,
-        readInputs: () => ({
-          sampled_at_ms: t,
-          host_io_full_avg10: 30,
-          project_pool_io_full_avg10: 30,
-          host_io_full_avg60: 27,
-          project_pool_io_full_avg60: 27,
-          project_pool_io_capped: true,
-          project_pool_disks_idle: idle,
-          starting_projects: 0,
-          stopping_projects: 0,
-          btrfs_mutation_locks: 0,
-          btrfs_mutation_waiters: 0,
-        }),
+        readInputs: () => {
+          const pooled = evidence.sample();
+          sources.add(pooled.budget_source);
+          return {
+            sampled_at_ms: t,
+            host_io_full_avg10: 30,
+            project_pool_io_full_avg10: 30,
+            host_io_full_avg60: 27,
+            project_pool_io_full_avg60: 27,
+            project_pool_io_capped: pooled.capped,
+            project_pool_disks_idle: pooled.idle,
+            project_pool_budget_source: pooled.budget_source,
+            starting_projects: t < reservationUntil ? 1 : 0,
+            stopping_projects: 0,
+            btrfs_mutation_locks: 0,
+            btrfs_mutation_waiters: 0,
+          };
+        },
         onPressureStateChange: (state) => {
-          mode = state === "normal" ? "normal" : "protect";
           states.push({ t, state });
+          request(state === "normal" ? "normal" : "protect");
         },
       });
       for (t = 0; t <= seconds * 1000; t += 5_000) {
-        const normal = normalWiops(t);
-        // lifecycle-pool keeps 60% of the write budget (protect or a start)
-        const reduced = mode === "protect" || t < reservationUntil;
-        const cap = reduced ? Math.floor(normal * 0.6) : normal;
+        while (statusCalls.length > 0 && statusCalls[0].due <= t) {
+          statusCalls.shift()!.done();
+        }
+        if (applyAt != null && applyAt <= t) {
+          applied = requested;
+          applyAt = undefined;
+        }
         if (t > 0) {
-          wios += Math.min(demand, cap) * 5;
+          const c = capsNow();
+          rios += Math.min(reads, c.riops) * 5;
+          wios += Math.min(writes, c.wiops) * 5;
           busyMs += busy(t) * 5_000;
         }
-        const step = poolSamplerStep(sampler, {
-          at_ms: t,
-          diskstats: diskstatsLine("8:32", busyMs),
-          iostat: iostatLine("8:32", 0, wios),
-          iomax: capsLine(cap),
-          maxUtilization: 0.5,
-          budget: withBudget ? parseIoMaxLimits(capsLine(normal)) : undefined,
-          checkNearCap: mode !== "protect",
-        });
-        sampler = step.state;
-        idle = step.idle;
         controller.sample();
       }
-      const last = states[states.length - 1];
-      return { states, final: controller.getStatus().pressure_state, last };
+      return {
+        states,
+        sources,
+        final: controller.getStatus().pressure_state,
+        last: states[states.length - 1],
+      };
     };
 
     it("does not lock itself in protect when only the reduced cap binds", () => {
       // Review on #1842: 5200 writes/s fit the normal pool cap (7500) but are
       // pinned at protect's 4500; judged against 4500 the stall counted as
       // the pool at its budget, and the gate stayed in emergency for good.
-      const run = closedLoop({ demand: 5200, busy: () => 0.3 });
+      const run = closedLoop({ writes: 5200, busy: () => 0.3 });
       expect(run.states[0]).toEqual({ t: 10_000, state: "emergency" });
       expect(run.final).toBe("normal");
       expect(run.last.t).toBeLessThan(300_000);
     });
 
     it("recovers after a 40 s start reservation at restart", () => {
-      // Review: the restart's reservation kept lifecycle-pool caps, the gate
-      // went to emergency, and the release under protect kept 4500: no 7500
-      // was ever observed, so history could not tell the budget.
       const run = closedLoop({
-        demand: 5200,
+        writes: 5200,
         busy: () => 0.3,
         seconds: 3600,
         reservationUntil: 40_000,
@@ -870,10 +934,8 @@ describe("storage admission controller", () => {
     });
 
     it("recovers after protect held over 30 min by a busy disk", () => {
-      // Real contention for 31 min, then an idle disk with demand above the
-      // protect cap (5200 > 4500): normal within minutes.
       const run = closedLoop({
-        demand: 5200,
+        writes: 5200,
         busy: (t) => (t <= 1_860_000 ? 0.9 : 0.3),
         seconds: 3600,
       });
@@ -882,25 +944,58 @@ describe("storage admission controller", () => {
       expect(run.last.t).toBeLessThan(1_860_000 + 300_000);
     });
 
-    it("counts a workload at a lowered normal budget right away", () => {
-      // Review: a policy cut 7500 -> 5000 at 250 s with 4900 writes/s must
-      // count (98% of the new budget), not be judged against remembered caps.
+    it("counts a workload at a lowered normal budget", () => {
+      // A policy cut 7500 -> 5000 at 250 s with 4900 writes/s (98%): with a
+      // healthy refresh, and with every refresh failing after the cut.
+      for (const status of [() => true, (t: number) => t < 250_000]) {
+        const run = closedLoop({
+          writes: 4900,
+          busy: () => 0.3,
+          normal: (t) => ({ riops: 15000, wiops: t < 250_000 ? 7500 : 5000 }),
+          status,
+          seconds: 900,
+        });
+        const after = run.states.filter((s) => s.t >= 250_000);
+        expect(after[0]?.state).toBe("emergency");
+        expect(after[0].t).toBeLessThan(330_000);
+      }
+    });
+
+    it("never discounts a cap that binds unchanged in protect, status down", () => {
+      // Review on #1842: the normal read cap (15000) is unchanged in protect;
+      // 14400 reads/s at 30% busy is the pool at its budget. One status read
+      // succeeds, then every one fails: the budget expires, and the verdict
+      // must stay counted (probes included).
       const run = closedLoop({
-        demand: 4900,
+        reads: 14400,
         busy: () => 0.3,
-        normalWiops: (t) => (t < 250_000 ? 7500 : 5000),
-        seconds: 900,
+        status: (t) => t < 10_000,
+        seconds: 3600,
       });
-      const after = run.states.filter((s) => s.t >= 250_000);
-      expect(after[0]?.state).toBe("emergency");
-      expect(after[0].t).toBeLessThan(300_000);
+      expect(run.states.map((s) => s.state)).toEqual(["emergency"]);
+      expect(run.sources).toContain("missing");
+    });
+
+    it("probes the normal policy when status is down and the disks idle", () => {
+      // No budget at all: protect caps 4500 bind 5200 writes/s. After 5 min
+      // the pool asks for its normal policy, sees 7500 in force, and the
+      // workload fits: the gate leaves emergency.
+      // A start's reservation at restart: the normal caps are never in
+      // force before protect, so nothing has been observed either.
+      const run = closedLoop({
+        writes: 5200,
+        busy: () => 0.3,
+        status: () => false,
+        reservationUntil: 40_000,
+        seconds: 1800,
+      });
+      expect(run.final).toBe("normal");
+      expect(run.last.t).toBeLessThan(600_000);
+      expect(run.sources).toContain("observed");
     });
 
     it("retries normal at 96% of its normal budget (intended, paced)", () => {
-      // 7200 writes/s is the host at its budget: emergency, then protect's
-      // reduced caps are under the budget, so it recovers and tries normal
-      // again. Each cycle takes the escalation plus recovery hysteresis.
-      const run = closedLoop({ demand: 7200, busy: () => 0.3 });
+      const run = closedLoop({ writes: 7200, busy: () => 0.3 });
       const emergencies = run.states.filter((s) => s.state === "emergency");
       expect(emergencies.length).toBeGreaterThanOrEqual(2);
       for (let i = 1; i < emergencies.length; i++) {
@@ -910,18 +1005,9 @@ describe("storage admission controller", () => {
       }
     });
 
-    it("without a budget: skips the near-cap check under protect only", () => {
-      const locked = closedLoop({
-        demand: 5200,
-        busy: () => 0.3,
-        withBudget: false,
-      });
-      expect(locked.final).toBe("normal");
-    });
-
     it("counts a busy disk from a cold start, with every sample", () => {
       const run = closedLoop({
-        demand: 5200,
+        writes: 5200,
         busy: (t) => ((t / 5_000) % 3 === 0 ? 0.3 : 0.9),
       });
       expect(run.states).toEqual([{ t: 10_000, state: "emergency" }]);
@@ -983,6 +1069,10 @@ describe("storage admission controller", () => {
           b: "present" | "dropped" | "malformed" | "removed";
           bBusy: number;
           loop?: boolean;
+          // this sample only: B's diskstats row missing, io.max unreadable
+          blind?: boolean;
+          // the policy inventory (default: B while configured)
+          inventoryHasB?: boolean;
         },
       ) => {
         let state = emptyPoolSamplerState();
@@ -1004,7 +1094,7 @@ describe("storage admission controller", () => {
             at_ms: t,
             diskstats:
               diskstatsLine("8:32", aBusy) +
-              (bConfigured ? diskstatsLine("8:48", bBusy) : "") +
+              (bConfigured && !f.blind ? diskstatsLine("8:48", bBusy) : "") +
               (f.loop ? diskstatsLine("7:0", t) : ""),
             iostat:
               iostatLine("8:32", aIos) +
@@ -1013,8 +1103,16 @@ describe("storage admission controller", () => {
                 : f.b === "malformed"
                   ? "8:48 rios=1\n"
                   : ""),
-            iomax: bConfigured ? iomax : capsLine(7500, "8:32"),
+            iomax: f.blind
+              ? undefined
+              : bConfigured
+                ? iomax
+                : capsLine(7500, "8:32"),
             maxUtilization: 0.5,
+            // the policy's devices (project-io-status)
+            inventory: new Set(
+              (f.inventoryHasB ?? bConfigured) ? ["8:32", "8:48"] : ["8:32"],
+            ),
           });
           state = step.state;
           out.push({ t, idle: step.idle });
@@ -1034,6 +1132,23 @@ describe("storage admission controller", () => {
           bBusy: 0.9,
         }));
         expect(out.map((o) => o.idle)).not.toContain(true);
+      });
+
+      it("keeps B required across an uncertain read", () => {
+        // Review on #1842: B omitted from io.stat from 150 s on; at 150 s
+        // only, B's diskstats row is missing and io.max unreadable; from
+        // 155 s B is capped and 90% busy again, still absent from io.stat.
+        for (const inventoryHasB of [true, false]) {
+          // also when the policy inventory no longer lists B: an unreadable
+          // io.max is no evidence of removal
+          const out = run(1200, (t) => ({
+            b: t < 150_000 ? "present" : "dropped",
+            bBusy: 0.9,
+            blind: t === 150_000,
+            inventoryHasB: t === 150_000 ? inventoryHasB : true,
+          }));
+          expect(out.map((o) => o.idle)).not.toContain(true);
+        }
       });
 
       it("counts through 2400 s while B's line is malformed", () => {
