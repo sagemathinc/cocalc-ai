@@ -51,7 +51,9 @@ import {
   ComputeWorkLeaseLostError,
   markCurrentComputeWorkLeaseCompleted,
   markCurrentComputeWorkLeaseLost,
+  requireCurrentComputeWorkLease,
   runWithComputeWorkLease,
+  withoutComputeWorkLease,
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
@@ -89,6 +91,7 @@ import {
   ensureProviderComputePublicAddress,
   ensureProviderComputePublicAddressAttached,
   ensureProviderComputeSshAccess,
+  findProviderComputeInstanceIdByName,
   inspectProviderComputeVm,
   inspectProviderComputeVolume,
   getProviderComputePublicEgressBytes,
@@ -96,6 +99,7 @@ import {
   nebiusComputeInstanceReplacementReason,
   nebiusComputeSpotPriceStopCap,
   probeProviderComputeSpot,
+  providerComputeInstanceName,
   providerInstanceIdIsProvisional,
   releaseProviderComputePublicAddress,
   replaceProviderComputeInstance,
@@ -247,6 +251,13 @@ async function observeVmPhase<T>(
     throw err;
   }
   return result;
+}
+
+// A lost work lease is never handled like another error (logged, or
+// followed by more work): it propagates to the worker, which abandons the
+// work.
+function rethrowLeaseLoss(err: unknown): void {
+  if (err instanceof ComputeWorkLeaseLostError) throw err;
 }
 
 async function recordSiteFundedUsage(opts: {
@@ -1972,6 +1983,7 @@ async function ensureVmDns(vm: ComputeVmRow): Promise<ComputeVmRow> {
       dns_error: null,
     }))!;
   } catch (err) {
+    rethrowLeaseLoss(err);
     const message = `${(err as Error)?.message ?? err}`.slice(0, 4000);
     await updateComputeVm(vm.id, {
       dns_state: "degraded",
@@ -2171,6 +2183,7 @@ async function syncVmProjectAccess(
         error: null,
       });
     } catch (err) {
+      rethrowLeaseLoss(err);
       const message = `${(err as Error)?.message ?? err}`.slice(0, 4000);
       const failures = Number(grant.metadata?.sync_failures ?? 0) + 1;
       logger.warn("managed compute project access reconciliation degraded", {
@@ -2239,6 +2252,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
       waitForSsh(vm, publicIp),
     );
   } catch (err) {
+    rethrowLeaseLoss(err);
     const current = await getComputeVmById(vm.id);
     if (current && shouldRepairNebiusSshAfterRestart(current, err)) {
       const message =
@@ -2549,6 +2563,262 @@ async function alertUnconfirmedInstance(vm: ComputeVmRow) {
   });
 }
 
+// A provider create of the VM's current generation, recorded on the VM
+// (metadata.provider_create) before the create is sent:
+//   "pending": sent; whether the provider accepted it, and which instance id
+//     it assigned, is not known. The provider may have accepted it and its
+//     answer, or the write of the id it assigned, been lost.
+//   "confirmed": the id the provider assigned is the VM's
+//     provider_instance_id.
+//   "absent": a lookup by the instance's name found no instance.
+// While a create is pending, provider_instance_id is the provisional name
+// or the previous generation's id: an inspection, a stop or a delete by that
+// id cannot reach the instance the create made. So before any of them, the
+// instance is found by its name (resolveProviderCreate).
+export interface ProviderCreateMarker {
+  generation: number;
+  provider: string;
+  name: string;
+  state: "pending" | "confirmed" | "absent";
+  requested_at: string;
+  /** provider_instance_id when the create was sent */
+  prior_instance_id: string;
+  /** the provider answered the create */
+  accepted_at?: string;
+  instance_id?: string;
+  resolved_at?: string;
+  resolved_by?: "create" | "name";
+}
+
+/** The current generation's create, if it is pending. */
+export function unresolvedProviderCreate(
+  vm: Pick<ComputeVmRow, "instance_generation" | "metadata">,
+): ProviderCreateMarker | undefined {
+  const marker = vm.metadata?.provider_create as
+    | ProviderCreateMarker
+    | undefined;
+  return marker?.generation === vm.instance_generation &&
+    marker.state === "pending"
+    ? marker
+    : undefined;
+}
+
+function withProviderCreate(
+  row: ComputeVmRow,
+  marker: ProviderCreateMarker,
+): ComputeVmRow["metadata"] {
+  return { ...(row.metadata ?? {}), provider_create: marker };
+}
+
+async function markProviderCreatePending(
+  vm: ComputeVmRow,
+): Promise<ComputeVmRow> {
+  const { vm: marked, applied } = await updateVmIf(
+    vm.id,
+    (row) => row.instance_generation === vm.instance_generation,
+    (row) => ({
+      metadata: withProviderCreate(row, {
+        generation: row.instance_generation,
+        provider: row.provider,
+        name: providerComputeInstanceName(row),
+        state: "pending",
+        requested_at: new Date().toISOString(),
+        prior_instance_id: row.provider_instance_id,
+      }),
+    }),
+  );
+  if (!applied || !marked) {
+    throw new Error(
+      "the VM's instance generation changed before its provider create",
+    );
+  }
+  return marked;
+}
+
+// A database error that a retry a moment later can succeed past: a lock
+// conflict (deadlock or serialization failure) or a lost connection.
+const TRANSIENT_CONNECTION_ERROR_CODES = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+]);
+
+export function isTransientDatabaseError(err: unknown): boolean {
+  const code = `${(err as any)?.code ?? ""}`;
+  return (
+    TRANSIENT_LOCK_SQLSTATES.has(code) ||
+    TRANSIENT_CONNECTION_ERROR_CODES.has(code) ||
+    // connection exceptions
+    code.startsWith("08") ||
+    /connection terminated|timeout exceeded when trying to connect/i.test(
+      `${(err as any)?.message ?? ""}`,
+    )
+  );
+}
+
+export const ACCEPTED_CREATE_WRITE_ATTEMPTS = 5;
+const ACCEPTED_CREATE_WRITE_BACKOFF_MS = 100;
+
+// The provider accepted a create: the id it assigned goes on the VM first,
+// before anything else that can fail after the provider's answer (the work
+// heartbeat included), so that reconcile, a stop and a give-up reach this
+// instance. A transient database error is retried here, in place, and is
+// never counted as a provision failure; if every attempt fails, the work is
+// retried (uncounted), the create stays pending, and the instance is found
+// by its name.
+// The write is fenced on the generation the create was for, and on the VM's
+// instance id still being the one from before the create (or this one): it
+// never writes into a newer generation, or over an id recorded since.
+// It is the one write made even after the work lease was lost: the id the
+// provider assigned for this generation is a fact, which whoever holds the
+// work next needs (and would otherwise have to look up by name). Then the
+// lease loss is rethrown, and nothing further is done.
+async function recordAcceptedCreate(
+  vm: ComputeVmRow,
+  runtime: Pick<HostRuntime, "instance_id">,
+): Promise<ComputeVmRow | undefined> {
+  const marker = unresolvedProviderCreate(vm);
+  if (!marker) throw new Error("a provider create that was not marked pending");
+  const assigned = runtime.instance_id || undefined;
+  const acceptedAt = new Date().toISOString();
+  let result: Awaited<ReturnType<typeof updateComputeVmIf>> | undefined;
+  for (let attempt = 1; !result; attempt += 1) {
+    try {
+      result = await withoutComputeWorkLease(() =>
+        updateComputeVmIf(
+          vm.id,
+          (row) =>
+            row.instance_generation === marker.generation &&
+            (row.provider_instance_id === marker.prior_instance_id ||
+              (!!assigned && row.provider_instance_id === assigned)),
+          (row) => ({
+            ...(assigned ? { provider_instance_id: assigned } : {}),
+            metadata: withProviderCreate(row, {
+              ...marker,
+              accepted_at: acceptedAt,
+              // without an id, the create is accepted but still unresolved
+              ...(assigned
+                ? {
+                    state: "confirmed",
+                    instance_id: assigned,
+                    resolved_at: acceptedAt,
+                    resolved_by: "create",
+                  }
+                : {}),
+            }),
+          }),
+        ),
+      );
+    } catch (err) {
+      const transient = isTransientDatabaseError(err);
+      if (!transient || attempt >= ACCEPTED_CREATE_WRITE_ATTEMPTS) {
+        requireCurrentComputeWorkLease();
+        if (!transient) throw err;
+        throw new RetryableComputeWorkError(
+          `could not record the instance the provider created: ${err}`,
+          new Date(Date.now() + 5_000),
+          "provisioning",
+        );
+      }
+      logger.warn("managed compute instance id write failed; retrying", {
+        vm: vm.id.slice(0, 8),
+        generation: marker.generation,
+        attempt,
+        err: `${err}`.slice(0, 300),
+      });
+      await new Promise((resolve) =>
+        setTimeout(
+          resolve,
+          ACCEPTED_CREATE_WRITE_BACKOFF_MS * 2 ** (attempt - 1),
+        ),
+      );
+    }
+  }
+  requireCurrentComputeWorkLease();
+  const { vm: row, applied } = result;
+  if (!row) return undefined;
+  if (!applied && !(assigned && row.provider_instance_id === assigned)) {
+    throw new Error(
+      `the VM changed while the provider accepted its create of generation ${marker.generation}; instance '${assigned ?? marker.name}' was not recorded`,
+    );
+  }
+  return row;
+}
+
+// Once per generation: a create whose instance could not be looked up.
+async function alertUnresolvedProviderCreate(vm: ComputeVmRow, err: unknown) {
+  const name = providerComputeInstanceName(vm);
+  await alertOncePerGeneration(vm, "unresolved_create_alerted_generation", {
+    subject: `Managed compute VM create of generation ${vm.instance_generation} has no confirmed provider instance: ${vm.id}`,
+    body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}): a create of generation ${vm.instance_generation} was sent to the provider, and the id of the instance it made was never confirmed. Looking the instance up by its name '${name}' failed: ${`${err}`.slice(0, 500)}. The VM is not marked stopped, and the lookup is retried. An instance named '${name}' may be running, unbilled; check the provider console.`,
+  });
+}
+
+// Before the provider is asked about the VM's instance, or told to stop or
+// delete it: a pending create of the current generation is resolved by the
+// instance's name. Found: its id is saved, and the caller goes on with it.
+// No instance of the name: the create is marked absent, and the caller goes
+// on with the VM's id as it is. The lookup fails: an alert (once per
+// generation), and the work fails with nothing else written (the VM is not
+// marked stopped, a give-up keeps its mark), so it is retried.
+async function resolveProviderCreate(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  const marker = unresolvedProviderCreate(vm);
+  if (!marker) return vm;
+  let instanceId: string | undefined;
+  try {
+    instanceId = await findProviderComputeInstanceIdByName(vm);
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("managed compute VM's created instance could not be found", {
+      vm: vm.id.slice(0, 8),
+      provider: vm.provider,
+      generation: vm.instance_generation,
+      err: `${err}`.slice(0, 300),
+    });
+    await alertUnresolvedProviderCreate(vm, err);
+    throw new Error(
+      `the instance a create of generation ${vm.instance_generation} may have made could not be looked up by its name '${marker.name}': ${`${err}`.slice(0, 500)}`,
+    );
+  }
+  const resolvedAt = new Date().toISOString();
+  const { vm: resolved, applied } = await updateVmIf(
+    vm.id,
+    (row) =>
+      unresolvedProviderCreate(row)?.requested_at === marker.requested_at &&
+      row.provider_instance_id === vm.provider_instance_id,
+    (row) => ({
+      ...(instanceId ? { provider_instance_id: instanceId } : {}),
+      metadata: withProviderCreate(row, {
+        ...marker,
+        state: instanceId ? "confirmed" : "absent",
+        ...(instanceId ? { instance_id: instanceId } : {}),
+        resolved_at: resolvedAt,
+        resolved_by: "name",
+      }),
+    }),
+  );
+  if (!resolved) return vm;
+  if (!applied) {
+    if (unresolvedProviderCreate(resolved)) {
+      throw new Error(
+        `the VM's provider create of generation ${vm.instance_generation} changed while it was looked up`,
+      );
+    }
+    return resolved;
+  }
+  logger.info("managed compute VM's pending create resolved by name", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    generation: vm.instance_generation,
+    found: !!instanceId,
+  });
+  return resolved;
+}
+
 // Marks the stop after provision failures that is under way, until its
 // terminal writes: kept if the provider stop fails, so reconcile finishes it.
 function giveUpStillCurrent(generation: number) {
@@ -2581,6 +2851,9 @@ async function followNewerIntent(vm: ComputeVmRow | undefined) {
 // billing unchanged.
 // The terminal writes are fenced on this give-up's mark: an owner's delete
 // or new start meanwhile (e.g. during the inspection) is followed instead.
+// A create of this generation whose instance id was never confirmed is
+// first resolved by the instance's name; if it cannot be, nothing is
+// written and the give-up is retried (resolveProviderCreate).
 async function finishStopAfterProvisionFailures(
   vm: ComputeVmRow,
   error: string,
@@ -2588,6 +2861,7 @@ async function finishStopAfterProvisionFailures(
   oldState: ComputeVmRow["state"] = vm.state,
 ) {
   const stillCurrent = giveUpStillCurrent(vm.instance_generation);
+  vm = await resolveProviderCreate(vm);
   let instanceMayExist = true;
   try {
     instanceMayExist =
@@ -2714,11 +2988,25 @@ async function provisionOnce(
   }
   provisioning = await ensureVmPublicAddress(provisioning);
   await refreshCourseVmForProvider(provisioning);
+  // Recorded before the create is sent: if the provider accepts it and its
+  // answer, or the write of its id, is lost, the instance is found by name.
+  provisioning = await markProviderCreatePending(provisioning);
   let runtime;
+  let accepted: ComputeVmRow | undefined;
   try {
-    runtime = await observeVmPhase(provisioning, "provider_create", async () =>
-      createProviderComputeVm(provisioning, volume),
-    );
+    ({ runtime, accepted } = await observeVmPhase(
+      provisioning,
+      "provider_create",
+      async () => {
+        const created = await createProviderComputeVm(provisioning, volume);
+        // the provider's id goes on the VM before anything else after its
+        // answer (the phase's work heartbeat included)
+        return {
+          runtime: created,
+          accepted: await recordAcceptedCreate(provisioning, created),
+        };
+      },
+    ));
   } catch (err) {
     if (shouldRecoverSpotCapacityFailure(provisioning, err)) {
       return await recoverFromSpotCapacityFailure(provisioning, err);
@@ -2728,23 +3016,14 @@ async function provisionOnce(
     }
     throw err;
   }
-  const latest = await getComputeVmById(provisioning.id);
-  if (!latest) return;
-  provisioning = latest;
-  // The provider accepted the create: its instance id goes on the VM before
-  // anything below can fail (the address check included; the address itself
-  // is not adopted here), so that reconcile and a stop reach this instance.
-  // A provisional id (the name, before the provider assigns one) is never
-  // inspected or stopped at the provider. Without a confirmed id, whether an
-  // instance exists is unknown: retry, and the next create finds it by name.
-  if (
-    runtime.instance_id &&
-    runtime.instance_id !== provisioning.provider_instance_id
-  ) {
-    provisioning = (await updateComputeVm(provisioning.id, {
-      provider_instance_id: runtime.instance_id,
-    }))!;
-  }
+  if (!accepted) return; // the VM row is gone
+  // The provider accepted the create, and its instance id is on the VM (the
+  // address is not adopted here, so an unexpected one is caught below), so
+  // that reconcile and a stop reach this instance. A provisional id (the
+  // name, before the provider assigns one) is never inspected or stopped at
+  // the provider. Without a confirmed id, whether an instance exists is
+  // unknown: retry, and the next create finds it by name.
+  provisioning = accepted;
   if (providerInstanceIdIsProvisional(provisioning)) {
     throw new RetryableComputeWorkError(
       "the provider accepted the VM but has not reported its instance id",
@@ -3137,6 +3416,8 @@ async function stop(vm: ComputeVmRow, keepError = false) {
 }
 
 async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
+  // (an instance whose id was never confirmed is found by name first)
+  vm = await resolveProviderCreate(vm);
   await updateComputeVm(vm.id, { state: "stopping", error });
   await observeVmPhase(vm, "provider_stop", async () =>
     stopProviderComputeVm(vm),
@@ -3180,6 +3461,8 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
 }
 
 async function remove(vm: ComputeVmRow) {
+  // (an instance whose id was never confirmed is found by name first)
+  vm = await resolveProviderCreate(vm);
   await updateComputeVm(vm.id, {
     state: "deleting",
     desired_state: "deleted",
@@ -3237,6 +3520,7 @@ async function remove(vm: ComputeVmRow) {
   try {
     await deleteComputeVmSshIdentity(vm.id);
   } catch (err) {
+    rethrowLeaseLoss(err);
     logger.warn("could not delete a deleted VM's SSH identity", {
       vm: vm.id.slice(0, 8),
       err,
@@ -3553,6 +3837,10 @@ async function reconcile(vm: ComputeVmRow) {
   ) {
     return await remove(vm);
   }
+  // The inspection, and a stop or give-up below, reach the instance by its
+  // id: an id that a create of this generation never confirmed is resolved
+  // by the instance's name first.
+  vm = await resolveProviderCreate(vm);
   const observed = await inspectAndRecordProviderComputeVm(vm);
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
@@ -3685,6 +3973,7 @@ async function reconcile(vm: ComputeVmRow) {
     try {
       cap = await nebiusComputeSpotPriceStopCap(vm);
     } catch (err) {
+      rethrowLeaseLoss(err);
       logger.warn("nebius spot price-stop check failed; using spot recovery", {
         vm_id: vm.id,
         err: `${err}`,

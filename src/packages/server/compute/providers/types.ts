@@ -24,6 +24,9 @@ export type {
 /** The @cocalc/cloud SDK calls the generic lifecycle code makes. */
 export type ManagedComputeCloud = CloudProvider & {
   getInstance: NonNullable<CloudProvider["getInstance"]>;
+  /** every instance whose name starts with namePrefix, with the id the
+   * provider assigned it (all pages) */
+  listInstances: NonNullable<CloudProvider["listInstances"]>;
 };
 
 export interface ManagedComputeProviderContext {

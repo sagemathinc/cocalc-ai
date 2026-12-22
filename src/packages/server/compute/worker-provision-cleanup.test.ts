@@ -92,9 +92,16 @@ jest.mock("./db", () => ({
     applies: (vm: any) => boolean,
     updates: (vm: any) => any,
   ) => {
-    const inject = beforeNextConditionalUpdate;
-    beforeNextConditionalUpdate = undefined;
-    inject?.();
+    // (the provider create's own marks are not the writes it waits for)
+    const marksCreate = () =>
+      applies(vmRow) &&
+      updates(vmRow).metadata?.provider_create !==
+        vmRow.metadata?.provider_create;
+    if (beforeNextConditionalUpdate && !marksCreate()) {
+      const inject = beforeNextConditionalUpdate;
+      beforeNextConditionalUpdate = undefined;
+      inject();
+    }
     if (!applies(vmRow)) return { vm: vmRow, applied: false };
     const patch = updates(vmRow);
     if (
@@ -186,6 +193,9 @@ jest.mock("./provider", () => {
         },
       };
     },
+    // a create whose answer was lost is looked up by the instance's name
+    findProviderComputeInstanceIdByName: async (vm: ComputeVmRow) =>
+      instances.find((i) => i.name === nameOf(vm))?.id,
     ensureProviderComputePublicAddress: async () => ({
       id: "addr-1",
       ip: "1.2.3.4",

@@ -977,6 +977,35 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
   }
 }
 
+/** The VM's instance name at the provider (fixed when the VM is created, and
+ * the same for every generation). */
+export function providerComputeInstanceName(
+  vm: Pick<ComputeVmRow, "provider_instance_id" | "metadata">,
+): string {
+  return `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}`;
+}
+
+/** The id the provider assigned the instance named as this VM's, or
+ * undefined when the provider has no instance of that name. Throws when the
+ * provider cannot be asked, or when more than one instance has the name. */
+export async function findProviderComputeInstanceIdByName(
+  vm: ComputeVmRow,
+): Promise<string | undefined> {
+  const name = providerComputeInstanceName(vm);
+  const { creds } = await context(vm.provider, vm.region);
+  const matches = (
+    await getComputeProviderAdapter(vm.provider).cloud.listInstances(creds, {
+      namePrefix: name,
+    })
+  ).filter((instance) => instance.name === name && !!instance.instance_id);
+  if (matches.length > 1) {
+    throw new Error(
+      `${matches.length} provider instances are named '${name}'; expected at most one`,
+    );
+  }
+  return matches[0]?.instance_id;
+}
+
 export async function setProviderComputePricing(
   vm: ComputeVmRow,
   pricingModel: "spot" | "on_demand",
