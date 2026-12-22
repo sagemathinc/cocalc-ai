@@ -24,6 +24,7 @@ import {
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   createLegacyErasureEmailKeyer,
+  importedEmail,
   legacyErasureImportConflicts,
   withoutUnsupportedEmails,
   notErasedRawRecordSql,
@@ -564,7 +565,9 @@ async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
       updated
     )
     SELECT legacy_account_id,
-           NULLIF(lower(email_address), ''),
+           -- already normalized by importedEmail (lower() would fold
+           -- an unsupported address such as a Kelvin sign into ASCII)
+           NULLIF(email_address, ''),
            COALESCE(email_address_verified, false),
            first_name,
            last_name,
@@ -904,15 +907,17 @@ async function upsertRawRecords(
         (source !== "public_paths" || !row.payload.__skip_public_path),
     );
   if (payload.length === 0) return;
-  // keyed email addresses, checked against erased accounts (never stored)
-  const emailKeys = createLegacyErasureEmailKeyer();
-  const input = await Promise.all(
-    payload.map(async (row) => ({
-      ...row,
-      email_keys: await emailKeys(row.payload?.customer_email),
-    })),
-  );
   await withLegacyMigrationWriterLock(async (client) => {
+    // keyed email addresses, checked against erased accounts (never
+    // stored); keyed under the lock, so the keyring check sees every
+    // tombstone an erasure could have written
+    const emailKeys = createLegacyErasureEmailKeyer(client);
+    const input = await Promise.all(
+      payload.map(async (row) => ({
+        ...row,
+        email_keys: await emailKeys(row.payload?.customer_email),
+      })),
+    );
     const { kept, skipped } = await withoutUnsupportedEmails(client, input);
     if (skipped.length > 0) {
       console.warn(
@@ -1043,7 +1048,8 @@ async function importFile({
 function normalizeRow(target: ImportTarget, row: Record<string, any>): void {
   if (target === "accounts") {
     row.legacy_account_id = clean(row.legacy_account_id);
-    row.email_address = clean(row.email_address)?.toLowerCase() ?? null;
+    // never trimmed or folded when erasure can't compare it
+    row.email_address = importedEmail(row.email_address);
     row.first_name = clean(row.first_name);
     row.last_name = clean(row.last_name);
     row.display_name = clean(row.display_name);
@@ -1123,7 +1129,7 @@ async function* readStripeSubscriptionCsvRows(
     const normalized = {
       subscription_id: clean(get(row, "id")) ?? "",
       stripe_customer_id: clean(get(row, "Customer ID")) ?? "",
-      customer_email: clean(get(row, "Customer Email")),
+      customer_email: importedEmail(get(row, "Customer Email")),
       plan: clean(get(row, "Plan")) ?? "",
       quantity: numberValue(get(row, "Quantity")) || 1,
       currency: (clean(get(row, "Currency")) ?? "").toLowerCase(),
@@ -1191,8 +1197,9 @@ async function filesToImport(options: Options): Promise<ImportFileSpec[]> {
   return files.sort((a, b) => order[a.target] - order[b.target]);
 }
 
-async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+// The whole import, as the command line runs it (exported for tests).
+export async function runLegacyDumpImport(argv: string[]): Promise<void> {
+  const options = parseArgs(argv);
   if (!options.dir) {
     if (options.dryRun) {
       console.log(
@@ -1248,13 +1255,15 @@ async function main(): Promise<void> {
   }
 }
 
-main()
-  .catch((err) => {
-    console.error(err);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    if (poolUsed) {
-      await getPool().end();
-    }
-  });
+if (require.main === module) {
+  runLegacyDumpImport(process.argv.slice(2))
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      if (poolUsed) {
+        await getPool().end();
+      }
+    });
+}

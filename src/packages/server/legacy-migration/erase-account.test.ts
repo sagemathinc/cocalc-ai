@@ -7,7 +7,8 @@ import getPool, { getTransactionClient } from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,6 +28,8 @@ import {
   withLegacyMigrationWriterLock,
   withoutErasedLegacyUsersSql,
 } from "./erase-account";
+import { runLegacyDumpImport } from "./import-dump";
+import { runStripeSubscriptionsCsvImport } from "./import-stripe-subscriptions-csv";
 import {
   adminUnlinkLegacyAccount,
   ensureVerifiedEmailLinksForAllAccounts,
@@ -896,6 +899,7 @@ describe("adminEraseLegacyAccount", () => {
       "COCALC_SITE_MASTER_KEY_PATH",
       "COCALC_SITE_MASTER_KEYRING_PATH",
       "COCALC_REQUIRE_SITE_MASTER_KEY",
+      "COCALC_SECRET_SETTINGS_KEY_PATH",
       "SECRETS",
     ]) {
       delete process.env[name];
@@ -1046,6 +1050,174 @@ describe("adminEraseLegacyAccount", () => {
         await client.query("ROLLBACK");
         client.release();
       }
+    });
+  });
+
+  describe("the real importers", () => {
+    let dir: string;
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), "legacy-erasure-import-"));
+    });
+    afterEach(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    async function writeAccounts(rows: object[]) {
+      await writeFile(
+        join(dir, "accounts.ndjson.gz"),
+        gzipSync(rows.map((row) => JSON.stringify(row)).join("\n") + "\n"),
+      );
+    }
+
+    async function writeStripeCsv(rows: [string, string, string][]) {
+      const file = join(dir, "stripe_subscriptions.csv");
+      await writeFile(
+        file,
+        ["id,Customer ID,Customer Email,Plan,Status"]
+          .concat(
+            rows.map(([id, cus, email]) => `${id},${cus},${email},p,active`),
+          )
+          .join("\n") + "\n",
+      );
+      return file;
+    }
+
+    it("stores an unsupported account address as given, so erasure refuses it", async () => {
+      await writeAccounts([
+        {
+          legacy_account_id: "kv",
+          email_address: "K@example.com",
+          stripe_customer_id: "cus_kv",
+        },
+        {
+          legacy_account_id: "pad",
+          email_address: " pad@example.com",
+        },
+        {
+          legacy_account_id: "ascii",
+          email_address: "  Ascii@Example.COM \t",
+        },
+      ]);
+      await runLegacyDumpImport(["--dir", dir, "--only", "accounts"]);
+      expect((await accountRow("kv")).email_address).toBe("K@example.com");
+      expect((await accountRow("pad")).email_address).toBe(" pad@example.com");
+      expect((await accountRow("ascii")).email_address).toBe(
+        "ascii@example.com",
+      );
+      // an ASCII "k" record of the same customer is not the Kelvin account's
+      await raw("stripe_subscriptions", "ss-k", {
+        subscription_id: "ss-k",
+        stripe_customer_id: "cus_kv",
+        customer_email: "k@example.com",
+      });
+      for (const commit of [false, true]) {
+        const result = await erase("kv", { commit });
+        expect(result.status).toBe("refused");
+        expect(result.refusals.join(" ")).toMatch(/can compare/);
+      }
+      expect(await rawIds()).toEqual(["stripe_subscriptions:ss-k"]);
+    });
+
+    it("holds back and reports unsupported CSV addresses after an erasure, in both importers", async () => {
+      await legacyAccount("a1");
+      expect((await erase("a1", { commit: true })).status).toBe("erased");
+      const file = await writeStripeCsv([
+        ["c-nbsp", "cus_unknown_1", " someone@example.com"],
+        ["c-bom", "cus_unknown_2", "﻿someone@example.com"],
+        ["c-ls", "cus_unknown_3", " someone@example.com"],
+        ["c-nbsp-only", "cus_unknown_4", " "],
+        ["c-kelvin", "cus_unknown_5", "K@example.com"],
+        ["c-ascii", "cus_unknown_6", " Someone@Example.com "],
+      ]);
+      const held = ["c-bom", "c-kelvin", "c-ls", "c-nbsp", "c-nbsp-only"].map(
+        (id) => `stripe_subscriptions:${id}`,
+      );
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const log = jest.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        for (const run of [
+          () => runStripeSubscriptionsCsvImport(["--file", file, "--apply"]),
+          () =>
+            runLegacyDumpImport([
+              "--dir",
+              dir,
+              "--only",
+              "stripe_subscriptions",
+            ]),
+        ]) {
+          await getPool().query(`DELETE FROM legacy_migration_raw_records`);
+          warn.mockClear();
+          await run();
+          expect(await rawIds()).toEqual(["stripe_subscriptions:c-ascii"]);
+          const warned = warn.mock.calls.map((c) => `${c[0]}`).join("\n");
+          for (const id of held) expect(warned).toContain(id);
+          const { rows } = await getPool().query(
+            `SELECT payload->>'customer_email' AS email
+               FROM legacy_migration_raw_records`,
+          );
+          expect(rows[0].email).toBe("someone@example.com");
+        }
+      } finally {
+        warn.mockRestore();
+        log.mockRestore();
+      }
+    });
+
+    it("checks the keyring under the writer lock, so an erasure committed meanwhile counts", async () => {
+      const file = await writeStripeCsv([
+        ["c-1", "cus_unknown_1", "someone@example.com"],
+      ]);
+      const blocker = await getTransactionClient();
+      let settled = false;
+      let importing: Promise<void> | undefined;
+      try {
+        await blocker.query("SELECT pg_advisory_xact_lock($1)", [
+          LEGACY_MIGRATION_WRITER_LOCK,
+        ]);
+        importing = runStripeSubscriptionsCsvImport([
+          "--file",
+          file,
+          "--apply",
+        ]).finally(() => {
+          settled = true;
+        });
+        importing.catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        expect(settled).toBe(false);
+        // an erasure keyed with a key this keyring lacks commits meanwhile
+        await blocker.query(
+          `INSERT INTO legacy_migration_accounts
+             (legacy_account_id, metadata, created, updated)
+           VALUES ('gone', '{"erased":{"email_key":"x","email_key_id":"other-key"}}'::jsonb,
+                   NOW(), NOW())`,
+        );
+        await blocker.query("COMMIT");
+      } catch (err) {
+        await blocker.query("ROLLBACK");
+        throw err;
+      } finally {
+        blocker.release();
+      }
+      await expect(importing).rejects.toThrow(
+        /lacks keys erased accounts were keyed with \(other-key\)/,
+      );
+      expect(await rawIds()).toEqual([]);
+    });
+
+    it("refuses a fresh erasure under a keyring that lacks an earlier erasure's key", async () => {
+      await legacyAccount("a1");
+      await legacyAccount("b2");
+      expect((await erase("a1", { commit: true })).status).toBe("erased");
+      setLegacyErasureEmailKeysForTesting([KEY_2]);
+      try {
+        await expect(erase("b2", { commit: true })).rejects.toThrow(
+          /lacks keys erased accounts were keyed with/,
+        );
+      } finally {
+        setLegacyErasureEmailKeysForTesting([KEY_1]);
+      }
+      expect((await accountRow("b2")).email_address).toBe("b2@example.com");
+      expect((await erase("b2", { commit: true })).status).toBe("erased");
     });
   });
 });

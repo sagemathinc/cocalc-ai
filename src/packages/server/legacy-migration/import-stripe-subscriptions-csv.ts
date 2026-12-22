@@ -8,6 +8,7 @@ import { readFile } from "fs/promises";
 import getPool from "@cocalc/database/pool";
 import {
   createLegacyErasureEmailKeyer,
+  importedEmail,
   legacyErasureImportConflicts,
   withoutUnsupportedEmails,
   notErasedRawRecordSql,
@@ -150,7 +151,7 @@ function normalizeRows(text: string): StripeSubscriptionCsvRow[] {
     .map((row) => ({
       subscription_id: clean(get(row, "id")) ?? "",
       stripe_customer_id: clean(get(row, "Customer ID")) ?? "",
-      customer_email: clean(get(row, "Customer Email")),
+      customer_email: importedEmail(get(row, "Customer Email")),
       plan: clean(get(row, "Plan")) ?? "",
       quantity: numberValue(get(row, "Quantity")) || 1,
       currency: (clean(get(row, "Currency")) ?? "").toLowerCase(),
@@ -189,17 +190,19 @@ async function ensureRawRecordsSchema(): Promise<void> {
 
 async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
   await ensureRawRecordsSchema();
-  // keyed email addresses, checked against erased accounts (never stored)
-  const emailKeys = createLegacyErasureEmailKeyer();
-  const input = await Promise.all(
-    rows.map(async (row) => ({
-      source: SOURCE,
-      legacy_id: row.subscription_id,
-      payload: row,
-      email_keys: await emailKeys(row.customer_email),
-    })),
-  );
   await withLegacyMigrationWriterLock(async (client) => {
+    // keyed email addresses, checked against erased accounts (never
+    // stored); keyed under the lock, so the keyring check sees every
+    // tombstone an erasure could have written
+    const emailKeys = createLegacyErasureEmailKeyer(client);
+    const input = await Promise.all(
+      rows.map(async (row) => ({
+        source: SOURCE,
+        legacy_id: row.subscription_id,
+        payload: row,
+        email_keys: await emailKeys(row.customer_email),
+      })),
+    );
     const { kept, skipped } = await withoutUnsupportedEmails(client, input);
     if (skipped.length > 0) {
       console.warn(
@@ -264,8 +267,11 @@ function summarize(rows: StripeSubscriptionCsvRow[]): void {
   }
 }
 
-async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+// The whole import, as the command line runs it (exported for tests).
+export async function runStripeSubscriptionsCsvImport(
+  argv: string[],
+): Promise<void> {
+  const options = parseArgs(argv);
   const rows = normalizeRows(await readFile(options.file!, "utf8"));
   console.log(`${options.apply ? "apply" : "dry-run"} ${options.file}`);
   summarize(rows);
@@ -275,13 +281,15 @@ async function main(): Promise<void> {
   }
 }
 
-main()
-  .catch((err) => {
-    console.error(err);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    if (poolUsed) {
-      await getPool().end();
-    }
-  });
+if (require.main === module) {
+  runStripeSubscriptionsCsvImport(process.argv.slice(2))
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      if (poolUsed) {
+        await getPool().end();
+      }
+    });
+}

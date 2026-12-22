@@ -39,11 +39,20 @@ of the canonical email address (email_key, with the id of the master key it
 was computed with). This is retained pseudonymous data, kept only so the
 importers can quarantine later records that name that address and are
 attributed to no live account. Its key is derived from the site master key
-(purpose legacy-erasure-email:v1), which is held outside the database;
-retiring and then dropping the master key it was computed with ends the
-quarantine of that address. Without a master key an erasure is refused (fail
-closed), as is an import. When a record's address can no longer be compared
-(an erased account without a key), the record is a conflict. An import skips a record that matches an erased address unless it is
+(purpose legacy-erasure-email:v1), which is held outside the database. The
+keyring must still hold every key id a tombstone names: otherwise erasure
+and every import of a record with a supported address fail closed (checked
+under the lock, on the same transaction). Without a master key an erasure is
+refused, as is an import of a record with a supported address; records with
+no or an unsupported address need no key. When a record's address can no
+longer be compared (an erased account without a key), the record is a
+conflict. Unsupported addresses (anything but printable ASCII with one @)
+are never trimmed or folded by the importers: while any account is erased
+they are held back, and an account with one is refused. Gap: rows imported
+before this change may already hold a folded address (a Kelvin sign stored
+as "k"), which can't be recovered; and existing email-only rows with an
+unsupported address are not candidates, so erasure neither finds nor
+reports them. An import skips a record that matches an erased address unless it is
 positively attributed to a live account (a live account's id in its metadata,
 or a live account's customer id); unknown or missing attribution is
 quarantined. Every quarantined record, and every skipped record that also
@@ -428,11 +437,7 @@ export function classifyEmail(value: unknown): EmailClass {
   if (value === undefined || value === null) return { kind: "absent" };
   if (typeof value !== "string") return { kind: "unsupported" };
   if (/[^\x00-\x7f]/.test(value)) return { kind: "unsupported" };
-  let start = 0;
-  let end = value.length;
-  while (start < end && ASCII_SPACE.includes(value[start])) start++;
-  while (end > start && ASCII_SPACE.includes(value[end - 1])) end--;
-  const trimmed = value.slice(start, end);
+  const trimmed = asciiTrim(value);
   if (trimmed === "") return { kind: "absent" };
   if (!/^[!-~]+$/.test(trimmed)) return { kind: "unsupported" };
   const parts = trimmed.split("@");
@@ -450,6 +455,26 @@ export function classifyEmail(value: unknown): EmailClass {
   return { kind: "ok", canonical: `${local}@${domain}` };
 }
 
+function asciiTrim(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && ASCII_SPACE.includes(value[start])) start++;
+  while (end > start && ASCII_SPACE.includes(value[end - 1])) end--;
+  return value.slice(start, end);
+}
+
+// An email address as the importers store it: a supported one ASCII-trimmed
+// and lowercased; an unsupported one exactly as given (never trimmed or
+// folded, so erasure still sees it as unsupported); null when absent.
+export function importedEmail(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const s = typeof value === "string" ? value : `${value}`;
+  const c = classifyEmail(s);
+  if (c.kind === "absent") return null;
+  if (c.kind === "unsupported") return s;
+  return asciiTrim(s).toLowerCase();
+}
+
 export function canonicalEmail(value: unknown): string | null {
   const c = classifyEmail(value);
   return c.kind === "ok" ? c.canonical : null;
@@ -459,8 +484,8 @@ let emailKeysForTesting: Buffer[] | undefined;
 
 // HMAC keys for erased email addresses: one per site master key in the
 // keyring (active first), derived for this purpose. The keys never touch the
-// database; rotating the master key away (retiring and then dropping the
-// old key) ends the quarantine of addresses keyed with it.
+// database. Dropping a key a tombstone names doesn't end its quarantine:
+// keyringWithErasedKeyIds then refuses the keyring (fail closed).
 async function emailHmacKeys(): Promise<{ id: string; key: Buffer }[]> {
   if (emailKeysForTesting != null) {
     if (emailKeysForTesting.length === 0) throw Error("no site master key");
@@ -503,31 +528,35 @@ function emailHmac(key: Buffer, canonical: string): string {
 // master key), for notErasedRawRecordSql's emailKeys.
 export async function legacyErasureEmailKeys(
   email: unknown,
+  client?: PoolClient,
 ): Promise<string[]> {
-  return await createLegacyErasureEmailKeyer()(email);
+  return await createLegacyErasureEmailKeyer(client)(email);
 }
 
 // For a batch: reads the keyring at most once, and only if some address
-// needs keys (a batch without email addresses needs no master key).
-export function createLegacyErasureEmailKeyer(): (
-  email: unknown,
-) => Promise<string[]> {
+// needs keys (a batch without supported email addresses needs no master
+// key). The keyring is checked against the tombstones' key ids on the given
+// client, which must hold the writer lock (or the erasure's exclusive lock)
+// so no erasure can add a key id between the check and the write.
+export function createLegacyErasureEmailKeyer(
+  client?: PoolClient,
+): (email: unknown) => Promise<string[]> {
   let keys: Promise<{ id: string; key: Buffer }[]> | undefined;
   return async (email) => {
     const canonical = canonicalEmail(email);
     if (canonical == null) return [];
-    keys ??= keyringWithErasedKeyIds();
+    keys ??= keyringWithErasedKeyIds(client);
     return (await keys).map(({ key }) => emailHmac(key, canonical));
   };
 }
 
 // The keyring, refusing one that lacks a master key an erasure keyed an
 // address with (a wrong or partial keyring would match nothing: fail open).
-async function keyringWithErasedKeyIds(): Promise<
-  { id: string; key: Buffer }[]
-> {
+async function keyringWithErasedKeyIds(
+  client?: PoolClient,
+): Promise<{ id: string; key: Buffer }[]> {
   const keys = await emailHmacKeys();
-  const { rows } = await getPool().query<{ id: string }>(
+  const { rows } = await (client ?? getPool()).query<{ id: string }>(
     `SELECT DISTINCT metadata->'${ERASED_METADATA_KEY}'->>'email_key_id' AS id
        FROM legacy_migration_accounts
       WHERE metadata->'${ERASED_METADATA_KEY}'->>'email_key_id' IS NOT NULL`,
@@ -575,12 +604,15 @@ export async function withoutUnsupportedEmails<
 
 // The key kept in an erased account's tombstone (active master key).
 async function erasedEmailKey(
+  client: PoolClient,
   email: unknown,
 ): Promise<{ email_key: string; email_key_id: string } | null> {
   const canonical = canonicalEmail(email);
   if (canonical == null) return null;
-  // fails (and so refuses the erasure) when no site master key is available
-  const [active] = await emailHmacKeys();
+  // fails (and so refuses the erasure) when no site master key is available,
+  // or the keyring lacks a key an earlier erasure used (a wrong keyring's
+  // hash would later block imports under the right one)
+  const [active] = await keyringWithErasedKeyIds(client);
   return {
     email_key: emailHmac(active.key, canonical),
     email_key_id: active.id,
@@ -800,7 +832,7 @@ export async function adminEraseLegacyAccount({
     // once erased, with the address's keyed hash.
     const recordEmailKeys = new Map<RawRecord, string[]>();
     if (account.email_address == null && previous?.email_key != null) {
-      const legacyErasureEmailKeys = createLegacyErasureEmailKeyer();
+      const legacyErasureEmailKeys = createLegacyErasureEmailKeyer(client);
       for (const record of candidates) {
         if (typeof record.payload?.customer_email === "string") {
           recordEmailKeys.set(
@@ -915,7 +947,7 @@ export async function adminEraseLegacyAccount({
       deleted_raw_records: deleted,
       ...(previous?.email_key != null
         ? { email_key: previous.email_key, email_key_id: previous.email_key_id }
-        : ((await erasedEmailKey(account.email_address)) ?? {})),
+        : ((await erasedEmailKey(client, account.email_address)) ?? {})),
       linked_accounts: links.rows.length,
       forced_linked: links.rows.length > 0,
       payment_record: {
