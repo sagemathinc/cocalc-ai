@@ -50,12 +50,26 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
     }),
   };
 });
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
   updateComputeVmProviderObservation: (...a: any[]) =>
     (updateComputeVmProviderObservation as any)(...a),
+  // (the locked writes, e.g. recording that an instance exists)
+  updateComputeVmIf: async (
+    _id: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
+  ) => {
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    vmRow = { ...vmRow, ...updates(vmRow) };
+    return { vm: vmRow, applied: true };
+  },
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));

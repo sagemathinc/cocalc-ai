@@ -795,13 +795,20 @@ export async function appendComputeEvent(opts: {
   new_state?: string;
   status: string;
   details?: Record<string, any>;
+  /** Record it only if this VM has no event with the same idempotency key
+   * yet: a retried step that records it again does not append twice. */
+  once?: boolean;
 }) {
   await pool().query(
     `INSERT INTO compute_resource_events (
        id, resource_kind, resource_id, owner_account_id, project_id,
        actor_account_id, actor_kind, action, idempotency_key, old_state,
        new_state, status, details, created_at
-     ) VALUES ($1,'vm',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())`,
+     ) SELECT $1,'vm',$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW()
+       WHERE NOT $13::boolean OR NOT EXISTS (
+         SELECT 1 FROM compute_resource_events
+          WHERE resource_id=$2::uuid AND idempotency_key=$8
+       )`,
     [
       randomUUID(),
       opts.vm.id,
@@ -815,6 +822,7 @@ export async function appendComputeEvent(opts: {
       opts.new_state ?? null,
       opts.status,
       opts.details ?? {},
+      opts.once === true,
     ],
   );
 }
@@ -1003,6 +1011,20 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
   return rows.length;
 }
 
+/** VMs with a stop after provision failures still unfinished (marked):
+ * meant to stay stopped, not deleted. */
+export async function listComputeVmsWithUnfinishedGiveUp() {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms
+      WHERE deleted_at IS NULL
+        AND desired_state='stopped'
+        AND ${COMPUTE_VM_V2_SQL}
+        AND COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
+      ORDER BY updated_at`,
+  );
+  return rows;
+}
+
 export async function enqueueComputeReconciliation(limit = 100) {
   const { rows } = await pool().query<{ id: string }>(
     `SELECT id FROM compute_vms
@@ -1011,7 +1033,12 @@ export async function enqueueComputeReconciliation(limit = 100) {
        -- An intentional stop on a provider whose stop does not keep the
        -- instance (e.g. Nebius) deletes it while retaining its disks.
        -- Provider inventory still detects an unexpected live instance.
-       AND NOT (provider = ANY($2::text[]) AND desired_state='stopped' AND state='stopped')
+       AND (
+         NOT (provider = ANY($2::text[]) AND desired_state='stopped' AND state='stopped')
+         -- except a stop after provision failures that is not finished
+         -- (still marked): it is reconciled, so that it finishes
+         OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
+       )
      ORDER BY updated_at ASC LIMIT $1`,
     [
       limit,

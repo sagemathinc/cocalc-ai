@@ -5,8 +5,11 @@
 
 // A failed attempt counts only toward the start it belongs to: an owner's
 // stop and new start that land after the attempt failed, and before its
-// failure is recorded, never inherit it. Real work handler, real owner
-// requests and real database writes; only the provider is faked.
+// failure is recorded, never inherit it. A stop never writes stale state or
+// metadata over an owner's new start made while it runs, and a give-up's
+// event is recorded once however its last step is retried. Real work
+// handler, real owner requests and real database writes; only the provider
+// (and project access) is faked.
 
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
@@ -18,24 +21,73 @@ import {
 } from "./schema";
 import { requestScheduledVmState } from "./scheduled-stop";
 import type { ComputeVmRow, ComputeWorkRow } from "./types";
-import { handleComputeWork, PROVISION_FAILURE_LIMIT } from "./worker";
-import { stopProviderComputeVm } from "./provider";
+import {
+  enforceComputeVmFunding,
+  handleComputeWork,
+  PROVISION_FAILURE_LIMIT,
+} from "./worker";
+import {
+  closeDedicatedHostPurchaseSessionForAccount,
+  reconcileDedicatedHostPurchaseSessionForAccount,
+} from "@cocalc/server/project-host/spend";
+import { inspectProviderComputeVm, stopProviderComputeVm } from "./provider";
 
 // runs once, just before the attempt's failure is recorded
 let beforeFailureIsRecorded: (() => Promise<void>) | undefined;
+// runs once, while a stop syncs the VM's project access
+let duringProjectAccessSync: (() => Promise<void>) | undefined;
+// the next write that clears the give-up's mark fails with this SQLSTATE
+let markClearConflict: string | undefined;
+
+const changes = (patch: any, row: any, key: string) =>
+  patch?.metadata !== undefined &&
+  JSON.stringify(patch.metadata[key]) !== JSON.stringify(row.metadata?.[key]);
 
 jest.mock("./db", () => {
   const actual = jest.requireActual("./db");
   return {
     ...actual,
-    updateComputeVmIf: async (...args: any[]) => {
-      const inject = beforeFailureIsRecorded;
-      beforeFailureIsRecorded = undefined;
-      await inject?.();
-      return await actual.updateComputeVmIf(...args);
+    updateComputeVmIf: async (
+      id: string,
+      applies: (vm: any) => boolean,
+      updates: (vm: any) => any,
+    ) => {
+      // (applies and updates have no effects but their result: probing them
+      // on the row finds the write that records a failure)
+      if (beforeFailureIsRecorded) {
+        const row = await actual.getComputeVmById(id);
+        if (applies(row) && changes(updates(row), row, "provision_failures")) {
+          const inject = beforeFailureIsRecorded;
+          beforeFailureIsRecorded = undefined;
+          await inject();
+        }
+      }
+      return await actual.updateComputeVmIf(id, applies, (row: any) => {
+        const patch = updates(row);
+        if (
+          markClearConflict &&
+          row.metadata?.provision_failures?.stop_requested &&
+          patch.metadata &&
+          !patch.metadata.provision_failures
+        ) {
+          const code = markClearConflict;
+          markClearConflict = undefined;
+          throw Object.assign(new Error(`lock conflict ${code}`), { code });
+        }
+        return patch;
+      });
     },
   };
 });
+jest.mock("./project-access", () => ({
+  ...jest.requireActual("./project-access"),
+  listComputeVmProjectAccess: async () => {
+    const inject = duringProjectAccessSync;
+    duringProjectAccessSync = undefined;
+    await inject?.();
+    return [];
+  },
+}));
 jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
   inspectProviderComputeVm: jest.fn(async () => ({
@@ -60,9 +112,33 @@ jest.mock("@cocalc/server/cloud/dns", () => ({
   ...jest.requireActual("@cocalc/server/cloud/dns"),
   deleteHostDns: jest.fn(async () => {}),
 }));
+// runs once, while funding enforcement reads the owner's policy snapshot
+let duringFundingSnapshot: (() => Promise<void>) | undefined;
+jest.mock("@cocalc/server/project-host/admission", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/admission"),
+  getDedicatedHostPolicySnapshotForAccount: async () => {
+    const inject = duringFundingSnapshot;
+    duringFundingSnapshot = undefined;
+    await inject?.();
+    return {};
+  },
+  applyDedicatedHostFundingModeOverride: (snapshot: any) => snapshot,
+  selectDedicatedHostFundingLane: () => "prepaid",
+}));
+// the funding decision: the account is at risk (marked, nothing stopped)
+jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/spend-enforcement"),
+  evaluateDedicatedHostBillingEnforcement: () => ({
+    action: "mark_at_risk",
+    state: "at_risk",
+    reason_code: "test",
+    reason: "low balance",
+  }),
+}));
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
+  closeDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
 }));
 
 const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
@@ -77,13 +153,32 @@ afterAll(after);
 beforeEach(async () => {
   jest.clearAllMocks();
   beforeFailureIsRecorded = undefined;
+  duringProjectAccessSync = undefined;
+  duringFundingSnapshot = undefined;
+  markClearConflict = undefined;
+  jest.mocked(inspectProviderComputeVm).mockResolvedValue({
+    status: "missing",
+    instance: undefined,
+  } as any);
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_resource_events");
   await getPool().query("DELETE FROM compute_vms");
 });
 
 // A GCP VM being brought up, one failure short of the limit.
-async function failingVm(): Promise<ComputeVmRow> {
+async function failingVm(overrides: Record<string, any> = {}) {
+  const vm = await insertVm();
+  if (Object.keys(overrides).length) {
+    const sets = Object.keys(overrides).map((k, i) => `${k}=$${i + 2}`);
+    await getPool().query(
+      `UPDATE compute_vms SET ${sets.join(", ")} WHERE id=$1`,
+      [vm.id, ...Object.values(overrides)],
+    );
+  }
+  return (await getComputeVmById(vm.id))!;
+}
+
+async function insertVm(): Promise<ComputeVmRow> {
   const { rows } = await getPool().query<ComputeVmRow>(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,provider,region,zone,machine_type,provider_instance_id,desired_pricing_model,effective_pricing_model,instance_generation,state,desired_state,stop_after_minutes,stop_generation,metadata)
      VALUES ($1::uuid,$2,$3,'race-test',$1::uuid::text || '.example',2,'account-prepaid','gcp','us-west1','us-west1-a','e2-small','race-test-instance','on_demand','on_demand',1,'failed','running',NULL,1,$4) RETURNING *`,
@@ -157,5 +252,134 @@ postgresIt(
       error: `could not start after ${PROVISION_FAILURE_LIMIT} attempts: Error: provider exploded`,
     });
     expect(after.metadata?.provision_failures).toBeUndefined();
+  },
+);
+
+// the instance a stop finds running
+const runningInstance = () =>
+  jest.mocked(inspectProviderComputeVm).mockResolvedValue({
+    status: "running",
+    instance: { instance_id: "race-test-instance", status: "running" },
+  } as any);
+
+async function queuedWork(id: string) {
+  const { rows } = await getPool().query(
+    "SELECT action FROM compute_resource_work WHERE resource_id=$1 AND state='queued'",
+    [id],
+  );
+  return rows.map(({ action }) => action);
+}
+
+describe("an owner's new start during a stop's project-access sync", () => {
+  postgresIt(
+    "a normal stop (no failures) keeps the new start: its mark, its state, its work",
+    async () => {
+      const ready = await failingVm({
+        state: "ready",
+        ready_at: new Date(Date.now() - 3_600_000),
+        metadata: {
+          billing: { stopped_rate: rate, running_rates: { on_demand: rate } },
+        },
+      });
+      await ownerRequests(ready.id, "stopped");
+      runningInstance();
+      duringProjectAccessSync = () => ownerRequests(ready.id, "running");
+      await work(ready, "reconcile");
+      expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+      const after = (await getComputeVmById(ready.id))!;
+      expect(after).toMatchObject({
+        desired_state: "running",
+        state: "starting",
+        stop_generation: 3,
+        error: null,
+      });
+      expect(after.metadata?.start_awaiting_ready).toBe(true);
+      expect(await queuedWork(ready.id)).toContain("start");
+    },
+  );
+
+  postgresIt(
+    "a give-up's stop does not put its failures back on the new start",
+    async () => {
+      const vm = await failingVm();
+      // the instance runs, but without an address it is never ready
+      runningInstance();
+      duringProjectAccessSync = () => ownerRequests(vm.id, "running");
+      await work(vm, "reconcile");
+      expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+      const after = (await getComputeVmById(vm.id))!;
+      expect(after).toMatchObject({
+        desired_state: "running",
+        state: "starting",
+        stop_generation: 2,
+        error: null,
+      });
+      expect(after.metadata?.provision_failures).toBeUndefined();
+      expect(after.metadata?.start_awaiting_ready).toBe(true);
+      expect(await queuedWork(vm.id)).toContain("start");
+    },
+  );
+});
+
+postgresIt(
+  "a give-up's event is recorded once when clearing its mark is retried",
+  async () => {
+    const vm = await failingVm();
+    markClearConflict = "40001";
+    await expect(work(vm, "provision")).rejects.toThrow("lock conflict 40001");
+    const marked = (await getComputeVmById(vm.id))!;
+    expect(marked.metadata?.provision_failures?.stop_requested).toBe(true);
+    await work(marked, "reconcile");
+    const after = (await getComputeVmById(vm.id))!;
+    expect(after).toMatchObject({ desired_state: "stopped", state: "stopped" });
+    expect(after.metadata?.provision_failures).toBeUndefined();
+    const { rows } = await getPool().query(
+      "SELECT idempotency_key FROM compute_resource_events WHERE resource_id=$1 AND action='provision_failed'",
+      [vm.id],
+    );
+    expect(rows).toHaveLength(1);
+  },
+);
+
+postgresIt(
+  "funding enforcement does not put back a copy read before a give-up",
+  async () => {
+    const vm = await failingVm();
+    // while enforcement reads the snapshot (from the count-2 row), the last
+    // attempt fails and gives up, and its stopped billing (no create was
+    // accepted: closing what is open) fails once
+    duringFundingSnapshot = async () => {
+      jest
+        .mocked(closeDedicatedHostPurchaseSessionForAccount)
+        .mockRejectedValueOnce(new Error("purchases unavailable"));
+      await expect(work(vm, "provision")).rejects.toThrow(
+        "purchases unavailable",
+      );
+    };
+    await enforceComputeVmFunding();
+    const marked = (await getComputeVmById(vm.id))!;
+    expect(marked.metadata?.billing?.enforcement?.state).toBe("at_risk");
+    expect(marked.metadata?.provision_failures).toMatchObject({
+      count: PROVISION_FAILURE_LIMIT,
+      stop_requested: true,
+    });
+    expect(marked.desired_state).toBe("stopped");
+    // so the next reconcile finishes the give-up: its billing closes what
+    // is open, and opens nothing (no boot storage)
+    jest.mocked(closeDedicatedHostPurchaseSessionForAccount).mockClear();
+    jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount).mockClear();
+    await work(marked, "reconcile");
+    const after = (await getComputeVmById(vm.id))!;
+    expect(after).toMatchObject({
+      state: "stopped",
+      billing_state: "stopped",
+    });
+    expect(after.metadata?.provision_failures).toBeUndefined();
+    expect(
+      jest.mocked(closeDedicatedHostPurchaseSessionForAccount),
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount),
+    ).not.toHaveBeenCalled();
   },
 );

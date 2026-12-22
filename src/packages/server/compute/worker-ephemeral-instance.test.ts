@@ -41,6 +41,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -242,11 +246,40 @@ describe("no capacity at start", () => {
   });
 
   it("(control) other errors still fail the work", async () => {
+    // a fake clock, so the second attempt is a second later
+    jest.useFakeTimers({
+      doNotFake: [
+        "nextTick",
+        "setImmediate",
+        "setTimeout",
+        "setInterval",
+        "clearTimeout",
+        "clearInterval",
+        "queueMicrotask",
+      ],
+    });
+    const t0 = Date.parse("2026-12-12T00:00:00Z");
+    jest.setSystemTime(t0);
     vmRow = vm({ home_volume_id: null, state: "stopped" });
     observed = { status: "missing", instance: undefined };
     createError = new Error("provider exploded");
     await expect(startWork()).rejects.toThrow("provider exploded");
     expect(vmRow.desired_state).toBe("running");
+    // the failure is counted, once
+    const counted = vmRow.metadata.provision_failures;
+    expect(counted).toMatchObject({
+      count: 1,
+      last_error: "Error: provider exploded",
+    });
+    expect(counted.stop_requested).toBeUndefined();
+    // a failure right after it (closer than a reconcile pass) is not counted
+    jest.setSystemTime(t0 + 1000);
+    try {
+      await expect(startWork()).rejects.toThrow("provider exploded");
+      expect(vmRow.metadata.provision_failures).toEqual(counted);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("suggests another machine only where a stopped VM can change to one", () => {
