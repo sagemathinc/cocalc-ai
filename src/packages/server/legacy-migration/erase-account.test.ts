@@ -1155,7 +1155,8 @@ describe("adminEraseLegacyAccount", () => {
             `SELECT payload->>'customer_email' AS email
                FROM legacy_migration_raw_records`,
           );
-          expect(rows[0].email).toBe("someone@example.com");
+          // ASCII-trimmed, not lowercased (as the CSV had it)
+          expect(rows[0].email).toBe("Someone@Example.com");
         }
       } finally {
         warn.mockRestore();
@@ -1182,7 +1183,20 @@ describe("adminEraseLegacyAccount", () => {
           settled = true;
         });
         importing.catch(() => {});
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        // wait until the import is queued on the advisory lock (asked on
+        // the blocker's own connection: the pool may have none to spare)
+        for (let i = 0; ; i++) {
+          const { rows } = await blocker.query(
+            `SELECT 1 FROM pg_locks
+              WHERE locktype = 'advisory' AND mode = 'ShareLock'
+                AND NOT granted`,
+          );
+          if (rows.length > 0) break;
+          if (i > 400 || settled) {
+            throw new Error("the import never waited on the lock");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
         expect(settled).toBe(false);
         // an erasure keyed with a key this keyring lacks commits meanwhile
         await blocker.query(
@@ -1218,6 +1232,54 @@ describe("adminEraseLegacyAccount", () => {
       }
       expect((await accountRow("b2")).email_address).toBe("b2@example.com");
       expect((await erase("b2", { commit: true })).status).toBe("erased");
+    });
+
+    it("rejects malformed identity fields in a dump before they become ownership evidence", async () => {
+      await writeAccounts([
+        { legacy_account_id: "a", email_address: ["A@example.com"] },
+        { legacy_account_id: ["arr"], email_address: "arr@example.com" },
+        { legacy_account_id: "ok", email_address: "ok@example.com" },
+      ]);
+      const purchases = [
+        { id: "p-array", legacy_account_id: ["ok"], cost: 1 },
+        { id: "p-object", legacy_account_id: { id: "ok" }, cost: 1 },
+        { id: "p-number", legacy_account_id: 7, cost: 1 },
+        { id: 17, legacy_account_id: "ok", cost: 1 },
+        { id: "p-missing", cost: 1 },
+      ];
+      await writeFile(
+        join(dir, "purchases.ndjson.gz"),
+        gzipSync(purchases.map((row) => JSON.stringify(row)).join("\n") + "\n"),
+      );
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const log = jest.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await runLegacyDumpImport([
+          "--dir",
+          dir,
+          "--only",
+          "accounts,purchases",
+        ]);
+        const warned = warn.mock.calls.map((c) => `${c[0]}`).join("\n");
+        expect(warned).toMatch(/accounts row 1 .*malformed email_address/);
+        expect(warned).toMatch(/accounts row 2 .*malformed legacy_account_id/);
+        expect(warned).toMatch(/purchases row 1 .*malformed legacy_account_id/);
+        expect(warned).toMatch(/purchases row 2 .*malformed legacy_account_id/);
+        expect(warned).toMatch(/purchases row 3 .*malformed legacy_account_id/);
+      } finally {
+        warn.mockRestore();
+        log.mockRestore();
+      }
+      expect(await accountRow("a")).toBeUndefined();
+      expect(await accountRow("arr")).toBeUndefined();
+      expect((await accountRow("ok")).email_address).toBe("ok@example.com");
+      expect(await rawIds()).toEqual(["purchases:17", "purchases:p-missing"]);
+      const preview = await erase("ok");
+      expect(preview.status).toBe("erasable");
+      const result = await erase("ok", { commit: true });
+      expect(result.status).toBe("erased");
+      // only the well-formed record of the account was deleted
+      expect(await rawIds()).toEqual(["purchases:p-missing"]);
     });
   });
 });

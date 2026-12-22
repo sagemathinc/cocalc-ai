@@ -56,6 +56,8 @@ type Options = {
 type ImportStats = {
   file: string;
   repairedRows: number;
+  // rows rejected for a malformed identity field (malformedIdentityFields)
+  malformedRows: number;
   rows: number;
   batches: number;
   publicPathDetails?: PublicPathImportCounters;
@@ -1010,11 +1012,23 @@ async function importFile({
     target === "public_paths" ? publicPathCounterSnapshot() : undefined;
   let rows = 0;
   let batches = 0;
+  let malformedRows = 0;
+  let line = 0;
   const source =
     format === "stripe-csv"
       ? readStripeSubscriptionCsvRows(file, options.limit)
       : readRows(file, options.limit);
   for await (const row of source) {
+    line += 1;
+    const malformed = malformedIdentityFields(target, row);
+    if (malformed.length > 0) {
+      // never coerced: ["a"] must not become the owner "a"
+      malformedRows += 1;
+      console.warn(
+        `skipped ${target} row ${line} of ${basename(file)}: malformed ${malformed.join(", ")} (not a ${malformed.length > 1 ? "string each" : "string"}); fix the source and import it again`,
+      );
+      continue;
+    }
     normalizeRow(target, row);
     if (
       target === "projects" &&
@@ -1038,6 +1052,7 @@ async function importFile({
     file,
     rows,
     batches,
+    malformedRows,
     repairedRows: repairedRows - repairedRowsStart,
     publicPathDetails: publicPathCountersStart
       ? publicPathCounterDelta(publicPathCountersStart)
@@ -1045,11 +1060,48 @@ async function importFile({
   };
 }
 
+// A row's identity fields (ids and the account email address) that are
+// present but malformed: they must be strings (record ids may also be
+// numbers). Missing (null or undefined) is not malformed. clean() would
+// stringify such a value, e.g. turn a purchase's legacy_account_id ["a"]
+// into the owner "a", which erasure would then take as positive evidence.
+const IDENTITY_FIELDS: Record<ImportTarget, string[]> = {
+  accounts: ["legacy_account_id", "email_address"],
+  projects: ["legacy_project_id", "owner_legacy_account_id"],
+  project_names: ["id", "legacy_account_id", "legacy_project_id"],
+  artifacts: ["legacy_project_id"],
+  purchases: ["id", "legacy_account_id", "legacy_project_id"],
+  subscriptions: ["id", "legacy_account_id", "legacy_project_id"],
+  stripe_subscriptions: [],
+  site_licenses: ["id", "legacy_account_id", "legacy_project_id"],
+  public_paths: ["id", "project_id"],
+};
+const NUMERIC_ID_FIELDS = new Set(["id"]);
+
+function malformedIdentityFields(
+  target: ImportTarget,
+  row: Record<string, any>,
+): string[] {
+  if (row == null || typeof row !== "object" || Array.isArray(row)) {
+    return ["row"];
+  }
+  return IDENTITY_FIELDS[target].filter((field) => {
+    const value = row[field];
+    if (value === undefined || value === null) return false;
+    if (typeof value === "string") return false;
+    return !(
+      NUMERIC_ID_FIELDS.has(field) &&
+      typeof value === "number" &&
+      Number.isFinite(value)
+    );
+  });
+}
+
 function normalizeRow(target: ImportTarget, row: Record<string, any>): void {
   if (target === "accounts") {
     row.legacy_account_id = clean(row.legacy_account_id);
     // never trimmed or folded when erasure can't compare it
-    row.email_address = importedEmail(row.email_address);
+    row.email_address = importedEmail(row.email_address, { lowercase: true });
     row.first_name = clean(row.first_name);
     row.last_name = clean(row.last_name);
     row.display_name = clean(row.display_name);
@@ -1129,7 +1181,9 @@ async function* readStripeSubscriptionCsvRows(
     const normalized = {
       subscription_id: clean(get(row, "id")) ?? "",
       stripe_customer_id: clean(get(row, "Customer ID")) ?? "",
-      customer_email: importedEmail(get(row, "Customer Email")),
+      customer_email: importedEmail(get(row, "Customer Email"), {
+        lowercase: false,
+      }),
       plan: clean(get(row, "Plan")) ?? "",
       quantity: numberValue(get(row, "Quantity")) || 1,
       currency: (clean(get(row, "Currency")) ?? "").toLowerCase(),
@@ -1229,6 +1283,11 @@ export async function runLegacyDumpImport(argv: string[]): Promise<void> {
     console.log(
       `imported ${stats.rows} ${target} row(s) from ${basename(stats.file)} in ${stats.batches} batch(es)`,
     );
+    if (stats.malformedRows > 0) {
+      console.warn(
+        `skipped ${stats.malformedRows} row(s) with a malformed identity field in ${basename(stats.file)}`,
+      );
+    }
     if (stats.repairedRows > 0) {
       console.log(
         `repaired ${stats.repairedRows} legacy over-escaped JSON row(s) in ${basename(stats.file)}`,

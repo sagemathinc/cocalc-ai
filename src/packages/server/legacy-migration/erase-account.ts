@@ -42,7 +42,9 @@ attributed to no live account. Its key is derived from the site master key
 (purpose legacy-erasure-email:v1), which is held outside the database. The
 keyring must still hold every key id a tombstone names: otherwise erasure
 and every import of a record with a supported address fail closed (checked
-under the lock, on the same transaction). Without a master key an erasure is
+under the lock, on the same transaction; an erasure checks only when it
+needs a key: a fresh one of an account with a supported address, or a
+re-sweep with a candidate that has one). Without a master key an erasure is
 refused, as is an import of a record with a supported address; records with
 no or an unsupported address need no key. When a record's address can no
 longer be compared (an erased account without a key), the record is a
@@ -464,15 +466,23 @@ function asciiTrim(value: string): string {
 }
 
 // An email address as the importers store it: a supported one ASCII-trimmed
-// and lowercased; an unsupported one exactly as given (never trimmed or
-// folded, so erasure still sees it as unsupported); null when absent.
-export function importedEmail(value: unknown): string | null {
+// (and lowercased if asked); an unsupported one exactly as given (never
+// trimmed or folded, so erasure still sees it as unsupported); null when
+// absent. Anything but a string is malformed: the importers reject such a
+// row before normalizing it, and this throws rather than stringify it.
+export function importedEmail(
+  value: string | null | undefined,
+  { lowercase }: { lowercase: boolean },
+): string | null {
   if (value === undefined || value === null) return null;
-  const s = typeof value === "string" ? value : `${value}`;
-  const c = classifyEmail(s);
+  if (typeof value !== "string") {
+    throw new Error("a malformed email address (not a string)");
+  }
+  const c = classifyEmail(value);
   if (c.kind === "absent") return null;
-  if (c.kind === "unsupported") return s;
-  return asciiTrim(s).toLowerCase();
+  if (c.kind === "unsupported") return value;
+  const trimmed = asciiTrim(value);
+  return lowercase ? trimmed.toLowerCase() : trimmed;
 }
 
 export function canonicalEmail(value: unknown): string | null {

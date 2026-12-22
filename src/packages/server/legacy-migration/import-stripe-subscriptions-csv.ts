@@ -151,7 +151,9 @@ function normalizeRows(text: string): StripeSubscriptionCsvRow[] {
     .map((row) => ({
       subscription_id: clean(get(row, "id")) ?? "",
       stripe_customer_id: clean(get(row, "Customer ID")) ?? "",
-      customer_email: importedEmail(get(row, "Customer Email")),
+      customer_email: importedEmail(get(row, "Customer Email"), {
+        lowercase: false,
+      }),
       plan: clean(get(row, "Plan")) ?? "",
       quantity: numberValue(get(row, "Quantity")) || 1,
       currency: (clean(get(row, "Currency")) ?? "").toLowerCase(),
