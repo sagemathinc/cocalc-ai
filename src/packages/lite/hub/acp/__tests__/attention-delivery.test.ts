@@ -147,7 +147,7 @@ function claudeTurnRequest(): AcpRequest {
         version: 2,
         kind: "acp",
         id: "claude-code",
-        revision: "0.113.0",
+        revision: "0.119.0",
         cwd: "/home/user",
         credentialMode: "project-managed",
         executionPolicy: "full-access",

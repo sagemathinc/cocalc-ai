@@ -14,7 +14,7 @@ test("Claude qualification is pinned and fails closed on subscriptions", () => {
     protocolVersion: 1,
     package: {
       name: "@agentclientprotocol/claude-agent-acp",
-      version: "0.113.0",
+      version: "0.119.0",
       integrity: expect.stringMatching(/^sha512-/),
       gitHead: expect.stringMatching(/^[a-f0-9]{40}$/),
     },
@@ -54,6 +54,7 @@ test("the superseded versions never include the current pin", () => {
   const { version, supersededVersions = [] } = CLAUDE_CODE_QUALIFICATION.package;
   expect(supersededVersions).not.toContain(version);
   expect(supersededVersions).toContain("0.93.0");
+  expect(supersededVersions).toContain("0.113.0");
 });
 
 test("the tools installer pins the catalog's version and integrity", () => {
