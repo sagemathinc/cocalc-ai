@@ -759,6 +759,20 @@ export async function adminEraseLegacyAccount({
         `${addressIds} ids the erasure record would keep look like an email address (they contain @); they need manual correction before erasure`,
       );
     }
+    // a financial claim keeps its own customer id snapshot, which erasure
+    // does not change (accounting); one carrying an address needs a decision
+    const claimAddressIds = (
+      await client.query<{ n: number }>(
+        `SELECT count(*)::integer AS n FROM legacy_migration_financial_claims
+          WHERE legacy_account_id=$1 AND stripe_customer_id LIKE '%@%'`,
+        [legacyAccountId],
+      )
+    ).rows[0].n;
+    if (claimAddressIds > 0) {
+      refusals.push(
+        `${claimAddressIds} financial claims of the account keep a customer id that looks like an email address; they need a manual accounting decision before erasure`,
+      );
+    }
     const { owned: ownedProjects = 0, shared: sharedProjects = 0 } =
       projects.rows[0] ?? {};
     if (ownedProjects > 0 || sharedProjects > 0) {

@@ -2903,6 +2903,8 @@ async function currentStripeCustomerId(
   return clean(rows[0]?.stripe_customer_id) ?? null;
 }
 
+// A client passed in must be a transaction holding the legacy migration
+// writer lock (lockLegacyMigrationWriter): the links are written on it.
 export async function financialRowsForAccount(
   account_id: string,
   client?: PoolClient,
@@ -3098,14 +3100,18 @@ export async function financialRowsForAccount(
       display_name: row.display_name ?? null,
       stripe_customer_id:
         clean(row.stripe_customer_id) ??
-        // customer-id adoption requires account metadata
+        // customer-id adoption requires account metadata (and a
+        // well-formed customer id)
         stripeSubscriptionPayloads
           .filter(
             (payload) =>
               clean(payload.account_id_metadata) === row.legacy_account_id,
           )
           .map((payload) => clean(payload.stripe_customer_id))
-          .find((value): value is string => !!value) ??
+          .find(
+            (value): value is string =>
+              !!value && /^cus_[A-Za-z0-9]+$/.test(value),
+          ) ??
         null,
       balance: toMoneyNumber(row.balance),
       balance_credit_amount,

@@ -931,6 +931,46 @@ describe("adminEraseLegacyAccount", () => {
       expect(result.refusals.join(" ")).toMatch(/look like an email address/);
     });
 
+    it("refuses when a financial claim keeps a customer id that looks like an address", async () => {
+      for (const [id, customer] of [
+        ["a1", "x@example.com"],
+        ["c9", "cus_c9"],
+      ]) {
+        await legacyAccount(id);
+        const linked = uuid();
+        await getPool().query(
+          `INSERT INTO legacy_migration_account_links
+             (legacy_account_id, account_id, claim_method, metadata, created, updated)
+           VALUES ($1, $2, 'admin', '{}'::jsonb, NOW(), NOW())`,
+          [id, linked],
+        );
+        await getPool().query(
+          `INSERT INTO legacy_migration_financial_claims
+             (legacy_account_id, account_id, status, stripe_customer_id, metadata, created, updated)
+           VALUES ($1, $2, 'applied', $3, '{}'::jsonb, NOW(), NOW())`,
+          [id, linked, customer],
+        );
+      }
+      for (const commit of [false, true]) {
+        const result = await erase("a1", { commit, force_linked: true });
+        expect(result.status).toBe("refused");
+        expect(result.refusals.join(" ")).toMatch(
+          /1 financial claims of the account keep a customer id that looks like an email address/,
+        );
+        expect(result.refusals.join(" ")).not.toMatch(/x@example/);
+      }
+      expect((await accountRow("a1")).email_address).toBe("a1@example.com");
+      const { rows } = await getPool().query(
+        `SELECT stripe_customer_id FROM legacy_migration_financial_claims
+          WHERE legacy_account_id='a1'`,
+      );
+      expect(rows[0].stripe_customer_id).toBe("x@example.com");
+      // a well-formed claim id is no obstacle
+      expect(
+        (await erase("c9", { commit: true, force_linked: true })).status,
+      ).toBe("erased");
+    });
+
     it("drops allowlisted text values that carry an address", async () => {
       await legacyAccount("a1");
       const current = uuid();
@@ -1414,7 +1454,8 @@ describe("adminEraseLegacyAccount", () => {
       const rows: [string, string, string, string][] = [
         // attributed
         ["s-own", "cus_b2", "b2@gmail.com", ""],
-        ["s-d4", "cus_unknown5", "D.4@gmail.com", ""],
+        // a Gmail-canonical match (dots, +tag, googlemail.com) still counts
+        ["s-d4-gmail-canonical", "cus_unknown5", "D.4+tag@googlemail.com", ""],
         ["s-d4-meta", "cus_d4meta", "d4@gmail.com", "d4"],
         // refused
         ["s-unknown", "cus_unknownlate", "b.2@gmail.com", ""],
@@ -1449,6 +1490,7 @@ describe("adminEraseLegacyAccount", () => {
             row.active_subscription_count,
           ]),
         );
+        // d4: the Gmail-canonical match and the metadata-named record
         expect(counts).toEqual({ b2: 1, d4: 2 });
         // customer-id adoption requires account metadata
         const customers = Object.fromEntries(
