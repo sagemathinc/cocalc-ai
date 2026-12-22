@@ -3,15 +3,24 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import getPool from "@cocalc/database/pool";
+import getPool, { getTransactionClient } from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
 import {
   adminEraseLegacyAccount,
+  emailSuppressionKey,
+  isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
+  LEGACY_MIGRATION_WRITER_LOCK,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
+  withoutErasedLegacyUsersSql,
 } from "./erase-account";
+import {
+  adminUnlinkLegacyAccount,
+  ensureVerifiedEmailLinksForAllAccounts,
+} from ".";
+import { resetServerSettingsCache } from "@cocalc/database/settings/server-settings";
 
 const ADMIN = uuid();
 
@@ -341,10 +350,11 @@ describe("adminEraseLegacyAccount", () => {
   it("sweeps again: records that reappear after an erasure are deleted", async () => {
     await accountWithRecords("a1");
     await erase("a1", { commit: true });
-    // an importer that ignored the tombstone put a deleted record back
+    // an importer that ignored the tombstone put a deleted record back; it
+    // is still the account's by its own customer id
     await raw("stripe_subscriptions", "ss-a1", {
       subscription_id: "ss-a1",
-      customer_email: "a1@example.com",
+      stripe_customer_id: "cus_a1",
     });
     expect((await erase("a1")).raw_records).toEqual({
       stripe_subscriptions: 1,
@@ -445,5 +455,213 @@ describe("adminEraseLegacyAccount", () => {
     expect(await guard("purchases", "p-b2", { legacy_account_id: "b2" })).toBe(
       true,
     );
+  });
+
+  it("never re-links an erased account, even when linking started first", async () => {
+    await legacyAccount("a1");
+    const current = uuid();
+    await getPool().query(
+      `INSERT INTO accounts (account_id, email_address, email_address_verified, created)
+       VALUES ($1, 'a1@example.com', '{"a1@example.com": true}'::jsonb, NOW())`,
+      [current],
+    );
+    // link nothing yet, but run the linker's one-time schema setup now (its
+    // DDL would otherwise wait for the erasure below by itself)
+    await getPool().query(
+      "UPDATE accounts SET deleted=true WHERE account_id=$1",
+      [current],
+    );
+    await ensureVerifiedEmailLinksForAllAccounts();
+    await getPool().query(
+      "UPDATE accounts SET deleted=false WHERE account_id=$1",
+      [current],
+    );
+    // an erasure is under way: it holds the lock and has erased the row
+    const erasure = await getTransactionClient();
+    await erasure.query("SELECT pg_advisory_xact_lock($1)", [
+      LEGACY_MIGRATION_WRITER_LOCK,
+    ]);
+    await erasure.query(
+      `UPDATE legacy_migration_accounts
+          SET email_address=NULL, metadata='{"erased":{}}'::jsonb
+        WHERE legacy_account_id='a1'`,
+    );
+    let linked = false;
+    const linking = ensureVerifiedEmailLinksForAllAccounts().then((n) => {
+      linked = true;
+      return n;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(linked).toBe(false); // waiting for the erasure
+    await erasure.query("COMMIT");
+    erasure.release();
+    await linking;
+    const { rows } = await getPool().query(
+      "SELECT 1 FROM legacy_migration_account_links WHERE legacy_account_id='a1'",
+    );
+    expect(rows).toEqual([]);
+    await getPool().query("DELETE FROM accounts WHERE account_id=$1", [
+      current,
+    ]);
+  });
+
+  it("gives the project importer what it needs to leave erased accounts out", async () => {
+    await legacyAccount("a1");
+    await legacyAccount("b2");
+    await erase("a1", { commit: true });
+    const { rows } = await getPool().query(
+      `SELECT ${withoutErasedLegacyUsersSql("$1::jsonb")} AS users,
+              ${isErasedLegacyAccountIdSql("'a1'")} AS a1_erased,
+              ${isErasedLegacyAccountIdSql("'b2'")} AS b2_erased,
+              ${isErasedLegacyAccountIdSql("NULL::text")} AS none_erased`,
+      [
+        JSON.stringify({
+          a1: { group: "owner" },
+          b2: { group: "collaborator" },
+        }),
+      ],
+    );
+    expect(rows[0]).toEqual({
+      users: { b2: { group: "collaborator" } },
+      a1_erased: true,
+      b2_erased: false,
+      none_erased: false,
+    });
+  });
+
+  describe("contradictory evidence is a conflict", () => {
+    it("refuses a Stripe record naming the account but carrying another's customer id and email", async () => {
+      await legacyAccount("a1", null);
+      await legacyAccount("b2");
+      await raw("stripe_subscriptions", "ss-mixed", {
+        subscription_id: "ss-mixed",
+        account_id_metadata: "a1",
+        stripe_customer_id: "cus_b2",
+        customer_email: "b2@example.com",
+      });
+      const result = await erase("a1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(result.refusals.join(" ")).toMatch(
+        /stripe_subscriptions:ss-mixed/,
+      );
+      expect(await rawIds()).toEqual(["stripe_subscriptions:ss-mixed"]);
+    });
+
+    it("refuses a record matched by a customer id another account shares", async () => {
+      await legacyAccount("a1", "cus_shared");
+      await legacyAccount("b2", "cus_shared");
+      await raw("stripe_subscriptions", "ss-shared", {
+        subscription_id: "ss-shared",
+        stripe_customer_id: "cus_shared",
+      });
+      expect((await erase("a1", { commit: true })).status).toBe("refused");
+      expect(await rawIds()).toEqual(["stripe_subscriptions:ss-shared"]);
+    });
+
+    it("refuses a site license with no purchaser, or malformed managers", async () => {
+      await legacyAccount("a1");
+      await raw("site_licenses", "l-nopurchaser", { managers: ["a1"] });
+      await raw("site_licenses", "l-malformed", {
+        info: { purchased: { account_id: "a1" } },
+        managers: "a1",
+      });
+      const result = await erase("a1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(result.refusals.join(" ")).toMatch(/site_licenses:l-nopurchaser/);
+      expect(result.refusals.join(" ")).toMatch(/site_licenses:l-malformed/);
+      expect(await rawIds()).toHaveLength(2);
+    });
+
+    it("refuses a Gmail-canonical email-only match", async () => {
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
+         VALUES ('g1', 'first.last@gmail.com', 'cus_g1', '{}'::jsonb, NOW(), NOW())`,
+      );
+      await raw("stripe_subscriptions", "ss-gmail", {
+        subscription_id: "ss-gmail",
+        stripe_customer_id: "cus_unknown",
+        customer_email: "firstlast+cocalc@googlemail.com",
+      });
+      const result = await erase("g1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(result.refusals.join(" ")).toMatch(
+        /stripe_subscriptions:ss-gmail/,
+      );
+    });
+
+    it("re-sweeping does not delete a record that came back naming another account", async () => {
+      await accountWithRecords("a1");
+      await legacyAccount("b2");
+      await erase("a1", { commit: true });
+      // the same id comes back, now B's purchase
+      await raw("purchases", "p-a1", { id: "p-a1", legacy_account_id: "b2" });
+      const result = await erase("a1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(result.refusals.join(" ")).toMatch(/purchases:p-a1/);
+      expect(await rawIds()).toEqual(["purchases:p-a1"]);
+    });
+  });
+
+  it("quarantines later email-only records for an erased address", async () => {
+    await getPool().query(
+      `INSERT INTO legacy_migration_accounts
+         (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
+       VALUES ('g1', 'first.last@gmail.com', NULL, '{}'::jsonb, NOW(), NOW())`,
+    );
+    await erase("g1", { commit: true });
+    const row = await accountRow("g1");
+    expect(row.metadata.erased.email_suppression_key).toBe(
+      emailSuppressionKey("firstlast@gmail.com"),
+    );
+    expect(JSON.stringify(row.metadata)).not.toMatch(/@|first/);
+    const guard = async (payload: object) =>
+      (
+        await getPool().query(
+          `SELECT ${notErasedRawRecordSql({
+            source: "'stripe_subscriptions'",
+            legacyId: "'brand-new'",
+            payload: "$1::jsonb",
+          })} AS ok`,
+          [JSON.stringify(payload)],
+        )
+      ).rows[0].ok;
+    expect(await guard({ customer_email: "First.Last+x@googlemail.com" })).toBe(
+      false,
+    );
+    expect(await guard({ customer_email: "someone@example.com" })).toBe(true);
+  });
+
+  it("an unlink's audit text on an erased account may not contain an email address", async () => {
+    await getPool().query(
+      `INSERT INTO server_settings (name, value) VALUES ('legacy_migration_enabled', 'yes')
+       ON CONFLICT (name) DO UPDATE SET value='yes'`,
+    );
+    resetServerSettingsCache();
+    await legacyAccount("a1");
+    const target = uuid();
+    await getPool().query(
+      `INSERT INTO legacy_migration_account_links
+         (legacy_account_id, account_id, claim_method, metadata, created, updated)
+       VALUES ('a1', $1, 'support-admin', '{}'::jsonb, NOW(), NOW())`,
+      [target],
+    );
+    await erase("a1", { commit: true, force_linked: true });
+    await expect(
+      adminUnlinkLegacyAccount({
+        account_id: ADMIN,
+        target_account_id: target,
+        legacy_account_id: "a1",
+        reason: "asked by a1@example.com",
+      }),
+    ).rejects.toThrow(/must not contain an email address/);
+    expect(
+      await adminUnlinkLegacyAccount({
+        account_id: ADMIN,
+        target_account_id: target,
+        legacy_account_id: "a1",
+        reason: "erasure follow-up",
+      }),
+    ).toEqual({ removed: true });
   });
 });

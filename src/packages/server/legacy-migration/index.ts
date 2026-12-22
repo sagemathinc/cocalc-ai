@@ -63,6 +63,7 @@ import {
 } from "@cocalc/util/legacy-migration";
 import { assertValidSnapshotName } from "@cocalc/util/snapshot-name";
 import {
+  auditText,
   isErasedLegacyAccountIdSql,
   lockLegacyMigrationWriter,
   withLegacyMigrationWriterLock,
@@ -2174,6 +2175,15 @@ export async function adminUnlinkLegacyAccount({
   const client = await getTransactionClient();
   try {
     await lockLegacyMigrationWriter(client);
+    // the event's free text stays with an erased account's history
+    const erased = await client.query(
+      `SELECT ${isErasedLegacyAccountIdSql("$1")} AS erased`,
+      [legacyAccountId],
+    );
+    if (erased.rows[0]?.erased) {
+      auditText(auditReason, "reason", 500);
+      auditText(support_reference, "support_reference", 200);
+    }
     const existing = await client.query<{
       claim_method: string | null;
       metadata: Record<string, any> | null;
@@ -2699,8 +2709,11 @@ export async function ensureVerifiedEmailLinksForAllAccounts(): Promise<number> 
   await ensureLegacyMigrationFinancialSchema();
   const legacyCanonical = canonicalEmailSql("lower(legacy.email_address)");
   const currentCanonical = canonicalEmailSql("current_emails.email");
-  const { rowCount } = await getPool().query(
-    `
+  // Under the writer lock: an erasure running now commits first, and an
+  // erased account (no email address) matches nothing.
+  const rowCount = await withLegacyMigrationWriterLock(async (client) => {
+    const result = await client.query(
+      `
     WITH current_emails AS (
       SELECT account_id, lower(email_address) AS email
         FROM accounts
@@ -2762,7 +2775,9 @@ export async function ensureVerifiedEmailLinksForAllAccounts(): Promise<number> 
     ON CONFLICT (legacy_account_id, account_id)
     DO UPDATE SET updated=NOW()
     `,
-  );
+    );
+    return result.rowCount;
+  });
   return rowCount ?? 0;
 }
 

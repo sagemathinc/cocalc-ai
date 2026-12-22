@@ -22,36 +22,44 @@ What erasure does, in one transaction:
   those events. The rows themselves stay: they are the cocalc.ai account's
   migration and accounting history.
 
-Ownership. A raw record is deleted only if it is the account's beyond doubt:
-purchases and subscriptions by legacy_account_id; a Stripe subscription by
-its account_id metadata, or by the account's Stripe customer id when that
-metadata is absent; a site license only if the account purchased it and is
-its only manager. A record that matches the account some other way (an email
-address only, another account's metadata or customer id, another purchaser
-or manager) is a conflict: erasure is refused and the record is listed.
+Ownership. A raw record is deleted only if it is the account's beyond doubt,
+with positive evidence and no contradiction: purchases and subscriptions by
+legacy_account_id; a Stripe subscription by its account_id metadata or the
+account's own (unshared) Stripe customer id, with no other account's
+metadata, customer id or email address (Gmail addresses compared in
+canonical form); a site license only if the account purchased it and no one
+else manages it. Every other match, including an email-only one or missing
+or malformed evidence, is a conflict: erasure is refused and the record is
+listed. A record an earlier erasure deleted is only a candidate when it
+reappears: it is deleted again only if it passes the same test.
+
+The tombstone keeps, besides the payment record, the deleted (source,
+legacy_id) pairs and a SHA-256 key of the canonical email address, so the
+importers quarantine (skip) those records and any later record naming only
+that address.
 
 Erasure is also refused when the account owns or shares legacy projects,
 and, unless force_linked, when it is linked to a cocalc.ai account.
 
-Concurrency. Every writer of legacy rows tied to an account (the importers,
-email links, admin links, financial claims) runs under
+Concurrency. Every writer of legacy rows tied to an account (both importers'
+account, project and raw-record upserts, email links including the bulk
+linker, admin link and unlink, financial claims) runs under
 withLegacyMigrationWriterLock (a shared advisory lock); erasure takes the
 same lock exclusively before it reads anything. So a writer that started
 before an erasure commits first and its rows are erased, and one that starts
 after sees the tombstone and skips the account.
 
 Erasing an already erased account sweeps again: it deletes any of its records
-that reappeared and reduces its metadata again.
+that reappeared and still pass the ownership test, refuses on any that now
+contradict it, and reduces its metadata again.
 
 Copies outside this database (the original dump files, database backups)
 are not touched; operators handle those.
 */
 
+import { createHash } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
-import getPool, {
-  getTransactionClient,
-  type PoolClient,
-} from "@cocalc/database/pool";
+import { getTransactionClient, type PoolClient } from "@cocalc/database/pool";
 import type {
   LegacyMigrationAdminEraseLegacyAccountOptions,
   LegacyMigrationAdminEraseLegacyAccountResponse,
@@ -61,7 +69,7 @@ import { isValidUUID } from "@cocalc/util/misc";
 const logger = getLogger("server:legacy-migration:erase-account");
 
 // Shared by legacy migration writers, exclusive for an erasure.
-const LEGACY_MIGRATION_WRITER_LOCK = 7_031_946_211;
+export const LEGACY_MIGRATION_WRITER_LOCK = 7_031_946_211;
 
 // An erased account's tombstone lives in its metadata under this key.
 export const ERASED_METADATA_KEY = "erased";
@@ -148,6 +156,17 @@ export function isErasedLegacyAccountIdSql(legacyAccountId: string): string {
   )`;
 }
 
+// SQL for a project's legacy_users object (jsonb SQL expression) without
+// erased accounts, so an import never adds one back to a project.
+export function withoutErasedLegacyUsersSql(legacyUsers: string): string {
+  return `(COALESCE(${legacyUsers}, '{}'::jsonb) - COALESCE(ARRAY(
+    SELECT erased_user.legacy_account_id
+      FROM legacy_migration_accounts erased_user
+     WHERE ${isErasedLegacyAccountSql("erased_user")}
+       AND COALESCE(${legacyUsers}, '{}'::jsonb) ? erased_user.legacy_account_id
+  ), '{}'::text[]))`;
+}
+
 // SQL true unless the raw dump record (source, legacy_id and payload SQL
 // expressions) belongs to an erased account: it was deleted by an erasure,
 // or it names an erased account. Every importer uses it, so re-importing
@@ -173,6 +192,9 @@ export function notErasedRawRecordSql({
               ${payload}#>>'{info,purchased,account_id}')
          OR erased.stripe_customer_id = ${payload}->>'stripe_customer_id'
          OR COALESCE(${payload}->'managers', '[]'::jsonb) ? erased.legacy_account_id
+         OR (COALESCE(${payload}->>'customer_email', '') <> ''
+             AND erased.metadata->'${ERASED_METADATA_KEY}'->>'email_suppression_key'
+                 = ${emailSuppressionKeySql(`${payload}->>'customer_email'`)})
        )
   )`;
 }
@@ -184,7 +206,11 @@ function requiredText(value: unknown, name: string): string {
 }
 
 // The erasure's own reason and reference are kept forever: no personal data.
-function auditText(value: unknown, name: string, max: number): string | null {
+export function auditText(
+  value: unknown,
+  name: string,
+  max: number,
+): string | null {
   const text = `${value ?? ""}`.trim();
   if (!text) return null;
   if (text.length > max) {
@@ -244,7 +270,7 @@ type RawRecord = {
 
 // The account's candidate raw records: everything that names it, its Stripe
 // customer id or its email address.
-const RAW_CANDIDATES_SQL = `
+const rawCandidatesSql = () => `
   SELECT source, legacy_id, payload
     FROM legacy_migration_raw_records
    WHERE (source IN ('purchases', 'subscriptions')
@@ -253,7 +279,10 @@ const RAW_CANDIDATES_SQL = `
           AND (payload->>'account_id_metadata' = $1
                OR ($2::text IS NOT NULL AND payload->>'stripe_customer_id' = $2)
                OR ($3::text IS NOT NULL
-                   AND lower(payload->>'customer_email') = lower($3))))
+                   AND ${canonicalEmailSql("payload->>'customer_email'")}
+                       = ${canonicalEmailSql("$3")})
+               OR ($4::text IS NOT NULL
+                   AND ${emailSuppressionKeySql("payload->>'customer_email'")} = $4)))
       OR (source = 'site_licenses'
           AND (payload#>>'{info,purchased,account_id}' = $1
                OR COALESCE(payload->'managers', '[]'::jsonb) ? $1))
@@ -264,41 +293,97 @@ function blank(value: unknown): boolean {
   return value == null || `${value}`.trim() === "";
 }
 
-// Is the record the account's beyond doubt? If not, it is a conflict.
-function ownedBy(
-  record: RawRecord,
-  legacyAccountId: string,
-  stripeCustomerId: string | null,
-): boolean {
+// An email address compared as the importers and claims do: lowercase, and
+// Gmail/Googlemail addresses without dots or a +suffix.
+export function canonicalEmail(value: unknown): string | null {
+  const email = `${value ?? ""}`.trim().toLowerCase();
+  if (!email.includes("@")) return null;
+  const [local, domain] = [
+    email.slice(0, email.lastIndexOf("@")),
+    email.slice(email.lastIndexOf("@") + 1),
+  ];
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    return `${local.split("+")[0].replace(/\./g, "")}@gmail.com`;
+  }
+  return email;
+}
+
+// The suppression key (see emailSuppressionKeySql) computed in JavaScript.
+export function emailSuppressionKey(email: unknown): string | null {
+  const canonical = canonicalEmail(email);
+  return canonical == null
+    ? null
+    : createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+// The same in SQL, for an email SQL expression.
+export function canonicalEmailSql(email: string): string {
+  return `(CASE WHEN split_part(lower(${email}), '@', 2) IN ('gmail.com', 'googlemail.com')
+    THEN replace(split_part(split_part(lower(${email}), '@', 1), '+', 1), '.', '') || '@gmail.com'
+    ELSE lower(${email}) END)`;
+}
+
+// A key for an erased account's email address, kept in its tombstone only so
+// an import can quarantine records that name the address and nothing else.
+export function emailSuppressionKeySql(email: string): string {
+  return `encode(sha256(convert_to(${canonicalEmailSql(email)}, 'UTF8')), 'hex')`;
+}
+
+interface Owner {
+  legacyAccountId: string;
+  stripeCustomerId: string | null;
+  // null once erased
+  email: string | null;
+  // other legacy accounts with the same Stripe customer id
+  customerIdShared: boolean;
+}
+
+// Is the record the account's beyond doubt? It needs positive evidence and
+// no contradiction; anything else is a conflict (and refuses the erasure).
+function ownedBy(record: RawRecord, owner: Owner): boolean {
   const { source, payload } = record;
+  if (payload == null || typeof payload !== "object") return false;
+  const { legacyAccountId, stripeCustomerId, email } = owner;
   if (source === "purchases" || source === "subscriptions") {
-    return payload?.legacy_account_id === legacyAccountId;
+    return payload.legacy_account_id === legacyAccountId;
   }
   if (source === "stripe_subscriptions") {
-    const metadataAccount = payload?.account_id_metadata;
-    if (!blank(metadataAccount)) {
-      return (
-        metadataAccount === legacyAccountId &&
-        (blank(payload?.stripe_customer_id) ||
-          stripeCustomerId == null ||
-          payload.stripe_customer_id === stripeCustomerId)
-      );
+    const metadataAccount = payload.account_id_metadata;
+    const customer = payload.stripe_customer_id;
+    const customerEmail = payload.customer_email;
+    // contradictions
+    if (!blank(metadataAccount) && metadataAccount !== legacyAccountId) {
+      return false;
     }
+    if (
+      !blank(customer) &&
+      (stripeCustomerId == null ||
+        customer !== stripeCustomerId ||
+        owner.customerIdShared)
+    ) {
+      return false;
+    }
+    if (
+      !blank(customerEmail) &&
+      email != null &&
+      canonicalEmail(customerEmail) !== canonicalEmail(email)
+    ) {
+      return false;
+    }
+    // evidence: the account's metadata, or its own (unshared) customer id
     return (
-      stripeCustomerId != null &&
-      payload?.stripe_customer_id === stripeCustomerId
+      metadataAccount === legacyAccountId ||
+      (stripeCustomerId != null && customer === stripeCustomerId)
     );
   }
   if (source === "site_licenses") {
-    const purchaser = payload?.info?.purchased?.account_id;
-    const managers: unknown[] = Array.isArray(payload?.managers)
-      ? payload.managers
-      : [];
+    const purchaser = payload.info?.purchased?.account_id;
+    const managers = payload.managers;
+    if (managers != null && !Array.isArray(managers)) return false;
+    // purchased by the account, and no other manager
     return (
-      (blank(purchaser) || purchaser === legacyAccountId) &&
-      managers.every((manager) => `${manager}` === legacyAccountId) &&
-      (purchaser === legacyAccountId ||
-        managers.some((manager) => `${manager}` === legacyAccountId))
+      purchaser === legacyAccountId &&
+      (managers ?? []).every((m: unknown) => `${m}` === legacyAccountId)
     );
   }
   return false;
@@ -325,19 +410,19 @@ export async function adminEraseLegacyAccount({
   );
   const forceLinked = literalBoolean(force_linked, "force_linked");
   const doCommit = literalBoolean(commit, "commit");
-  const rawRecordsExist =
-    (
-      await getPool().query<{ table: string | null }>(
-        "SELECT to_regclass('legacy_migration_raw_records')::text AS table",
-      )
-    ).rows[0]?.table != null;
-
   const client = await getTransactionClient();
   try {
     // Wait for writers already running; later ones see this erasure.
     await client.query("SELECT pg_advisory_xact_lock($1)", [
       LEGACY_MIGRATION_WRITER_LOCK,
     ]);
+    // under the lock: an importer may create the raw table lazily
+    const rawRecordsExist =
+      (
+        await client.query<{ table: string | null }>(
+          "SELECT to_regclass('legacy_migration_raw_records')::text AS table",
+        )
+      ).rows[0]?.table != null;
     const { rows } = await client.query<{
       email_address: string | null;
       stripe_customer_id: string | null;
@@ -378,10 +463,11 @@ export async function adminEraseLegacyAccount({
     if (rawRecordsExist) {
       candidates.push(
         ...(
-          await client.query<RawRecord>(RAW_CANDIDATES_SQL, [
+          await client.query<RawRecord>(rawCandidatesSql(), [
             legacyAccountId,
             account.stripe_customer_id,
             account.email_address,
+            previous?.email_suppression_key ?? null,
           ])
         ).rows,
       );
@@ -411,11 +497,24 @@ export async function adminEraseLegacyAccount({
       previouslyDeleted.some(
         (d) => d.source === record.source && d.legacy_id === record.legacy_id,
       );
-    const owned = candidates.filter(
-      (record) =>
-        wasDeleted(record) ||
-        ownedBy(record, legacyAccountId, account.stripe_customer_id),
-    );
+    const customerIdShared =
+      account.stripe_customer_id != null &&
+      (
+        await client.query(
+          `SELECT 1 FROM legacy_migration_accounts
+            WHERE stripe_customer_id=$1 AND legacy_account_id<>$2 LIMIT 1`,
+          [account.stripe_customer_id, legacyAccountId],
+        )
+      ).rows.length > 0;
+    // A previously deleted id only makes a record a candidate: it is deleted
+    // again only if it is still the account's beyond doubt.
+    const owner: Owner = {
+      legacyAccountId,
+      stripeCustomerId: account.stripe_customer_id,
+      email: account.email_address,
+      customerIdShared,
+    };
+    const owned = candidates.filter((record) => ownedBy(record, owner));
     const conflicts = candidates.filter((record) => !owned.includes(record));
 
     const refusals: string[] = [];
@@ -493,6 +592,9 @@ export async function adminEraseLegacyAccount({
           }
         : {}),
       deleted_raw_records: deleted,
+      email_suppression_key:
+        previous?.email_suppression_key ??
+        emailSuppressionKey(account.email_address),
       linked_accounts: links.rows.length,
       forced_linked: links.rows.length > 0,
       payment_record: {

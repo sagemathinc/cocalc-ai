@@ -21,9 +21,11 @@ import {
 import { is_valid_uuid_string as isValidUUID } from "@cocalc/util/misc";
 import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/legacy-migration";
 import {
+  isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
+  withoutErasedLegacyUsersSql,
 } from "./erase-account";
 
 type ImportTarget =
@@ -596,8 +598,11 @@ function legacyBoolean(value: unknown): boolean {
 
 async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
   await ensureProjectsSchema();
-  await pool().query(
-    `
+  // Under the writer lock, so an erasure's project check sees these rows; an
+  // erased account is never made an owner or user of a project again.
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH input AS (
       SELECT *
         FROM jsonb_to_recordset($1::jsonb) AS x(
@@ -645,7 +650,7 @@ async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
            title,
            description,
            owner_legacy_account_id,
-           COALESCE(legacy_users, '{}'::jsonb),
+           ${withoutErasedLegacyUsersSql("input.legacy_users")},
            COALESCE(hidden, false),
            last_edited,
            last_active,
@@ -662,6 +667,7 @@ async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
      WHERE COALESCE(legacy_project_id, '') <> ''
        AND COALESCE(deleted, false)=false
        AND COALESCE(hidden, false)=false
+       AND NOT ${isErasedLegacyAccountIdSql("input.owner_legacy_account_id")}
     ON CONFLICT (legacy_project_id) DO UPDATE SET
       name=COALESCE(EXCLUDED.name, legacy_migration_projects.name),
       title=EXCLUDED.title,
@@ -684,8 +690,9 @@ async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
       metadata=EXCLUDED.metadata,
       updated=NOW()
     `,
-    [JSON.stringify(rows)],
-  );
+      [JSON.stringify(rows)],
+    );
+  });
   await requeueSkippedRestoresWithArtifacts(rows);
 }
 
