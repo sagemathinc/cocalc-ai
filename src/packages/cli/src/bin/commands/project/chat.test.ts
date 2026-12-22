@@ -375,3 +375,155 @@ test("thread list shows chat IDs and names without dumping session configuration
     },
   ]);
 });
+
+function setupSetModel(agents: any[] = []) {
+  const program = new Command();
+  program.exitOverride();
+  const calls: any[] = [];
+  let output: any;
+  const ctx = {
+    accountId: "actor",
+    hub: { agent: { listNamedAgents: async () => ({ agents }) } },
+  };
+  registerProjectChatCommands(program.command("project"), {
+    withContext: async (
+      _command: Command,
+      _name: string,
+      action: (ctx: any) => unknown,
+    ) => {
+      output = await action(ctx);
+    },
+    projectChatThreadSetModelData: async (options: any) => {
+      calls.push(options);
+      if (options.path === "broken.chat") throw Error("project is not running");
+      return {
+        project_id: options.projectIdentifier ?? "p0",
+        path: options.path,
+        commit: options.commit,
+        threads: (options.threadIds ?? ["t"]).map((thread_id: string) => ({
+          thread_id,
+          action: options.commit ? "set" : "would-set",
+        })),
+      };
+    },
+  } as unknown as ProjectCommandDeps);
+  const run = (...args: string[]) =>
+    program.parseAsync(["project", "chat", "thread", "set-model", ...args], {
+      from: "user",
+    });
+  return { run, calls, output: () => output };
+}
+
+test("thread set-model: one thread is a preview unless --commit", async () => {
+  const f = setupSetModel();
+  await f.run("--path", "a.chat", "--thread-id", "t1", "--to", "sonnet");
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0].threadIds, ["t1"]);
+  assert.equal(f.calls[0].explicit, true);
+  assert.equal(f.calls[0].commit, false);
+  assert.equal(f.calls[0].from, undefined);
+  assert.deepEqual(f.output(), [
+    { project_id: "p0", path: "a.chat", thread_id: "t1", action: "would-set" },
+  ]);
+  await f.run(
+    "--path",
+    "a.chat",
+    "--thread-id",
+    "t1",
+    "--to",
+    "sonnet",
+    "--commit",
+  );
+  assert.equal(f.calls[1].commit, true);
+});
+
+test("thread set-model: bulk over several documents needs --from", async () => {
+  const f = setupSetModel();
+  await f.run(
+    "--path",
+    "a.chat",
+    "--path",
+    "b.chat",
+    "--from",
+    "Opus 5.5",
+    "--to",
+    "opus",
+  );
+  assert.deepEqual(
+    f.calls.map((c) => [c.path, c.threadIds, c.from, c.to]),
+    [
+      ["a.chat", undefined, "Opus 5.5", "opus"],
+      ["b.chat", undefined, "Opus 5.5", "opus"],
+    ],
+  );
+  await assert.rejects(
+    f.run("--path", "a.chat", "--to", "opus"),
+    /--from is required/,
+  );
+  await assert.rejects(
+    f.run(
+      "--path",
+      "a.chat",
+      "--path",
+      "b.chat",
+      "--thread-id",
+      "t",
+      "--to",
+      "opus",
+    ),
+    /exactly one --path/,
+  );
+  await assert.rejects(
+    f.run("--from", "x", "--to", "opus"),
+    /--path .* or --agents/,
+  );
+  await assert.rejects(
+    f.run("--agents", "--path", "a.chat", "--from", "x", "--to", "opus"),
+    /--path .* or --agents/,
+  );
+});
+
+test("thread set-model --agents groups your agents by document and passes host-busy threads", async () => {
+  const agent = (
+    project_id: string,
+    path: string,
+    thread_id: string,
+    status?: any,
+  ) => ({
+    endpoint: { project_id, agent_id: `${project_id}-${thread_id}` },
+    path,
+    thread_id,
+    ...(status ? { status } : {}),
+  });
+  const f = setupSetModel([
+    agent("p1", "x.chat", "a"),
+    agent("p1", "x.chat", "b", { version: 1, running: 1, queued: 0 }),
+    agent("p2", "x.chat", "c", { version: 1, running: 0, queued: 2 }),
+    agent("p2", "broken.chat", "d"),
+  ]);
+  await f.run("--agents", "--from", "opus", "--to", "sonnet");
+  assert.deepEqual(
+    f.calls.map((c) => [
+      c.projectIdentifier,
+      c.path,
+      c.threadIds,
+      c.busyThreadIds,
+    ]),
+    [
+      ["p1", "x.chat", ["a", "b"], ["b"]],
+      ["p2", "x.chat", ["c"], ["c"]],
+      ["p2", "broken.chat", ["d"], []],
+    ],
+  );
+  // Directory threads are not "named" by the user: archived ones are skipped.
+  assert.ok(f.calls.every((c) => c.explicit === undefined));
+  const out = f.output();
+  assert.equal(out.length, 4);
+  assert.deepEqual(out[3], {
+    project_id: "p2",
+    path: "broken.chat",
+    thread_id: "d",
+    action: "skip",
+    reason: "project is not running",
+  });
+});
