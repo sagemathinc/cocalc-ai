@@ -29,6 +29,10 @@ const logger = getLogger("project-host:storage-admission");
 
 const PROJECT_POOL_IO_PRESSURE =
   "/sys/fs/cgroup/cocalc-project-pool/io.pressure";
+const PROJECT_POOL_IO_MAX = "/sys/fs/cgroup/cocalc-project-pool/io.max";
+// io.stat of a parent cgroup includes the I/O of every descendant, so this
+// covers each project's own cgroup under the pool.
+const PROJECT_POOL_IO_STAT = "/sys/fs/cgroup/cocalc-project-pool/io.stat";
 const BEES_IO_PRESSURE = "/sys/fs/cgroup/cocalc-bees/io.pressure";
 const MAINTENANCE_IO_PRESSURE = "/sys/fs/cgroup/cocalc-maintenance/io.pressure";
 const MAINTENANCE_IO_MAX = "/sys/fs/cgroup/cocalc-maintenance/io.max";
@@ -89,6 +93,13 @@ type StorageAdmissionInputs = {
   // alone does not prove a stall is the throttle's doing; a stall while the
   // disks it uses are idle does.
   maintenance_disks_idle?: boolean;
+  // The same two facts for the project pool. A project stalled on its own
+  // per-project (or the pool's) io.max while the disks it uses are mostly
+  // idle is our containment at work, not device contention. Counting that
+  // stall as host pressure moved the host to contended/emergency, which set
+  // the pool's "protect" caps and tightened the very throttle causing it.
+  project_pool_io_capped?: boolean;
+  project_pool_disks_idle?: boolean;
   starting_projects: number;
   stopping_projects: number;
   btrfs_mutation_locks: number;
@@ -197,8 +208,13 @@ type DiskActivity = {
   // Per "major:minor": milliseconds the device was busy (diskstats io_ticks).
   busy_ms: Map<string, number>;
   // Per "major:minor": I/Os maintenance completed there (io.stat).
-  maintenance_ios: Map<string, number>;
+  maintenance_ios?: Map<string, number>;
+  // Per "major:minor": I/Os the project pool completed there (io.stat).
+  project_pool_ios?: Map<string, number>;
 };
+
+// Which cgroup's I/O counts decide the disks it "used" in an interval.
+type IoCgroup = "maintenance_ios" | "project_pool_ios";
 
 function parseDiskstatsBusyMs(text: string): Map<string, number> {
   const busy = new Map<string, number>();
@@ -229,34 +245,52 @@ function parseIoStatIos(text: string): Map<string, number> {
   return ios;
 }
 
-function readDiskActivity(now: number): DiskActivity | undefined {
+function readIoStatIos(path: string): Map<string, number> | undefined {
   try {
-    return {
-      at_ms: now,
-      busy_ms: parseDiskstatsBusyMs(readFileSync(DISKSTATS, "utf8")),
-      maintenance_ios: parseIoStatIos(
-        readFileSync(MAINTENANCE_IO_STAT, "utf8"),
-      ),
-    };
+    return parseIoStatIos(readFileSync(path, "utf8"));
   } catch {
     return undefined;
   }
 }
 
-// True only when maintenance did I/O in the interval and every device it used
-// was busy less than maxUtilization of the time. Unknown means false, so the
-// stall keeps counting as host pressure.
+function readDiskActivity(now: number): DiskActivity | undefined {
+  let busy_ms: Map<string, number>;
+  try {
+    busy_ms = parseDiskstatsBusyMs(readFileSync(DISKSTATS, "utf8"));
+  } catch {
+    return undefined;
+  }
+  // Either cgroup's io.stat may be missing (I/O policy not configured); the
+  // other one's verdict must not depend on it.
+  const maintenance_ios = readIoStatIos(MAINTENANCE_IO_STAT);
+  const project_pool_ios = readIoStatIos(PROJECT_POOL_IO_STAT);
+  if (maintenance_ios == null && project_pool_ios == null) return undefined;
+  return {
+    at_ms: now,
+    busy_ms,
+    ...(maintenance_ios != null ? { maintenance_ios } : {}),
+    ...(project_pool_ios != null ? { project_pool_ios } : {}),
+  };
+}
+
+// True only when the cgroup (maintenance by default) did I/O in the interval
+// and every device it used was busy less than maxUtilization of the time.
+// Unknown means false, so the stall keeps counting as host pressure.
 function maintenanceStallOnIdleDisks(
   previous: DiskActivity | undefined,
   next: DiskActivity | undefined,
   maxUtilization: number,
+  cgroup: IoCgroup = "maintenance_ios",
 ): boolean {
   if (!previous || !next) return false;
   const elapsed = next.at_ms - previous.at_ms;
   if (!(elapsed > 0)) return false;
+  const nextIos = next[cgroup];
+  const previousIos = previous[cgroup];
+  if (nextIos == null || previousIos == null) return false;
   let used = 0;
-  for (const [device, ios] of next.maintenance_ios) {
-    if (ios - (previous.maintenance_ios.get(device) ?? 0) <= 0) continue;
+  for (const [device, ios] of nextIos) {
+    if (ios - (previousIos.get(device) ?? 0) <= 0) continue;
     used++;
     const before = previous.busy_ms.get(device);
     const after = next.busy_ms.get(device);
@@ -292,10 +326,14 @@ function maintenanceDisksIdleHeld(
   next: DiskActivity | undefined,
   held: IdleMaintenanceIo | undefined,
   maxUtilization: number,
+  cgroup: IoCgroup = "maintenance_ios",
 ): { idle: boolean; held?: IdleMaintenanceIo } {
   if (!previous || !next) return { idle: false };
   const elapsed = next.at_ms - previous.at_ms;
   if (!(elapsed > 0)) return { idle: false };
+  const nextIos = next[cgroup];
+  const previousIos = previous[cgroup];
+  if (nextIos == null || previousIos == null) return { idle: false };
   // Disks whose maintenance stall can still be in the averages: one of them
   // busy now makes that stall possibly real contention.
   const recent: IdleMaintenanceIo = new Map(
@@ -309,28 +347,34 @@ function maintenanceDisksIdleHeld(
     if (before == null || after == null) return { idle: false };
     if ((after - before) / elapsed >= maxUtilization) return { idle: false };
   }
-  if (maintenanceStallOnIdleDisks(previous, next, maxUtilization)) {
-    for (const [device, ios] of next.maintenance_ios) {
-      if (ios > (previous.maintenance_ios.get(device) ?? 0)) {
+  if (maintenanceStallOnIdleDisks(previous, next, maxUtilization, cgroup)) {
+    for (const [device, ios] of nextIos) {
+      if (ios > (previousIos.get(device) ?? 0)) {
         recent.set(device, next.at_ms);
       }
     }
     return { idle: true, held: recent };
   }
   if (recent.size === 0) return { idle: false };
-  for (const [device, ios] of next.maintenance_ios) {
-    if (ios > (previous.maintenance_ios.get(device) ?? 0)) {
+  for (const [device, ios] of nextIos) {
+    if (ios > (previousIos.get(device) ?? 0)) {
       return { idle: false };
     }
   }
   return { idle: true, held: recent };
 }
 
-let lastDiskActivity: DiskActivity | undefined;
-let lastDisksIdle = false;
-let lastIdleMaintenanceIo: IdleMaintenanceIo | undefined;
+type DisksIdle = { maintenance: boolean; project_pool: boolean };
 
-function readMaintenanceDisksIdle(): boolean {
+let lastDiskActivity: DiskActivity | undefined;
+let lastDisksIdle: DisksIdle = { maintenance: false, project_pool: false };
+let lastIdleMaintenanceIo: IdleMaintenanceIo | undefined;
+let lastIdleProjectPoolIo: IdleMaintenanceIo | undefined;
+
+// One diskstats/io.stat read per interval serves both verdicts: each needs
+// the same previous sample, so two separate readers would each see half of
+// the intervals.
+function readDisksIdle(): DisksIdle {
   const at = Date.now();
   if (
     lastDiskActivity != null &&
@@ -339,19 +383,34 @@ function readMaintenanceDisksIdle(): boolean {
     return lastDisksIdle;
   }
   const next = readDiskActivity(at);
-  const { idle, held } = maintenanceDisksIdleHeld(
+  const maintenanceIdleUtilization = finiteNonNegative(
+    process.env.COCALC_PROJECT_HOST_STORAGE_MAINTENANCE_IDLE_UTILIZATION,
+    DEFAULT_MAINTENANCE_IDLE_UTILIZATION,
+  );
+  const maintenance = maintenanceDisksIdleHeld(
     lastDiskActivity,
     next,
     lastIdleMaintenanceIo,
+    maintenanceIdleUtilization,
+  );
+  const projectPool = maintenanceDisksIdleHeld(
+    lastDiskActivity,
+    next,
+    lastIdleProjectPoolIo,
     finiteNonNegative(
-      process.env.COCALC_PROJECT_HOST_STORAGE_MAINTENANCE_IDLE_UTILIZATION,
-      DEFAULT_MAINTENANCE_IDLE_UTILIZATION,
+      process.env.COCALC_PROJECT_HOST_STORAGE_PROJECT_POOL_IDLE_UTILIZATION,
+      maintenanceIdleUtilization,
     ),
+    "project_pool_ios",
   );
   lastDiskActivity = next;
-  lastDisksIdle = idle;
-  lastIdleMaintenanceIo = held;
-  return idle;
+  lastDisksIdle = {
+    maintenance: maintenance.idle,
+    project_pool: projectPool.idle,
+  };
+  lastIdleMaintenanceIo = maintenance.held;
+  lastIdleProjectPoolIo = projectPool.held;
+  return lastDisksIdle;
 }
 
 // Starts still preparing their volumes: the project's state says "starting"
@@ -442,6 +501,7 @@ function defaultReadInputs(): StorageAdmissionInputs {
   const bees = readIoFull(BEES_IO_PRESSURE);
   const maintenance = readIoFull(MAINTENANCE_IO_PRESSURE);
   const hostIoFullAvg10 = host.avg10;
+  const disksIdle = readDisksIdle();
   return {
     sampled_at_ms: Date.now(),
     host_io_full_avg10: hostIoFullAvg10,
@@ -453,7 +513,9 @@ function defaultReadInputs(): StorageAdmissionInputs {
     bees_io_full_avg60: bees.avg60,
     maintenance_io_full_avg60: maintenance.avg60,
     maintenance_io_capped: readIoMaxCapped(MAINTENANCE_IO_MAX),
-    maintenance_disks_idle: readMaintenanceDisksIdle(),
+    maintenance_disks_idle: disksIdle.maintenance,
+    project_pool_io_capped: readIoMaxCapped(PROJECT_POOL_IO_MAX),
+    project_pool_disks_idle: disksIdle.project_pool,
     starting_projects: (projectCounts.starting ?? 0) + preparingStartCount(),
     stopping_projects: projectCounts.stopping ?? 0,
     btrfs_mutation_locks: locks.length,
@@ -486,6 +548,22 @@ function throttledMaintenanceIoFullAvg10(
     : undefined;
 }
 
+// The same rule for the project pool. Per-project and pool io.max are
+// enforced by blk-throttle, which delays a cgroup's bios before they reach
+// the device: a busy project then shows full PSI while the disk is mostly
+// idle (prod 2026-12-22: project and pool full avg10 ~37%, the scratch disk
+// 22-41% busy with 0.4 ms read await). That stall is the containment working.
+// It must not move the host to contended/emergency, whose "protect" pool
+// policy lowers the same caps and deepens the stall. Real contention is a
+// busy device, and then the stall keeps counting.
+function throttledProjectPoolIoFullAvg10(
+  inputs: StorageAdmissionInputs,
+): number | undefined {
+  return inputs.project_pool_io_capped && inputs.project_pool_disks_idle
+    ? inputs.project_pool_io_full_avg10
+    : undefined;
+}
+
 function uncontainedIoFullAvg10(
   inputs: StorageAdmissionInputs,
 ): number | undefined {
@@ -510,11 +588,15 @@ function uncontainedIoFullAvg10(
 function effectiveIoFullAvg10(
   inputs: StorageAdmissionInputs,
 ): number | undefined {
-  // A throttled BEES or maintenance task stalls on its own io.max limit even
-  // on an idle disk; that wait is the containment working, not contention.
+  // A throttled BEES, maintenance or project-pool task stalls on its own
+  // io.max limit even on an idle disk; that wait is the containment working,
+  // not contention. Root PSI contains the same stall, so it is subtracted
+  // there too (the maximum, as cgroup PSI intervals overlap).
+  const throttledPool = throttledProjectPoolIoFullAvg10(inputs);
   const background = maxDefined(
     inputs.bees_io_full_avg10,
     throttledMaintenanceIoFullAvg10(inputs),
+    throttledPool,
   );
   if (background == null) {
     return maxDefined(
@@ -523,7 +605,7 @@ function effectiveIoFullAvg10(
     );
   }
   return maxDefined(
-    inputs.project_pool_io_full_avg10,
+    throttledPool == null ? inputs.project_pool_io_full_avg10 : undefined,
     inputs.host_io_full_avg10 == null
       ? undefined
       : Math.max(0, inputs.host_io_full_avg10 - background),
@@ -838,6 +920,12 @@ export function createStorageAdmissionController(
         : {}),
       ...(lastInputs.maintenance_disks_idle != null
         ? { maintenance_disks_idle: lastInputs.maintenance_disks_idle }
+        : {}),
+      ...(lastInputs.project_pool_io_capped != null
+        ? { project_pool_io_capped: lastInputs.project_pool_io_capped }
+        : {}),
+      ...(lastInputs.project_pool_disks_idle != null
+        ? { project_pool_disks_idle: lastInputs.project_pool_disks_idle }
         : {}),
       ...(uncontained != null
         ? { uncontained_io_full_avg10: uncontained }

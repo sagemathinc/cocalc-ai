@@ -1002,6 +1002,9 @@ export interface HostStorageAdmissionMetrics {
   maintenance_io_capped?: boolean;
   /** Whether the disks maintenance used were mostly idle; both are needed. */
   maintenance_disks_idle?: boolean;
+  /** The same two facts for the project pool (per-project and pool io.max). */
+  project_pool_io_capped?: boolean;
+  project_pool_disks_idle?: boolean;
   uncontained_io_full_avg10?: number;
   effective_io_full_avg10?: number;
   lifecycle_active: number;

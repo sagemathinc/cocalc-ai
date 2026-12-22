@@ -550,6 +550,175 @@ describe("storage admission controller", () => {
     });
   });
 
+  // Synthetic numbers shaped like a prod host on 2026-12-22: one busy
+  // premium project pinned at its per-project riops cap on an otherwise idle
+  // scratch disk. The project's (and so the pool's) full PSI was ~37%, root
+  // PSI the same, while the disk was 22-41% busy with sub-millisecond reads.
+  const throttledProject =
+    (extra: Record<string, number | boolean> = {}) =>
+    () => ({
+      sampled_at_ms: now,
+      host_io_full_avg10: 37,
+      project_pool_io_full_avg10: 37,
+      bees_io_full_avg10: 0,
+      maintenance_io_full_avg10: 0,
+      project_pool_io_capped: true,
+      project_pool_disks_idle: true,
+      starting_projects: 0,
+      stopping_projects: 0,
+      btrfs_mutation_locks: 0,
+      btrfs_mutation_waiters: 0,
+      ...extra,
+    });
+
+  it("does not classify a throttled project on an idle disk as host pressure", () => {
+    const states: string[] = [];
+    // The real hysteresis (no `immediate`): a sustained stall, sampled
+    // every 5 s for a minute, must never move the gate or set "protect".
+    const controller = createStorageAdmissionController({
+      mode: "enforce",
+      now: () => now,
+      readInputs: throttledProject(),
+      onPressureStateChange: (state) => states.push(state),
+    });
+    for (let i = 0; i < 12; i++) {
+      now += 5_000;
+      expect(controller.sample()).toMatchObject({
+        pressure_state: "normal",
+        project_pool_io_full_avg10: 37,
+        project_pool_io_capped: true,
+        project_pool_disks_idle: true,
+        uncontained_io_full_avg10: 0,
+        effective_io_full_avg10: 0,
+      });
+    }
+    expect(states).toEqual([]);
+    expect(controller.backgroundDeferralReason()).toBeUndefined();
+  });
+
+  it("discounts the same stall in the 60 s averages", () => {
+    const controller = createStorageAdmissionController({
+      ...immediate,
+      mode: "enforce",
+      now: () => now,
+      readInputs: throttledProject({
+        host_io_full_avg10: 2,
+        project_pool_io_full_avg10: 2,
+        host_io_full_avg60: 28,
+        project_pool_io_full_avg60: 28,
+      }),
+    });
+    // The gate escalates on max(avg10, avg60): 28 would be emergency.
+    expect(controller.sample()).toMatchObject({
+      pressure_state: "normal",
+      effective_io_full_avg10: 0,
+    });
+  });
+
+  it("counts the project-pool stall while a disk the pool uses is busy", () => {
+    // Real device contention: the same stall with the disk saturated.
+    const states: string[] = [];
+    const controller = createStorageAdmissionController({
+      ...immediate,
+      mode: "enforce",
+      now: () => now,
+      readInputs: throttledProject({ project_pool_disks_idle: false }),
+      onPressureStateChange: (state) => states.push(state),
+    });
+    expect(controller.sample()).toMatchObject({
+      pressure_state: "emergency",
+      project_pool_disks_idle: false,
+      effective_io_full_avg10: 37,
+    });
+    expect(states).toEqual(["emergency"]);
+  });
+
+  it("counts the project-pool stall when the pool has no io.max cap", () => {
+    // I/O policy disabled or observe: nothing of ours throttles the pool.
+    const controller = createStorageAdmissionController({
+      ...immediate,
+      mode: "enforce",
+      now: () => now,
+      readInputs: throttledProject({ project_pool_io_capped: false }),
+    });
+    expect(controller.sample()).toMatchObject({
+      pressure_state: "emergency",
+      effective_io_full_avg10: 37,
+    });
+  });
+
+  it("still counts other host pressure above a throttled project's stall", () => {
+    // A throttled project, plus other stalled work outside the pool.
+    const controller = createStorageAdmissionController({
+      ...immediate,
+      mode: "enforce",
+      now: () => now,
+      readInputs: throttledProject({ host_io_full_avg10: 50 }),
+    });
+    expect(controller.sample()).toMatchObject({
+      pressure_state: "emergency",
+      uncontained_io_full_avg10: 13,
+      effective_io_full_avg10: 13,
+    });
+  });
+
+  it("attributes a project-pool stall to its throttle only on idle disks", () => {
+    const { parseDiskstatsBusyMs, parseIoStatIos, maintenanceDisksIdleHeld } =
+      _test;
+    // The scratch disk 8:32; the pool's I/Os there come from its io.stat.
+    const activity = (at_ms: number, busy: number, poolIos: number) => ({
+      at_ms,
+      busy_ms: parseDiskstatsBusyMs(
+        `   8      32 sdc 1 0 0 0 1 0 0 0 0 ${busy} ${busy} 0 0 0 0 0 0\n`,
+      ),
+      maintenance_ios: parseIoStatIos(""),
+      project_pool_ios: parseIoStatIos(
+        `8:32 rbytes=1 wbytes=1 rios=${poolIos} wios=0 dbytes=0 dios=0\n`,
+      ),
+    });
+    const start = activity(0, 0, 0);
+    // 5 s at 30% busy, ~2800 I/Os/s: the throttle, not the disk.
+    expect(
+      maintenanceDisksIdleHeld(
+        start,
+        activity(5_000, 1_500, 14_000),
+        undefined,
+        0.5,
+        "project_pool_ios",
+      ),
+    ).toEqual({ idle: true, held: new Map([["8:32", 5_000]]) });
+    // At 90% busy the disk itself is the bottleneck.
+    expect(
+      maintenanceDisksIdleHeld(
+        start,
+        activity(5_000, 4_500, 14_000),
+        undefined,
+        0.5,
+        "project_pool_ios",
+      ),
+    ).toEqual({ idle: false });
+    // The maintenance verdict does not see the pool's I/O.
+    expect(
+      maintenanceDisksIdleHeld(
+        start,
+        activity(5_000, 1_500, 14_000),
+        undefined,
+        0.5,
+      ),
+    ).toEqual({ idle: false });
+    // No pool io.stat (policy not configured): not proven.
+    const { project_pool_ios: _omit, ...noPool } = activity(5_000, 1_500, 0);
+    expect(
+      maintenanceDisksIdleHeld(
+        start,
+        noPool,
+        undefined,
+        0.5,
+        "project_pool_ios",
+      ),
+    ).toEqual({ idle: false });
+  });
+
   it("attributes a maintenance stall to its throttle only when every disk it used was idle", () => {
     const {
       parseDiskstatsBusyMs,
