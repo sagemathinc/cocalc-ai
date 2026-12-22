@@ -15,7 +15,11 @@ import { promisify } from "node:util";
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import { RetryableComputeWorkError } from "./work-errors";
-import { trySessionLock, withSessionLockOrRetry } from "./session-lock";
+import {
+  trySessionLock,
+  withSessionLockOrRetry,
+  withVmBillingLock,
+} from "./session-lock";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
 import type { HostRuntime, RemoteInstance } from "@cocalc/cloud";
@@ -167,6 +171,7 @@ import {
   closeDedicatedHostPurchaseSessionForAccount,
   recordDedicatedHostMeteredUsageForAccount,
   reconcileDedicatedHostPurchaseSessionForAccount,
+  settleDedicatedHostStopForAccount,
 } from "@cocalc/server/project-host/spend";
 import {
   applyDedicatedHostFundingModeOverride,
@@ -331,8 +336,8 @@ function previousSiteFundedVmUsageKind(
 async function recordSiteFundedVmInterval(
   vm: ComputeVmRow,
   fallback: "running" | "stopped",
+  endedAt = new Date(),
 ): Promise<Date> {
-  const endedAt = new Date();
   const intervalStart = vm.billing_updated_at ?? endedAt;
   const usageKind = previousSiteFundedVmUsageKind(vm, fallback);
   const rate =
@@ -359,11 +364,295 @@ async function recordSiteFundedVmInterval(
   return endedAt;
 }
 
+// The pending stop settlement. A stop that took effect at T0 is owed as
+// stopped from T0 until its stopped billing succeeds: metadata
+// PENDING_STOP_SETTLEMENT records it, with the stopped rate and funding mode
+// at T0, in the write that records T0. It is never overwritten (the first T0
+// wins), never removed by a reset or a new start, and cleared only by its
+// stop_id once the home bay billed it as stopped (settlePendingStop). Every
+// billing change of the VM settles it first; so does a start, before any
+// provider call. A settlement the home bay refuses, or that fails
+// SETTLEMENT_FAILURE_LIMIT times, moves to STOP_SETTLEMENT_REVIEWS, with an
+// alert, for an admin to correct: never cleared as paid. Course-funded VMs
+// are metered elsewhere and never get one.
+export const PENDING_STOP_SETTLEMENT = "pending_stop_settlement";
+export const STOP_SETTLEMENT_REVIEWS = "stop_settlement_reviews";
+const SETTLEMENT_FAILURE_LIMIT = 5;
+const SETTLEMENT_AGE_ALERT_MS = 30 * 60_000;
+const SETTLEMENT_RETRY_MS = 30_000;
+
+/** The pending stop settlement is written (and so acted on) unless
+ * COCALC_COMPUTE_STOP_SETTLEMENT=off. */
+export function stopSettlementActive(): boolean {
+  return `${process.env.COCALC_COMPUTE_STOP_SETTLEMENT ?? ""}` !== "off";
+}
+
+interface PendingStopSettlement {
+  stop_id: string;
+  at: string;
+  reason: string;
+  recorded_at: string;
+  stop_generation: number;
+  instance_generation: number;
+  funding_mode: ComputeVmRow["funding_mode"];
+  stopped_rate: Record<string, any> | null;
+  // no purchase was ever posted for the VM: a first stopped one is due
+  never_billed: boolean;
+  attempts: number;
+  last_error?: string;
+  age_alerted?: boolean;
+}
+
+function pendingStopSettlementOf(
+  vm: Pick<ComputeVmRow, "metadata"> | undefined,
+): PendingStopSettlement | undefined {
+  const pending = vm?.metadata?.[PENDING_STOP_SETTLEMENT];
+  return pending?.stop_id && pending?.at ? pending : undefined;
+}
+
+/** The settlement a stop at `at` owes, for the patch that records `at`:
+ * undefined (nothing to write) when one is already pending (never
+ * overwritten), when the VM is course-funded, or when settlements are off. */
+export function newPendingStopSettlement(
+  row: ComputeVmRow,
+  at: Date,
+  reason: string,
+): PendingStopSettlement | undefined {
+  if (!stopSettlementActive() || hasCourseVmFunding(row)) return undefined;
+  if (pendingStopSettlementOf(row)) return undefined;
+  return {
+    stop_id: randomUUID(),
+    at: at.toISOString(),
+    reason,
+    recorded_at: new Date().toISOString(),
+    stop_generation: row.stop_generation ?? 0,
+    instance_generation: row.instance_generation,
+    funding_mode: row.funding_mode,
+    stopped_rate: row.metadata?.billing?.stopped_rate ?? null,
+    never_billed: !row.billing_state || row.billing_state === "pending",
+    attempts: 0,
+  };
+}
+
+function sameSettlement(stop_id: string) {
+  return (row: ComputeVmRow) =>
+    pendingStopSettlementOf(row)?.stop_id === stop_id;
+}
+
+// Parks a settlement that can't be completed automatically for an admin:
+// off the pending slot (so it never blocks the VM), kept with its reason.
+async function moveStopSettlementToReview(
+  vm: ComputeVmRow,
+  pending: PendingStopSettlement,
+  reason: string,
+) {
+  const { applied } = await updateVmIf(
+    vm.id,
+    sameSettlement(pending.stop_id),
+    (row) => {
+      const { [PENDING_STOP_SETTLEMENT]: _parked, ...metadata } =
+        row.metadata ?? {};
+      const reviews = Array.isArray(metadata[STOP_SETTLEMENT_REVIEWS])
+        ? metadata[STOP_SETTLEMENT_REVIEWS]
+        : [];
+      return {
+        metadata: {
+          ...metadata,
+          [STOP_SETTLEMENT_REVIEWS]: [
+            ...reviews.slice(-19),
+            { ...pending, reason_for_review: reason, at_review: new Date() },
+          ],
+        },
+      };
+    },
+  );
+  if (!applied) return;
+  logger.warn("managed compute stop settlement needs review", {
+    vm: vm.id.slice(0, 8),
+    stop_id: pending.stop_id,
+    reason,
+  });
+  await sendStopSettlementAlert(
+    `Managed compute VM stop billing needs review: ${vm.id} (stop ${pending.stop_id})`,
+    `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}) stopped at ${pending.at}, but billing it as stopped from then could not be completed: ${reason}. The interval since then may be billed as running; correct it by hand. It is kept in the VM's metadata.${STOP_SETTLEMENT_REVIEWS}.`,
+  );
+}
+
+async function sendStopSettlementAlert(subject: string, body: string) {
+  try {
+    await adminAlert({
+      subject,
+      body,
+      dedupMinutes: 7 * 24 * 60,
+      dedupBySubject: true,
+      errorOnFail: true,
+    });
+  } catch (err) {
+    logger.warn("managed compute settlement alert failed", {
+      subject,
+      err: `${err}`.slice(0, 300),
+    });
+  }
+}
+
+/** Settles the VM's pending stop, if any: bills it as stopped from its T0
+ * at the account's home bay (or the site-funded ledger), then clears it.
+ * Returns "none" (nothing pending), "settled", or "review" (parked). A
+ * failure is retryable (never a failed provision); the
+ * SETTLEMENT_FAILURE_LIMIT-th parks it. */
+async function settlePendingStop(
+  vmId: string,
+  failureState: "starting" | "recovering" = "recovering",
+): Promise<"none" | "settled" | "review"> {
+  return await withVmBillingLock(vmId, async () => {
+    const row = await getComputeVmById(vmId);
+    const pending = pendingStopSettlementOf(row);
+    if (!row || !pending) return "none";
+    const at = new Date(pending.at);
+    if (
+      !pending.age_alerted &&
+      Date.now() - new Date(pending.recorded_at).valueOf() >=
+        SETTLEMENT_AGE_ALERT_MS
+    ) {
+      await sendStopSettlementAlert(
+        `Managed compute VM stop billing still pending: ${row.id} (stop ${pending.stop_id})`,
+        `VM ${row.id.slice(0, 8)} ('${row.name}', owner ${row.owner_account_id}) stopped at ${pending.at}; billing it as stopped has not succeeded since ${pending.recorded_at} (${pending.attempts} failed attempts, last: ${pending.last_error ?? "none"}). Its restarts wait for it.`,
+      );
+      await updateVmIf(vmId, sameSettlement(pending.stop_id), (r) => ({
+        metadata: {
+          ...(r.metadata ?? {}),
+          [PENDING_STOP_SETTLEMENT]: {
+            ...pendingStopSettlementOf(r),
+            age_alerted: true,
+          },
+        },
+      }));
+    }
+    let outcome: string;
+    let reason: string | undefined;
+    try {
+      ({ outcome, reason } = await billStopSettlement(row, pending, at));
+    } catch (err) {
+      if (err instanceof ComputeWorkLeaseLostError) throw err;
+      const attempts = pending.attempts + 1;
+      if (attempts >= SETTLEMENT_FAILURE_LIMIT) {
+        await moveStopSettlementToReview(
+          row,
+          pending,
+          `${attempts} attempts failed, the last with: ${`${err}`.slice(0, 500)}`,
+        );
+        return "review";
+      }
+      await updateVmIf(vmId, sameSettlement(pending.stop_id), (r) => ({
+        metadata: {
+          ...(r.metadata ?? {}),
+          [PENDING_STOP_SETTLEMENT]: {
+            ...pendingStopSettlementOf(r),
+            attempts,
+            last_error: `${err}`.slice(0, 500),
+          },
+        },
+      }));
+      throw new RetryableComputeWorkError(
+        `waiting for the previous stop's billing to settle: ${`${err}`.slice(0, 500)}`,
+        new Date(Date.now() + SETTLEMENT_RETRY_MS),
+        failureState,
+      );
+    }
+    if (outcome !== "applied" && outcome !== "already_stopped") {
+      // never cleared as paid
+      await moveStopSettlementToReview(
+        row,
+        pending,
+        `the home bay answered ${outcome}${reason ? ` (${reason})` : ""}`,
+      );
+      return "review";
+    }
+    await updateVmIfRetryingLockConflicts(
+      vmId,
+      sameSettlement(pending.stop_id),
+      (r) => {
+        const { [PENDING_STOP_SETTLEMENT]: _settled, ...metadata } =
+          r.metadata ?? {};
+        return {
+          metadata,
+          billing_state:
+            pending.funding_mode === "site-funded"
+              ? "site-funded-stopped"
+              : "stopped",
+          billing_updated_at: at,
+        };
+      },
+    );
+    return "settled";
+  });
+}
+
+// The stopped billing of a settlement, at the rate and funding mode of T0.
+async function billStopSettlement(
+  row: ComputeVmRow,
+  pending: PendingStopSettlement,
+  at: Date,
+): Promise<{ outcome: string; reason?: string }> {
+  if (pending.funding_mode === "site-funded") {
+    if (row.billing_updated_at && row.billing_updated_at > at) {
+      return {
+        outcome: "refused",
+        reason: `site-funded usage was recorded through ${row.billing_updated_at.toISOString()}, after the stop`,
+      };
+    }
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: row.owner_account_id,
+      host_id: row.id,
+      ended_at: at,
+    });
+    await recordSiteFundedVmInterval(
+      { ...row, funding_mode: "site-funded" },
+      "stopped",
+      at,
+    );
+    return { outcome: "applied" };
+  }
+  const rate = pending.stopped_rate;
+  if (!rate?.hourly_cost_usd || !rate?.pricing_snapshot) {
+    throw new Error(`compute VM '${row.id}' has no stopped pricing snapshot`);
+  }
+  return await settleDedicatedHostStopForAccount({
+    account_id: row.owner_account_id,
+    host_id: row.id,
+    resource_kind: "compute-vm",
+    host_name: `VM: ${row.name}`,
+    host_bay_id: row.owning_bay_id,
+    provider: row.provider,
+    region: row.region,
+    funding_lane: fundingLane({ ...row, funding_mode: pending.funding_mode }),
+    hourly_cost_usd: rate.hourly_cost_usd,
+    pricing_snapshot: rate.pricing_snapshot,
+    stop_id: pending.stop_id,
+    at,
+    allow_initial: pending.never_billed,
+  });
+}
+
+/** Bills a stop as stopped from `at`: by its pending settlement when it has
+ * one (or parks it), else directly. */
+async function billStopped(vm: ComputeVmRow, at: Date) {
+  if (hasCourseVmFunding(vm)) return;
+  if ((await settlePendingStop(vm.id)) !== "none") return;
+  await reconcileVmBilling(vm, "stopped", at);
+}
+
 async function reconcileVmBilling(
   vm: ComputeVmRow,
   billingState: "running" | "stopped",
   startedAt = new Date(),
 ) {
+  // a stop still owed is billed (from its T0) before any other change
+  if (!hasCourseVmFunding(vm)) {
+    if ((await settlePendingStop(vm.id)) === "settled") {
+      vm = (await getComputeVmById(vm.id)) ?? vm;
+    }
+  }
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm);
     return;
@@ -373,7 +662,11 @@ async function reconcileVmBilling(
       account_id: vm.owner_account_id,
       host_id: vm.id,
     });
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    const endedAt = await recordSiteFundedVmInterval(
+      vm,
+      billingState,
+      startedAt,
+    );
     await updateComputeVm(vm.id, {
       billing_state: `site-funded-${billingState}`,
       billing_updated_at: endedAt,
@@ -417,6 +710,10 @@ async function closeVmBilling(vm: ComputeVmRow) {
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm, true);
     return;
+  }
+  // a stop still owed is billed (from its T0) before the session closes
+  if ((await settlePendingStop(vm.id)) === "settled") {
+    vm = (await getComputeVmById(vm.id)) ?? vm;
   }
   if (vm.funding_mode === "site-funded") {
     const billingState =
@@ -2630,18 +2927,25 @@ async function recordGiveUpStopBoundary(
   const { vm: row } = await updateVmIfRetryingLockConflicts(
     vm.id,
     stillCurrent,
-    (row) =>
-      row.metadata?.provision_failures?.stopped_at
-        ? {}
-        : {
-            metadata: {
-              ...(row.metadata ?? {}),
-              provision_failures: {
-                ...row.metadata!.provision_failures,
-                stopped_at: confirmedAt.toISOString(),
-              },
-            },
+    (row) => {
+      if (row.metadata?.provision_failures?.stopped_at) return {};
+      // the stop time, and in the same write the stop's billing obligation
+      const settlement = newPendingStopSettlement(
+        row,
+        confirmedAt,
+        "provision_failed",
+      );
+      return {
+        metadata: {
+          ...(row.metadata ?? {}),
+          provision_failures: {
+            ...row.metadata!.provision_failures,
+            stopped_at: confirmedAt.toISOString(),
           },
+          ...(settlement ? { [PENDING_STOP_SETTLEMENT]: settlement } : {}),
+        },
+      };
+    },
   );
   const recorded = row?.metadata?.provision_failures?.stopped_at;
   return recorded ? new Date(recorded) : confirmedAt;
@@ -2750,7 +3054,7 @@ async function finishStopAfterProvisionFailures(
       terminal_reason: "provision_failed",
     });
     if (!hasCourseVmFunding(stopped)) {
-      await reconcileVmBilling(stopped, "stopped", stoppedAt);
+      await billStopped(stopped, stoppedAt);
     }
   }
   await appendComputeEvent({
@@ -3330,7 +3634,7 @@ async function stopCurrentVm(
   ).vm!;
   await updateComputeInstance(next, { stopped: true });
   if (!hasCourseVmFunding(next)) {
-    await reconcileVmBilling(next, "stopped", stoppedAt);
+    await billStopped(next, stoppedAt);
   }
   const transitionAction = final.action;
   if (transitionAction) {

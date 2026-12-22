@@ -26,8 +26,16 @@ import {
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
 } from "./worker";
-import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
-import { inspectProviderComputeVm, stopProviderComputeVm } from "./provider";
+import {
+  closeDedicatedHostPurchaseSessionForAccount,
+  reconcileDedicatedHostPurchaseSessionForAccount,
+  settleDedicatedHostStopForAccount,
+} from "@cocalc/server/project-host/spend";
+import {
+  inspectProviderComputeVm,
+  startProviderComputeVm,
+  stopProviderComputeVm,
+} from "./provider";
 
 // runs once, just before the attempt's failure is recorded
 let beforeFailureIsRecorded: (() => Promise<void>) | undefined;
@@ -102,6 +110,10 @@ jest.mock("./provider", () => ({
   deleteProviderComputeVm: jest.fn(async () => {}),
   detachNebiusComputeVmForIntentionalStop: jest.fn(async () => {}),
   releaseProviderComputePublicAddress: jest.fn(async () => {}),
+  // a start of the stopped instance
+  setProviderComputeMachineType: jest.fn(async () => {}),
+  ensureProviderComputePublicAddressAttached: jest.fn(async () => {}),
+  startProviderComputeVm: jest.fn(async () => {}),
 }));
 jest.mock("@cocalc/server/cloud/dns", () => ({
   ...jest.requireActual("@cocalc/server/cloud/dns"),
@@ -133,6 +145,10 @@ jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
+  settleDedicatedHostStopForAccount: jest.fn(async () => ({
+    outcome: "applied",
+  })),
+  closeDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
 }));
 
 const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
@@ -154,6 +170,8 @@ beforeEach(async () => {
     status: "missing",
     instance: undefined,
   } as any);
+  jest.mocked(stopProviderComputeVm).mockImplementation(async () => {});
+  jest.mocked(startProviderComputeVm).mockImplementation(async () => {});
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_resource_events");
   await getPool().query("DELETE FROM compute_vms");
@@ -343,7 +361,7 @@ postgresIt(
     // attempt fails and gives up, and its stopped billing fails once
     duringFundingSnapshot = async () => {
       jest
-        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
+        .mocked(settleDedicatedHostStopForAccount)
         .mockRejectedValueOnce(new Error("purchases unavailable"));
       await expect(work(vm, "provision")).rejects.toThrow(
         "purchases unavailable",
@@ -360,6 +378,7 @@ postgresIt(
     expect(marked.desired_state).toBe("stopped");
     // so the next reconcile finishes the give-up and bills it as stopped
     jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount).mockClear();
+    jest.mocked(settleDedicatedHostStopForAccount).mockClear();
     await work(marked, "reconcile");
     const after = (await getComputeVmById(vm.id))!;
     expect(after).toMatchObject({
@@ -368,9 +387,103 @@ postgresIt(
     });
     expect(after.metadata?.provision_failures).toBeUndefined();
     expect(
+      jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount),
+    ).not.toHaveBeenCalled();
+    expect(
       jest
-        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
-        .mock.calls.map(([opts]: any) => opts.billing_state),
-    ).toEqual(["stopped"]);
+        .mocked(settleDedicatedHostStopForAccount)
+        .mock.calls.map(([opts]: any) => new Date(opts.at).toISOString()),
+    ).toEqual([marked.metadata?.provision_failures?.stopped_at]);
   },
 );
+
+describe("a give-up's stop whose stopped billing failed (the stop still owed)", () => {
+  // an accepted create never ready, given up: the provider stops it at T0,
+  // and the first try to bill it as stopped fails
+  async function owedStop() {
+    const vm = await failingVm();
+    runningInstance();
+    jest.mocked(stopProviderComputeVm).mockImplementation(async () => {
+      jest.mocked(inspectProviderComputeVm).mockResolvedValue({
+        status: "stopped",
+        instance: { instance_id: "race-test-instance", status: "stopped" },
+      } as any);
+    });
+    jest
+      .mocked(settleDedicatedHostStopForAccount)
+      .mockRejectedValueOnce(new Error("purchases unavailable"));
+    await expect(work(vm, "reconcile")).rejects.toThrow(
+      "purchases unavailable",
+    );
+    // the work runner records the failed work on the VM
+    await getPool().query(
+      "UPDATE compute_vms SET state='failed', error='purchases unavailable' WHERE id=$1",
+      [vm.id],
+    );
+    const owed = (await getComputeVmById(vm.id))!.metadata
+      ?.pending_stop_settlement;
+    expect(owed?.at).toBeTruthy();
+    return { vm, at: owed.at as string };
+  }
+  const settledAt = () =>
+    jest
+      .mocked(settleDedicatedHostStopForAccount)
+      .mock.calls.map(([opts]: any) => new Date(opts.at).toISOString());
+  const order = (mock: jest.Mock, i = 0) => mock.mock.invocationCallOrder[i];
+
+  postgresIt(
+    "an owner start before the retry: billed stopped from T0 first, then running from the actual start",
+    async () => {
+      const { vm, at } = await owedStop();
+      await ownerRequests(vm.id, "running");
+      // the new start keeps the stop owed
+      expect(
+        (await getComputeVmById(vm.id))!.metadata?.pending_stop_settlement?.at,
+      ).toBe(at);
+      jest.mocked(startProviderComputeVm).mockImplementation(async () => {
+        runningInstance();
+      });
+      jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount).mockClear();
+      await work(vm, "reconcile"); // the provider has it stopped: a start
+      await expect(work(vm, "start")).rejects.toThrow("public IPv4");
+      expect(settledAt()).toEqual([at, at]); // the failed try, then this one
+      const running = jest.mocked(
+        reconcileDedicatedHostPurchaseSessionForAccount,
+      );
+      expect(running.mock.calls.map(([o]: any) => o.billing_state)).toEqual([
+        "running",
+      ]);
+      // stopped from T0 before the running purchase, which is from the start
+      expect(
+        order(jest.mocked(settleDedicatedHostStopForAccount) as any, 1),
+      ).toBeLessThan(order(running as any));
+      expect(order(running as any)).toBeGreaterThan(
+        order(jest.mocked(startProviderComputeVm) as any),
+      );
+      expect(
+        (await getComputeVmById(vm.id))!.metadata?.pending_stop_settlement,
+      ).toBeUndefined();
+    },
+  );
+
+  postgresIt(
+    "an owner delete before the retry: billed stopped from T0 before the session closes",
+    async () => {
+      const { vm, at } = await owedStop();
+      await getPool().query(
+        "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+        [vm.id],
+      );
+      await work(vm, "delete");
+      expect(settledAt()).toEqual([at, at]);
+      const close = jest.mocked(closeDedicatedHostPurchaseSessionForAccount);
+      expect(close).toHaveBeenCalled();
+      expect(
+        order(jest.mocked(settleDedicatedHostStopForAccount) as any, 1),
+      ).toBeLessThan(order(close as any, close.mock.calls.length - 1));
+      expect(
+        jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount),
+      ).not.toHaveBeenCalled();
+    },
+  );
+});

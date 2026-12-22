@@ -114,6 +114,7 @@ const ALLOWED: Record<string, string> = {
   "compute/worker.ts#countProvisionFailures#spread": "locked row",
   "compute/worker.ts#alertOncePerGeneration#spread": "locked row",
   "compute/worker.ts#recordGiveUpStopBoundary#spread": "locked row",
+  "compute/worker.ts#settlePendingStop#spread": "locked row",
   // a whole-patch variable without metadata (checked at run time too)
   "conat/api/compute.ts#setVmPricingModelLocal#update-indirect":
     "pricingUpdates has no metadata",

@@ -34,6 +34,9 @@ let readinessOk = false;
 let duringReadinessCheck: (() => void) | undefined;
 // the next call that bills the VM as stopped fails with this
 let stoppedBillingError: Error | undefined;
+// the home bay's answer to a settlement, and the stopped rates settled
+let settleOutcome = "applied";
+const settledRates: string[] = [];
 let inspectError: Error | undefined;
 let vmRow: any;
 // one ordered log of provider calls and the writes that follow a stop
@@ -192,6 +195,21 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
       started_at: opts.started_at,
     });
   },
+  // the home bay settling a stop: billed as stopped from its time
+  settleDedicatedHostStopForAccount: async (opts: any) => {
+    if (stoppedBillingError) {
+      const err = stoppedBillingError;
+      stoppedBillingError = undefined;
+      throw err;
+    }
+    log.push("billing:stopped");
+    billingCalls.push({
+      billing_state: "stopped",
+      started_at: new Date(opts.at),
+    });
+    settledRates.push(opts.hourly_cost_usd);
+    return { outcome: settleOutcome };
+  },
   closeDedicatedHostPurchaseSessionForAccount: async () => {
     log.push("billing:closed");
   },
@@ -291,6 +309,7 @@ import {
   PROVISION_FAILURE_LIMIT,
   PROVISION_FAILURE_SPACING_MS,
   RetryableComputeWorkError,
+  newPendingStopSettlement,
 } from "./worker";
 
 const rate = {
@@ -394,6 +413,8 @@ beforeEach(() => {
   createdIp = "1.2.3.4";
   instanceIds = "name";
   providerStopError = undefined;
+  settleOutcome = "applied";
+  settledRates.length = 0;
   readinessOk = false;
   duringReadinessCheck = undefined;
   stoppedBillingError = undefined;
@@ -1200,5 +1221,130 @@ describe("a lock conflict on recording when the give-up's stop took effect", () 
     expect(await giveUpWithConflicts(3)).toEqual([
       { billing_state: "stopped", started_at: new Date(spaced(2)) },
     ]);
+  });
+});
+
+describe("a give-up's stop owed until billed as stopped", () => {
+  const HOUR = 3_600_000;
+  // three failed creates: the give-up finds no instance and owes the stop
+  async function giveUp(billingFails = false) {
+    vmRow = vm("gcp");
+    createFailures = PROVISION_FAILURE_LIMIT;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    if (billingFails) stoppedBillingError = new Error("purchases unavailable");
+    const last = work("reconcile", spaced(2));
+    if (billingFails) {
+      await expect(last).rejects.toBeInstanceOf(RetryableComputeWorkError);
+    } else {
+      await last;
+    }
+  }
+  const reviews = () => vmRow.metadata.stop_settlement_reviews ?? [];
+
+  it("is billed at T0's stopped rate, even after the machine (and its stopped rate) changed", async () => {
+    await giveUp(true);
+    const owed = vmRow.metadata.pending_stop_settlement;
+    expect(owed).toMatchObject({ at: new Date(spaced(2)).toISOString() });
+    vmRow.metadata.billing.stopped_rate = {
+      hourly_cost_usd: "9.990000",
+      pricing_snapshot: { version: 1, components: [] },
+    };
+    await work("reconcile", spaced(2) + HOUR);
+    expect(settledRates).toEqual(["0.010000"]);
+    expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
+  });
+
+  it("a refusal parks it for review, with one alert, and frees the VM", async () => {
+    settleOutcome = "refused";
+    await giveUp();
+    expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
+    expect(reviews()).toHaveLength(1);
+    const alerted = alerts.filter((a) => /needs review/.test(a.subject));
+    expect(alerted).toHaveLength(1);
+    expect(alerted[0].subject).toContain(reviews()[0].stop_id);
+    // never cleared as paid
+    expect(vmRow.billing_state).not.toBe("stopped");
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+  });
+
+  it("after repeated failures it is parked for review; an alert by age before that", async () => {
+    await giveUp(true);
+    for (let i = 1; i <= 4; i += 1) {
+      stoppedBillingError = new Error("purchases unavailable");
+      const retry = work("reconcile", spaced(2) + i * 20 * 60_000);
+      if (i < 4) {
+        await expect(retry).rejects.toBeInstanceOf(RetryableComputeWorkError);
+      } else {
+        await retry; // the fifth failure parks it, and the give-up ends
+      }
+    }
+    expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
+    expect(reviews()).toHaveLength(1);
+    expect(reviews()[0]).toMatchObject({ attempts: 4 });
+    expect(alerts.filter((a) => /still pending/.test(a.subject))).toHaveLength(
+      1,
+    );
+    expect(alerts.filter((a) => /needs review/.test(a.subject))).toHaveLength(
+      1,
+    );
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+  });
+
+  it("(control) with settlements off, none is recorded and the stop is billed directly", async () => {
+    process.env.COCALC_COMPUTE_STOP_SETTLEMENT = "off";
+    try {
+      await giveUp();
+    } finally {
+      delete process.env.COCALC_COMPUTE_STOP_SETTLEMENT;
+    }
+    expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
+    expect(settledRates).toEqual([]);
+    expect(billingCalls).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(2)) },
+    ]);
+  });
+});
+
+describe("the pending settlement a stop records", () => {
+  const row = (overrides: any = {}) =>
+    ({ ...vm("gcp"), billing_state: "running", ...overrides }) as any;
+  const T = new Date(spaced(0));
+  it("keeps T0's stopped rate and funding mode", () => {
+    expect(newPendingStopSettlement(row(), T, "stop")).toMatchObject({
+      at: T.toISOString(),
+      funding_mode: "account-prepaid",
+      stopped_rate: { hourly_cost_usd: "0.010000" },
+      never_billed: false,
+    });
+  });
+  it("never overwrites a pending one", () => {
+    const pending = newPendingStopSettlement(row(), T, "stop");
+    expect(
+      newPendingStopSettlement(
+        row({
+          metadata: {
+            ...row().metadata,
+            pending_stop_settlement: pending,
+          },
+        }),
+        new Date(spaced(5)),
+        "stop",
+      ),
+    ).toBeUndefined();
+  });
+  it("is never written for a course-funded VM", () => {
+    expect(
+      newPendingStopSettlement(
+        row({
+          metadata: {
+            ...row().metadata,
+            billing: { course_funding: { funding_epoch: "e" } },
+          },
+        }),
+        T,
+        "stop",
+      ),
+    ).toBeUndefined();
   });
 });
