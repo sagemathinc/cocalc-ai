@@ -1089,12 +1089,12 @@ describe("adminEraseLegacyAccount", () => {
       await writeAccounts([
         {
           legacy_account_id: "kv",
-          email_address: "K@example.com",
+          email_address: "\u212a@example.com",
           stripe_customer_id: "cus_kv",
         },
         {
           legacy_account_id: "pad",
-          email_address: " pad@example.com",
+          email_address: "\u00a0pad@example.com",
         },
         {
           legacy_account_id: "ascii",
@@ -1102,8 +1102,10 @@ describe("adminEraseLegacyAccount", () => {
         },
       ]);
       await runLegacyDumpImport(["--dir", dir, "--only", "accounts"]);
-      expect((await accountRow("kv")).email_address).toBe("K@example.com");
-      expect((await accountRow("pad")).email_address).toBe(" pad@example.com");
+      expect((await accountRow("kv")).email_address).toBe("\u212a@example.com");
+      expect((await accountRow("pad")).email_address).toBe(
+        "\u00a0pad@example.com",
+      );
       expect((await accountRow("ascii")).email_address).toBe(
         "ascii@example.com",
       );
@@ -1125,11 +1127,11 @@ describe("adminEraseLegacyAccount", () => {
       await legacyAccount("a1");
       expect((await erase("a1", { commit: true })).status).toBe("erased");
       const rows: [string, string, string][] = [
-        ["c-nbsp", "cus_unknown_1", " someone@example.com"],
-        ["c-bom", "cus_unknown_2", "﻿someone@example.com"],
-        ["c-ls", "cus_unknown_3", " someone@example.com"],
-        ["c-nbsp-only", "cus_unknown_4", " "],
-        ["c-kelvin", "cus_unknown_5", "K@example.com"],
+        ["c-nbsp", "cus_unknown_1", "\u00a0someone@example.com"],
+        ["c-bom", "cus_unknown_2", "\ufeffsomeone@example.com"],
+        ["c-ls", "cus_unknown_3", "\u2028someone@example.com"],
+        ["c-nbsp-only", "cus_unknown_4", "\u00a0"],
+        ["c-kelvin", "cus_unknown_5", "\u212a@example.com"],
         ["c-ascii", "cus_unknown_6", " Someone@Example.com "],
       ];
       const file = await writeStripeCsv(rows);
