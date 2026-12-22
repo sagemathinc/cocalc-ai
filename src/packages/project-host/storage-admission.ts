@@ -417,13 +417,16 @@ type PoolDiskSample = {
 };
 
 // io.stat lines: "<major:minor> rbytes=<n> wbytes=<n> rios=<n> wios=<n> ...".
-// A line without all four counters is malformed and left out, so the device
-// counts as unknown.
-function parseIoStatCounters(text: string): Map<string, IoCounters> {
+// A device line without all four counters makes the whole read undefined: a
+// partial sample would hide a device the pool uses (and its busy disk).
+function parseIoStatCounters(
+  text: string,
+): Map<string, IoCounters> | undefined {
   const out = new Map<string, IoCounters>();
   for (const line of text.split("\n")) {
     const [device, ...fields] = line.trim().split(/\s+/);
-    if (!device || !/^\d+:\d+$/.test(device)) continue;
+    if (!device) continue;
+    if (!/^\d+:\d+$/.test(device)) return undefined;
     const values: Record<string, number> = {};
     for (const field of fields) {
       const [key, value] = field.split("=");
@@ -433,9 +436,8 @@ function parseIoStatCounters(text: string): Map<string, IoCounters> {
       }
     }
     const { rios, wios, rbytes, wbytes } = values;
-    if ([rios, wios, rbytes, wbytes].every((n) => n != null)) {
-      out.set(device, { rios, wios, rbytes, wbytes });
-    }
+    if (![rios, wios, rbytes, wbytes].every((n) => n != null)) return undefined;
+    out.set(device, { rios, wios, rbytes, wbytes });
   }
   return out;
 }
@@ -473,13 +475,15 @@ function consistentStep(
 ): boolean {
   const gap = next.at_ms - previous.at_ms;
   if (!(gap > 0) || gap > maxGapMs) return false;
-  for (const [device, busy] of next.busy_ms) {
-    const before = previous.busy_ms.get(device);
-    if (before != null && busy < before) return false;
+  // A device that disappears (its io.stat line, or its diskstats row) breaks
+  // the history: its activity in between is unknown.
+  for (const [device, before] of previous.busy_ms) {
+    const busy = next.busy_ms.get(device);
+    if (busy == null || busy < before) return false;
   }
-  for (const [device, ios] of next.pool) {
-    const before = previous.pool.get(device);
-    if (before == null) continue;
+  for (const [device, before] of previous.pool) {
+    const ios = next.pool.get(device);
+    if (ios == null) return false;
     if (
       ios.rios < before.rios ||
       ios.wios < before.wios ||
@@ -492,7 +496,13 @@ function consistentStep(
   return true;
 }
 
-// samples are in time order; caps = the pool's own io.max (finite devices).
+// samples are in time order; caps = the pool's own io.max now (finite
+// devices). budget = the pool's NORMAL caps, for the near-cap check (default:
+// caps). While the gate's "protect" policy (or a start's reservation) holds
+// the pool at its reduced lifecycle-pool caps, a workload pinned at those
+// reduced caps is our own throttle, not the host at its budget: judged
+// against the reduced caps it would keep the gate in emergency, and so the
+// pool in protect, forever (review on #1842).
 function projectPoolStallOnIdleDisks(
   samples: PoolDiskSample[],
   caps: Map<string, IoLimits>,
@@ -502,10 +512,23 @@ function projectPoolStallOnIdleDisks(
     longMs = PROJECT_POOL_LONG_WINDOW_MS,
     maxGapMs = PROJECT_POOL_MAX_SAMPLE_GAP_MS,
     saturation = PROJECT_POOL_SATURATION_FRACTION,
+    budget = caps,
+    required = new Set<string>(),
+  }: {
+    shortMs?: number;
+    longMs?: number;
+    maxGapMs?: number;
+    saturation?: number;
+    budget?: Map<string, IoLimits>;
+    // devices the pool recently did I/O on: each must still be reported
+    required?: Set<string>;
   } = {},
 ): boolean {
   if (samples.length < 2) return false;
   const last = samples.length - 1;
+  for (const device of required) {
+    if (!samples[last].pool.has(device)) return false;
+  }
   let start = last;
   while (
     start > 0 &&
@@ -550,8 +573,9 @@ function projectPoolStallOnIdleDisks(
       rbps: (after.rbytes - before.rbytes) / elapsedS,
       wbps: (after.wbytes - before.wbytes) / elapsedS,
     };
+    const normal = budget.get(device) ?? cap;
     for (const key of ["rbps", "wbps", "riops", "wiops"] as const) {
-      const limit = cap[key];
+      const limit = normal[key] ?? cap[key];
       if (limit != null && (rates[key] ?? 0) >= saturation * limit) {
         return false;
       }
@@ -565,14 +589,57 @@ let lastPoolVerdict = { capped: false, idle: false };
 
 function readPoolDiskSample(at: number): PoolDiskSample | undefined {
   try {
+    const pool = parseIoStatCounters(
+      readFileSync(PROJECT_POOL_IO_STAT, "utf8"),
+    );
+    if (pool == null) return undefined;
     return {
       at_ms: at,
       busy_ms: parseDiskstatsBusyMs(readFileSync(DISKSTATS, "utf8")),
-      pool: parseIoStatCounters(readFileSync(PROJECT_POOL_IO_STAT, "utf8")),
+      pool,
     };
   } catch {
     return undefined;
   }
+}
+
+// The pool's normal budget: per device and limit, the largest cap seen in the
+// last POOL_BUDGET_MEMORY_MS. The reduced caps (protect, a start's
+// reservation) are never above the normal ones, and project-host sets the
+// normal policy when it starts, so this is the normal budget once the pool
+// has been at it within that time. A lowered policy takes effect after it.
+const POOL_BUDGET_MEMORY_MS = 30 * 60_000;
+let poolCapHistory: Array<{ at_ms: number; caps: Map<string, IoLimits> }> = [];
+// Per device: when the pool's io.stat last reported it. A device that stops
+// being reported (a recreated cgroup, a malformed or truncated read) keeps
+// the verdict closed for the same memory: its activity is unknown.
+const poolSeenDevices = new Map<string, number>();
+
+function rememberPoolBudget(
+  history: Array<{ at_ms: number; caps: Map<string, IoLimits> }>,
+  at: number,
+  caps: Map<string, IoLimits>,
+  memoryMs = POOL_BUDGET_MEMORY_MS,
+): {
+  history: Array<{ at_ms: number; caps: Map<string, IoLimits> }>;
+  budget: Map<string, IoLimits>;
+} {
+  const kept = [
+    ...history.filter(({ at_ms }) => elapsedMs(at_ms, at) <= memoryMs),
+    { at_ms: at, caps },
+  ];
+  const budget = new Map<string, IoLimits>();
+  for (const entry of kept) {
+    for (const [device, limits] of entry.caps) {
+      const merged: IoLimits = { ...(budget.get(device) ?? {}) };
+      for (const key of ["rbps", "wbps", "riops", "wiops"] as const) {
+        const value = limits[key];
+        if (value != null) merged[key] = Math.max(merged[key] ?? 0, value);
+      }
+      budget.set(device, merged);
+    }
+  }
+  return { history: kept, budget };
 }
 
 function readProjectPoolDisksIdle(): { capped: boolean; idle: boolean } {
@@ -588,11 +655,14 @@ function readProjectPoolDisksIdle(): { capped: boolean; idle: boolean } {
   try {
     caps = parseIoMaxLimits(readFileSync(PROJECT_POOL_IO_MAX, "utf8"));
   } catch {}
+  const remembered = rememberPoolBudget(poolCapHistory, at, caps);
+  poolCapHistory = remembered.history;
   const next = readPoolDiskSample(at);
   if (next == null) {
-    // unreadable: the history is broken too
+    // unreadable or partial: the history is broken too
     poolSamples = [];
   } else {
+    for (const device of next.pool.keys()) poolSeenDevices.set(device, at);
     poolSamples.push(next);
     const keepFrom =
       at - PROJECT_POOL_LONG_WINDOW_MS - PROJECT_POOL_MAX_SAMPLE_GAP_MS;
@@ -612,6 +682,16 @@ function readProjectPoolDisksIdle(): { capped: boolean; idle: boolean } {
           process.env.COCALC_PROJECT_HOST_STORAGE_PROJECT_POOL_IDLE_UTILIZATION,
           DEFAULT_MAINTENANCE_IDLE_UTILIZATION,
         ),
+        {
+          budget: remembered.budget,
+          required: new Set(
+            [...poolSeenDevices]
+              .filter(
+                ([, seen]) => elapsedMs(seen, at) <= POOL_BUDGET_MEMORY_MS,
+              )
+              .map(([device]) => device),
+          ),
+        },
       ),
   };
   return lastPoolVerdict;
@@ -1511,4 +1591,5 @@ export const _test = {
   parseIoMaxLimits,
   parseIoStatCounters,
   projectPoolStallOnIdleDisks,
+  rememberPoolBudget,
 };

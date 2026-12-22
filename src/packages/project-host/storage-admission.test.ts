@@ -667,32 +667,50 @@ describe("storage admission controller", () => {
       parseIoMaxLimits,
       parseIoStatCounters,
       projectPoolStallOnIdleDisks,
+      rememberPoolBudget,
     } = _test;
-    // One scratch disk 8:32 and the pool's caps on it (premium-sized).
-    const caps = parseIoMaxLimits(
-      "8:32 rbps=125829120 wbps=52428800 riops=15000 wiops=7500\n",
-    );
-    // A 5 s sample series: busy fraction per interval, and the pool's
-    // completed read I/Os per second (800/s: far below its 15000 cap).
-    const series = (busyFractions: number[], readsPerS = 800) => {
+    const capsLine = (wiops: number) =>
+      `8:32 rbps=125829120 wbps=52428800 riops=15000 wiops=${wiops}\n`;
+    // One scratch disk 8:32 and the pool's normal caps on it.
+    const caps = parseIoMaxLimits(capsLine(7500));
+    const pool = (text: string) => {
+      const parsed = parseIoStatCounters(text);
+      if (parsed == null) throw new Error(`malformed io.stat: ${text}`);
+      return parsed;
+    };
+    // 5 s samples over devices: busy fraction per interval and completed
+    // read I/Os per second per device.
+    type Disk = { id: string; busy: number; reads: number };
+    const multi = (steps: Disk[][]) => {
       const out: any[] = [];
-      let busy = 0;
-      let rios = 0;
-      busyFractions.forEach((fraction, i) => {
+      const busy = new Map<string, number>();
+      const rios = new Map<string, number>();
+      steps.forEach((disks, i) => {
         if (i > 0) {
-          busy += fraction * 5_000;
-          rios += readsPerS * 5;
+          for (const d of disks) {
+            busy.set(d.id, (busy.get(d.id) ?? 0) + d.busy * 5_000);
+            rios.set(d.id, (rios.get(d.id) ?? 0) + d.reads * 5);
+          }
         }
         out.push({
           at_ms: i * 5_000,
-          busy_ms: new Map([["8:32", busy]]),
-          pool: parseIoStatCounters(
-            `8:32 rbytes=${rios * 4096} wbytes=0 rios=${rios} wios=0 dbytes=0 dios=0\n`,
+          busy_ms: new Map(disks.map((d) => [d.id, busy.get(d.id) ?? 0])),
+          pool: pool(
+            disks
+              .map((d) => {
+                const r = rios.get(d.id) ?? 0;
+                return `${d.id} rbytes=${r * 4096} wbytes=0 rios=${r} wios=0 dbytes=0 dios=0\n`;
+              })
+              .join(""),
           ),
         });
       });
       return out;
     };
+    const series = (busyFractions: number[], readsPerS = 800) =>
+      multi(
+        busyFractions.map((busy) => [{ id: "8:32", busy, reads: readsPerS }]),
+      );
     const verdicts = (samples: any[], c = caps) =>
       samples.map((_, i) =>
         projectPoolStallOnIdleDisks(samples.slice(0, i + 1), c, 0.5),
@@ -715,44 +733,102 @@ describe("storage admission controller", () => {
       expect(result.slice(24)).not.toContain(false);
     });
 
-    it("feeds the gate: the alternating disk escalates, the idle one does not", () => {
-      const run = (pattern: number[]) => {
-        const samples = series(pattern);
-        let i = 0;
-        const states: string[] = [];
-        const controller = createStorageAdmissionController({
-          mode: "enforce",
-          now: () => samples[i].at_ms,
-          readInputs: () => ({
-            sampled_at_ms: samples[i].at_ms,
-            host_io_full_avg10: 30,
-            project_pool_io_full_avg10: 30,
-            host_io_full_avg60: 27,
-            project_pool_io_full_avg60: 27,
-            project_pool_io_capped: true,
-            project_pool_disks_idle: projectPoolStallOnIdleDisks(
-              samples.slice(0, i + 1),
-              caps,
-              0.5,
-            ),
-            starting_projects: 0,
-            stopping_projects: 0,
-            btrfs_mutation_locks: 0,
-            btrfs_mutation_waiters: 0,
-          }),
-          onPressureStateChange: (state) => states.push(state),
+    // A closed loop from a cold start, every 5 s sample: the gate's state
+    // sets the pool's caps (normal or protect), the caps bound the workload,
+    // and the workload's completed I/O is what the verdict sees next.
+    const closedLoop = ({
+      demand,
+      busy,
+      seconds = 600,
+      protectWiops = 4500,
+    }: {
+      demand: number;
+      busy: (t: number) => number;
+      seconds?: number;
+      protectWiops?: number;
+    }) => {
+      let mode: "normal" | "protect" = "normal";
+      const states: Array<{ t: number; state: string }> = [];
+      const samples: any[] = [];
+      let history: any[] = [];
+      let wios = 0;
+      let busyMs = 0;
+      let t = 0;
+      let idle = false;
+      const controller = createStorageAdmissionController({
+        mode: "enforce",
+        now: () => t,
+        readInputs: () => ({
+          sampled_at_ms: t,
+          host_io_full_avg10: 30,
+          project_pool_io_full_avg10: 30,
+          host_io_full_avg60: 27,
+          project_pool_io_full_avg60: 27,
+          project_pool_io_capped: true,
+          project_pool_disks_idle: idle,
+          starting_projects: 0,
+          stopping_projects: 0,
+          btrfs_mutation_locks: 0,
+          btrfs_mutation_waiters: 0,
+        }),
+        onPressureStateChange: (state) => {
+          mode = state === "normal" ? "normal" : "protect";
+          states.push({ t, state });
+        },
+      });
+      for (t = 0; t <= seconds * 1000; t += 5_000) {
+        const current = parseIoMaxLimits(
+          capsLine(mode === "normal" ? 7500 : protectWiops),
+        );
+        if (t > 0) {
+          const cap = current.get("8:32")!.wiops!;
+          wios += Math.min(demand, cap) * 5;
+          busyMs += busy(t) * 5_000;
+        }
+        samples.push({
+          at_ms: t,
+          busy_ms: new Map([["8:32", busyMs]]),
+          pool: pool(
+            `8:32 rbytes=0 wbytes=${wios * 4096} rios=0 wios=${wios} dbytes=0 dios=0\n`,
+          ),
         });
-        // start sampling with the 120 s history already known
-        for (i = 24; i < samples.length; i++) controller.sample();
-        return { states, final: controller.getStatus().pressure_state };
-      };
-      const alternating = run(
-        Array.from({ length: 50 }, (_, k) => (k % 3 === 2 ? 0.3 : 0.9)),
-      );
-      expect(alternating.states).toContain("emergency");
-      const idle = run(Array(50).fill(0.3));
-      expect(idle.states).toEqual([]);
-      expect(idle.final).toBe("normal");
+        const remembered = rememberPoolBudget(history, t, current);
+        history = remembered.history;
+        idle = projectPoolStallOnIdleDisks(samples, current, 0.5, {
+          budget: remembered.budget,
+        });
+        controller.sample();
+      }
+      return { states, final: controller.getStatus().pressure_state };
+    };
+
+    it("does not lock itself in protect when only the reduced cap binds", () => {
+      // Review on #1842: 5200 writes/s fit the normal pool cap (7500) but are
+      // pinned at protect's 4500; judged against 4500 the stall counted as
+      // the pool at its budget, and the gate stayed in emergency for good.
+      const run = closedLoop({ demand: 5200, busy: () => 0.3 });
+      expect(run.states[0]).toEqual({ t: 10_000, state: "emergency" });
+      expect(run.final).toBe("normal");
+      // once normal, it stays there
+      const last = run.states[run.states.length - 1];
+      expect(last.state).toBe("normal");
+      expect(last.t).toBeLessThan(300_000);
+    });
+
+    it("still counts a pool at its normal budget, retrying normal after protect", () => {
+      // 7200 writes/s is 96% of the normal 7500: the host at its budget.
+      const run = closedLoop({ demand: 7200, busy: () => 0.3 });
+      const emergencies = run.states.filter((s) => s.state === "emergency");
+      expect(emergencies.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it("counts a busy disk from a cold start, with every sample", () => {
+      const run = closedLoop({
+        demand: 5200,
+        busy: (t) => ((t / 5_000) % 3 === 0 ? 0.3 : 0.9),
+      });
+      expect(run.states).toEqual([{ t: 10_000, state: "emergency" }]);
+      expect(run.final).toBe("emergency");
     });
 
     it("fails closed on broken or unexplained evidence", () => {
@@ -771,21 +847,17 @@ describe("storage admission controller", () => {
       // io counters going backwards (a recreated cgroup)
       const reset = idle.map((s: any, i: number) =>
         i >= 25
-          ? {
-              ...s,
-              pool: parseIoStatCounters(
-                "8:32 rbytes=1 wbytes=0 rios=1 wios=0\n",
-              ),
-            }
+          ? { ...s, pool: pool("8:32 rbytes=1 wbytes=0 rios=1 wios=0\n") }
           : s,
       );
       expect(projectPoolStallOnIdleDisks(reset, caps, 0.5)).toBe(false);
-      // malformed io.stat: no counters for the device
-      expect(parseIoStatCounters("8:32 rios=5\n").size).toBe(0);
-      const malformed = idle.map((s: any, i: number) =>
-        i === 29 ? { ...s, pool: parseIoStatCounters("8:32 rios=5\n") } : s,
-      );
-      expect(projectPoolStallOnIdleDisks(malformed, caps, 0.5)).toBe(false);
+      // a malformed device line makes the whole read unusable
+      expect(parseIoStatCounters("8:32 rios=5\n")).toBeUndefined();
+      expect(
+        parseIoStatCounters(
+          "8:32 rbytes=1 wbytes=1 rios=1 wios=1\n8:48 rios=1\n",
+        ),
+      ).toBeUndefined();
       // a cap only on another device
       expect(
         projectPoolStallOnIdleDisks(
@@ -803,7 +875,60 @@ describe("storage admission controller", () => {
       );
     });
 
-    it("counts the stall while the pool is near its own cap", () => {
+    describe("two disks, one of them busy", () => {
+      // Review on #1842: A idle, B busy, both used by the pool. If B's line
+      // vanishes from io.stat (or one read is partial), the verdict must not
+      // turn idle on A alone while B is still busy.
+      const twoCaps = parseIoMaxLimits(
+        "8:32 rbps=125829120 wbps=52428800 riops=15000 wiops=7500\n" +
+          "8:48 rbps=125829120 wbps=52428800 riops=15000 wiops=7500\n",
+      );
+      const A = (busy = 0.3) => ({ id: "8:32", busy, reads: 800 });
+      const B = (busy = 0.9) => ({ id: "8:48", busy, reads: 800 });
+      // the sampler's required set: devices the pool's io.stat reported
+      const required = new Set(["8:32", "8:48"]);
+      const verdict = (samples: any[], i: number) =>
+        projectPoolStallOnIdleDisks(samples.slice(0, i + 1), twoCaps, 0.5, {
+          required,
+        });
+
+      it("counts while both lines are intact", () => {
+        const samples = multi(Array.from({ length: 120 }, () => [A(), B()]));
+        expect(samples.map((_, i) => verdict(samples, i))).not.toContain(true);
+      });
+
+      it("counts when B's io.stat line disappears", () => {
+        // from t=150 s only A is reported (B still busy on the disk)
+        const samples = multi(
+          Array.from({ length: 120 }, (_, i) => (i < 30 ? [A(), B()] : [A()])),
+        ).map((s: any, i: number) =>
+          i >= 30
+            ? { ...s, busy_ms: new Map([...s.busy_ms, ["8:48", i * 4_500]]) }
+            : s,
+        );
+        expect(samples.map((_, i) => verdict(samples, i))).not.toContain(true);
+      });
+
+      it("restarts the window after one partial sample", () => {
+        // both idle; B's line missing from the sample at t=150 s only
+        const steps = Array.from({ length: 90 }, () => [A(), B(0.3)]);
+        const samples = multi(steps).map((s: any, i: number) => {
+          if (i !== 30) return s;
+          const without = new Map(s.pool);
+          without.delete("8:48");
+          return { ...s, pool: without };
+        });
+        const result = samples.map((_, i) =>
+          projectPoolStallOnIdleDisks(samples.slice(0, i + 1), twoCaps, 0.5),
+        );
+        expect(result[29]).toBe(true);
+        // unknown until 120 s of consistent samples after the gap
+        expect(result.slice(30, 55)).not.toContain(true);
+        expect(result.slice(56)).not.toContain(false);
+      });
+    });
+
+    it("counts the stall while the pool is near its own normal cap", () => {
       // SA on #1842: the pool cap is the host's budget for the disk; at 90%
       // of it the stall is the host at its budget, not one project's cap.
       const near = series(Array(30).fill(0.3), 13_600);
