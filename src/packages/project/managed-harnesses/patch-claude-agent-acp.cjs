@@ -5,26 +5,21 @@
  */
 
 // Patches applied by sea/install-claude-code.sh to the pinned claude-agent-acp
-// 0.113.0. Upstream: report as adapter bugs. Each patch names the file under
+// 0.119.0. Upstream: report as adapter bugs. Each patch names the file under
 // the package's dist/ that it edits.
 //
-// steer-next: The adapter delivers guidance (steers) with priority "now",
-// which aborts Claude's current generation: a partly written answer or tool
-// call is thrown away and Claude starts over. Claude Code itself queues
-// messages typed while it works with priority "next", which waits for the
-// current step to finish. Use "next" so CoCalc guidance behaves the same way.
-// Verified live with Claude Code 2.1.286: "now" cut a streamed answer off and
-// Claude rewrote it from scratch; "next" let it finish, then followed the
-// guidance. 0.113.0 decides the priority in one place for its v1 and v2 paths.
+// (0.119.0 delivers guidance (steers) at priority "next" itself, so the
+// earlier steer-next patch is gone; only the adapter's own /goal command
+// steers at "now".)
 //
-// protocol-v1: 0.113.0 serves ACP v2 (Preview) next to v1 and, with
+// protocol-v1: 0.119.0 serves ACP v2 (Preview) next to v1 and, with
 // CLAUDE_AGENT_ACP_PROTOCOL unset or "auto", picks the version the client asks
 // for. CoCalc speaks v1 only and has reviewed only the v1 path, so serve v1
 // alone, whatever the environment says: any other value fails at startup.
 //
 // rate-limit: The adapter forwards Claude's rate_limit_event (subscription
 // 5-hour and weekly utilization) at once only after the turn's first
-// assistant message; before that, 0.113.0 holds it as pending and attaches it
+// assistant message; before that, 0.119.0 holds it as pending and attaches it
 // to the next usage update, if one comes. Forward it at once, with the last
 // known context usage, so CoCalc learns the limits without depending on
 // later updates.
@@ -60,15 +55,6 @@ const PATCHES = [
                                 _meta: { "_claude/rateLimit": message.rate_limit_info },
                             }),
                         });`,
-  },
-  {
-    name: "steer delivery priority",
-    file: "steering-priority.js",
-    original: `    return hasOpenRequests ? "later" : "now";`,
-    patched: `    // CoCalc patch: deliver guidance at the next step boundary, as Claude Code
-    // does for messages typed while it works, instead of aborting the current
-    // generation. A pending permission prompt still defers it further.
-    return hasOpenRequests ? "later" : "next";`,
   },
   {
     name: "ACP protocol default",
