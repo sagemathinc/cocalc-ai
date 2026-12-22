@@ -87,6 +87,7 @@ import {
   removeComputeVmSshPublicKey,
   resolveOwnedComputeVm,
   updateComputeVm,
+  updateComputeVmIf,
 } from "@cocalc/server/compute/db";
 import type {
   ComputeVmInstanceTimingRow,
@@ -3042,16 +3043,38 @@ async function setVmFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    billing_state: "transitioning",
-    metadata: {
-      ...vm.metadata,
-      billing: {
-        ...vm.metadata?.billing,
-        pending_funding_mode: fundingMode,
-      },
+  // Only the pending switch, patched on the row as it is now (locked): the
+  // worker's writes while this request was authorized (e.g. readiness, which
+  // clears the start's mark and failure count, or a stop after provision
+  // failures, which sets its mark) are kept, never replaced with the copy
+  // read before them.
+  let conflictingMode: string | undefined;
+  const pending = await updateComputeVmIf(
+    vm.id,
+    (row) => {
+      const current = row.metadata?.billing?.pending_funding_mode;
+      conflictingMode =
+        current && current !== fundingMode ? current : undefined;
+      return !conflictingMode;
     },
-  }))!;
+    (row) => ({
+      billing_state: "transitioning",
+      metadata: {
+        ...(row.metadata ?? {}),
+        billing: {
+          ...(row.metadata?.billing ?? {}),
+          pending_funding_mode: fundingMode,
+        },
+      },
+    }),
+  );
+  if (!pending.vm) throw new Error(`compute VM '${opts.id_or_name}' not found`);
+  if (!pending.applied) {
+    throw new Error(
+      `compute VM funding transition to '${conflictingMode}' is already pending`,
+    );
+  }
+  const next = pending.vm;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3071,6 +3094,9 @@ async function setVmFundingModeLocal(opts: {
   });
   return publicVm(next);
 }
+
+const vmIsStopped = (vm: ComputeVmRow) =>
+  vm.state === "stopped" && vm.desired_state === "stopped";
 
 async function setVmMachineTypeLocal(opts: {
   account_id?: string;
@@ -3253,37 +3279,49 @@ async function setVmMachineTypeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    machine_type: machine.machine_type,
-    boot_disk_gb: bootDiskGb,
-    cpu: machine.cpu,
-    ram_gb: machine.ram_gb,
-    gpu_type: machine.gpu_type,
-    gpu_count: machine.gpu_count,
-    provider_spec: {
-      ...machine.provider_spec,
-      operating_system: vm.operating_system,
-      operating_system_version: vm.operating_system_version,
-    },
-    os_license_hourly_price: `${osLicenseHourlyPrice}`,
-    spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-    on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
-    metadata: {
-      ...vm.metadata,
-      machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
-      billing: {
-        ...vm.metadata?.billing,
-        spot_supported: spotSupported,
-        running_rates: {
-          spot: spotRate,
-          on_demand: onDemandRate,
-        },
-        stopped_rate: stoppedRate,
-        // a cap from the previous machine no longer matches the Spot rate
-        nebius_spot: nebiusSpot,
+  // Only while the VM is still stopped (a start may have been requested
+  // while this request was authorized and priced), and with only this
+  // change's metadata keys patched on the row as it is now (locked): never a
+  // copy read before the worker's writes, such as readiness clearing the
+  // start's mark and failure count.
+  const { vm: next, applied } = await updateComputeVmIf(
+    vm.id,
+    vmIsStopped,
+    (row) => ({
+      machine_type: machine.machine_type,
+      boot_disk_gb: bootDiskGb,
+      cpu: machine.cpu,
+      ram_gb: machine.ram_gb,
+      gpu_type: machine.gpu_type,
+      gpu_count: machine.gpu_count,
+      provider_spec: {
+        ...machine.provider_spec,
+        operating_system: vm.operating_system,
+        operating_system_version: vm.operating_system_version,
       },
-    },
-  }))!;
+      os_license_hourly_price: `${osLicenseHourlyPrice}`,
+      spot_hourly_price: `${spotRate.hourly_cost_usd}`,
+      on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
+      metadata: {
+        ...(row.metadata ?? {}),
+        machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
+        billing: {
+          ...(row.metadata?.billing ?? {}),
+          spot_supported: spotSupported,
+          running_rates: {
+            spot: spotRate,
+            on_demand: onDemandRate,
+          },
+          stopped_rate: stoppedRate,
+          // a cap from the previous machine no longer matches the Spot rate
+          nebius_spot: nebiusSpot,
+        },
+      },
+    }),
+  );
+  if (!applied || !next) {
+    throw new Error("stop the VM before changing its machine type");
+  }
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3341,7 +3379,11 @@ async function setVmPricingModelLocal(opts: {
   // Switching a stopped Nebius VM to Spot sets a new cap and Spot rate from a
   // live quote (#684); the stored Spot rate may be the daily catalog's.
   let nebiusSpotUpdate:
-    | { spot_hourly_price: string; metadata: ComputeVmRow["metadata"] }
+    | {
+        spot_hourly_price: string;
+        spot_rate: ReturnType<typeof rateWithProviderCost>;
+        nebius_spot: NebiusSpotBilling;
+      }
     | undefined;
   if (
     opts.pricing_model === "spot" &&
@@ -3372,17 +3414,8 @@ async function setVmPricingModelLocal(opts: {
     const spotRate = rateWithProviderCost(vm.provider, priced.rate, settings);
     nebiusSpotUpdate = {
       spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-      metadata: {
-        ...vm.metadata,
-        billing: {
-          ...vm.metadata?.billing,
-          running_rates: {
-            ...vm.metadata?.billing?.running_rates,
-            spot: spotRate,
-          },
-          nebius_spot: priced.spot,
-        },
-      },
+      spot_rate: spotRate,
+      nebius_spot: priced.spot,
     };
   }
   const hourlyRate = Number(
@@ -3409,13 +3442,37 @@ async function setVmPricingModelLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    ...(nebiusSpotUpdate ?? {}),
-    desired_pricing_model: opts.pricing_model,
-    effective_pricing_model: opts.pricing_model,
-    spot_recovery_state: { phase: "idle" },
-    error: null,
-  }))!;
+  // Only while the VM is still stopped, with only the Spot rate and cap
+  // patched on the row as it is now (locked): see setVmMachineTypeLocal.
+  const { vm: next, applied } = await updateComputeVmIf(
+    vm.id,
+    vmIsStopped,
+    (row) => ({
+      ...(nebiusSpotUpdate
+        ? {
+            spot_hourly_price: nebiusSpotUpdate.spot_hourly_price,
+            metadata: {
+              ...(row.metadata ?? {}),
+              billing: {
+                ...(row.metadata?.billing ?? {}),
+                running_rates: {
+                  ...(row.metadata?.billing?.running_rates ?? {}),
+                  spot: nebiusSpotUpdate.spot_rate,
+                },
+                nebius_spot: nebiusSpotUpdate.nebius_spot,
+              },
+            },
+          }
+        : {}),
+      desired_pricing_model: opts.pricing_model,
+      effective_pricing_model: opts.pricing_model,
+      spot_recovery_state: { phase: "idle" },
+      error: null,
+    }),
+  );
+  if (!applied || !next) {
+    throw new Error("stop the VM before changing its pricing model");
+  }
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
