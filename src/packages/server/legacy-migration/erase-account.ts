@@ -231,14 +231,25 @@ function emailKeyMatchSql({
     AND NOT ${liveAttributionSql(payload)}`;
 }
 
+// A well-formed Stripe customer id.
+const STRIPE_CUSTOMER_ID = /^cus_[A-Za-z0-9]+$/;
+
+// SQL: a payload field's text only when it is a JSON string (->> would also
+// turn the number 7 into "7", or an object into its JSON text).
+function jsonStringSql(payload: string, field: string): string {
+  return `(CASE WHEN jsonb_typeof(${payload}->'${field}') = 'string'
+    THEN ${payload}->>'${field}' END)`;
+}
+
 // SQL true when the record names a live (not erased) legacy account by id
-// in its Stripe metadata or by Stripe customer id.
+// in its Stripe metadata or by Stripe customer id. Only JSON strings count:
+// the live exception lets a record with an erased address in.
 function liveAttributionSql(payload: string): string {
   return `EXISTS (
     SELECT 1 FROM legacy_migration_accounts live
      WHERE NOT ${isErasedLegacyAccountSql("live")}
-       AND (live.legacy_account_id = ${payload}->>'account_id_metadata'
-            OR live.stripe_customer_id = ${payload}->>'stripe_customer_id')
+       AND (live.legacy_account_id = ${jsonStringSql(payload, "account_id_metadata")}
+            OR live.stripe_customer_id = ${jsonStringSql(payload, "stripe_customer_id")})
   )`;
 }
 
@@ -879,6 +890,16 @@ export async function adminEraseLegacyAccount({
       // its records could be neither found by address nor quarantined
       refusals.push(
         "the account's email address is not one erasure can compare (printable ASCII with one @); it needs a manual erasure decision",
+      );
+    }
+    if (
+      account.stripe_customer_id != null &&
+      !STRIPE_CUSTOMER_ID.test(account.stripe_customer_id)
+    ) {
+      // e.g. coerced by an older import from a number or an object (which
+      // could hold personal data, and would be kept in the payment record)
+      refusals.push(
+        "the account's Stripe customer id is malformed (not cus_ followed by letters and digits); validate it against the source dump first",
       );
     }
     const { owned: ownedProjects = 0, shared: sharedProjects = 0 } =

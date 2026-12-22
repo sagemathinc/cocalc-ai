@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
@@ -58,6 +59,9 @@ type ImportStats = {
   repairedRows: number;
   // rows rejected for a malformed identity field (malformedIdentityFields)
   malformedRows: number;
+  // later rows with an id an earlier row of the file already had
+  duplicateRows: number;
+  conflictingDuplicateRows: number;
   rows: number;
   batches: number;
   publicPathDetails?: PublicPathImportCounters;
@@ -1013,6 +1017,12 @@ async function importFile({
   let rows = 0;
   let batches = 0;
   let malformedRows = 0;
+  let duplicateRows = 0;
+  let conflictingDuplicateRows = 0;
+  // raw record id -> digest of the first row with it (17 and "17" are the
+  // same id: in one batch the upsert would fail, across batches the later
+  // row would silently replace the first, possibly with another owner)
+  const seen = new Map<string, string>();
   let line = 0;
   const source =
     format === "stripe-csv"
@@ -1036,6 +1046,26 @@ async function importFile({
     ) {
       continue;
     }
+    if (DEDUPLICATED_RAW_TARGETS.has(target)) {
+      const id = rawRecordId(row);
+      if (id != null) {
+        const digest = createHash("sha256")
+          .update(JSON.stringify(row))
+          .digest("base64");
+        const first = seen.get(id);
+        if (first != null) {
+          duplicateRows += 1;
+          if (first !== digest) {
+            conflictingDuplicateRows += 1;
+            console.warn(
+              `skipped ${target} row ${line} of ${basename(file)}: id ${id} is also an earlier row's, with different content; the first is kept, fix the source and import it again`,
+            );
+          }
+          continue;
+        }
+        seen.set(id, digest);
+      }
+    }
     batch.push(row);
     rows += 1;
     if (batch.length >= options.batchSize) {
@@ -1053,6 +1083,8 @@ async function importFile({
     rows,
     batches,
     malformedRows,
+    duplicateRows,
+    conflictingDuplicateRows,
     repairedRows: repairedRows - repairedRowsStart,
     publicPathDetails: publicPathCountersStart
       ? publicPathCounterDelta(publicPathCountersStart)
@@ -1065,15 +1097,30 @@ async function importFile({
 // numbers). Missing (null or undefined) is not malformed. clean() would
 // stringify such a value, e.g. turn a purchase's legacy_account_id ["a"]
 // into the owner "a", which erasure would then take as positive evidence.
+const DEDUPLICATED_RAW_TARGETS = new Set<ImportTarget>([
+  "purchases",
+  "subscriptions",
+  "stripe_subscriptions",
+  "site_licenses",
+]);
+
+// every field rawRecordId may take the record's id from, and the owner
+const RAW_ID_FIELDS = [
+  "id",
+  "subscription_id",
+  "legacy_project_id",
+  "legacy_account_id",
+  "invoice_id",
+];
 const IDENTITY_FIELDS: Record<ImportTarget, string[]> = {
-  accounts: ["legacy_account_id", "email_address"],
+  accounts: ["legacy_account_id", "email_address", "stripe_customer_id"],
   projects: ["legacy_project_id", "owner_legacy_account_id"],
-  project_names: ["id", "legacy_account_id", "legacy_project_id"],
+  project_names: RAW_ID_FIELDS,
   artifacts: ["legacy_project_id"],
-  purchases: ["id", "legacy_account_id", "legacy_project_id"],
-  subscriptions: ["id", "legacy_account_id", "legacy_project_id"],
+  purchases: RAW_ID_FIELDS,
+  subscriptions: RAW_ID_FIELDS,
   stripe_subscriptions: [],
-  site_licenses: ["id", "legacy_account_id", "legacy_project_id"],
+  site_licenses: RAW_ID_FIELDS,
   public_paths: ["id", "project_id"],
 };
 const NUMERIC_ID_FIELDS = new Set(["id"]);
@@ -1092,7 +1139,7 @@ function malformedIdentityFields(
     return !(
       NUMERIC_ID_FIELDS.has(field) &&
       typeof value === "number" &&
-      Number.isFinite(value)
+      Number.isSafeInteger(value)
     );
   });
 }
@@ -1283,6 +1330,11 @@ export async function runLegacyDumpImport(argv: string[]): Promise<void> {
     console.log(
       `imported ${stats.rows} ${target} row(s) from ${basename(stats.file)} in ${stats.batches} batch(es)`,
     );
+    if (stats.duplicateRows > 0) {
+      console.warn(
+        `skipped ${stats.duplicateRows} row(s) repeating an earlier id in ${basename(stats.file)} (${stats.conflictingDuplicateRows} with different content)`,
+      );
+    }
     if (stats.malformedRows > 0) {
       console.warn(
         `skipped ${stats.malformedRows} row(s) with a malformed identity field in ${basename(stats.file)}`,

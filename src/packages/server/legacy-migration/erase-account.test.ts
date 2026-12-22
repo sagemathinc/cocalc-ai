@@ -1189,7 +1189,8 @@ describe("adminEraseLegacyAccount", () => {
           const { rows } = await blocker.query(
             `SELECT 1 FROM pg_locks
               WHERE locktype = 'advisory' AND mode = 'ShareLock'
-                AND NOT granted`,
+                AND NOT granted
+                AND pg_blocking_pids(pid) @> ARRAY[pg_backend_pid()]`,
           );
           if (rows.length > 0) break;
           if (i > 400 || settled) {
@@ -1280,6 +1281,135 @@ describe("adminEraseLegacyAccount", () => {
       expect(result.status).toBe("erased");
       // only the well-formed record of the account was deleted
       expect(await rawIds()).toEqual(["purchases:p-missing"]);
+    });
+
+    async function writeNdjson(name: string, rows: object[]) {
+      await writeFile(
+        join(dir, `${name}.ndjson.gz`),
+        gzipSync(rows.map((row) => JSON.stringify(row)).join("\n") + "\n"),
+      );
+    }
+
+    async function quietly<T>(f: () => Promise<T>): Promise<string> {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const log = jest.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await f();
+        return warn.mock.calls.map((c) => `${c[0]}`).join("\n");
+      } finally {
+        warn.mockRestore();
+        log.mockRestore();
+      }
+    }
+
+    it("rejects a non-string Stripe customer id, and refuses erasing a malformed stored one", async () => {
+      await writeAccounts([
+        { legacy_account_id: "n1", stripe_customer_id: 123 },
+        {
+          legacy_account_id: "o1",
+          stripe_customer_id: { email: "o1@example.com" },
+        },
+      ]);
+      const warned = await quietly(() =>
+        runLegacyDumpImport(["--dir", dir, "--only", "accounts"]),
+      );
+      expect(warned).toMatch(/accounts row 1 .*malformed stripe_customer_id/);
+      expect(warned).toMatch(/accounts row 2 .*malformed stripe_customer_id/);
+      expect(await accountRow("n1")).toBeUndefined();
+      expect(await accountRow("o1")).toBeUndefined();
+      // rows an older import coerced
+      for (const [id, customer] of [
+        ["n2", "123"],
+        ["o2", '{"email": "o2@example.com"}'],
+      ]) {
+        await getPool().query(
+          `INSERT INTO legacy_migration_accounts
+             (legacy_account_id, stripe_customer_id, metadata, created, updated)
+           VALUES ($1, $2, '{}'::jsonb, NOW(), NOW())`,
+          [id, customer],
+        );
+        await raw("stripe_subscriptions", `ss-${id}`, {
+          subscription_id: `ss-${id}`,
+          stripe_customer_id: customer,
+        });
+        for (const commit of [false, true]) {
+          const result = await erase(id, { commit });
+          expect(result.status).toBe("refused");
+          expect(result.refusals.join(" ")).toMatch(/customer id is malformed/);
+        }
+        expect((await accountRow(id)).stripe_customer_id).toBe(customer);
+      }
+      expect(await rawIds()).toEqual([
+        "stripe_subscriptions:ss-n2",
+        "stripe_subscriptions:ss-o2",
+      ]);
+    });
+
+    it("lets an erased address in only on a live attribution that is a JSON string", async () => {
+      await legacyAccount("a1");
+      await legacyAccount("7");
+      expect((await erase("a1", { commit: true })).status).toBe("erased");
+      await writeNdjson("purchases", [
+        { id: "q-none", customer_email: "a1@example.com" },
+        {
+          id: "q-number",
+          customer_email: "a1@example.com",
+          account_id_metadata: 7,
+        },
+        {
+          id: "q-customer-object",
+          customer_email: "a1@example.com",
+          stripe_customer_id: { id: "cus_7" },
+        },
+        {
+          id: "q-string",
+          customer_email: "a1@example.com",
+          account_id_metadata: "7",
+        },
+      ]);
+      const warned = await quietly(() =>
+        runLegacyDumpImport(["--dir", dir, "--only", "purchases"]),
+      );
+      expect(await rawIds()).toEqual(["purchases:q-string"]);
+      for (const id of [
+        "q-none",
+        "q-number",
+        "q-customer-object",
+        "q-string",
+      ]) {
+        expect(warned).toContain(`purchases:${id}`);
+      }
+    });
+
+    it("keeps the first of rows sharing an id, and rejects malformed fallback ids", async () => {
+      await legacyAccount("ok");
+      await legacyAccount("other");
+      await writeNdjson("purchases", [
+        { id: 17, legacy_account_id: "ok", cost: 1 },
+        { id: "17", legacy_account_id: "other", cost: 1 },
+        { id: 17, legacy_account_id: "ok", cost: 1 },
+        { subscription_id: ["17"], legacy_account_id: "other" },
+        { invoice_id: { id: "in_1" }, legacy_account_id: "other" },
+        { id: 1.5, legacy_account_id: "ok" },
+      ]);
+      const warned = await quietly(() =>
+        runLegacyDumpImport(["--dir", dir, "--only", "purchases"]),
+      );
+      expect(warned).toMatch(
+        /purchases row 2 .*id 17 is also an earlier row's/,
+      );
+      expect(warned).not.toMatch(/purchases row 3 /);
+      expect(warned).toMatch(/purchases row 4 .*malformed subscription_id/);
+      expect(warned).toMatch(/purchases row 5 .*malformed invoice_id/);
+      expect(warned).toMatch(/purchases row 6 .*malformed id/);
+      expect(warned).toMatch(
+        /2 row\(s\) repeating an earlier id .*\(1 with different content\)/,
+      );
+      const { rows } = await getPool().query(
+        `SELECT legacy_id, payload->>'legacy_account_id' AS owner
+           FROM legacy_migration_raw_records ORDER BY 1`,
+      );
+      expect(rows).toEqual([{ legacy_id: "17", owner: "ok" }]);
     });
   });
 });
