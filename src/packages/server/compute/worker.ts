@@ -13,7 +13,9 @@ import { execFile } from "node:child_process";
 import net from "node:net";
 import { promisify } from "node:util";
 import getLogger from "@cocalc/backend/logger";
-import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
+import getPool from "@cocalc/database/pool";
+import { RetryableComputeWorkError } from "./work-errors";
+import { trySessionLock, withSessionLockOrRetry } from "./session-lock";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
 import type { HostRuntime, RemoteInstance } from "@cocalc/cloud";
@@ -193,6 +195,15 @@ import {
 } from "./orphans";
 
 const logger = getLogger("server:compute:worker");
+
+// A periodic pass that one worker runs at a time: busy means another worker
+// runs it now, so this one skips it.
+async function runPassIfFree(lockKey: string, pass: () => Promise<unknown>) {
+  const result = await trySessionLock(lockKey, pass);
+  if (!result.acquired) {
+    logger.debug("managed compute pass is running elsewhere", { lockKey });
+  }
+}
 const COMPUTE_PUBLIC_EGRESS_USD_PER_GB = 0.1;
 const COMPUTE_EGRESS_FINALIZATION_DELAY_MS = 5 * 60_000;
 const COMPUTE_EGRESS_METER_LOCK_KEY = "managed-compute-egress-meter";
@@ -1446,16 +1457,7 @@ export function providerComputeInstanceIsExpected(
   );
 }
 
-export class RetryableComputeWorkError extends Error {
-  constructor(
-    message: string,
-    readonly retryAt: Date,
-    readonly failureState: "provisioning" | "recovering" = "recovering",
-  ) {
-    super(message);
-    this.name = "RetryableComputeWorkError";
-  }
-}
+export { RetryableComputeWorkError };
 
 export function computeWorkFailureState(err: unknown) {
   return err instanceof RetryableComputeWorkError ? err.failureState : "failed";
@@ -3246,9 +3248,10 @@ export function stopWorkKeepsError(
 async function stop(vm: ComputeVmRow, keepError = false) {
   const error = keepError ? (vm.error ?? null) : null;
   if (vm.stop_at && vm.stop_at.valueOf() <= Date.now()) {
-    await withSessionAdvisoryLock({
-      lockKey: scheduledStopLockKey(vm.id),
-      fn: async () => {
+    // (busy: the owner's request holds it; retried, never taken as done)
+    await withSessionLockOrRetry(
+      scheduledStopLockKey(vm.id),
+      async () => {
         const current = await getComputeVmById(vm.id);
         if (
           !current ||
@@ -3260,7 +3263,8 @@ async function stop(vm: ComputeVmRow, keepError = false) {
           return;
         await stopCurrentVm(current, error);
       },
-    });
+      "the scheduled stop",
+    );
     return;
   }
   await stopCurrentVm(vm, error);
@@ -4319,10 +4323,10 @@ export function startComputeVmWorker(
       ) {
         lastProviderObservation = Date.now();
         providerObservationRunning = true;
-        void withSessionAdvisoryLock({
-          lockKey: COMPUTE_PROVIDER_OBSERVATION_LOCK_KEY,
-          fn: refreshComputeProviderObservations,
-        })
+        void runPassIfFree(
+          COMPUTE_PROVIDER_OBSERVATION_LOCK_KEY,
+          refreshComputeProviderObservations,
+        )
           .catch((err) =>
             logger.warn("managed compute provider observation pass failed", {
               err,
@@ -4341,10 +4345,10 @@ export function startComputeVmWorker(
         ) {
           lastLiveEgress = Date.now();
           liveEgressRunning = true;
-          void withSessionAdvisoryLock({
-            lockKey: COMPUTE_LIVE_EGRESS_LOCK_KEY,
-            fn: enforceCourseVmLiveEgress,
-          })
+          void runPassIfFree(
+            COMPUTE_LIVE_EGRESS_LOCK_KEY,
+            enforceCourseVmLiveEgress,
+          )
             .catch((err) =>
               logger.warn("managed compute live egress pass failed", { err }),
             )
@@ -4355,10 +4359,10 @@ export function startComputeVmWorker(
         if (!egressMeterRunning && Date.now() - lastEgressMeter >= 5 * 60_000) {
           lastEgressMeter = Date.now();
           egressMeterRunning = true;
-          void withSessionAdvisoryLock({
-            lockKey: COMPUTE_EGRESS_METER_LOCK_KEY,
-            fn: meterComputeVmPublicEgress,
-          })
+          void runPassIfFree(
+            COMPUTE_EGRESS_METER_LOCK_KEY,
+            meterComputeVmPublicEgress,
+          )
             .catch((err) =>
               logger.warn("managed compute egress metering pass failed", {
                 err,
