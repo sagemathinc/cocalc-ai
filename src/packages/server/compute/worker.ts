@@ -2840,7 +2840,9 @@ async function alertUnconfirmedInstance(vm: ComputeVmRow) {
 //     answer, or the write of the id it assigned, been lost.
 //   "confirmed": the id the provider assigned is the VM's
 //     provider_instance_id.
-//   "absent": a lookup by the instance's name found no instance.
+//   "absent": the provider refused the create (no capacity), or a lookup by
+//     the instance's name found no instance once the create had had
+//     PROVIDER_CREATE_SETTLE_MS to be listed.
 // While a create is pending, provider_instance_id is the provisional name
 // or the previous generation's id: an inspection, a stop or a delete by that
 // id cannot reach the instance the create made. So before any of them, the
@@ -2857,7 +2859,7 @@ export interface ProviderCreateMarker {
   accepted_at?: string;
   instance_id?: string;
   resolved_at?: string;
-  resolved_by?: "create" | "name";
+  resolved_by?: "create" | "name" | "refusal";
 }
 
 /** The current generation's create, if it is pending. */
@@ -2903,6 +2905,24 @@ async function markProviderCreatePending(
     );
   }
   return marked;
+}
+
+// A create the provider refused (no capacity): it made no instance.
+async function markProviderCreateRefused(vm: ComputeVmRow) {
+  await updateVmIf(
+    vm.id,
+    (row) =>
+      row.instance_generation === vm.instance_generation &&
+      !!unresolvedProviderCreate(row),
+    (row) => ({
+      metadata: withProviderCreate(row, {
+        ...unresolvedProviderCreate(row)!,
+        state: "absent",
+        resolved_at: new Date().toISOString(),
+        resolved_by: "refusal",
+      }),
+    }),
+  );
 }
 
 // A database error that a retry a moment later can succeed past: a lock
@@ -2951,8 +2971,9 @@ async function recordAcceptedCreate(
   vm: ComputeVmRow,
   runtime: Pick<HostRuntime, "instance_id">,
 ): Promise<ComputeVmRow | undefined> {
-  const marker = unresolvedProviderCreate(vm);
-  if (!marker) throw new Error("a provider create that was not marked pending");
+  // the VM as it was before the create was sent
+  const generation = vm.instance_generation;
+  const priorInstanceId = vm.provider_instance_id;
   const assigned = runtime.instance_id || undefined;
   const acceptedAt = new Date().toISOString();
   let result: Awaited<ReturnType<typeof updateComputeVmIf>> | undefined;
@@ -2962,13 +2983,20 @@ async function recordAcceptedCreate(
         updateComputeVmIf(
           vm.id,
           (row) =>
-            row.instance_generation === marker.generation &&
-            (row.provider_instance_id === marker.prior_instance_id ||
+            row.instance_generation === generation &&
+            (row.provider_instance_id === priorInstanceId ||
               (!!assigned && row.provider_instance_id === assigned)),
           (row) => ({
             ...(assigned ? { provider_instance_id: assigned } : {}),
             metadata: withProviderCreate(row, {
-              ...marker,
+              ...(unresolvedProviderCreate(row) ?? {
+                generation,
+                provider: row.provider,
+                name: providerComputeInstanceName(row),
+                state: "pending",
+                requested_at: acceptedAt,
+                prior_instance_id: priorInstanceId,
+              }),
               accepted_at: acceptedAt,
               // without an id, the create is accepted but still unresolved
               ...(assigned
@@ -2996,7 +3024,7 @@ async function recordAcceptedCreate(
       }
       logger.warn("managed compute instance id write failed; retrying", {
         vm: vm.id.slice(0, 8),
-        generation: marker.generation,
+        generation,
         attempt,
         err: `${err}`.slice(0, 300),
       });
@@ -3013,7 +3041,7 @@ async function recordAcceptedCreate(
   if (!row) return undefined;
   if (!applied && !(assigned && row.provider_instance_id === assigned)) {
     throw new Error(
-      `the VM changed while the provider accepted its create of generation ${marker.generation}; instance '${assigned ?? marker.name}' was not recorded`,
+      `the VM changed while the provider accepted its create of generation ${generation}; instance '${assigned ?? providerComputeInstanceName(vm)}' was not recorded`,
     );
   }
   return row;
@@ -3028,14 +3056,33 @@ async function alertUnresolvedProviderCreate(vm: ComputeVmRow, err: unknown) {
   });
 }
 
+// How long after a create was sent an instance it made is certainly listed
+// by name. A provider's listing is eventually consistent: an accepted
+// create's instance can be missing from it for a moment (it is listed as
+// soon as the provider records it, CREATING, normally within seconds). Ten
+// minutes is a wide margin over that, and the same as the window after
+// which a silent worker's work is reclaimed; a give-up whose creates all
+// failed waits at most this long to be marked stopped.
+export const PROVIDER_CREATE_SETTLE_MS = 10 * 60_000;
+
 // Before the provider is asked about the VM's instance, or told to stop or
 // delete it: a pending create of the current generation is resolved by the
-// instance's name. Found: its id is saved, and the caller goes on with it.
-// No instance of the name: the create is marked absent, and the caller goes
-// on with the VM's id as it is. The lookup fails: an alert (once per
-// generation), and the work fails with nothing else written (the VM is not
-// marked stopped, a give-up keeps its mark), so it is retried.
-async function resolveProviderCreate(vm: ComputeVmRow): Promise<ComputeVmRow> {
+// instance's name.
+// - Found: its id is saved, and the caller goes on with it.
+// - Not listed, PROVIDER_CREATE_SETTLE_MS after the create was sent: the
+//   create is marked absent, and the caller goes on with the VM's id.
+// - Not listed yet: still unresolved. With `mustResolve` (a stop, a delete,
+//   a give-up, a reconcile of a VM not meant to run) the work fails with
+//   nothing written, so it is retried; otherwise (a VM meant to run, whose
+//   next create adopts the instance by name) the caller goes on.
+// - The lookup fails (including a listing that cannot see the VM's scope):
+//   an alert (once per generation), and the work fails with nothing else
+//   written (the VM is not marked stopped, a give-up keeps its mark), so it
+//   is retried.
+async function resolveProviderCreate(
+  vm: ComputeVmRow,
+  { mustResolve = true }: { mustResolve?: boolean } = {},
+): Promise<ComputeVmRow> {
   const marker = unresolvedProviderCreate(vm);
   if (!marker) return vm;
   let instanceId: string | undefined;
@@ -3053,6 +3100,16 @@ async function resolveProviderCreate(vm: ComputeVmRow): Promise<ComputeVmRow> {
     throw new Error(
       `the instance a create of generation ${vm.instance_generation} may have made could not be looked up by its name '${marker.name}': ${`${err}`.slice(0, 500)}`,
     );
+  }
+  if (!instanceId) {
+    const sentAgo = Date.now() - Date.parse(marker.requested_at);
+    // (an unreadable time is never settled)
+    if (!(sentAgo >= PROVIDER_CREATE_SETTLE_MS)) {
+      if (!mustResolve) return vm;
+      throw new Error(
+        `the instance a create of generation ${vm.instance_generation} may have made is not listed by its name '${marker.name}' yet; looked up again until ${PROVIDER_CREATE_SETTLE_MS / 60_000} minutes after the create`,
+      );
+    }
   }
   const resolvedAt = new Date().toISOString();
   const { vm: resolved, applied } = await updateVmIf(
@@ -3274,9 +3331,6 @@ async function provisionOnce(
   }
   provisioning = await ensureVmPublicAddress(provisioning);
   await refreshCourseVmForProvider(provisioning);
-  // Recorded before the create is sent: if the provider accepts it and its
-  // answer, or the write of its id, is lost, the instance is found by name.
-  provisioning = await markProviderCreatePending(provisioning);
   let runtime;
   let accepted: ComputeVmRow | undefined;
   try {
@@ -3284,7 +3338,14 @@ async function provisionOnce(
       provisioning,
       "provider_create",
       async () => {
-        const created = await createProviderComputeVm(provisioning, volume);
+        const created = await createProviderComputeVm(provisioning, volume, {
+          // Recorded right before the create is sent (a failure before that
+          // made nothing): if the provider accepts it and its answer, or the
+          // write of its id, is lost, the instance is found by name.
+          beforeSend: async () => {
+            await markProviderCreatePending(provisioning);
+          },
+        });
         // the provider's id goes on the VM before anything else after its
         // answer (the phase's work heartbeat included)
         return {
@@ -3295,9 +3356,11 @@ async function provisionOnce(
     ));
   } catch (err) {
     if (shouldRecoverSpotCapacityFailure(provisioning, err)) {
+      await markProviderCreateRefused(provisioning);
       return await recoverFromSpotCapacityFailure(provisioning, err);
     }
     if (isComputeCapacityError(err)) {
+      await markProviderCreateRefused(provisioning);
       return await stopForNoCapacity(provisioning, err);
     }
     throw err;
@@ -4166,8 +4229,11 @@ async function reconcile(vm: ComputeVmRow) {
   }
   // The inspection, and a stop or give-up below, reach the instance by its
   // id: an id that a create of this generation never confirmed is resolved
-  // by the instance's name first.
-  vm = await resolveProviderCreate(vm);
+  // by the instance's name first. (A VM meant to run goes on without it:
+  // its next create adopts the instance by name.)
+  vm = await resolveProviderCreate(vm, {
+    mustResolve: vm.desired_state !== "running",
+  });
   const observed = await inspectAndRecordProviderComputeVm(vm);
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;

@@ -55,10 +55,17 @@ jest.mock("./db", () => {
 });
 jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
-  createProviderComputeVm: jest.fn(async (vm: ComputeVmRow) => {
-    await duringCreate?.(vm);
-    return { instance_id: NEW_ID, public_ip: "192.0.2.9" };
-  }),
+  createProviderComputeVm: jest.fn(
+    async (
+      vm: ComputeVmRow,
+      _volume: unknown,
+      opts?: { beforeSend?: () => Promise<void> },
+    ) => {
+      await opts?.beforeSend?.();
+      await duringCreate?.(vm);
+      return { instance_id: NEW_ID, public_ip: "192.0.2.9" };
+    },
+  ),
   findProviderComputeInstanceIdByName: jest.fn(async () => NEW_ID),
   inspectProviderComputeVm: jest.fn(async () => ({
     status: "missing",

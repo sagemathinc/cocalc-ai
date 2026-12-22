@@ -694,9 +694,13 @@ export async function releaseProviderComputePublicAddress(
   await getComputeProviderAdapter(vm.provider).releasePublicAddress(vm);
 }
 
+/** `beforeSend` runs once everything before the provider's create call
+ * succeeded, right before the call: from then on the provider may make an
+ * instance even if the call fails. */
 export async function createProviderComputeVm(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
+  opts?: { beforeSend?: () => Promise<void> },
 ) {
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
@@ -712,10 +716,15 @@ export async function createProviderComputeVm(
   };
   const subnetwork = await adapter.resolveSubnetwork(vm);
   await adapter.assertNetworkSecurity(config);
-  return await adapter.cloud.createHost(
-    await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume),
-    creds,
+  const spec = await resolvedSpecFor(
+    providerVm,
+    config,
+    subnetwork,
+    undefined,
+    volume,
   );
+  await opts?.beforeSend?.();
+  return await adapter.cloud.createHost(spec, creds);
 }
 
 export async function startProviderComputeVm(vm: ComputeVmRow) {
@@ -986,8 +995,10 @@ export function providerComputeInstanceName(
 }
 
 /** The id the provider assigned the instance named as this VM's, or
- * undefined when the provider has no instance of that name. Throws when the
- * provider cannot be asked, or when more than one instance has the name. */
+ * undefined when the provider lists no instance of that name. Throws when
+ * the provider cannot be asked, when its listing cannot see the VM's scope
+ * (e.g. no project configured), or when more than one instance has the
+ * name. */
 export async function findProviderComputeInstanceIdByName(
   vm: ComputeVmRow,
 ): Promise<string | undefined> {
@@ -996,6 +1007,8 @@ export async function findProviderComputeInstanceIdByName(
   const matches = (
     await getComputeProviderAdapter(vm.provider).cloud.listInstances(creds, {
       namePrefix: name,
+      // a listing that cannot see the VM's scope fails: never "absent"
+      strict: true,
     })
   ).filter((instance) => instance.name === name && !!instance.instance_id);
   if (matches.length > 1) {

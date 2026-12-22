@@ -40,7 +40,8 @@ it("finds the instance by its exact name, not by the previous id", async () => {
   await expect(findProviderComputeInstanceIdByName(vm)).resolves.toBe("id-new");
   expect(listInstances).toHaveBeenCalledWith(
     { region: "r" },
-    { namePrefix: "cocalc-box" },
+    // (a listing that cannot see its scope fails, never lists nothing)
+    { namePrefix: "cocalc-box", strict: true },
   );
 });
 
