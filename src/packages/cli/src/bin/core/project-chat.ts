@@ -36,6 +36,7 @@ import type {
 import type { AcpStreamMessage } from "@cocalc/conat/ai/acp/types";
 import type { CodexSessionConfig } from "@cocalc/util/ai/codex";
 import { prepareChatSend, submitChatSend } from "./project-chat-send";
+import { planThreadModelChange, type ThreadModelPlan } from "./thread-model";
 
 type ProjectIdentity = {
   project_id: string;
@@ -662,6 +663,127 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
     });
   }
 
+  /**
+   * Change the model of existing agent threads in one .chat document, without
+   * opening them (`project chat thread set-model`). A preview unless commit is
+   * true. Writes go through the document's live sync session, like the
+   * browser: the thread's config row is replaced with the same row plus the
+   * new model fields.
+   */
+  async function projectChatThreadSetModelData({
+    ctx,
+    projectIdentifier,
+    path,
+    threadIds,
+    from,
+    to,
+    commit,
+    busyThreadIds,
+    cwd,
+  }: {
+    ctx: Ctx;
+    projectIdentifier?: string;
+    path: string;
+    /** Only these threads (all agent threads when omitted). */
+    threadIds?: string[];
+    from?: string;
+    to: string;
+    commit?: boolean;
+    /** Threads their host reports busy (skipped like a running turn). */
+    busyThreadIds?: string[];
+    cwd?: string;
+  }): Promise<Record<string, unknown>> {
+    const target = `${to ?? ""}`.trim();
+    if (!target) throw new Error("--to is required");
+    return await withProjectChatFile({
+      deps,
+      ctx,
+      projectIdentifier,
+      chatPath: path,
+      cwd,
+      fn: async ({ project, rows, syncdb }) => {
+        const wanted = threadIds
+          ?.map((id) => `${id ?? ""}`.trim())
+          .filter(Boolean);
+        const busy = new Set(busyThreadIds ?? []);
+        const ids = wanted?.length
+          ? wanted
+          : [
+              ...new Set(
+                listThreadConfigRecords(rows).map((row) =>
+                  `${row.thread_id ?? ""}`.trim(),
+                ),
+              ),
+            ].filter(Boolean);
+        const plans: ThreadModelPlan[] = ids.map((thread_id) => {
+          const row = getThreadConfigRecord(rows, thread_id);
+          if (!row)
+            return {
+              thread_id,
+              name: null,
+              kind: "none",
+              saved: null,
+              reported_name: null,
+              to: null,
+              action: "skip",
+              reason: "thread not found",
+            };
+          if (!wanted?.length && row.archived)
+            return {
+              ...planThreadModelChange({ row, rows, to: target, from }),
+              to: null,
+              action: "skip",
+              reason: "archived",
+              patch: undefined,
+            };
+          const plan = planThreadModelChange({ row, rows, to: target, from });
+          if (plan.action === "set" && busy.has(thread_id))
+            return {
+              ...plan,
+              to: null,
+              action: "skip",
+              reason: "its host reports a running or queued turn",
+              patch: undefined,
+            };
+          return plan;
+        });
+        const changes = plans.filter((plan) => plan.action === "set");
+        if (commit && changes.length) {
+          const updated_at = new Date().toISOString();
+          for (const plan of changes) {
+            const current = getThreadConfigRecord(rows, plan.thread_id)!;
+            (syncdb as any).delete({
+              event: "chat-thread-config",
+              thread_id: plan.thread_id,
+            });
+            syncdb.set({
+              ...(current as unknown as Record<string, unknown>),
+              ...threadConfigRecordKey(plan.thread_id),
+              updated_at,
+              updated_by: (ctx as any).accountId,
+              schema_version: CHAT_SCHEMA_V2,
+              ...plan.patch,
+            });
+          }
+          syncdb.commit();
+          await syncdb.save();
+          await syncdb.save_to_disk();
+        }
+        return {
+          project_id: project.project_id,
+          path,
+          commit: !!commit,
+          threads: plans.map(({ patch: _patch, ...plan }) => ({
+            ...plan,
+            ...(plan.action === "set" && !commit
+              ? { action: "would-set" }
+              : {}),
+          })),
+        };
+      },
+    });
+  }
+
   async function projectChatActivityData({
     ctx,
     projectIdentifier,
@@ -790,6 +912,7 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
     projectChatThreadCreateData,
     projectChatThreadForkData,
     projectChatThreadStatusData,
+    projectChatThreadSetModelData,
     projectChatActivityData,
   };
 }
