@@ -3098,7 +3098,12 @@ export async function financialRowsForAccount(
       display_name: row.display_name ?? null,
       stripe_customer_id:
         clean(row.stripe_customer_id) ??
+        // customer-id adoption requires account metadata
         stripeSubscriptionPayloads
+          .filter(
+            (payload) =>
+              clean(payload.account_id_metadata) === row.legacy_account_id,
+          )
           .map((payload) => clean(payload.stripe_customer_id))
           .find((value): value is string => !!value) ??
         null,

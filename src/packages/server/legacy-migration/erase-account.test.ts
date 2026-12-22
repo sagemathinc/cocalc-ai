@@ -1415,6 +1415,7 @@ describe("adminEraseLegacyAccount", () => {
         // attributed
         ["s-own", "cus_b2", "b2@gmail.com", ""],
         ["s-d4", "cus_unknown5", "D.4@gmail.com", ""],
+        ["s-d4-meta", "cus_d4meta", "d4@gmail.com", "d4"],
         // refused
         ["s-unknown", "cus_unknownlate", "b.2@gmail.com", ""],
         ["s-other", "cus_c3", "b2@gmail.com", ""],
@@ -1441,13 +1442,22 @@ describe("adminEraseLegacyAccount", () => {
         await getPool().query(`DELETE FROM legacy_migration_raw_records`);
         await quietly(run);
         expect(await rawIds()).toHaveLength(rows.length);
+        const financial = await financialRowsForAccount(x);
         const counts = Object.fromEntries(
-          (await financialRowsForAccount(x)).map((row) => [
+          financial.map((row) => [
             row.legacy_account_id,
             row.active_subscription_count,
           ]),
         );
-        expect(counts).toEqual({ b2: 1, d4: 1 });
+        expect(counts).toEqual({ b2: 1, d4: 2 });
+        // customer-id adoption requires account metadata
+        const customers = Object.fromEntries(
+          financial.map((row) => [
+            row.legacy_account_id,
+            row.stripe_customer_id,
+          ]),
+        );
+        expect(customers).toEqual({ b2: "cus_b2", d4: "cus_d4meta" });
       }
     });
   });
