@@ -6846,3 +6846,105 @@ describe("commercial receivables reads from the attached bay", () => {
     assert.equal(total(legacy.rows, "usd", "contracted"), 100_000);
   });
 });
+
+describe("legacy account erasure routes to the seed", () => {
+  // The legacy migration dataset is seed-global: an admin homed on the
+  // attached bay asks to erase a legacy account, the call is routed to the
+  // seed (the only bay that has the account's row), and fresh auth and
+  // admin status come from the admin's home bay.
+  const legacy_account_id = `multibay-legacy-${randomUUID()}`;
+  let admin;
+  let staleAdmin;
+
+  async function attachedAdmin(name) {
+    const account = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name,
+    });
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE accounts SET groups=ARRAY['admin'] WHERE account_id=$1",
+         [${JSON.stringify(account.account_id)}]);`,
+    );
+    account.client = await client(account);
+    return account;
+  }
+
+  const seedRow = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         "SELECT email_address, first_name, metadata FROM legacy_migration_accounts WHERE legacy_account_id=$1",
+         [${JSON.stringify(legacy_account_id)}]);
+       return rows[0] ?? null;`,
+    );
+
+  const erase = (c, extra = {}) =>
+    c.call("legacyMigration.adminEraseLegacyAccount", {
+      legacy_account_id,
+      reason: "multibay test",
+      ...extra,
+    });
+
+  before(async () => {
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "INSERT INTO legacy_migration_accounts (legacy_account_id, email_address, first_name, stripe_customer_id, metadata, created, updated) VALUES ($1, 'legacy@example.com', 'Legacy', 'cus_multibay', '{}'::jsonb, NOW(), NOW())",
+         [${JSON.stringify(legacy_account_id)}]);`,
+    );
+    admin = await attachedAdmin("lea");
+    staleAdmin = await attachedAdmin("leo");
+    // this admin's session is no longer freshly authenticated
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE account_auth_sessions SET fresh_auth_until=NOW() - INTERVAL '1 hour' WHERE account_id=$1",
+         [${JSON.stringify(staleAdmin.account_id)}]);`,
+    );
+  });
+
+  it("refuses a non-admin on the other bay", async () => {
+    await assert.rejects(erase(bob.client), /admin privileges required/);
+    assert.equal((await seedRow()).email_address, "legacy@example.com");
+  });
+
+  it("refuses an admin without fresh auth", async () => {
+    await assert.rejects(erase(staleAdmin.client), /fresh auth/i);
+    assert.equal((await seedRow()).email_address, "legacy@example.com");
+  });
+
+  it("previews on the seed from the other bay without changing anything", async () => {
+    // only the seed has the row: a preview (not "not found") means it ran there
+    const preview = await erase(admin.client);
+    assert.equal(preview.status, "erasable");
+    assert.equal(preview.committed, false);
+    assert.deepEqual(preview.refusals, []);
+    const row = await seedRow();
+    assert.equal(row.email_address, "legacy@example.com");
+    assert.equal(row.first_name, "Legacy");
+    assert.deepEqual(row.metadata, {});
+  });
+
+  it("erases on the seed from the other bay", async () => {
+    const result = await erase(admin.client, { commit: true });
+    assert.equal(result.status, "erased");
+    const row = await seedRow();
+    assert.equal(row.email_address, null);
+    assert.equal(row.first_name, null);
+    assert.equal(row.metadata.erased.actor_account_id, admin.account_id);
+    assert.equal(
+      row.metadata.erased.payment_record.stripe_customer_id,
+      "cus_multibay",
+    );
+  });
+});
