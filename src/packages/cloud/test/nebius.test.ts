@@ -451,6 +451,54 @@ describe("NebiusProvider", () => {
     expect(instancesListMock.mock.calls[1][0].pageToken).toBe("next");
   });
 
+  it("runs beforeSend right before the instance create request, after the listing and the disks", async () => {
+    const atSend: Record<string, number> = {};
+    await new NebiusProvider().createHost(
+      buildSpec(),
+      {
+        parentId: "project-1",
+        serviceAccountId: "svc-1",
+        publicKeyId: "pub-1",
+        privateKeyPem: "key",
+        sshPublicKey: "ssh-ed25519 AAAA",
+        subnetId: "subnet-1",
+      },
+      {
+        beforeSend: async () => {
+          atSend.lists = instancesListMock.mock.calls.length;
+          atSend.disks = disksCreateMock.mock.calls.length;
+          atSend.creates = instancesCreateMock.mock.calls.length;
+        },
+      },
+    );
+    expect(atSend.lists).toBeGreaterThan(0);
+    expect(atSend.disks).toBeGreaterThan(0);
+    expect(atSend.creates).toBe(0);
+    expect(instancesCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a beforeSend that throws sends nothing", async () => {
+    await expect(
+      new NebiusProvider().createHost(
+        buildSpec(),
+        {
+          parentId: "project-1",
+          serviceAccountId: "svc-1",
+          publicKeyId: "pub-1",
+          privateKeyPem: "key",
+          sshPublicKey: "ssh-ed25519 AAAA",
+          subnetId: "subnet-1",
+        },
+        {
+          beforeSend: async () => {
+            throw new Error("an earlier create is pending");
+          },
+        },
+      ),
+    ).rejects.toThrow("an earlier create is pending");
+    expect(instancesCreateMock).not.toHaveBeenCalled();
+  });
+
   it("creates preemptible instances for spot hosts", async () => {
     mockSpotPolicy({ scheduling: "allowed" });
     const provider = new NebiusProvider();
@@ -521,6 +569,7 @@ describe("NebiusProvider", () => {
   });
 
   it("adopts a matching instance from the paginated parent listing", async () => {
+    const beforeSend = jest.fn(async () => {});
     instancesListMock
       .mockResolvedValueOnce({ items: [], nextPageToken: "next" })
       .mockResolvedValueOnce({
@@ -586,10 +635,13 @@ describe("NebiusProvider", () => {
         sshPublicKey: "ssh-ed25519 AAAA",
         subnetId: "subnet-1",
       },
+      { beforeSend },
     );
 
     expect(instancesListMock).toHaveBeenCalledTimes(2);
     expect(instancesCreateMock).not.toHaveBeenCalled();
+    // adopted: no create was sent
+    expect(beforeSend).not.toHaveBeenCalled();
     expect(runtime).toMatchObject({
       instance_id: "instance-existing",
       public_ip: "192.0.2.10",

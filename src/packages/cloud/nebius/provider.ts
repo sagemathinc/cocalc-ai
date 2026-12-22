@@ -1,6 +1,7 @@
 import type {
   CloudProvider,
   HostRuntime,
+  CreateHostOptions,
   HostSpec,
   RemoteInstance,
 } from "../types";
@@ -1060,6 +1061,7 @@ export class NebiusProvider implements CloudProvider {
   async createHost(
     spec: HostSpec,
     creds: NebiusProviderCreds,
+    opts?: CreateHostOptions,
   ): Promise<HostRuntime> {
     // The execution boundary for every caller (API, workers, spot probes and
     // returns): no preemptible instance without a pricing option (#684).
@@ -1401,6 +1403,7 @@ export class NebiusProvider implements CloudProvider {
       throw new Error("nebius platform is required");
     }
 
+    await opts?.beforeSend?.();
     const createOp = await client.instances.create(
       CreateInstanceRequest.create({
         metadata: ResourceMetadata.create({

@@ -1969,6 +1969,31 @@ describe("GcpProvider", () => {
     expect(waitMock).toHaveBeenCalledTimes(2);
   });
 
+  it("runs beforeSend right before the insert request", async () => {
+    insertMock.mockResolvedValueOnce([
+      { latestResponse: { name: "op-3", status: "DONE" } },
+    ]);
+    waitMock.mockResolvedValueOnce([{ status: "DONE" }]);
+    getMock.mockResolvedValueOnce([{ networkInterfaces: [] }]);
+    diskGetMock.mockRejectedValueOnce({ code: 404 });
+    let insertsAtSend: number | undefined;
+    await new GcpProvider().createHost(
+      buildSpec({ zone: "us-west1-b" }),
+      {
+        project_id: "proj-1",
+        client_email: "svc@example.com",
+        private_key: "key",
+      },
+      {
+        beforeSend: async () => {
+          insertsAtSend = insertMock.mock.calls.length;
+        },
+      },
+    );
+    expect(insertsAtSend).toBe(0);
+    expect(insertMock).toHaveBeenCalledTimes(1);
+  });
+
   it("respects custom zone and source image", async () => {
     insertMock.mockResolvedValueOnce([
       { latestResponse: { name: "op-3", status: "DONE" } },

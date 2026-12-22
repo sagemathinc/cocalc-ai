@@ -128,8 +128,19 @@ export interface DataDiskSnapshot {
   storage_bytes?: number;
 }
 
+/** `beforeSend` runs right before the provider's create request is sent
+ * (not when an existing instance is adopted): from then on the provider may
+ * make an instance even if the call fails. If it throws, nothing is sent. */
+export interface CreateHostOptions {
+  beforeSend?: () => Promise<void>;
+}
+
 export interface CloudProvider {
-  createHost(spec: HostSpec, creds: any): Promise<HostRuntime>;
+  createHost(
+    spec: HostSpec,
+    creds: any,
+    opts?: CreateHostOptions,
+  ): Promise<HostRuntime>;
   startHost(
     runtime: HostRuntime,
     creds: any,

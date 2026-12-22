@@ -23,6 +23,7 @@ import type {
   CloudProvider,
   DataDiskSnapshot,
   HostRuntime,
+  CreateHostOptions,
   HostSpec,
   PublicIngressResult,
   PublicIngressSpec,
@@ -626,7 +627,11 @@ export class GcpProvider implements CloudProvider {
     return "starting";
   }
 
-  async createHost(spec: HostSpec, creds: any): Promise<HostRuntime> {
+  async createHost(
+    spec: HostSpec,
+    creds: any,
+    opts?: CreateHostOptions,
+  ): Promise<HostRuntime> {
     const logMetadata = { ...(spec.metadata ?? {}) } as Record<string, unknown>;
     delete logMetadata.startup_script;
     delete logMetadata.bootstrap_url;
@@ -965,6 +970,7 @@ export class GcpProvider implements CloudProvider {
       }
     };
 
+    await opts?.beforeSend?.();
     try {
       const [response] = await client.insert({
         project: credentials.projectId,
