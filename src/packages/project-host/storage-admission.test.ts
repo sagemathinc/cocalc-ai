@@ -662,61 +662,155 @@ describe("storage admission controller", () => {
     });
   });
 
-  it("attributes a project-pool stall to its throttle only on idle disks", () => {
-    const { parseDiskstatsBusyMs, parseIoStatIos, maintenanceDisksIdleHeld } =
-      _test;
-    // The scratch disk 8:32; the pool's I/Os there come from its io.stat.
-    const activity = (at_ms: number, busy: number, poolIos: number) => ({
-      at_ms,
-      busy_ms: parseDiskstatsBusyMs(
-        `   8      32 sdc 1 0 0 0 1 0 0 0 0 ${busy} ${busy} 0 0 0 0 0 0\n`,
-      ),
-      maintenance_ios: parseIoStatIos(""),
-      project_pool_ios: parseIoStatIos(
-        `8:32 rbytes=1 wbytes=1 rios=${poolIos} wios=0 dbytes=0 dios=0\n`,
-      ),
+  describe("project-pool throttle verdict", () => {
+    const {
+      parseIoMaxLimits,
+      parseIoStatCounters,
+      projectPoolStallOnIdleDisks,
+    } = _test;
+    // One scratch disk 8:32 and the pool's caps on it (premium-sized).
+    const caps = parseIoMaxLimits(
+      "8:32 rbps=125829120 wbps=52428800 riops=15000 wiops=7500\n",
+    );
+    // A 5 s sample series: busy fraction per interval, and the pool's
+    // completed read I/Os per second (800/s: far below its 15000 cap).
+    const series = (busyFractions: number[], readsPerS = 800) => {
+      const out: any[] = [];
+      let busy = 0;
+      let rios = 0;
+      busyFractions.forEach((fraction, i) => {
+        if (i > 0) {
+          busy += fraction * 5_000;
+          rios += readsPerS * 5;
+        }
+        out.push({
+          at_ms: i * 5_000,
+          busy_ms: new Map([["8:32", busy]]),
+          pool: parseIoStatCounters(
+            `8:32 rbytes=${rios * 4096} wbytes=0 rios=${rios} wios=0 dbytes=0 dios=0\n`,
+          ),
+        });
+      });
+      return out;
+    };
+    const verdicts = (samples: any[], c = caps) =>
+      samples.map((_, i) =>
+        projectPoolStallOnIdleDisks(samples.slice(0, i + 1), c, 0.5),
+      );
+
+    it("never discounts a disk busy 90%, 90%, 30% in turn", () => {
+      // Review on #1842: a per-interval verdict was idle every third sample,
+      // which reset both averages and the escalation timer, so a host at 70%
+      // mean utilization stayed normal indefinitely.
+      const pattern = Array.from({ length: 60 }, (_, i) =>
+        i % 3 === 2 ? 0.3 : 0.9,
+      );
+      expect(verdicts(series(pattern))).not.toContain(true);
     });
-    const start = activity(0, 0, 0);
-    // 5 s at 30% busy, ~2800 I/Os/s: the throttle, not the disk.
-    expect(
-      maintenanceDisksIdleHeld(
-        start,
-        activity(5_000, 1_500, 14_000),
-        undefined,
-        0.5,
-        "project_pool_ios",
-      ),
-    ).toEqual({ idle: true, held: new Map([["8:32", 5_000]]) });
-    // At 90% busy the disk itself is the bottleneck.
-    expect(
-      maintenanceDisksIdleHeld(
-        start,
-        activity(5_000, 4_500, 14_000),
-        undefined,
-        0.5,
-        "project_pool_ios",
-      ),
-    ).toEqual({ idle: false });
-    // The maintenance verdict does not see the pool's I/O.
-    expect(
-      maintenanceDisksIdleHeld(
-        start,
-        activity(5_000, 1_500, 14_000),
-        undefined,
-        0.5,
-      ),
-    ).toEqual({ idle: false });
-    // No pool io.stat (policy not configured): not proven.
-    const { project_pool_ios: _omit, ...noPool } = activity(5_000, 1_500, 0);
-    expect(
-      maintenanceDisksIdleHeld(
-        start,
-        noPool,
-        undefined,
-        0.5,
-        "project_pool_ios",
-      ),
-    ).toEqual({ idle: false });
+
+    it("discounts a uniformly idle disk once the window is known", () => {
+      const result = verdicts(series(Array(40).fill(0.3)));
+      // 120 s of history: samples 0..24 (0 s..120 s)
+      expect(result.slice(0, 24)).not.toContain(true);
+      expect(result.slice(24)).not.toContain(false);
+    });
+
+    it("feeds the gate: the alternating disk escalates, the idle one does not", () => {
+      const run = (pattern: number[]) => {
+        const samples = series(pattern);
+        let i = 0;
+        const states: string[] = [];
+        const controller = createStorageAdmissionController({
+          mode: "enforce",
+          now: () => samples[i].at_ms,
+          readInputs: () => ({
+            sampled_at_ms: samples[i].at_ms,
+            host_io_full_avg10: 30,
+            project_pool_io_full_avg10: 30,
+            host_io_full_avg60: 27,
+            project_pool_io_full_avg60: 27,
+            project_pool_io_capped: true,
+            project_pool_disks_idle: projectPoolStallOnIdleDisks(
+              samples.slice(0, i + 1),
+              caps,
+              0.5,
+            ),
+            starting_projects: 0,
+            stopping_projects: 0,
+            btrfs_mutation_locks: 0,
+            btrfs_mutation_waiters: 0,
+          }),
+          onPressureStateChange: (state) => states.push(state),
+        });
+        // start sampling with the 120 s history already known
+        for (i = 24; i < samples.length; i++) controller.sample();
+        return { states, final: controller.getStatus().pressure_state };
+      };
+      const alternating = run(
+        Array.from({ length: 50 }, (_, k) => (k % 3 === 2 ? 0.3 : 0.9)),
+      );
+      expect(alternating.states).toContain("emergency");
+      const idle = run(Array(50).fill(0.3));
+      expect(idle.states).toEqual([]);
+      expect(idle.final).toBe("normal");
+    });
+
+    it("fails closed on broken or unexplained evidence", () => {
+      const idle = series(Array(30).fill(0.3));
+      expect(projectPoolStallOnIdleDisks(idle, caps, 0.5)).toBe(true);
+      // a gap over 30 s inside the window
+      const gap = idle.map((s: any, i: number) =>
+        i >= 20 ? { ...s, at_ms: s.at_ms + 40_000 } : s,
+      );
+      expect(projectPoolStallOnIdleDisks(gap, caps, 0.5)).toBe(false);
+      // disk busy ticks going backwards
+      const back = idle.map((s: any, i: number) =>
+        i === 25 ? { ...s, busy_ms: new Map([["8:32", 0]]) } : s,
+      );
+      expect(projectPoolStallOnIdleDisks(back, caps, 0.5)).toBe(false);
+      // io counters going backwards (a recreated cgroup)
+      const reset = idle.map((s: any, i: number) =>
+        i >= 25
+          ? {
+              ...s,
+              pool: parseIoStatCounters(
+                "8:32 rbytes=1 wbytes=0 rios=1 wios=0\n",
+              ),
+            }
+          : s,
+      );
+      expect(projectPoolStallOnIdleDisks(reset, caps, 0.5)).toBe(false);
+      // malformed io.stat: no counters for the device
+      expect(parseIoStatCounters("8:32 rios=5\n").size).toBe(0);
+      const malformed = idle.map((s: any, i: number) =>
+        i === 29 ? { ...s, pool: parseIoStatCounters("8:32 rios=5\n") } : s,
+      );
+      expect(projectPoolStallOnIdleDisks(malformed, caps, 0.5)).toBe(false);
+      // a cap only on another device
+      expect(
+        projectPoolStallOnIdleDisks(
+          idle,
+          parseIoMaxLimits("8:16 rbps=max wbps=max riops=100 wiops=max\n"),
+          0.5,
+        ),
+      ).toBe(false);
+      // a device diskstats does not report (e.g. a stacked dm device)
+      const unmapped = idle.map((s: any) => ({ ...s, busy_ms: new Map() }));
+      expect(projectPoolStallOnIdleDisks(unmapped, caps, 0.5)).toBe(false);
+      // no history at all
+      expect(projectPoolStallOnIdleDisks(idle.slice(0, 1), caps, 0.5)).toBe(
+        false,
+      );
+    });
+
+    it("counts the stall while the pool is near its own cap", () => {
+      // SA on #1842: the pool cap is the host's budget for the disk; at 90%
+      // of it the stall is the host at its budget, not one project's cap.
+      const near = series(Array(30).fill(0.3), 13_600);
+      expect(projectPoolStallOnIdleDisks(near, caps, 0.5)).toBe(false);
+      const below = series(Array(30).fill(0.3), 13_000);
+      expect(projectPoolStallOnIdleDisks(below, caps, 0.5)).toBe(true);
+    });
   });
 
   it("attributes a maintenance stall to its throttle only when every disk it used was idle", () => {

@@ -8595,6 +8595,55 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             premium["rows"][0]["limits"]["riops"], observed_read_bios_per_s
         )
 
+    def test_pending_policy_switches_bound_the_pre_merge_scaling(self) -> None:
+        # Two one-line switches pending review: keep protect's lifecycle-pool
+        # IOPS caps unscaled, and cap every scaled IOPS limit at the device.
+        helper_text = bootstrap.PROJECT_IO_POLICY_HELPER
+        for old, new in (
+            (
+                'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance",)',
+                'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance", "lifecycle-pool")',
+            ),
+            (
+                "CAP_SCALED_IOPS_AT_PHYSICAL = False",
+                "CAP_SCALED_IOPS_AT_PHYSICAL = True",
+            ),
+        ):
+            self.assertEqual(helper_text.count(old), 1, old)
+            helper_text = helper_text.replace(old, new)
+        devices = [
+            {
+                "device": "/dev/sdc",
+                "major_minor": "8:32",
+                "size_bytes": 750 * 1024**3,
+                "provider": "gcp",
+                "disk_type": "balanced",
+                "mountpoints": ["/mnt/cocalc-scratch"],
+                "filesystems": ["ext4"],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            helper = Path(tmpdir) / "cocalc-project-io-policy"
+            helper.write_text(helper_text, encoding="utf-8")
+
+            def limits(scope: str) -> tuple[int, int]:
+                result = subprocess.run(
+                    [sys.executable, str(helper), "calculate", scope],
+                    input=json.dumps(devices),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                row = json.loads(result.stdout)["rows"][0]["limits"]
+                return row["riops"], row["wiops"]
+
+            # the device does 7500 IOPS
+            self.assertEqual(limits("pool"), (7500, 7500))
+            self.assertEqual(limits("premium"), (7500, 5625))
+            self.assertEqual(limits("lifecycle-pool"), (3750, 1125))
+            self.assertEqual(limits("maintenance"), (375, 187))
+
     def test_dynamic_capacity_rejects_unmodeled_storage(self) -> None:
         result = self.run_calculation(
             [
@@ -9929,6 +9978,111 @@ echo "done" >> "$LOG"
                     _out, err = proc.communicate(timeout=20)
                     self.assertEqual(proc.returncode, 0, err)
                     self.assertEqual(log.read_text(), "done\n")
+
+    def test_policy_change_during_a_reservation_restores_the_new_normal_limits(
+        self,
+    ) -> None:
+        # Review on #1842: a start reserves capacity, snapshotting the old
+        # normal pool limits; a reconcile (an upgrade changing the limits)
+        # applies the new lifecycle limits during that start; the last
+        # release then restored the OLD snapshot, and the next verification
+        # of the new normal limits failed with project-io-limit-mismatch.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec(
+                    "", None, "", "", "", ""
+                ),
+            )
+            captured: dict[str, str] = {}
+            original_text_write_atomic = bootstrap.text_write_atomic
+            original_chmod = bootstrap.os.chmod
+            original_chown = bootstrap.os.chown
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            try:
+                bootstrap.text_write_atomic = capture_write
+                bootstrap.os.chmod = lambda *_args, **_kwargs: None
+                bootstrap.os.chown = lambda *_args, **_kwargs: None
+                bootstrap.install_privileged_wrappers(cfg)
+            finally:
+                bootstrap.text_write_atomic = original_text_write_atomic
+                bootstrap.os.chmod = original_chmod
+                bootstrap.os.chown = original_chown
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+            def function(name: str) -> str:
+                body = script.split(f"{name}() {{", 1)[1].split("\n}\n", 1)[0]
+                return f"{name}() {{{body}\n}}\n"
+
+            functions = "".join(
+                function(name)
+                for name in (
+                    "apply_project_pool_io_snapshot",
+                    "verify_project_pool_io_snapshot",
+                    "refresh_project_pool_normal_snapshot",
+                    "reserve_project_startup_io_capacity",
+                    "release_project_startup_io_capacity",
+                    "reconcile_project_pool_io_reservation",
+                    "verify_io_max",
+                )
+            )
+            pool_dir = Path(tmpdir) / "project-pool"
+            pool_dir.mkdir()
+            # The old helper's normal limits, as applied before the upgrade.
+            (pool_dir / "io.max").write_text(
+                "8:32 rbps=125829120 wbps=52428800 riops=3750 wiops=1875\n",
+                encoding="utf-8",
+            )
+            startup_active = Path(tmpdir) / "startup-active"
+            harness = f"""
+set -euo pipefail
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool_dir))}
+PROJECT_IO_NORMAL_LIMITS_SNAPSHOT={json.dumps(str(Path(tmpdir) / "normal-io.max"))}
+STARTUP_ACTIVE={json.dumps(str(startup_active))}
+project_io_policy_fields() {{ printf 'enforce\\t\\n'; }}
+acquire_project_io_reservation_lock() {{ :; }}
+release_project_io_reservation_lock() {{ :; }}
+project_io_pressure_protection_enabled() {{ return 1; }}
+project_startup_runtime_active_count() {{
+  if [ -e "$STARTUP_ACTIVE" ]; then echo 1; else echo 0; fi
+}}
+current_project_pool_io_scope() {{
+  if [ -e "$STARTUP_ACTIVE" ]; then echo lifecycle-pool; else echo pool; fi
+}}
+# The new helper's limits (one device, so io.max holds one line).
+project_io_limit_rows() {{
+  case "$1" in
+    pool) printf '8:32\\t125829120\\t52428800\\t15000\\t7500\\n' ;;
+    lifecycle-pool) printf '8:32\\t125829120\\t31457280\\t15000\\t4500\\n' ;;
+  esac
+}}
+apply_project_pool_io_policy() {{
+  project_io_limit_rows "$1" |
+    awk -F'\\t' '{{print $1 " rbps=" $2 " wbps=" $3 " riops=" $4 " wiops=" $5}}' \\
+      > "$PROJECT_POOL_CGROUP_DEFAULT/io.max"
+}}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+{functions}
+: > "$STARTUP_ACTIVE"
+reserve_project_startup_io_capacity
+reconcile_project_pool_io_reservation
+rm -f "$STARTUP_ACTIVE"
+release_project_startup_io_capacity
+verify_io_max "$PROJECT_POOL_CGROUP_DEFAULT" pool standard "$(project_io_limit_rows pool)"
+cat "$PROJECT_POOL_CGROUP_DEFAULT/io.max"
+"""
+            result = subprocess.run(
+                ["bash"], input=harness, text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout,
+                "8:32 rbps=125829120 wbps=52428800 riops=15000 wiops=7500\n",
+            )
 
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,

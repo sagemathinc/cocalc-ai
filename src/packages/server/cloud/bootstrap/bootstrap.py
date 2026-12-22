@@ -204,6 +204,13 @@ GCP_BALANCED_BTRFS_HEADROOM_PERCENT = 90
 # the storage admission gate. Maintenance keeps its device-request budget:
 # its low ceiling is deliberate and its throttle stall is not host pressure.
 BLK_THROTTLE_IOPS_PREMERGE_PERCENT = 400
+# Scopes that keep their device-request IOPS budget. Pending review: adding
+# "lifecycle-pool" keeps the pool's protect-mode IOPS caps as they were.
+BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance",)
+# Pending review: when True, no scaled IOPS limit exceeds the device's own
+# physical IOPS, so one project cannot be granted more than the disk can do
+# (unmerged random I/O at the scaled limit would otherwise saturate it).
+CAP_SCALED_IOPS_AT_PHYSICAL = False
 CLASSES = ("standard", "member", "premium")
 SCOPES = ("pool", "lifecycle-pool", "maintenance", "startup", *CLASSES)
 METRICS = ("rbps", "wbps", "riops", "wiops")
@@ -575,6 +582,8 @@ def effective_limits(
             "scope must be pool, lifecycle-pool, maintenance, startup, standard, member, or premium"
         )
     if policy["capacity_mode"] == "static":
+        # Static limits are absolute io.max values from the operator's policy,
+        # applied as written: they are not converted to pre-merge bios.
         if scope in ("pool", "lifecycle-pool"):
             limits = policy["pool"]
         elif scope == "maintenance":
@@ -670,24 +679,23 @@ def effective_limits(
         premerge = {
             key: (
                 BLK_THROTTLE_IOPS_PREMERGE_PERCENT
-                if key in ("riops", "wiops") and scope != "maintenance"
+                if key in ("riops", "wiops")
+                and scope not in BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES
                 else 100
             )
             for key in METRICS
         }
-        rows.append(
-            {
-                **row,
-                "limits": {
-                    key: max(
-                        1,
-                        (pool[key] * scope_factors[key] * premerge[key])
-                        // 10000,
-                    )
-                    for key in METRICS
-                },
-            }
-        )
+        limits = {
+            key: max(
+                1,
+                (pool[key] * scope_factors[key] * premerge[key]) // 10000,
+            )
+            for key in METRICS
+        }
+        if CAP_SCALED_IOPS_AT_PHYSICAL:
+            for key in ("riops", "wiops"):
+                limits[key] = min(limits[key], capacity["physical_iops"])
+        rows.append({**row, "limits": limits})
     total_bytes = sum(row["size_bytes"] for row in devices)
     return rows, {
         "total_bytes": total_bytes,
@@ -12474,6 +12482,28 @@ verify_project_pool_io_snapshot() {
   done < "$snapshot"
 }
 
+# Rewrite the normal-limits snapshot from the current policy (scope "pool").
+# Callers hold the reservation lock. A reconcile that applies a changed
+# policy (an upgrade that changes the limits) while a start holds a
+# reservation must refresh it: the snapshot taken at reservation time holds
+# the old normal limits, and restoring those on the last release would fail
+# the next verification of the new policy (project-io-limit-mismatch).
+refresh_project_pool_normal_snapshot() {
+  local rows snapshot_tmp device rbps wbps riops wiops
+  rows="$(project_io_limit_rows pool)" ||
+    deny "project-io-device-unavailable" "pool"
+  snapshot_tmp="${PROJECT_IO_NORMAL_LIMITS_SNAPSHOT}.$$"
+  umask 077
+  : > "$snapshot_tmp"
+  while IFS=$'\t' read -r device rbps wbps riops wiops _rest; do
+    [ -n "$device" ] || continue
+    printf '%s rbps=%s wbps=%s riops=%s wiops=%s\n' \
+      "$device" "$rbps" "$wbps" "$riops" "$wiops" >> "$snapshot_tmp"
+  done <<< "$rows"
+  [ -s "$snapshot_tmp" ] || deny "project-io-normal-snapshot-empty" "$snapshot_tmp"
+  mv -f "$snapshot_tmp" "$PROJECT_IO_NORMAL_LIMITS_SNAPSHOT"
+}
+
 reserve_project_startup_io_capacity() {
   local fields mode snapshot_tmp
   acquire_project_io_reservation_lock
@@ -12550,12 +12580,19 @@ set_project_pool_pressure_mode() {
 }
 
 reconcile_project_pool_io_reservation() {
-  local scope
+  local scope fields mode
   acquire_project_io_reservation_lock
   scope="$(current_project_pool_io_scope)"
   apply_project_pool_io_policy "$scope"
   if [ "$scope" = "pool" ]; then
     rm -f "$PROJECT_IO_NORMAL_LIMITS_SNAPSHOT"
+  elif [ -s "$PROJECT_IO_NORMAL_LIMITS_SNAPSHOT" ]; then
+    fields="$(project_io_policy_fields standard)" ||
+      deny "project-io-policy-invalid" "pool"
+    IFS=$'\t' read -r mode _rest <<< "$fields"
+    if [ "$mode" = "enforce" ]; then
+      refresh_project_pool_normal_snapshot
+    fi
   fi
   release_project_io_reservation_lock
 }
