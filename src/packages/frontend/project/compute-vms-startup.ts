@@ -24,7 +24,11 @@ export interface VmStartupExpectation {
 export function vmStartupExpectation(
   vm: Pick<
     ComputeVm,
-    "provider" | "state" | "desired_state" | "current_instance_timing"
+    | "provider"
+    | "state"
+    | "desired_state"
+    | "current_instance_timing"
+    | "stopped_at"
   >,
   now = Date.now(),
 ): VmStartupExpectation | undefined {
@@ -37,9 +41,17 @@ export function vmStartupExpectation(
     return;
   }
   const expected = `Usually SSH-ready in about ${Math.round(expectedStartMs / 60_000)} min`;
-  const createdAt = vm.current_instance_timing?.created_at;
-  const createdAtMs = createdAt == null ? NaN : new Date(createdAt).valueOf();
-  if (!Number.isFinite(createdAtMs)) {
+  const timing = vm.current_instance_timing;
+  const createdAtMs =
+    timing?.created_at == null ? NaN : new Date(timing.created_at).valueOf();
+  const stoppedAtMs =
+    vm.stopped_at == null ? NaN : new Date(vm.stopped_at).valueOf();
+  // Until the start creates its instance, the timing is the previous
+  // instance's (a ready one, or one older than the last stop): not this start.
+  const previousInstance =
+    timing?.ready_at != null ||
+    (Number.isFinite(stoppedAtMs) && createdAtMs < stoppedAtMs);
+  if (!Number.isFinite(createdAtMs) || previousInstance) {
     return {
       text: expected,
       takingLongerThanUsual: false,

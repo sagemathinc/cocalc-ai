@@ -18,6 +18,8 @@ import {
 import type { ComputeCatalog } from "@cocalc/conat/hub/api/compute";
 import { catalog as baseCatalog } from "@cocalc/frontend/course/test/course-vm-template-fixture";
 import {
+  CapacityAlternatives,
+  capacityAlternatives,
   VmCreateModal,
   VmMachineTypeModal,
   VolumeEnlargeButton,
@@ -28,6 +30,7 @@ import {
   volumeResizeNote,
 } from ".";
 import {
+  HyperstackCapacityPicker,
   hyperstackCatalogMachines,
   hyperstackComputeVmUi as ui,
   hyperstackStockLabel,
@@ -329,6 +332,30 @@ describe("the Enlarge action", () => {
 });
 
 describe("the machine change dialog for Hyperstack", () => {
+  // a machine whose name sorts first but whose price is highest
+  const pricierCatalog: any = {
+    ...catalog,
+    provider_catalogs: {
+      hyperstack: {
+        ...hostCatalog,
+        entries: hostCatalog.entries.map((e: any) =>
+          e.kind === "machines"
+            ? {
+                ...e,
+                payload: [
+                  ...e.payload,
+                  machine({
+                    name: "a1-pricey",
+                    region: "CANADA-1",
+                    customer_usd_per_hour: 9,
+                  }),
+                ],
+              }
+            : e,
+        ),
+      },
+    },
+  };
   const vm = {
     id: "vm-id",
     name: "hs",
@@ -344,14 +371,38 @@ describe("the machine change dialog for Hyperstack", () => {
     funding_mode: "account-prepaid",
     boot_disk_gb: 100,
     state: "stopped",
+    desired_state: "stopped",
   } as any;
+
+  it("lists machines cheapest first", async () => {
+    render(
+      <VmMachineTypeModal
+        vm={vm}
+        catalog={pricierCatalog}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    fireEvent.mouseDown(
+      within(screen.getByRole("dialog")).getByRole("combobox"),
+    );
+    await screen.findAllByTitle(/^n1-cpu-medium/);
+    const order = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    ).map((el) => el.getAttribute("title") ?? el.textContent ?? "");
+    const at = (re: RegExp) => order.findIndex((t) => re.test(t));
+    // a1-pricey sorts first by name but costs the most
+    expect(at(/^n1-cpu-medium/)).toBeGreaterThan(-1);
+    expect(at(/^n1-cpu-medium/)).toBeLessThan(at(/^a1-pricey/));
+  });
 
   it("quotes another machine in the region and allows the change", async () => {
     const onSave = jest.fn(async () => {});
     render(
       <VmMachineTypeModal
         vm={vm}
-        catalog={catalog}
+        catalog={pricierCatalog}
         saving={false}
         onCancel={jest.fn()}
         onSave={onSave}
@@ -362,12 +413,25 @@ describe("the machine change dialog for Hyperstack", () => {
       name: "Change machine type",
     });
     expect(change).toBeDisabled(); // nothing changed yet
+    // a CPU VM lists CPU machines first; GPU machines are one click away
+    fireEvent.mouseDown(within(dialog).getByRole("combobox"));
+    expect(screen.queryByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/)).toBeNull();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "GPU" }));
     // only CANADA-1 machines in stock are offered
     fireEvent.mouseDown(within(dialog).getByRole("combobox"));
     expect(
       await screen.findByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/),
     ).toBeInTheDocument();
     expect(screen.queryByTitle(/^n1-cpu-large/)).toBeNull();
+    // always cheapest first; there is no other ordering to choose
+    expect(within(dialog).queryByText("Sort by price")).toBeNull();
+    const order = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    ).map((el) => el.getAttribute("title") ?? el.textContent);
+    const at = (re: RegExp) => order.findIndex((t) => re.test(t ?? ""));
+    expect(at(/^n3-A100x1/)).toBeGreaterThan(-1);
+    expect(at(/^a1-pricey/)).toBe(-1); // a CPU machine
+
     fireEvent.click(screen.getByTitle(/^n3-A100x1 · 1× A100-80G-PCIe/));
     await waitFor(() => expect(change).toBeEnabled());
     expect(
@@ -378,5 +442,145 @@ describe("the machine change dialog for Hyperstack", () => {
     ).toBeInTheDocument();
     fireEvent.click(change);
     expect(onSave).toHaveBeenCalledWith("n3-A100x1");
+  });
+});
+
+describe("the Hyperstack machine picker", () => {
+  it("groups GPU and CPU-only machines, cheapest first, with their specs", async () => {
+    render(
+      <HyperstackCapacityPicker
+        catalog={hostCatalog}
+        selection={selection() as any}
+        onSelect={jest.fn()}
+      />,
+    );
+    fireEvent.mouseDown(
+      screen.getByRole("combobox", { name: "Hyperstack machine" }),
+    );
+    expect(await screen.findByText("GPU machines")).toBeInTheDocument();
+    expect(screen.getByText("CPU-only machines")).toBeInTheDocument();
+    // a machine's specs are on their own line, its price beside it
+    expect(
+      screen.getByText(
+        "1× A100-80G-PCIe · 28 vCPU · 120 GB RAM · 100 GB boot disk · 25+ in stock",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("$1.76/hour").length).toBeGreaterThan(0);
+  });
+});
+
+describe("the machine change dialog while running", () => {
+  it("says to stop the VM first and allows no change", () => {
+    render(
+      <VmMachineTypeModal
+        vm={
+          {
+            id: "vm-id",
+            name: "hs",
+            provider: "hyperstack",
+            region: "CANADA-1",
+            machine_type: "n1-cpu-medium",
+            operating_system: "linux",
+            architecture: "x86_64",
+            gpu_count: 0,
+            desired_pricing_model: "on_demand",
+            boot_disk_gb: 100,
+            state: "ready",
+            desired_state: "running",
+          } as any
+        }
+        catalog={catalog}
+        saving={false}
+        onCancel={jest.fn()}
+        onSave={jest.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(
+      within(dialog).getByText("Stop hs first to change its machine type."),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Change machine type" }),
+    ).toBeDisabled();
+  });
+});
+
+describe("ways out of no capacity", () => {
+  const stopped = (machine_type: string, gpu_type: string | null) =>
+    ({
+      provider: "hyperstack",
+      region: "CANADA-1",
+      machine_type,
+      gpu_type,
+      operating_system: "linux",
+      architecture: "x86_64",
+      desired_pricing_model: "on_demand",
+    }) as any;
+
+  it("offers the region's other machines in stock, the same GPU first", () => {
+    const pricier: any = {
+      ...catalog,
+      provider_catalogs: {
+        hyperstack: {
+          ...hostCatalog,
+          entries: hostCatalog.entries.map((e: any) =>
+            e.kind === "machines"
+              ? {
+                  ...e,
+                  payload: [
+                    ...e.payload,
+                    machine({
+                      name: "n3-A100x1-bigroot",
+                      region: "CANADA-1",
+                      gpu_type: "A100-80G-PCIe",
+                      gpu_count: 1,
+                      customer_usd_per_hour: 1.8,
+                    }),
+                  ],
+                }
+              : e,
+          ),
+        },
+      },
+    };
+    // never the VM's own machine, nor one out of stock (n3-A100x2), nor
+    // another region's (n1-cpu-large); the same GPU before a cheaper CPU one
+    expect(
+      capacityAlternatives(stopped("n3-A100x1", "A100-80G-PCIe"), pricier).map(
+        (o) => o.value,
+      ),
+    ).toEqual(["n3-A100x1-bigroot", "n1-cpu-medium"]);
+  });
+
+  it("for a GPU VM, offers other GPUs before cheaper CPU machines, and says which have no GPU", () => {
+    const l40 = { ...stopped("n3-L40x1", "L40"), name: "hs2" };
+    // no L40 in stock: the A100 first although the CPU machine is cheaper
+    expect(capacityAlternatives(l40, catalog).map((o) => o.value)).toEqual([
+      "n3-A100x1",
+      "n1-cpu-medium",
+    ]);
+    const onSwitch = jest.fn();
+    render(
+      <CapacityAlternatives vm={l40} catalog={catalog} onSwitch={onSwitch} />,
+    );
+    const buttons = screen.getAllByRole("button");
+    expect(buttons[0]).not.toHaveTextContent("no GPU");
+    expect(buttons[1]).toHaveTextContent(
+      /n1-cpu-medium \(no GPU, .*\) and start/,
+    );
+    fireEvent.click(buttons[1]);
+    expect(onSwitch).toHaveBeenCalledWith(l40, "n1-cpu-medium");
+  });
+
+  it("(control) a CPU VM's alternatives are just the cheapest, unlabeled", () => {
+    const cpu = stopped("n1-cpu-large", null);
+    expect(capacityAlternatives(cpu, catalog).map((o) => o.value)).toEqual([
+      "n1-cpu-medium",
+      "n3-A100x1",
+    ]);
+    render(
+      <CapacityAlternatives vm={cpu} catalog={catalog} onSwitch={jest.fn()} />,
+    );
+    expect(screen.queryByText(/no GPU/)).toBeNull();
   });
 });

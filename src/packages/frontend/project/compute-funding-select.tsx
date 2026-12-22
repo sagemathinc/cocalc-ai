@@ -34,6 +34,9 @@ export default function ComputeFundingSelect({
   id,
   disabled,
   defaultToCourseFunding = false,
+  modes,
+  mode,
+  onModeChange,
   api = webapp_client.conat_client.hub.computeFunding,
 }: {
   id?: string;
@@ -44,6 +47,16 @@ export default function ComputeFundingSelect({
   onSourceLoaded?: (source?: CourseFundingSourceSummary) => void;
   disabled?: boolean;
   defaultToCourseFunding?: boolean;
+  /** One picker for everything: the account's own funding modes (e.g.
+   * "Site-funded") replace the single "Use my own funding" choice. */
+  modes?: {
+    value: string;
+    label: string;
+    allowed?: boolean;
+    reason?: string;
+  }[];
+  mode?: string;
+  onModeChange?: (mode: string) => void;
   api?: Pick<ComputeFundingApi, "listSources">;
 }) {
   const [data, setData] = useState<CourseFundingSources>();
@@ -132,13 +145,26 @@ export default function ComputeFundingSelect({
     <div>
       <Select
         id={id}
-        aria-label="Course funding"
+        aria-label={modes ? "Funding" : "Course funding"}
         style={{ width: "100%" }}
         loading={!data && !error}
         disabled={disabled}
-        value={value ? `${value.pool_id}:${value.grant_id}` : "personal"}
+        value={
+          value
+            ? `${value.pool_id}:${value.grant_id}`
+            : modes
+              ? `mode:${mode}`
+              : "personal"
+        }
         options={[
-          { value: "personal", label: "Use my own funding" },
+          ...(modes
+            ? modes.map((entry) => ({
+                value: `mode:${entry.value}`,
+                label: entry.label,
+                disabled: entry.allowed === false,
+                title: entry.reason,
+              }))
+            : [{ value: "personal", label: "Use my own funding" }]),
           ...(data?.sources ?? []).map((source) => ({
             value: `${source.pool_id}:${source.grant_id}`,
             label: `${source.label} (${source.available_usd === undefined ? "Unknown" : moneyToCurrency(source.available_usd)} available to start)`,
@@ -146,6 +172,12 @@ export default function ComputeFundingSelect({
           })),
         ]}
         onChange={(key) => {
+          if (key.startsWith("mode:")) {
+            automaticSelectionHandled.current = true;
+            onChange?.(undefined);
+            onModeChange?.(key.slice("mode:".length));
+            return;
+          }
           if (key === "personal") {
             automaticSelectionHandled.current = true;
             onChange?.(undefined);

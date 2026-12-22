@@ -1,4 +1,6 @@
 import { webapp_client } from "@cocalc/frontend/webapp-client";
+import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import { uuid } from "@cocalc/util/misc";
 
 export interface RemoteKernelSetup {
   name: string;
@@ -51,18 +53,111 @@ export function remoteKernelSetupArgs(config: RemoteKernelSetup): string[] {
   return args;
 }
 
+export interface RemoteKernelProgressEvent {
+  step: string;
+  message: string;
+  at: number;
+}
+
+/** The progress lines reflect appended so far (malformed lines skipped). */
+export function parseRemoteKernelProgress(
+  text: string,
+): RemoteKernelProgressEvent[] {
+  const events: RemoteKernelProgressEvent[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (typeof event?.step === "string" && typeof event?.message === "string")
+        events.push(event);
+    } catch {
+      // a line still being written
+    }
+  }
+  return events;
+}
+
+const progressSupport = new Map<string, Promise<boolean>>();
+
+/** Whether this project's reflect can report setup steps. */
+function reflectReportsProgress(project_id: string): Promise<boolean> {
+  let known = progressSupport.get(project_id);
+  if (!known) {
+    known = webapp_client.project_client
+      .exec({
+        project_id,
+        command: "reflect",
+        args: ["jupyter", "target", "add", "--help"],
+        bash: false,
+        timeout: 15,
+        err_on_exit: false,
+      })
+      .then((result) => `${result.stdout}`.includes("--progress-file"))
+      .catch(() => false);
+    progressSupport.set(project_id, known);
+  }
+  return known;
+}
+
 export async function setupRemoteKernel(
   project_id: string,
   config: RemoteKernelSetup,
+  onProgress?: (events: RemoteKernelProgressEvent[]) => void,
 ): Promise<string> {
-  const result = await webapp_client.project_client.exec({
-    project_id,
-    command: "reflect",
-    args: remoteKernelSetupArgs(config),
-    bash: false,
-    timeout: 600,
-    err_on_exit: false,
-  });
+  const args = remoteKernelSetupArgs(config);
+  // Step-by-step progress where reflect can report it: it appends one JSON
+  // line per step to a file, read here while the setup runs.
+  const progressFile =
+    onProgress && (await reflectReportsProgress(project_id))
+      ? `/tmp/cocalc-remote-kernel-${uuid()}.jsonl`
+      : undefined;
+  if (progressFile) args.push("--progress-file", progressFile);
+  let done = false;
+  const poll = async () => {
+    while (!done && progressFile) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (done) break;
+      try {
+        const read = await webapp_client.project_client.exec({
+          project_id,
+          command: "cat",
+          args: [progressFile],
+          bash: false,
+          timeout: 10,
+          err_on_exit: false,
+        });
+        if (!done) onProgress?.(parseRemoteKernelProgress(`${read.stdout}`));
+      } catch {
+        // progress is best effort
+      }
+    }
+  };
+  void poll();
+  let result;
+  try {
+    result = await webapp_client.project_client.exec({
+      project_id,
+      command: "reflect",
+      args,
+      bash: false,
+      timeout: 600,
+      err_on_exit: false,
+    });
+  } finally {
+    done = true;
+    if (progressFile) {
+      void webapp_client.project_client
+        .exec({
+          project_id,
+          command: "rm",
+          args: ["-f", progressFile],
+          bash: false,
+          timeout: 10,
+          err_on_exit: false,
+        })
+        .catch(() => undefined);
+    }
+  }
   checkRemoteKernelResult(result, config.host);
   const data = JSON.parse(result.stdout);
   if (data.kernel !== `reflect-${config.name}`)
@@ -249,4 +344,52 @@ export async function removeRemoteKernelTarget(
 ): Promise<void> {
   if (!/^[a-zA-Z0-9_-]{1,100}$/.test(name)) throw Error("Invalid target name");
   await manage(project_id, ["target", "remove", name, "--stop"]);
+}
+
+/** Managed VMs this project can SSH to (its own and shared ones). */
+export async function listKernelVms(project_id: string): Promise<ComputeVm[]> {
+  const rows = await webapp_client.conat_client.hub.compute.listProjectVms({
+    project_id,
+  });
+  return (rows ?? []).filter(
+    (vm) => !vm.deleted_at && vm.state !== "deleted" && vm.state !== "deleting",
+  );
+}
+
+/** Start a managed VM, keeping its saved auto-stop. */
+export async function startKernelVm(vm: ComputeVm): Promise<void> {
+  await webapp_client.conat_client.hub.compute.startVm({
+    id_or_name: vm.id,
+    idempotency_key: uuid(),
+    browser_id: webapp_client.browser_id,
+  });
+}
+
+/** Whether the project reaches a managed VM over SSH right now (a VM that
+ * just came up may not answer yet, and the project's SSH entry for it is
+ * updated shortly after it is up). */
+export async function vmAnswersSsh(
+  project_id: string,
+  alias: string,
+): Promise<boolean> {
+  if (!alias || alias.startsWith("-") || /[\s\x00-\x1f]/.test(alias))
+    return false;
+  try {
+    const result = await webapp_client.project_client.exec({
+      project_id,
+      command: "ssh",
+      args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "true"],
+      bash: false,
+      timeout: 30,
+      err_on_exit: false,
+    });
+    return result.exit_code === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** The SSH alias the project's managed config gives a VM. */
+export function kernelVmAlias(vm: Pick<ComputeVm, "ssh_alias" | "name">) {
+  return vm.ssh_alias || vm.name;
 }

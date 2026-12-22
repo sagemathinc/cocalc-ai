@@ -3633,6 +3633,45 @@ export class JupyterActions extends JupyterActions0 {
 
   private runQueue: any[] = [];
   private runningNow = false;
+  private runGate?: (kernel: string) => Promise<boolean>;
+  private runErrorExplained?: (kernel: string) => Promise<boolean>;
+
+  /**
+   * Something that must be ready before cells run on a kernel, e.g. the VM
+   * of a remote kernel, which may have to be started first: runs wait for
+   * the gate, which resolves true to run them or false to drop them (and
+   * the runs queued behind them). If given, errorExplained says whether a
+   * failed run is already explained to the user (e.g. "the VM stopped"), so
+   * no generic error is shown for it. Returns a function that removes them.
+   */
+  /**
+   * Halt the kernel but keep the runs queued behind a run gate (halt drops
+   * queued runs): for a kernel whose connection is known to be dead, e.g.
+   * its remote VM was restarted, before the held runs go ahead on a fresh
+   * kernel.
+   */
+  resetKernelKeepingRuns = async (): Promise<void> => {
+    const queued = this.getMutableRunQueue().slice();
+    await this.halt();
+    if (this.isClosed() || queued.length === 0) return;
+    // runs queued meanwhile go after the ones that were waiting
+    this.getMutableRunQueue().unshift(...queued);
+    this.addPendingCells(queued.flatMap(([ids]) => ids));
+    this.runDebug("runQueue.kept_across_reset", { queuedRuns: queued.length });
+  };
+
+  setRunGate = (
+    gate: (kernel: string) => Promise<boolean>,
+    errorExplained?: (kernel: string) => Promise<boolean>,
+  ): (() => void) => {
+    this.runGate = gate;
+    this.runErrorExplained = errorExplained;
+    return () => {
+      if (this.runGate !== gate) return;
+      this.runGate = undefined;
+      this.runErrorExplained = undefined;
+    };
+  };
 
   private outputMessageCount = (output: any): number => {
     if (output == null) {
@@ -3829,6 +3868,27 @@ export class JupyterActions extends JupyterActions0 {
 
       // ensures cells run in order:
       cells.sort(field_cmp("pos"));
+
+      if (this.runGate != null) {
+        const gate = this.runGate;
+        this.runDebug("runCells.gate.wait", { runId, kernel });
+        let proceed = false;
+        try {
+          proceed = await gate(kernel);
+        } catch (err) {
+          console.warn("jupyter run gate", err);
+          proceed = true;
+        }
+        this.runDebug("runCells.gate.done", { runId, proceed });
+        if (this.isClosed()) return;
+        if (!proceed) {
+          runAbortReason = "run_gate_declined";
+          this.clearRunQueue();
+          return;
+        }
+        // the wait may have reset the cells' run state (e.g. a kernel halt)
+        this.addPendingCells(cells.map(({ id }) => id));
+      }
 
       const limit = opts.limit ?? this.getMessageLimit();
       client = await this.getJupyterClient();
@@ -4095,7 +4155,17 @@ export class JupyterActions extends JupyterActions0 {
         // very strange err that wasn't just caused by the socket closing:
         console.warn("runCells", err);
         this.clearRunQueue();
-        this.set_error(err);
+        const explained = this.runErrorExplained;
+        const kernel = `${this.store?.get("kernel") ?? ""}`;
+        if (explained == null) {
+          this.set_error(err);
+        } else {
+          void explained(kernel)
+            .catch(() => false)
+            .then((yes) => {
+              if (!yes && !this.isClosed()) this.set_error(err);
+            });
+        }
       }
     } finally {
       if (runError == null) {

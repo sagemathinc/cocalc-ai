@@ -108,6 +108,7 @@ export async function syncManagedVmProjectSshConfig(opts: {
   vm_name: string;
   hostname: string;
   enabled: boolean;
+  stopped?: boolean;
 }): Promise<{ alias: string; changed: boolean }> {
   const { client, api } = await managedVmProjectClient(opts);
   try {
@@ -116,6 +117,7 @@ export async function syncManagedVmProjectSshConfig(opts: {
       vm_name: opts.vm_name,
       hostname: opts.hostname,
       enabled: opts.enabled,
+      ...(opts.stopped ? { stopped: true } : {}),
     });
   } finally {
     client.close();

@@ -109,6 +109,8 @@ jest.mock("./provider", () => ({
   },
   inspectProviderComputeVolume: async () => ({ users: [], size_gb: 50 }),
   ensureProviderComputeSshAccess: async () => undefined,
+  stopProviderComputeVm: async () => undefined,
+  releaseProviderComputePublicAddress: async () => undefined,
   attachProviderComputeHomeVolume: async () => {
     calls.push("attach");
     return "/dev/disk/by-id/virtio-abc";
@@ -207,6 +209,42 @@ beforeEach(() => {
     status: "running",
     instance: { instance_id: "i-1", public_ip: "1.2.3.4", metadata: {} },
   };
+});
+
+describe("stopping a VM", () => {
+  it("points the projects' SSH config away from the released address", async () => {
+    mockGrants = [
+      {
+        vm_id: "11111111-1111-4111-8111-111111111111",
+        project_id: "44444444-4444-4444-8444-444444444444",
+        ssh_public_key: "ssh-ed25519 AAAAproject",
+        state: "ready",
+        revoked_at: null,
+        metadata: {},
+      },
+    ];
+    vmRow = vm({
+      state: "stopping",
+      desired_state: "stopped",
+      public_ip: "1.2.3.4",
+      public_hostname: "vmd-x.example.test",
+    });
+    observed = { status: "missing" };
+    await handleComputeWork({
+      id: "w",
+      resource_kind: "vm",
+      resource_id: vmRow.id,
+      action: "stop",
+      idempotency_key: "stop-1",
+    } as any).catch(() => undefined); // billing is not set up here
+    expect(sshConfigSyncs).toContainEqual(
+      expect.objectContaining({
+        hostname: "vmd-x.example.test",
+        stopped: true,
+        enabled: true,
+      }),
+    );
+  });
 });
 
 describe("instance generations", () => {

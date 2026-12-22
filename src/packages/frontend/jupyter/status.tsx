@@ -43,6 +43,7 @@ import ProgressEstimate from "../components/progress-estimate";
 import { labels } from "../i18n";
 import { JupyterActions } from "./browser-actions";
 import Logo from "./logo";
+import RemoteKernelVm from "./remote-kernel-vm";
 import { StudioControls } from "./studio/studio-controls";
 import type { StudioLayout } from "./studio/types";
 import { KernelSelector } from "./select-kernel";
@@ -306,6 +307,15 @@ export function Kernel({
       setDefaultKernelOnSelect(false);
     }
   }, [kernelDrawerOpen]);
+  // The chooser is a "Select a kernel" dialog while the notebook has no
+  // kernel, else a drawer. Keep whichever is open until it closes: switching
+  // would remount the chooser and lose what is going on in it (e.g. a remote
+  // kernel being set up) when the kernel gets set meanwhile.
+  const [chooserIsDialog, setChooserIsDialog] =
+    React.useState<boolean>(kernel_undecided);
+  useEffect(() => {
+    if (!kernelDrawerOpen) setChooserIsDialog(kernel_undecided);
+  }, [kernel_undecided, kernelDrawerOpen]);
 
   // render functions start there
 
@@ -742,7 +752,8 @@ export function Kernel({
     const language = capitalize(kernel_info?.get("language", "Unknown"));
     const langTxt = `${language}${description ? ` (${description})` : ""}`;
     const langURL = kernel_info?.getIn(["metadata", "cocalc", "url"]) as
-      string | undefined;
+      | string
+      | undefined;
     const lang = (
       <>
         Language: {langURL != null ? <A href={langURL}>{langTxt}</A> : langTxt}
@@ -1054,6 +1065,18 @@ export function Kernel({
     >
       {render_name()}
       {render_backend_state_icon()}
+      {!compact && (
+        <RemoteKernelVm
+          project_id={project_id}
+          kernel={kernel}
+          actions={actions}
+          runRequested={
+            backend_state === "spawning" ||
+            backend_state === "starting" ||
+            kernel_state === "busy"
+          }
+        />
+      )}
     </div>
   );
 
@@ -1227,7 +1250,7 @@ export function Kernel({
           )}
         </div>
       )}
-      {kernel_undecided ? (
+      {chooserIsDialog ? (
         <Modal
           open={kernelDrawerOpen}
           onCancel={closeKernelDrawer}

@@ -1,6 +1,8 @@
 import { Button } from "antd";
+import { ClockCircleOutlined } from "@ant-design/icons";
 import { RelativeTimeText } from "@cocalc/frontend/components/time-ago";
 
+/** A compact "Auto Shutdown in 5 hours" link that opens the timer dialog. */
 export default function VmShutdownButton({
   name,
   stopAt,
@@ -12,19 +14,20 @@ export default function VmShutdownButton({
 }) {
   return (
     <Button
+      type="link"
+      size="small"
       aria-label={`Auto Shutdown: change shutdown timer for ${name}`}
       onClick={onClick}
+      icon={<ClockCircleOutlined aria-hidden />}
       style={{
-        display: "block",
-        width: "100%",
         height: "auto",
-        padding: "6px 8px",
+        padding: 0,
         textAlign: "left",
         whiteSpace: "normal",
       }}
     >
-      <span style={{ display: "block", fontWeight: 600 }}>Auto Shutdown</span>
-      <span style={{ display: "block" }}>
+      <span>
+        <span>Auto Shutdown</span>{" "}
         <RelativeTimeText date={new Date(stopAt)} live />
       </span>
     </Button>

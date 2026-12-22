@@ -46,6 +46,30 @@ describe("managed VM SSH config", () => {
     expect(result.content).toContain("  HostName 62.169.158.57");
   });
 
+  it("makes ssh to a stopped VM report the stop, not use its old address", () => {
+    const stopped = updateManagedVmSshConfig({
+      content: "",
+      vm_id: vmId,
+      vm_name: "build",
+      hostname: "vm-0123.example.com",
+      enabled: true,
+      stopped: true,
+    });
+    expect(stopped.content).toContain(
+      "  ProxyCommand sh -c 'echo \"cocalc: this VM is not running (stopped, or still starting); start it in CoCalc and wait until it is running, then try again.\" >&2; exit 255'",
+    );
+    // started again: the address, no ProxyCommand
+    const started = updateManagedVmSshConfig({
+      content: stopped.content,
+      vm_id: vmId,
+      vm_name: "build",
+      hostname: "62.169.158.57",
+      enabled: true,
+    });
+    expect(started.content).not.toContain("ProxyCommand");
+    expect(started.content).toContain("  HostName 62.169.158.57");
+  });
+
   it("updates one managed block idempotently and preserves other blocks", () => {
     const first = updateManagedVmSshConfig({
       content: "Host personal\n  HostName personal.example.com\n",
