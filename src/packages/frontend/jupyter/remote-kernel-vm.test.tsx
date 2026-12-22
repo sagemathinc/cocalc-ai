@@ -4,11 +4,21 @@
  */
 
 import "@testing-library/jest-dom";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render as renderBare,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { Map as iMap } from "immutable";
+import { isInsideKeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
+import { FrameContext } from "@cocalc/frontend/frame-editors/frame-tree/frame-context";
 import userEvent from "@testing-library/user-event";
 import RemoteKernelVm, { vmForRemoteKernel } from "./remote-kernel-vm";
 import {
   listKernelVms,
+  listKernelVmAliases,
   listRemoteKernelTargets,
   startKernelVm,
   checkVmSsh,
@@ -17,11 +27,13 @@ import {
 jest.mock("./remote-kernel-service", () => ({
   ...jest.requireActual("./remote-kernel-service"),
   listKernelVms: jest.fn(),
+  listKernelVmAliases: jest.fn(),
   listRemoteKernelTargets: jest.fn(),
   startKernelVm: jest.fn(),
   checkVmSsh: jest.fn(),
 }));
 const mockOpenHostsPage = jest.fn();
+const mockExtend = jest.fn(async () => undefined);
 const mockStopVm = jest.fn(async () => undefined);
 jest.mock("@cocalc/frontend/hosts/navigation", () => ({
   openHostsPage: (...args) => mockOpenHostsPage(...args),
@@ -34,6 +46,7 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
       hub: {
         compute: {
           stopVm: (...a) => mockStopVm(...a),
+          extendVmAutoStop: (...a) => mockExtend(...a),
         },
       },
     },
@@ -65,6 +78,74 @@ const vm = (state: string) =>
     desired_state: state === "ready" ? "running" : "stopped",
   }) as any;
 const targets = [{ name: "hs2", host: "hs2" }];
+// the project's SSH config: which VM (short id) the alias is
+const aliases = new Map<string, string | null>([["hs2", "vm1"]]);
+
+/** in the frame of a notebook that is shown */
+const mockFrameFocus = jest.fn();
+function Frame({ children, isVisible = true }: any) {
+  return (
+    <FrameContext.Provider
+      value={
+        {
+          id: "frame",
+          actions: { focus: mockFrameFocus },
+          desc: iMap(),
+          isVisible,
+          isFocused: true,
+        } as any
+      }
+    >
+      {children}
+    </FrameContext.Provider>
+  );
+}
+/** Back to real timers, without leaving React's scheduler waiting for work it
+ * queued on a fake one. */
+async function realTimers() {
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(1_000);
+  });
+  jest.useRealTimers();
+}
+const render = (ui) => renderBare(ui, { wrapper: Frame });
+
+/** The project's side of a notebook's kernel: it issues identities, and one
+ * kernel is replaced by the next. */
+function projectKernel(name = "reflect-hs2") {
+  let count = 1;
+  const project = {
+    name,
+    identity: "kernel-1",
+    live: true,
+    halted: [] as string[],
+    /** restarted, or another one chosen, e.g. in another browser */
+    replace(name = "reflect-hs2") {
+      Object.assign(project, {
+        name,
+        live: true,
+        identity: `kernel-${++count}`,
+      });
+    },
+    getLiveKernelIdentity: jest.fn(async () =>
+      project.live ? project.identity : undefined,
+    ),
+    endKernelIf: jest.fn(
+      async ({ identity, kernel }): Promise<boolean | undefined> => {
+        if (
+          !project.live ||
+          identity !== project.identity ||
+          kernel !== project.name
+        )
+          return false;
+        project.live = false;
+        project.halted.push(identity);
+        return true;
+      },
+    ),
+  };
+  return project;
+}
 
 beforeAll(() => {
   const getComputedStyle = window.getComputedStyle;
@@ -73,25 +154,92 @@ beforeAll(() => {
 beforeEach(() => {
   jest.clearAllMocks();
   (listRemoteKernelTargets as jest.Mock).mockResolvedValue(targets);
+  (listKernelVmAliases as jest.Mock).mockResolvedValue(aliases);
   (checkVmSsh as jest.Mock).mockResolvedValue("ok");
 });
 
-it("finds the VM behind a remote kernel by its managed SSH alias", () => {
-  expect(vmForRemoteKernel("reflect-hs2", targets, [vm("ready")])?.id).toBe(
-    "vm-1",
-  );
-  // (controls) a local kernel, an unknown target, a non-VM host
-  expect(vmForRemoteKernel("python3", targets, [vm("ready")])).toBeUndefined();
-  expect(
-    vmForRemoteKernel("reflect-other", targets, [vm("ready")]),
-  ).toBeUndefined();
-  expect(
-    vmForRemoteKernel(
-      "reflect-hs2",
-      [{ name: "hs2", host: "user@example.com" }],
-      [vm("ready")],
-    ),
-  ).toBeUndefined();
+describe("the VM behind a remote kernel", () => {
+  const find = (
+    vms,
+    { kernel = "reflect-hs2", hosts = targets, known = aliases } = {},
+  ) => vmForRemoteKernel(kernel, hosts, vms, known);
+
+  it("is the one its alias reaches in the project's SSH config", () => {
+    expect(find([vm("ready")]).vm?.id).toBe("vm-1");
+    // (controls) a local kernel, an unknown target, a non-VM host
+    expect(find([vm("ready")], { kernel: "python3" })).toEqual({});
+    expect(find([vm("ready")], { kernel: "reflect-other" })).toEqual({});
+    expect(
+      find([vm("ready")], {
+        hosts: [{ name: "hs2", host: "user@example.com" }],
+      }),
+    ).toEqual({});
+  });
+
+  it("is not guessed when two owners' VMs share the name, whatever the state of their grants", () => {
+    const mine = { ...vm("stopped"), project_access_state: "ready" };
+    for (const project_access_state of ["ready", "pending", "degraded"]) {
+      const theirs = {
+        ...vm("ready"),
+        id: "vm-2",
+        owner_account_id: "someone-else",
+        project_access_state,
+      };
+      for (const vms of [
+        [mine, theirs],
+        [theirs, mine],
+      ]) {
+        const found = find(vms);
+        expect(found.vm).toBeUndefined();
+        expect(found.problem).toContain("Two VMs named hs2");
+      }
+    }
+  });
+
+  it("is not the listed VM of that name if the project's SSH config says otherwise, or nothing", () => {
+    for (const [known, problem] of [
+      [new Map([["hs2", "vm2"]]), "another VM of the same name"],
+      [new Map([["hs2", null]]), "more than once"],
+      [new Map(), "no entry for hs2"],
+    ] as const) {
+      const found = find([vm("ready")], { known: known as any });
+      expect(found.vm).toBeUndefined();
+      expect(found.problem).toContain(problem);
+    }
+  });
+
+  it("is known, but not usable, while its access is degraded", () => {
+    const found = find([{ ...vm("ready"), project_access_state: "degraded" }]);
+    expect(found.vm?.id).toBe("vm-1");
+    expect(found.problem).toContain("isn't working");
+  });
+});
+
+it("offers no controls, and says why, when it can't tell which VM the kernel runs on", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    vm("stopped"),
+    {
+      ...vm("ready"),
+      id: "vm-2",
+      owner_account_id: "someone-else",
+      project_access_state: "degraded",
+    },
+  ]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  expect(await screen.findByText(/Two VMs named hs2/)).toBeInTheDocument();
+  expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
+    "VM details",
+  ]);
+});
+
+it("offers no controls for a VM whose access is degraded", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    { ...vm("stopped"), project_access_state: "degraded" },
+  ]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await screen.findByText("VM stopped");
+  expect(screen.getByText(/isn't working/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Start VM" })).toBeNull();
 });
 
 it("shows a stopped VM and starts it from the notebook", async () => {
@@ -135,7 +283,7 @@ async function renderThenRun(props: {
   return view;
 }
 
-function kernelActions(order: string[] = []) {
+function kernelActions(order: string[] = [], project = projectKernel()) {
   return {
     halt: jest.fn(async () => {
       order.push("halt");
@@ -144,10 +292,13 @@ function kernelActions(order: string[] = []) {
       order.push("select");
     }),
     set_kernel_error: jest.fn(),
+    project,
+    getLiveKernelIdentity: project.getLiveKernelIdentity,
+    endKernelIf: project.endKernelIf,
   };
 }
 
-it("halts the kernel before stopping its VM, without opening the kernel drawer", async () => {
+it("halts the kernel before stopping its VM", async () => {
   const user = userEvent.setup();
   (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
   const order: string[] = [];
@@ -155,17 +306,13 @@ it("halts the kernel before stopping its VM, without opening the kernel drawer",
     order.push("stop");
   });
   const actions = kernelActions(order);
-  const openDrawer = jest.fn();
   render(
-    <div onClick={openDrawer}>
-      <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
-    </div>,
+    <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
   );
   await user.click(await screen.findByRole("button", { name: "Stop VM" }));
   const confirm = await screen.findAllByRole("button", { name: "Stop VM" });
   await user.click(confirm[confirm.length - 1]);
   await waitFor(() => expect(order).toEqual(["halt", "stop"]));
-  expect(openDrawer).not.toHaveBeenCalled();
 });
 
 it("offers to start the VM or choose another kernel when a cell runs while it is stopped", async () => {
@@ -193,7 +340,9 @@ it("offers to start the VM or choose another kernel when a cell runs while it is
   await waitFor(() =>
     expect(actions.show_select_kernel).toHaveBeenCalledWith("user request"),
   );
-  expect(actions.halt).toHaveBeenCalled();
+  // the kernel that was started against the stopped VM is ended, by identity
+  await waitFor(() => expect(actions.project.halted).toEqual(["kernel-1"]));
+  expect(actions.halt).not.toHaveBeenCalled();
   expect(startKernelVm).not.toHaveBeenCalled();
 });
 
@@ -216,17 +365,13 @@ it("says why a start failed", async () => {
     },
   ]);
   const actions = kernelActions();
-  const openDrawer = jest.fn();
   render(
-    <div onClick={openDrawer}>
-      <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
-    </div>,
+    <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
   );
   await user.click(
     await screen.findByRole("button", { name: /No capacity for this machine/ }),
   );
   expect(await screen.findByText(/no capacity for gpu-1x/)).toBeInTheDocument();
-  expect(openDrawer).not.toHaveBeenCalled();
 });
 
 it("(control) shows no failure for a VM that was simply stopped", async () => {
@@ -251,13 +396,22 @@ it("resets the kernel when the VM comes up and offers the dialog again after the
       jest.advanceTimersByTime(1000);
     });
     rerender(<RemoteKernelVm {...props} />);
-    expect(actions.halt).toHaveBeenCalledTimes(1); // only the dialog's halt
+    // the dialog ended the kernel that could not start; then another run
+    // started one, which can't have reached the VM either
+    await waitFor(() => expect(actions.project.halted).toEqual(["kernel-1"]));
+    actions.project.replace();
+    await act(async () => {
+      jest.advanceTimersByTime(16_000);
+    });
     (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
     await act(async () => {
       jest.advanceTimersByTime(16_000);
     });
     expect(await screen.findByText("VM running")).toBeInTheDocument();
-    await waitFor(() => expect(actions.halt).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(actions.project.halted).toEqual(["kernel-1", "kernel-2"]),
+    );
+    expect(actions.halt).not.toHaveBeenCalled();
     expect(actions.set_kernel_error).toHaveBeenCalledWith("");
     // stopped again (elsewhere); a run asks again
     (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
@@ -270,7 +424,7 @@ it("resets the kernel when the VM comes up and offers the dialog again after the
       await screen.findByRole("dialog", { name: "hs2 is stopped" }),
     ).toBeInTheDocument();
   } finally {
-    jest.useRealTimers();
+    await realTimers();
   }
 });
 
@@ -281,7 +435,7 @@ it("(control) does not reset the kernel of a VM that was already running", async
     <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
   );
   await screen.findByText("VM running");
-  expect(actions.halt).not.toHaveBeenCalled();
+  expect(actions.project.halted).toEqual([]);
   expect(actions.set_kernel_error).not.toHaveBeenCalled();
 });
 
@@ -320,7 +474,9 @@ it("says to run the cell again once a starting VM is running", async () => {
       screen.queryByRole("dialog", { name: "hs2 is starting" }),
     ).toBeNull(),
   );
-  expect(actions.halt).toHaveBeenCalled();
+  // the kernel that was started against the stopped VM is ended, by identity
+  await waitFor(() => expect(actions.project.halted).toEqual(["kernel-1"]));
+  expect(actions.halt).not.toHaveBeenCalled();
   expect(startKernelVm).not.toHaveBeenCalled();
 });
 
@@ -371,7 +527,6 @@ describe("the run gate", () => {
     let explained: ((kernel: string) => Promise<boolean>) | undefined;
     const actions = {
       ...kernelActions(),
-      resetKernelKeepingRuns: jest.fn(async () => undefined),
       setRunGate: jest.fn((g, e) => {
         gate = g;
         explained = e;
@@ -424,13 +579,13 @@ describe("the run gate", () => {
         jest.advanceTimersByTime(6_000);
       });
       await waitFor(() => expect(result).toBe(true));
-      // the dead kernel was reset before the run went ahead, keeping the
-      // runs queued behind it
-      expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(1);
+      // the dead kernel was ended before the run went ahead; not by a halt,
+      // which drops the runs queued behind it
+      expect(actions.project.halted).toEqual(["kernel-1"]);
       expect(actions.halt).not.toHaveBeenCalled();
       expect(actions.set_kernel_error).toHaveBeenCalledWith("");
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
   });
 
@@ -487,7 +642,7 @@ describe("the run gate", () => {
       expect(dialog).toHaveTextContent("no capacity for gpu-1x right now");
       expect(result).toBeUndefined(); // still held
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
   });
 
@@ -533,10 +688,10 @@ describe("the run gate", () => {
       });
       await waitFor(() => expect(first).toBe(true));
       expect(second).toBe(true);
-      expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(1);
+      expect(actions.project.halted).toEqual(["kernel-1"]);
       expect(screen.queryByText(/connecting/)).toBeNull();
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
   });
 
@@ -552,12 +707,12 @@ describe("the run gate", () => {
         jest.advanceTimersByTime(16_000);
       });
       await screen.findByText(/VM stopping/);
-      await waitFor(() => expect(actions.halt).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(actions.project.halted).toEqual(["kernel-1"]));
       await waitFor(() =>
         expect(actions.set_kernel_error).toHaveBeenCalledWith(""),
       );
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
   });
 
@@ -628,7 +783,7 @@ describe("the run gate", () => {
       // one check, not four minutes of them
       expect(checkVmSsh).toHaveBeenCalledTimes(1);
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
   });
 
@@ -667,40 +822,99 @@ describe("the run gate", () => {
       // a later run is not held for a VM that is gone
       await expect(run()).resolves.toBe(true);
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
   });
 
-  it("does not reset a kernel that another browser started since the VM came up", async () => {
-    jest.useFakeTimers();
-    try {
-      for (const fresh of [true, false]) {
-        const { actions, run, view } = gated({
+  // Browser B saw the VM starting, then slept while browser A brought the
+  // kernel up again.
+  for (const replacement of ["reflect-hs2", "python3"]) {
+    it(`a delayed browser does not end the ${replacement} kernel that another browser runs since`, async () => {
+      jest.useFakeTimers();
+      try {
+        const { actions, run } = gated({
           ...vm("starting"),
           desired_state: "running",
         });
-        (actions as any).kernelStartedSince = jest.fn(() => fresh);
         await screen.findByText(/VM starting/);
+        await act(async () => {
+          jest.advanceTimersByTime(6_000); // sees kernel-1, which is dead
+        });
         const result = run();
-        const ready_at = "2026-01-02T03:04:05.000Z";
-        (listKernelVms as jest.Mock).mockResolvedValue([
-          { ...vm("ready"), ready_at },
-        ]);
+        actions.project.replace(replacement);
+        (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
         await act(async () => {
           jest.advanceTimersByTime(6_000);
         });
         await expect(result).resolves.toBe(true);
-        expect((actions as any).kernelStartedSince).toHaveBeenCalledWith(
-          Date.parse(ready_at),
-        );
-        expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(
-          fresh ? 0 : 1,
-        );
+        expect(actions.project.endKernelIf).toHaveBeenCalledWith({
+          identity: "kernel-1",
+          kernel: "reflect-hs2",
+        });
+        expect(actions.project.halted).toEqual([]);
+        expect(actions.project.live).toBe(true);
         expect(actions.halt).not.toHaveBeenCalled();
-        view.unmount();
+      } finally {
+        await realTimers();
       }
+    });
+  }
+
+  it("does not take a kernel started while its VM list was on its way for the old one", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions } = gated({
+        ...vm("starting"),
+        desired_state: "running",
+      });
+      await screen.findByText(/VM starting/);
+      // the VM is up by the time the look at the kernel is answered
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      actions.project.halted.length = 0;
+      actions.project.live = true;
+      actions.project.endKernelIf.mockClear();
+      const seen = actions.project.getLiveKernelIdentity;
+      seen.mockImplementationOnce(async () => {
+        actions.project.replace();
+        return actions.project.identity;
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await screen.findByText("VM running");
+      for (const [{ identity }] of actions.project.endKernelIf.mock.calls) {
+        expect(identity).not.toBe("kernel-2");
+      }
+      expect(actions.project.live).toBe(true);
     } finally {
-      jest.useRealTimers();
+      await realTimers();
+    }
+  });
+
+  it("a project that can't end just that kernel is not told to halt whatever runs: the code is not run, and the user told", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions, run } = gated({
+        ...vm("starting"),
+        desired_state: "running",
+      });
+      actions.project.endKernelIf.mockResolvedValue(undefined);
+      await screen.findByText(/VM starting/);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      const result = run();
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await expect(result).resolves.toBe(false);
+      expect(actions.halt).not.toHaveBeenCalled();
+      expect(actions.set_kernel_error).toHaveBeenCalledWith(
+        expect.stringContaining("Restart the kernel"),
+      );
+    } finally {
+      await realTimers();
     }
   });
 
@@ -728,10 +942,159 @@ describe("the run gate", () => {
       expect(result).toBeUndefined();
       // (a plain halt would drop the queued runs)
       expect(actions.halt).not.toHaveBeenCalled();
-      expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(2);
     } finally {
-      jest.useRealTimers();
+      await realTimers();
     }
+  });
+
+  /** a held run on a VM that came up, and doesn't answer SSH */
+  async function unreachable() {
+    (checkVmSsh as jest.Mock).mockResolvedValue("unreachable");
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    const all = gated({ ...vm("starting"), desired_state: "running" });
+    await screen.findByText(/VM starting/);
+    const result: { run?: boolean } = {};
+    void all.run().then((run) => (result.run = run));
+    (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+    await act(async () => {
+      jest.advanceTimersByTime(6_000);
+    });
+    await screen.findByText(/connecting/);
+    // the clock jumps past the wait; the next check then finds it over
+    const wait = async (minutes: number) => {
+      jest.setSystemTime(Date.now() + minutes * 60_000);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(6_000);
+      });
+    };
+    await wait(3);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await wait(2);
+    await screen.findByRole("dialog", { name: "hs2 can't be reached yet" });
+    expect(result.run).toBeUndefined();
+    return { ...all, user, result, wait };
+  }
+
+  it("asks about a held run when the VM doesn't answer SSH in time, and runs it only once it does", async () => {
+    jest.useFakeTimers();
+    try {
+      const { user, result, wait } = await unreachable();
+      await user.click(screen.getByRole("button", { name: "Keep waiting" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await wait(3);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await wait(2); // and asks again
+      await screen.findByRole("dialog", { name: "hs2 can't be reached yet" });
+      expect(result.run).toBeUndefined();
+      // it answers after all: no need to decide
+      (checkVmSsh as jest.Mock).mockResolvedValue("ok");
+      await wait(0);
+      await waitFor(() => expect(result.run).toBe(true));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    } finally {
+      await realTimers();
+    }
+  });
+
+  it("doesn't run it if the user says so", async () => {
+    jest.useFakeTimers();
+    try {
+      const { user, result, actions } = await unreachable();
+      await user.click(screen.getByRole("button", { name: "Don't run" }));
+      await waitFor(() => expect(result.run).toBe(false));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(actions.halt).not.toHaveBeenCalled();
+    } finally {
+      await realTimers();
+    }
+  });
+
+  it("always asks about a held run on a VM that is neither up nor starting, however it got there", async () => {
+    jest.useFakeTimers();
+    try {
+      const starting = { ...vm("starting"), desired_state: "running" };
+      const { run } = gated(starting);
+      await screen.findByText(/VM starting/);
+      let result: boolean | undefined;
+      void run().then((r) => (result = r));
+      await screen.findByText(/a run is waiting/);
+      for (const [row, name] of [
+        // stopped from elsewhere while it was starting, without an error
+        [vm("stopping"), "hs2 is stopping"],
+        [vm("stopped"), "hs2 is stopped"],
+        [starting, undefined],
+        [vm("failed"), "hs2 is not running"],
+        [starting, undefined],
+        [vm("stopped"), "hs2 is stopped"],
+      ] as const) {
+        (listKernelVms as jest.Mock).mockResolvedValue([row]);
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(6_000);
+        });
+        if (name) await screen.findByRole("dialog", { name });
+        else
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(result).toBeUndefined();
+      }
+    } finally {
+      await realTimers();
+    }
+  });
+
+  it("never shows an older answer about the VM after a newer one", async () => {
+    jest.useFakeTimers();
+    try {
+      gated({ ...vm("starting"), desired_state: "running" });
+      await screen.findByText(/VM starting/);
+      let answerOld!: (rows: any[]) => void;
+      (listKernelVms as jest.Mock)
+        .mockReturnValueOnce(new Promise((resolve) => (answerOld = resolve)))
+        .mockResolvedValue([
+          { ...vm("starting"), desired_state: "running", name: "newer" },
+        ]);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(11_000);
+      });
+      await screen.findByRole("group", { name: "VM newer: starting" });
+      // (no further look that would put it right)
+      (listKernelVms as jest.Mock).mockReturnValue(new Promise(() => {}));
+      await act(async () => {
+        answerOld([vm("stopped")]);
+        await jest.advanceTimersByTimeAsync(100);
+      });
+      expect(
+        screen.getByRole("group", { name: "VM newer: starting" }),
+      ).toBeInTheDocument();
+    } finally {
+      await realTimers();
+    }
+  });
+
+  it("waits with its question until the notebook is shown", async () => {
+    const { run, view } = gated(vm("stopped"));
+    await screen.findByText("VM stopped");
+    view.unmount();
+    let gate: any;
+    const actions = {
+      ...kernelActions(),
+      setRunGate: (g) => {
+        gate = g;
+        return () => {};
+      },
+    };
+    const ui = (isVisible: boolean) => (
+      <Frame isVisible={isVisible}>
+        <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
+      </Frame>
+    );
+    const hidden = renderBare(ui(false));
+    await screen.findByText("VM stopped");
+    void gate("reflect-hs2", new AbortController().signal);
+    await screen.findByText(/a run is waiting/);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    hidden.rerender(ui(true));
+    await screen.findByRole("dialog", { name: "hs2 is stopped" });
+    expect(run).toBeDefined();
   });
 
   it("neither delays runs nor hides errors of a remote kernel that is not on a VM", async () => {
@@ -775,6 +1138,9 @@ describe("the run gate", () => {
     (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
       { name: "other", host: "other" },
     ]);
+    (listKernelVmAliases as jest.Mock).mockResolvedValue(
+      new Map([["other", "vm2"]]),
+    );
     (listKernelVms as jest.Mock).mockResolvedValue([
       { ...vm("ready"), id: "vm-2", name: "other", ssh_alias: "other" },
     ]);
@@ -786,7 +1152,8 @@ describe("the run gate", () => {
       />,
     );
     await screen.findByText("VM running");
-    expect(actions.resetKernelKeepingRuns).not.toHaveBeenCalled();
+    await waitFor(() => expect(checkVmSsh).toHaveBeenCalled());
+    expect(actions.project.endKernelIf).not.toHaveBeenCalled();
     expect(actions.halt).not.toHaveBeenCalled();
   });
 
@@ -806,12 +1173,10 @@ describe("the run gate", () => {
 
 it("shows when a running VM stops by itself and keeps it running an hour longer", async () => {
   const user = userEvent.setup();
-  const mockStartVm = jest.fn(async () => undefined);
-  const { webapp_client } = jest.requireMock("@cocalc/frontend/webapp-client");
-  webapp_client.conat_client.hub.compute.startVm = mockStartVm;
   (listKernelVms as jest.Mock).mockResolvedValue([
     {
       ...vm("ready"),
+      stop_generation: 7,
       stop_at: new Date(Date.now() + 8 * 60_000).toISOString(),
     },
   ]);
@@ -820,14 +1185,41 @@ it("shows when a running VM stops by itself and keeps it running an hour longer"
   expect(screen.getByRole("group", { name: /VM hs2/ })).toHaveTextContent(
     "VM running · stops in 8 min",
   );
+  // (the name starts with the visible label)
   await user.click(
-    screen.getByRole("button", { name: "Keep hs2 running 1 hour longer" }),
+    screen.getByRole("button", {
+      name: "+1 h: keep hs2 running 1 hour longer",
+    }),
   );
+  // from the deadline it has when the server gets to it, for the start that
+  // is shown here; never a start
   await waitFor(() =>
-    expect(mockStartVm).toHaveBeenCalledWith(
-      expect.objectContaining({ id_or_name: "vm-1", stop_after_minutes: 68 }),
+    expect(mockExtend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id_or_name: "vm-1",
+        extend_minutes: 60,
+        stop_generation: 7,
+      }),
     ),
   );
+  expect(startKernelVm).not.toHaveBeenCalled();
+});
+
+it("says so when the VM stopped before it could be extended", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    {
+      ...vm("ready"),
+      stop_at: new Date(Date.now() + 8 * 60_000).toISOString(),
+    },
+  ]);
+  mockExtend.mockRejectedValueOnce(Error("hs2 is no longer running"));
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await user.click(await screen.findByRole("button", { name: /^\+1 h/ }));
+  await user.click(
+    await screen.findByRole("button", { name: /Could not extend/ }),
+  );
+  expect(await screen.findByText(/no longer running/)).toBeInTheDocument();
 });
 
 it("(control) shows no auto-stop for a stopped VM", async () => {
@@ -893,4 +1285,162 @@ it("says so when the VM could not be stopped", async () => {
     await screen.findByRole("button", { name: /Could not stop/ }),
   );
   expect(await screen.findByText(/the hub is busy/)).toBeInTheDocument();
+});
+
+it("does not pop up a dialog when the VM stops while a cell runs, only for a run started after that", async () => {
+  jest.useFakeTimers();
+  try {
+    (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+    const props = {
+      project_id: "p",
+      kernel: "reflect-hs2",
+      actions: kernelActions(),
+    };
+    const { rerender } = await renderThenRun(props); // a cell is running
+    for (const state of ["stopping", "stopped"]) {
+      (listKernelVms as jest.Mock).mockResolvedValue([vm(state)]);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(16_000);
+      });
+      await screen.findByText(`VM ${state}`);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    // the cut-off run ends; then the user runs something
+    rerender(<RemoteKernelVm {...props} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    rerender(<RemoteKernelVm {...props} runRequested />);
+    await screen.findByRole("dialog", { name: "hs2 is stopped" });
+  } finally {
+    await realTimers();
+  }
+});
+
+describe("the keyboard", () => {
+  // as the notebook's: "d d" deletes a cell
+  const shortcut = jest.fn();
+  beforeEach(() => window.addEventListener("keydown", shortcut));
+  afterEach(() => window.removeEventListener("keydown", shortcut));
+
+  async function withCell(state: string, runRequested = false) {
+    (listKernelVms as jest.Mock).mockResolvedValue([vm(state)]);
+    const props = {
+      project_id: "p",
+      kernel: "reflect-hs2",
+      actions: kernelActions(),
+    };
+    const ui = (runRequested: boolean) => (
+      <>
+        <div tabIndex={-1} data-testid="cell" />
+        <RemoteKernelVm {...props} runRequested={runRequested} />
+      </>
+    );
+    const view = render(ui(false));
+    await screen.findByText(/^VM (stopped|running)/);
+    const cell = screen.getByTestId("cell");
+    cell.focus();
+    if (runRequested) view.rerender(ui(true));
+    return { cell, ...props };
+  }
+
+  it("belongs to the dialog from when it opens until it is gone, then to the cell again", async () => {
+    const user = userEvent.setup();
+    const { cell } = await withCell("stopped", true);
+    // from the first moment, wherever the focus still is
+    expect(screen.getByText("hs2 is stopped")).toBeInTheDocument();
+    for (const target of [cell, document.body]) {
+      fireEvent.keyDown(target, { key: "d", which: 68 });
+    }
+    expect(shortcut).not.toHaveBeenCalled();
+    const dialog = await screen.findByRole("dialog", {
+      name: "hs2 is stopped",
+    });
+    await waitFor(() =>
+      expect(dialog.parentElement).toContainElement(
+        document.activeElement as HTMLElement,
+      ),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "d", which: 68 });
+    expect(shortcut).not.toHaveBeenCalled();
+    // not on the button that starts (and bills) the VM
+    expect(screen.getByRole("button", { name: "Start hs2" })).not.toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "hs2 is stopped" }),
+      ).toBeNull(),
+    );
+    await waitFor(() => expect(cell).toHaveFocus());
+    await waitFor(() => expect(mockFrameFocus).toHaveBeenCalled());
+    shortcut.mockClear();
+    fireEvent.keyDown(cell, { key: "d", which: 68 });
+    expect(shortcut).toHaveBeenCalledTimes(1);
+    expect(startKernelVm).not.toHaveBeenCalled();
+  });
+
+  it("is not kept from the notebook if the VM goes away under the dialog", async () => {
+    jest.useFakeTimers();
+    try {
+      const { cell } = await withCell("stopped", true);
+      (listKernelVms as jest.Mock).mockResolvedValue([]);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(16_000);
+      });
+      expect(screen.queryByText("VM stopped")).toBeNull();
+      fireEvent.keyDown(cell, { key: "d", which: 68 });
+      expect(shortcut).toHaveBeenCalledTimes(1);
+    } finally {
+      await realTimers();
+    }
+  });
+
+  it("starts the VM with Tab and Enter", async () => {
+    const user = userEvent.setup();
+    await withCell("stopped", true);
+    const start = await screen.findByRole("button", { name: "Start hs2" });
+    for (let i = 0; i < 8 && document.activeElement !== start; i++) {
+      await user.tab();
+    }
+    expect(start).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(startKernelVm).toHaveBeenCalledTimes(1));
+  });
+
+  it("moves into the stop question, and back to its button on Escape or Cancel", async () => {
+    const user = userEvent.setup();
+    await withCell("ready");
+    const trigger = screen.getByRole("button", { name: "Stop VM" });
+    for (const leave of ["{Escape}", "{Enter}"]) {
+      trigger.focus();
+      await user.keyboard("{Enter}");
+      const question = await screen.findByRole("dialog", { name: "Stop hs2?" });
+      await waitFor(() => expect(question).toHaveFocus());
+      // the shared boundary: the notebook's shortcuts ignore these events
+      expect(isInsideKeyboardBoundary(question)).toBe(true);
+      shortcut.mockClear();
+      await user.keyboard("dd");
+      expect(shortcut).not.toHaveBeenCalled();
+      if (leave === "{Enter}") {
+        await user.tab();
+        expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+      }
+      await user.keyboard(leave);
+      await waitFor(() => expect(trigger).toHaveFocus());
+    }
+    expect(mockStopVm).not.toHaveBeenCalled();
+    // and the confirmation works from the keyboard
+    await user.keyboard("{Enter}");
+    const question = await screen.findByRole("dialog", { name: "Stop hs2?" });
+    await waitFor(() => expect(question).toHaveFocus());
+    await user.tab();
+    await user.tab();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mockStopVm).toHaveBeenCalledTimes(1));
+  });
+
+  it("is inside the boundary on every control beside the VM's state", async () => {
+    await withCell("ready");
+    for (const button of screen.getAllByRole("button")) {
+      expect(isInsideKeyboardBoundary(button)).toBe(true);
+    }
+  });
 });

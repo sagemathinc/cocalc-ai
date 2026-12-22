@@ -3,7 +3,7 @@
 import { fromJS, Set as iSet } from "immutable";
 
 jest.mock("@cocalc/frontend/webapp-client", () => ({
-  webapp_client: {},
+  webapp_client: { project_client: {} },
 }));
 
 jest.mock("@cocalc/frontend/monitoring/product-activity", () => ({
@@ -22,6 +22,7 @@ jest.mock("../widgets/frame/relay", () => ({
   WidgetRelay: class WidgetRelay {},
 }));
 
+import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { JupyterActions } from "../browser-actions";
 
 describe("JupyterActions run queue cleanup", () => {
@@ -97,13 +98,14 @@ describe("JupyterActions run queue cleanup", () => {
       getStore: jest.fn(() => undefined),
       removeActions: jest.fn(),
     } as any);
+    let kernel = "reflect-vm";
     let state = fromJS({
       cells: {
         a: { id: "a", cell_type: "code", input: "1+1", state: "done", pos: 0 },
       },
     }).set("pendingCells", iSet());
     actions.store = {
-      get: (key: string) => state.get(key),
+      get: (key: string) => (key === "kernel" ? kernel : state.get(key)),
       getIn: (path: string[]) => state.getIn(path),
       setState: (patch: object) => {
         state = state.merge(patch);
@@ -126,7 +128,11 @@ describe("JupyterActions run queue cleanup", () => {
     actions._set = jest.fn();
     actions.syncdb = { save: jest.fn() };
     actions.getJupyterClient = jest.fn(async () => null);
-    return { actions, state: () => state };
+    return {
+      actions,
+      state: () => state,
+      chooseKernel: (name: string) => (kernel = name),
+    };
   }
 
   it("holds a run at the run gate and runs it once the gate opens", async () => {
@@ -215,40 +221,56 @@ describe("JupyterActions run queue cleanup", () => {
     actions.set_error = jest.fn();
   }
 
-  it("keeps the held and queued runs, in order, across a kernel reset", async () => {
-    const { actions, state } = gateActions();
-    haltable(actions);
-    // a run queued while the kernel is being signalled
-    actions.sendKernelSignal = jest.fn(async (_signal, clearRunState) => {
-      await actions.runCells(["c"]);
-      clearRunState();
-    });
-    const ran: string[] = [];
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /** a kernel that notes what runs, and gates that are opened by hand */
+  function runnable({ actions }: { actions: any }) {
+    const ran: any[] = [];
     actions.markKernelBusyForLocalRun = jest.fn();
-    let open: (run: boolean) => void = () => {};
-    let signal!: AbortSignal;
-    const remove = actions.setRunGate((_kernel, s) => {
-      signal = s;
-      return new Promise<boolean>((resolve) => (open = resolve));
-    });
-    actions.getJupyterClient = jest.fn(async () => ({
-      socket: { state: "closed" },
-      run: async (cells) => {
-        ran.push(...cells.map(({ id }) => id));
-        throw Error("done with this test run");
-      },
-    }));
     actions.requireLiveRunCompletionReplay = jest.fn();
     actions.replaySharedLiveRuns = jest.fn(async () => {});
+    const client = {
+      socket: { state: "closed" },
+      run: async (cells) => {
+        ran.push(...cells.map(({ id, input }) => [id, input]));
+        throw Error("done with this test run");
+      },
+    };
+    actions.getJupyterClient = jest.fn(async () => client);
+    const gates: { open: (run: boolean) => void; signal: AbortSignal }[] = [];
+    const gate = jest.fn(
+      (_kernel: string, signal: AbortSignal) =>
+        new Promise<boolean>((resolve) => {
+          gates.push({ open: resolve, signal });
+          signal.addEventListener("abort", () => resolve(false));
+        }),
+    );
+    return { ran, client, gate, gates };
+  }
+  const project = webapp_client.project_client as any;
+
+  it("ends only the kernel that is meant, keeping the held and queued runs, in order", async () => {
+    const all = gateActions();
+    const { actions, state } = all;
+    haltable(actions);
+    const { ran, gate, gates } = runnable(all);
+    const remove = actions.setRunGate(gate);
     const held = actions.runCells(["a"]);
     await actions.runCells(["b"]);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await actions.resetKernelKeepingRuns();
-    expect(actions.sendKernelSignal).toHaveBeenCalledWith(
-      "SIGKILL",
-      expect.any(Function),
-    );
-    expect(signal.aborted).toBe(false);
+    await tick();
+    // a run queued while the project is asked
+    const haltKernelIf = jest.fn(async () => {
+      await actions.runCells(["c"]);
+      return { halted: true };
+    });
+    project.conatApi = () => ({ jupyter: { haltKernelIf } });
+    const meant = { identity: "kernel-1", kernel: "reflect-vm" };
+    await expect(actions.endKernelIf(meant)).resolves.toBe(true);
+    expect(haltKernelIf).toHaveBeenCalledWith({
+      path: "notebook.ipynb",
+      ...meant,
+    });
+    expect(gates[0].signal.aborted).toBe(false);
     expect(actions.runQueue.map(([ids]) => ids)).toEqual([["b"], ["c"]]);
     expect(state().get("pendingCells").toArray().sort()).toEqual([
       "a",
@@ -256,104 +278,166 @@ describe("JupyterActions run queue cleanup", () => {
       "c",
     ]);
     remove();
-    open(true);
+    gates[0].open(true);
     await held;
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(ran).toEqual(["a", "b", "c"]); // each once, in order
+    expect(ran.map(([id]) => id)).toEqual(["a", "b", "c"]); // each once
   });
 
-  it("drops the held run at once when the kernel is halted, and not the runs after it", async () => {
-    const { actions, state } = gateActions();
+  it("changes nothing if that kernel is gone, and halts nothing in a project that can't tell", async () => {
+    const { actions } = gateActions();
     haltable(actions);
-    actions.sendKernelSignal = jest.fn(async (_signal, clearRunState) =>
-      clearRunState(),
-    );
-    let resolves: ((run: boolean) => void)[] = [];
-    actions.setRunGate(
-      (_kernel, signal) =>
-        new Promise<boolean>((resolve) => {
-          resolves.push(resolve);
-          signal.addEventListener("abort", () => resolve(false));
-        }),
-    );
-    const held = actions.runCells(["a"]);
-    await actions.runCells(["b"]);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await actions.halt();
-    await held;
-    expect(actions.runQueue).toHaveLength(0);
-    expect(state().get("pendingCells").size).toBe(0);
-    expect(actions.getJupyterClient).not.toHaveBeenCalled();
-    // a new run is held anew, and runs
-    const next = actions.runCells(["c"]);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(resolves).toHaveLength(2);
-    resolves[1](true);
-    await next;
-    expect(actions.getJupyterClient).toHaveBeenCalledTimes(1);
+    actions.clear_all_cell_run_state = jest.fn();
+    const signal = jest.fn();
+    const meant = { identity: "kernel-1", kernel: "reflect-vm" };
+    project.conatApi = () => ({
+      jupyter: { signal, haltKernelIf: async () => ({ halted: false }) },
+    });
+    await expect(actions.endKernelIf(meant)).resolves.toBe(false);
+    project.conatApi = () => ({
+      jupyter: {
+        signal,
+        haltKernelIf: async () => {
+          throw Error("unknown function 'jupyter.haltKernelIf'");
+        },
+      },
+    });
+    await expect(actions.endKernelIf(meant)).resolves.toBeUndefined();
+    expect(signal).not.toHaveBeenCalled();
+    expect(actions.clear_all_cell_run_state).not.toHaveBeenCalled();
   });
 
-  it("runs a held cell as it is when the gate opens, and not if it was deleted", async () => {
-    for (const deleted of [false, true]) {
-      const { actions } = gateActions();
-      let open: (run: boolean) => void = () => {};
-      actions.setRunGate(
-        () => new Promise<boolean>((resolve) => (open = resolve)),
-      );
-      actions.markKernelBusyForLocalRun = jest.fn();
-      const run = jest.fn(async (_cells: any[], _opts: any) => {
-        throw Error("done with this test run");
+  for (const method of ["halt", "signal"] as const) {
+    it(`drops the held run before the project answers the ${method}, but not a run made after it`, async () => {
+      const all = gateActions();
+      const { actions, state } = all;
+      haltable(actions);
+      const { ran, gate, gates } = runnable(all);
+      let answer!: (result: object) => void;
+      project.conatApi = () => ({
+        jupyter: {
+          signal: () => new Promise((resolve) => (answer = resolve)),
+        },
       });
-      actions.requireLiveRunCompletionReplay = jest.fn();
-      actions.replaySharedLiveRuns = jest.fn(async () => {});
-      actions.getJupyterClient = jest.fn(async () => ({
-        socket: { state: "closed" },
-        run,
-      }));
+      actions.setRunGate(gate);
       const held = actions.runCells(["a"]);
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      actions.store.setState({
-        cells: fromJS(
-          deleted
-            ? {}
-            : { a: { id: "a", cell_type: "code", input: "2+2", pos: 0 } },
-        ),
-      });
-      open(true);
+      await actions.runCells(["b"]);
+      await tick();
+      const signalled = actions[method]();
+      expect(gates[0].signal.aborted).toBe(true); // at once
       await held;
-      if (deleted) {
-        expect(run).not.toHaveBeenCalled();
-      } else {
-        expect(run.mock.calls[0][0]).toMatchObject([{ id: "a", input: "2+2" }]);
+      expect(actions.runQueue).toHaveLength(0);
+      expect(state().get("pendingCells").size).toBe(0);
+      // a new run is held anew, across the answer
+      const next = actions.runCells(["c"]);
+      await tick();
+      answer({});
+      await signalled;
+      expect(gates[1].signal.aborted).toBe(false);
+      expect(state().get("pendingCells").has("c")).toBe(true);
+      gates[1].open(true);
+      await next;
+      expect(ran.map(([id]) => id)).toEqual(["c"]);
+    });
+  }
+
+  for (const [name, during] of [
+    ["is interrupted", ({ actions }) => void actions.signal()],
+    ["gets another kernel", ({ chooseKernel }) => chooseKernel("python3")],
+  ] as const) {
+    it(`does not run a held cell if the notebook ${name} while it connects`, async () => {
+      const all = gateActions();
+      const { actions } = all;
+      haltable(actions);
+      const { ran, client, gate, gates } = runnable(all);
+      project.conatApi = () => ({ jupyter: { signal: async () => ({}) } });
+      let connect!: (client: any) => void;
+      actions.getJupyterClient = jest.fn(
+        () => new Promise((resolve) => (connect = resolve)),
+      );
+      actions.setRunGate(gate);
+      const held = actions.runCells(["a"]);
+      await actions.runCells(["b"]);
+      await tick();
+      gates[0].open(true);
+      await tick();
+      expect(actions.getJupyterClient).toHaveBeenCalled();
+      during(all);
+      connect(client);
+      await held;
+      await tick();
+      expect(ran).toEqual([]);
+      expect(gates).toHaveLength(1); // the run queued behind it is dropped too
+    });
+  }
+
+  it("runs held cells as they are when the gate opens, without those that can't run any more", async () => {
+    const all = gateActions();
+    const { actions } = all;
+    haltable(actions);
+    const { ran, gate, gates } = runnable(all);
+    actions.setRunGate(gate);
+    const held = actions.runCells(["a", "b", "c"]);
+    await tick();
+    const cell = (id: string, extra: object) => ({
+      id,
+      cell_type: "code",
+      input: id,
+      pos: 0,
+      ...extra,
+    });
+    actions.store.setState({
+      cells: fromJS({
+        // (a was deleted)
+        b: cell("b", { cell_type: "markdown" }),
+        c: cell("c", { input: "2+2" }),
+      }),
+    });
+    gates[0].open(true);
+    await held;
+    expect(ran).toEqual([["c", "2+2"]]);
+  });
+
+  describe("with several views of the notebook", () => {
+    it("hands the held run to a view that is still open", async () => {
+      const all = gateActions();
+      const { actions } = all;
+      const { ran, gate, gates } = runnable(all);
+      const other = jest.fn(gate);
+      const removeOther = actions.setRunGate(other);
+      const removeNewest = actions.setRunGate(gate);
+      const held = actions.runCells(["a"]);
+      await tick();
+      expect(other).not.toHaveBeenCalled();
+      // (as the view does when it goes)
+      removeNewest();
+      gates[0].open(false);
+      await tick();
+      expect(other).toHaveBeenCalledTimes(1);
+      expect(ran).toEqual([]);
+      gates[1].open(true);
+      await held;
+      expect(ran).toEqual([["a", "1+1"]]);
+      removeOther();
+    });
+
+    it("drops it when no view is left, or the views are of another kernel now", async () => {
+      for (const another of [false, true]) {
+        const all = gateActions();
+        const { actions, chooseKernel } = all;
+        const { ran, gate, gates } = runnable(all);
+        const remove = actions.setRunGate(gate);
+        const held = actions.runCells(["a"]);
+        await tick();
+        remove();
+        if (another) {
+          chooseKernel("reflect-other");
+          actions.setRunGate(async () => true);
+        }
+        gates[0].open(false);
+        await held;
+        expect(ran).toEqual([]);
       }
-    }
-  });
-
-  it("falls back to another open view's gate when one is removed", async () => {
-    const { actions } = gateActions();
-    const first = jest.fn(async () => true);
-    const second = jest.fn(async () => true);
-    actions.setRunGate(first);
-    const removeSecond = actions.setRunGate(second);
-    await actions.runCells(["a"]);
-    expect(second).toHaveBeenCalledTimes(1);
-    expect(first).not.toHaveBeenCalled();
-    removeSecond();
-    await actions.runCells(["a"]);
-    expect(first).toHaveBeenCalledTimes(1);
-  });
-
-  it("tells a kernel started since a time from an older or stopped one", () => {
-    const { actions } = gateActions();
-    const settings: any = { backend_state: "running", last_backend_state: 100 };
-    actions.get_runtime_setting = (key: string) => settings[key];
-    expect(actions.kernelStartedSince(100)).toBe(true);
-    expect(actions.kernelStartedSince(101)).toBe(false);
-    settings.backend_state = "closed";
-    expect(actions.kernelStartedSince(100)).toBe(false);
-    settings.backend_state = "spawning";
-    expect(actions.kernelStartedSince(100)).toBe(true);
-    settings.last_backend_state = undefined;
-    expect(actions.kernelStartedSince(100)).toBe(false);
+    });
   });
 });

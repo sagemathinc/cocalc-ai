@@ -258,6 +258,11 @@ describe("parseRemoteKernelProgress", () => {
       ).map((event) => event.step),
     ).toEqual(["uv", "torch"]);
     expect(parseRemoteKernelProgress("")).toEqual([]);
+    // whatever is in the file, only a bounded part is shown
+    const line = JSON.stringify({ step: "s", message: "m".repeat(5_000) });
+    const events = parseRemoteKernelProgress(`${line}\n`.repeat(500));
+    expect(events).toHaveLength(40);
+    expect(events[0].message).toHaveLength(300);
   });
 });
 
@@ -272,7 +277,7 @@ describe("setup progress", () => {
         if (command === "reflect" && args.includes("--help")) {
           return { stdout: helpText, exit_code: 0 };
         }
-        if (command === "cat") return { stdout: progressText, exit_code: 0 };
+        if (command === "tail") return { stdout: progressText, exit_code: 0 };
         if (command === "rm") return { stdout: "", exit_code: 0 };
         setupArgs = args;
         await new Promise<void>((resolve) => (finishSetup = resolve));
@@ -297,6 +302,12 @@ describe("setup progress", () => {
     expect(seen.at(-1)).toEqual(["torch"]);
     exec.finish();
     await expect(done).resolves.toBe("reflect-gpu");
+    // only the end of the file is read
+    expect(
+      (webapp_client.project_client.exec as jest.Mock).mock.calls.find(
+        ([{ command }]) => command === "tail",
+      )[0].args,
+    ).toEqual(["-c", "32768", expect.stringMatching(/^\/tmp\/cocalc-/)]);
     // the progress file is removed afterwards
     expect(webapp_client.project_client.exec).toHaveBeenCalledWith(
       expect.objectContaining({ command: "rm" }),
@@ -399,14 +410,21 @@ describe("the user's other VMs", () => {
     compute.grantVmProjectAccess.mockResolvedValue({ state: "pending" });
     compute.listProjectVms
       .mockResolvedValueOnce([])
-      .mockResolvedValue([vm("other", { state: "ready" })]);
+      // listed, but the project's SSH config isn't written yet
+      .mockResolvedValueOnce([
+        vm("other", { state: "ready", project_access_state: "pending" }),
+      ])
+      .mockResolvedValue([
+        vm("other", { state: "ready", project_access_state: "ready" }),
+      ]);
     jest.useFakeTimers();
     try {
       const pending = connectKernelVmToProject("p", vm("other") as any);
-      await jest.advanceTimersByTimeAsync(2000);
+      await jest.advanceTimersByTimeAsync(4000);
       await expect(pending).resolves.toMatchObject({
         id: "other",
         state: "ready",
+        project_access_state: "ready",
       });
     } finally {
       jest.useRealTimers();

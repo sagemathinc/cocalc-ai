@@ -1,7 +1,14 @@
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import {
+  managedVmAliases,
+  managedVmShortId,
+} from "@cocalc/util/managed-vm-ssh-config";
 import { uuid } from "@cocalc/util/misc";
-import { readProjectDeployPublicKey } from "@cocalc/frontend/project/settings/project-to-project-ssh-service";
+import {
+  readProjectDeployPublicKey,
+  readSourceSshConfig,
+} from "@cocalc/frontend/project/settings/project-to-project-ssh-service";
 
 export interface RemoteKernelSetup {
   name: string;
@@ -54,6 +61,11 @@ export function remoteKernelSetupArgs(config: RemoteKernelSetup): string[] {
   return args;
 }
 
+// what is read and shown of a setup's progress, whatever wrote it
+const MAX_PROGRESS_BYTES = 32_768;
+const MAX_PROGRESS_STEPS = 40;
+const MAX_PROGRESS_MESSAGE = 300;
+
 export interface RemoteKernelProgressEvent {
   step: string;
   message: string;
@@ -70,12 +82,16 @@ export function parseRemoteKernelProgress(
     try {
       const event = JSON.parse(line);
       if (typeof event?.step === "string" && typeof event?.message === "string")
-        events.push(event);
+        events.push({
+          step: event.step.slice(0, MAX_PROGRESS_MESSAGE),
+          message: event.message.slice(0, MAX_PROGRESS_MESSAGE),
+          at: Number(event.at) || 0,
+        });
     } catch {
-      // a line still being written
+      // a line still being written, or cut off at the start
     }
   }
-  return events;
+  return events.slice(-MAX_PROGRESS_STEPS);
 }
 
 const progressSupport = new Map<string, Promise<boolean>>();
@@ -121,8 +137,8 @@ export async function setupRemoteKernel(
       try {
         const read = await webapp_client.project_client.exec({
           project_id,
-          command: "cat",
-          args: [progressFile],
+          command: "tail", // (the end: the current step)
+          args: ["-c", `${MAX_PROGRESS_BYTES}`, progressFile],
           bash: false,
           timeout: 10,
           err_on_exit: false,
@@ -405,10 +421,11 @@ export async function connectKernelVmToProject(
     const latest = (await listKernelVms(project_id)).find(
       (row) => row.id === vm.id,
     );
-    if (latest) return latest;
+    if (latest && (latest.project_access_state ?? "ready") === "ready")
+      return latest;
     if (Date.now() > deadline) {
       throw Error(
-        `${vm.name} was connected to this project, but the project doesn't list it yet. Try again in a minute.`,
+        `${vm.name} was connected to this project, but its SSH access isn't set up yet. Try again in a minute.`,
       );
     }
     await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -476,6 +493,69 @@ export function vmHostKeyChangedMessage(
 export function ownsKernelVm(vm: Pick<ComputeVm, "owner_account_id">) {
   const { account_id } = webapp_client;
   return !account_id || vm.owner_account_id === account_id;
+}
+
+/** Which VM (by its short id) each managed SSH alias of the project reaches,
+ * as its SSH config says; null for an alias defined more than once. */
+export async function listKernelVmAliases(
+  project_id: string,
+): Promise<Map<string, string | null>> {
+  return managedVmAliases(await readSourceSshConfig(project_id));
+}
+
+export interface KernelVmProblem {
+  message: string;
+  /** the VM is the one that kernels on its alias run on, all the same */
+  identified: boolean;
+}
+
+/** Why a VM can't be used for this project's kernels, if so. A VM's name,
+ * which is its SSH alias, is unique only among its owner's VMs: the project's
+ * SSH config says which VM the alias really reaches. */
+export function kernelVmProblem(
+  vm: ComputeVm,
+  vms: ComputeVm[],
+  aliases: Map<string, string | null>,
+): KernelVmProblem | undefined {
+  const alias = kernelVmAlias(vm);
+  const unidentified = (message: string) => ({ message, identified: false });
+  if (
+    vms.some((other) => other.id !== vm.id && kernelVmAlias(other) === alias)
+  ) {
+    return unidentified(
+      `Two VMs named ${alias} are connected to this project, which can reach only one by that name. Disconnect one of them from the project.`,
+    );
+  }
+  const reached = aliases.get(alias);
+  const access = vm.project_access_state ?? "ready";
+  const identified = reached === managedVmShortId(vm.id);
+  if (access === "pending" && (identified || reached === undefined)) {
+    return {
+      message: `This project's SSH access to ${alias} is still being set up.`,
+      identified,
+    };
+  }
+  if (reached === undefined) {
+    return unidentified(
+      `This project's SSH config has no entry for ${alias}, so it can't reach that VM.`,
+    );
+  }
+  if (reached === null) {
+    return unidentified(
+      `This project's SSH config defines ${alias} more than once, so it isn't clear which machine it reaches.`,
+    );
+  }
+  if (!identified) {
+    return unidentified(
+      `In this project's SSH config, ${alias} is another VM of the same name.`,
+    );
+  }
+  if (access !== "ready") {
+    return {
+      message: `This project's SSH access to ${alias} isn't working and is being retried; see the VM's project access.`,
+      identified,
+    };
+  }
 }
 
 /** The SSH alias the project's managed config gives a VM. */

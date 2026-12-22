@@ -155,6 +155,9 @@ interface KernelProps {
   usageDisplay?: "full" | "mini" | "hidden";
   /** Drop control text labels, keeping icons, for very narrow frames. */
   iconsOnly?: boolean;
+  /** Not wide enough for a remote kernel's VM controls beside the header:
+   * they go in a row below it. */
+  vmControlsBelow?: boolean;
 }
 
 export function Kernel({
@@ -171,6 +174,7 @@ export function Kernel({
   availableLayouts,
   usageDisplay = "full",
   iconsOnly,
+  vmControlsBelow,
 }: KernelProps) {
   const intl = useIntl();
   const name = actions.name;
@@ -1065,18 +1069,6 @@ export function Kernel({
     >
       {render_name()}
       {render_backend_state_icon()}
-      {!compact && (
-        <RemoteKernelVm
-          project_id={project_id}
-          kernel={kernel}
-          actions={actions}
-          runRequested={
-            backend_state === "spawning" ||
-            backend_state === "starting" ||
-            kernel_state === "busy"
-          }
-        />
-      )}
     </div>
   );
 
@@ -1092,9 +1084,19 @@ export function Kernel({
     </div>
   );
 
-  return (
-    <>
-      {!hideHeader && compact && (
+  // (the grid keeps the VM controls mounted, with a run they may be holding,
+  // when the width changes or the view switches between Studio and Classic)
+  const header = !hideHeader && (
+    <div
+      style={{
+        display: "grid",
+        flex: "0 0 auto",
+        gridTemplateColumns: vmControlsBelow
+          ? "minmax(0, 1fr)"
+          : "minmax(0, 1fr) auto",
+      }}
+    >
+      {compact && (
         <div
           style={{
             overflow: "hidden",
@@ -1183,7 +1185,7 @@ export function Kernel({
           )}
         </div>
       )}
-      {!hideHeader && !compact && (
+      {!compact && (
         <div
           style={{
             overflow: "hidden",
@@ -1250,6 +1252,25 @@ export function Kernel({
           )}
         </div>
       )}
+      {/* the notebook views; not a whiteboard's kernels */}
+      {(!compact || onLayoutChange != null) && (
+        <RemoteKernelVm
+          project_id={project_id}
+          kernel={kernel}
+          actions={actions}
+          runRequested={
+            backend_state === "spawning" ||
+            backend_state === "starting" ||
+            kernel_state === "busy"
+          }
+        />
+      )}
+    </div>
+  );
+
+  return (
+    <>
+      {header}
       {chooserIsDialog ? (
         <Modal
           open={kernelDrawerOpen}

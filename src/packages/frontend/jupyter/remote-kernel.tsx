@@ -22,6 +22,8 @@ import {
 } from "@cocalc/frontend/auth/fresh-auth";
 import {
   kernelVmAlias,
+  kernelVmProblem,
+  listKernelVmAliases,
   listKernelVms,
   listOtherKernelVms,
   ownsKernelVm,
@@ -96,6 +98,23 @@ export default function RemoteKernel({
   }, [setupTask]);
   const [checking, setChecking] = useState(false);
   const [vms, setVms] = useState<ComputeVm[]>([]);
+  // which VM each SSH alias of the project reaches
+  const [vmAliases, setVmAliases] = useState(new Map<string, string | null>());
+  // VM lists can arrive out of order: an older one never replaces a newer one
+  const vmLists = useRef({ asked: 0, shown: 0 });
+  async function loadVms() {
+    const list = ++vmLists.current.asked;
+    const [rows, aliases] = await Promise.all([
+      listKernelVms(project_id),
+      listKernelVmAliases(project_id),
+    ]);
+    if (list > vmLists.current.shown) {
+      vmLists.current.shown = list;
+      setVms(rows);
+      setVmAliases(aliases);
+    }
+    return { rows, aliases };
+  }
   // the user's VMs this project can't use yet, and one being connected
   const [otherVms, setOtherVms] = useState<ComputeVm[]>([]);
   const [connectingVm, setConnectingVm] = useState<string>();
@@ -141,10 +160,9 @@ export default function RemoteKernel({
   useEffect(() => {
     if (!open) return;
     let active = true;
-    void listKernelVms(project_id)
-      .then(async (rows) => {
+    void loadVms()
+      .then(async ({ rows }) => {
         if (!active) return;
-        setVms(rows);
         const others = await listOtherKernelVms(project_id, rows);
         if (active) setOtherVms(others);
       })
@@ -182,8 +200,7 @@ export default function RemoteKernel({
         for (;;) {
           await new Promise((resolve) => setTimeout(resolve, 5000));
           if (current !== generation.current) return;
-          const rows = await listKernelVms(project_id);
-          setVms(rows);
+          const { rows } = await loadVms();
           const latest = rows.find((row) => row.id === vm.id);
           if (latest?.state === "ready") break;
           if (
@@ -210,6 +227,20 @@ export default function RemoteKernel({
       }
     }
     if (current !== generation.current) return;
+    // The alias must still be this very VM, not one of the same name.
+    try {
+      const { rows, aliases } = await loadVms();
+      if (current !== generation.current) return;
+      const problem = kernelVmProblem(vm, rows, aliases);
+      if (problem && !(problem.identified && vm.state !== "ready")) {
+        setError(problem.message);
+        return;
+      }
+    } catch (err) {
+      if (current === generation.current)
+        setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
     // A VM that just became ready may not answer SSH from the project yet
     // (its address and the project's SSH config are being updated): wait for
     // it rather than failing after the first timeout.
@@ -228,6 +259,7 @@ export default function RemoteKernel({
           )
             break; // connect() below reports it
           await new Promise((resolve) => setTimeout(resolve, 5000));
+          if (current !== generation.current) return;
         }
       }
     } finally {
@@ -247,9 +279,8 @@ export default function RemoteKernel({
         connected = await connectKernelVmToProject(project_id, vm);
       });
       if (!completed || !connected || current !== generation.current) return;
-      const rows = await listKernelVms(project_id);
+      await loadVms();
       if (current !== generation.current) return;
-      setVms(rows);
       setOtherVms((others) => others.filter((row) => row.id !== vm.id));
     } catch (err) {
       if (current === generation.current)
@@ -400,6 +431,8 @@ export default function RemoteKernel({
               : task,
           );
           await new Promise((resolve) => setTimeout(resolve, SETUP_RETRY_MS));
+          // closed meanwhile (e.g. the notebook): don't set anything up
+          if (current !== generation.current) return;
         }
       }
       if (current !== generation.current) return;
@@ -473,6 +506,8 @@ export default function RemoteKernel({
                 {vms.map((vm) => {
                   const ready = vm.state === "ready";
                   const gpu = vmHardware(vm);
+                  const problem = kernelVmProblem(vm, vms, vmAliases)?.message;
+                  const usable = !problem && (ready || ownsKernelVm(vm));
                   return (
                     <div
                       key={vm.id}
@@ -487,9 +522,11 @@ export default function RemoteKernel({
                       <span>
                         <strong>{vm.name}</strong> · {gpu} ·{" "}
                         {ready ? "running" : vm.state}
-                        {ready || ownsKernelVm(vm)
-                          ? ""
-                          : " (only its owner can start it)"}
+                        {problem
+                          ? `. ${problem}`
+                          : usable
+                            ? ""
+                            : " (only its owner can start it)"}
                       </span>
                       <Button
                         size="small"
@@ -501,7 +538,7 @@ export default function RemoteKernel({
                           checking ||
                           !!startingVm ||
                           !!connectingVm ||
-                          !(ready || ownsKernelVm(vm))
+                          !usable
                         }
                         loading={startingVm?.name === vm.name}
                         onClick={() => void connectVm(vm)}

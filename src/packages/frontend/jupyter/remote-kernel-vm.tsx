@@ -24,27 +24,34 @@
 // "+1 h" keeps it running longer.
 
 import { ExclamationCircleOutlined } from "@ant-design/icons";
+import { Button, Modal, Popover, Space, Tag, Typography } from "antd";
 import {
-  Button,
-  Modal,
-  Popconfirm,
-  Popover,
-  Space,
-  Tag,
-  Typography,
-} from "antd";
-import { useEffect, useRef, useState } from "react";
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import {
   FreshAuthModal,
   useFreshAuthAction,
 } from "@cocalc/frontend/auth/fresh-auth";
+import { useFrameContext } from "@cocalc/frontend/frame-editors/frame-tree/frame-context";
 import { openHostsPage } from "@cocalc/frontend/hosts/navigation";
+import {
+  isInsideKeyboardBoundary,
+  KeyboardBoundary,
+} from "@cocalc/frontend/keyboard/boundary";
 import { providerErrorSummary } from "@cocalc/frontend/project/compute-vms";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
+import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { uuid } from "@cocalc/util/misc";
 import {
   kernelVmAlias,
+  kernelVmProblem,
+  listKernelVmAliases,
   listKernelVms,
   listRemoteKernelTargets,
   ownsKernelVm,
@@ -57,23 +64,34 @@ const REFRESH_MS = 15_000;
 const STARTING_REFRESH_MS = 5_000;
 // how long a run waits for the first look at the kernel's VM
 const FIRST_LOAD_WAIT_MS = 10_000;
-// how long a VM that came up gets to answer SSH before held runs try anyway
+// how long a VM that came up gets to answer SSH before the user is asked
+// whether the held run should keep waiting
 const SSH_WAIT_MS = 4 * 60_000;
+// the same for a VM that was already up when the notebook was opened
+const SSH_FIRST_LOOK_WAIT_MS = 30_000;
 const SSH_RETRY_MS = 5_000;
+// how long the VM list may still show the state before a start from here
+const START_SEEN_MS = 30_000;
 // the auto-stop is shown as a warning this close to it
 const AUTO_STOP_WARNING_MINUTES = 10;
 
 const VM_GONE_MESSAGE =
   "The VM of this notebook's kernel is no longer available to this project (it was deleted, or the project's access to it was removed), so the code did not run. Choose another kernel.";
+const OLD_KERNEL_MESSAGE =
+  "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again. (Restarting the project once makes this automatic.)";
 
 /** The kernel actions this needs (the notebook's actions). */
 export interface RemoteKernelVmActions {
   halt: () => Promise<void>;
   show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
-  /** halt, keeping the runs queued behind the run gate */
-  resetKernelKeepingRuns?: () => Promise<void>;
-  /** whether the kernel was started, from any browser, after this time */
-  kernelStartedSince?: (time: number) => boolean;
+  /** the project's identity of the kernel, if it is running or starting */
+  getLiveKernelIdentity?: () => Promise<string | undefined>;
+  /** halt it, keeping held runs, only if it is still that kernel; undefined
+   * if the project can't do that */
+  endKernelIf?: (opts: {
+    identity: string;
+    kernel: string;
+  }) => Promise<boolean | undefined>;
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
   /** hold cell runs until the gate resolves (true: run, false: drop); the
@@ -85,16 +103,25 @@ export interface RemoteKernelVmActions {
   ) => () => void;
 }
 
-/** The VM a reflect kernel runs on, if its host is a managed VM's alias. */
+/** The VM a reflect kernel runs on, if its host is a managed VM's alias. The
+ * problem says why the VM can't be used; there is no VM, only its name, if it
+ * can't be told which one the kernel runs on. */
 export function vmForRemoteKernel(
   kernel: string | null | undefined,
   targets: { name: string; host: string }[],
   vms: ComputeVm[],
-): ComputeVm | undefined {
-  if (!kernel?.startsWith("reflect-")) return undefined;
-  const target = targets.find((t) => `reflect-${t.name}` === kernel);
-  if (!target) return undefined;
-  return vms.find((vm) => kernelVmAlias(vm) === target.host);
+  aliases: Map<string, string | null>,
+): { vm?: ComputeVm; name?: string; problem?: string } {
+  if (!kernel?.startsWith("reflect-")) return {};
+  const host = targets.find((t) => `reflect-${t.name}` === kernel)?.host;
+  const vm = vms.find((vm) => kernelVmAlias(vm) === host);
+  if (!vm) return {};
+  const problem = kernelVmProblem(vm, vms, aliases);
+  return {
+    name: host,
+    vm: !problem || problem.identified ? vm : undefined,
+    problem: problem?.message,
+  };
 }
 
 /** "running", "starting", "stopping", "stopped", "failed" */
@@ -147,20 +174,31 @@ function KernelVmChip({
   actions,
   runRequested,
 }: Props & { project_id: string; kernel: string }) {
-  const [vm, setVm] = useState<ComputeVm>();
+  const [{ vm, name: vmName, problem: accessProblem }, setBound] = useState<
+    ReturnType<typeof vmForRemoteKernel>
+  >({});
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [askToStart, setAskToStart] = useState(false);
   const [startedAt, setStartedAt] = useState<number>();
+  // a start from here that the VM list may not show yet; "at" is when the
+  // server accepted it
+  const [pendingStart, setPendingStart] = useState<{
+    generation: number;
+    at?: number;
+  }>();
   const [now, setNow] = useState(Date.now());
   // a start, stop or extension from here that was refused
   const [actionError, setActionError] = useState<{
     title: string;
     message: string;
   }>();
-  // the VM came up and is not answering SSH from the project yet
-  const [connecting, setConnecting] = useState(false);
+  // The VM is up and has not answered SSH from the project yet: since it came
+  // up, or since the notebook was opened. Runs wait for the answer.
+  const [connecting, setConnecting] = useState<"came up" | "first look">();
+  const sshDeadline = useRef(0);
+  const [sshTimedOut, setSshTimedOut] = useState(false);
   // runs held by the gate until the VM is up
   const waiting = useRef<((run: boolean) => void)[]>([]);
   const [waitingRuns, setWaitingRuns] = useState(0);
@@ -179,25 +217,66 @@ function KernelVmChip({
     for (const resolve of held) resolve(run);
   };
 
+  // the kernel's target (a reflect call in the project), looked up once
+  const targets = useRef<ReturnType<typeof listRemoteKernelTargets>>(undefined);
+  /** The kernel's VM now. oldKernel: with the kernel's identity, if it was
+   * alive while the VM was down: the VM is listed after the kernel is looked
+   * at, so that is a kernel from before the VM comes up, whenever this
+   * browser gets around to it. */
+  const lookAtVm = async (withKernel: boolean) => {
+    const live = withKernel
+      ? await actions?.getLiveKernelIdentity?.()
+      : undefined;
+    targets.current ??= listRemoteKernelTargets(project_id);
+    try {
+      const [found, vms, aliases] = await Promise.all([
+        targets.current,
+        listKernelVms(project_id),
+        listKernelVmAliases(project_id),
+      ]);
+      const bound = vmForRemoteKernel(kernel, found, vms, aliases);
+      const down = bound.vm && remoteKernelVmState(bound.vm) !== "running";
+      return { ...bound, oldKernel: down ? live : undefined };
+    } catch (err) {
+      targets.current = undefined;
+      throw err;
+    }
+  };
+  // the last kernel seen alive while the VM was down: it lost its connection
+  const oldKernel = useRef<string | undefined>(undefined);
+  /** End the kernel that lost its VM, if there is one. Automatic, so only that
+   * very kernel. */
+  const endOldKernel = async (): Promise<void> => {
+    try {
+      const { oldKernel: identity } = await lookAtVm(true);
+      if (!identity) return;
+      if (await actions?.endKernelIf?.({ identity, kernel })) {
+        actions?.set_kernel_error?.("");
+      }
+    } catch {
+      // the kernel is then ended when the VM comes up
+    }
+  };
+
   useEffect(() => {
     setLoaded(false);
     let active = true;
-    // the kernel's target (a reflect call in the project) once; the VMs,
-    // whose state changes, on every refresh
-    let targets: Promise<{ name: string; host: string }[]> | undefined;
+    // responses can arrive out of order: only a newer look replaces a look
+    let asked = 0;
+    let shown = 0;
     const load = async () => {
+      const look = ++asked;
       try {
-        targets ??= listRemoteKernelTargets(project_id);
-        const [found, vms] = await Promise.all([
-          targets,
-          listKernelVms(project_id),
-        ]);
-        if (!active) return;
-        setVm(vmForRemoteKernel(kernel, found, vms));
+        const { state } = latest.current;
+        const found = await lookAtVm(state != null && state !== "running");
+        if (!active || look < shown) return;
+        shown = look;
+        if (found.oldKernel) oldKernel.current = found.oldKernel;
+        setBound(found);
         setLoaded(true);
       } catch {
-        targets = undefined; // try again on the next refresh
-        // (runs don't wait for that: without VMs here, it would never come)
+        // tried again on the next refresh; runs don't wait for that: without
+        // VMs here, it would never come
         if (active) setLoaded(true);
       }
     };
@@ -241,11 +320,8 @@ function KernelVmChip({
             if (!waiting.current.includes(resolve)) return;
             waiting.current = waiting.current.filter((r) => r !== resolve);
             setWaitingRuns(waiting.current.length);
-            if (waiting.current.length === 0) setAskToStart(false);
             resolve(false);
           });
-          // a VM that is already starting needs nothing from the user
-          if (state !== "starting" && state !== "running") setAskToStart(true);
         });
       },
       async (runKernel) => {
@@ -255,13 +331,10 @@ function KernelVmChip({
         // (A remote kernel on another host has no VM to explain anything.)
         if (runKernel !== kernel) return false;
         const { vm, state, connecting } = latest.current;
-        if (vm && (state !== "running" || connecting)) return true;
+        if (vm && (state !== "running" || connecting === "came up"))
+          return true;
         try {
-          const [found, vms] = await Promise.all([
-            listRemoteKernelTargets(project_id),
-            listKernelVms(project_id),
-          ]);
-          const current = vmForRemoteKernel(kernel, found, vms);
+          const { vm: current } = await lookAtVm(false);
           if (!current) return false;
           setRefresh((n) => n + 1);
           return remoteKernelVmState(current) !== "running";
@@ -278,29 +351,22 @@ function KernelVmChip({
   }, [project_id, kernel, actions]);
 
   // Whenever the VM comes up (started here or anywhere else), the kernel,
-  // which lost its SSH connection when the VM stopped, is reset; once the VM
-  // answers SSH from the project, the held runs go ahead and start it fresh.
+  // which lost its SSH connection when the VM stopped, is reset. Held runs go
+  // ahead, starting it fresh, only once the VM answers SSH from the project.
   const previousState = useRef<string | undefined>(undefined);
   useEffect(() => {
     const previous = previousState.current;
     previousState.current = state;
+    if (state !== "starting") setStartedAt(undefined);
+    setPendingStart(undefined);
     if (state == null) {
       // the VM was deleted, or this project's access to it was removed
       setAskToStart(false);
-      setStartedAt(undefined);
       if (waiting.current.length > 0) {
-        actions?.set_kernel_error?.(VM_GONE_MESSAGE);
+        actions?.set_kernel_error?.(accessProblem ?? VM_GONE_MESSAGE);
         releaseRuns(false);
       }
       return;
-    }
-    if (
-      previous === "starting" &&
-      (state === "stopped" || state === "failed")
-    ) {
-      // the start failed: the dialog (for held runs) says why
-      setStartedAt(undefined);
-      if (waiting.current.length > 0) setAskToStart(true);
     }
     if (
       previous === "running" &&
@@ -308,85 +374,95 @@ function KernelVmChip({
     ) {
       // stopped by its auto-stop or elsewhere: end the kernel cleanly rather
       // than leave it retrying SSH to a server that is going away
-      const held = waiting.current.length > 0;
-      const end = held ? actions?.resetKernelKeepingRuns : undefined;
-      void (end ?? actions?.halt)?.()
-        .catch(() => undefined)
-        .then(() => actions?.set_kernel_error?.(""));
-      if (held) setAskToStart(true); // (it stopped before it answered SSH)
+      void endOldKernel();
     }
     if (state !== "running") return;
     dismissed.current.clear();
-    setStartedAt(undefined);
     setActionError(undefined);
     setAskToStart(false);
-    // Another browser with this notebook may have seen the VM come up first
-    // and be running cells already: a kernel started since is not reset.
     const readyAt = new Date(latest.current.vm?.ready_at ?? NaN).valueOf();
-    const freshKernel =
-      Number.isFinite(readyAt) && !!actions?.kernelStartedSince?.(readyAt);
-    if (previous == null || previous === "running" || freshKernel) {
-      releaseRuns(true);
-      return;
-    }
+    const cameUp = previous != null;
     // the banner's "VM is stopped" / SSH failure is over
-    actions?.set_kernel_error?.("");
-    setConnecting(true);
+    if (cameUp) actions?.set_kernel_error?.("");
+    setConnecting(cameUp ? "came up" : "first look");
+    sshDeadline.current = cameUp
+      ? Date.now() + SSH_WAIT_MS
+      : Math.max(
+          Date.now() + SSH_FIRST_LOOK_WAIT_MS,
+          (readyAt || 0) + SSH_WAIT_MS,
+        );
     let active = true;
     void (async () => {
-      // (a plain halt would drop the runs queued behind the held one)
-      await (actions?.resetKernelKeepingRuns ?? actions?.halt)?.().catch(
-        () => undefined,
-      );
+      const identity = oldKernel.current;
+      oldKernel.current = undefined;
+      if (
+        identity &&
+        (await actions?.endKernelIf?.({ identity, kernel })) === undefined &&
+        (await actions?.getLiveKernelIdentity?.()) === identity
+      ) {
+        // (an old project) not halted by path instead: that could be another
+        // kernel by now
+        if (!active) return;
+        setConnecting(undefined);
+        if (waiting.current.length > 0) {
+          actions?.set_kernel_error?.(OLD_KERNEL_MESSAGE);
+          releaseRuns(false);
+        }
+        return;
+      }
       const alias = latest.current.vm ? kernelVmAlias(latest.current.vm) : "";
-      const deadline = Date.now() + SSH_WAIT_MS;
-      let hostKeyChanged = false;
-      while (active && Date.now() < deadline) {
+      while (active) {
         const ssh = await checkVmSsh(project_id, alias);
+        if (!active) return;
         if (ssh === "ok") break;
         if (ssh === "host-key-changed") {
-          hostKeyChanged = true;
-          break;
+          setConnecting(undefined);
+          if (latest.current.vm && (cameUp || waiting.current.length > 0)) {
+            // waiting can't fix this: say why instead of a bare kernel failure
+            actions?.set_kernel_error?.(
+              vmHostKeyChangedMessage(latest.current.vm),
+            );
+          }
+          releaseRuns(false);
+          return;
         }
+        // still tried after that: the held run goes ahead if it answers
+        setSshTimedOut(Date.now() >= sshDeadline.current);
         await new Promise((resolve) => setTimeout(resolve, SSH_RETRY_MS));
       }
       if (!active) return;
-      setConnecting(false);
-      if (hostKeyChanged && latest.current.vm) {
-        // waiting can't fix this: say why instead of a bare kernel failure
-        actions?.set_kernel_error?.(vmHostKeyChangedMessage(latest.current.vm));
-        releaseRuns(false);
-        return;
-      }
+      setConnecting(undefined);
       releaseRuns(true);
     })();
     return () => {
       active = false;
-      setConnecting(false);
+      setConnecting(undefined);
+      setSshTimedOut(false);
     };
   }, [state]);
 
-  // A start from here that failed (e.g. no capacity) may never be seen as
-  // "starting": every start bumps the VM's stop_generation, so a stopped VM
-  // with an error and a newer generation is that start failing.
-  const startGeneration = useRef<number | undefined>(undefined);
-  useEffect(() => {
-    const since = startGeneration.current;
-    if (since == null || !vm) return;
-    if (state === "running") {
-      startGeneration.current = undefined;
-      return;
-    }
-    if (
-      (vm.stop_generation ?? 0) > since &&
-      (state === "stopped" || state === "failed") &&
-      vm.error
-    ) {
-      startGeneration.current = undefined;
-      setStartedAt(undefined);
-      if (waiting.current.length > 0) setAskToStart(true);
-    }
-  }, [vm, state]);
+  const held = waitingRuns > 0;
+  const down = state === "stopped" || state === "failed";
+  // A start from here is under way, though the list may still show the VM as
+  // it was before: every start bumps the VM's stop_generation.
+  const startPending =
+    down &&
+    pendingStart != null &&
+    (pendingStart.at == null ||
+      ((vm?.stop_generation ?? 0) <= pendingStart.generation &&
+        Date.now() - pendingStart.at < START_SEEN_MS));
+  // What a held run needs the user to decide. It follows from the current
+  // state alone, so however the VM got there, the run never waits unseen.
+  const heldPrompt =
+    !held || startPending
+      ? undefined
+      : down
+        ? "stopped"
+        : state === "stopping"
+          ? "stopping"
+          : state === "running" && connecting && sshTimedOut
+            ? "unreachable"
+            : undefined;
 
   // minutes until the auto-stop, kept current
   const stopAt =
@@ -407,20 +483,20 @@ function KernelVmChip({
 
   // a run that bypassed the gate while the VM is not running: the same
   // dialog, instead of a bare SSH failure
-  const dialogKind =
-    state === "stopped" || state === "failed"
-      ? "stopped"
-      : state === "starting" || state === "stopping"
-        ? "not ready"
-        : undefined;
-  // Only a run that starts while this is shown counts: a kernel state saved
-  // as "busy" (e.g. a cell that the VM's stop cut off) is not a new run, and
-  // opening the notebook must not pop up a dialog.
+  const dialogKind = down
+    ? "stopped"
+    : state === "starting" || state === "stopping"
+      ? "not ready"
+      : undefined;
+  // Only a run that starts while the VM is seen to be down counts. A kernel
+  // that is still busy, or was saved as busy, with a cell that the VM's stop
+  // cut off is not a new run: neither a VM that stops by itself nor opening
+  // the notebook pops up a dialog.
   const newRunRequested = useRef(false);
   const previousRunRequested = useRef(runRequested);
   useEffect(() => {
     if (runRequested && !previousRunRequested.current) {
-      newRunRequested.current = true;
+      newRunRequested.current = dialogKind != null;
     }
     if (!runRequested) newRunRequested.current = false;
     previousRunRequested.current = runRequested;
@@ -428,7 +504,7 @@ function KernelVmChip({
   useEffect(() => {
     if (!vm || !runRequested || !dialogKind) return;
     if (!newRunRequested.current) return;
-    if (waiting.current.length > 0) return; // the gate's dialog covers it
+    if (waiting.current.length > 0) return; // the held run's prompt covers it
     if (dismissed.current.has(dialogKind)) return;
     setAskToStart(true);
   }, [vm, runRequested, dialogKind]);
@@ -438,14 +514,81 @@ function KernelVmChip({
   };
 
   // why the VM could not start
-  const failure =
-    (state === "stopped" || state === "failed") && vm?.error
-      ? vm.error
-      : undefined;
+  const failure = down && vm?.error ? vm.error : undefined;
 
-  if (!vm || !state) return null;
-  // only its owner can start, stop or extend a VM
-  const own = ownsKernelVm(vm);
+  // (not over another file: when the notebook is shown again)
+  const { actions: frameActions, isVisible } = useFrameContext();
+  const dialogOpen =
+    isVisible && (heldPrompt != null || (askToStart && !held && !!dialogKind));
+  // From before the focus is in the dialog until the dialog is gone, no key
+  // reaches the notebook, whose shortcuts delete cells, say. Then the focus
+  // goes back to where it was, and the shortcuts work again (unless the kernel
+  // chooser opens).
+  const [guardKeys, setGuardKeys] = useState(false);
+  if (dialogOpen && !guardKeys) setGuardKeys(true);
+  const dialogContent = useRef<HTMLDivElement>(null);
+  useKeyGuard(guardKeys, dialogContent);
+  useEffect(() => {
+    if (!vm) setGuardKeys(false); // (the dialog is gone with the VM)
+  }, [!vm]);
+  const confirming = freshAuthModalProps.open;
+  const giveKeysBack = () => {
+    if (
+      isVisible &&
+      !confirming &&
+      !isInsideKeyboardBoundary(document.activeElement)
+    ) {
+      frameActions?.focus?.();
+    }
+  };
+  // (the security check that a start opens is not a keyboard boundary)
+  const wasConfirming = useRef(false);
+  useEffect(() => {
+    if (confirming) frameActions?.blur?.();
+    else if (wasConfirming.current) giveKeysBack();
+    wasConfirming.current = confirming;
+  }, [confirming]);
+  const choosingKernel = useRef(false);
+  const afterDialogClose = () => {
+    setGuardKeys(false);
+    if (!choosingKernel.current) giveKeysBack();
+    choosingKernel.current = false;
+  };
+
+  const vmDetails = (
+    <Button
+      size="small"
+      type="link"
+      style={{ paddingInline: 4 }}
+      onClick={() => openHostsPage("vms")}
+    >
+      VM details
+    </Button>
+  );
+  const barStyle = {
+    alignItems: "center",
+    background: UI_COLORS.inset,
+    borderBottom: `1px solid ${UI_COLORS.border}`,
+    display: "flex",
+    padding: "4px 6px",
+  } as const;
+  if (!vm || !state) {
+    // the kernel runs on a VM by this name, but not known which: no controls,
+    // which could start (and charge for) the other one
+    return accessProblem ? (
+      <KeyboardBoundary style={barStyle}>
+        <Space size={4} wrap role="group" aria-label={`VM ${vmName}`}>
+          <Typography.Text type="warning" role="status">
+            {accessProblem}
+          </Typography.Text>
+          {vmDetails}
+        </Space>
+      </KeyboardBoundary>
+    ) : null;
+  }
+  // only its owner can start, stop or extend a VM, and not from a project
+  // whose access to it doesn't work
+  const own = ownsKernelVm(vm) && !accessProblem;
   const failed = (title: string, err: unknown) =>
     setActionError({
       title,
@@ -458,18 +601,18 @@ function KernelVmChip({
     setActionError(undefined);
     if (fromDialog) dismissed.current.add("stopped").add("not ready");
     else dismissed.current.delete("not ready");
-    startGeneration.current = vm.stop_generation ?? 0;
+    const generation = vm.stop_generation ?? 0;
+    setPendingStart({ generation });
     try {
       const completed = await runFreshAuthAction(() => startKernelVm(vm));
       if (completed) {
         setStartedAt(Date.now());
         setNow(Date.now());
-      } else if (waiting.current.length > 0) {
-        setAskToStart(true); // the security check was cancelled
       }
+      setPendingStart(completed ? { generation, at: Date.now() } : undefined);
     } catch (err) {
+      setPendingStart(undefined);
       failed("Could not start", err);
-      if (waiting.current.length > 0) setAskToStart(true);
     } finally {
       setBusy(false);
       setRefresh((n) => n + 1);
@@ -501,17 +644,19 @@ function KernelVmChip({
   const extend = async () => {
     setBusy(true);
     setActionError(undefined);
+    // (the generation as shown here: the server refuses if the VM was stopped
+    // or started since, also while the user confirms their identity)
+    const request = {
+      id_or_name: vm.id,
+      extend_minutes: 60,
+      stop_generation: vm.stop_generation ?? 0,
+      idempotency_key: uuid(),
+    };
     try {
-      const minutesLeft = Math.max(
-        0,
-        Math.ceil((stopAt - Date.now()) / 60_000),
-      );
       await runFreshAuthAction(async () => {
-        await webapp_client.conat_client.hub.compute.startVm({
-          id_or_name: vm.id,
-          idempotency_key: uuid(),
+        await webapp_client.conat_client.hub.compute.extendVmAutoStop({
+          ...request,
           browser_id: webapp_client.browser_id,
-          stop_after_minutes: minutesLeft + 60,
         });
       });
     } catch (err) {
@@ -524,15 +669,16 @@ function KernelVmChip({
   const minutesToStop = Number.isFinite(stopAt)
     ? Math.max(0, Math.round((stopAt - now) / 60_000))
     : undefined;
-  /** close the dialog; held runs are dropped unless keepRuns */
-  const closeDialog = (keepRuns = false) => {
+  /** drop the held run and end a kernel that lost its VM */
+  const dropRuns = () => {
     dismiss();
-    if (!keepRuns) {
-      releaseRuns(false);
-      void actions?.halt().catch(() => undefined);
-    }
+    releaseRuns(false);
+    if (state !== "running") void endOldKernel();
   };
-  const held = waitingRuns > 0;
+  const keepWaiting = () => {
+    sshDeadline.current = Date.now() + SSH_WAIT_MS;
+    setSshTimedOut(false);
+  };
   const problem = actionError?.message ?? failure;
   const problemTitle =
     actionError?.title ?? (failure ? providerErrorSummary(failure) : "");
@@ -549,22 +695,19 @@ function KernelVmChip({
     startedAt != null
       ? Math.max(0, Math.round((now - startedAt) / 1000))
       : undefined;
+  const showConnecting =
+    state === "running" && (connecting === "came up" || (connecting && held));
   const cellsWaiting = held
     ? ` · ${waitingRuns === 1 ? "a run is" : `${waitingRuns} runs are`} waiting`
     : "";
   return (
-    // clicks here (and in the popups, which bubble through React portals)
-    // must not also open the kernel drawer this sits in
-    <span
-      onClick={(event) => event.stopPropagation()}
-      style={{ marginInlineStart: 8 }}
-    >
+    <KeyboardBoundary style={barStyle}>
       <Space size={4} wrap role="group" aria-label={`VM ${vm.name}: ${state}`}>
         <Tag
           color={
             minutesToStop != null &&
             minutesToStop <= AUTO_STOP_WARNING_MINUTES &&
-            !connecting
+            !showConnecting
               ? "orange"
               : STATE_COLOR[state]
           }
@@ -577,11 +720,11 @@ function KernelVmChip({
         >
           <span role="status">
             VM {state}
-            {state === "running" && connecting ? " · connecting" : ""}
-            {state !== "running" || connecting ? cellsWaiting : ""}
+            {showConnecting ? " · connecting" : ""}
+            {cellsWaiting}
           </span>
           {state === "starting" && elapsed != null ? ` · ${elapsed} s` : ""}
-          {minutesToStop != null && !connecting
+          {minutesToStop != null && !showConnecting
             ? ` · stops in ${
                 minutesToStop >= 60
                   ? `${Math.floor(minutesToStop / 60)} h ${minutesToStop % 60} min`
@@ -589,7 +732,7 @@ function KernelVmChip({
               }`
             : ""}
         </Tag>
-        {own && (state === "stopped" || state === "failed") && (
+        {own && down && (
           <Button
             size="small"
             type="primary"
@@ -600,140 +743,271 @@ function KernelVmChip({
           </Button>
         )}
         {problem && (
-          <Popover
-            trigger="click"
+          <ButtonPopover
             title={problemTitle}
-            content={problemDetails}
+            button={
+              <Button
+                danger
+                size="small"
+                type="link"
+                style={{ paddingInline: 4 }}
+                icon={<ExclamationCircleOutlined aria-hidden />}
+              >
+                {problemTitle}
+              </Button>
+            }
           >
-            <Button
-              danger
-              size="small"
-              type="link"
-              style={{ paddingInline: 4 }}
-              icon={<ExclamationCircleOutlined aria-hidden />}
-            >
-              {problemTitle}
-            </Button>
-          </Popover>
+            {() => problemDetails}
+          </ButtonPopover>
         )}
         {own && minutesToStop != null && (
           <Button
             size="small"
             loading={busy}
             onClick={() => void extend()}
-            aria-label={`Keep ${vm.name} running 1 hour longer`}
+            aria-label={`+1 h: keep ${vm.name} running 1 hour longer`}
           >
             +1 h
           </Button>
         )}
         {own && state === "running" && (
-          <Popconfirm
+          <ButtonPopover
             title={`Stop ${vm.name}?`}
-            description="The kernel stops with it."
-            okText="Stop VM"
-            onConfirm={() => void stop()}
+            button={
+              <Button size="small" loading={busy}>
+                Stop VM
+              </Button>
+            }
           >
-            <Button size="small" loading={busy}>
-              Stop VM
-            </Button>
-          </Popconfirm>
+            {(close) => (
+              <>
+                <Typography.Paragraph>
+                  The kernel stops with it.
+                </Typography.Paragraph>
+                <Space>
+                  <Button size="small" onClick={close}>
+                    Cancel
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    onClick={() => {
+                      close();
+                      void stop();
+                    }}
+                  >
+                    Stop VM
+                  </Button>
+                </Space>
+              </>
+            )}
+          </ButtonPopover>
         )}
-        {held && (state !== "running" || connecting) && (
+        {held && (
           <Button
             size="small"
             type="link"
             style={{ paddingInline: 4 }}
-            onClick={() => {
-              releaseRuns(false);
-              void actions?.halt().catch(() => undefined);
-            }}
+            onClick={dropRuns}
           >
             Cancel run
           </Button>
         )}
-        <Button
-          size="small"
-          type="link"
-          style={{ paddingInline: 4 }}
-          onClick={() => openHostsPage("vms")}
-        >
-          VM details
-        </Button>
+        {accessProblem && (
+          <Typography.Text type="warning" role="status">
+            {accessProblem}
+          </Typography.Text>
+        )}
+        {vmDetails}
       </Space>
       <Modal
-        open={askToStart && dialogKind != null}
-        title={`${vm.name} is ${state === "failed" ? "not running" : state}`}
-        onCancel={() => closeDialog(held && dialogKind === "not ready")}
-        footer={[
-          <Button
-            key="kernel"
-            onClick={() => {
-              closeDialog();
-              void actions?.show_select_kernel("user request");
-            }}
-          >
-            Choose another kernel
-          </Button>,
-          own && dialogKind === "stopped" ? (
+        open={dialogOpen}
+        title={
+          heldPrompt === "unreachable"
+            ? `${vm.name} can't be reached yet`
+            : `${vm.name} is ${state === "failed" ? "not running" : state}`
+        }
+        onCancel={dropRuns}
+        afterClose={afterDialogClose}
+        modalRender={(node) => (
+          <KeyboardBoundary>
+            <div ref={dialogContent} tabIndex={-1} style={{ outline: "none" }}>
+              {node}
+            </div>
+          </KeyboardBoundary>
+        )}
+        footer={
+          <Space wrap style={{ justifyContent: "flex-end" }}>
             <Button
-              key="start"
-              type="primary"
-              loading={busy}
               onClick={() => {
-                setAskToStart(false);
-                if (!held) void actions?.halt().catch(() => undefined);
-                void start({ fromDialog: true });
+                choosingKernel.current = true;
+                dropRuns();
+                void actions?.show_select_kernel("user request");
               }}
             >
-              {held ? `Start ${vm.name} and run` : `Start ${vm.name}`}
+              Choose another kernel
             </Button>
-          ) : (
-            <Button key="ok" type="primary" onClick={() => closeDialog(held)}>
-              OK
-            </Button>
-          ),
-        ]}
+            {held && <Button onClick={dropRuns}>Don&apos;t run</Button>}
+            {heldPrompt === "unreachable" ? (
+              <Button type="primary" onClick={keepWaiting}>
+                Keep waiting
+              </Button>
+            ) : own && down ? (
+              <Button
+                type="primary"
+                loading={busy}
+                onClick={() => {
+                  setAskToStart(false);
+                  if (!held) void endOldKernel();
+                  void start({ fromDialog: true });
+                }}
+              >
+                {held ? `Start ${vm.name} and run` : `Start ${vm.name}`}
+              </Button>
+            ) : !held ? (
+              <Button type="primary" onClick={dropRuns}>
+                OK
+              </Button>
+            ) : null}
+          </Space>
+        }
       >
-        <Typography.Paragraph>
-          This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which is{" "}
-          {state === "starting"
-            ? `still starting${elapsed != null ? ` (${elapsed} s so far)` : ""}`
-            : state === "stopping"
-              ? "stopping"
-              : state === "failed"
-                ? "not running"
-                : "stopped"}
-          , so the code can&apos;t run yet.
-        </Typography.Paragraph>
-        {dialogKind === "stopped" && problem && (
-          <Typography.Paragraph type="danger">
-            {actionError
-              ? problemTitle
-              : `Its last start failed: ${problemTitle}`}
-            .
-          </Typography.Paragraph>
+        {heldPrompt === "unreachable" ? (
+          <>
+            <Typography.Paragraph>
+              This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>. It is
+              running, but this project could not connect to it over SSH so far,
+              so your code has not run.
+            </Typography.Paragraph>
+            <Typography.Paragraph type="secondary">
+              CoCalc keeps trying, and your code runs as soon as the VM answers.
+              If it never does, look at the VM&apos;s details, or choose another
+              kernel, such as one in this project.
+            </Typography.Paragraph>
+          </>
+        ) : (
+          <>
+            <Typography.Paragraph>
+              This notebook&apos;s kernel runs on the VM <b>{vm.name}</b>, which
+              is{" "}
+              {state === "starting"
+                ? `still starting${elapsed != null ? ` (${elapsed} s so far)` : ""}`
+                : state === "stopping"
+                  ? "stopping"
+                  : state === "failed"
+                    ? "not running"
+                    : "stopped"}
+              , so the code can&apos;t run yet.
+            </Typography.Paragraph>
+            {down && problem && (
+              <Typography.Paragraph type="danger">
+                {actionError
+                  ? problemTitle
+                  : `Its last start failed: ${problemTitle}`}
+                .
+              </Typography.Paragraph>
+            )}
+            {down && problemDetails}
+            <Typography.Paragraph type="secondary">
+              {held
+                ? state === "stopping"
+                  ? "Once it has stopped, you can start it again here; your code runs once it is up."
+                  : own
+                    ? "Start it and your code runs as soon as it is up (usually about 2 minutes)."
+                    : accessProblem
+                      ? `${accessProblem} Your code runs once the VM is up and can be reached.`
+                      : "It belongs to another collaborator, who can start it; your code runs as soon as it is up."
+                : state === "starting"
+                  ? "Starting usually takes about 2 minutes; run the cell again once the VM is running."
+                  : state === "stopping"
+                    ? "Once it has stopped, you can start it again here."
+                    : own
+                      ? "Starting it usually takes about 2 minutes; run the cell again once it is running."
+                      : accessProblem
+                        ? accessProblem
+                        : "It belongs to another collaborator, who can start it; run the cell again once it is running."}{" "}
+              Or choose another kernel, such as one in this project.
+            </Typography.Paragraph>
+          </>
         )}
-        {dialogKind === "stopped" && problemDetails}
-        <Typography.Paragraph type="secondary">
-          {held
-            ? state === "stopping"
-              ? "Once it has stopped, you can start it again here; your code runs once it is up."
-              : state === "starting"
-                ? "Your code runs as soon as it is up (starting usually takes about 2 minutes)."
-                : own
-                  ? "Start it and your code runs as soon as it is up (usually about 2 minutes)."
-                  : "It belongs to another collaborator, who can start it; your code runs as soon as it is up."
-            : state === "starting"
-              ? "Starting usually takes about 2 minutes; run the cell again once the VM is running."
-              : state === "stopping"
-                ? "Once it has stopped, you can start it again here."
-                : own
-                  ? "Starting it usually takes about 2 minutes; run the cell again once it is running."
-                  : "It belongs to another collaborator, who can start it; run the cell again once it is running."}{" "}
-          Or choose another kernel, such as one in this project.
-        </Typography.Paragraph>
       </Modal>
       <FreshAuthModal {...freshAuthModalProps} />
-    </span>
+    </KeyboardBoundary>
+  );
+}
+
+/** Keep keys pressed in an overlay (in a KeyboardBoundary) from the notebook's
+ * shortcuts, which listen on the window. For a modal one, given its content,
+ * also those pressed while the focus is still, or again, elsewhere. */
+function useKeyGuard(active: boolean, modal?: RefObject<HTMLElement | null>) {
+  useLayoutEffect(() => {
+    if (!active) return;
+    const elsewhere = (event: KeyboardEvent) => {
+      if (modal == null || isInsideKeyboardBoundary(event)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      modal.current?.focus();
+    };
+    const inside = (event: KeyboardEvent) => {
+      // (Escape closes the overlay by a listener on the window too)
+      if (event.key !== "Escape" && isInsideKeyboardBoundary(event))
+        event.stopPropagation();
+    };
+    window.addEventListener("keydown", elsewhere, true);
+    document.addEventListener("keydown", inside);
+    return () => {
+      window.removeEventListener("keydown", elsewhere, true);
+      document.removeEventListener("keydown", inside);
+    };
+  }, [active]);
+}
+
+/** A button's popover. The notebook's shortcuts don't act behind it, the focus
+ * moves into it, and goes back to the button when it closes. */
+function ButtonPopover({
+  title,
+  button,
+  children,
+}: {
+  title: string;
+  button: ReactNode;
+  children: (close: () => void) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLSpanElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  useKeyGuard(open);
+  const change = (next: boolean) => {
+    // (not after a click elsewhere, which moves the focus itself)
+    if (!next && content.current?.contains(document.activeElement)) {
+      trigger.current?.querySelector("button")?.focus();
+    }
+    setOpen(next);
+  };
+  return (
+    <Popover
+      trigger="click"
+      open={open}
+      onOpenChange={change}
+      afterOpenChange={(visible) => {
+        if (visible) content.current?.focus();
+      }}
+      title={title}
+      content={
+        <KeyboardBoundary>
+          <div
+            ref={content}
+            role="dialog"
+            aria-label={title}
+            tabIndex={-1}
+            style={{ outline: "none" }}
+          >
+            {children(() => change(false))}
+          </div>
+        </KeyboardBoundary>
+      }
+    >
+      <span ref={trigger}>{button}</span>
+    </Popover>
   );
 }

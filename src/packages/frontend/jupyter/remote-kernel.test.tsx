@@ -9,6 +9,7 @@ import {
   probeRemoteKernel,
   listKernelVms,
   listOtherKernelVms,
+  listKernelVmAliases,
   connectKernelVmToProject,
   startKernelVm,
 } from "./remote-kernel-service";
@@ -22,6 +23,7 @@ jest.mock("./remote-kernel-service", () => ({
   probeRemoteKernel: jest.fn(),
   listKernelVms: jest.fn(),
   listOtherKernelVms: jest.fn(),
+  listKernelVmAliases: jest.fn(),
   connectKernelVmToProject: jest.fn(),
   startKernelVm: jest.fn(),
 }));
@@ -67,6 +69,12 @@ describe("remote kernel setup", () => {
     (probeRemoteKernel as jest.Mock).mockResolvedValue(cpuProbe);
     (listKernelVms as jest.Mock).mockResolvedValue([]);
     (listOtherKernelVms as jest.Mock).mockResolvedValue([]);
+    (listKernelVmAliases as jest.Mock).mockResolvedValue(
+      new Map([
+        ["hs2", "vm1"],
+        ["lab", "vm2"],
+      ]),
+    );
   });
 
   async function connect(user) {
@@ -150,6 +158,32 @@ describe("remote kernel setup", () => {
     expect(setupRemoteKernel).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).toBeNull();
   }, 30_000);
+
+  it("sets nothing up after the notebook was closed while it waited to retry", async () => {
+    jest.useFakeTimers();
+    try {
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const onRegistered = jest.fn();
+      (setupRemoteKernel as jest.Mock).mockRejectedValueOnce(
+        Error("Connection to 203.0.113.7 port 22 timed out"),
+      );
+      const { unmount } = render(
+        <RemoteKernel project_id="p" onRegistered={onRegistered} />,
+      );
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      await connect(user);
+      await user.click(screen.getByRole("button", { name: "Set up kernel" }));
+      await screen.findByText(/retrying, attempt 2/);
+      unmount();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(15_000);
+      });
+      expect(setupRemoteKernel).toHaveBeenCalledTimes(1);
+      expect(onRegistered).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it("(control) does not retry a setup that failed for another reason", async () => {
     const user = userEvent.setup();
@@ -393,15 +427,19 @@ describe("remote kernel setup", () => {
     act(() =>
       report([
         { step: "connect", message: "Connecting to jupyter", at: 1 },
-        { step: "torch", message: "Installing PyTorch for CUDA 12.8", at: 2 },
+        { step: "html", message: "<img src=x onerror=alert(1)>", at: 2 },
+        { step: "torch", message: "Installing PyTorch for CUDA 12.8", at: 3 },
       ]),
     );
     const steps = await screen.findByRole("list", { name: "Setup steps" });
     const items = within(steps).getAllByRole("listitem");
-    expect(items).toHaveLength(2);
+    expect(items).toHaveLength(3);
     expect(items[0]).toHaveTextContent("Connecting to jupyter ✓");
-    expect(items[1]).toHaveTextContent("Installing PyTorch for CUDA 12.8…");
-    expect(items[1]).toHaveAttribute("aria-current", "step");
+    // plain text only
+    expect(items[1]).toHaveTextContent("<img src=x onerror=alert(1)> ✓");
+    expect(steps.querySelector("img")).toBeNull();
+    expect(items[2]).toHaveTextContent("Installing PyTorch for CUDA 12.8…");
+    expect(items[2]).toHaveAttribute("aria-current", "step");
     finish("reflect-jupyter");
   });
 
@@ -558,6 +596,79 @@ describe("remote kernel setup", () => {
       } finally {
         jest.useRealTimers();
       }
+    });
+
+    it("offers neither of two VMs with the same name, and says why", async () => {
+      (listKernelVms as jest.Mock).mockResolvedValue([
+        gpuVm("stopped"),
+        {
+          ...gpuVm("ready"),
+          id: "vm-2",
+          owner_account_id: "someone-else",
+          project_access_state: "degraded",
+        },
+      ]);
+      const user = userEvent.setup();
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      expect(await screen.findAllByText(/Two VMs named hs2/)).toHaveLength(2);
+      expect(screen.getByRole("button", { name: "Use hs2" })).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Start and use hs2" }),
+      ).toBeDisabled();
+    });
+
+    it("does not offer a VM whose access is pending or degraded", async () => {
+      for (const project_access_state of ["pending", "degraded"]) {
+        (listKernelVms as jest.Mock).mockResolvedValue([
+          { ...gpuVm("ready"), project_access_state },
+        ]);
+        const user = userEvent.setup();
+        const { unmount } = render(
+          <RemoteKernel project_id="p" onRegistered={jest.fn()} />,
+        );
+        await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+        expect(
+          await screen.findByRole("button", { name: "Use hs2" }),
+        ).toBeDisabled();
+        unmount();
+      }
+    });
+
+    it("does not connect if the alias became another VM's meanwhile", async () => {
+      (listKernelVms as jest.Mock).mockResolvedValue([gpuVm("ready")]);
+      const user = userEvent.setup();
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+      const use = await screen.findByRole("button", { name: "Use hs2" });
+      (listKernelVmAliases as jest.Mock).mockResolvedValue(
+        new Map([["hs2", "vm2"]]),
+      );
+      await user.click(use);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "another VM of the same name",
+      );
+      expect(probeRemoteKernel).not.toHaveBeenCalled();
+    });
+
+    it("never replaces the VM list by an older one", async () => {
+      let answerOld!: (rows: any[]) => void;
+      (listKernelVms as jest.Mock)
+        .mockReturnValueOnce(new Promise((resolve) => (answerOld = resolve)))
+        .mockResolvedValue([gpuVm("ready")]);
+      const user = userEvent.setup();
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      const trigger = screen.getByRole("button", { name: "Remote kernel" });
+      await user.click(trigger);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await user.click(trigger);
+      await screen.findByRole("button", { name: "Use hs2" });
+      await act(async () => {
+        answerOld([gpuVm("stopped")]);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(screen.getByRole("button", { name: "Use hs2" })).toBeEnabled();
     });
 
     it("can be used again after closing it while a VM was starting", async () => {
