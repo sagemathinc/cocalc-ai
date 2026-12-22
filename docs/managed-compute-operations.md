@@ -41,7 +41,13 @@ To clear it, make the lookup succeed; do not edit the VM's metadata:
 ## A second provider instance
 
 Alert: "Managed compute VM has a second provider instance" (repeated daily as
-"still has a second provider instance" while the instance exists).
+"still has a second provider instance" while the worker's check finds it).
+
+The check runs with the worker's current credentials. If they are now for
+another provider account, or fail there, the record is kept but no reminder is
+sent (only a log line, "could not check a conflicting managed compute
+instance"). So the absence of a reminder does not mean the instance is gone:
+the first alert stays open until someone has checked that account.
 
 A create answered late, after another create's instance had become the VM's.
 The late one has the VM's name, and the worker does NOT stop or delete it: it
@@ -58,9 +64,9 @@ Before deleting it by hand, check at the provider, against the alert:
 3. delete only the instance (keep the VM's disks: the boot disk and /home
    volume belong to the VM).
 
-The worker drops its record of the instance once the provider no longer lists
-it (an instance the worker could not check is kept), and the daily reminder
-stops.
+The worker drops its record of the instance, and the daily reminder stops, once
+the provider says it is gone (the record of an instance the worker could not
+check is kept).
 
 The protection lasts as long as the VM's row: the provider inventory protects
 an instance named like a VM only while that VM is not deleted. Once the VM row

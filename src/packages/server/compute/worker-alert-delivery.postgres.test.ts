@@ -46,7 +46,11 @@ beforeEach(async () => {
 afterEach(() => releaseHung?.());
 
 // A VM with one queued alert (ids order the batch when all are due).
-async function queued(subject: string, id = randomUUID()) {
+async function queued(
+  subject: string,
+  id = randomUUID(),
+  extra: Record<string, unknown> = {},
+) {
   await getPool().query(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,provider,region,machine_type,provider_instance_id,desired_pricing_model,effective_pricing_model,instance_generation,state,desired_state,metadata)
      VALUES ($1::uuid,$2,$3,'alerts',$1::uuid::text || '.example',2,'account-prepaid','nebius','eu-north1','cpu-d3','box','on_demand','on_demand',1,'stopped','stopped',$4)`,
@@ -61,6 +65,7 @@ async function queued(subject: string, id = randomUUID()) {
             subject,
             body: "b",
             queued_at: new Date().toISOString(),
+            ...extra,
           },
         ],
       },
@@ -88,6 +93,52 @@ it("a hung send does not hold up another VM's alert, and is not sent again while
   expect((await getComputeVmById(a))!.metadata.delivered_alerts).toEqual([
     "k-hangs",
   ]);
+});
+
+it("a hung send that fills the batch does not take the next batch's places: later passes reach the others, and the same VM's other alert", async () => {
+  const a = await queued("hangs", "00000000-0000-4000-8000-000000000001");
+  const b = await queued("healthy", "00000000-0000-4000-8000-000000000002");
+  expect(await deliverQueuedComputeAlerts(1, 200)).toBe(0);
+  expect(sends).toEqual(["hangs"]);
+  // A never settles meanwhile
+  expect(await deliverQueuedComputeAlerts(1, 200)).toBe(1);
+  expect(sends).toEqual(["hangs", "healthy"]);
+  expect(await queue(b)).toBeUndefined();
+  // a second alert of A's own VM is due too
+  await getPool().query(
+    `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{pending_alerts}',
+       metadata->'pending_alerts' || $2::jsonb) WHERE id=$1`,
+    [
+      a,
+      JSON.stringify([
+        { key: "k-second", subject: "second", body: "b", queued_at: "" },
+      ]),
+    ],
+  );
+  expect(await deliverQueuedComputeAlerts(1, 200)).toBe(1);
+  expect(sends).toEqual(["hangs", "healthy", "second"]);
+  expect((await queue(a)).map(({ key }) => key)).toEqual(["k-hangs"]);
+  // nothing else is due, and the hung one is still not sent again
+  expect(await deliverQueuedComputeAlerts(1, 200)).toBe(0);
+  releaseHung!();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(await queue(a)).toBeUndefined();
+  expect(sends).toEqual(["hangs", "healthy", "second"]);
+});
+
+it("a malformed next attempt time is due now, and does not fail the scan for the others", async () => {
+  await queued("malformed", undefined, { next_attempt_at: "soon" });
+  await queued("impossible", undefined, {
+    next_attempt_at: "2026-02-31T00:00:00.000Z",
+  });
+  await queued("later", undefined, {
+    next_attempt_at: new Date(Date.now() + 60_000).toISOString(),
+  });
+  await queued("past", undefined, {
+    next_attempt_at: new Date(Date.now() - 1_000).toISOString(),
+  });
+  expect(await deliverQueuedComputeAlerts(100, 200)).toBe(3);
+  expect([...sends].sort()).toEqual(["impossible", "malformed", "past"]);
 });
 
 it("alerts that keep failing back off, so more of them than a batch cannot keep a healthy one waiting", async () => {

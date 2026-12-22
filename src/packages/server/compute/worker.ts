@@ -2793,7 +2793,11 @@ export async function deliverQueuedComputeAlerts(
   sendTimeoutMs = QUEUED_ALERT_SEND_TIMEOUT_MS,
 ): Promise<number> {
   let delivered = 0;
-  for (const vm of await listComputeVmsWithQueuedAlerts(limit)) {
+  // (the ones still being sent are left out before the limit applies, so
+  // hung sends never take a batch's places from the others)
+  for (const vm of await listComputeVmsWithQueuedAlerts(limit, [
+    ...alertSendsInFlight,
+  ])) {
     for (const alert of queuedAlerts(vm)) {
       const due = Date.parse(alert.next_attempt_at ?? "");
       if (Number.isFinite(due) && due > Date.now()) continue;
@@ -3429,8 +3433,9 @@ async function recordAcceptedCreate(
 // become the VM's own (adopted by a later create or lookup by name), and a
 // stop or delete racing that would lose the VM's instance. The provider
 // inventory keeps it, as any instance with a VM's name, reminds an admin
-// daily while it exists, and drops the record once the provider no longer
-// has it.
+// daily while a check still finds it (one that cannot be checked is kept, and
+// logged, without a reminder), and drops the record once the provider no
+// longer has it.
 export interface ConflictingInstance {
   instance_id: string;
   generation: number;
@@ -3486,28 +3491,24 @@ export function sameInstance(
   );
 }
 
-// Whether this is the VM's own instance: its id, where the VM is, in the
-// account its confirmed create recorded. (A VM's instance from before
-// accounts were recorded has none: it is compared without one.)
+// Whether this is certainly the VM's own instance. A provider's own id is
+// enough. Where the id is only a name (GCP), another project or zone can have
+// the same one: the VM's latest create, whatever its state, must have been
+// sent to exactly this account, region and zone. Anything unknown is no
+// evidence: the instance is then kept aside and alerted, never dropped.
 function isVmOwnInstance(
   vm: ComputeVmRow,
   instance: InstanceIdentity,
 ): boolean {
+  if (instance.instance_id !== vm.provider_instance_id) return false;
+  if (!instanceNamesUniquePerZone(vm)) return true;
   const marker = vm.metadata?.provider_create as
     | ProviderCreateMarker
     | undefined;
-  const confirmed =
-    marker?.state === "confirmed" &&
-    marker.instance_id === vm.provider_instance_id;
-  const account = confirmed ? (marker.account ?? null) : null;
-  return sameInstance(
-    {
-      instance_id: vm.provider_instance_id,
-      account: account ?? instance.account,
-      region: confirmed ? marker.region : vm.region,
-      zone: confirmed ? marker.zone : vm.zone,
-    },
-    instance,
+  return (
+    !!marker?.account &&
+    !!marker.zone &&
+    sameInstance({ ...marker, instance_id: vm.provider_instance_id }, instance)
   );
 }
 
@@ -3548,7 +3549,7 @@ function conflictingInstanceAlertBody(
   },
 ) {
   const where = `${vm.provider}, account '${conflict.account ?? "unknown"}', region '${conflict.region}', zone '${conflict.zone ?? "unknown"}'`;
-  return `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}) has a second provider instance with its name '${providerComputeInstanceName(vm)}': instance '${conflict.instance_id}' (${where}). It was NOT stopped or deleted, and it is still running at the provider and costing money (it is not billed to anyone). Before deleting it by hand, check at the provider that: the instance id is '${conflict.instance_id}', in exactly that account, region and zone; and it is NOT the VM's current instance, '${vm.provider_instance_id}'${vm.zone ? ` in zone '${vm.zone}'` : ""} (read the VM again first: a later create can adopt the second instance as the VM's own, and then it must stay). This alert repeats daily while the instance exists. See docs/managed-compute-operations.md.`;
+  return `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}) has a second provider instance with its name '${providerComputeInstanceName(vm)}': instance '${conflict.instance_id}' (${where}). It was NOT stopped or deleted, and it is still running at the provider and costing money (it is not billed to anyone). Before deleting it by hand, check at the provider that: the instance id is '${conflict.instance_id}', in exactly that account, region and zone; and it is NOT the VM's current instance, '${vm.provider_instance_id}'${vm.zone ? ` in zone '${vm.zone}'` : ""} (read the VM again first: a later create can adopt the second instance as the VM's own, and then it must stay). This alert repeats daily while the worker can still see the instance; if it cannot check there (e.g. the credentials are now for another account), no reminder follows, so do not take silence as its deletion. See docs/managed-compute-operations.md.`;
 }
 
 // (queued in the same write that records the conflict)

@@ -46,7 +46,7 @@ let afterNextRead: (() => void) | undefined;
 // runs while the VM's public address is allocated (before the create)
 let duringAddress: (() => void) | undefined;
 // the provider account of the credentials a create is sent with
-let sendAccount = "project-1";
+let sendAccount: string | undefined = "project-1";
 let afterCreateMade: (() => void) | undefined;
 let lookupError: Error | undefined;
 // runs while a lookup is under way
@@ -1644,4 +1644,116 @@ describe("instance identity includes the provider account", () => {
     expect(alerts[0].body).toContain("account 'project-A'");
     expect(alerts[0].subject).toContain("project-A");
   });
+
+  // attempt A (project-A) answers late, while the mark is attempt B's
+  const lateAnswer = (mark: any, conflicts?: any[]) => {
+    vmRow = nebiusVm({
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      ready_at: new Date(T0 - 3_600_000),
+      provider_instance_id: "box-instance",
+      metadata: { provider_generation_provisioning: false },
+    });
+    sendAccount = "project-A";
+    afterCreateMade = () => {
+      vmRow = {
+        ...vmRow,
+        metadata: {
+          ...vmRow.metadata,
+          ...(conflicts ? { conflicting_instances: conflicts } : {}),
+          provider_create: {
+            generation: 2,
+            provider: "gcp",
+            name: "box-instance",
+            requested_at: new Date(spaced(0) + 1_000).toISOString(),
+            region: "us-west1",
+            zone: "us-west1-a",
+            prior_instance_id: "box-instance",
+            ...mark,
+          },
+        },
+      };
+    };
+  };
+  const confirmed = { state: "confirmed", instance_id: "box-instance" };
+
+  it.each([
+    ["B is pending", { state: "pending", account: "project-B" }],
+    ["B is absent", { state: "absent", account: "project-B" }],
+    ["B is pending, account unknown", { state: "pending" }],
+    ["B is confirmed, account unknown", confirmed],
+    [
+      "B is pending in another zone",
+      { state: "pending", account: "project-A", zone: "us-west1-b" },
+    ],
+  ])(
+    "GCP: A answers while %s: A's instance is a conflict, not the VM's own",
+    async (_label, mark) => {
+      lateAnswer(mark);
+      await expect(work("provision", spaced(0))).rejects.toThrow(
+        "a conflicting instance",
+      );
+      expect(vmRow.metadata.conflicting_instances).toEqual([
+        expect.objectContaining({
+          instance_id: "box-instance",
+          zone: "us-west1-a",
+          account: "project-A",
+        }),
+      ]);
+      expect(vmRow.metadata.provider_create).toMatchObject(mark);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0].subject).toContain("project-A");
+    },
+  );
+
+  it("GCP: neither account is known: no evidence that A's instance is the VM's own", async () => {
+    lateAnswer(confirmed);
+    sendAccount = undefined;
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "a conflicting instance",
+    );
+    expect(vmRow.metadata.conflicting_instances).toHaveLength(1);
+    expect(alerts).toHaveLength(1);
+  });
+
+  it("GCP: A answers while B is pending, then B's create is found: B's is the VM's, and A stays a conflict", async () => {
+    lateAnswer({ state: "pending", account: "project-B" });
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "a conflicting instance",
+    );
+    await work("reconcile", spaced(1)).catch(() => undefined);
+    expect(vmRow.metadata.provider_create).toMatchObject({
+      state: "confirmed",
+      account: "project-B",
+    });
+    expect(vmRow.metadata.conflicting_instances).toEqual([
+      expect.objectContaining({ account: "project-A" }),
+    ]);
+  });
+
+  it.each([
+    ["pending", { state: "pending", account: "project-A" }],
+    ["confirmed", { ...confirmed, account: "project-A" }],
+  ])(
+    "GCP: a newer create %s in the same project and zone has the same instance: it is the VM's own, and no longer a conflict",
+    async (_label, mark) => {
+      lateAnswer(mark, [
+        {
+          instance_id: "box-instance",
+          generation: 2,
+          requested_at: new Date(spaced(0)).toISOString(),
+          region: "us-west1",
+          zone: "us-west1-a",
+          account: "project-A",
+          recorded_at: new Date(spaced(0)).toISOString(),
+        },
+      ]);
+      await work("provision", spaced(0)).catch((err) =>
+        expect(`${err}`).not.toContain("conflicting instance"),
+      );
+      expect(vmRow.metadata.conflicting_instances ?? []).toEqual([]);
+      expect(alerts).toEqual([]);
+    },
+  );
 });
