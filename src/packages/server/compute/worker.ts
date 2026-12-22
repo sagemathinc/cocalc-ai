@@ -2250,8 +2250,10 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   }
   // Ready only for the start and instance that were checked: written from
   // the locked row, never over an owner's newer stop or start (a start that
-  // only changed the shutdown timer just costs one more check).
-  const readyWrite = await updateVmIf(
+  // only changed the shutdown timer just costs one more check). A lock
+  // conflict is a plain error, as updateComputeVm's was (no whole-work
+  // retry).
+  const readyWrite = await updateComputeVmIf(
     vm.id,
     (row) =>
       row.desired_state === "running" &&
@@ -2502,6 +2504,9 @@ async function updateVmIfRetryingLockConflicts(
 // locked current row: a concurrent write to its other keys (e.g. an owner's
 // new start, which resets the failure count and marks the start) is kept,
 // never overwritten with a copy read before an await.
+// A lock conflict here propagates as a plain error, as updateComputeVm's
+// did: never a retryable one, which would replay the whole work (a funding
+// transition, a stop) after a newer intent such as a delete or a start.
 async function updateVmPatchingMetadata(
   id: string,
   updates: Partial<ComputeVmRow>,
@@ -2509,7 +2514,7 @@ async function updateVmPatchingMetadata(
     metadata: NonNullable<ComputeVmRow["metadata"]>,
   ) => ComputeVmRow["metadata"],
 ): Promise<ComputeVmRow | undefined> {
-  const { vm } = await updateVmIf(
+  const { vm } = await updateComputeVmIf(
     id,
     () => true,
     (row) => ({ ...updates, metadata: patch(row.metadata ?? {}) }),
@@ -3301,10 +3306,12 @@ async function stopCurrentVm(
     public_ip: null,
   });
   // From the locked row: an owner's start (or delete) during the stop above
-  // gets the state, and the work, that it needs, not a stale "stopped".
+  // gets the state, and the work, that it needs, not a stale "stopped". A
+  // lock conflict is a plain error, as updateComputeVm's was: a retryable one
+  // would replay the stop after a newer start.
   let final = transition;
   const next = (
-    await updateVmIf(
+    await updateComputeVmIf(
       vm.id,
       () => true,
       (row) => {
