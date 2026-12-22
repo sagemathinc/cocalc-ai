@@ -61,14 +61,14 @@ export const CLAUDE_CODE_QUALIFICATION: QualifiedHarnessCandidate = {
   protocolVersion: 1,
   package: {
     name: "@agentclientprotocol/claude-agent-acp",
-    version: "0.113.0",
+    version: "0.119.0",
     integrity:
-      "sha512-fXX8ulGhIg8qHNsy8iQgPV1ZtISwUSqIAmc0/CN2CgiAeMP1wOn0xbzwwOIKLXqoiNoOkvreT2dqvMhwSFKClw==",
-    gitHead: "764fb84f9f668dc1b490aa726ee982c1e53ccd7e",
+      "sha512-WNUv2JCsADNzQMbjTCGmmVc+ToMwQ3onGBgIIEs4Jbg7hlpmi5KkJensVFef8rHbwNfGYmuyH3INEWPZgBfJ5g==",
+    gitHead: "53364f570a4905c79a848e12412c83263fb5b307",
     node: ">=22",
-    supersededVersions: ["0.81.1", "0.85.1", "0.93.0"],
-    // The previous pin: hosts that still run it accept only 0.81.1, 0.85.1
-    // and 0.93.0.
+    supersededVersions: ["0.81.1", "0.85.1", "0.93.0", "0.113.0"],
+    // Hosts on the 0.93.0 pin accept only 0.81.1, 0.85.1 and 0.93.0; later
+    // hosts accept any qualified revision.
     hostCompatibleRevision: "0.93.0",
   },
   launch: {
