@@ -1002,6 +1002,13 @@ export interface HostStorageAdmissionMetrics {
   maintenance_io_capped?: boolean;
   /** Whether the disks maintenance used were mostly idle; both are needed. */
   maintenance_disks_idle?: boolean;
+  /** The same two facts for the project pool (per-project and pool io.max). */
+  project_pool_io_capped?: boolean;
+  project_pool_disks_idle?: boolean;
+  /** Whether the pool's normal budget (read from the policy) was current. */
+  project_pool_budget_source?: "policy" | "missing";
+  /** How long that budget has been missing on an enforcing host (alert at >= 10 min). */
+  project_pool_budget_missing_ms?: number;
   uncontained_io_full_avg10?: number;
   effective_io_full_avg10?: number;
   lifecycle_active: number;
