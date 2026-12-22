@@ -24,6 +24,7 @@ import {
   kernelVmAlias,
   listKernelVms,
   listOtherKernelVms,
+  ownsKernelVm,
   connectKernelVmToProject,
   startKernelVm,
   setupRemoteKernel,
@@ -59,7 +60,7 @@ const SSH_WAIT_MS = 4 * 60_000;
 
 /** SSH failures that a VM still coming up produces (worth waiting out). */
 export function isTransientSshError(error: string): boolean {
-  return /timed out|connection refused|no route to host|could not resolve hostname|connection closed|connection reset|network is unreachable|kex_exchange_identification|banner exchange/i.test(
+  return /VM is not running|timed out|connection refused|no route to host|could not resolve hostname|connection closed|connection reset|network is unreachable|kex_exchange_identification|banner exchange/i.test(
     error,
   );
 }
@@ -131,6 +132,8 @@ export default function RemoteKernel({
     setHost("");
     setChecking(false);
     setBusy(false);
+    setStartingVm(undefined);
+    setConnectingVm(undefined);
     return () => {
       generation.current++;
     };
@@ -152,11 +155,19 @@ export default function RemoteKernel({
       active = false;
     };
   }, [open, project_id]);
+  // Drop whatever this dialog is waiting for (its result is ignored), e.g. a
+  // VM start: the VM still starts, but the dialog no longer waits for it.
+  function supersede(): number {
+    setStartingVm(undefined);
+    setConnectingVm(undefined);
+    setChecking(false);
+    return ++generation.current;
+  }
   // Use a managed VM: start it first if needed, then connect to its alias.
   // Its host key is trusted on first use, as the project's managed SSH config
   // (StrictHostKeyChecking accept-new) already does for this alias.
   async function connectVm(vm: ComputeVm) {
-    const current = ++generation.current;
+    const current = supersede();
     const alias = kernelVmAlias(vm);
     setError(undefined);
     setHost(alias);
@@ -227,7 +238,7 @@ export default function RemoteKernel({
   }
   // Connect one of the user's other VMs to this project, then use it.
   async function connectOtherVm(vm: ComputeVm) {
-    const current = ++generation.current;
+    const current = supersede();
     setError(undefined);
     setConnectingVm(vm.name);
     let connected: ComputeVm | undefined;
@@ -285,7 +296,7 @@ export default function RemoteKernel({
     form.setFieldsValue(values);
   }
   async function connect(target = host, trustNewHost = false) {
-    const current = ++generation.current;
+    const current = supersede();
     setHost(target);
     setProbe(undefined);
     setChecking(true);
@@ -319,15 +330,14 @@ export default function RemoteKernel({
     }
   }
   function changeHost(value: string) {
-    generation.current++;
+    supersede();
     setHost(value);
     setProbe(undefined);
-    setChecking(false);
     setError(undefined);
   }
   async function submit(values: RemoteKernelSetup) {
     if (busy || checking || !probe) return;
-    const current = ++generation.current;
+    const current = supersede();
     setBusy(true);
     setError(undefined);
     try {
@@ -422,8 +432,7 @@ export default function RemoteKernel({
         width={560}
         onCancel={() => {
           if (!busy) {
-            generation.current++;
-            setChecking(false);
+            supersede();
             setOpen(false);
           }
         }}
@@ -478,6 +487,9 @@ export default function RemoteKernel({
                       <span>
                         <strong>{vm.name}</strong> · {gpu} ·{" "}
                         {ready ? "running" : vm.state}
+                        {ready || ownsKernelVm(vm)
+                          ? ""
+                          : " (only its owner can start it)"}
                       </span>
                       <Button
                         size="small"
@@ -485,7 +497,11 @@ export default function RemoteKernel({
                           host === kernelVmAlias(vm) ? "primary" : "default"
                         }
                         disabled={
-                          busy || checking || !!startingVm || !!connectingVm
+                          busy ||
+                          checking ||
+                          !!startingVm ||
+                          !!connectingVm ||
+                          !(ready || ownsKernelVm(vm))
                         }
                         loading={startingVm?.name === vm.name}
                         onClick={() => void connectVm(vm)}
@@ -499,10 +515,13 @@ export default function RemoteKernel({
                   );
                 })}
                 {startingVm && (
-                  <div role="status" aria-live="polite">
-                    {startingVm.waitingForSsh
-                      ? `Waiting for SSH on ${startingVm.name} (a VM that just started can take a minute or two) · `
-                      : `Starting ${startingVm.name} (usually about 2 minutes) · `}
+                  <div>
+                    <span role="status">
+                      {startingVm.waitingForSsh
+                        ? `Waiting for SSH on ${startingVm.name} (a VM that just started can take a minute or two)`
+                        : `Starting ${startingVm.name} (usually about 2 minutes)`}
+                    </span>{" "}
+                    ·{" "}
                     {Math.max(0, Math.round((now - startingVm.started) / 1000))}{" "}
                     s elapsed
                   </div>
@@ -510,10 +529,7 @@ export default function RemoteKernel({
               </section>
             )}
             {otherVms.length > 0 && (
-              <section
-                aria-label="Your other VMs"
-                style={{ marginBottom: 16 }}
-              >
+              <section aria-label="Your other VMs" style={{ marginBottom: 16 }}>
                 <Button
                   type="link"
                   size="small"
@@ -821,7 +837,7 @@ export default function RemoteKernel({
                   </div>
                   <div role="status" aria-live="polite">
                     {busy && setupTask ? (
-                      <div style={{ marginBottom: 12 }}>
+                      <div style={{ marginBottom: 4 }}>
                         {setupTask.steps?.length ? (
                           <ol
                             aria-label="Setup steps"
@@ -851,18 +867,21 @@ export default function RemoteKernel({
                         ) : (
                           <div>{setupTask.what}</div>
                         )}
-                        <div style={{ opacity: 0.75 }}>
-                          {Math.max(
-                            0,
-                            Math.round((now - setupTask.started) / 1000),
-                          )}{" "}
-                          s elapsed
-                        </div>
                       </div>
                     ) : busy ? (
                       "Preparing and registering remote kernel..."
                     ) : null}
                   </div>
+                  {/* (outside the live region, which would announce it) */}
+                  {busy && setupTask && (
+                    <div style={{ marginBottom: 12, opacity: 0.75 }}>
+                      {Math.max(
+                        0,
+                        Math.round((now - setupTask.started) / 1000),
+                      )}{" "}
+                      s elapsed
+                    </div>
+                  )}
                   <Button
                     type="primary"
                     htmlType="submit"

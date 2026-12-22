@@ -427,7 +427,9 @@ describe("remote kernel setup", () => {
     const status = await screen.findByText(
       /On jupyter: installing Python with PyTorch for CUDA 12\.8/,
     );
-    expect(status.closest('[role="status"]')).toHaveTextContent(/s elapsed/);
+    expect(status.closest('[role="status"]')).toBeInTheDocument();
+    // shown, but not announced every second
+    expect(screen.getByText(/s elapsed/).closest('[role="status"]')).toBeNull();
     finish("reflect-jupyter");
   });
 
@@ -558,8 +560,33 @@ describe("remote kernel setup", () => {
       }
     });
 
+    it("can be used again after closing it while a VM was starting", async () => {
+      (listKernelVms as jest.Mock).mockResolvedValue([gpuVm("stopped")]);
+      (startKernelVm as jest.Mock).mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(<RemoteKernel project_id="p" onRegistered={jest.fn()} />);
+      const trigger = screen.getByRole("button", { name: "Remote kernel" });
+      await user.click(trigger);
+      await user.click(
+        await screen.findByRole("button", { name: "Start and use hs2" }),
+      );
+      expect(await screen.findByText(/Starting hs2/)).toBeInTheDocument();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await user.click(trigger);
+      expect(
+        await screen.findByRole("button", { name: "Start and use hs2" }),
+      ).toBeEnabled();
+      expect(screen.queryByText(/Starting hs2/)).toBeNull();
+    });
+
     it("offers the user's other VMs, collapsed, and connects one to the project before using it", async () => {
-      const other = { ...gpuVm("ready"), id: "vm-2", name: "lab", ssh_alias: "lab" };
+      const other = {
+        ...gpuVm("ready"),
+        id: "vm-2",
+        name: "lab",
+        ssh_alias: "lab",
+      };
       (listOtherKernelVms as jest.Mock).mockResolvedValue([other]);
       (connectKernelVmToProject as jest.Mock).mockImplementation(async () => {
         (listKernelVms as jest.Mock).mockResolvedValue([other]);
@@ -609,7 +636,12 @@ describe("remote kernel setup", () => {
       expect(screen.queryByText(/Your other VMs/)).toBeNull();
       unmount();
 
-      const other = { ...gpuVm("ready"), id: "vm-2", name: "lab", ssh_alias: "lab" };
+      const other = {
+        ...gpuVm("ready"),
+        id: "vm-2",
+        name: "lab",
+        ssh_alias: "lab",
+      };
       (listOtherKernelVms as jest.Mock).mockResolvedValue([other]);
       (connectKernelVmToProject as jest.Mock).mockRejectedValue(
         new Error("access denied"),
