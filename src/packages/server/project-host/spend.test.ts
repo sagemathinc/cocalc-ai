@@ -22,6 +22,7 @@ import {
 } from "./spend";
 import { ensureAccountUsageWindowsForEvent } from "@cocalc/server/membership/usage-windows";
 import adminAlert from "@cocalc/server/messages/admin-alert";
+import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
 
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
@@ -894,7 +895,7 @@ describe("dedicated host spend accounting", () => {
     expect(rows[1].notes).toBeNull();
   });
 
-  describe("a backdated start is never billed over time already billed", () => {
+  describe("a managed compute purchase never starts over time already billed", () => {
     beforeEach(() => jest.mocked(adminAlert).mockClear());
     const alerts = () =>
       jest.mocked(adminAlert).mock.calls.map(([opts]: any) => opts);
@@ -906,10 +907,16 @@ describe("dedicated host spend accounting", () => {
       billing_state: "running" | "stopped",
       funding_lane: "prepaid" | "credit",
       started_at: Date,
+      extra: {
+        resource_kind?: "project-host" | "compute-vm" | "compute-volume";
+        not_before?: Date;
+      } = {},
     ) =>
       reconcileDedicatedHostPurchaseSessionLocal({
         account_id,
         host_id,
+        resource_kind: extra.resource_kind ?? "compute-vm",
+        not_before: extra.not_before,
         host_name: "VM",
         host_bay_id: "bay-0",
         provider: "gcp",
@@ -931,7 +938,7 @@ describe("dedicated host spend accounting", () => {
           `SELECT period_start, period_end, description->>'billing_state' AS state,
                   description->>'funding_lane' AS lane
              FROM purchases WHERE account_id=$1 AND service=$2 AND tag=$3
-            ORDER BY id ASC`,
+            ORDER BY period_start ASC, id ASC`,
           [account_id, "dedicated-host", `dedicated-host:${host_id}`],
         )
       ).rows;
@@ -1069,6 +1076,127 @@ describe("dedicated host spend accounting", () => {
       expect(row.period_start.valueOf()).toBeGreaterThanOrEqual(before);
       expect(row.period_start.valueOf()).toBeLessThanOrEqual(after);
       expect(alerts()).toEqual([]);
+    });
+
+    it("a lower bound ahead of the clock (skew) is kept, never lowered", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      const notBefore = new Date(Date.now() + 30_000);
+      await host(account_id, host_id, "stopped", "credit", at(2), {
+        not_before: notBefore,
+      });
+      const [row] = await ledger(account_id, host_id);
+      expect(row.period_start.valueOf()).toBe(notBefore.valueOf());
+      expect(alerts()).toEqual([]);
+    });
+
+    it("a lower bound in the future is refused, and reported", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      await expect(
+        host(account_id, host_id, "stopped", "credit", at(2), {
+          not_before: new Date(Date.now() + 10 * 60_000),
+        }),
+      ).rejects.toThrow("may not be billed before");
+      expect(await ledger(account_id, host_id)).toEqual([]);
+      expect(alerts()).toEqual([
+        expect.objectContaining({
+          subject: `Dedicated host purchase refused, lower bound ahead: ${host_id}`,
+        }),
+      ]);
+    });
+
+    it("a future start never rotates a postpaid session into a month not yet reached", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      await host(account_id, host_id, "stopped", "credit", at(1));
+      const nextMonth = nextCalendarMonthStartAfter(new Date());
+      const before = await ledger(account_id, host_id);
+      expect(before).toHaveLength(1);
+      // the same session, reconciled with a start a minute into next month
+      await host(
+        account_id,
+        host_id,
+        "stopped",
+        "credit",
+        new Date(nextMonth.valueOf() + 60_000),
+      );
+      const rows = await ledger(account_id, host_id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].period_end).toBeNull();
+      expect(rows[0].period_start.valueOf()).toBe(
+        before[0].period_start.valueOf(),
+      );
+      expect(alerts()).toEqual([
+        expect.objectContaining({
+          subject: `Dedicated host purchase start moved: ${host_id}`,
+        }),
+      ]);
+      expect(alerts()[0].body).toContain("in the future");
+    });
+
+    describe("a dedicated project host keeps its previous behaviour", () => {
+      const projectHost = { resource_kind: "project-host" as const };
+
+      it("a start before a later close overlaps it, unreported", async () => {
+        const account_id = await account();
+        const host_id = uuid();
+        const [opened, stopConfirmed, closed] = [at(3), at(2), at(1)];
+        await host(
+          account_id,
+          host_id,
+          "running",
+          "prepaid",
+          opened,
+          projectHost,
+        );
+        await closeDedicatedHostPurchaseSessionLocal({
+          account_id,
+          host_id,
+          ended_at: closed,
+        });
+        await host(
+          account_id,
+          host_id,
+          "stopped",
+          "credit",
+          stopConfirmed,
+          projectHost,
+        );
+        const rows = await ledger(account_id, host_id);
+        expect(rows.map((r: any) => r.period_start.valueOf())).toEqual([
+          opened.valueOf(),
+          stopConfirmed.valueOf(),
+        ]);
+        expect(alerts()).toEqual([]);
+      });
+
+      it("a future start rotates through it, unreported", async () => {
+        const account_id = await account();
+        const host_id = uuid();
+        await host(
+          account_id,
+          host_id,
+          "stopped",
+          "credit",
+          at(1),
+          projectHost,
+        );
+        const nextMonth = nextCalendarMonthStartAfter(new Date());
+        await host(
+          account_id,
+          host_id,
+          "stopped",
+          "credit",
+          new Date(nextMonth.valueOf() + 60_000),
+          projectHost,
+        );
+        const rows = await ledger(account_id, host_id);
+        expect(rows).toHaveLength(2);
+        expect(rows[0].period_end.valueOf()).toBe(nextMonth.valueOf());
+        expect(rows[1].period_start.valueOf()).toBe(nextMonth.valueOf());
+        expect(alerts()).toEqual([]);
+      });
     });
   });
 

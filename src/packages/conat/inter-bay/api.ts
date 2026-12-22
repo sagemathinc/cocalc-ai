@@ -1237,6 +1237,10 @@ export interface AccountLocalReconcileDedicatedHostPurchaseSessionRequest {
   hourly_cost_usd: MoneyValue;
   pricing_snapshot: DedicatedHostPricingSnapshot;
   started_at?: Date | string | number | null;
+  // Managed compute only: a hard lower bound on the purchase's start (e.g.
+  // when the resource's funding mode took effect), never lowered by the
+  // account bay's clock. A bay that predates it ignores it.
+  not_before?: Date | string | number | null;
 }
 
 export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
