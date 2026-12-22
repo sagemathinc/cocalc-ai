@@ -209,7 +209,7 @@ import {
   startProjectHostEventLoopStallMonitor,
 } from "./event-loop-stalls";
 import {
-  getProcessResourceStatus,
+  processResourceHealthField,
   startProcessResourceLogger,
 } from "./process-resources";
 import { runnerConfigFromQuota } from "./run-quota";
@@ -500,7 +500,8 @@ export async function main(
       pid: process.pid,
       activity: getProjectHostActivitySnapshot(),
       event_loop: getProjectHostEventLoopStallStatus(),
-      process: getProcessResourceStatus(),
+      // A diagnostic: omitted if it cannot be read, never an error here.
+      ...processResourceHealthField(),
     }),
   );
   const conatRouterUrl = resolveProjectHostConatRouterUrl();
