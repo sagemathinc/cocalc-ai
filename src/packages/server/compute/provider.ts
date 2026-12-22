@@ -701,10 +701,15 @@ export async function releaseProviderComputePublicAddress(
 export async function createProviderComputeVm(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
-  opts?: { beforeSend?: () => Promise<void> },
-) {
+  opts?: {
+    /** `account`: the provider account of the very credentials this create
+     * is sent with (a settings change meanwhile does not change it) */
+    beforeSend?: (sent: { account: string | undefined }) => Promise<void>;
+  },
+): Promise<HostRuntime & { scope_account?: string }> {
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
+  const account = adapter.scopeAccount(creds);
   const controllerPublicKey = await ensureComputeVmControllerPublicKey(vm);
   const providerVm: ComputeVmRow = {
     ...vm,
@@ -724,9 +729,12 @@ export async function createProviderComputeVm(
     undefined,
     volume,
   );
-  return await adapter.cloud.createHost(spec, creds, {
-    beforeSend: opts?.beforeSend,
+  const runtime = await adapter.cloud.createHost(spec, creds, {
+    beforeSend: opts?.beforeSend
+      ? async () => await opts.beforeSend!({ account })
+      : undefined,
   });
+  return { ...runtime, scope_account: account };
 }
 
 export async function startProviderComputeVm(vm: ComputeVmRow) {
@@ -1024,13 +1032,23 @@ export interface ProviderCreateScope {
   account?: string | null;
 }
 
-/** The provider account a create for this VM is sent in now. */
-export async function providerComputeScopeAccount(
+/** Whether the instance with this id still exists where it was made. Throws
+ * when the provider cannot be asked, cannot see that scope, or is in another
+ * account than the one recorded: then nothing is known. */
+export async function providerComputeInstanceExists(
   vm: ComputeVmRow,
-  region = vm.region,
-): Promise<string | undefined> {
-  const { creds } = await context(vm.provider, region);
-  return getComputeProviderAdapter(vm.provider).scopeAccount(creds);
+  instance: ProviderCreateScope & { instance_id: string },
+): Promise<boolean> {
+  const { creds } = await context(vm.provider, instance.region);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const account = adapter.scopeAccount(creds);
+  // (an unknown or other account: nothing is known, never "gone")
+  if (!instance.account || account !== instance.account) {
+    throw new Error(
+      `instance '${instance.instance_id}' is in provider account '${instance.account ?? "unknown"}', and the configured one is '${account ?? "none"}'`,
+    );
+  }
+  return await adapter.instanceExists(instance.instance_id, instance, creds);
 }
 
 /** The id the provider assigned the instance named as this VM's in `scope`,

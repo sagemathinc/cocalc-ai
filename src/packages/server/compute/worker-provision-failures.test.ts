@@ -96,8 +96,6 @@ jest.mock("./provider", () => ({
     if (createError) throw createError;
     return { instance_id: "i-1", public_ip: "1.2.3.4" };
   },
-  // a failed create made no instance
-  findProviderComputeInstanceIdByName: async () => undefined,
 }));
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),

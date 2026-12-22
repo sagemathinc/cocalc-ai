@@ -11,6 +11,7 @@
 
 const gcpGetInstance = jest.fn();
 const nebiusListInstances = jest.fn();
+const nebiusGetInstance = jest.fn();
 
 jest.mock("@cocalc/cloud", () => {
   const actual = jest.requireActual("@cocalc/cloud");
@@ -21,6 +22,7 @@ jest.mock("@cocalc/cloud", () => {
     },
     NebiusProvider: class {
       listInstances = nebiusListInstances;
+      getInstance = nebiusGetInstance;
     },
   };
 });
@@ -37,6 +39,7 @@ jest.mock("./config", () => ({
 import {
   findProviderComputeInstanceIdByName,
   pickProviderInstanceIdByName,
+  providerComputeInstanceExists,
 } from "./provider";
 import { findGcpInstanceIdByName, gcpCredsProject } from "./providers/gcp";
 import type { ComputeVmRow } from "./types";
@@ -44,6 +47,7 @@ import type { ComputeVmRow } from "./types";
 beforeEach(() => {
   gcpGetInstance.mockReset();
   nebiusListInstances.mockReset();
+  nebiusGetInstance.mockReset();
 });
 
 describe("pickProviderInstanceIdByName", () => {
@@ -198,5 +202,42 @@ describe("the account the create was sent in", () => {
       }),
     ).toBe("proj-a");
     expect(gcpCredsProject({ project_id: "proj-b" })).toBe("proj-b");
+  });
+});
+
+describe("whether a conflicting instance still exists", () => {
+  const vm = {
+    provider: "nebius",
+    region: "eu-north1",
+    zone: null,
+    provider_instance_id: "id-own",
+    metadata: { provider_instance_name: "cocalc-box" },
+  } as unknown as ComputeVmRow;
+  const at = (account: string | null) => ({
+    instance_id: "id-extra",
+    region: "eu-north1",
+    zone: null,
+    account,
+  });
+
+  it("asked in the account it was made in: present, or gone", async () => {
+    nebiusGetInstance.mockResolvedValueOnce({ instance_id: "id-extra" });
+    await expect(
+      providerComputeInstanceExists(vm, at("project-1")),
+    ).resolves.toBe(true);
+    nebiusGetInstance.mockResolvedValueOnce(undefined);
+    await expect(
+      providerComputeInstanceExists(vm, at("project-1")),
+    ).resolves.toBe(false);
+  });
+
+  it("another account, or one not recorded: unknown (a failure), never gone", async () => {
+    await expect(
+      providerComputeInstanceExists(vm, at("project-0")),
+    ).rejects.toThrow("provider account 'project-0'");
+    await expect(providerComputeInstanceExists(vm, at(null))).rejects.toThrow(
+      "provider account 'unknown'",
+    );
+    expect(nebiusGetInstance).not.toHaveBeenCalled();
   });
 });

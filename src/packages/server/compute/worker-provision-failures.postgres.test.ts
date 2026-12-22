@@ -101,8 +101,6 @@ jest.mock("./provider", () => ({
   createProviderComputeVm: jest.fn(async () => {
     throw new Error("provider exploded");
   }),
-  // every create failed before the provider made an instance
-  findProviderComputeInstanceIdByName: jest.fn(async () => undefined),
   stopProviderComputeVm: jest.fn(async () => {}),
   deleteProviderComputeVm: jest.fn(async () => {}),
   detachNebiusComputeVmForIntentionalStop: jest.fn(async () => {}),

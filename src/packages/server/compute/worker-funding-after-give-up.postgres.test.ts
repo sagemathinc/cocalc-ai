@@ -114,10 +114,6 @@ jest.mock("./provider", () => ({
     throw new Error("provider exploded");
   }),
   listProviderComputeInventory: jest.fn(async () => []),
-  // a create whose outcome is unknown is looked up by the instance's name
-  findProviderComputeInstanceIdByName: jest.fn(async () =>
-    instance === "missing" ? undefined : "give-up-instance",
-  ),
   stopProviderComputeVm: jest.fn(async () => {
     instance = "stopped";
   }),

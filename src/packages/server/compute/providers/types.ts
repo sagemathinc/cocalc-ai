@@ -209,6 +209,17 @@ export interface ManagedComputeProviderAdapter {
     /** ids of instances known not to be the VM's (conflicting ones) */
     exclude?: string[],
   ): Promise<string | undefined>;
+  /** Whether an instance with this id exists in `scope` (its region, and
+   * zone where names are unique per zone). Throws when the provider cannot
+   * be asked or cannot see that scope: never "gone" then. */
+  instanceExists(
+    instanceId: string,
+    scope: { region: string; zone?: string | null },
+    creds: any,
+  ): Promise<boolean>;
+  /** Where instance names are unique: per zone (GCP, whose instance id is
+   * its name) or per provider account (Nebius). */
+  readonly instanceNamesUniquePer: "zone" | "account";
   /** The provider account these creds act in (GCP project, Nebius parent
    * project): a create records it, and a lookup in another account fails
    * rather than finding "none" there. */

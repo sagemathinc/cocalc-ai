@@ -1013,6 +1013,20 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
 
 /** VMs with a stop after provision failures still unfinished (marked):
  * meant to stay stopped, not deleted. */
+/** VMs with queued admin alerts, deleted and expired ones included. (A
+ * sequential scan of compute_vms, one row per VM; a partial index
+ * `WHERE metadata ? 'pending_alerts'` would make it proportional to the
+ * queue if the table grows large.) */
+export async function listComputeVmsWithQueuedAlerts(limit = 100) {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms
+      WHERE metadata ? 'pending_alerts'
+      ORDER BY updated_at ASC LIMIT $1`,
+    [limit],
+  );
+  return rows;
+}
+
 export async function listComputeVmsWithUnfinishedGiveUp() {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
@@ -1038,10 +1052,8 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
-         -- and one with work left: a running charge to settle, or an admin
-         -- alert to deliver
+         -- and one with a running charge still to settle
          OR COALESCE(billing_state, '') IN ('running', 'site-funded-running')
-         OR jsonb_array_length(COALESCE(metadata->'pending_alerts', '[]'::jsonb)) > 0
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

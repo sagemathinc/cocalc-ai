@@ -402,6 +402,19 @@ fi
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
   },
   scopeAccount: (creds) => creds?.parentId || undefined,
+  instanceNamesUniquePer: "account",
+  // (a missing instance is undefined; any other failure throws)
+  instanceExists: async (instanceId, scope, creds) =>
+    !!(await nebiusProvider.getInstance(
+      {
+        provider: "nebius",
+        instance_id: instanceId,
+        ssh_user: "user",
+        zone: scope.region,
+        metadata: {},
+      },
+      creds,
+    )),
   // the region's project (its creds), every page; no project is a failure
   findInstanceIdByName: async (name, _scope, creds, exclude = []) =>
     pickProviderInstanceIdByName(

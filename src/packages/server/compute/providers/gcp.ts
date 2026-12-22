@@ -957,6 +957,9 @@ chmod 0600 /home/user/.ssh/authorized_keys
     await gcpProvider.setPricingModel(runtime, pricingModel, creds);
   },
   findInstanceIdByName: findGcpInstanceIdByName,
+  instanceExists: async (instanceId, scope, creds) =>
+    (await findGcpInstanceIdByName(instanceId, scope, creds)) === instanceId,
+  instanceNamesUniquePer: "zone",
   scopeAccount: gcpCredsProject,
   ensureSshAccess: ensureGcpSshAccess,
 
