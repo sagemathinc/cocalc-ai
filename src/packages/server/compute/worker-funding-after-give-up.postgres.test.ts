@@ -26,6 +26,7 @@ import {
 } from "./scheduled-stop";
 import type { ComputeVmRow } from "./types";
 import {
+  alertUnfinishedComputeGiveUps,
   handleComputeWork,
   PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_LIMIT,
@@ -33,7 +34,7 @@ import {
 } from "./worker";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
-import { stopProviderComputeVm } from "./provider";
+import { inspectProviderComputeVm, stopProviderComputeVm } from "./provider";
 
 // the provider's instance: running until a stop
 let instance: "running" | "stopped" = "running";
@@ -848,3 +849,76 @@ postgresIt(
   },
   60_000,
 );
+
+// The unfinished give-up alert also comes from the worker's maintenance
+// pass, independent of reconcile (which may never reach the VM).
+describe("a give-up still unfinished after an hour, by the maintenance sweep", () => {
+  const unfinishedSubjects = (vm: ComputeVmRow) =>
+    jest
+      .mocked(adminAlert)
+      .mock.calls.map(([a]: any) => a.subject)
+      .filter(
+        (subject: string) =>
+          subject.includes("still unfinished") && subject.includes(vm.id),
+      );
+
+  async function unfinishedGiveUp(givenUpAt: number) {
+    fakeClock(givenUpAt - HOUR);
+    const vm = await failingVm(new Date(givenUpAt - HOUR));
+    jest.setSystemTime(givenUpAt);
+    nextPurchaseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+    });
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures
+        ?.stop_requested,
+    ).toBe(true);
+    return vm;
+  }
+
+  postgresIt("alerts exactly once, and only after the hour", async () => {
+    const givenUpAt = Date.now() - 3 * HOUR;
+    const vm = await unfinishedGiveUp(givenUpAt);
+    jest.setSystemTime(givenUpAt + HOUR / 2);
+    await alertUnfinishedComputeGiveUps();
+    expect(unfinishedSubjects(vm)).toEqual([]);
+    jest.setSystemTime(givenUpAt + 2 * HOUR);
+    await alertUnfinishedComputeGiveUps();
+    await alertUnfinishedComputeGiveUps();
+    expect(unfinishedSubjects(vm)).toHaveLength(1);
+    expect(unfinishedSubjects(vm)[0]).toContain("(generation 1,");
+  });
+
+  postgresIt(
+    "the worker's maintenance pass alerts while no reconcile runs",
+    async () => {
+      const givenUpAt = Date.now() - 3 * HOUR;
+      const vm = await unfinishedGiveUp(givenUpAt);
+      jest.setSystemTime(givenUpAt + 2 * HOUR);
+      // the provider inspection fails, and no reconcile is queued at all:
+      // only the maintenance pass can alert
+      jest
+        .mocked(inspectProviderComputeVm)
+        .mockRejectedValue(new Error("provider API unavailable"));
+      periodicReconciliation = false;
+      try {
+        await runWorkerUntil(async () => unfinishedSubjects(vm).length > 0);
+      } finally {
+        jest.mocked(inspectProviderComputeVm).mockReset();
+        jest.mocked(inspectProviderComputeVm).mockImplementation(
+          async () =>
+            ({
+              status: instance,
+              instance: { instance_id: "give-up-instance", status: instance },
+            }) as any,
+        );
+      }
+      expect(unfinishedSubjects(vm)).toHaveLength(1);
+      expect(
+        (await getComputeVmById(vm.id))!.metadata?.provision_failures,
+      ).toMatchObject({ stop_requested: true, alerted_unfinished: true });
+    },
+    60_000,
+  );
+});

@@ -1046,6 +1046,32 @@ describe("an owner's restart of a VM that was ready, by default", () => {
   });
 });
 
+it("each ready session's readiness loss is its own alert, within a generation", async () => {
+  // ready (generation 1); it loses readiness, is ready again, and loses it
+  // again: two alerts, with subjects that differ (deduplicated by subject)
+  vmRow = vm("gcp");
+  readinessOk = true;
+  await work("provision", spaced(0));
+  expect(vmRow.state).toBe("ready");
+  readinessOk = false;
+  instances[0].privateIp = "10.0.0.9";
+  await expect(work("reconcile", spaced(1))).rejects.toThrow(READINESS_ERROR);
+  readinessOk = true;
+  await work("reconcile", spaced(2));
+  expect(vmRow.state).toBe("ready");
+  readinessOk = false;
+  instances[0].privateIp = "10.0.0.10";
+  await expect(work("reconcile", spaced(3))).rejects.toThrow(READINESS_ERROR);
+  const subjects = alerts
+    .map((a: any) => a.subject)
+    .filter((subject: string) => subject.includes("lost readiness"));
+  expect(subjects).toHaveLength(2);
+  expect(new Set(subjects).size).toBe(2);
+  expect(subjects.every((s: string) => s.includes("(generation 1,"))).toBe(
+    true,
+  );
+});
+
 describe("an owner's restart of a VM that was ready, with the per-start gate on", () => {
   withPerStartGiveUp();
   // a GCP VM that was ready, then stopped: its instance is kept, stopped
@@ -1301,6 +1327,94 @@ describe("a give-up whose stopped billing keeps failing", () => {
     await work("reconcile", spaced(2) + 3 * HOUR);
     expect(vmRow.metadata.provision_failures).toBeUndefined();
     expect(vmRow.billing_state).toBe("stopped");
+  });
+
+  // given up at spaced(2), its stopped billing failing
+  async function unfinishedGiveUp() {
+    vmRow = vm("gcp");
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    stoppedBillingError = new Error("purchases unavailable");
+    await expect(work("reconcile", spaced(2))).rejects.toThrow(
+      "purchases unavailable",
+    );
+    expect(vmRow.metadata.provision_failures?.stop_requested).toBe(true);
+  }
+
+  it("alerts exactly once while the provider inspection keeps failing", async () => {
+    await unfinishedGiveUp();
+    inspectError = new Error("provider API unavailable");
+    for (const at of [HOUR / 2, 2 * HOUR, 3 * HOUR, 30 * HOUR]) {
+      await expect(work("reconcile", spaced(2) + at)).rejects.toThrow(
+        "provider API unavailable",
+      );
+    }
+    expect(pendingAlerts()).toHaveLength(1);
+  });
+
+  it("alerts exactly once while the provider reports the stop still in progress", async () => {
+    await unfinishedGiveUp();
+    instances[0].status = "stopping";
+    for (const at of [HOUR / 2, 2 * HOUR, 3 * HOUR, 30 * HOUR]) {
+      await work("reconcile", spaced(2) + at);
+    }
+    expect(vmRow.metadata.provision_failures?.stop_requested).toBe(true);
+    expect(pendingAlerts()).toHaveLength(1);
+  });
+
+  it("a failed send is tried again by the next reconcile", async () => {
+    await unfinishedGiveUp();
+    inspectError = new Error("provider API unavailable");
+    alertFailures = 1;
+    await expect(work("reconcile", spaced(2) + 2 * HOUR)).rejects.toThrow();
+    expect(pendingAlerts()).toHaveLength(0);
+    expect(
+      vmRow.metadata.provision_failures.alerted_unfinished,
+    ).toBeUndefined();
+    await expect(work("reconcile", spaced(2) + 3 * HOUR)).rejects.toThrow();
+    expect(pendingAlerts()).toHaveLength(1);
+    expect(alertAttempts).toBe(2);
+  });
+
+  it("alerts when it is finished late (the retry that succeeds)", async () => {
+    await unfinishedGiveUp();
+    await work("reconcile", spaced(2) + 2 * HOUR);
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(vmRow.billing_state).toBe("stopped");
+    expect(pendingAlerts()).toHaveLength(1);
+  });
+
+  it("each instance generation's give-up gets its own alert", async () => {
+    await unfinishedGiveUp();
+    await work("reconcile", spaced(2) + 2 * HOUR);
+    expect(pendingAlerts()).toHaveLength(1);
+    // a later generation of the same VM is given up too, and stays
+    // unfinished
+    vmRow = {
+      ...vmRow,
+      instance_generation: vmRow.instance_generation + 1,
+      desired_state: "stopped",
+      state: "stopped",
+      metadata: {
+        ...vmRow.metadata,
+        provision_failures: {
+          count: PROVISION_FAILURE_LIMIT,
+          last_at: new Date(spaced(2) + 3 * HOUR).toISOString(),
+          last_error: "Error: provider exploded",
+          stop_requested: true,
+        },
+      },
+    };
+    inspectError = new Error("provider API unavailable");
+    await expect(work("reconcile", spaced(2) + 5 * HOUR)).rejects.toThrow(
+      "provider API unavailable",
+    );
+    const subjects = pendingAlerts().map((a: any) => a.subject);
+    expect(subjects).toHaveLength(2);
+    // (admin alerts are deduplicated by subject)
+    expect(new Set(subjects).size).toBe(2);
+    expect(subjects[0]).toContain("(generation 1,");
+    expect(subjects[1]).toContain("(generation 2,");
   });
 });
 

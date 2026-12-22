@@ -1011,6 +1011,20 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
   return rows.length;
 }
 
+/** VMs with a stop after provision failures still unfinished (marked):
+ * meant to stay stopped, not deleted. */
+export async function listComputeVmsWithUnfinishedGiveUp() {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms
+      WHERE deleted_at IS NULL
+        AND desired_state='stopped'
+        AND ${COMPUTE_VM_V2_SQL}
+        AND COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
+      ORDER BY updated_at`,
+  );
+  return rows;
+}
+
 export async function enqueueComputeReconciliation(limit = 100) {
   const { rows } = await pool().query<{ id: string }>(
     `SELECT id FROM compute_vms

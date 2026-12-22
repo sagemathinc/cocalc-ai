@@ -39,6 +39,7 @@ import {
   getComputeVmById,
   insertComputeInstance,
   listComputeVmsForBillingEnforcement,
+  listComputeVmsWithUnfinishedGiveUp,
   listComputeVmsForEgressMetering,
   listComputeVmsForInventory,
   updateComputeInstance,
@@ -2535,11 +2536,16 @@ async function updateVmPatchingBilling(
 }
 
 // An admin alert, sent once per VM generation for a given kind (the
-// generation is recorded under `key` in the VM's metadata).
+// generation is recorded under `key` in the VM's metadata, before sending;
+// cleared again if the send fails). Admin alerts are deduplicated by subject
+// for a day, whatever their body, so the subject names the generation (and
+// `occurrence`, when one generation can have several): a later one is never
+// recorded as alerted while its message is dropped.
 async function alertOncePerGeneration(
   vm: ComputeVmRow,
   key: string,
   alert: { subject: string; body: string },
+  occurrence?: string,
 ) {
   const { applied } = await updateVmIf(
     vm.id,
@@ -2554,6 +2560,9 @@ async function alertOncePerGeneration(
   try {
     await adminAlert({
       ...alert,
+      subject: `${alert.subject} (generation ${vm.instance_generation}${
+        occurrence ? `, ${occurrence}` : ""
+      })`,
       dedupMinutes: 24 * 60,
       dedupBySubject: true,
       errorOnFail: true,
@@ -2583,45 +2592,130 @@ async function alertOncePerGeneration(
   }
 }
 
-// Once per generation, until the VM is ready again (readyVmMetadata).
+// Once per generation, until the VM is ready again (readyVmMetadata); each
+// ready session's loss is its own alert.
 async function alertReadinessLost(vm: ComputeVmRow, err: unknown) {
   logger.warn("managed compute VM that was ready lost its readiness", {
     vm: vm.id.slice(0, 8),
     provider: vm.provider,
     err: `${err}`.slice(0, 300),
   });
-  await alertOncePerGeneration(vm, "readiness_lost_alerted_generation", {
-    subject: `Managed compute VM lost readiness: ${vm.id}`,
-    body: `VM ${vm.id} (${vm.provider}, generation ${vm.instance_generation}) was ready, and its readiness check now fails. It is left running and billed; it is not stopped automatically. Last error: ${`${err}`.slice(0, 1000)}`,
-  });
+  await alertOncePerGeneration(
+    vm,
+    "readiness_lost_alerted_generation",
+    {
+      subject: `Managed compute VM lost readiness: ${vm.id}`,
+      body: `VM ${vm.id} (${vm.provider}, generation ${vm.instance_generation}) was ready, and its readiness check now fails. It is left running and billed; it is not stopped automatically. Last error: ${`${err}`.slice(0, 1000)}`,
+    },
+    vm.ready_at ? `ready at ${new Date(vm.ready_at).toISOString()}` : undefined,
+  );
 }
 
 // A give-up still unfinished (its stopped billing still pending) this long
-// after it began alerts the admins, once per generation. Reconcile retries
-// it every pass (about every 15 s), and its open purchase is closed at the
-// first successful retry; under a persistent failure, nothing else bounds
-// how long that purchase stays open.
+// after it began alerts the admins, once per generation: checked by every
+// reconcile of the marked VM before anything else (so neither a failing
+// provider inspection nor a stop the provider still reports in progress
+// skips it), whether that reconcile then finishes it or not. Reconcile
+// retries it whenever it next reaches the VM, and its open purchase is closed
+// at the first successful retry; under a persistent failure, nothing else
+// bounds how long that purchase stays open.
 export const GIVE_UP_PENDING_ALERT_MS = 60 * 60_000;
 
+// (true if this call sent it)
 async function alertGiveUpStillPending(
   vm: ComputeVmRow,
   failedAt: unknown,
   err: unknown,
-) {
+): Promise<boolean> {
   const since = Date.parse(`${failedAt ?? ""}`);
   if (!Number.isFinite(since) || Date.now() - since < GIVE_UP_PENDING_ALERT_MS)
-    return;
+    return false;
+  // Once per give-up: the mark is on the give-up's own marker (gone with it,
+  // and with a new start's reset), set before sending and cleared if the
+  // send fails.
+  const thisGiveUp = (row: ComputeVmRow) =>
+    row.metadata?.provision_failures?.stop_requested === true &&
+    `${row.metadata.provision_failures.last_at ?? ""}` === `${failedAt}`;
+  const withMark = (row: ComputeVmRow, sent: boolean) => {
+    const { alerted_unfinished: _mark, ...failures } =
+      row.metadata!.provision_failures;
+    return {
+      metadata: {
+        ...(row.metadata ?? {}),
+        provision_failures: sent
+          ? { ...failures, alerted_unfinished: true }
+          : failures,
+      },
+    };
+  };
   try {
-    await alertOncePerGeneration(vm, "give_up_pending_alerted_generation", {
-      subject: `Managed compute VM stop after provision failures still unfinished: ${vm.id}`,
-      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider}, generation ${vm.instance_generation}) was given up at ${new Date(since).toISOString()}, and finishing its stop (its stopped billing) still fails; its open purchase stays open until that succeeds. Last error: ${`${err}`.slice(0, 1000)}`,
+    const { applied } = await updateVmIf(
+      vm.id,
+      (row) =>
+        thisGiveUp(row) &&
+        row.metadata!.provision_failures.alerted_unfinished !== true,
+      (row) => withMark(row, true),
+    );
+    if (!applied) return false;
+  } catch (markErr) {
+    logger.warn("could not mark an unfinished give-up's alert", {
+      vm: vm.id.slice(0, 8),
+      err: `${markErr}`.slice(0, 300),
     });
+    return false;
+  }
+  const givenUpAt = new Date(since).toISOString();
+  try {
+    await adminAlert({
+      subject: `Managed compute VM stop after provision failures still unfinished: ${vm.id} (generation ${vm.instance_generation}, given up at ${givenUpAt})`,
+      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider}, generation ${vm.instance_generation}) was given up at ${givenUpAt}, and its stop (its stopped billing) has not been finished since; its open purchase stays open until that succeeds. Last error: ${`${err}`.slice(0, 1000)}`,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+      errorOnFail: true,
+    });
+    return true;
   } catch (alertErr) {
     logger.warn("could not alert about an unfinished give-up", {
       vm: vm.id.slice(0, 8),
       err: `${alertErr}`.slice(0, 300),
     });
+    try {
+      await updateVmIf(
+        vm.id,
+        (row) =>
+          thisGiveUp(row) &&
+          row.metadata!.provision_failures.alerted_unfinished === true,
+        (row) => withMark(row, false),
+      );
+    } catch (clearErr) {
+      logger.warn("could not clear an unfinished give-up's alert mark", {
+        vm: vm.id.slice(0, 8),
+        err: `${clearErr}`.slice(0, 300),
+      });
+    }
+    return false;
   }
+}
+
+/** Maintenance sweep, independent of reconcile (which may never get as far
+ * as the VM, e.g. while its provider inspection keeps failing): alerts for
+ * every give-up still unfinished past GIVE_UP_PENDING_ALERT_MS. */
+export async function alertUnfinishedComputeGiveUps(): Promise<number> {
+  let alerted = 0;
+  for (const vm of await listComputeVmsWithUnfinishedGiveUp()) {
+    const failures = vm.metadata?.provision_failures;
+    if (failures?.alerted_unfinished === true) continue;
+    if (
+      await alertGiveUpStillPending(
+        vm,
+        failures?.last_at,
+        vm.error ?? failures?.last_error,
+      )
+    ) {
+      alerted += 1;
+    }
+  }
+  return alerted;
 }
 
 // A give-up without a confirmed instance id: the provider uses provisional
@@ -3680,11 +3774,21 @@ async function reconcile(vm: ComputeVmRow) {
   ) {
     return await remove(vm);
   }
+  const failures = vm.metadata?.provision_failures;
+  const giveUpUnfinished =
+    vm.desired_state === "stopped" && failures?.stop_requested === true;
+  if (giveUpUnfinished) {
+    // before the inspection (which may throw) and the "stopping" return
+    await alertGiveUpStillPending(
+      vm,
+      failures.last_at,
+      vm.error ?? failures.last_error,
+    );
+  }
   const observed = await inspectAndRecordProviderComputeVm(vm);
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
-    const failures = vm.metadata?.provision_failures;
-    if (failures?.stop_requested === true) {
+    if (giveUpUnfinished) {
       // a stop after provision failures whose provider stop failed: finish
       // it, with its reason (the failed work replaced the VM's error)
       try {
@@ -4092,6 +4196,7 @@ export function startComputeVmWorker(
   let liveEgressRunning = false;
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
+  let giveUpSweepRunning = false;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
   let terminalFundingRunning = false;
@@ -4397,6 +4502,16 @@ export function startComputeVmWorker(
         )
         .finally(() => {
           terminalVolumeFundingRunning = false;
+        });
+    }
+    if (!giveUpSweepRunning) {
+      giveUpSweepRunning = true;
+      void alertUnfinishedComputeGiveUps()
+        .catch((err) =>
+          logger.warn("unfinished give-up alert sweep failed", { err }),
+        )
+        .finally(() => {
+          giveUpSweepRunning = false;
         });
     }
     if (!vmFundingRunning) {
