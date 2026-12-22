@@ -127,8 +127,9 @@ function projectKernel(name = "reflect-hs2") {
         identity: `kernel-${++count}`,
       });
     },
-    getLiveKernelIdentity: jest.fn(async () =>
-      project.live ? project.identity : undefined,
+    getLiveKernelIdentity: jest.fn(
+      async (): Promise<string | null | undefined> =>
+        project.live ? project.identity : null,
     ),
     endKernelIf: jest.fn(
       async ({ identity, kernel }): Promise<boolean | undefined> => {
@@ -199,7 +200,7 @@ describe("the VM behind a remote kernel", () => {
   it("is not the listed VM of that name if the project's SSH config says otherwise, or nothing", () => {
     for (const [known, problem] of [
       [new Map([["hs2", "vm2"]]), "another VM of the same name"],
-      [new Map([["hs2", null]]), "more than once"],
+      [new Map([["hs2", null]]), "more than one place"],
       [new Map(), "no entry for hs2"],
     ] as const) {
       const found = find([vm("ready")], { known: known as any });
@@ -819,8 +820,12 @@ describe("the run gate", () => {
         expect.stringContaining("no longer available to this project"),
       );
       expect(screen.queryByText("VM stopped")).toBeNull();
-      // a later run is not held for a VM that is gone
-      await expect(run()).resolves.toBe(true);
+      // the kernel would still be on that VM, as far as the project's SSH
+      // config says: a later run is not held, and doesn't run either
+      await expect(run()).resolves.toBe(false);
+      expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+        expect.stringContaining("code did not run"),
+      );
     } finally {
       await realTimers();
     }
@@ -891,31 +896,205 @@ describe("the run gate", () => {
     }
   });
 
-  it("a project that can't end just that kernel is not told to halt whatever runs: the code is not run, and the user told", async () => {
-    jest.useFakeTimers();
-    try {
-      const { actions, run } = gated({
-        ...vm("starting"),
-        desired_state: "running",
-      });
-      actions.project.endKernelIf.mockResolvedValue(undefined);
+  const upAndStarting = { ...vm("starting"), desired_state: "running" };
+  const pass = async (ms: number) =>
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(ms);
+    });
+  const settled = async (result: Promise<boolean>) => {
+    let run: boolean | undefined;
+    void result.then((r) => (run = r));
+    await pass(300);
+    return run;
+  };
+
+  describe("in a project that can't end just the kernel that lost its VM", () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(realTimers);
+
+    async function comesUp(held: boolean) {
+      const all = gated(upAndStarting);
+      all.actions.project.endKernelIf.mockResolvedValue(undefined);
       await screen.findByText(/VM starting/);
-      await act(async () => {
-        jest.advanceTimersByTime(6_000);
-      });
-      const result = run();
+      await pass(6_000); // sees kernel-1, which is dead
+      const result = held ? all.run() : undefined;
       (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
-      await act(async () => {
-        jest.advanceTimersByTime(6_000);
-      });
+      await pass(6_000);
+      await screen.findByText(/restart the kernel/);
+      return { ...all, result };
+    }
+
+    it("refuses to run code, saying why, every time until that kernel is gone", async () => {
+      const { actions, run, result } = await comesUp(true);
       await expect(result).resolves.toBe(false);
+      for (let i = 0; i < 3; i++) {
+        actions.set_kernel_error.mockClear();
+        expect(await settled(run())).toBe(false);
+        expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+          expect.stringContaining("Restart the kernel"),
+        );
+        await pass(20_000);
+      }
+      // it is not told to halt whatever runs
       expect(actions.halt).not.toHaveBeenCalled();
-      expect(actions.set_kernel_error).toHaveBeenCalledWith(
+      // and nothing was tried on the VM with it
+      expect(checkVmSsh).not.toHaveBeenCalled();
+    });
+
+    it("also if no run was waiting when the VM came up", async () => {
+      const { actions, run } = await comesUp(false);
+      expect(actions.set_kernel_error).not.toHaveBeenCalledWith(
         expect.stringContaining("Restart the kernel"),
       );
-    } finally {
-      await realTimers();
-    }
+      expect(await settled(run())).toBe(false);
+      expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+        expect.stringContaining("Restart the kernel"),
+      );
+    });
+
+    it("also in a view of the notebook that is opened after that", async () => {
+      const { actions, view } = await comesUp(false);
+      view.unmount();
+      render(
+        <RemoteKernelVm
+          project_id="p"
+          kernel="reflect-hs2"
+          actions={actions}
+        />,
+      );
+      await screen.findByText(/restart the kernel/);
+      const gate = actions.setRunGate.mock.lastCall![0];
+      const { signal } = new AbortController();
+      expect(await settled(gate("reflect-hs2", signal))).toBe(false);
+    });
+
+    it("runs code once the kernel was restarted and the VM answers SSH", async () => {
+      const { actions, run } = await comesUp(false);
+      (checkVmSsh as jest.Mock).mockResolvedValue("unreachable");
+      actions.project.replace();
+      // held at once, not refused: nothing had to notice the restart before
+      const result = run();
+      expect(await settled(result)).toBeUndefined();
+      await pass(6_000);
+      await screen.findByText(/connecting/);
+      expect(await settled(result)).toBeUndefined();
+      (checkVmSsh as jest.Mock).mockResolvedValue("ok");
+      await pass(6_000);
+      expect(await settled(result)).toBe(true);
+      expect(actions.project.live).toBe(true);
+      // and by itself, without a run
+      expect(screen.queryByText(/restart the kernel/)).toBeNull();
+    });
+
+    it("recovers by itself when the kernel is gone, and takes no answer for no", async () => {
+      const { actions, run } = await comesUp(false);
+      actions.project.getLiveKernelIdentity.mockResolvedValue(undefined);
+      await pass(6_000);
+      expect(checkVmSsh).not.toHaveBeenCalled();
+      actions.project.getLiveKernelIdentity.mockResolvedValue(null);
+      await pass(6_000);
+      await screen.findByText("VM running");
+      expect(await settled(run())).toBe(true);
+    });
+  });
+
+  describe("a run held for one VM", () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(realTimers);
+
+    // another VM of the same name, which the SSH config now means
+    const other = { ...vm("ready"), id: "vm-2" };
+    const replace = () => {
+      (listKernelVms as jest.Mock).mockResolvedValue([other]);
+      (listKernelVmAliases as jest.Mock).mockResolvedValue(
+        new Map([["hs2", "vm2"]]),
+      );
+    };
+
+    it("does not run on another one that takes its place between two looks", async () => {
+      const { actions, run } = gated(upAndStarting);
+      await screen.findByText(/VM starting/);
+      const result = run();
+      await screen.findByText(/a run is waiting/);
+      replace();
+      await pass(6_000);
+      expect(await settled(result)).toBe(false);
+      expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+        expect.stringContaining("another VM of the same name"),
+      );
+      // that one is as good as any for code run from now on
+      await pass(6_000);
+      expect(await settled(run())).toBe(true);
+    });
+
+    it("does not run on another one that answers a check made for it", async () => {
+      let answer!: (ssh: string) => void;
+      (checkVmSsh as jest.Mock).mockReturnValueOnce(
+        new Promise((resolve) => (answer = resolve)),
+      );
+      const { actions, run } = gated(vm("ready"));
+      await screen.findByText(/VM running/);
+      const result = run();
+      await screen.findByText(/a run is waiting/);
+      replace(); // both are running; no look has shown the other one yet
+      await act(async () => answer("ok"));
+      expect(await settled(result)).toBe(false);
+      expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+        expect.stringContaining("another VM of the same name"),
+      );
+    });
+
+    it("does not run if the VM was stopped by the time it goes ahead", async () => {
+      let answer!: (ssh: string) => void;
+      (checkVmSsh as jest.Mock).mockReturnValueOnce(
+        new Promise((resolve) => (answer = resolve)),
+      );
+      const { run } = gated(vm("ready"));
+      await screen.findByText(/VM running/);
+      const result = run();
+      await screen.findByText(/a run is waiting/);
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+      await act(async () => answer("ok"));
+      expect(await settled(result)).toBeUndefined();
+      await screen.findByRole("dialog", { name: "hs2 is stopped" });
+    });
+
+    it("does not run once the project's access to it is degraded, though it answers SSH", async () => {
+      const { actions, run } = gated(upAndStarting);
+      await screen.findByText(/VM starting/);
+      const result = run();
+      await screen.findByText(/a run is waiting/);
+      (listKernelVms as jest.Mock).mockResolvedValue([
+        { ...vm("ready"), project_access_state: "degraded" },
+      ]);
+      await pass(6_000);
+      expect(await settled(result)).toBe(false);
+      // nor does a later one
+      for (const _ of [1, 2]) {
+        expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+          expect.stringMatching(/isn't working.*did not run/),
+        );
+        actions.set_kernel_error.mockClear();
+        expect(await settled(run())).toBe(false);
+      }
+      // until it works again, which also ends the message
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      await pass(16_000);
+      expect(actions.set_kernel_error).toHaveBeenLastCalledWith("");
+      expect(await settled(run())).toBe(true);
+    });
+  });
+
+  it("does not run code on a VM known not to be the listed one, unlike on a host that is no VM", async () => {
+    (listKernelVmAliases as jest.Mock).mockResolvedValue(
+      new Map([["hs2", "vm2"]]),
+    );
+    const { actions, run } = gated(vm("ready"));
+    await screen.findByText(/another VM of the same name/);
+    await expect(run()).resolves.toBe(false);
+    expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+      expect.stringContaining("another VM of the same name"),
+    );
   });
 
   it("keeps held runs, and asks, when the VM stops again before it answers SSH", async () => {
@@ -1188,7 +1367,7 @@ it("shows when a running VM stops by itself and keeps it running an hour longer"
   // (the name starts with the visible label)
   await user.click(
     screen.getByRole("button", {
-      name: "+1 h: keep hs2 running 1 hour longer",
+      name: /^\+1 h: hs2's auto-stop. Each click .* one hour later/,
     }),
   );
   // from the deadline it has when the server gets to it, for the start that
@@ -1232,7 +1411,7 @@ it("(control) shows no auto-stop for a stopped VM", async () => {
   render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
   await screen.findByText("VM stopped");
   expect(screen.queryByText(/stops in/)).toBeNull();
-  expect(screen.queryByRole("button", { name: /1 hour longer/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^\+1 h/ })).toBeNull();
 });
 
 it("does not pop up the stopped-VM dialog for a run state saved before the notebook opened", async () => {

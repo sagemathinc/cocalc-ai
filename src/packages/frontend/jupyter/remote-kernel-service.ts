@@ -496,7 +496,7 @@ export function ownsKernelVm(vm: Pick<ComputeVm, "owner_account_id">) {
 }
 
 /** Which VM (by its short id) each managed SSH alias of the project reaches,
- * as its SSH config says; null for an alias defined more than once. */
+ * as its SSH config says; null for an alias for which that isn't clear. */
 export async function listKernelVmAliases(
   project_id: string,
 ): Promise<Map<string, string | null>> {
@@ -542,7 +542,7 @@ export function kernelVmProblem(
   }
   if (reached === null) {
     return unidentified(
-      `This project's SSH config defines ${alias} more than once, so it isn't clear which machine it reaches.`,
+      `This project's SSH config configures ${alias} in more than one place, so it isn't clear which machine it reaches.`,
     );
   }
   if (!identified) {

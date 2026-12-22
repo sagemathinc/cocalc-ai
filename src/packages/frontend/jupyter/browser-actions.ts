@@ -3648,14 +3648,14 @@ export class JupyterActions extends JupyterActions0 {
 
   /**
    * The identity (issued by the project) of this notebook's kernel, if it is
-   * running or starting.
+   * running or starting, null if there is none, and undefined if the project
+   * didn't say.
    */
-  getLiveKernelIdentity = async (): Promise<string | undefined> => {
+  getLiveKernelIdentity = async (): Promise<string | null | undefined> => {
     const status = await this.getAuthoritativeKernelStatus();
+    if (status == null) return;
     const live = ["spawning", "starting", "running"];
-    return status && live.includes(status.backend_state)
-      ? status.identity
-      : undefined;
+    return live.includes(status.backend_state) ? status.identity : null;
   };
 
   /**

@@ -17,6 +17,11 @@
 // kernel. Runs that did not go through the gate (e.g. a kernel restart) get
 // the same dialog, saying to run the cell again once the VM is up.
 //
+// A held run belongs to the VM (its id) that it waits for. If that VM is
+// replaced by another one of the same name, or the project's access to it no
+// longer works, the run is dropped, saying why; and just before it goes ahead,
+// the VM is looked at once more.
+//
 // A start that fails (e.g. the provider has no capacity for the machine) says
 // why.
 //
@@ -75,8 +80,12 @@ const START_SEEN_MS = 30_000;
 // the auto-stop is shown as a warning this close to it
 const AUTO_STOP_WARNING_MINUTES = 10;
 
+const EXTEND_HINT = "Each click makes the VM stop one hour later.";
+
 const VM_GONE_MESSAGE =
   "The VM of this notebook's kernel is no longer available to this project (it was deleted, or the project's access to it was removed), so the code did not run. Choose another kernel.";
+const VM_REPLACED_MESSAGE =
+  "While your code waited, the VM of this notebook's kernel was replaced by another VM of the same name, so the code did not run. Run it again to use that VM.";
 const OLD_KERNEL_MESSAGE =
   "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again. (Restarting the project once makes this automatic.)";
 
@@ -84,8 +93,9 @@ const OLD_KERNEL_MESSAGE =
 export interface RemoteKernelVmActions {
   halt: () => Promise<void>;
   show_select_kernel: (reason: "bad kernel" | "user request") => Promise<void>;
-  /** the project's identity of the kernel, if it is running or starting */
-  getLiveKernelIdentity?: () => Promise<string | undefined>;
+  /** the project's identity of the kernel, if it is running or starting; null
+   * if there is none, undefined if the project didn't say */
+  getLiveKernelIdentity?: () => Promise<string | null | undefined>;
   /** halt it, keeping held runs, only if it is still that kernel; undefined
    * if the project can't do that */
   endKernelIf?: (opts: {
@@ -105,7 +115,7 @@ export interface RemoteKernelVmActions {
 
 /** The VM a reflect kernel runs on, if its host is a managed VM's alias. The
  * problem says why the VM can't be used; there is no VM, only its name, if it
- * can't be told which one the kernel runs on. */
+ * can't be told which one the kernel runs on. Neither for any other host. */
 export function vmForRemoteKernel(
   kernel: string | null | undefined,
   targets: { name: string; host: string }[],
@@ -115,7 +125,14 @@ export function vmForRemoteKernel(
   if (!kernel?.startsWith("reflect-")) return {};
   const host = targets.find((t) => `reflect-${t.name}` === kernel)?.host;
   const vm = vms.find((vm) => kernelVmAlias(vm) === host);
-  if (!vm) return {};
+  if (!vm) {
+    // no VM's alias, or one of a VM that the project had
+    if (!host || !aliases.has(host.toLowerCase())) return {};
+    return {
+      name: host,
+      problem: `${host}, the VM of this notebook's kernel, is no longer available to this project (it was deleted, or the project's access to it was removed).`,
+    };
+  }
   const problem = kernelVmProblem(vm, vms, aliases);
   return {
     name: host,
@@ -141,6 +158,24 @@ const STATE_COLOR: Record<string, string | undefined> = {
   stopping: "orange",
   failed: "red",
 };
+
+// Of each open notebook, whatever view of it is looked at: the last kernel seen
+// alive while the VM was down, until it is known to be gone. It lost its
+// connection.
+const oldKernels = new WeakMap<RemoteKernelVmActions, OldKernel>();
+interface OldKernel {
+  kernel: string;
+  identity?: string;
+}
+function oldKernelOf(
+  actions: RemoteKernelVmActions | undefined,
+  kernel: string,
+): OldKernel {
+  let old = actions && oldKernels.get(actions);
+  if (old?.kernel !== kernel) old = { kernel };
+  if (actions) oldKernels.set(actions, old);
+  return old;
+}
 
 interface Props {
   project_id?: string;
@@ -196,26 +231,48 @@ function KernelVmChip({
   }>();
   // The VM is up and has not answered SSH from the project yet: since it came
   // up, or since the notebook was opened. Runs wait for the answer.
-  const [connecting, setConnecting] = useState<"came up" | "first look">();
+  // "old kernel": the kernel from before the VM stopped is still there, which
+  // this project can't end by itself; runs are refused until it is gone.
+  const [connecting, setConnecting] = useState<
+    "came up" | "first look" | "old kernel"
+  >();
+  // the VM (id) that did answer, since it came up: runs on it don't wait
+  const answered = useRef<string | undefined>(undefined);
   const sshDeadline = useRef(0);
   const [sshTimedOut, setSshTimedOut] = useState(false);
-  // runs held by the gate until the VM is up
-  const waiting = useRef<((run: boolean) => void)[]>([]);
+  // runs held by the gate until the VM that they wait for is up
+  const waiting = useRef<{ vmId: string; resolve: (run: boolean) => void }[]>(
+    [],
+  );
   const [waitingRuns, setWaitingRuns] = useState(0);
   // the dialogs ("stopped", "not ready") the user has answered since the VM
   // last ran, for runs that bypass the gate
   const dismissed = useRef(new Set<string>());
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const state = vm ? remoteKernelVmState(vm) : undefined;
-  const latest = useRef({ vm, state, loaded, connecting });
-  latest.current = { vm, state, loaded, connecting };
+  const latest = useRef({ vm, state, loaded, connecting, accessProblem });
+  latest.current = { vm, state, loaded, connecting, accessProblem };
 
-  const releaseRuns = (run: boolean) => {
-    const held = waiting.current;
-    waiting.current = [];
-    setWaitingRuns(0);
-    for (const resolve of held) resolve(run);
+  /** Let the held runs go ahead or drop them: all, or those of some VMs. */
+  const releaseRuns = (run: boolean, which = (_vmId: string) => true) => {
+    const released = waiting.current.filter(({ vmId }) => which(vmId));
+    if (released.length === 0) return false;
+    waiting.current = waiting.current.filter(
+      (held) => !released.includes(held),
+    );
+    setWaitingRuns(waiting.current.length);
+    for (const { resolve } of released) resolve(run);
+    return true;
   };
+  // the notebook's banner says why a run was refused; that is over once the VM
+  // can be used
+  const refusal = useRef(false);
+  const explainRefusal = (message: string) => {
+    refusal.current = true;
+    actions?.set_kernel_error?.(message);
+  };
+  const accessRefusal = (problem: string) =>
+    `${problem} So the code did not run.`;
 
   // the kernel's target (a reflect call in the project), looked up once
   const targets = useRef<ReturnType<typeof listRemoteKernelTargets>>(undefined);
@@ -236,20 +293,45 @@ function KernelVmChip({
       ]);
       const bound = vmForRemoteKernel(kernel, found, vms, aliases);
       const down = bound.vm && remoteKernelVmState(bound.vm) !== "running";
-      return { ...bound, oldKernel: down ? live : undefined };
+      return { ...bound, oldKernel: (down && live) || undefined };
     } catch (err) {
       targets.current = undefined;
       throw err;
     }
   };
-  // the last kernel seen alive while the VM was down: it lost its connection
-  const oldKernel = useRef<string | undefined>(undefined);
+  // responses can arrive out of order: only a newer look replaces a look
+  const looks = useRef({ asked: 0, shown: 0 });
+  const show = (
+    look: number,
+    { oldKernel: _, ...found }: Awaited<ReturnType<typeof lookAtVm>>,
+  ): boolean => {
+    if (look < looks.current.shown) return false;
+    looks.current.shown = look;
+    setBound(found);
+    return true;
+  };
+  const oldKernel = oldKernelOf(actions, kernel);
+  /** End that kernel. Undefined if the project didn't say whether it is gone. */
+  const isOldKernelGone = async (): Promise<boolean | undefined> => {
+    const identity = oldKernel.identity;
+    if (!identity) return true;
+    if ((await actions?.endKernelIf?.({ identity, kernel })) === undefined) {
+      // (an old project) not halted by path instead: that could be another
+      // kernel by now
+      const live = await actions?.getLiveKernelIdentity?.();
+      if (live === undefined) return undefined;
+      if (live === identity) return false;
+    }
+    if (oldKernel.identity === identity) oldKernel.identity = undefined;
+    return true;
+  };
   /** End the kernel that lost its VM, if there is one. Automatic, so only that
    * very kernel. */
   const endOldKernel = async (): Promise<void> => {
     try {
       const { oldKernel: identity } = await lookAtVm(true);
       if (!identity) return;
+      oldKernel.identity = identity;
       if (await actions?.endKernelIf?.({ identity, kernel })) {
         actions?.set_kernel_error?.("");
       }
@@ -261,18 +343,13 @@ function KernelVmChip({
   useEffect(() => {
     setLoaded(false);
     let active = true;
-    // responses can arrive out of order: only a newer look replaces a look
-    let asked = 0;
-    let shown = 0;
     const load = async () => {
-      const look = ++asked;
+      const look = ++looks.current.asked;
       try {
         const { state } = latest.current;
         const found = await lookAtVm(state != null && state !== "running");
-        if (!active || look < shown) return;
-        shown = look;
-        if (found.oldKernel) oldKernel.current = found.oldKernel;
-        setBound(found);
+        if (!active || !show(look, found)) return;
+        if (found.oldKernel) oldKernel.identity = found.oldKernel;
         setLoaded(true);
       } catch {
         // tried again on the next refresh; runs don't wait for that: without
@@ -309,16 +386,31 @@ function KernelVmChip({
         ) {
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
+        // (the user may have restarted the kernel just now)
+        const restart =
+          latest.current.connecting === "old kernel" &&
+          (await isOldKernelGone()) !== true;
         if (removed || signal.aborted) return false;
-        const { vm, state, connecting } = latest.current;
-        if (!vm || (state === "running" && !connecting)) return true;
+        const { vm, state, connecting, accessProblem } = latest.current;
+        if (accessProblem) {
+          // the VM can't be used, or it isn't known which one this would be
+          explainRefusal(accessRefusal(accessProblem));
+          return false;
+        }
+        if (!vm) return true; // not on a VM
+        if (restart && connecting === "old kernel") {
+          explainRefusal(OLD_KERNEL_MESSAGE);
+          return false;
+        }
+        if (state === "running" && answered.current === vm.id) return true;
         return await new Promise<boolean>((resolve) => {
-          waiting.current.push(resolve);
+          const held = { vmId: vm.id, resolve };
+          waiting.current.push(held);
           setWaitingRuns(waiting.current.length);
           signal.addEventListener("abort", () => {
             // e.g. the kernel was halted or interrupted from the toolbar
-            if (!waiting.current.includes(resolve)) return;
-            waiting.current = waiting.current.filter((r) => r !== resolve);
+            if (!waiting.current.includes(held)) return;
+            waiting.current = waiting.current.filter((r) => r !== held);
             setWaitingRuns(waiting.current.length);
             resolve(false);
           });
@@ -331,7 +423,10 @@ function KernelVmChip({
         // (A remote kernel on another host has no VM to explain anything.)
         if (runKernel !== kernel) return false;
         const { vm, state, connecting } = latest.current;
-        if (vm && (state !== "running" || connecting === "came up"))
+        if (
+          vm &&
+          (state !== "running" || (connecting && connecting !== "first look"))
+        )
           return true;
         try {
           const { vm: current } = await lookAtVm(false);
@@ -353,23 +448,28 @@ function KernelVmChip({
   // Whenever the VM comes up (started here or anywhere else), the kernel,
   // which lost its SSH connection when the VM stopped, is reset. Held runs go
   // ahead, starting it fresh, only once the VM answers SSH from the project.
-  const previousState = useRef<string | undefined>(undefined);
+  const previous = useRef<{ id?: string; state?: string }>({});
   useEffect(() => {
-    const previous = previousState.current;
-    previousState.current = state;
+    const before = previous.current;
+    previous.current = { id: vm?.id, state };
     if (state !== "starting") setStartedAt(undefined);
     setPendingStart(undefined);
-    if (state == null) {
-      // the VM was deleted, or this project's access to it was removed
-      setAskToStart(false);
-      if (waiting.current.length > 0) {
-        actions?.set_kernel_error?.(accessProblem ?? VM_GONE_MESSAGE);
-        releaseRuns(false);
+    if (vm && !accessProblem) {
+      if (releaseRuns(false, (vmId) => vmId !== vm.id)) {
+        refusal.current = false; // (this stays when the new VM answers)
+        actions?.set_kernel_error?.(VM_REPLACED_MESSAGE);
       }
+    } else if (releaseRuns(false)) {
+      // (without a problem: the project no longer knows the VM at all)
+      if (accessProblem) explainRefusal(accessRefusal(accessProblem));
+      else actions?.set_kernel_error?.(VM_GONE_MESSAGE);
+    }
+    if (!vm) {
+      setAskToStart(false);
       return;
     }
     if (
-      previous === "running" &&
+      before.state === "running" &&
       (state === "stopping" || state === "stopped" || state === "failed")
     ) {
       // stopped by its auto-stop or elsewhere: end the kernel cleanly rather
@@ -380,11 +480,13 @@ function KernelVmChip({
     dismissed.current.clear();
     setActionError(undefined);
     setAskToStart(false);
-    const readyAt = new Date(latest.current.vm?.ready_at ?? NaN).valueOf();
-    const cameUp = previous != null;
+    if (accessProblem) return;
+    const readyAt = new Date(vm.ready_at ?? NaN).valueOf();
+    const cameUp = before.id === vm.id && before.state !== "running";
     // the banner's "VM is stopped" / SSH failure is over
     if (cameUp) actions?.set_kernel_error?.("");
-    setConnecting(cameUp ? "came up" : "first look");
+    const connecting = cameUp ? "came up" : "first look";
+    setConnecting(connecting);
     sshDeadline.current = cameUp
       ? Date.now() + SSH_WAIT_MS
       : Math.max(
@@ -392,54 +494,66 @@ function KernelVmChip({
           (readyAt || 0) + SSH_WAIT_MS,
         );
     let active = true;
-    void (async () => {
-      const identity = oldKernel.current;
-      oldKernel.current = undefined;
-      if (
-        identity &&
-        (await actions?.endKernelIf?.({ identity, kernel })) === undefined &&
-        (await actions?.getLiveKernelIdentity?.()) === identity
-      ) {
-        // (an old project) not halted by path instead: that could be another
-        // kernel by now
-        if (!active) return;
-        setConnecting(undefined);
-        if (waiting.current.length > 0) {
-          actions?.set_kernel_error?.(OLD_KERNEL_MESSAGE);
-          releaseRuns(false);
-        }
-        return;
+    /** One attempt; true once there is nothing left to wait for. */
+    const connect = async (): Promise<boolean> => {
+      const gone = await isOldKernelGone();
+      if (!active) return true;
+      if (gone === false) {
+        setConnecting("old kernel");
+        sshDeadline.current = Date.now() + SSH_WAIT_MS; // (from when it is gone)
+        if (releaseRuns(false)) explainRefusal(OLD_KERNEL_MESSAGE);
+        return false;
       }
-      const alias = latest.current.vm ? kernelVmAlias(latest.current.vm) : "";
-      while (active) {
-        const ssh = await checkVmSsh(project_id, alias);
-        if (!active) return;
-        if (ssh === "ok") break;
-        if (ssh === "host-key-changed") {
-          setConnecting(undefined);
-          if (latest.current.vm && (cameUp || waiting.current.length > 0)) {
-            // waiting can't fix this: say why instead of a bare kernel failure
-            actions?.set_kernel_error?.(
-              vmHostKeyChangedMessage(latest.current.vm),
-            );
-          }
-          releaseRuns(false);
-          return;
+      setConnecting(connecting);
+      if (!gone) return false;
+      const ssh = await checkVmSsh(project_id, kernelVmAlias(vm));
+      if (!active) return true;
+      if (ssh === "host-key-changed") {
+        if (cameUp || waiting.current.length > 0) {
+          // waiting can't fix this: say why instead of a bare kernel failure
+          actions?.set_kernel_error?.(vmHostKeyChangedMessage(vm));
         }
+        // (nor does a later run wait: SSH refuses it)
+        answered.current = vm.id;
+        releaseRuns(false);
+        return true;
+      }
+      if (ssh !== "ok") return false;
+      // The answer is this VM's only if the name still means this VM.
+      const look = ++looks.current.asked;
+      const found = await lookAtVm(false);
+      if (!active) return true;
+      if (
+        !show(look, found) ||
+        found.vm?.id !== vm.id ||
+        found.problem ||
+        remoteKernelVmState(found.vm) !== "running"
+      ) {
+        return false;
+      }
+      answered.current = vm.id;
+      if (refusal.current) actions?.set_kernel_error?.("");
+      refusal.current = false;
+      releaseRuns(true, (vmId) => vmId === vm.id);
+      return true;
+    };
+    void (async () => {
+      while (!(await connect().catch(() => false))) {
+        if (!active) return;
         // still tried after that: the held run goes ahead if it answers
         setSshTimedOut(Date.now() >= sshDeadline.current);
         await new Promise((resolve) => setTimeout(resolve, SSH_RETRY_MS));
+        if (!active) return;
       }
-      if (!active) return;
-      setConnecting(undefined);
-      releaseRuns(true);
+      if (active) setConnecting(undefined);
     })();
     return () => {
       active = false;
+      answered.current = undefined;
       setConnecting(undefined);
       setSshTimedOut(false);
     };
-  }, [state]);
+  }, [vm?.id, state, accessProblem]);
 
   const held = waitingRuns > 0;
   const down = state === "stopped" || state === "failed";
@@ -696,7 +810,9 @@ function KernelVmChip({
       ? Math.max(0, Math.round((now - startedAt) / 1000))
       : undefined;
   const showConnecting =
-    state === "running" && (connecting === "came up" || (connecting && held));
+    state === "running" &&
+    connecting != null &&
+    (connecting !== "first look" || held);
   const cellsWaiting = held
     ? ` · ${waitingRuns === 1 ? "a run is" : `${waitingRuns} runs are`} waiting`
     : "";
@@ -720,7 +836,11 @@ function KernelVmChip({
         >
           <span role="status">
             VM {state}
-            {showConnecting ? " · connecting" : ""}
+            {showConnecting
+              ? connecting === "old kernel"
+                ? " · restart the kernel"
+                : " · connecting"
+              : ""}
             {cellsWaiting}
           </span>
           {state === "starting" && elapsed != null ? ` · ${elapsed} s` : ""}
@@ -765,7 +885,8 @@ function KernelVmChip({
             size="small"
             loading={busy}
             onClick={() => void extend()}
-            aria-label={`+1 h: keep ${vm.name} running 1 hour longer`}
+            title={EXTEND_HINT}
+            aria-label={`+1 h: ${vm.name}'s auto-stop. ${EXTEND_HINT}`}
           >
             +1 h
           </Button>
@@ -914,9 +1035,7 @@ function KernelVmChip({
                   ? "Once it has stopped, you can start it again here; your code runs once it is up."
                   : own
                     ? "Start it and your code runs as soon as it is up (usually about 2 minutes)."
-                    : accessProblem
-                      ? `${accessProblem} Your code runs once the VM is up and can be reached.`
-                      : "It belongs to another collaborator, who can start it; your code runs as soon as it is up."
+                    : "It belongs to another collaborator, who can start it; your code runs as soon as it is up."
                 : state === "starting"
                   ? "Starting usually takes about 2 minutes; run the cell again once the VM is running."
                   : state === "stopping"

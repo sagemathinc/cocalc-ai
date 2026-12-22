@@ -307,6 +307,25 @@ describe("JupyterActions run queue cleanup", () => {
     expect(actions.clear_all_cell_run_state).not.toHaveBeenCalled();
   });
 
+  it("tells no kernel apart from a project that doesn't say", async () => {
+    const { actions } = gateActions();
+    const identity = "kernel-1";
+    let getKernelStatus = async (): Promise<any> => ({
+      backend_state: "running",
+      identity,
+    });
+    project.conatApi = () => ({
+      jupyter: { getKernelStatus: () => getKernelStatus() },
+    });
+    await expect(actions.getLiveKernelIdentity()).resolves.toBe(identity);
+    getKernelStatus = async () => ({ backend_state: "off" });
+    await expect(actions.getLiveKernelIdentity()).resolves.toBeNull();
+    getKernelStatus = async () => {
+      throw Error("timeout");
+    };
+    await expect(actions.getLiveKernelIdentity()).resolves.toBeUndefined();
+  });
+
   for (const method of ["halt", "signal"] as const) {
     it(`drops the held run before the project answers the ${method}, but not a run made after it`, async () => {
       const all = gateActions();
