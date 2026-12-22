@@ -503,25 +503,36 @@ function noteWorkerControlProbe(
   return previous.lastFailureAt - previous.since;
 }
 
-// How long the worker's current run of failed probes has lasted, as of now.
-// 0 if it answered (or could not be probed) since, or if the latest failure
-// is too old to be part of a continuous run.
+// How long the worker's current run of failed probes has lasted, as of now
+// (0 right after a first genuine miss). Undefined if there is no current
+// run: it answered or could not be probed since, or its latest failure is too
+// old to be part of a continuous run. Only a current run can get a worker
+// killed, so a zero threshold still needs one real failed probe.
 function workerControlFailingForMs(
   worker: WorkerProcessInfo,
   now = Date.now(),
-): number {
+): number | undefined {
   const failures = workerControlFailures.get(workerProcessKey(worker));
   if (
     failures == null ||
     now - failures.lastFailureAt > ACP_WORKER_CONTROL_MAX_PROBE_GAP_MS
   ) {
-    return 0;
+    return;
   }
   return failures.lastFailureAt - failures.since;
 }
 
 // The supervisor's own client, if it can send a probe now: connected and
 // signed in (the same readiness Conat requires before it sends a request).
+function probeClientReady(client: Client | undefined): client is Client {
+  return (
+    client != null &&
+    client.isConnected?.() === true &&
+    client.info != null &&
+    !client.info.user?.error
+  );
+}
+
 function readyProbeClient(): Client | undefined {
   let client: Client | undefined;
   try {
@@ -529,15 +540,40 @@ function readyProbeClient(): Client | undefined {
   } catch {
     return;
   }
-  if (
-    client == null ||
-    client.isConnected?.() !== true ||
-    client.info == null ||
-    client.info.user?.error
-  ) {
-    return;
-  }
-  return client;
+  return probeClientReady(client) ? client : undefined;
+}
+
+function probeConnectionId(client: Client): string | undefined {
+  const id = (client as any).conn?.id;
+  return id == null ? undefined : `${id}`;
+}
+
+// Watches the probed client for the length of one call. A negative answer
+// (a timeout, an error, or no status) says something about the worker only
+// if the same client stayed on the same connection throughout: a client can
+// drop, reconnect and look ready again by the time a request times out.
+function watchProbeConnection(client: Client): {
+  continuous: () => boolean;
+  stop: () => void;
+} {
+  const connectionId = probeConnectionId(client);
+  let interrupted = false;
+  const onDrop = () => {
+    interrupted = true;
+  };
+  const emitter = client as any;
+  emitter.on?.("disconnected", onDrop);
+  emitter.on?.("closed", onDrop);
+  return {
+    continuous: () =>
+      !interrupted &&
+      probeClientReady(client) &&
+      probeConnectionId(client) === connectionId,
+    stop: () => {
+      emitter.removeListener?.("disconnected", onDrop);
+      emitter.removeListener?.("closed", onDrop);
+    },
+  };
 }
 
 function forgetWorkerControlProbes(observed: WorkerProcessInfo[]): void {
@@ -808,6 +844,7 @@ async function getWorkerStatus(
     noteWorkerControlProbe(worker, "inconclusive");
     return;
   }
+  const connection = watchProbeConnection(client);
   try {
     const status = await acpDaemonControlClient({
       client,
@@ -816,12 +853,19 @@ async function getWorkerStatus(
       timeout: ACP_WORKER_CONTROL_TIMEOUT_MS,
       waitForInterest: false,
     }).health();
-    noteWorkerControlProbe(worker, status != null ? "answered" : "failed");
+    noteWorkerControlProbe(
+      worker,
+      status != null
+        ? "answered"
+        : connection.continuous()
+          ? "failed"
+          : "inconclusive",
+    );
     return status;
   } catch (err) {
     // A supervisor that lost its connection during the call learned
     // nothing about the worker.
-    const outcome = readyProbeClient() != null ? "failed" : "inconclusive";
+    const outcome = connection.continuous() ? "failed" : "inconclusive";
     noteWorkerControlProbe(worker, outcome);
     logger.debug("failed reading ACP worker control status", {
       pid: worker.pid,
@@ -831,6 +875,8 @@ async function getWorkerStatus(
       err: `${err}`,
     });
     return;
+  } finally {
+    connection.stop();
   }
 }
 
@@ -1422,6 +1468,7 @@ async function reconcileProjectHostAcpWorkers({
     const controlFailingForMs = workerControlFailingForMs(worker);
     if (
       status == null &&
+      controlFailingForMs != null &&
       isExpectedWorkerProcess(worker, launch) &&
       shouldTerminateUnresponsiveWorker({
         worker,

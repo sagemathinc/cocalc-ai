@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import {
   __test__,
@@ -1100,7 +1101,7 @@ describe("unresponsive ACP workers", () => {
     expect(__test__.noteWorkerControlProbe(quiet, "inconclusive", 27_000)).toBe(
       0,
     );
-    expect(__test__.workerControlFailingForMs(quiet, 27_000)).toBe(0);
+    expect(__test__.workerControlFailingForMs(quiet, 27_000)).toBeUndefined();
     // The bound needs fresh failures once the supervisor can probe again.
     expect(__test__.noteWorkerControlProbe(quiet, "failed", 29_000)).toBe(0);
     expect(__test__.noteWorkerControlProbe(quiet, "failed", 39_000)).toBe(
@@ -1122,9 +1123,9 @@ describe("unresponsive ACP workers", () => {
       10_000,
     );
     // A run whose latest failure is old is not current.
-    expect(__test__.workerControlFailingForMs(paused, 330_000 + 21_000)).toBe(
-      0,
-    );
+    expect(
+      __test__.workerControlFailingForMs(paused, 330_000 + 21_000),
+    ).toBeUndefined();
     __test__.noteWorkerControlProbe(paused, "answered");
   });
 
@@ -1296,6 +1297,68 @@ describe("unresponsive ACP workers", () => {
       expect(killed()).toBe(false);
     });
 
+    it.each([
+      ["drops and reconnects with a new connection", ["drop", "id"]],
+      ["reconnects with a new connection id", ["id"]],
+      ["reports a disconnect", ["drop"]],
+    ])(
+      "does not count a miss when the client %s during the probe",
+      async (_label, events) => {
+        const client: any = new EventEmitter();
+        client.isConnected = () => true;
+        client.info = { user: {} };
+        client.conn = { id: "conn-1" };
+        jest.mocked(getProjectHostConatClient).mockReturnValue(client);
+        let interruptNext = false;
+        const health = jest.fn(async () => {
+          if (interruptNext) {
+            // The same client object drops and is back, and ready, by the
+            // time the request times out.
+            if (events.includes("drop")) client.emit("disconnected");
+            if (events.includes("id")) client.conn = { id: "conn-2" };
+          }
+          throw new Error("timeout");
+        });
+        jest
+          .mocked(acpDaemonControlClient)
+          .mockImplementation(
+            () => ({ health, requestDrain: jest.fn() }) as any,
+          );
+        mockCountRunningAcpTurnLeasesForWorker.mockReturnValue(1);
+        mockGetAcpWorker.mockImplementation(() =>
+          workerRow({ heartbeatAt: Date.now() }),
+        );
+        // Genuine misses every 15 s through 285 s: still inside the bound.
+        await reconcileAt(
+          everyFifteenSeconds.filter((at) => at < 1_000_000 + 300_000),
+        );
+        expect(killed()).toBe(false);
+        // At 300 s the probe fails across a reconnect.
+        interruptNext = true;
+        await reconcileAt([1_000_000 + 300_000]);
+        expect(killed()).toBe(false);
+        expect(client.listenerCount("disconnected")).toBe(0);
+        expect(client.listenerCount("closed")).toBe(0);
+      },
+    );
+
+    it("counts a miss on a stable connection toward the bound", async () => {
+      const client: any = new EventEmitter();
+      client.isConnected = () => true;
+      client.info = { user: {} };
+      client.conn = { id: "conn-1" };
+      jest.mocked(getProjectHostConatClient).mockReturnValue(client);
+      silentWorker();
+      mockCountRunningAcpTurnLeasesForWorker.mockReturnValue(1);
+      mockGetAcpWorker.mockImplementation(() =>
+        workerRow({ heartbeatAt: Date.now() }),
+      );
+      await reconcileAt(
+        everyFifteenSeconds.filter((at) => at <= 1_000_000 + 300_000),
+      );
+      expect(killed()).toBe(true);
+    });
+
     it("counts a successful stall-confirmation probe as an answer", async () => {
       jest
         .mocked(getProjectHostConatClient)
@@ -1354,6 +1417,117 @@ describe("unresponsive ACP workers", () => {
     expect(["R", "S"]).toContain(__test__.readProcessState(process.pid));
     expect(__test__.readProcessState(2 ** 31 - 2)).toBeUndefined();
   });
+});
+
+describe("zero unresponsive thresholds", () => {
+  const pid = 1303;
+  const workerId = "worker-zero";
+  const probeFailureEnv = "COCALC_ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS";
+
+  afterEach(() => {
+    delete process.env[probeFailureEnv];
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  // A fresh copy of the supervisor, with the probe-failure threshold at 0.
+  function loadWithZeroThreshold() {
+    let loaded: any;
+    process.env[probeFailureEnv] = "0";
+    jest.isolateModules(() => {
+      loaded = {
+        manager: require("./hub/acp/worker-manager"),
+        workers: require("@cocalc/lite/hub/sqlite/acp-workers"),
+        runtime: require("./runtime-client"),
+        control: require("@cocalc/conat/ai/acp/daemon-control"),
+      };
+    });
+    delete process.env[probeFailureEnv];
+    return loaded;
+  }
+
+  it.each([
+    ["throws", { client: "throws" }, false],
+    ["is disconnected", { client: "disconnected" }, false],
+    [
+      "is ready but the worker has no host id",
+      { client: "ready", noHost: true },
+      false,
+    ],
+    ["is ready and the probe really misses", { client: "ready" }, true],
+  ])(
+    "with a zero threshold, a stale idle worker is killed on the first pass only after a real miss (client %s)",
+    async (_label, { client, noHost }: any, expected) => {
+      jest.useFakeTimers({ now: 1_000_000 });
+      const loaded = loadWithZeroThreshold();
+      const entryPoint =
+        "/opt/cocalc/project-host/bundles/current/main/index.js";
+      loaded.manager.configureProjectHostAcpWorkerLauncher({ entryPoint });
+      let alive = true;
+      jest.spyOn(fs, "readdirSync").mockReturnValue([String(pid)] as any);
+      jest.spyOn(fs, "readFileSync").mockImplementation((filename) => {
+        if (String(filename).endsWith("/environ")) {
+          return [
+            "COCALC_PROJECT_HOST_ACP_WORKER=1",
+            "COCALC_PROJECT_HOST_ACP_WORKER_CAPABILITY=rolling-v1",
+            "COCALC_PROJECT_HOST_ACP_WORKER_STARTED_AT=1000",
+            `COCALC_ACP_INSTANCE_ID=${workerId}`,
+            ...(noHost ? [] : ["PROJECT_HOST_ID=host-1"]),
+          ].join("\0");
+        }
+        if (String(filename).endsWith("/cmdline")) {
+          return [process.execPath, entryPoint].join("\0");
+        }
+        if (String(filename).endsWith("/stat")) {
+          return `${pid} (node) ${["S", ...Array(18).fill("0"), "4444"].join(" ")}`;
+        }
+        throw new Error(`Unexpected read: ${filename}`);
+      });
+      jest.spyOn(fs, "rmSync").mockImplementation(() => {});
+      const kill = jest
+        .spyOn(process, "kill")
+        .mockImplementation((_pid, signal) => {
+          if (signal === 0) {
+            if (!alive) throw new Error("ESRCH");
+            return true;
+          }
+          alive = false;
+          return true;
+        });
+      loaded.runtime.getProjectHostConatClient.mockImplementation(() => {
+        if (client === "throws") throw new Error("no conat client");
+        return {
+          isConnected: () => client === "ready",
+          info: { user: {} },
+        };
+      });
+      const health = jest.fn(async () => {
+        throw new Error("timeout");
+      });
+      loaded.control.acpDaemonControlClient.mockImplementation(() => ({
+        health,
+        requestDrain: jest.fn(),
+      }));
+      // Stale heartbeat, no lease, no backlog: nothing protects the worker.
+      loaded.workers.getAcpWorker.mockReturnValue({
+        worker_id: workerId,
+        host_id: "host-1",
+        pid,
+        state: "active",
+        started_at: 1_000,
+        last_heartbeat_at: 1_000,
+        last_seen_running_jobs: 0,
+        last_queue_progress_at: 1_000,
+      });
+
+      const pass = loaded.manager.__test__.reconcileProjectHostAcpWorkers();
+      await jest.advanceTimersByTimeAsync(5_000);
+      await pass;
+
+      expect(kill.mock.calls.some(([, signal]) => signal !== 0)).toBe(expected);
+      expect(health).toHaveBeenCalledTimes(expected ? 1 : 0);
+    },
+  );
 });
 
 describe("ACP worker millisecond settings", () => {
