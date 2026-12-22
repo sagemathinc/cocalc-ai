@@ -348,9 +348,35 @@ async function recordSiteFundedVmInterval(
   return endedAt;
 }
 
-// metadata.billing key: when the VM's current funding mode took effect,
-// with the mode it is for (written by a switch from site funding)
+// metadata.billing key: the time before which the VM's current funding mode
+// never bills, with the mode it is for (set when leaving site funding, and
+// carried forward by every later switch; see nextFundingLaneSince)
 const FUNDING_LANE_SINCE = "funding_mode_since";
+
+// The floor after a switch to `target`, from the locked row's `previous`
+// floor: it only ever moves forward, and is kept for the new mode. Leaving
+// site funding moves it to the switch (`leftSiteAt`): site usage leaves no
+// purchase for the spend helper's clamp to see. A switch between the owner's
+// own lanes carries an existing floor over (e.g. site -> prepaid -> postpaid,
+// with both purchases failing, still never bills site time) and sets none
+// otherwise: there, the old lane's purchase, closed at the switch, is what
+// the clamp keeps the new lane after.
+export function nextFundingLaneSince(
+  previous: { funding_mode?: unknown; at?: unknown } | null | undefined,
+  target: ComputeVmRow["funding_mode"],
+  leftSiteAt?: Date,
+): { funding_mode: ComputeVmRow["funding_mode"]; at: string } | undefined {
+  const before = Date.parse(`${previous?.at ?? ""}`);
+  const candidates = [
+    ...(Number.isFinite(before) ? [before] : []),
+    ...(leftSiteAt ? [leftSiteAt.valueOf()] : []),
+  ];
+  if (!candidates.length) return undefined;
+  return {
+    funding_mode: target,
+    at: new Date(Math.max(...candidates)).toISOString(),
+  };
+}
 
 // The VM's customer lane bills from `startedAt`, but never from before its
 // current funding mode took effect.
@@ -598,13 +624,10 @@ async function transitionVmFunding(
     } else {
       await closeVmBilling(vm);
     }
-    // From site funding, the owner's lane bills from now on, never earlier:
-    // recorded in the same write as the switch, so a billing retry with an
-    // older start (e.g. a stop after provision failures, from when the
-    // provider confirmed it) can't bill the owner for site-funded time.
-    // Site usage leaves no purchase for the spend helper's clamp to see; a
-    // switch between the owner's lanes leaves one (the old lane's, closed
-    // now), and that clamp keeps the new lane after it.
+    // The floor of the new lane's billing (see nextFundingLaneSince), in
+    // the same write as the switch: a billing retry with an older start
+    // (e.g. a stop after provision failures, from when the provider
+    // confirmed it) can't bill the owner for site-funded time.
     const fromSiteFunding = vm.funding_mode === "site-funded";
     const switchedAt = new Date();
     vm = (await updateVmPatchingBilling(
@@ -614,13 +637,18 @@ async function transitionVmFunding(
         billing_state: "transitioning",
         billing_updated_at: switchedAt,
       },
-      () => ({
-        funding_mode: target,
-        pending_funding_mode: null,
-        [FUNDING_LANE_SINCE]: fromSiteFunding
-          ? { funding_mode: target, at: switchedAt.toISOString() }
-          : null,
-      }),
+      (billing) => {
+        const since = nextFundingLaneSince(
+          billing[FUNDING_LANE_SINCE],
+          target,
+          fromSiteFunding ? switchedAt : undefined,
+        );
+        return {
+          funding_mode: target,
+          pending_funding_mode: null,
+          ...(since ? { [FUNDING_LANE_SINCE]: since } : {}),
+        };
+      },
     ))!;
   }
   await reconcileVmBilling(

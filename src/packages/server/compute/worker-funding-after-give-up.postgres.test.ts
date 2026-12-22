@@ -507,3 +507,70 @@ postgresIt(
   },
   60_000,
 );
+
+postgresIt(
+  "a second switch keeps the floor from site funding: the retry never bills site time",
+  async () => {
+    const MINUTE = 60_000;
+    const base = Date.now() - HOUR;
+    const [opened, stopConfirmed, toPrepaid, toPostpaid, recoveredAt] = [
+      base,
+      base + MINUTE,
+      base + 2 * MINUTE,
+      base + 3 * MINUTE,
+      base + 4 * MINUTE,
+    ];
+    fakeClock(opened);
+    const vm = await failingVm(new Date(opened), "site-funded");
+
+    // given up; its site-funded billing fails
+    jest.setSystemTime(stopConfirmed);
+    nextCloseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+    });
+
+    // to prepaid, whose stopped purchase fails: no purchase row
+    jest.setSystemTime(toPrepaid);
+    await requestFundingSwitch(vm, "account-prepaid");
+    nextPurchaseFails = true;
+    expect(
+      await runQueued(vm, "funding_transition", {
+        funding_mode: "account-prepaid",
+      }),
+    ).toMatchObject({ state: "failed" });
+
+    // then to postpaid, whose stopped purchase fails too: still no row
+    jest.setSystemTime(toPostpaid);
+    await requestFundingSwitch(vm, "account-postpaid");
+    creditLaneUnavailable = true;
+    expect(
+      await runQueued(vm, "funding_transition", {
+        funding_mode: "account-postpaid",
+      }),
+    ).toMatchObject({ state: "failed" });
+    creditLaneUnavailable = false;
+    expect(await ledger(vm)).toEqual([]);
+    // the floor is kept, for the new mode
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.billing?.funding_mode_since,
+    ).toEqual({
+      funding_mode: "account-postpaid",
+      at: new Date(toPrepaid).toISOString(),
+    });
+
+    // the give-up's retry, from the stop time: never before the switch
+    // away from site funding
+    jest.setSystemTime(recoveredAt);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
+    const rows = await ledger(vm);
+    expect(rows).toEqual([
+      { state: "stopped", lane: "credit", from: toPrepaid, to: null },
+    ]);
+    expect(rows[0].from).toBeGreaterThanOrEqual(toPrepaid);
+    expect((await siteUsage(vm)).every(({ to }) => to <= rows[0].from)).toBe(
+      true,
+    );
+  },
+  60_000,
+);
