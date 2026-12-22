@@ -13,7 +13,7 @@ import type {
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import type { VolumePersonalFundingTerms } from "@cocalc/util/compute-volume-personal-funding";
 import { fundingAmount, fundingDate } from "@cocalc/util/compute-funding";
-import { moneyRound2Up, moneyToDbString, toDecimal } from "@cocalc/util/money";
+import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import {
   fundingAuthorityEpoch,
   reserveAccountFundingBacking,
@@ -27,6 +27,7 @@ import {
   fundingConflict,
   fundingEvent,
   quoteVmFundingAdmission,
+  renewedVmFundingHold,
   VM_FUNDING_MARGIN_MS,
   VM_FUNDING_STORAGE_MS,
 } from "./vm-reservations";
@@ -445,45 +446,32 @@ export async function checkPersonalVmFunding(
         ),
       );
       if (until > reservation.authorized_until) {
-        const duration =
-          until.valueOf() - reservation.authorized_until.valueOf();
-        const request = reservation.pricing_snapshot.request;
-        const compute = moneyRound2Up(
-          toDecimal(request.hourly_cost_usd).mul(duration).div(3600_000),
-        );
-        const storage = moneyRound2Up(
-          toDecimal(request.storage_hourly_cost_usd)
-            .mul(duration)
-            .div(3600_000),
-        );
-        const additional = moneyToDbString(compute.plus(storage));
+        const next = renewedVmFundingHold(reservation, until);
+        const change = next.change_usd;
+        const grows = toDecimal(change).gt(0);
         if (
-          toDecimal(consent.spent_usd)
+          grows &&
+          (toDecimal(consent.spent_usd)
             .plus(consent.committed_usd)
-            .plus(additional)
+            .plus(change)
             .gt(consent.terms.cap_usd) ||
-          toDecimal(additional).gt(policy.available_backing_usd)
+            toDecimal(change).gt(policy.available_backing_usd))
         )
           fundingConflict("Personal VM renewal exceeds its cap or backing.");
+        // (without more to hold, the new end is still checked)
         assertComputeFundingServicePolicy(policy, {
-          authorized_usd: additional,
+          authorized_usd: grows ? change : next.authorized_usd,
           authorized_until: until.toISOString(),
+          already_reserved: !grows,
         });
-        await assertFundingExposureAvailable(
-          client,
-          exposureBudget!,
-          additional,
-        );
+        if (grows)
+          await assertFundingExposureAvailable(client, exposureBudget!, change);
         await client.query(
           "UPDATE account_funding_holds SET authorized_usd=authorized_usd+$2,remaining_usd=remaining_usd+$2,updated_at=clock_timestamp() WHERE id=$1",
-          [hold_id, additional],
+          [hold_id, change],
         );
-        binding.authorized_usd = moneyToDbString(
-          toDecimal(binding.authorized_usd).plus(additional),
-        );
-        binding.protected_usd = moneyToDbString(
-          toDecimal(binding.protected_usd).plus(storage),
-        );
+        binding.authorized_usd = next.authorized_usd;
+        binding.protected_usd = next.protected_usd;
         binding.authorized_until = until.toISOString();
         binding.stop_at = new Date(
           until.valueOf() - VM_FUNDING_MARGIN_MS,
@@ -492,18 +480,18 @@ export async function checkPersonalVmFunding(
           until.valueOf() + VM_FUNDING_STORAGE_MS,
         ).toISOString();
         await client.query(
-          "UPDATE compute_funding_reservations SET authorized_usd=authorized_usd+$2,protected_usd=protected_usd+$3,authorized_until=$4,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$5::jsonb),updated_at=clock_timestamp() WHERE id=$1",
+          "UPDATE compute_funding_reservations SET authorized_usd=$2,protected_usd=$3,authorized_until=$4,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$5::jsonb),updated_at=clock_timestamp() WHERE id=$1",
           [
             reservation.id,
-            additional,
-            moneyToDbString(storage),
+            next.authorized_usd,
+            next.protected_usd,
             until,
             JSON.stringify(binding),
           ],
         );
         await client.query(
           "UPDATE compute_vm_personal_consents SET committed_usd=committed_usd+$2,updated_at=clock_timestamp() WHERE id=$1",
-          [consent.id, additional],
+          [consent.id, change],
         );
         await fundingEvent(client, reservation, "renewed", binding);
       }

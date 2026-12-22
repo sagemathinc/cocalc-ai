@@ -8,7 +8,7 @@ import type {
   ComputeVmFallbackDecision,
 } from "@cocalc/util/compute-vm-funding";
 import { fundingBudgetSummary } from "@cocalc/util/compute-funding";
-import { moneyRound2Up, toDecimal } from "@cocalc/util/money";
+import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import { withFundingAccountTransaction } from "./backing";
 import {
   getComputeFundingPolicyInTransaction,
@@ -16,6 +16,7 @@ import {
 } from "./policy";
 import {
   lockVmFundingReservation,
+  renewedVmFundingHold,
   VM_FUNDING_RUN_MS,
   VM_FUNDING_MARGIN_MS,
 } from "./vm-reservations";
@@ -89,17 +90,16 @@ export async function getComputeVmFallbackDecisionLocal(
     if (until <= now.valueOf() + VM_FUNDING_MARGIN_MS) return decision;
     const delta = until - reservation.authorized_until.valueOf();
     if (delta <= 0) return decision;
-    const additional = moneyRound2Up(
-      toDecimal(request.hourly_cost_usd).mul(delta).div(3600_000),
-    ).plus(
-      moneyRound2Up(
-        toDecimal(request.storage_hourly_cost_usd).mul(delta).div(3600_000),
-      ),
+    // What a renewal would add (checkComputeVmFundingLocal); one that adds
+    // nothing isn't refused for lack of credit.
+    const additional = toDecimal(
+      renewedVmFundingHold(reservation, new Date(until)).change_usd,
     );
+    if (additional.lte(0)) return decision;
     // Account limits, suspensions, and missing payment authorization must not be
     // relabeled as an exhausted course grant merely because both fail today.
     assertComputeFundingServicePolicy(policy, {
-      authorized_usd: additional.toString(),
+      authorized_usd: moneyToDbString(additional),
       authorized_until: new Date(until).toISOString(),
     });
     if (

@@ -142,9 +142,8 @@ describe("actual sponsored VM reservation and settlement", () => {
       };
       const renewed = await checkComputeVmFundingLocal(opts);
       expect(Date.parse(renewed.stop_at)).toBeGreaterThan(reset.valueOf());
-      expect(Number(renewed.authorized_usd)).toBeGreaterThan(
-        Number(binding.authorized_usd),
-      );
+      // 18 minutes at 6/h, and 72 h of storage at 0.01/h
+      expect(Number(renewed.authorized_usd)).toBeGreaterThan(1.79 + 0.72);
       expect(
         await checkComputeVmFundingLocal({
           account_id: payer,
@@ -356,10 +355,11 @@ describe("actual sponsored VM reservation and settlement", () => {
   it("renews atomically, replays a lost renewal reply, and preserves protected storage", async () => {
     const { request, payer } = await fixture("nebius");
     const binding = await reserveComputeVmFundingLocal(request);
+    // (an hour of service later, with nothing metered yet)
     binding.authorized_until = new Date(Date.now() + 10 * 60_000).toISOString();
     binding.stop_at = new Date(Date.now() + 5 * 60_000).toISOString();
     await getPool().query(
-      "UPDATE compute_funding_reservations SET authorized_until=$2,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$3::jsonb) WHERE id=$1",
+      "UPDATE compute_funding_reservations SET created_at=created_at-interval '1 hour',authorized_until=$2,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$3::jsonb) WHERE id=$1",
       [
         binding.reservation_id,
         binding.authorized_until,
