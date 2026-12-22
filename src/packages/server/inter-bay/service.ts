@@ -2297,6 +2297,8 @@ async function startAccountLocalService(): Promise<void> {
       await legacyMigration.adminLinkLegacyAccount(opts),
     legacyMigrationAdminUnlinkLegacyAccount: async (opts) =>
       await legacyMigration.adminUnlinkLegacyAccount(opts),
+    legacyMigrationAdminEraseLegacyAccount: async (opts) =>
+      await legacyMigration.adminEraseLegacyAccount(opts),
     legacyMigrationAdminListLinkedLegacyProjects: async (opts) =>
       await legacyMigration.adminListLinkedLegacyProjects(opts),
     legacyMigrationAdminReplayPublicPaths: async (opts) =>

@@ -8452,8 +8452,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8461,8 +8461,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 50 * 1024**2,
-                "riops": 3000,
-                "wiops": 1500,
+                "riops": 12000,
+                "wiops": 6000,
             },
         )
 
@@ -8474,8 +8474,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8483,8 +8483,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 90 * 1024**2,
                 "wbps": 39_321_600,
-                "riops": 2250,
-                "wiops": 1125,
+                "riops": 9000,
+                "wiops": 4500,
             },
         )
 
@@ -8517,8 +8517,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8526,8 +8526,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 100 * 1024**2,
-                "riops": 3000,
-                "wiops": 3000,
+                "riops": 12000,
+                "wiops": 12000,
             },
         )
 
@@ -8539,8 +8539,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8548,10 +8548,101 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 30 * 1024**2,
-                "riops": 3000,
-                "wiops": 900,
+                "riops": 12000,
+                "wiops": 3600,
             },
         )
+
+    def test_iops_limits_count_pre_merge_bios(self) -> None:
+        # blk-throttle counts bios before the scheduler merges them, while
+        # the Persistent Disk IOPS budget counts device requests. Synthetic
+        # host shaped like a prod scratch disk (2026-12-22): a 750 GiB
+        # balanced ext4 disk, 7500 device IOPS. A premium project issuing
+        # ~2800 small sequential read bios/s (~800 device requests/s) was
+        # pinned at riops 2812 while the disk was mostly idle.
+        devices = [
+            {
+                "device": "/dev/sdc",
+                "major_minor": "8:32",
+                "size_bytes": 750 * 1024**3,
+                "provider": "gcp",
+                "disk_type": "balanced",
+                "mountpoints": ["/mnt/cocalc-scratch"],
+                "filesystems": ["ext4"],
+            }
+        ]
+        observed_read_bios_per_s = 2806
+        expected = {
+            # 4x the device-request budget: 50% of 7500, then the scope share
+            "pool": (15000, 7500),
+            "lifecycle-pool": (15000, 4500),
+            "standard": (3750, 1875),
+            "member": (7500, 3750),
+            "premium": (11250, 5625),
+            # unchanged: maintenance keeps its deliberate device budget
+            "maintenance": (375, 187),
+        }
+        for scope, (riops, wiops) in expected.items():
+            with self.subTest(scope=scope):
+                result = self.run_calculation(devices, scope)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                limits = json.loads(result.stdout)["rows"][0]["limits"]
+                self.assertEqual((limits["riops"], limits["wiops"]), (riops, wiops))
+                # bps limits are unchanged by the bio conversion
+                self.assertLessEqual(limits["rbps"], 120 * 1024**2)
+        premium = json.loads(self.run_calculation(devices, "premium").stdout)
+        self.assertGreater(
+            premium["rows"][0]["limits"]["riops"], observed_read_bios_per_s
+        )
+
+    def test_pending_policy_switches_bound_the_pre_merge_scaling(self) -> None:
+        # Two one-line switches pending review: keep protect's lifecycle-pool
+        # IOPS caps unscaled, and cap every scaled IOPS limit at the device.
+        helper_text = bootstrap.PROJECT_IO_POLICY_HELPER
+        for old, new in (
+            (
+                'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance",)',
+                'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance", "lifecycle-pool")',
+            ),
+            (
+                "CAP_SCALED_IOPS_AT_PHYSICAL = False",
+                "CAP_SCALED_IOPS_AT_PHYSICAL = True",
+            ),
+        ):
+            self.assertEqual(helper_text.count(old), 1, old)
+            helper_text = helper_text.replace(old, new)
+        devices = [
+            {
+                "device": "/dev/sdc",
+                "major_minor": "8:32",
+                "size_bytes": 750 * 1024**3,
+                "provider": "gcp",
+                "disk_type": "balanced",
+                "mountpoints": ["/mnt/cocalc-scratch"],
+                "filesystems": ["ext4"],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            helper = Path(tmpdir) / "cocalc-project-io-policy"
+            helper.write_text(helper_text, encoding="utf-8")
+
+            def limits(scope: str) -> tuple[int, int]:
+                result = subprocess.run(
+                    [sys.executable, str(helper), "calculate", scope],
+                    input=json.dumps(devices),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                row = json.loads(result.stdout)["rows"][0]["limits"]
+                return row["riops"], row["wiops"]
+
+            # the device does 7500 IOPS
+            self.assertEqual(limits("pool"), (7500, 7500))
+            self.assertEqual(limits("premium"), (7500, 5625))
+            self.assertEqual(limits("lifecycle-pool"), (3750, 1125))
+            self.assertEqual(limits("maintenance"), (375, 187))
 
     def test_dynamic_capacity_rejects_unmodeled_storage(self) -> None:
         result = self.run_calculation(
@@ -9887,6 +9978,173 @@ echo "done" >> "$LOG"
                     _out, err = proc.communicate(timeout=20)
                     self.assertEqual(proc.returncode, 0, err)
                     self.assertEqual(log.read_text(), "done\n")
+
+    def test_normal_limits_command_is_read_only(self) -> None:
+        # The storage admission gate reads the pool's normal limits with this
+        # command; it must print the helper's "pool" rows and change nothing.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec(
+                    "", None, "", "", "", ""
+                ),
+            )
+            captured: dict[str, str] = {}
+            original_text_write_atomic = bootstrap.text_write_atomic
+            original_chmod = bootstrap.os.chmod
+            original_chown = bootstrap.os.chown
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            try:
+                bootstrap.text_write_atomic = capture_write
+                bootstrap.os.chmod = lambda *_args, **_kwargs: None
+                bootstrap.os.chown = lambda *_args, **_kwargs: None
+                bootstrap.install_privileged_wrappers(cfg)
+            finally:
+                bootstrap.text_write_atomic = original_text_write_atomic
+                bootstrap.os.chmod = original_chmod
+                bootstrap.os.chown = original_chown
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+            body = script.split("  project-io-normal-limits)\n", 1)[1].split(
+                "\n    ;;\n", 1
+            )[0]
+            self.assertIn("project_io_limit_rows pool", body)
+            for mutating in ("apply_", "verify_", "> ", "rm ", "mv "):
+                self.assertNotIn(mutating, body)
+            harness = f"""
+set -euo pipefail
+project_io_policy_fields() {{ printf '%s\\t\\n' "$POLICY_MODE"; }}
+project_io_limit_rows() {{ printf '8:32\\t125829120\\t52428800\\t15000\\t7500\\n'; }}
+deny() {{ printf 'SECURITY_DENY code=%s\\n' "$1" >&2; exit 2; }}
+set -- project-io-normal-limits
+case "$1" in
+  project-io-normal-limits)
+    shift
+{body}
+    ;;
+esac
+"""
+            for mode, expected in (
+                ("enforce", "8:32\t125829120\t52428800\t15000\t7500\n"),
+                ("observe", ""),
+            ):
+                result = subprocess.run(
+                    ["bash"],
+                    input=harness,
+                    text=True,
+                    capture_output=True,
+                    env={**os.environ, "POLICY_MODE": mode},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_policy_change_during_a_reservation_restores_the_new_normal_limits(
+        self,
+    ) -> None:
+        # Review on #1842: a start reserves capacity, snapshotting the old
+        # normal pool limits; a reconcile (an upgrade changing the limits)
+        # applies the new lifecycle limits during that start; the last
+        # release then restored the OLD snapshot, and the next verification
+        # of the new normal limits failed with project-io-limit-mismatch.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec(
+                    "", None, "", "", "", ""
+                ),
+            )
+            captured: dict[str, str] = {}
+            original_text_write_atomic = bootstrap.text_write_atomic
+            original_chmod = bootstrap.os.chmod
+            original_chown = bootstrap.os.chown
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            try:
+                bootstrap.text_write_atomic = capture_write
+                bootstrap.os.chmod = lambda *_args, **_kwargs: None
+                bootstrap.os.chown = lambda *_args, **_kwargs: None
+                bootstrap.install_privileged_wrappers(cfg)
+            finally:
+                bootstrap.text_write_atomic = original_text_write_atomic
+                bootstrap.os.chmod = original_chmod
+                bootstrap.os.chown = original_chown
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+
+            def function(name: str) -> str:
+                body = script.split(f"{name}() {{", 1)[1].split("\n}\n", 1)[0]
+                return f"{name}() {{{body}\n}}\n"
+
+            functions = "".join(
+                function(name)
+                for name in (
+                    "apply_project_pool_io_snapshot",
+                    "verify_project_pool_io_snapshot",
+                    "refresh_project_pool_normal_snapshot",
+                    "reserve_project_startup_io_capacity",
+                    "release_project_startup_io_capacity",
+                    "reconcile_project_pool_io_reservation",
+                    "verify_io_max",
+                )
+            )
+            pool_dir = Path(tmpdir) / "project-pool"
+            pool_dir.mkdir()
+            # The old helper's normal limits, as applied before the upgrade.
+            (pool_dir / "io.max").write_text(
+                "8:32 rbps=125829120 wbps=52428800 riops=3750 wiops=1875\n",
+                encoding="utf-8",
+            )
+            startup_active = Path(tmpdir) / "startup-active"
+            harness = f"""
+set -euo pipefail
+PROJECT_POOL_CGROUP_DEFAULT={json.dumps(str(pool_dir))}
+PROJECT_IO_NORMAL_LIMITS_SNAPSHOT={json.dumps(str(Path(tmpdir) / "normal-io.max"))}
+STARTUP_ACTIVE={json.dumps(str(startup_active))}
+project_io_policy_fields() {{ printf 'enforce\\t\\n'; }}
+acquire_project_io_reservation_lock() {{ :; }}
+release_project_io_reservation_lock() {{ :; }}
+project_io_pressure_protection_enabled() {{ return 1; }}
+project_startup_runtime_active_count() {{
+  if [ -e "$STARTUP_ACTIVE" ]; then echo 1; else echo 0; fi
+}}
+current_project_pool_io_scope() {{
+  if [ -e "$STARTUP_ACTIVE" ]; then echo lifecycle-pool; else echo pool; fi
+}}
+# The new helper's limits (one device, so io.max holds one line).
+project_io_limit_rows() {{
+  case "$1" in
+    pool) printf '8:32\\t125829120\\t52428800\\t15000\\t7500\\n' ;;
+    lifecycle-pool) printf '8:32\\t125829120\\t31457280\\t15000\\t4500\\n' ;;
+  esac
+}}
+apply_project_pool_io_policy() {{
+  project_io_limit_rows "$1" |
+    awk -F'\\t' '{{print $1 " rbps=" $2 " wbps=" $3 " riops=" $4 " wiops=" $5}}' \\
+      > "$PROJECT_POOL_CGROUP_DEFAULT/io.max"
+}}
+deny() {{ printf 'SECURITY_DENY code=%s detail=%s\\n' "$1" "$2" >&2; exit 2; }}
+{functions}
+: > "$STARTUP_ACTIVE"
+reserve_project_startup_io_capacity
+reconcile_project_pool_io_reservation
+rm -f "$STARTUP_ACTIVE"
+release_project_startup_io_capacity
+verify_io_max "$PROJECT_POOL_CGROUP_DEFAULT" pool standard "$(project_io_limit_rows pool)"
+cat "$PROJECT_POOL_CGROUP_DEFAULT/io.max"
+"""
+            result = subprocess.run(
+                ["bash"], input=harness, text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout,
+                "8:32 rbps=125829120 wbps=52428800 riops=15000 wiops=7500\n",
+            )
 
     def test_storage_wrapper_uses_xattr_overlay_mounts_and_project_rustic_commands(
         self,

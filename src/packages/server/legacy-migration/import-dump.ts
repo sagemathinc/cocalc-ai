@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
@@ -20,6 +21,15 @@ import {
 } from "@cocalc/server/legacy-migration/public-path-slugs";
 import { is_valid_uuid_string as isValidUUID } from "@cocalc/util/misc";
 import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/legacy-migration";
+import {
+  isErasedLegacyAccountIdSql,
+  isErasedLegacyAccountSql,
+  describeLegacyRawImport,
+  importedEmail,
+  withLegacyMigrationWriterLock,
+  writeLegacyRawRecords,
+  withoutErasedLegacyUsersSql,
+} from "./erase-account";
 
 type ImportTarget =
   | "accounts"
@@ -45,6 +55,11 @@ type Options = {
 type ImportStats = {
   file: string;
   repairedRows: number;
+  // rows rejected for a malformed identity field (malformedIdentityFields)
+  malformedRows: number;
+  // later rows with an id an earlier row of the file already had
+  duplicateRows: number;
+  conflictingDuplicateRows: number;
   rows: number;
   batches: number;
   publicPathDetails?: PublicPathImportCounters;
@@ -523,8 +538,9 @@ function parseDumpRow(line: string): Record<string, any> {
 
 async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
   await ensureAccountsSchema();
-  await pool().query(
-    `
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH input AS (
       SELECT *
         FROM jsonb_to_recordset($1::jsonb) AS x(
@@ -553,7 +569,9 @@ async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
       updated
     )
     SELECT legacy_account_id,
-           NULLIF(lower(email_address), ''),
+           -- already normalized by importedEmail (lower() would fold
+           -- an unsupported address such as a Kelvin sign into ASCII)
+           NULLIF(email_address, ''),
            COALESCE(email_address_verified, false),
            first_name,
            last_name,
@@ -575,9 +593,12 @@ async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
       last_active=EXCLUDED.last_active,
       metadata=EXCLUDED.metadata,
       updated=NOW()
+    -- an erased account stays erased when the dump is imported again
+    WHERE NOT ${isErasedLegacyAccountSql("legacy_migration_accounts")}
     `,
-    [JSON.stringify(rows)],
-  );
+      [JSON.stringify(rows)],
+    );
+  });
   await requeueSkippedRestoresWithArtifacts(rows);
 }
 
@@ -587,8 +608,11 @@ function legacyBoolean(value: unknown): boolean {
 
 async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
   await ensureProjectsSchema();
-  await pool().query(
-    `
+  // Under the writer lock, so an erasure's project check sees these rows; an
+  // erased account is never made an owner or user of a project again.
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH input AS (
       SELECT *
         FROM jsonb_to_recordset($1::jsonb) AS x(
@@ -636,7 +660,7 @@ async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
            title,
            description,
            owner_legacy_account_id,
-           COALESCE(legacy_users, '{}'::jsonb),
+           ${withoutErasedLegacyUsersSql("input.legacy_users")},
            COALESCE(hidden, false),
            last_edited,
            last_active,
@@ -653,6 +677,7 @@ async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
      WHERE COALESCE(legacy_project_id, '') <> ''
        AND COALESCE(deleted, false)=false
        AND COALESCE(hidden, false)=false
+       AND NOT ${isErasedLegacyAccountIdSql("input.owner_legacy_account_id")}
     ON CONFLICT (legacy_project_id) DO UPDATE SET
       name=COALESCE(EXCLUDED.name, legacy_migration_projects.name),
       title=EXCLUDED.title,
@@ -675,8 +700,9 @@ async function upsertProjects(rows: Record<string, any>[]): Promise<void> {
       metadata=EXCLUDED.metadata,
       updated=NOW()
     `,
-    [JSON.stringify(rows)],
-  );
+      [JSON.stringify(rows)],
+    );
+  });
   await requeueSkippedRestoresWithArtifacts(rows);
 }
 
@@ -885,37 +911,16 @@ async function upsertRawRecords(
         (source !== "public_paths" || !row.payload.__skip_public_path),
     );
   if (payload.length === 0) return;
-  await pool().query(
-    `
-    WITH input AS (
-      SELECT *
-        FROM jsonb_to_recordset($1::jsonb) AS x(
-          source TEXT,
-          legacy_id TEXT,
-          payload JSONB
-        )
-    )
-    INSERT INTO legacy_migration_raw_records (
-      source,
-      legacy_id,
-      payload,
-      created,
-      updated
-    )
-    SELECT source,
-           legacy_id,
-           COALESCE(payload, '{}'::jsonb),
-           NOW(),
-           NOW()
-      FROM input
-     WHERE COALESCE(source, '') <> ''
-       AND COALESCE(legacy_id, '') <> ''
-    ON CONFLICT (source, legacy_id) DO UPDATE SET
-      payload=EXCLUDED.payload,
-      updated=NOW()
-    `,
-    [JSON.stringify(payload)],
+  const report = await withLegacyMigrationWriterLock(
+    async (client) =>
+      await writeLegacyRawRecords(
+        client,
+        payload as { source: string; legacy_id: string; payload: any }[],
+      ),
   );
+  const { warnings, summary } = describeLegacyRawImport(report);
+  for (const warning of warnings) console.warn(warning);
+  console.log(`${source}: ${summary}`);
 }
 
 async function writeBatch(
@@ -956,17 +961,55 @@ async function importFile({
     target === "public_paths" ? publicPathCounterSnapshot() : undefined;
   let rows = 0;
   let batches = 0;
+  let malformedRows = 0;
+  let duplicateRows = 0;
+  let conflictingDuplicateRows = 0;
+  // raw record id -> digest of the first row with it (17 and "17" are the
+  // same id: in one batch the upsert would fail, across batches the later
+  // row would silently replace the first, possibly with another owner)
+  const seen = new Map<string, string>();
+  let line = 0;
   const source =
     format === "stripe-csv"
       ? readStripeSubscriptionCsvRows(file, options.limit)
       : readRows(file, options.limit);
   for await (const row of source) {
+    line += 1;
+    const malformed = malformedIdentityFields(target, row);
+    if (malformed.length > 0) {
+      // never coerced: ["a"] must not become the owner "a"
+      malformedRows += 1;
+      console.warn(
+        `skipped ${target} row ${line} of ${basename(file)}: malformed ${malformed.join(", ")} (not a ${malformed.length > 1 ? "string each" : "string"}); fix the source and import it again`,
+      );
+      continue;
+    }
     normalizeRow(target, row);
     if (
       target === "projects" &&
       (legacyBoolean(row.deleted) || legacyBoolean(row.hidden))
     ) {
       continue;
+    }
+    if (DEDUPLICATED_RAW_TARGETS.has(target)) {
+      const id = rawRecordId(row);
+      if (id != null) {
+        const digest = createHash("sha256")
+          .update(stableJson(row))
+          .digest("base64");
+        const first = seen.get(id);
+        if (first != null) {
+          duplicateRows += 1;
+          if (first !== digest) {
+            conflictingDuplicateRows += 1;
+            console.warn(
+              `skipped ${target} row ${line} of ${basename(file)}: id ${id} is also an earlier row's, with different content; the first is kept, fix the source and import it again`,
+            );
+          }
+          continue;
+        }
+        seen.set(id, digest);
+      }
     }
     batch.push(row);
     rows += 1;
@@ -984,6 +1027,9 @@ async function importFile({
     file,
     rows,
     batches,
+    malformedRows,
+    duplicateRows,
+    conflictingDuplicateRows,
     repairedRows: repairedRows - repairedRowsStart,
     publicPathDetails: publicPathCountersStart
       ? publicPathCounterDelta(publicPathCountersStart)
@@ -991,10 +1037,75 @@ async function importFile({
   };
 }
 
+// A row's identity fields (ids and the account email address) that are
+// present but malformed: they must be strings (record ids may also be
+// numbers). Missing (null or undefined) is not malformed. clean() would
+// stringify such a value, e.g. turn a purchase's legacy_account_id ["a"]
+// into the owner "a", which erasure would then take as positive evidence.
+// JSON with object keys sorted, so key order alone is no difference
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value != null && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+const DEDUPLICATED_RAW_TARGETS = new Set<ImportTarget>([
+  "purchases",
+  "subscriptions",
+  "stripe_subscriptions",
+  "site_licenses",
+]);
+
+// every field rawRecordId may take the record's id from, and the owner
+const RAW_ID_FIELDS = [
+  "id",
+  "subscription_id",
+  "legacy_project_id",
+  "legacy_account_id",
+  "invoice_id",
+];
+const IDENTITY_FIELDS: Record<ImportTarget, string[]> = {
+  accounts: ["legacy_account_id", "email_address", "stripe_customer_id"],
+  projects: ["legacy_project_id", "owner_legacy_account_id"],
+  project_names: RAW_ID_FIELDS,
+  artifacts: ["legacy_project_id"],
+  purchases: RAW_ID_FIELDS,
+  subscriptions: RAW_ID_FIELDS,
+  stripe_subscriptions: [],
+  site_licenses: RAW_ID_FIELDS,
+  public_paths: ["id", "project_id"],
+};
+const NUMERIC_ID_FIELDS = new Set(["id"]);
+
+function malformedIdentityFields(
+  target: ImportTarget,
+  row: Record<string, any>,
+): string[] {
+  if (row == null || typeof row !== "object" || Array.isArray(row)) {
+    return ["row"];
+  }
+  return IDENTITY_FIELDS[target].filter((field) => {
+    const value = row[field];
+    if (value === undefined || value === null) return false;
+    if (typeof value === "string") return false;
+    return !(
+      NUMERIC_ID_FIELDS.has(field) &&
+      typeof value === "number" &&
+      Number.isSafeInteger(value)
+    );
+  });
+}
+
 function normalizeRow(target: ImportTarget, row: Record<string, any>): void {
   if (target === "accounts") {
     row.legacy_account_id = clean(row.legacy_account_id);
-    row.email_address = clean(row.email_address)?.toLowerCase() ?? null;
+    // never trimmed or folded when erasure can't compare it
+    row.email_address = importedEmail(row.email_address, { lowercase: true });
     row.first_name = clean(row.first_name);
     row.last_name = clean(row.last_name);
     row.display_name = clean(row.display_name);
@@ -1074,7 +1185,9 @@ async function* readStripeSubscriptionCsvRows(
     const normalized = {
       subscription_id: clean(get(row, "id")) ?? "",
       stripe_customer_id: clean(get(row, "Customer ID")) ?? "",
-      customer_email: clean(get(row, "Customer Email")),
+      customer_email: importedEmail(get(row, "Customer Email"), {
+        lowercase: false,
+      }),
       plan: clean(get(row, "Plan")) ?? "",
       quantity: numberValue(get(row, "Quantity")) || 1,
       currency: (clean(get(row, "Currency")) ?? "").toLowerCase(),
@@ -1142,8 +1255,9 @@ async function filesToImport(options: Options): Promise<ImportFileSpec[]> {
   return files.sort((a, b) => order[a.target] - order[b.target]);
 }
 
-async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+// The whole import, as the command line runs it (exported for tests).
+export async function runLegacyDumpImport(argv: string[]): Promise<void> {
+  const options = parseArgs(argv);
   if (!options.dir) {
     if (options.dryRun) {
       console.log(
@@ -1173,6 +1287,16 @@ async function main(): Promise<void> {
     console.log(
       `imported ${stats.rows} ${target} row(s) from ${basename(stats.file)} in ${stats.batches} batch(es)`,
     );
+    if (stats.duplicateRows > 0) {
+      console.warn(
+        `skipped ${stats.duplicateRows} row(s) repeating an earlier id in ${basename(stats.file)} (${stats.conflictingDuplicateRows} with different content)`,
+      );
+    }
+    if (stats.malformedRows > 0) {
+      console.warn(
+        `skipped ${stats.malformedRows} row(s) with a malformed identity field in ${basename(stats.file)}`,
+      );
+    }
     if (stats.repairedRows > 0) {
       console.log(
         `repaired ${stats.repairedRows} legacy over-escaped JSON row(s) in ${basename(stats.file)}`,
@@ -1199,13 +1323,15 @@ async function main(): Promise<void> {
   }
 }
 
-main()
-  .catch((err) => {
-    console.error(err);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    if (poolUsed) {
-      await getPool().end();
-    }
-  });
+if (require.main === module) {
+  runLegacyDumpImport(process.argv.slice(2))
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      if (poolUsed) {
+        await getPool().end();
+      }
+    });
+}
