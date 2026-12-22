@@ -25,6 +25,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import getLogger from "@cocalc/backend/logger";
 import { getCloudHomeConfig, type CloudHomeConfig } from "./config";
 import {
+  credentialIssuer,
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
   type MintedCloudHomeCredentials,
@@ -54,7 +55,14 @@ const VERIFY_REUSE_MARGIN_MS = STATUS_TIMEOUT_MS + 60_000;
 // volume id -> its current verify credential (and what to log at retiring)
 const verifyCredentials = new Map<
   string,
-  { creds: MintedCloudHomeCredentials; vm_id: string; parent: string }
+  {
+    creds: MintedCloudHomeCredentials;
+    vm_id: string;
+    parent: string;
+    /** who minted it, and for which bucket (see credentialIssuer) */
+    issuer: string;
+    bucket: string;
+  }
 >();
 
 /** Tests only. */
@@ -125,10 +133,7 @@ export async function readCloudVolumeHeadOnHub(
     const creds = await verifyCredential(volume, vm_id, config, deps);
     await writeFile(
       env.SBCLOUD_CREDS,
-      sbCloudCredsFile({
-        account_id: config.r2.account_id,
-        credentials: creds,
-      }),
+      sbCloudCredsFile({ credentials: creds }),
       { mode: 0o600, flag: "wx" },
     );
     await writeFile(env.SBCLOUD_PASSWORD_FILE, await deps.password(volume), {
@@ -176,6 +181,10 @@ async function verifyCredential(
   const cached = verifyCredentials.get(volume.id);
   if (
     cached &&
+    // (minted by the issuer the site uses now, for this bucket: otherwise it is
+    //  retired below and a new one minted, whose failure is the read's)
+    cached.issuer === credentialIssuer(config.r2) &&
+    cached.bucket === volume.bucket &&
     new Date(cached.creds.expires_at).valueOf() - Date.now() >
       VERIFY_REUSE_MARGIN_MS
   ) {
@@ -196,6 +205,8 @@ async function verifyCredential(
     creds,
     vm_id,
     parent: config.r2.parent_access_key_id,
+    issuer: credentialIssuer(config.r2),
+    bucket: volume.bucket,
   });
   return creds;
 }
@@ -211,7 +222,8 @@ async function retireVerifyCredential(
     await deps.retire({
       credentials: cached.creds,
       parent_access_key_id: cached.parent,
-      bucket: volume.bucket,
+      // (the bucket it was minted for, which may not be the volume's now)
+      bucket: cached.bucket,
       volume_id: volume.id,
       role: volume.role,
       vm_id: cached.vm_id,

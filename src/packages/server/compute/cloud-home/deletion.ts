@@ -620,10 +620,10 @@ export const r2CloudVolumeObjectStore: CloudVolumeObjectStoreFactory = async (
     ttl_seconds: 60 * 60,
   });
   const auth: R2ObjectStoreAuth = {
-    endpoint: `https://${config.r2.account_id}.r2.cloudflarestorage.com`,
+    endpoint: creds.endpoint,
     accessKey: creds.access_key_id,
     secretKey: creds.secret_access_key,
-    sessionToken: creds.session_token,
+    ...(creds.session_token ? { sessionToken: creds.session_token } : {}),
     bucket: volume.bucket,
     region: "auto",
   };

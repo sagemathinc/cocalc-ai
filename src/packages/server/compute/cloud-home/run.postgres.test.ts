@@ -32,11 +32,17 @@ jest.mock("./credentials", () => {
   return {
     ...actual,
     mintCloudVolumeCredentials: async (opts: any) => {
+      if (opts.r2.store && mockGatewayRefuses) {
+        throw new Error("storage gateway /v1/tokens: AccessDenied");
+      }
       mockMints.push({ volume_id: opts.volume_id, reason: opts.reason });
       return {
         access_key_id: `ak-${mockMints.length}`,
         secret_access_key: "SECRET",
-        session_token: "TOKEN",
+        session_token: opts.r2.store ? "" : "TOKEN",
+        endpoint: opts.r2.store
+          ? "https://store.test/s3"
+          : "https://acct.r2.cloudflarestorage.com",
         expires_in_seconds: 10800,
         prefixes: actual.cloudVolumePrefixes(opts.volume_id),
         expires_at: new Date(Date.now() + 10800_000),
@@ -46,6 +52,8 @@ jest.mock("./credentials", () => {
     retireCloudVolumeCredentials: () => undefined,
   };
 });
+// the storage gateway refuses to mint (when the site has one)
+let mockGatewayRefuses = false;
 // R2's HEAD as the hub reads it: the fake R2 of the test's latest VM
 let mockR2: Map<string, { generation: number; snapshot: string }> | undefined;
 let mockHubHeadUnknown = false;
@@ -470,6 +478,73 @@ describePostgres("cloud /home restore and push (real PostgreSQL)", () => {
     expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
       ok: true,
     });
+  });
+
+  test("a credential cached under one issuer is never reused under another: the gateway turned on (refusing, then answering) or changed", async () => {
+    const vm_id = randomUUID();
+    const vm = new FakeVm();
+    const ctx = context(vm, await instance(vm_id, 1), vm_id);
+    expect(await restoreCloudVolume(ctx, "home")).toEqual({ ok: true });
+    const volume = (await getVmCloudVolume(vm_id, "home"))!;
+    const mints = () =>
+      mockMints.filter((m) => m.volume_id === volume.id).length;
+    // a periodic save reuses the direct credential
+    const m0 = mints();
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect(mints()).toBe(m0);
+    expect(vm.secrets.get("home").creds).toContain(
+      "s3_endpoint=https://acct.r2.cloudflarestorage.com",
+    );
+    // the gateway turned on, and it refuses: the save fails, nothing runs with the direct credential
+    const gateway = (id: string) => ({
+      ...ctx.r2,
+      store: {
+        url: "https://store.test",
+        adminKey: Buffer.alloc(32, 1),
+        adminKeyId: id,
+      },
+    });
+    ctx.r2 = gateway("hub1");
+    mockGatewayRefuses = true;
+    const commandsBefore = vm.commands.length;
+    try {
+      const refused = await pushCloudVolume(ctx, "home", "refresh");
+      expect(refused).toMatchObject({ ok: false });
+      expect(vm.commands.length).toBe(commandsBefore);
+    } finally {
+      mockGatewayRefuses = false;
+    }
+    // it answers: a fresh credential, the gateway's endpoint on the VM
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect(mints()).toBe(m0 + 1);
+    expect(vm.secrets.get("home").creds).toContain(
+      "s3_endpoint=https://store.test/s3",
+    );
+    expect(vm.secrets.get("home").creds).not.toContain("session_token=");
+    // the same configuration: reused
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect(mints()).toBe(m0 + 1);
+    // the gateway's key changed: a fresh one
+    ctx.r2 = gateway("hub2");
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect(mints()).toBe(m0 + 2);
+    // the volume's bucket changed (an operator's repair): never the cached one
+    await pool.query(
+      "UPDATE compute_cloud_volumes SET bucket='other-bucket' WHERE id=$1",
+      [volume.id],
+    );
+    expect(await pushCloudVolume(ctx, "home", "refresh")).toMatchObject({
+      ok: true,
+    });
+    expect(mints()).toBe(m0 + 3);
   });
 
   test("secrets deleted between sessions (logind RemoveIPC) don't break periodic saves", async () => {

@@ -665,10 +665,7 @@ async function retainOne(
     });
     await writeSecret(
       env.SBCLOUD_CREDS,
-      sbCloudCredsFile({
-        account_id: config.r2.account_id,
-        credentials: creds,
-      }),
+      sbCloudCredsFile({ credentials: creds }),
     );
     await writeSecret(
       env.SBCLOUD_PASSWORD_FILE,

@@ -27,6 +27,11 @@ import {
   type TemporaryR2Permission,
 } from "@cocalc/server/bay-backup/disposable-gcp";
 import { recordCloudVolumeEvent } from "./audit";
+import {
+  mintStoreToken,
+  type CloudHomeStoreConfig,
+  type StoreMode,
+} from "./store-tokens";
 import type { CloudVolumeRole } from "./sb-cloud";
 
 const logger = getLogger("server:compute:cloud-home:credentials");
@@ -60,6 +65,9 @@ export interface CloudHomeR2Parent {
   api_token: string;
   /** the dedicated parent key for VM /home, never the project-backup key */
   parent_access_key_id: string;
+  /** the storage gateway, when the site has one: every credential is minted
+   * by it (store-tokens.ts) instead of from the parent key */
+  store?: CloudHomeStoreConfig;
 }
 
 export interface CloudHomeCredentialAudit {
@@ -138,10 +146,53 @@ export function cloudVolumePrefixes(volume_id: string): string[] {
 export interface MintedCloudHomeCredentials extends TemporaryR2Credentials {
   expires_at: Date;
   credential_id: string;
+  /** the S3 endpoint the credential is for (the gateway's, or R2's) */
+  endpoint: string;
 }
 
 export function cloudCredentialId(session_token: string): string {
   return createHash("sha256").update(session_token).digest("hex").slice(0, 16);
+}
+
+/** Who issues the volume's credentials under this configuration: R2 with a
+ * given parent key, or a given storage gateway and admin key. A credential
+ * cached under one issuer is never reused under another (a gateway turned on,
+ * off or changed): the next use mints from the current one. */
+export function credentialIssuer(r2: CloudHomeR2Parent): string {
+  if (r2.store) {
+    const key = createHash("sha256").update(r2.store.adminKey).digest("hex");
+    return `store:${r2.store.url}|${r2.store.adminKeyId ?? ""}|${key.slice(0, 16)}`;
+  }
+  return `r2:${r2.account_id}|${r2.parent_access_key_id}`;
+}
+
+/** R2's S3 endpoint for the account. */
+export function r2Endpoint(account_id: string): string {
+  return `https://${account_id}.r2.cloudflarestorage.com`;
+}
+
+/** What a credential may do at the storage gateway, from why it is minted:
+ * the hub's removal of a deleted volume only deletes, its retention run
+ * prunes, its own check of HEAD and a base volume only read; the rest write. */
+export function storeModeFor({
+  reason,
+  role,
+  permission,
+}: {
+  reason: CloudHomeCredentialReason;
+  role: CloudVolumeRole;
+  permission: TemporaryR2Permission;
+}): StoreMode {
+  if (reason === "delete") return "cleanup";
+  if (reason === "retention") return "prune";
+  if (
+    role === "base" ||
+    permission === "object-read-only" ||
+    reason === "verify"
+  ) {
+    return "ro";
+  }
+  return "rw";
 }
 
 export async function mintCloudVolumeCredentials({
@@ -187,15 +238,42 @@ export async function mintCloudVolumeCredentials({
   };
   const issued = now();
   let creds: TemporaryR2Credentials;
+  let endpoint = r2Endpoint(r2.account_id);
+  let expires_at = new Date(issued.getTime() + ttl_seconds * 1000);
   try {
-    creds = await createTemporaryR2Credentials({
-      ...r2,
-      bucket,
-      prefixes,
-      ttl_seconds,
-      permission,
-      fetch_impl,
-    });
+    if (r2.store) {
+      const t = await mintStoreToken({
+        store: r2.store,
+        volume_id,
+        bucket,
+        mode: storeModeFor({ reason, role, permission }),
+        ttl_seconds,
+        now,
+        ...(fetch_impl ? { fetch_impl } : {}),
+      });
+      creds = {
+        access_key_id: t.access_key_id,
+        secret_access_key: t.secret_access_key,
+        session_token: t.session_token,
+        expires_in_seconds: Math.max(
+          0,
+          t.expires - Math.floor(issued.getTime() / 1000),
+        ),
+        prefixes,
+      };
+      endpoint = t.endpoint;
+      // (the gateway may cut the life short: its answer is what holds)
+      expires_at = new Date(t.expires * 1000);
+    } else {
+      creds = await createTemporaryR2Credentials({
+        ...r2,
+        bucket,
+        prefixes,
+        ttl_seconds,
+        permission,
+        fetch_impl,
+      });
+    }
   } catch (err) {
     // Cloudflare's error codes and messages: no secrets in them
     const record: CloudHomeCredentialAudit = {
@@ -212,8 +290,10 @@ export async function mintCloudVolumeCredentials({
     );
     throw err;
   }
-  const expires_at = new Date(issued.getTime() + ttl_seconds * 1000);
-  const credential_id = cloudCredentialId(creds.session_token);
+  // (a gateway credential has no session token: its access key id is unique)
+  const credential_id = cloudCredentialId(
+    creds.session_token || creds.access_key_id,
+  );
   const record: CloudHomeCredentialAudit = {
     event: "mint",
     access_key_id: creds.access_key_id,
@@ -235,7 +315,7 @@ export async function mintCloudVolumeCredentials({
       "could not record the R2 credential in the audit log; not using it",
     );
   }
-  return { ...creds, expires_at, credential_id };
+  return { ...creds, expires_at, credential_id, endpoint };
 }
 
 /** Record that the hub stopped using a credential (replaced, VM stopped,

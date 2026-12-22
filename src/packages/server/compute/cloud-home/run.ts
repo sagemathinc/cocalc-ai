@@ -18,6 +18,7 @@
 import { recordCloudVolumeEventBestEffort } from "./audit";
 import {
   CLOUD_HOME_REFRESH_CREDENTIAL_TTL_SECONDS,
+  credentialIssuer,
   mintCloudVolumeCredentials,
   retireCloudVolumeCredentials,
   type CloudHomeCredentialReason,
@@ -150,9 +151,15 @@ const lastCredential = new Map<
     | "access_key_id"
     | "secret_access_key"
     | "session_token"
+    | "endpoint"
     | "expires_at"
     | "credential_id"
-  > & { instance: string }
+  > & {
+    instance: string;
+    /** who minted it, and for which bucket (see credentialIssuer) */
+    issuer: string;
+    bucket: string;
+  }
 >();
 
 /** A periodic save reuses the last credential minted for the VM while it
@@ -171,6 +178,10 @@ function reusableCredential(
   return (
     !!last &&
     last.instance === ctx.vm.instance &&
+    // (minted by the issuer the site uses now, for this bucket: a gateway
+    //  turned on, off or changed means a fresh mint, never the old credential)
+    last.issuer === credentialIssuer(ctx.r2) &&
+    last.bucket === volume.bucket &&
     new Date(last.expires_at).valueOf() - Date.now() >=
       CREDENTIAL_REUSE_MIN_REMAINING_MS
   );
@@ -243,9 +254,12 @@ async function prepareCredentials(
       access_key_id: minted.access_key_id,
       secret_access_key: minted.secret_access_key,
       session_token: minted.session_token,
+      endpoint: minted.endpoint,
       expires_at: minted.expires_at,
       credential_id: minted.credential_id,
       instance: ctx.vm.instance,
+      issuer: credentialIssuer(ctx.r2),
+      bucket: volume.bucket,
     });
   }
   const credential = lastCredential.get(key(ctx, volume.role))!;
@@ -254,7 +268,6 @@ async function prepareCredentials(
     reused,
     secrets: {
       stdin: vmSecretsInput({
-        account_id: ctx.r2.account_id,
         credentials: credential,
         password,
       }),
@@ -282,7 +295,8 @@ async function retirePrevious(
   await retireCloudVolumeCredentials({
     credentials: previous,
     parent_access_key_id: ctx.r2.parent_access_key_id,
-    bucket: volume.bucket,
+    // (the bucket it was minted for, which may not be the volume's now)
+    bucket: previous.bucket,
     volume_id: volume.id,
     role: volume.role,
     vm_id: ctx.vm.id,
