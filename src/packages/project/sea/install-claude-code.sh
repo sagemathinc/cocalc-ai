@@ -14,8 +14,8 @@ SOURCE="$SEA/../managed-harnesses"
 ARCH="${1:?architecture required}"
 DEST="${2:?destination required}"
 OS="linux"
-CLAUDE_VERSION="0.113.0"
-CLAUDE_INTEGRITY="sha512-fXX8ulGhIg8qHNsy8iQgPV1ZtISwUSqIAmc0/CN2CgiAeMP1wOn0xbzwwOIKLXqoiNoOkvreT2dqvMhwSFKClw=="
+CLAUDE_VERSION="0.119.0"
+CLAUDE_INTEGRITY="sha512-WNUv2JCsADNzQMbjTCGmmVc+ToMwQ3onGBgIIEs4Jbg7hlpmi5KkJensVFef8rHbwNfGYmuyH3INEWPZgBfJ5g=="
 
 case "$ARCH" in
   amd64) NPM_CPU="x64" ;;
