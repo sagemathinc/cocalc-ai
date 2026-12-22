@@ -409,6 +409,37 @@ describe("NebiusProvider", () => {
     expect(instancesDeleteMock).not.toHaveBeenCalled();
   });
 
+  it("lists instances from every page of the parent listing", async () => {
+    instancesListMock
+      .mockResolvedValueOnce({
+        items: [{ metadata: { id: "instance-1", name: "cocalc-a" } }],
+        nextPageToken: "next",
+      })
+      .mockResolvedValueOnce({
+        items: [
+          { metadata: { id: "instance-2", name: "cocalc-b" } },
+          { metadata: { id: "instance-3", name: "other" } },
+        ],
+      });
+    const instances = await new NebiusProvider().listInstances(
+      {
+        parentId: "project-1",
+        serviceAccountId: "svc-1",
+        publicKeyId: "pub-1",
+        privateKeyPem: "key",
+        sshPublicKey: "ssh-ed25519 AAAA",
+        subnetId: "subnet-1",
+      },
+      { namePrefix: "cocalc-" },
+    );
+    expect(instances.map(({ instance_id }) => instance_id)).toEqual([
+      "instance-1",
+      "instance-2",
+    ]);
+    expect(instancesListMock).toHaveBeenCalledTimes(2);
+    expect(instancesListMock.mock.calls[1][0].pageToken).toBe("next");
+  });
+
   it("creates preemptible instances for spot hosts", async () => {
     mockSpotPolicy({ scheduling: "allowed" });
     const provider = new NebiusProvider();

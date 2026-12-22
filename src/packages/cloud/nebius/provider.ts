@@ -1981,14 +1981,23 @@ export class NebiusProvider implements CloudProvider {
     await using client = new NebiusClient(creds);
     const parentId = client.parentId();
     if (!parentId) return [];
-    const res = await client.instances.list(
-      ListInstancesRequest.create({
-        parentId,
-        pageSize: Long.fromNumber(999),
-        pageToken: "",
-      }),
-    );
-    const items = res.items ?? [];
+    // every page: a caller looking for one name must not miss it on a later
+    // page
+    const items: NonNullable<
+      Awaited<ReturnType<typeof client.instances.list>>["items"]
+    > = [];
+    let pageToken = "";
+    do {
+      const res = await client.instances.list(
+        ListInstancesRequest.create({
+          parentId,
+          pageSize: Long.fromNumber(999),
+          pageToken,
+        }),
+      );
+      items.push(...(res.items ?? []));
+      pageToken = res.nextPageToken ?? "";
+    } while (pageToken);
     return items
       .filter((item) => {
         const name = item.metadata?.name ?? "";
