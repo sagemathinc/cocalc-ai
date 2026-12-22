@@ -67,6 +67,7 @@ jest.mock("./db", () => ({
   updateComputeInstance: async (_vm: any, patch: any) => {
     instanceUpdates.push(patch);
   },
+  listDeletedVmsWithProjectSshConfig: async () => [vmRow],
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));
@@ -83,6 +84,7 @@ jest.mock("./volume-db", () => ({
     }
     return volumeRow;
   },
+  detachComputeVolumeFromVm: async () => undefined,
   updateComputeVolume: async (_id: string, patch: any) => {
     volumeUpdates.push(patch);
     return { ...volumeRow, ...patch };
@@ -111,7 +113,13 @@ jest.mock("./provider", () => ({
   },
   inspectProviderComputeVolume: async () => ({ users: [], size_gb: 50 }),
   ensureProviderComputeSshAccess: async () => undefined,
-  stopProviderComputeVm: async () => undefined,
+  stopProviderComputeVm: async () => {
+    calls.push("provider stop");
+    advance(PROVIDER_STOP_MS);
+  },
+  deleteProviderComputeVm: async () => {
+    calls.push("provider delete");
+  },
   releaseProviderComputePublicAddress: async () => {
     calls.push("release address");
   },
@@ -128,6 +136,16 @@ jest.mock("./provider", () => ({
     throw new Error(MOUNT_REACHED);
   },
 }));
+const PROVIDER_STOP_MS = 20_000;
+/** time passes, in the tests with a fake clock */
+function advance(ms: number) {
+  if (fakeClock) jest.setSystemTime(Date.now() + ms);
+}
+let fakeClock = false;
+// how long each project takes to answer, and whether it is an old one
+let projectDelayMs = 0;
+let oldProjects = false;
+const charges: any[] = [];
 let mockGrants: any[] = [];
 const sshConfigSyncs: any[] = [];
 const failingProjects = new Set<string>();
@@ -159,18 +177,25 @@ jest.mock("@cocalc/server/projects/managed-vm-ssh-config", () => ({
   syncManagedVmProjectSshConfig: async (opts: any) => {
     sshConfigSyncs.push(opts);
     calls.push(`config ${opts.stopped ? "stopped" : "running"}`);
+    advance(projectDelayMs);
     if (failingProjects.has(opts.project_id)) throw Error("no such service");
-    return { alias: opts.vm_name, changed: true };
+    return {
+      alias: opts.vm_name,
+      changed: true,
+      ...(oldProjects ? {} : { stopped: opts.enabled && opts.stopped }),
+    };
   },
 }));
 // billing is covered elsewhere
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
-  reconcileDedicatedHostPurchaseSessionForAccount: async () => {
+  reconcileDedicatedHostPurchaseSessionForAccount: async (opts: any) => {
     calls.push("billing stopped");
+    charges.push(opts);
   },
-  closeDedicatedHostPurchaseSessionForAccount: async () => {
+  closeDedicatedHostPurchaseSessionForAccount: async (opts: any) => {
     calls.push("billing stopped");
+    charges.push(opts);
   },
 }));
 
@@ -178,6 +203,7 @@ import {
   handleComputeWork,
   managedVmProjectAccessKeyFingerprint,
   noCapacityMessage,
+  removeSshConfigOfDeletedVms,
 } from "./worker";
 import { ComputeCapacityError } from "./providers/types";
 
@@ -205,6 +231,16 @@ function vm(overrides: any = {}) {
   };
 }
 
+const REAL_TIMERS = [
+  "nextTick",
+  "setImmediate",
+  "setTimeout",
+  "setInterval",
+  "clearTimeout",
+  "clearInterval",
+  "queueMicrotask",
+] as const;
+
 const startWork = () =>
   handleComputeWork({
     id: "w",
@@ -224,6 +260,9 @@ beforeEach(() => {
   sshConfigSyncs.length = 0;
   failingProjects.clear();
   loseWorkerAfterConfigWrite = false;
+  projectDelayMs = 0;
+  oldProjects = false;
+  charges.length = 0;
   mockGrants = [];
   createError = undefined;
   observed = {
@@ -264,7 +303,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
         ...overrides.metadata,
       },
     });
-  const work = (action: "stop" | "reconcile") =>
+  const work = (action: "stop" | "reconcile" | "delete") =>
     handleComputeWork({
       id: "w",
       resource_kind: "vm",
@@ -330,6 +369,142 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       expect(mockGrants[0].metadata).toEqual({ ssh_config: "stopped" });
     });
   }
+
+  it("an older project's answer is not taken for a confirmation", async () => {
+    oldProjects = true;
+    mockGrants = [grant()];
+    vmRow = stoppable();
+    observed = { status: "missing" };
+    await work("stop");
+    expect(vmRow).toMatchObject({ state: "stopped", public_ip: null });
+    expect(mockGrants[0]).toMatchObject({
+      state: "ready",
+      metadata: { ssh_config: "unknown", sync_failures: 1 },
+    });
+    // retried, until the project was restarted
+    mockGrants[0].updated_at = new Date(Date.now() - 61_000);
+    await work("reconcile");
+    expect(mockGrants[0].metadata.sync_failures).toBe(2);
+    oldProjects = false;
+    mockGrants[0].updated_at = new Date(Date.now() - 121_000);
+    await work("reconcile");
+    expect(mockGrants[0].metadata).toEqual({ ssh_config: "stopped" });
+  });
+
+  it("is no longer retried when the VM has been stopped for a day", async () => {
+    mockGrants = [grant()];
+    vmRow = stoppable({
+      state: "stopped",
+      public_ip: null,
+      public_address_id: null,
+      stopped_at: new Date(Date.now() - 23 * 3600_000),
+    });
+    observed = { status: "missing" };
+    failingProjects.add(PROJECT);
+    await work("reconcile");
+    expect(sshConfigSyncs).toHaveLength(1);
+    mockGrants[0].updated_at = new Date(Date.now() - 3600_000);
+    vmRow.stopped_at = new Date(Date.now() - 25 * 3600_000);
+    await work("reconcile");
+    expect(sshConfigSyncs).toHaveLength(1);
+  });
+
+  describe("and slow projects", () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ now: Date.now(), doNotFake: [...REAL_TIMERS] });
+      fakeClock = true;
+      projectDelayMs = 30_000;
+      failingProjects.add(OTHER);
+    });
+    afterEach(() => {
+      fakeClock = false;
+      jest.useRealTimers();
+    });
+
+    it("a stop ends the run and its charge when the provider stopped, and asks a project that is backing off only after recording it", async () => {
+      mockGrants = [
+        grant(),
+        {
+          ...grant(OTHER, { sync_failures: 5, ssh_config: "unknown" }),
+        },
+      ];
+      vmRow = stoppable({ ready_at: new Date(Date.now() - 3600_000) });
+      observed = { status: "missing" };
+      const end = new Date(Date.now() + PROVIDER_STOP_MS);
+      await work("stop");
+      expect(calls).toEqual([
+        "provider stop",
+        "config stopped",
+        "release address",
+        "billing stopped",
+        "config stopped",
+      ]);
+      expect(sshConfigSyncs.map(({ project_id }) => project_id)).toEqual([
+        PROJECT,
+        OTHER,
+      ]);
+      expect(Date.now()).toBe(end.valueOf() + 60_000);
+      expect(vmRow.stopped_at).toEqual(end);
+      expect(instanceUpdates).toContainEqual({ stopped: end });
+      // the stopped charge starts, and so the running one ends, here
+      expect(charges).toEqual([
+        expect.objectContaining({ billing_state: "stopped", started_at: end }),
+      ]);
+    });
+
+    it("a delete ends the running charge when the provider stopped, and removes the projects' entries", async () => {
+      mockGrants = [grant(), grant(OTHER)];
+      vmRow = stoppable({ state: "ready", billing_state: "running" });
+      const end = new Date(Date.now() + PROVIDER_STOP_MS);
+      await work("delete");
+      expect(calls).toEqual([
+        "provider stop",
+        "config stopped",
+        "config stopped",
+        "provider delete",
+        "release address",
+        "billing stopped",
+      ]);
+      expect(sshConfigSyncs.map(({ enabled }) => enabled)).toEqual([
+        false,
+        false,
+      ]);
+      expect(vmRow).toMatchObject({ state: "deleted", stopped_at: end });
+      expect(instanceUpdates).toContainEqual({ deleted: true, stopped: end });
+      expect(charges).toEqual([expect.objectContaining({ ended_at: end })]);
+      // the entry that could not be removed is remembered
+      expect(mockGrants.map(({ metadata }) => metadata)).toEqual([
+        { ssh_config: "none" },
+        { ssh_config: "unknown", sync_failures: 1 },
+      ]);
+      // and removed later, once its backoff has passed
+      failingProjects.clear();
+      await removeSshConfigOfDeletedVms();
+      expect(mockGrants[1].metadata.ssh_config).toBe("unknown");
+      advance(61_000);
+      await removeSshConfigOfDeletedVms();
+      expect(sshConfigSyncs.at(-1)).toMatchObject({
+        project_id: OTHER,
+        enabled: false,
+      });
+      expect(mockGrants[1].metadata).toEqual({ ssh_config: "none" });
+    });
+
+    it("(control) deleting a VM that was stopped before charges for its disk until it is deleted", async () => {
+      mockGrants = [grant()];
+      const stopped_at = new Date(Date.now() - 3600_000);
+      vmRow = stoppable({
+        state: "stopped",
+        public_ip: null,
+        billing_state: "stopped",
+        stopped_at,
+      });
+      await work("delete");
+      expect(vmRow.stopped_at).toEqual(stopped_at);
+      expect(charges[0].ended_at).toEqual(new Date());
+      expect(charges[0].ended_at).toEqual(vmRow.deleted_at);
+    });
+  });
 
   it("is repaired by the next pass if the worker is lost before the release", async () => {
     mockGrants = [grant()];

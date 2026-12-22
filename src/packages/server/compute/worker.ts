@@ -30,6 +30,7 @@ import {
   appendComputeEvent,
   claimComputeWork,
   enqueueComputeReconciliation,
+  listDeletedVmsWithProjectSshConfig,
   enqueueComputeEmergencyStops,
   enqueueComputeWork,
   enqueueExpiredComputeVms,
@@ -321,9 +322,10 @@ function previousSiteFundedVmUsageKind(
 async function recordSiteFundedVmInterval(
   vm: ComputeVmRow,
   fallback: "running" | "stopped",
+  until = new Date(),
 ): Promise<Date> {
-  const endedAt = new Date();
-  const intervalStart = vm.billing_updated_at ?? endedAt;
+  const intervalStart = vm.billing_updated_at ?? until;
+  const endedAt = until > intervalStart ? until : intervalStart;
   const usageKind = previousSiteFundedVmUsageKind(vm, fallback);
   const rate =
     usageKind === "stopped"
@@ -439,8 +441,13 @@ async function reconcileVmBilling(
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: vm.owner_account_id,
       host_id: vm.id,
+      ended_at: startedAt,
     });
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    const endedAt = await recordSiteFundedVmInterval(
+      vm,
+      billingState,
+      startedAt,
+    );
     await updateComputeVm(vm.id, {
       billing_state: `site-funded-${billingState}`,
       billing_updated_at: endedAt,
@@ -454,6 +461,7 @@ async function reconcileVmBilling(
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: vm.owner_account_id,
       host_id: vm.id,
+      ended_at: startedAt,
     });
     await updateComputeVm(vm.id, {
       billing_state: "stopped",
@@ -494,7 +502,7 @@ async function reconcileVmBilling(
   });
 }
 
-async function closeVmBilling(vm: ComputeVmRow) {
+async function closeVmBilling(vm: ComputeVmRow, until = new Date()) {
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm, true);
     return;
@@ -504,7 +512,7 @@ async function closeVmBilling(vm: ComputeVmRow) {
       vm.state === "stopped" || vm.desired_state === "stopped"
         ? "stopped"
         : "running";
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    const endedAt = await recordSiteFundedVmInterval(vm, billingState, until);
     await updateComputeVm(vm.id, {
       billing_state: "closed",
       billing_updated_at: endedAt,
@@ -514,6 +522,7 @@ async function closeVmBilling(vm: ComputeVmRow) {
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
+    ended_at: until,
   });
   await updateComputeVm(vm.id, {
     billing_state: "closed",
@@ -2142,21 +2151,29 @@ export function projectAccessSyncBackingOff(
 }
 
 /** Whether a project's SSH config is not known to say what it should: that
- * the VM is stopped (no address), confirmed by a write that succeeded, or,
- * for a running VM, anything but that. */
+ * the VM is stopped (no address), as the project itself confirmed, or, for a
+ * running VM, anything but that. After a day, a stopped VM's name (its DNS
+ * record goes with the address) is in no cache any more: projects that never
+ * confirmed, e.g. as they aren't running, are left alone. (The same in SQL:
+ * enqueueComputeReconciliation.) */
+const STOPPED_NOTE_RETRY_MS = 24 * 60 * 60_000;
 function projectSshConfigOutdated(
   grant: ComputeVmProjectAccessRow,
-  public_ip: string | null,
+  vm: { public_ip?: string | null; stopped_at?: Date | null },
+  now = Date.now(),
 ): boolean {
   if (grant.revoked_at) return false;
   const said = grant.metadata?.ssh_config;
-  return public_ip
-    ? said === "stopped" || said === "unknown"
-    : said !== "stopped";
+  if (vm.public_ip) return said === "stopped" || said === "unknown";
+  return (
+    said !== "stopped" &&
+    now - (vm.stopped_at?.valueOf() ?? now) < STOPPED_NOTE_RETRY_MS
+  );
 }
 
 export function managedVmProjectAccessNeedsSync(
-  vm: Pick<ComputeVmRow, "metadata"> & Partial<Pick<ComputeVmRow, "public_ip">>,
+  vm: Pick<ComputeVmRow, "metadata"> &
+    Partial<Pick<ComputeVmRow, "public_ip" | "stopped_at">>,
   access: ComputeVmProjectAccessRow[],
   opts: { require_provider_persistence?: boolean; now?: number } = {},
 ): boolean {
@@ -2185,7 +2202,7 @@ export function managedVmProjectAccessNeedsSync(
           ? grant.state !== "revoked"
           : grant.state !== "ready" ||
             (vm.public_ip !== undefined &&
-              projectSshConfigOutdated(grant, vm.public_ip))) &&
+              projectSshConfigOutdated(grant, vm, opts.now))) &&
         !projectAccessSyncBackingOff(grant, opts.now),
     )
   );
@@ -2207,11 +2224,22 @@ export function managedVmProjectConfigShouldBeEnabled(
 
 /** Without vm.public_ip, projects' SSH config says that the VM is stopped.
  * now: also try projects that are waiting out their backoff, as when the VM
- * starts or is about to lose its address. */
+ * starts. waiting: collects the projects left out for that; only: just these.
+ * remove: the VM is being deleted, so its entry goes. */
 async function syncVmProjectAccess(
   vm: ComputeVmRow,
   enabled: boolean,
-  { now = false }: { now?: boolean } = {},
+  {
+    now = false,
+    waiting,
+    only,
+    remove = false,
+  }: {
+    now?: boolean;
+    waiting?: Set<string>;
+    only?: Set<string>;
+    remove?: boolean;
+  } = {},
 ): Promise<ComputeVmRow> {
   const access = await listComputeVmProjectAccess({
     vm_id: vm.id,
@@ -2233,11 +2261,16 @@ async function syncVmProjectAccess(
     })))!;
   }
   for (const grant of access) {
-    const shouldEnableConfig = managedVmProjectConfigShouldBeEnabled(grant);
-    if (!shouldEnableConfig && grant.state === "revoked") continue;
+    if (only && !only.has(grant.project_id)) continue;
+    const shouldEnableConfig =
+      !remove && managedVmProjectConfigShouldBeEnabled(grant);
+    if (grant.revoked_at && grant.state === "revoked") continue;
     // Another grant may have triggered this pass; a failing one waits out
     // its backoff (the VM-level keys above are already in sync).
-    if (!now && projectAccessSyncBackingOff(grant)) continue;
+    if (!now && projectAccessSyncBackingOff(grant)) {
+      waiting?.add(grant.project_id);
+      continue;
+    }
     if (shouldEnableConfig && !grant.ssh_public_key?.trim()) {
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
@@ -2248,23 +2281,32 @@ async function syncVmProjectAccess(
       continue;
     }
     try {
-      await observeVmPhase(next, "sync_project_ssh_config", async () =>
-        syncManagedVmProjectSshConfig({
-          account_id: vm.owner_account_id,
-          project_id: grant.project_id,
-          vm_id: vm.id,
-          vm_name: vm.name,
-          hostname: vm.public_hostname,
-          enabled: shouldEnableConfig,
-          stopped: !vm.public_ip,
-        }),
+      const said = await observeVmPhase(
+        next,
+        "sync_project_ssh_config",
+        async () =>
+          syncManagedVmProjectSshConfig({
+            account_id: vm.owner_account_id,
+            project_id: grant.project_id,
+            vm_id: vm.id,
+            vm_name: vm.name,
+            hostname: vm.public_hostname,
+            enabled: shouldEnableConfig,
+            stopped: !vm.public_ip,
+          }),
       );
+      if (shouldEnableConfig && !vm.public_ip && said?.stopped !== true) {
+        // (an older one ignores it, and answers as for any other entry)
+        throw new Error(
+          "the project can't note that the VM is stopped until it is restarted",
+        );
+      }
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
         project_id: grant.project_id,
         state: grant.revoked_at ? "revoked" : "ready",
         error: null,
-        ssh_config: grant.revoked_at
+        ssh_config: !shouldEnableConfig
           ? "none"
           : vm.public_ip
             ? "running"
@@ -3486,6 +3528,8 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   await observeVmPhase(vm, "provider_stop", async () =>
     stopProviderComputeVm(vm),
   );
+  // The run, and its charge, end here, however long the steps below take.
+  const stoppedAt = new Date();
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);
@@ -3494,6 +3538,7 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       detachNebiusComputeVmForIntentionalStop(current),
     );
   }
+  const waiting = new Set<string>();
   const networkState =
     current.desired_state === "running"
       ? current
@@ -3501,10 +3546,10 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
         // (it may soon be someone else's machine)
         await releaseVmNetwork(
           await syncVmProjectAccess({ ...current, public_ip: null }, false, {
-            now: true,
+            waiting,
           }),
         );
-  const providerStoppedAt = new Date().toISOString();
+  const providerStoppedAt = stoppedAt.toISOString();
   await updateComputeVmProviderObservation(vm.id, {
     state: "stopped",
     checked_at: providerStoppedAt,
@@ -3526,7 +3571,7 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
         const unchanged = row.desired_state === current.desired_state;
         return {
           state: final.state,
-          stopped_at: current.stopped_at ?? new Date(),
+          stopped_at: current.stopped_at ?? stoppedAt,
           public_ip:
             row.desired_state === "running" ? networkState.public_ip : null,
           error: unchanged ? error : row.error,
@@ -3534,14 +3579,36 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       },
     )
   ).vm!;
-  await updateComputeInstance(next, { stopped: true });
-  if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
+  await updateComputeInstance(next, { stopped: stoppedAt });
+  if (!hasCourseVmFunding(next)) {
+    await reconcileVmBilling(next, "stopped", stoppedAt);
+  }
   const transitionAction = final.action;
   if (transitionAction) {
     await enqueueComputeWork({
       resource_id: vm.id,
       action: transitionAction,
       idempotency_key: `resume-after-stop:${vm.id}:${current.updated_at.toISOString()}`,
+    });
+  } else {
+    await tellWaitingProjects(next, waiting);
+  }
+}
+
+/** Projects that failed before, and so were left out while the VM was being
+ * stopped, are tried once more now that the stop is recorded. */
+async function tellWaitingProjects(vm: ComputeVmRow, waiting: Set<string>) {
+  if (!waiting.size) return;
+  try {
+    await syncVmProjectAccess({ ...vm, public_ip: null }, false, {
+      now: true,
+      only: waiting,
+    });
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("projects could not be told that a managed VM stopped", {
+      vm: vm.id.slice(0, 8),
+      err,
     });
   }
 }
@@ -3551,18 +3618,23 @@ async function remove(vm: ComputeVmRow) {
     state: "deleting",
     desired_state: "deleted",
   });
+  const wasRunning = `${vm.billing_state ?? ""}`.endsWith("running");
+  let stoppedAt: Date | undefined;
   if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
     await stopProviderComputeVm(vm);
+    stoppedAt = new Date();
     await renewCurrentComputeWorkLease();
   }
+  // (a project that can't be reached now: removeSshConfigOfDeletedVms)
   vm = await syncVmProjectAccess(
     { ...((await getComputeVmById(vm.id)) ?? vm), public_ip: null },
     false,
-    { now: true },
+    { remove: true },
   );
   await observeVmPhase(vm, "provider_delete", async () =>
     deleteProviderComputeVm(vm),
   );
+  stoppedAt ??= new Date();
   vm = await releaseVmNetwork(vm);
   if (vm.home_volume_id) {
     const volume = await getComputeVolumeById(vm.home_volume_id);
@@ -3596,13 +3668,17 @@ async function remove(vm: ComputeVmRow) {
     state: "deleted",
     desired_state: "deleted",
     public_ip: null,
+    stopped_at: vm.stopped_at ?? stoppedAt,
     deleted_at: new Date(),
     error: null,
   }))!;
-  await updateComputeInstance(next, { deleted: true });
+  await updateComputeInstance(next, { deleted: true, stopped: stoppedAt });
   // Sponsored settlement is durable maintenance: payer outages must not turn
-  // a confirmed provider deletion into failed resource work.
-  if (!hasCourseVmFunding(next)) await closeVmBilling(next);
+  // a confirmed provider deletion into failed resource work. (A running charge
+  // ends with the run; that of a stopped VM's disk, now.)
+  if (!hasCourseVmFunding(next)) {
+    await closeVmBilling(next, wasRunning ? stoppedAt : undefined);
+  }
   // The provider confirmed the deletion, so the VM's own key reaches
   // nothing. A failure here is retried by the worker's startup sweep.
   try {
@@ -3973,6 +4049,7 @@ async function reconcile(vm: ComputeVmRow) {
       include_revoked: true,
     });
     const stopped = { ...vm, public_ip: null };
+    const waiting = new Set<string>();
     // before the address is released, as in stopCurrentVm; and until each
     // project's config is confirmed to say "stopped"
     if (
@@ -3981,7 +4058,10 @@ async function reconcile(vm: ComputeVmRow) {
         require_provider_persistence: false,
       })
     ) {
-      vm = await syncVmProjectAccess(stopped, false, { now: !!vm.public_ip });
+      const releasing = !!vm.public_ip;
+      vm = await syncVmProjectAccess(stopped, false, {
+        waiting: releasing ? waiting : undefined,
+      });
     }
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);
@@ -3993,6 +4073,7 @@ async function reconcile(vm: ComputeVmRow) {
         stopped_at: vm.stopped_at ?? new Date(),
       });
     }
+    await tellWaitingProjects(vm, waiting);
     return;
   }
   const nextRetryAt = vm.spot_recovery_state?.next_retry_at;
@@ -4316,6 +4397,25 @@ export async function handleComputeWork(row: ComputeWorkRow) {
 
 export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
+/** Deleted VMs' entries in the SSH config of projects that could not be
+ * reached when the VM was deleted: tried again, with the usual backoff, for a
+ * week. An entry left behind reaches nothing (its host name is gone), but
+ * keeps another VM of that name from being connected to the project. */
+export async function removeSshConfigOfDeletedVms(): Promise<void> {
+  for (const vm of await listDeletedVmsWithProjectSshConfig()) {
+    try {
+      await syncVmProjectAccess({ ...vm, public_ip: null }, false, {
+        remove: true,
+      });
+    } catch (err) {
+      logger.warn("could not remove a deleted VM's project SSH config", {
+        vm: vm.id.slice(0, 8),
+        err,
+      });
+    }
+  }
+}
+
 // Key directories left by an exited process, and identities whose VM's
 // deletion was confirmed but whose row a failed delete left behind.
 async function sweepStaleComputeVmSshIdentities(): Promise<void> {
@@ -4343,6 +4443,8 @@ export function startComputeVmWorker(
   let stopped = false;
   let lastReconcile = 0;
   let lastEgressMeter = 0;
+  let lastDeletedSshConfig = 0;
+  let deletedSshConfigRunning = false;
   let lastLiveEgress = 0;
   let lastProviderInventory = 0;
   let lastProviderObservation = 0;
@@ -4599,6 +4701,20 @@ export function startComputeVmWorker(
             )
             .finally(() => {
               egressMeterRunning = false;
+            });
+        }
+        if (
+          !deletedSshConfigRunning &&
+          Date.now() - lastDeletedSshConfig >= 60_000
+        ) {
+          lastDeletedSshConfig = Date.now();
+          deletedSshConfigRunning = true;
+          void removeSshConfigOfDeletedVms()
+            .catch((err) =>
+              logger.warn("deleted VMs' SSH config sweep failed", { err }),
+            )
+            .finally(() => {
+              deletedSshConfigRunning = false;
             });
         }
         if (

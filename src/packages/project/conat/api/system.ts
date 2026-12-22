@@ -210,7 +210,7 @@ async function syncManagedVmSshConfigImpl(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
-}): Promise<{ alias: string; changed: boolean }> {
+}): Promise<{ alias: string; changed: boolean; stopped: boolean }> {
   const sshDir = processPath(".ssh");
   const configPath = processPath(".ssh/config");
   await mkdir(sshDir, { recursive: true, mode: 0o700 });
@@ -220,12 +220,16 @@ async function syncManagedVmSshConfigImpl(opts: {
     throw err;
   });
   const next = updateManagedVmSshConfig({ ...opts, content: current });
-  if (next.content === current) return { alias: next.alias, changed: false };
+  // (what the entry says, not just what was asked for)
+  const stopped = opts.enabled && !!opts.stopped;
+  if (next.content === current) {
+    return { alias: next.alias, changed: false, stopped };
+  }
   const tempPath = `${configPath}.cocalc-vm-${process.pid}-${Date.now()}`;
   await writeFile(tempPath, next.content, { mode: 0o600 });
   await rename(tempPath, configPath);
   await chmod(configPath, 0o600);
-  return { alias: next.alias, changed: true };
+  return { alias: next.alias, changed: true, stopped };
 }
 
 export async function syncManagedVmSshConfig(opts: {
@@ -234,7 +238,7 @@ export async function syncManagedVmSshConfig(opts: {
   hostname: string;
   enabled: boolean;
   stopped?: boolean;
-}): Promise<{ alias: string; changed: boolean }> {
+}): Promise<{ alias: string; changed: boolean; stopped: boolean }> {
   const mutation = managedVmSshConfigMutation
     .catch(() => undefined)
     .then(() => syncManagedVmSshConfigImpl(opts));

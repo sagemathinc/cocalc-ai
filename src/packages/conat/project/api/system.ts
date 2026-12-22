@@ -115,5 +115,11 @@ export interface System {
     enabled: boolean;
     /** the VM is stopped: ssh says so instead of using a stale address */
     stopped?: boolean;
-  }) => Promise<{ alias: string; changed: boolean }>;
+  }) => Promise<{
+    alias: string;
+    changed: boolean;
+    /** true: the entry now says that the VM is stopped (an older project
+     * doesn't know that, and leaves this out) */
+    stopped?: boolean;
+  }>;
 }
