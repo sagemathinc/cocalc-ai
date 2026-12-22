@@ -1007,7 +1007,7 @@ describe("compute VM durable state", () => {
     expect(await enqueueComputeReconciliation()).toBe(1);
   });
 
-  it("reconciles a stopped Nebius VM still billed as running, and no other stopped one", async () => {
+  it("reconciles a stopped Nebius VM whose stop is owed, or billed running with no stop recorded until alerted; no other stopped one", async () => {
     const vmIn = async (billing_state: string, metadata: any = {}) => {
       const vm = await insertComputeVm(vmInput({ provider: "nebius" }));
       await getPool().query(
@@ -1018,20 +1018,26 @@ describe("compute VM durable state", () => {
       );
       return vm.id;
     };
-    const unfinished = await vmIn("running");
+    // (owed, whatever its billing says: e.g. never billed yet)
+    const owed = await vmIn("pending", {
+      pending_stop_settlement: { stop_id: "s", at: "2026-12-12T00:00:00Z" },
+    });
+    const unrecorded = await vmIn("running");
     const siteFunded = await vmIn("site-funded-running");
+    // healthy, already alerted, or course-funded: not every pass
     await vmIn("stopped");
     await vmIn("site-funded-stopped");
     await vmIn("pending");
+    await vmIn("running", { unrecorded_stop_alerted_generation: 1 });
     await vmIn("running", {
       billing: { course_funding: { funding_epoch: "e" } },
     });
-    expect(await enqueueComputeReconciliation()).toBe(2);
+    expect(await enqueueComputeReconciliation()).toBe(3);
     const work = await getPool().query(
       "SELECT resource_id FROM compute_resource_work ORDER BY resource_id",
     );
     expect(work.rows.map((r) => r.resource_id).sort()).toEqual(
-      [unfinished, siteFunded].sort(),
+      [owed, unrecorded, siteFunded].sort(),
     );
   });
 

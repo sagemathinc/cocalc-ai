@@ -1065,11 +1065,14 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
-         -- or a stop whose stopped billing failed, still billed as running
-         -- (worker stopBillingUnfinished): it is reconciled, which bills it
-         -- as stopped
+         -- or a stop still owed (its stopped billing failed): reconcile
+         -- bills it as stopped from its T0
+         OR metadata ? 'pending_stop_settlement'
+         -- or a stopped VM still billed as running with no stop recorded,
+         -- until reconcile has alerted about it (once per generation)
          OR (billing_state IN ('running', 'site-funded-running')
-             AND metadata->'billing'->'course_funding' IS NULL)
+             AND COALESCE(jsonb_typeof(metadata#>'{billing,course_funding}'), 'null') = 'null'
+             AND (metadata->>'unrecorded_stop_alerted_generation') IS DISTINCT FROM instance_generation::text)
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

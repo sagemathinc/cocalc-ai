@@ -33,6 +33,9 @@ jest.mock("@cocalc/server/cloud/dns", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
+  settleDedicatedHostStopForAccount: jest.fn(async () => ({
+    outcome: "applied",
+  })),
 }));
 
 describe("scheduled stop policy", () => {

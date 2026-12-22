@@ -3,10 +3,11 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// An ordinary stop whose stopped-billing call fails leaves the VM stopped
-// but billed as running. Reconcile repairs it: billed as stopped from when
-// the provider confirmed the stop, however late. Runs the real work handler
-// against a small fake provider.
+// An ordinary stop records its billing obligation (the pending stop
+// settlement, T0 = when the provider confirmed the stop). If billing it as
+// stopped fails, the VM is stopped but still billed as running: reconcile
+// settles it, billed as stopped from T0, however late. Runs the real work
+// handler against a small fake provider.
 
 import type { ComputeVmRow } from "./types";
 
@@ -15,10 +16,17 @@ let vmRow: any;
 let instance: "running" | "stopped" | undefined;
 let stoppedBillingError: Error | undefined;
 const billingCalls: { billing_state: string; started_at: Date }[] = [];
+const alerts: any[] = [];
 
 jest.mock("@cocalc/database/pool", () =>
   require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
 );
+jest.mock("@cocalc/server/messages/admin-alert", () => ({
+  __esModule: true,
+  default: async (alert: any) => {
+    alerts.push(alert);
+  },
+}));
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -64,6 +72,19 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
       billing_state: opts.billing_state,
       started_at: opts.started_at,
     });
+  },
+  // the home bay settling a stop: billed as stopped from its time
+  settleDedicatedHostStopForAccount: async (opts: any) => {
+    if (stoppedBillingError) {
+      const err = stoppedBillingError;
+      stoppedBillingError = undefined;
+      throw err;
+    }
+    billingCalls.push({
+      billing_state: "stopped",
+      started_at: new Date(opts.at),
+    });
+    return { outcome: "applied" };
   },
 }));
 jest.mock("./provider", () => {
@@ -162,6 +183,7 @@ beforeEach(() => {
   instance = "running";
   stoppedBillingError = undefined;
   billingCalls.length = 0;
+  alerts.length = 0;
 });
 afterEach(() => jest.useRealTimers());
 
@@ -220,26 +242,26 @@ describe.each(["gcp", "nebius"] as const)(
         state: "stopped",
         billing_state: "running",
       });
+      expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
     });
   },
 );
 
-it("a stop's boundary belongs to that stop: a later stop records its own", async () => {
-  vmRow = stoppedByOwner("gcp", {
-    // the boundary of an earlier stop, before a start moved stop_generation
-    metadata: {
-      stop_confirmed: {
-        at: new Date(T0 - 5 * HOUR).toISOString(),
-        stop_generation: 1,
-      },
-    },
-  });
+it("a retried stop keeps the first stop's T0 (the obligation is never overwritten)", async () => {
+  vmRow = stoppedByOwner("gcp");
   stoppedBillingError = new Error("purchases unavailable");
-  await expect(work("reconcile", T0)).rejects.toThrow("purchases unavailable");
-  await work("reconcile", T0 + HOUR);
+  await expect(work("stop", T0)).rejects.toThrow("purchases unavailable");
+  const owed = vmRow.metadata.pending_stop_settlement;
+  expect(owed).toMatchObject({
+    at: new Date(T0).toISOString(),
+    reason: "stop",
+  });
+  // the stop work again, an hour later: the provider stop is confirmed again
+  await work("stop", T0 + HOUR);
   expect(stoppedBilling()).toEqual([
     { billing_state: "stopped", started_at: new Date(T0) },
   ]);
+  expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
 });
 
 it("is billed from the stop, not from a stopped_at older than this run (a restart never ready)", async () => {
