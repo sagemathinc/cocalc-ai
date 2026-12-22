@@ -83,6 +83,7 @@ export type ProjectCommandDeps = {
   resolveProjectConatClient: any;
   projectChatThreadCreateData: any;
   projectChatThreadForkData: any;
+  projectChatThreadSetModelData: any;
   projectChatArtifactData: any;
   projectChatTurnMetaData: any;
   projectChatThreadStatusData: any;
