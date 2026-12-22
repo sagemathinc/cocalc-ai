@@ -4534,6 +4534,157 @@ describe("computers across bays", () => {
   });
 });
 
+describe("extending a VM's auto-stop across bays", () => {
+  // Vera is homed on the attached bay and her VM is owned by the seed: her
+  // home hub finds the VM, and the seed checks and extends it, asking her
+  // home bay about her session.
+  const vm_id = randomUUID();
+  const stop_at = new Date(Date.now() + 2 * 3600_000);
+  const HOUR = 3600_000;
+  let vera;
+
+  const onSeed = (sql, ...params) =>
+    runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(${JSON.stringify(sql)}, ${JSON.stringify(params)});
+       return rows;`,
+    );
+  const theVm = async () => {
+    const [row] = await onSeed(
+      "SELECT stop_at, stop_generation, desired_state FROM compute_vms WHERE id=$1",
+      vm_id,
+    );
+    return { ...row, stop_at: new Date(row.stop_at).valueOf() };
+  };
+  const extend = async (account, opts = {}) =>
+    await account.client.call("compute.extendVmAutoStop", {
+      id_or_name: vm_id,
+      extend_minutes: 60,
+      stop_generation: 3,
+      idempotency_key: randomUUID(),
+      ...opts,
+    });
+
+  before(async () => {
+    vera = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "vera",
+    });
+    vera.client = await client(vera);
+    // Everyone here may use VMs on the seed, so only ownership can refuse.
+    await onSeed(
+      "INSERT INTO server_settings (name, value) VALUES ('compute_vm_admin_allowlist', $1) ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+      [vera, alice, bob].map(({ account_id }) => account_id).join(","),
+    );
+    // The scheduled-stop columns are added by the hub's compute worker, which
+    // may not have run yet. (A "local" machine isn't billed, so no membership
+    // or credit is needed.)
+    await runInBay(
+      cluster,
+      SEED,
+      `const { ensureComputeScheduledStopSchema } = server("compute/schema.js");
+       await ensureComputeScheduledStopSchema();`,
+    );
+    await onSeed(
+      `INSERT INTO compute_vms
+         (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,
+          funding_mode,provider,desired_pricing_model,effective_pricing_model,
+          instance_generation,state,desired_state,stop_at,stop_after_minutes,
+          stop_generation,billing_state,metadata,created_at,updated_at)
+       VALUES ($1,$2,$3,'extend-me',$4,2,'account-prepaid','local','on_demand',
+          'on_demand',1,'ready','running',$5,120,3,'stopped','{}'::jsonb,NOW(),NOW())`,
+      vm_id,
+      vera.account_id,
+      SEED,
+      `${vm_id}.multibay.example`,
+      stop_at.toISOString(),
+    );
+  });
+
+  after(async () => {
+    await onSeed("DELETE FROM compute_vms WHERE id=$1", vm_id);
+    await onSeed(
+      "DELETE FROM server_settings WHERE name='compute_vm_admin_allowlist'",
+    );
+  });
+
+  it("extends it on the VM's bay for an owner homed on the other bay", async () => {
+    // The seed caches its settings for a few seconds; one key extends once,
+    // however often it is sent.
+    const request = { idempotency_key: randomUUID() };
+    const extended = await eventually(async () => await extend(vera, request), {
+      what: "the seed to see who may use VMs",
+    });
+    const expected = {
+      stop_at: stop_at.valueOf() + HOUR,
+      stop_generation: 3,
+      desired_state: "running",
+    };
+    assert.equal(extended.id, vm_id);
+    assert.equal(extended.owning_bay_id, SEED);
+    assert.equal(new Date(extended.stop_at).valueOf(), expected.stop_at);
+    assert.deepEqual(await theVm(), expected);
+    await extend(vera, request);
+    assert.deepEqual(await theVm(), expected);
+    // It is recorded there as the owner's, and never a start.
+    const actions = await onSeed(
+      "SELECT action, actor_account_id FROM compute_resource_events WHERE resource_id=$1 AND actor_kind='human'",
+      vm_id,
+    );
+    assert.deepEqual(actions, [
+      { action: "extend-auto-stop", actor_account_id: vera.account_id },
+    ]);
+  });
+
+  it("refuses an extension meant for an earlier start of the VM", async () => {
+    const before = await theVm();
+    await assert.rejects(
+      extend(vera, { stop_generation: 2 }),
+      /started again or its auto-stop was changed/,
+    );
+    assert.deepEqual(await theVm(), before);
+  });
+
+  it("refuses everyone but the owner, on either bay", async () => {
+    const before = await theVm();
+    for (const other of [alice, bob]) {
+      await assert.rejects(extend(other), /not found or access denied/);
+    }
+    // The VM's bay checks that itself, whatever the caller's home bay sends.
+    const error = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { createInterBayAccountLocalClient } = require("@cocalc/conat/inter-bay/api");
+       const { getInterBayFabricClient } = server("inter-bay/fabric.js");
+       const api = createInterBayAccountLocalClient({
+         client: getInterBayFabricClient(),
+         dest_bay: ${JSON.stringify(SEED)},
+         timeout: 10000,
+       });
+       try {
+         await api.computeOwnerMutate({
+           method: "extendVmAutoStop",
+           account_home_bay: ${JSON.stringify(ATTACHED)},
+           opts: {
+             account_id: ${JSON.stringify(bob.account_id)},
+             id_or_name: ${JSON.stringify(vm_id)},
+             extend_minutes: 60,
+             stop_generation: 3,
+             idempotency_key: ${JSON.stringify(randomUUID())},
+           },
+         });
+       } catch (err) {
+         return String(err?.message ?? err);
+       }
+       return null;`,
+    );
+    assert.match(error ?? "", /not found or access denied/);
+    assert.deepEqual(await theVm(), before);
+  });
+});
+
 describe("an agent's own network name across bays", () => {
   // Erin is homed on the attached bay, so her agent names and Agent Networks
   // live there; her agent runs in a seed-owned project, so only the seed can
