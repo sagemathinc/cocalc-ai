@@ -16,6 +16,7 @@ jest.mock("@cocalc/conat/logger", () => ({
 import {
   __test__,
   acquireChatSyncDB,
+  CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS,
   canonicalChatPath,
   releaseChatSyncDB,
 } from "../server";
@@ -93,86 +94,160 @@ describe("chat SyncDB pool", () => {
     await releaseChatSyncDB(opts.project_id, opts.path);
   });
 
+  const chat = (project_id: string, path: string, readyTimeoutMs?: number) => ({
+    client: {} as any,
+    project_id,
+    path,
+    ...(readyTimeoutMs != null ? { readyTimeoutMs } : {}),
+  });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
   it("shares one open between concurrent acquires of the same chat", async () => {
     const opening = new MockSyncDB(false);
     mockImmerdb.mockReturnValue(opening);
-    const opts = {
-      client: {} as any,
-      project_id: "project-shared",
-      path: "/root/shared.chat",
-    };
-    const first = acquireChatSyncDB(opts);
-    const second = acquireChatSyncDB({ ...opts, readyTimeoutMs: 60_000 });
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    const first = acquireChatSyncDB(chat("p-shared", "/root/a.chat"));
+    const second = acquireChatSyncDB(chat("p-shared", "/root/a.chat", 60_000));
+    await tick();
     expect(mockImmerdb).toHaveBeenCalledTimes(1);
     opening.emit("ready");
     await expect(first).resolves.toBe(opening);
     await expect(second).resolves.toBe(opening);
     // Each caller holds its own lease.
-    await releaseChatSyncDB(opts.project_id, opts.path);
-    await releaseChatSyncDB(opts.project_id, opts.path);
+    await releaseChatSyncDB("p-shared", "/root/a.chat");
+    await releaseChatSyncDB("p-shared", "/root/a.chat");
     expect(opening.close).not.toHaveBeenCalled();
   });
 
-  it("lets a caller give up on a shared open without failing the others", async () => {
+  it("gives each caller its own deadline: a patient caller outlasts an impatient first one", async () => {
     const opening = new MockSyncDB(false);
     mockImmerdb.mockReturnValue(opening);
-    const opts = {
-      client: {} as any,
-      project_id: "project-patient",
-      path: "/root/patient.chat",
-    };
-    const patient = acquireChatSyncDB(opts);
-    await expect(
-      acquireChatSyncDB({ ...opts, readyTimeoutMs: 5 }),
-    ).rejects.toThrow("timed out waiting for chat SyncDB");
+    const impatient = acquireChatSyncDB(chat("p-order", "/root/b.chat", 5));
+    const patient = acquireChatSyncDB(chat("p-order", "/root/b.chat", 5_000));
+    await expect(impatient).rejects.toThrow(
+      "timed out waiting for chat SyncDB",
+    );
+    // Ready after the first caller's deadline: the patient one still gets it.
     opening.emit("ready");
     await expect(patient).resolves.toBe(opening);
     expect(mockImmerdb).toHaveBeenCalledTimes(1);
     expect(opening.close).not.toHaveBeenCalled();
-    await releaseChatSyncDB(opts.project_id, opts.path);
+    expect(__test__.failures("p-order", "/root/b.chat")).toBe(0);
+    await releaseChatSyncDB("p-order", "/root/b.chat");
   });
 
-  it("fails fast for a project whose chat SyncDBs keep failing to open, then tries again", async () => {
+  it("lets an impatient caller that joins later give up without failing the patient first one", async () => {
+    const opening = new MockSyncDB(false);
+    mockImmerdb.mockReturnValue(opening);
+    const patient = acquireChatSyncDB(chat("p-order2", "/root/c.chat", 5_000));
+    await expect(
+      acquireChatSyncDB(chat("p-order2", "/root/c.chat", 5)),
+    ).rejects.toThrow("timed out waiting for chat SyncDB");
+    opening.emit("ready");
+    await expect(patient).resolves.toBe(opening);
+    expect(opening.close).not.toHaveBeenCalled();
+    await releaseChatSyncDB("p-order2", "/root/c.chat");
+  });
+
+  it("bounds a caller that passes no timeout, counts the failure, and retries with a fresh open", async () => {
+    jest.useFakeTimers();
+    try {
+      const stuck = new MockSyncDB(false);
+      const fresh = new MockSyncDB(true);
+      mockImmerdb.mockReturnValueOnce(stuck).mockReturnValueOnce(fresh);
+      const waiting = acquireChatSyncDB(chat("p-default", "/root/d.chat"));
+      const outcome = expect(waiting).rejects.toThrow(
+        `after ${CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS}ms`,
+      );
+      await jest.advanceTimersByTimeAsync(CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS);
+      await outcome;
+      // The last caller left: the open failed, was closed once and counted.
+      expect(stuck.close).toHaveBeenCalledTimes(1);
+      expect(__test__.failures("p-default", "/root/d.chat")).toBe(1);
+      expect(__test__.pendingOpens()).toBe(0);
+      // A late ready of the abandoned open changes nothing.
+      stuck.emit("ready");
+      await expect(
+        acquireChatSyncDB(chat("p-default", "/root/d.chat")),
+      ).resolves.toBe(fresh);
+      expect(mockImmerdb).toHaveBeenCalledTimes(2);
+      expect(__test__.failures("p-default", "/root/d.chat")).toBe(0);
+      await releaseChatSyncDB("p-default", "/root/d.chat");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("rejects every waiting caller on an error, closes once, and stops listening", async () => {
+    const failing = new MockSyncDB(false);
+    mockImmerdb.mockReturnValue(failing);
+    const a = acquireChatSyncDB(chat("p-error", "/root/e.chat", 5_000));
+    const b = acquireChatSyncDB(chat("p-error", "/root/e.chat", 5_000));
+    await tick();
+    failing.emit("error", new Error("SQLITE_BUSY"));
+    await expect(a).rejects.toThrow("SQLITE_BUSY");
+    await expect(b).rejects.toThrow("SQLITE_BUSY");
+    expect(failing.close).toHaveBeenCalledTimes(1);
+    expect(__test__.failures("p-error", "/root/e.chat")).toBe(1);
+    expect(failing.listenerCount("ready")).toBe(0);
+    expect(failing.listenerCount("error")).toBe(0);
+    expect(__test__.pendingOpens()).toBe(0);
+  });
+
+  it("backs off one chat that keeps failing, without stopping the project's other chats", async () => {
+    mockImmerdb.mockImplementation(() => new MockSyncDB(false));
+    for (let n = 0; n < __test__.OPEN_FAILURE_THRESHOLD; n++) {
+      await expect(
+        acquireChatSyncDB(chat("p-one", "/root/broken.chat", 5)),
+      ).rejects.toThrow("timed out waiting for chat SyncDB");
+    }
+    const opens = mockImmerdb.mock.calls.length;
+    await expect(
+      acquireChatSyncDB(chat("p-one", "/root/broken.chat", 5)),
+    ).rejects.toThrow("failed to open 3 times recently");
+    expect(mockImmerdb).toHaveBeenCalledTimes(opens);
+    const healthy = new MockSyncDB(true);
+    mockImmerdb.mockReturnValueOnce(healthy);
+    await expect(
+      acquireChatSyncDB(chat("p-one", "/root/healthy.chat", 5)),
+    ).resolves.toBe(healthy);
+    await releaseChatSyncDB("p-one", "/root/healthy.chat");
+  });
+
+  it("backs off a whole project when two of its chats keep failing, then tries again", async () => {
     let now = 1_000_000;
     jest.spyOn(Date, "now").mockImplementation(() => now);
     mockImmerdb.mockImplementation(() => new MockSyncDB(false));
-    const opts = (n: number) => ({
-      client: {} as any,
-      project_id: "project-stuck",
-      path: `/root/stuck-${n}.chat`,
-      readyTimeoutMs: 5,
-    });
-    for (let n = 0; n < __test__.OPEN_FAILURE_THRESHOLD; n++) {
-      await expect(acquireChatSyncDB(opts(n))).rejects.toThrow(
-        "timed out waiting for chat SyncDB",
-      );
+    for (const path of ["/root/x.chat", "/root/y.chat"]) {
+      for (let n = 0; n < __test__.OPEN_FAILURE_THRESHOLD; n++) {
+        await expect(
+          acquireChatSyncDB(chat("p-many", path, 5)),
+        ).rejects.toThrow("timed out waiting for chat SyncDB");
+      }
     }
-    expect(mockImmerdb).toHaveBeenCalledTimes(__test__.OPEN_FAILURE_THRESHOLD);
-
-    // During the backoff: an immediate, explicit error, and no new open.
-    await expect(acquireChatSyncDB(opts(9))).rejects.toThrow(
-      "chat SyncDBs of this project failed to open 3 times recently",
+    const opens = mockImmerdb.mock.calls.length;
+    await expect(
+      acquireChatSyncDB(chat("p-many", "/root/z.chat", 5)),
+    ).rejects.toThrow(
+      "chat SyncDBs of this project keep failing to open (2 chats)",
     );
-    expect(mockImmerdb).toHaveBeenCalledTimes(__test__.OPEN_FAILURE_THRESHOLD);
+    expect(mockImmerdb).toHaveBeenCalledTimes(opens);
 
     // Another project is not affected.
     const other = new MockSyncDB(true);
     mockImmerdb.mockReturnValueOnce(other);
     await expect(
-      acquireChatSyncDB({ ...opts(0), project_id: "project-fine" }),
+      acquireChatSyncDB(chat("p-fine", "/root/z.chat", 5)),
     ).resolves.toBe(other);
-    await releaseChatSyncDB("project-fine", opts(0).path);
+    await releaseChatSyncDB("p-fine", "/root/z.chat");
 
-    // After the backoff an open is tried again, and a success clears it.
-    now += __test__.OPEN_FAILURE_BACKOFF_MS;
+    // After the backoff, opens are tried again; expired records are pruned.
+    now += __test__.OPEN_FAILURE_BACKOFF_MS + __test__.OPEN_FAILURE_WINDOW_MS;
     const ready = new MockSyncDB(true);
     mockImmerdb.mockReturnValueOnce(ready);
-    await expect(acquireChatSyncDB(opts(10))).resolves.toBe(ready);
-    await releaseChatSyncDB("project-stuck", opts(10).path);
-    mockImmerdb.mockImplementation(() => new MockSyncDB(false));
-    await expect(acquireChatSyncDB(opts(11))).rejects.toThrow(
-      "timed out waiting for chat SyncDB",
-    );
+    await expect(
+      acquireChatSyncDB(chat("p-many", "/root/z.chat", 5)),
+    ).resolves.toBe(ready);
+    expect(__test__.failures("p-many", "/root/x.chat")).toBe(0);
+    await releaseChatSyncDB("p-many", "/root/z.chat");
   });
 });

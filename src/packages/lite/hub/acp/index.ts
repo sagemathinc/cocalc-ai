@@ -2409,6 +2409,10 @@ export class ChatStreamWriter {
   private syncdb?: SyncDB;
   private syncdbPromise: Promise<SyncDB>;
   private usePool: boolean;
+  // True once acquireChatSyncDB() gave this writer a pooled SyncDB, and so a
+  // pool reference that dispose() must release.
+  private pooledSyncdbAcquired = false;
+  private initializationFailed = false;
   private metadata: AcpChatContext;
   private readonly chatKey: string;
   private readonly workspaceRoot?: string;
@@ -3200,12 +3204,16 @@ export class ChatStreamWriter {
     if (syncdbOverride != null) {
       this.syncdb = syncdbOverride as any;
     }
-    // Ensure rejections are observed and mark the writer closed on failure.
-    this.syncdbPromise.catch((err) => {
-      logger.warn("chat syncdb failed to initialize", err);
-      this.syncdbError = err;
-      this.closed = true;
-    });
+    // Ensure rejections are observed, and clean up on failure.
+    this.syncdbPromise.then(
+      () => {
+        if (this.usePool) this.pooledSyncdbAcquired = true;
+      },
+      (err) => {
+        logger.warn("chat syncdb failed to initialize", err);
+        this.failInitialization(err);
+      },
+    );
     const existing = chatWritersByChatKey.get(this.chatKey);
     if (existing != null && existing !== this) {
       logger.warn("duplicate chat writer detected; replacing existing writer", {
@@ -3290,10 +3298,46 @@ export class ChatStreamWriter {
       await this.ready;
     } catch (err) {
       logger.warn("chat stream writer failed to initialize", err);
-      this.syncdbError = err;
-      this.closed = true;
+      this.failInitialization(err);
     }
   };
+
+  // The writer could not open its chat (a SyncDB timeout, a backoff, a
+  // storage error). The constructor already started a running turn lease,
+  // its heartbeat and a session entry, and registered the writer; dispose()
+  // does nothing for a closed writer. So end all of that here, once: a fresh
+  // heartbeat from a writer that never ran would keep recovery away from the
+  // turn, and the registry entries would outlive it.
+  private failInitialization(err: unknown): void {
+    this.syncdbError ??= err;
+    this.closed = true;
+    if (this.initializationFailed) return;
+    this.initializationFailed = true;
+    if (this.disposeTimer) {
+      clearTimeout(this.disposeTimer);
+      this.disposeTimer = undefined;
+    }
+    this.heartbeatLease.cancel();
+    if (!this.leaseFinalized) {
+      this.finalizeLease(
+        "error",
+        `failed to initialize chat writer -- ${err instanceof Error ? err.message : `${err}`}`,
+      );
+    }
+    if (chatWritersByChatKey.get(this.chatKey) === this) {
+      chatWritersByChatKey.delete(this.chatKey);
+      logWriterCounts("init-failed", { chatKey: this.chatKey });
+    }
+    for (const key of this.threadKeys) {
+      const scopedKey = projectThreadKey(this.metadata.project_id, key);
+      if (chatWritersByThreadId.get(scopedKey) === this) {
+        chatWritersByThreadId.delete(scopedKey);
+      }
+    }
+    this.threadKeys.clear();
+    void this.liveLogBatcher?.close().catch(() => {});
+    void this.livePreviewBatcher?.close().catch(() => {});
+  }
 
   isClosed = () => this.closed;
 
@@ -4406,7 +4450,15 @@ export class ChatStreamWriter {
       }
       try {
         if (this.usePool) {
-          await releaseChatSyncDB(this.metadata.project_id, this.metadata.path);
+          // Only a writer that got a pooled SyncDB holds a reference; an
+          // early dispose before a failed acquire must not release another
+          // caller's.
+          if (this.pooledSyncdbAcquired) {
+            await releaseChatSyncDB(
+              this.metadata.project_id,
+              this.metadata.path,
+            );
+          }
         } else {
           await this.syncdb!.close();
         }
@@ -7041,8 +7093,10 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
     const requeueResult = requeueRunningAcpJob({
       op_id: job.op_id,
       error: recoveryReason,
-      worker_id: job.worker_id ?? undefined,
+      // Only the claim this pass observed: a newer claim is left alone.
+      observed: job,
     });
+    if (requeueResult === "unchanged") continue;
     noteDetachedWorkerQueueProgress();
     if (requeueResult === "terminalized") {
       logger.warn("not requeuing an orphaned ACP job again", {
@@ -7050,7 +7104,13 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
         project_id: job.project_id,
         path: job.path,
         thread_id: job.thread_id,
+        requeue_count: job.requeue_count ?? 0,
         recovery_reason: recoveryReason,
+      });
+      await settleTerminalizedOrphanedJob({
+        client: opts.client,
+        job,
+        request: orphanedRequest,
       });
       recovered += 1;
       terminalized += 1;
@@ -8982,6 +9042,53 @@ function threadHasRunningBackendTurn({
   );
 }
 
+// A job that orphan recovery ended instead of requeuing. Its chat may still
+// show the message as queued (an earlier requeue wrote that), and an agent
+// message's sender is owed a failure report. Both are best effort: the job's
+// state is already final.
+async function settleTerminalizedOrphanedJob({
+  client,
+  job,
+  request,
+}: {
+  client?: ConatClient;
+  job: AcpJobRow;
+  request: AcpRequest;
+}): Promise<void> {
+  const ended = getAcpJobByOpId(job.op_id) ?? job;
+  try {
+    reportFailedAgentMessageTurn(ended, request, ended.error ?? undefined);
+  } catch (err) {
+    logger.debug("failed reporting a terminalized orphaned ACP job", {
+      op_id: job.op_id,
+      err: `${err}`,
+    });
+  }
+  if (client == null) return;
+  try {
+    await persistQueuedUserMessageProjection({
+      client,
+      project_id: job.project_id,
+      path: job.path,
+      thread_id: job.thread_id,
+      user_message_id: job.user_message_id,
+      queued: false,
+      readyTimeoutMs: ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS,
+    });
+  } catch (err) {
+    logger.warn(
+      "failed to clear the queued projection of a terminalized ACP job",
+      {
+        op_id: job.op_id,
+        project_id: job.project_id,
+        path: job.path,
+        thread_id: job.thread_id,
+        err,
+      },
+    );
+  }
+}
+
 async function persistQueuedUserMessageProjection({
   client,
   project_id,
@@ -9008,9 +9115,12 @@ async function persistQueuedUserMessageProjection({
       // Decided as it is written, not when it was asked for: a message
       // withdrawn meanwhile is never shown as queued again by a late write
       // (e.g. its admission's) landing after the withdrawal's own.
+      // A job that has ended (canceled, or ended by recovery or an error) is
+      // never shown as queued again.
+      const jobState = getAcpJob({ project_id, path, user_message_id })?.state;
       const queued =
         requestedQueued &&
-        getAcpJob({ project_id, path, user_message_id })?.state !== "canceled";
+        (jobState == null || jobState === "queued" || jobState === "running");
       const versionCountBefore = syncdbVersionCount(syncdb);
       const waitingInLine =
         threadHasRunningState(syncdb, thread_id) ||

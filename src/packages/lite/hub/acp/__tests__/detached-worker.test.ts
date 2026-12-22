@@ -1586,6 +1586,62 @@ describe("terminal failure recovery", () => {
     ).toHaveLength(0);
   });
 
+  it("ends a job that lost its worker too often, and clears its queued projection", async () => {
+    const queued = enqueueAcpJob(makeRequest() as any);
+    claimNextQueuedAcpJobForThread({
+      project_id: queued.project_id,
+      path: queued.path,
+      thread_id: queued.thread_id,
+      worker_id: "gone",
+      worker_bundle_version: "old",
+    });
+    getAcpDatabase()
+      .prepare(
+        "UPDATE acp_jobs SET started_at = ?, updated_at = ?, requeue_count = 3 WHERE op_id = ?",
+      )
+      .run(Date.now() - 60_000, Date.now() - 60_000, queued.op_id);
+    // An earlier requeue showed the message as queued.
+    const rows: any[] = [
+      {
+        event: "chat",
+        date: "2026-03-16T00:00:00.000Z",
+        sender_id: "00000000-1000-4000-8000-000000000001",
+        message_id: queued.user_message_id,
+        thread_id: queued.thread_id,
+        acp_state: "queued",
+      },
+    ];
+    (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(async () =>
+      makeSyncdb(rows),
+    );
+
+    await recoverOrphanedRunningAcpJobsWithoutLease({
+      graceMs: 0,
+      client: {} as ConatClient,
+    });
+
+    const ended = getAcpJob({
+      project_id: queued.project_id,
+      path: queued.path,
+      user_message_id: queued.user_message_id,
+    });
+    expect(ended?.state).toBe("error");
+    expect(ended?.error).toContain("already restarted 3 times");
+    expect(listQueuedAcpJobs()).toHaveLength(0);
+    expect(rows[0].acp_state).toBeNull();
+
+    // A late "queued" projection for the ended job is not shown again.
+    await acpTestInternals.persistQueuedUserMessageProjection({
+      client: {} as ConatClient,
+      project_id: queued.project_id,
+      path: queued.path,
+      thread_id: queued.thread_id,
+      user_message_id: queued.user_message_id,
+      queued: true,
+    });
+    expect(rows[0].acp_state).toBeNull();
+  });
+
   it("resumes a harness turn whose agent was killed once, with memory guidance", async () => {
     const request = {
       ...makeRequest(),
