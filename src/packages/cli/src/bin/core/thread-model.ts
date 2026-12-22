@@ -11,14 +11,19 @@
 // - Claude Code (an ACP harness thread): the saved choice is
 //   agent_runtime.settings.configOptions[id=model]; its value is what the
 //   picker offers (the harness's own values, e.g. the aliases `opus`,
-//   `sonnet`). agent_runtime_controls is what the harness REPORTED on the
-//   thread's last turn, including the display name (e.g. "Opus 5.5") and the
-//   values it offered. An alias keeps its value when the harness version
+//   `sonnet`). agent_runtime_controls is the envelope the host stores when the
+//   harness reports its controls on a turn: { profile, controls }, where
+//   controls.configOptions holds the current value, the display name (e.g.
+//   "Opus 5.5") and the values it offered. Controls reported for another
+//   harness (before a switch) do not apply, as in agentRuntimeFromThread. An alias keeps its value when the harness version
 //   changes, so a thread saved as `opus` runs the newest Opus on its next
 //   turn; only its reported name is stale until then.
 // - Codex: acp_config.model (and the agent_model label).
 
-import { resolveCurrentCodexModel } from "@cocalc/util/ai/codex";
+import {
+  DEFAULT_CODEX_MODELS,
+  resolveCurrentCodexModel,
+} from "@cocalc/util/ai/codex";
 import { parseHarnessSessionSettings } from "@cocalc/util/ai/harness-controls";
 import {
   hostCompatibleHarnessRuntime,
@@ -70,9 +75,15 @@ export function threadModelInfo(row: any): ThreadModelInfo {
     const saved = text(
       options(runtime.settings).find((o) => o?.id === "model")?.value,
     );
-    const control = options(row?.agent_runtime_controls).find(
-      (o) => o?.id === "model",
-    );
+    // The host stores { profile, controls }; the profile is the host's own
+    // pin, so only the harness identity (id, version) must match.
+    const envelope = row?.agent_runtime_controls;
+    const sameHarness =
+      envelope?.profile?.id === runtime.profile?.id &&
+      envelope?.profile?.version === runtime.profile?.version;
+    const control = sameHarness
+      ? options(envelope?.controls).find((o) => o?.id === "model")
+      : undefined;
     const reported = text(control?.currentValue);
     const offered = Array.isArray(control?.options)
       ? control.options
@@ -171,6 +182,15 @@ export function planThreadModelChange(opts: {
     const canonical = resolveCurrentCodexModel(to);
     if (!canonical) return skip(`--to ${to} is not a current Codex model`);
     to = canonical;
+    // The saved reasoning level must exist for the new model.
+    const reasoning = text(row?.acp_config?.reasoning);
+    const levels = DEFAULT_CODEX_MODELS.find(
+      (model) => model.name === canonical,
+    )?.reasoning;
+    if (reasoning && levels && !levels.some((level) => level.id === reasoning))
+      return skip(
+        `its reasoning level ${reasoning} is not offered by ${canonical}; change it first`,
+      );
   }
   if (info.saved === to)
     return {

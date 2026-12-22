@@ -419,6 +419,7 @@ test("thread set-model: one thread is a preview unless --commit", async () => {
   await f.run("--path", "a.chat", "--thread-id", "t1", "--to", "sonnet");
   assert.equal(f.calls.length, 1);
   assert.deepEqual(f.calls[0].threadIds, ["t1"]);
+  assert.equal(f.calls[0].explicit, true);
   assert.equal(f.calls[0].commit, false);
   assert.equal(f.calls[0].from, undefined);
   assert.deepEqual(f.output(), [
@@ -514,6 +515,8 @@ test("thread set-model --agents groups your agents by document and passes host-b
       ["p2", "broken.chat", ["d"], []],
     ],
   );
+  // Directory threads are not "named" by the user: archived ones are skipped.
+  assert.ok(f.calls.every((c) => c.explicit === undefined));
   const out = f.output();
   assert.equal(out.length, 4);
   assert.deepEqual(out[3], {

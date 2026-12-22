@@ -35,18 +35,23 @@ function claudeThread(saved = "opus", reported = "opus", name = "Opus 5.5") {
         ],
       },
     },
+    // The envelope the host stores (harness-agent publishControls ->
+    // patchThreadConfig): its own pinned profile plus the reported controls.
     agent_runtime_controls: {
-      configOptions: [
-        {
-          id: "model",
-          currentValue: reported,
-          options: [
-            { value: "opus", name },
-            { value: "sonnet", name: "Sonnet 5.5" },
-            { value: "haiku", name: "Haiku 5.5" },
-          ],
-        },
-      ],
+      profile: { ...CLAUDE_PROFILE, revision: "0.119.0" },
+      controls: {
+        configOptions: [
+          {
+            id: "model",
+            currentValue: reported,
+            options: [
+              { value: "opus", name },
+              { value: "sonnet", name: "Sonnet 5.5" },
+              { value: "haiku", name: "Haiku 5.5" },
+            ],
+          },
+        ],
+      },
     },
   };
 }
@@ -206,4 +211,47 @@ test("Claude Code: a saved runtime that does not parse is skipped, not fatal", (
   const plan = planThreadModelChange({ row, rows: [row], to: "sonnet" });
   assert.equal(plan.action, "skip");
   assert.match(plan.reason!, /saved runtime is not valid here/);
+});
+
+test("Claude Code: controls reported for another harness do not apply", () => {
+  const row: any = claudeThread();
+  row.agent_runtime_controls = {
+    ...row.agent_runtime_controls,
+    profile: { ...row.agent_runtime_controls.profile, id: "other-harness" },
+  };
+  const info = threadModelInfo(row);
+  assert.equal(info.offered, undefined);
+  assert.equal(info.reported_name, undefined);
+  assert.match(
+    planThreadModelChange({ row, rows: [row], to: "sonnet" }).reason!,
+    /has not reported its model list/,
+  );
+  // A flat (non-envelope) controls object is not read as the envelope.
+  const flat: any = claudeThread();
+  flat.agent_runtime_controls = flat.agent_runtime_controls.controls;
+  assert.equal(threadModelInfo(flat).offered, undefined);
+});
+
+test("an old reported name with a saved alias: found by --from, reported unchanged", () => {
+  const row = claudeThread("opus", "opus", "Opus 5.5");
+  const plan = planThreadModelChange({
+    row,
+    rows: [row],
+    from: "Opus 5.5",
+    to: "opus",
+  });
+  assert.equal(plan.action, "unchanged");
+  assert.equal(plan.saved, "opus");
+  assert.equal(plan.reported_name, "Opus 5.5");
+});
+
+test("Codex: a saved reasoning level the new model does not offer is refused", () => {
+  const row: any = codexThread("gpt-5.6-sol");
+  row.acp_config.reasoning = "ultra";
+  const plan = planThreadModelChange({ row, rows: [row], to: "gpt-5.6-luna" });
+  assert.equal(plan.action, "skip");
+  assert.match(
+    plan.reason!,
+    /reasoning level ultra is not offered by gpt-5.6-luna/,
+  );
 });

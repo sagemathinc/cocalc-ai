@@ -675,6 +675,7 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
     projectIdentifier,
     path,
     threadIds,
+    explicit,
     from,
     to,
     commit,
@@ -686,6 +687,9 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
     path: string;
     /** Only these threads (all agent threads when omitted). */
     threadIds?: string[];
+    /** threadIds were named by the user (--thread-id): archived ones are
+     * changed too. Otherwise (bulk, --agents) archived threads are skipped. */
+    explicit?: boolean;
     from?: string;
     to: string;
     commit?: boolean;
@@ -707,7 +711,7 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
           .filter(Boolean);
         const busy = new Set(busyThreadIds ?? []);
         const ids = wanted?.length
-          ? wanted
+          ? [...new Set(wanted)]
           : [
               ...new Set(
                 listThreadConfigRecords(rows).map((row) =>
@@ -715,7 +719,7 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
                 ),
               ),
             ].filter(Boolean);
-        const plans: ThreadModelPlan[] = ids.map((thread_id) => {
+        const plan = (rows: any[], thread_id: string): ThreadModelPlan => {
           const row = getThreadConfigRecord(rows, thread_id);
           if (!row)
             return {
@@ -728,55 +732,82 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
               action: "skip",
               reason: "thread not found",
             };
-          if (!wanted?.length && row.archived)
-            return {
-              ...planThreadModelChange({ row, rows, to: target, from }),
-              to: null,
-              action: "skip",
-              reason: "archived",
-              patch: undefined,
-            };
-          const plan = planThreadModelChange({ row, rows, to: target, from });
-          if (plan.action === "set" && busy.has(thread_id))
-            return {
-              ...plan,
-              to: null,
-              action: "skip",
-              reason: "its host reports a running or queued turn",
-              patch: undefined,
-            };
-          return plan;
-        });
-        const changes = plans.filter((plan) => plan.action === "set");
-        if (commit && changes.length) {
+          const result = planThreadModelChange({ row, rows, to: target, from });
+          if (result.action !== "set") return result;
+          const skip = (reason: string): ThreadModelPlan => ({
+            ...result,
+            to: null,
+            action: "skip",
+            reason,
+            patch: undefined,
+          });
+          if (row.archived && !explicit) return skip("archived");
+          if (busy.has(thread_id))
+            return skip("its host reports a running or queued turn");
+          return result;
+        };
+        const plans = ids.map((thread_id) => plan(rows, thread_id));
+        let failure: string | undefined;
+        if (commit && plans.some((p) => p.action === "set")) {
           const updated_at = new Date().toISOString();
-          for (const plan of changes) {
-            const current = getThreadConfigRecord(rows, plan.thread_id)!;
+          // Re-read the document right before writing: a thread that changed
+          // since the preview rows were read is planned again.
+          const current = chatRows(syncdb);
+          for (let k = 0; k < plans.length; k += 1) {
+            if (plans[k].action !== "set") continue;
+            const fresh = plan(current, plans[k].thread_id);
+            if (fresh.action !== "set" || fresh.to !== plans[k].to) {
+              plans[k] = {
+                ...fresh,
+                ...(fresh.action === "set"
+                  ? { action: "skip", to: null, patch: undefined }
+                  : {}),
+                reason: `changed while preparing: ${fresh.reason ?? "plan differs"}`,
+              };
+              continue;
+            }
+            const row = getThreadConfigRecord(current, fresh.thread_id)!;
             (syncdb as any).delete({
               event: "chat-thread-config",
-              thread_id: plan.thread_id,
+              thread_id: fresh.thread_id,
             });
             syncdb.set({
-              ...(current as unknown as Record<string, unknown>),
-              ...threadConfigRecordKey(plan.thread_id),
+              ...(row as unknown as Record<string, unknown>),
+              ...threadConfigRecordKey(fresh.thread_id),
               updated_at,
-              updated_by: (ctx as any).accountId,
+              updated_by: (ctx as any).accountId ?? row.updated_by,
               schema_version: CHAT_SCHEMA_V2,
-              ...plan.patch,
+              ...fresh.patch,
             });
+            plans[k] = fresh;
           }
-          syncdb.commit();
-          await syncdb.save();
-          await syncdb.save_to_disk();
+          const written = plans.filter((p) => p.action === "set");
+          if (written.length) {
+            try {
+              syncdb.commit();
+              await syncdb.save();
+            } catch (err) {
+              failure = `not saved: ${(err as Error)?.message ?? err}`;
+            }
+            if (!failure) {
+              try {
+                await syncdb.save_to_disk();
+              } catch (err) {
+                failure = `saved to the live document but not to disk: ${(err as Error)?.message ?? err}`;
+              }
+            }
+          }
         }
         return {
           project_id: project.project_id,
           path,
           commit: !!commit,
-          threads: plans.map(({ patch: _patch, ...plan }) => ({
-            ...plan,
-            ...(plan.action === "set" && !commit
-              ? { action: "would-set" }
+          ...(failure ? { error: failure } : {}),
+          threads: plans.map(({ patch: _patch, ...p }) => ({
+            ...p,
+            ...(p.action === "set" && !commit ? { action: "would-set" } : {}),
+            ...(p.action === "set" && failure
+              ? { action: "error", reason: failure }
               : {}),
           })),
         };

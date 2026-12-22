@@ -634,7 +634,9 @@ and the name it shows ("Opus 5.5") is from its last turn until then. Those
 threads are reported as "unchanged".
 
 Threads with a running or queued turn are skipped and listed; run the
-command again later. Nothing is written without --commit.`,
+command again later. In bulk and with --agents, archived threads are
+skipped; a thread you name with --thread-id is changed even if archived.
+Nothing is written without --commit.`,
     )
     .option(
       "--path <path>",
@@ -684,14 +686,26 @@ command again later. Nothing is written without --commit.`,
               projectIdentifier?: string;
               path: string;
               threadIds?: string[];
+              explicit?: boolean;
               busyThreadIds?: string[];
             }[] = [];
+            const rows: Record<string, unknown>[] = [];
             if (opts.agents) {
               const directory = await ctx.hub.agent.listNamedAgents({});
               const byFile = new Map<string, (typeof targets)[number]>();
               for (const agent of directory?.agents ?? []) {
                 const project_id = agent?.endpoint?.project_id;
                 if (!project_id || !agent.path || !agent.thread_id) continue;
+                if (agent.available === false) {
+                  rows.push({
+                    project_id,
+                    path: agent.path,
+                    thread_id: agent.thread_id,
+                    action: "skip",
+                    reason: "the agent is not available",
+                  });
+                  continue;
+                }
                 const key = `${project_id}\u0000${agent.path}`;
                 const entry = byFile.get(key) ?? {
                   projectIdentifier: project_id,
@@ -714,11 +728,13 @@ command again later. Nothing is written without --commit.`,
                   projectIdentifier: opts.project,
                   path: normalizePath(path),
                   ...(opts.threadId.length
-                    ? { threadIds: opts.threadId.map(normalizeThreadId) }
+                    ? {
+                        threadIds: opts.threadId.map(normalizeThreadId),
+                        explicit: true,
+                      }
                     : {}),
                 });
             }
-            const rows: Record<string, unknown>[] = [];
             for (const target of targets) {
               let result: Record<string, unknown>;
               try {
@@ -740,6 +756,7 @@ command again later. Nothing is written without --commit.`,
                 });
                 continue;
               }
+              if (result.error) process.exitCode = 1;
               for (const thread of result.threads as Record<string, unknown>[])
                 rows.push({
                   project_id: result.project_id,
