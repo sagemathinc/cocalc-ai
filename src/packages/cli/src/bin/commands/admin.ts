@@ -3390,10 +3390,13 @@ Merge comments are private unless their corresponding --*-comment-public flag is
     .description(
       "preview or erase a legacy cocalc.com account's personal data (fresh admin auth); refuses if it owns or shares legacy projects, or is linked to a cocalc.ai account unless --force-linked",
     )
-    .requiredOption("--reason <text>", "human-readable audit reason")
+    .requiredOption(
+      "--reason <text>",
+      "audit reason, kept forever with the erasure record: no personal data (no names or email addresses)",
+    )
     .option(
       "--support-reference <ref>",
-      "support ticket or request reference stored with the erasure",
+      "ticket or request id kept with the erasure record: no personal data",
     )
     .option(
       "--force-linked",

@@ -6,6 +6,10 @@
 import { readFile } from "fs/promises";
 
 import getPool from "@cocalc/database/pool";
+import {
+  notErasedRawRecordSql,
+  withLegacyMigrationWriterLock,
+} from "./erase-account";
 
 const SOURCE = "stripe_subscriptions";
 
@@ -182,8 +186,9 @@ async function ensureRawRecordsSchema(): Promise<void> {
 
 async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
   await ensureRawRecordsSchema();
-  await pool().query(
-    `
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH input AS (
       SELECT *
         FROM jsonb_to_recordset($1::jsonb) AS x(
@@ -199,20 +204,27 @@ async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
       FROM input
      WHERE COALESCE(source, '') <> ''
        AND COALESCE(legacy_id, '') <> ''
+       -- records of an erased account are not imported again
+       AND ${notErasedRawRecordSql({
+         source: "input.source",
+         legacyId: "input.legacy_id",
+         payload: "input.payload",
+       })}
     ON CONFLICT (source, legacy_id) DO UPDATE SET
       payload=EXCLUDED.payload,
       updated=NOW()
     `,
-    [
-      JSON.stringify(
-        rows.map((row) => ({
-          source: SOURCE,
-          legacy_id: row.subscription_id,
-          payload: row,
-        })),
-      ),
-    ],
-  );
+      [
+        JSON.stringify(
+          rows.map((row) => ({
+            source: SOURCE,
+            legacy_id: row.subscription_id,
+            payload: row,
+          })),
+        ),
+      ],
+    );
+  });
 }
 
 function summarize(rows: StripeSubscriptionCsvRow[]): void {

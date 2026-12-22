@@ -10,6 +10,7 @@ import {
   adminEraseLegacyAccount,
   isErasedLegacyAccountSql,
   notErasedRawRecordSql,
+  withLegacyMigrationWriterLock,
 } from "./erase-account";
 
 const ADMIN = uuid();
@@ -31,7 +32,9 @@ afterAll(after);
 beforeEach(async () => {
   for (const table of [
     "legacy_migration_raw_records",
+    "legacy_migration_account_link_events",
     "legacy_migration_account_links",
+    "legacy_migration_financial_claims",
     "legacy_migration_projects",
     "legacy_migration_accounts",
   ]) {
@@ -57,7 +60,8 @@ async function legacyAccount(
 async function raw(source: string, legacy_id: string, payload: object) {
   await getPool().query(
     `INSERT INTO legacy_migration_raw_records (source, legacy_id, payload)
-     VALUES ($1, $2, $3::jsonb)`,
+     VALUES ($1, $2, $3::jsonb)
+     ON CONFLICT (source, legacy_id) DO UPDATE SET payload=EXCLUDED.payload`,
     [source, legacy_id, JSON.stringify(payload)],
   );
 }
@@ -104,7 +108,7 @@ async function accountWithRecords(id: string) {
     status: "canceled",
   });
   await raw("stripe_subscriptions", `ss-${id}`, {
-    id: `ss-${id}`,
+    subscription_id: `ss-${id}`,
     stripe_customer_id: `cus_${id}`,
     customer_email: `${id}@example.com`,
   });
@@ -159,8 +163,15 @@ describe("adminEraseLegacyAccount", () => {
       support_reference: "ref-1",
       payment_record: { stripe_customer_id: "cus_a1" },
     });
-    const kept = JSON.stringify(row.metadata);
-    expect(kept).not.toMatch(/example\.com|Ada|Lovelace/);
+    expect(row.metadata.erased.deleted_raw_records).toEqual(
+      expect.arrayContaining([
+        { source: "purchases", legacy_id: "p-a1" },
+        { source: "stripe_subscriptions", legacy_id: "ss-a1" },
+      ]),
+    );
+    expect(JSON.stringify(row.metadata)).not.toMatch(
+      /example\.com|@|Ada|Lovelace/,
+    );
     expect(row.metadata.erased.payment_record.records).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -180,37 +191,140 @@ describe("adminEraseLegacyAccount", () => {
       "subscriptions:s-other",
     ]);
     expect((await accountRow("other")).email_address).toBe("other@example.com");
-    expect(await erase("a1", { commit: true })).toMatchObject({
-      status: "already-erased",
-    });
   });
 
-  it("refuses an account linked to a cocalc.ai account unless forced", async () => {
+  it("refuses, deleting nothing, when a site license is another account's", async () => {
+    // purchased by C; the account to erase is its only manager
     await legacyAccount("a1");
+    await raw("site_licenses", "l-c", {
+      id: "l-c",
+      info: { purchased: { account_id: "c" } },
+      managers: ["a1"],
+    });
+    const result = await erase("a1", { commit: true });
+    expect(result.status).toBe("refused");
+    expect(result.refusals.join(" ")).toMatch(/site_licenses:l-c/);
+    expect(await rawIds()).toEqual(["site_licenses:l-c"]);
+    expect((await accountRow("a1")).first_name).toBe("Ada");
+  });
+
+  it("refuses, deleting nothing, on a Stripe match by email only", async () => {
+    await legacyAccount("a1");
+    await raw("stripe_subscriptions", "ss-x", {
+      subscription_id: "ss-x",
+      stripe_customer_id: "cus_someone_else",
+      customer_email: "A1@example.com",
+    });
+    await raw("stripe_subscriptions", "ss-meta", {
+      subscription_id: "ss-meta",
+      stripe_customer_id: "cus_a1",
+      account_id_metadata: "another-account",
+    });
+    const result = await erase("a1", { commit: true });
+    expect(result.status).toBe("refused");
+    expect(result.refusals.join(" ")).toMatch(/stripe_subscriptions:ss-meta/);
+    expect(result.refusals.join(" ")).toMatch(/stripe_subscriptions:ss-x/);
+    expect(await rawIds()).toHaveLength(2);
+  });
+
+  it("keeps only non-personal fields in links, link events and claims", async () => {
+    await legacyAccount("a1");
+    const linked = uuid();
     await getPool().query(
       `INSERT INTO legacy_migration_account_links
          (legacy_account_id, account_id, claim_method, metadata, created, updated)
-       VALUES ('a1', $1, 'verified-email',
-               '{"match_method":"email","gmail_canonical_email":"a1@example.com"}'::jsonb,
-               NOW(), NOW())`,
-      [uuid()],
+       VALUES ('a1', $1, 'support-admin', $2::jsonb, NOW(), NOW())`,
+      [
+        linked,
+        JSON.stringify({
+          match_method: "email",
+          email_address: "a1@example.com",
+          gmail_canonical_email: "a1@example.com",
+          reason: "asked by Ada Lovelace",
+          created_by: ADMIN,
+          evidence: { ip: "192.0.2.1", user_agent: "x", name: "Ada" },
+        }),
+      ],
     );
-    const refused = await erase("a1", { commit: true });
-    expect(refused).toMatchObject({ status: "refused", committed: false });
-    expect(refused.refusals.join(" ")).toMatch(/linked to 1 cocalc\.ai/);
-    expect((await accountRow("a1")).email_address).toBe("a1@example.com");
+    for (const [action, metadata] of [
+      ["link", { reason: "Ada asked", evidence: { name: "Ada" } }],
+      [
+        "unlink",
+        {
+          previous_metadata: {
+            match_method: "email",
+            email_address: "a1@example.com",
+            evidence: { name: "Ada" },
+          },
+        },
+      ],
+    ] as const) {
+      await getPool().query(
+        `INSERT INTO legacy_migration_account_link_events
+           (id, legacy_account_id, account_id, actor_account_id, action, reason,
+            support_reference, claim_method, metadata, created)
+         VALUES ($1, 'a1', $2, $3, $4, 'per Ada Lovelace', 'ada@example.com',
+                 'support-admin', $5::jsonb, NOW())`,
+        [uuid(), linked, ADMIN, action, JSON.stringify(metadata)],
+      );
+    }
+    await getPool().query(
+      `INSERT INTO legacy_migration_financial_claims
+         (legacy_account_id, account_id, status, metadata, created, updated)
+       VALUES ('a1', $1, 'applied', $2::jsonb, NOW(), NOW())`,
+      [
+        linked,
+        JSON.stringify({
+          email_address: "a1@example.com",
+          display_name: "Ada L",
+          balance: 12.5,
+          active_subscription_count: 1,
+          entitlement_credits: [{ title: "Ada's license" }],
+        }),
+      ],
+    );
 
+    expect((await erase("a1", { commit: true })).status).toBe("refused");
     expect(
       await erase("a1", { commit: true, force_linked: true }),
     ).toMatchObject({ status: "erased" });
-    const { rows } = await getPool().query(
-      `SELECT metadata FROM legacy_migration_account_links
-        WHERE legacy_account_id='a1'`,
+
+    const link = await getPool().query(
+      "SELECT metadata FROM legacy_migration_account_links WHERE legacy_account_id='a1'",
     );
-    expect(rows[0].metadata).toEqual({ match_method: "email" });
+    expect(link.rows[0].metadata).toEqual({
+      match_method: "email",
+      created_by: ADMIN,
+    });
+    const events = await getPool().query(
+      `SELECT action, reason, support_reference, metadata
+         FROM legacy_migration_account_link_events
+        WHERE legacy_account_id='a1' ORDER BY action`,
+    );
+    expect(events.rows).toEqual([
+      {
+        action: "link",
+        reason: "[redacted at legacy account erasure]",
+        support_reference: null,
+        metadata: {},
+      },
+      {
+        action: "unlink",
+        reason: "[redacted at legacy account erasure]",
+        support_reference: null,
+        metadata: { previous_metadata: { match_method: "email" } },
+      },
+    ]);
+    const claim = await getPool().query(
+      "SELECT metadata FROM legacy_migration_financial_claims WHERE legacy_account_id='a1'",
+    );
+    expect(claim.rows[0].metadata).toEqual({
+      balance: 12.5,
+      active_subscription_count: 1,
+    });
   });
 
-  it("refuses an account with legacy projects or shared site licenses", async () => {
+  it("refuses an account with legacy projects", async () => {
     await legacyAccount("a1");
     await getPool().query(
       `INSERT INTO legacy_migration_projects
@@ -218,44 +332,118 @@ describe("adminEraseLegacyAccount", () => {
        VALUES ($1, 'someone-else', '{"a1": {"group": "collaborator"}}'::jsonb)`,
       [uuid()],
     );
-    await raw("site_licenses", "l-shared", {
-      id: "l-shared",
-      managers: ["a1", "someone-else"],
-    });
     const result = await erase("a1", { commit: true });
     expect(result.status).toBe("refused");
-    expect(result.refusals).toHaveLength(2);
     expect(result.refusals.join(" ")).toMatch(/shares 1 legacy projects/);
-    expect(result.refusals.join(" ")).toMatch(/other managers/);
     expect((await accountRow("a1")).first_name).toBe("Ada");
   });
 
-  it("gives the importer what it needs to skip an erased account", async () => {
+  it("sweeps again: records that reappear after an erasure are deleted", async () => {
     await accountWithRecords("a1");
     await erase("a1", { commit: true });
+    // an importer that ignored the tombstone put a deleted record back
+    await raw("stripe_subscriptions", "ss-a1", {
+      subscription_id: "ss-a1",
+      customer_email: "a1@example.com",
+    });
+    expect((await erase("a1")).raw_records).toEqual({
+      stripe_subscriptions: 1,
+    });
+    expect(await erase("a1", { commit: true })).toMatchObject({
+      status: "already-erased",
+      committed: true,
+    });
+    expect(await rawIds()).toEqual([]);
+  });
+
+  it("requires literal booleans and no email address in the audit text", async () => {
+    await legacyAccount("a1");
+    await expect(erase("a1", { commit: "false" })).rejects.toThrow(
+      /commit must be a boolean/,
+    );
+    await expect(erase("a1", { force_linked: "true" })).rejects.toThrow(
+      /force_linked must be a boolean/,
+    );
+    await expect(
+      erase("a1", { reason: "asked by a1@example.com" }),
+    ).rejects.toThrow(/must not contain an email address/);
+    await expect(
+      erase("a1", { support_reference: "x@example.com" }),
+    ).rejects.toThrow(/must not contain an email address/);
+    expect((await accountRow("a1")).email_address).toBe("a1@example.com");
+  });
+
+  it("waits for a writer already running, then erases what it wrote", async () => {
+    await legacyAccount("a1");
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let written!: () => void;
+    const wrote = new Promise<void>((resolve) => (written = resolve));
+    const writer = withLegacyMigrationWriterLock(async (client) => {
+      await client.query(
+        `INSERT INTO legacy_migration_raw_records (source, legacy_id, payload)
+         VALUES ('purchases', 'late', '{"legacy_account_id":"a1"}'::jsonb)`,
+      );
+      written();
+      await released;
+    });
+    await wrote;
+    let erased = false;
+    const erasure = erase("a1", { commit: true }).then((result) => {
+      erased = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(erased).toBe(false); // waiting for the writer
+    release();
+    await writer;
+    expect((await erasure).status).toBe("erased");
+    expect(await rawIds()).toEqual([]);
+  });
+
+  it("gives every importer what it needs to skip an erased account", async () => {
+    await accountWithRecords("a1");
+    await erase("a1", { commit: true });
+    const guard = (source: string, legacyId: string, payload: object) =>
+      getPool()
+        .query(
+          `SELECT ${notErasedRawRecordSql({
+            source: "$1::text",
+            legacyId: "$2::text",
+            payload: "$3::jsonb",
+          })} AS ok`,
+          [source, legacyId, JSON.stringify(payload)],
+        )
+        .then(({ rows }) => rows[0].ok);
     const { rows } = await getPool().query(
-      `SELECT
-         ${isErasedLegacyAccountSql("a")} AS erased,
-         (SELECT ${notErasedRawRecordSql("p.payload")}
-            FROM (VALUES ('{"legacy_account_id":"a1"}'::jsonb)) AS p(payload))
-           AS by_account,
-         (SELECT ${notErasedRawRecordSql("p.payload")}
-            FROM (VALUES ('{"stripe_customer_id":"cus_a1"}'::jsonb)) AS p(payload))
-           AS by_customer,
-         (SELECT ${notErasedRawRecordSql("p.payload")}
-            FROM (VALUES ('{"managers":["a1"]}'::jsonb)) AS p(payload))
-           AS by_manager,
-         (SELECT ${notErasedRawRecordSql("p.payload")}
-            FROM (VALUES ('{"legacy_account_id":"b2"}'::jsonb)) AS p(payload))
-           AS unrelated
+      `SELECT ${isErasedLegacyAccountSql("a")} AS erased
          FROM legacy_migration_accounts a WHERE a.legacy_account_id='a1'`,
     );
-    expect(rows[0]).toEqual({
-      erased: true,
-      by_account: false,
-      by_customer: false,
-      by_manager: false,
-      unrelated: true,
-    });
+    expect(rows[0].erased).toBe(true);
+    // a deleted record, even with nothing identifying the account
+    expect(
+      await guard("stripe_subscriptions", "ss-a1", {
+        customer_email: "a1@example.com",
+      }),
+    ).toBe(false);
+    expect(await guard("purchases", "new", { legacy_account_id: "a1" })).toBe(
+      false,
+    );
+    expect(
+      await guard("stripe_subscriptions", "new", {
+        stripe_customer_id: "cus_a1",
+      }),
+    ).toBe(false);
+    expect(
+      await guard("stripe_subscriptions", "new2", {
+        account_id_metadata: "a1",
+      }),
+    ).toBe(false);
+    expect(await guard("site_licenses", "new", { managers: ["a1"] })).toBe(
+      false,
+    );
+    expect(await guard("purchases", "p-b2", { legacy_account_id: "b2" })).toBe(
+      true,
+    );
   });
 });

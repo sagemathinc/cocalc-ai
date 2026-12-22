@@ -62,6 +62,11 @@ import {
   LEGACY_SOURCE_PROJECT_LABEL,
 } from "@cocalc/util/legacy-migration";
 import { assertValidSnapshotName } from "@cocalc/util/snapshot-name";
+import {
+  isErasedLegacyAccountIdSql,
+  lockLegacyMigrationWriter,
+  withLegacyMigrationWriterLock,
+} from "./erase-account";
 import type {
   LegacyMigrationApplyFinancialHomeBayOptions,
   LegacyMigrationApplyFinancialHomeBayResponse,
@@ -1423,8 +1428,10 @@ async function ensureVerifiedEmailLinks(account_id: string): Promise<void> {
     ),
   );
   await ensureLegacyMigrationLookupIndexes();
-  await getPool().query(
-    `
+  // under the writer lock: an erased account (no email) never matches
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH matches AS (
       SELECT legacy_account_id,
              email_address,
@@ -1473,8 +1480,9 @@ async function ensureVerifiedEmailLinks(account_id: string): Promise<void> {
     ON CONFLICT (legacy_account_id, account_id)
     DO NOTHING
     `,
-    [account_id, emails, gmailCanonicalEmails],
-  );
+      [account_id, emails, gmailCanonicalEmails],
+    );
+  });
 }
 
 async function legacyAccounts(
@@ -2076,6 +2084,16 @@ export async function adminLinkLegacyAccount({
   };
   const client = await getTransactionClient();
   try {
+    await lockLegacyMigrationWriter(client);
+    const erased = await client.query(
+      `SELECT ${isErasedLegacyAccountIdSql("$1")} AS erased`,
+      [legacyAccountId],
+    );
+    if (erased.rows[0]?.erased) {
+      throw new Error(
+        `legacy account ${legacyAccountId} was erased and cannot be linked`,
+      );
+    }
     await client.query(
       `
       INSERT INTO legacy_migration_account_links
@@ -2155,6 +2173,7 @@ export async function adminUnlinkLegacyAccount({
   const auditReason = requireAuditReason(reason);
   const client = await getTransactionClient();
   try {
+    await lockLegacyMigrationWriter(client);
     const existing = await client.query<{
       claim_method: string | null;
       metadata: Record<string, any> | null;
@@ -3331,6 +3350,7 @@ async function claimPendingFinancialAccounts({
            NOW()
       FROM input
      WHERE COALESCE(legacy_account_id, '') <> ''
+       AND NOT ${isErasedLegacyAccountIdSql("input.legacy_account_id")}
     ON CONFLICT (legacy_account_id) DO NOTHING
     RETURNING legacy_account_id
     `,
@@ -3730,6 +3750,8 @@ export async function applyFinancialMigration({
 
   const client = await getTransactionClient();
   try {
+    // before reading: an erasure running now finishes first
+    await lockLegacyMigrationWriter(client);
     const rows = await financialRowsForAccount(account_id, client);
     const claimed = await claimPendingFinancialAccounts({
       account_id,

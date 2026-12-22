@@ -23,6 +23,7 @@ import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/le
 import {
   isErasedLegacyAccountSql,
   notErasedRawRecordSql,
+  withLegacyMigrationWriterLock,
 } from "./erase-account";
 
 type ImportTarget =
@@ -527,8 +528,9 @@ function parseDumpRow(line: string): Record<string, any> {
 
 async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
   await ensureAccountsSchema();
-  await pool().query(
-    `
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH input AS (
       SELECT *
         FROM jsonb_to_recordset($1::jsonb) AS x(
@@ -582,8 +584,9 @@ async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
     -- an erased account stays erased when the dump is imported again
     WHERE NOT ${isErasedLegacyAccountSql("legacy_migration_accounts")}
     `,
-    [JSON.stringify(rows)],
-  );
+      [JSON.stringify(rows)],
+    );
+  });
   await requeueSkippedRestoresWithArtifacts(rows);
 }
 
@@ -891,8 +894,9 @@ async function upsertRawRecords(
         (source !== "public_paths" || !row.payload.__skip_public_path),
     );
   if (payload.length === 0) return;
-  await pool().query(
-    `
+  await withLegacyMigrationWriterLock(async (client) => {
+    await client.query(
+      `
     WITH input AS (
       SELECT *
         FROM jsonb_to_recordset($1::jsonb) AS x(
@@ -917,13 +921,18 @@ async function upsertRawRecords(
      WHERE COALESCE(source, '') <> ''
        AND COALESCE(legacy_id, '') <> ''
        -- records of an erased account are not imported again
-       AND ${notErasedRawRecordSql("input.payload")}
+       AND ${notErasedRawRecordSql({
+         source: "input.source",
+         legacyId: "input.legacy_id",
+         payload: "input.payload",
+       })}
     ON CONFLICT (source, legacy_id) DO UPDATE SET
       payload=EXCLUDED.payload,
       updated=NOW()
     `,
-    [JSON.stringify(payload)],
-  );
+      [JSON.stringify(payload)],
+    );
+  });
 }
 
 async function writeBatch(
