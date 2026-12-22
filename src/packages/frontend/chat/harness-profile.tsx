@@ -17,8 +17,14 @@ import {
   parseAcpHarnessProfile,
   parseAcpHarnessRuntime,
 } from "@cocalc/util/ai/runtime";
-import type { AcpHarnessRuntime } from "@cocalc/util/ai/runtime";
-import { getQualifiedHarnessCandidate } from "@cocalc/util/ai/qualified-harnesses";
+import type {
+  AcpHarnessProfile,
+  AcpHarnessRuntime,
+} from "@cocalc/util/ai/runtime";
+import {
+  getQualifiedHarnessCandidate,
+  isQualifiedHarnessRevision,
+} from "@cocalc/util/ai/qualified-harnesses";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { redux, useTypedRedux } from "@cocalc/frontend/app-framework";
 import type { ExternalCredentialInfo } from "@cocalc/conat/hub/api/system";
@@ -90,6 +96,50 @@ export function claudeCredentialTrustWarning(
 }
 
 const CATALOG_TTL_MS = 30 * 60_000;
+
+/** A release's [major, minor, patch], or undefined for anything else. */
+function releaseVersion(
+  revision: string,
+): [number, number, number] | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(revision);
+  return match ? [+match[1], +match[2], +match[3]] : undefined;
+}
+
+/** Whether release `a` is strictly newer than release `b`. */
+function newerRelease(a: string, b: string): boolean {
+  const [x, y] = [releaseVersion(a), releaseVersion(b)];
+  if (!x || !y) return false;
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+
+/**
+ * Whether a model catalog reported for `revision` describes this profile.
+ * A custom profile needs its exact revision. A qualified one runs the host's
+ * own pin, which differs from this client's while a release rolls out: a
+ * catalog the host just reported live describes what it runs, and a stored
+ * one is usable only from a release strictly newer than this client's pin
+ * (a host ahead of this client). A stored catalog from an older pin describes
+ * an older adapter's models, so the picker asks the host live instead.
+ */
+export function catalogRevisionMatches(
+  profile: AcpHarnessProfile,
+  revision: unknown,
+  live: boolean,
+): boolean {
+  if (revision === profile.revision) return true;
+  if (profile.version !== 2 || !isQualifiedHarnessRevision(revision))
+    return false;
+  if (!getQualifiedHarnessCandidate(profile.id)) return false;
+  return live || newerRelease(revision as string, profile.revision);
+}
+
+// How often a mounted picker rediscovers on its own after a changed report
+// left it without a usable catalog (e.g. a turn on an older host): at most
+// this many times in any window of this length, so a long session keeps
+// recovering while a stream of changing reports cannot loop.
+const AUTO_REDISCOVERY_LIMIT = 3;
+const AUTO_REDISCOVERY_WINDOW_MS = 60_000;
 const discoveredCatalogs = new Map<
   string,
   { profile: unknown; controls: unknown; at: number }
@@ -530,12 +580,18 @@ function HarnessRuntimeSummaryContent({
     threadKey,
   );
   let controls: HarnessSessionControls | undefined;
-  for (const candidate of [
-    discovered?.reportedAtLoad === JSON.stringify(reported)
-      ? discovered
-      : undefined,
-    JSON.stringify(reported) !== ignoredReported ? reported : undefined,
-  ]) {
+  for (const [candidate, live] of [
+    [
+      discovered?.reportedAtLoad === JSON.stringify(reported)
+        ? discovered
+        : undefined,
+      true,
+    ],
+    [
+      JSON.stringify(reported) !== ignoredReported ? reported : undefined,
+      false,
+    ],
+  ] as const) {
     try {
       const snapshot = candidate as {
         profile: unknown;
@@ -544,8 +600,11 @@ function HarnessRuntimeSummaryContent({
       if (
         // A catalog from a superseded harness pin describes other models,
         // even though its profile now parses as the current one.
-        (snapshot.profile as { revision?: unknown })?.revision ===
-          profile.revision &&
+        catalogRevisionMatches(
+          profile,
+          (snapshot.profile as { revision?: unknown })?.revision,
+          live,
+        ) &&
         JSON.stringify(parseAcpHarnessProfile(snapshot.profile)) ===
           JSON.stringify(profile)
       ) {
@@ -642,6 +701,48 @@ function HarnessRuntimeSummaryContent({
     };
   }, [claude, projectId, threadKey]);
   const autoDiscover = useEffectEvent(discover);
+  // A changed report (a turn publishes its catalog, also when configuring
+  // failed) invalidates an earlier live discovery. If the new report is not
+  // usable either, e.g. from an older host pin, ask the host again: once per
+  // changed report, a few times a minute, and only while idle. Refresh stays
+  // available beyond that, e.g. after a failure that left the report as it
+  // was.
+  const rediscovered = useRef<{ at: number[]; reported: string }>({
+    at: [],
+    reported: "",
+  });
+  useEffect(() => {
+    const now = JSON.stringify(reported);
+    if (
+      !compact ||
+      !claude ||
+      controls ||
+      !onDiscover ||
+      loading ||
+      !autoDiscovered ||
+      !discovered ||
+      discovered.reportedAtLoad === now ||
+      rediscovered.current.reported === now
+    )
+      return;
+    const time = Date.now();
+    const recent = rediscovered.current.at.filter(
+      (at) => time - at < AUTO_REDISCOVERY_WINDOW_MS,
+    );
+    if (recent.length >= AUTO_REDISCOVERY_LIMIT) return;
+    rediscovered.current = { at: [...recent, time], reported: now };
+    if (catalogKey) discoveredCatalogs.delete(catalogKey);
+    setAutoDiscovered(false);
+  }, [
+    compact,
+    claude,
+    !!controls,
+    !!onDiscover,
+    loading,
+    autoDiscovered,
+    discovered,
+    JSON.stringify(reported),
+  ]);
   useEffect(() => {
     if (
       !compact ||
@@ -753,7 +854,9 @@ function HarnessRuntimeSummaryContent({
             </>
           )}
           <dt>
-            {claude ? "Claude integration version (ACP adapter)" : "Revision"}
+            {claude
+              ? "Claude integration version (ACP adapter, this app's pin)"
+              : "Revision"}
           </dt>
           <dd>{profile.revision}</dd>
           {profile.version === 1 ? (
