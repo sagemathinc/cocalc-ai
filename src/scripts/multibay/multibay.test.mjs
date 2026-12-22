@@ -2907,6 +2907,31 @@ describe("a host monitoring key across bays", () => {
     } finally {
       cluster.signal(ATTACHED, "SIGCONT");
     }
+    // Frozen for this long, the bay's hub was disconnected: wait until it
+    // answers API calls again, which the next scenarios make at once.
+    await eventually(
+      () =>
+        runInBay(
+          cluster,
+          ATTACHED,
+          `const { conat } = require("@cocalc/backend/conat");
+           const callHub = require("@cocalc/conat/hub/call-hub").default;
+           try {
+             await callHub({
+               client: conat(),
+               host_id: ${JSON.stringify(randomUUID())},
+               name: "hosts.getProjectStartMetadata",
+               args: [{ project_id: ${JSON.stringify(randomUUID())} }],
+               timeout: 5_000,
+             });
+           } catch (err) {
+             // (this host and project don't exist: a refusal is an answer)
+             return err?.code != 503 && err?.code != 408;
+           }
+           return true;`,
+        ),
+      { timeoutMs: 60_000, what: "the resumed bay's hub API" },
+    );
     assert.deepEqual(reply, {
       error: "the host inventory is incomplete: a bay didn't answer",
       code: "host_inventory_incomplete",
