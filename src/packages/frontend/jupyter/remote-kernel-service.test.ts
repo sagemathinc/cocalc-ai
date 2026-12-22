@@ -350,9 +350,7 @@ describe("vmAnswersSsh", () => {
       stderr:
         "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.",
     });
-    await expect(checkVmSsh("p", "gpu-test")).resolves.toBe(
-      "host-key-changed",
-    );
+    await expect(checkVmSsh("p", "gpu-test")).resolves.toBe("host-key-changed");
     exec.mockResolvedValueOnce({
       exit_code: 255,
       stdout: "",

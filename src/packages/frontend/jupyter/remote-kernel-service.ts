@@ -471,6 +471,13 @@ export function vmHostKeyChangedMessage(
   return `The SSH host key of ${vm.name} changed, so this project refuses to connect to it (this protects you from connecting to the wrong server). If you know why it changed, remove the old key in a terminal with: ssh-keygen -R ${vm.public_hostname.toLowerCase()}`;
 }
 
+/** Whether the signed-in user owns the VM: only the owner can start, stop or
+ * extend it, though every collaborator can use it from the project. */
+export function ownsKernelVm(vm: Pick<ComputeVm, "owner_account_id">) {
+  const { account_id } = webapp_client;
+  return !account_id || vm.owner_account_id === account_id;
+}
+
 /** The SSH alias the project's managed config gives a VM. */
 export function kernelVmAlias(vm: Pick<ComputeVm, "ssh_alias" | "name">) {
   return vm.ssh_alias || vm.name;

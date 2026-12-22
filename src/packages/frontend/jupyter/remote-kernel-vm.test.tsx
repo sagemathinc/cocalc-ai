@@ -28,6 +28,7 @@ jest.mock("@cocalc/frontend/hosts/navigation", () => ({
 }));
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
+    account_id: "me",
     browser_id: "b",
     conat_client: {
       hub: {
@@ -57,6 +58,7 @@ const vm = (state: string) =>
   ({
     id: "vm-1",
     name: "hs2",
+    owner_account_id: "me",
     ssh_alias: "hs2",
     public_hostname: "vm-0123.example.com",
     state,
@@ -363,7 +365,9 @@ it("a start from the stopped dialog does not then ask about the same run while s
 describe("the run gate", () => {
   function gated(initial: any) {
     (listKernelVms as jest.Mock).mockResolvedValue([initial]);
-    let gate: ((kernel: string) => Promise<boolean>) | undefined;
+    let gate:
+      | ((kernel: string, signal: AbortSignal) => Promise<boolean>)
+      | undefined;
     let explained: ((kernel: string) => Promise<boolean>) | undefined;
     const actions = {
       ...kernelActions(),
@@ -382,7 +386,8 @@ describe("the run gate", () => {
     return {
       actions,
       view,
-      run: (kernel = "reflect-hs2") => gate!(kernel),
+      run: (kernel = "reflect-hs2", signal = new AbortController().signal) =>
+        gate!(kernel, signal),
       explains: (kernel = "reflect-hs2") => explained!(kernel),
     };
   }
@@ -627,6 +632,164 @@ describe("the run gate", () => {
     }
   });
 
+  it("drops a held run and closes the dialog when the kernel is halted or interrupted", async () => {
+    const { run } = gated(vm("stopped"));
+    await screen.findByText("VM stopped");
+    const held = new AbortController();
+    const result = run("reflect-hs2", held.signal);
+    await screen.findByRole("dialog", { name: "hs2 is stopped" });
+    act(() => held.abort());
+    await expect(result).resolves.toBe(false);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "hs2 is stopped" }),
+      ).toBeNull(),
+    );
+    expect(screen.queryByText(/waiting/)).toBeNull();
+  });
+
+  it("drops a held run, saying why, when the VM is deleted or access to it is removed", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions, run } = gated(vm("stopped"));
+      await screen.findByText("VM stopped");
+      const result = run();
+      await screen.findByRole("dialog", { name: "hs2 is stopped" });
+      (listKernelVms as jest.Mock).mockResolvedValue([]);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await expect(result).resolves.toBe(false);
+      expect(actions.set_kernel_error).toHaveBeenCalledWith(
+        expect.stringContaining("no longer available to this project"),
+      );
+      expect(screen.queryByText("VM stopped")).toBeNull();
+      // a later run is not held for a VM that is gone
+      await expect(run()).resolves.toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not reset a kernel that another browser started since the VM came up", async () => {
+    jest.useFakeTimers();
+    try {
+      for (const fresh of [true, false]) {
+        const { actions, run, view } = gated({
+          ...vm("starting"),
+          desired_state: "running",
+        });
+        (actions as any).kernelStartedSince = jest.fn(() => fresh);
+        await screen.findByText(/VM starting/);
+        const result = run();
+        const ready_at = "2026-01-02T03:04:05.000Z";
+        (listKernelVms as jest.Mock).mockResolvedValue([
+          { ...vm("ready"), ready_at },
+        ]);
+        await act(async () => {
+          jest.advanceTimersByTime(6_000);
+        });
+        await expect(result).resolves.toBe(true);
+        expect((actions as any).kernelStartedSince).toHaveBeenCalledWith(
+          Date.parse(ready_at),
+        );
+        expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(
+          fresh ? 0 : 1,
+        );
+        expect(actions.halt).not.toHaveBeenCalled();
+        view.unmount();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps held runs, and asks, when the VM stops again before it answers SSH", async () => {
+    jest.useFakeTimers();
+    try {
+      (checkVmSsh as jest.Mock).mockResolvedValue("unreachable");
+      const { actions, run } = gated({
+        ...vm("starting"),
+        desired_state: "running",
+      });
+      await screen.findByText(/VM starting/);
+      let result: boolean | undefined;
+      void run().then((r) => (result = r));
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await screen.findByText(/connecting/);
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("stopped")]);
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      await screen.findByRole("button", { name: "Start hs2 and run" });
+      expect(result).toBeUndefined();
+      // (a plain halt would drop the queued runs)
+      expect(actions.halt).not.toHaveBeenCalled();
+      expect(actions.resetKernelKeepingRuns).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("neither delays runs nor hides errors of a remote kernel that is not on a VM", async () => {
+    (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
+      { name: "hs2", host: "user@example.com" },
+    ]);
+    const { run, explains } = gated(vm("stopped"));
+    await waitFor(() => expect(listKernelVms).toHaveBeenCalled());
+    await expect(run()).resolves.toBe(true);
+    await expect(explains()).resolves.toBe(false);
+  });
+
+  it("does not hold runs when the VMs can't be listed", async () => {
+    (listKernelVms as jest.Mock).mockRejectedValue(Error("no VMs here"));
+    let gate: any;
+    render(
+      <RemoteKernelVm
+        project_id="p"
+        kernel="reflect-hs2"
+        actions={
+          {
+            ...kernelActions(),
+            setRunGate: (g) => {
+              gate = g;
+              return () => {};
+            },
+          } as any
+        }
+      />,
+    );
+    const started = Date.now();
+    await expect(
+      gate("reflect-hs2", new AbortController().signal),
+    ).resolves.toBe(true);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("does not take another kernel's running VM for this one coming up", async () => {
+    const { actions, view } = gated(vm("stopped"));
+    await screen.findByText("VM stopped");
+    (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
+      { name: "other", host: "other" },
+    ]);
+    (listKernelVms as jest.Mock).mockResolvedValue([
+      { ...vm("ready"), id: "vm-2", name: "other", ssh_alias: "other" },
+    ]);
+    view.rerender(
+      <RemoteKernelVm
+        project_id="p"
+        kernel="reflect-other"
+        actions={actions}
+      />,
+    );
+    await screen.findByText("VM running");
+    expect(actions.resetKernelKeepingRuns).not.toHaveBeenCalled();
+    expect(actions.halt).not.toHaveBeenCalled();
+  });
+
   it("explains a failed run when the VM turns out to have stopped", async () => {
     const { explains } = gated(vm("ready"));
     await screen.findByText(/VM running/);
@@ -653,9 +816,10 @@ it("shows when a running VM stops by itself and keeps it running an hour longer"
     },
   ]);
   render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
-  expect(
-    await screen.findByText("VM running · stops in 8 min"),
-  ).toBeInTheDocument();
+  await screen.findByText("VM running");
+  expect(screen.getByRole("group", { name: /VM hs2/ })).toHaveTextContent(
+    "VM running · stops in 8 min",
+  );
   await user.click(
     screen.getByRole("button", { name: "Keep hs2 running 1 hour longer" }),
   );
@@ -694,4 +858,39 @@ it("does not pop up the stopped-VM dialog for a run state saved before the noteb
   await screen.findByText("VM stopped");
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(screen.queryByRole("dialog", { name: "hs2 is stopped" })).toBeNull();
+});
+
+it("offers a collaborator who doesn't own the VM no controls that would be refused", async () => {
+  (listKernelVms as jest.Mock).mockResolvedValue([
+    { ...vm("stopped"), owner_account_id: "someone-else" },
+  ]);
+  await renderThenRun({
+    project_id: "p",
+    kernel: "reflect-hs2",
+    actions: kernelActions(),
+  });
+  const dialog = await screen.findByRole("dialog", { name: "hs2 is stopped" });
+  expect(dialog).toHaveTextContent("It belongs to another collaborator");
+  expect(screen.queryByRole("button", { name: /^Start/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "OK" })).toBeInTheDocument();
+});
+
+it("says so when the VM could not be stopped", async () => {
+  const user = userEvent.setup();
+  (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+  mockStopVm.mockRejectedValueOnce(Error("the hub is busy"));
+  render(
+    <RemoteKernelVm
+      project_id="p"
+      kernel="reflect-hs2"
+      actions={kernelActions()}
+    />,
+  );
+  await user.click(await screen.findByRole("button", { name: "Stop VM" }));
+  const confirm = await screen.findAllByRole("button", { name: "Stop VM" });
+  await user.click(confirm[confirm.length - 1]);
+  await user.click(
+    await screen.findByRole("button", { name: /Could not stop/ }),
+  );
+  expect(await screen.findByText(/the hub is busy/)).toBeInTheDocument();
 });
