@@ -390,6 +390,8 @@ function allowlistedSql(expr: string, fields: string[]): string {
                            THEN ${expr} ELSE '{}'::jsonb END)
      WHERE key = ANY(ARRAY[${fields.map((f) => `'${f}'`).join(",")}]::text[])
        AND jsonb_typeof(value) IN ('string', 'number', 'boolean')
+       -- never a text value that could be an email address
+       AND NOT (jsonb_typeof(value) = 'string' AND value #>> '{}' LIKE '%@%')
   ), '{}'::jsonb)`;
 }
 
@@ -736,6 +738,25 @@ export async function adminEraseLegacyAccount({
       // could hold personal data, and would be kept in the payment record)
       refusals.push(
         "the account's Stripe customer id has an unrecognized format (not cus_ followed by letters and digits); validate it manually against the source dump and Stripe first",
+      );
+    }
+    // ids the erasure record keeps forever (the account id and the deleted
+    // (source, legacy_id) pairs, earlier ones included) must not carry an
+    // email address; they are neither dropped nor hashed, so refuse
+    const retainedIds = [
+      legacyAccountId,
+      ...previouslyDeleted.flatMap(({ source, legacy_id }) => [
+        source,
+        legacy_id,
+      ]),
+      ...owned.flatMap(({ source, legacy_id }) => [source, legacy_id]),
+    ];
+    const addressIds = retainedIds.filter(
+      (id) => typeof id !== "string" || id.includes("@"),
+    ).length;
+    if (addressIds > 0) {
+      refusals.push(
+        `${addressIds} ids the erasure record would keep look like an email address (they contain @); they need manual correction before erasure`,
       );
     }
     const { owned: ownedProjects = 0, shared: sharedProjects = 0 } =

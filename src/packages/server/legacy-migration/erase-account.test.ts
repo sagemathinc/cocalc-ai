@@ -8,6 +8,7 @@ import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
+import { Client as PgClient } from "pg";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,6 +20,7 @@ import {
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   LEGACY_MIGRATION_WRITER_LOCK,
+  lockLegacyMigrationWriter,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
   withoutErasedLegacyUsersSql,
@@ -27,6 +29,8 @@ import { runLegacyDumpImport } from "./import-dump";
 import { runStripeSubscriptionsCsvImport } from "./import-stripe-subscriptions-csv";
 import {
   adminUnlinkLegacyAccount,
+  ensureVerifiedEmailLinks,
+  financialRowsForAccount,
   ensureVerifiedEmailLinksForAllAccounts,
 } from ".";
 import { resetServerSettingsCache } from "@cocalc/database/settings/server-settings";
@@ -878,6 +882,140 @@ describe("adminEraseLegacyAccount", () => {
     });
   });
 
+  describe("ids the erasure record keeps", () => {
+    it("refuses when an owned record's id or the account id carries an address", async () => {
+      await legacyAccount("a1");
+      await raw("subscriptions", "s-x@example.com", {
+        id: "s-x@example.com",
+        legacy_account_id: "a1",
+      });
+      for (const commit of [false, true]) {
+        const result = await erase("a1", { commit });
+        expect(result.status).toBe("refused");
+        expect(result.refusals.join(" ")).toMatch(
+          /1 ids the erasure record would keep look like an email address/,
+        );
+        // the refusal itself names no address
+        expect(result.refusals.join(" ")).not.toMatch(/x@example/);
+      }
+      expect(await rawIds()).toEqual(["subscriptions:s-x@example.com"]);
+      expect((await accountRow("a1")).email_address).toBe("a1@example.com");
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, metadata, created, updated)
+         VALUES ('b2@example.com', '{}'::jsonb, NOW(), NOW())`,
+      );
+      expect((await erase("b2@example.com", { commit: true })).status).toBe(
+        "refused",
+      );
+    });
+
+    it("refuses a re-sweep when an earlier erasure kept such an id", async () => {
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, metadata, created, updated)
+         VALUES ('a1', $1::jsonb, NOW(), NOW())`,
+        [
+          JSON.stringify({
+            erased: {
+              erased_at: "2026-01-01T00:00:00Z",
+              deleted_raw_records: [
+                { source: "purchases", legacy_id: "p-y@example.com" },
+              ],
+            },
+          }),
+        ],
+      );
+      const result = await erase("a1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(result.refusals.join(" ")).toMatch(/look like an email address/);
+    });
+
+    it("drops allowlisted text values that carry an address", async () => {
+      await legacyAccount("a1");
+      const current = uuid();
+      await getPool().query(
+        `INSERT INTO legacy_migration_account_links
+           (legacy_account_id, account_id, claim_method, metadata, created, updated)
+         VALUES ('a1', $1, 'admin', $2::jsonb, NOW(), NOW())`,
+        [
+          current,
+          JSON.stringify({
+            match_method: "z@example.com",
+            created_by: "admin",
+            email_address: "a1@example.com",
+          }),
+        ],
+      );
+      expect(
+        (await erase("a1", { commit: true, force_linked: true })).status,
+      ).toBe("erased");
+      const { rows } = await getPool().query(
+        `SELECT metadata FROM legacy_migration_account_links
+          WHERE legacy_account_id='a1'`,
+      );
+      expect(rows[0].metadata).toEqual({ created_by: "admin" });
+    });
+  });
+
+  it("links on the caller's locked transaction, so a queued erasure can't hang it", async () => {
+    await legacyAccount("a1");
+    const current = uuid();
+    await getPool().query(
+      `INSERT INTO accounts (account_id, email_address, email_address_verified, created)
+       VALUES ($1, 'a1@example.com', '{"a1@example.com": true}'::jsonb, NOW())`,
+      [current],
+    );
+    // the erasure on its own connection: the test pool has only two, and
+    // the linker also reads through the pool
+    const {
+      rows: [{ db }],
+    } = await getPool().query("SELECT current_database() AS db");
+    const erasure = new PgClient({ database: db });
+    await erasure.connect();
+    await erasure.query("BEGIN");
+    const holder = await getTransactionClient();
+    try {
+      await lockLegacyMigrationWriter(holder);
+      // an erasure queues behind the holder's shared lock
+      const queued = erasure.query("SELECT pg_advisory_xact_lock($1)", [
+        LEGACY_MIGRATION_WRITER_LOCK,
+      ]);
+      for (let i = 0; ; i++) {
+        const { rows } = await holder.query(
+          `SELECT 1 FROM pg_locks
+            WHERE locktype = 'advisory' AND mode = 'ExclusiveLock'
+              AND NOT granted
+              AND pg_blocking_pids(pid) @> ARRAY[pg_backend_pid()]`,
+        );
+        if (rows.length > 0) break;
+        if (i > 400) throw new Error("the erasure never queued");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      // a second shared lock would now wait behind the erasure
+      const linked = await Promise.race([
+        ensureVerifiedEmailLinks(current, holder).then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+      ]);
+      expect(linked).toBe(true);
+      const { rows } = await holder.query(
+        `SELECT 1 FROM legacy_migration_account_links
+          WHERE legacy_account_id='a1' AND account_id=$1`,
+        [current],
+      );
+      expect(rows).toHaveLength(1);
+      await holder.query("COMMIT");
+      await queued;
+      await erasure.query("COMMIT");
+    } finally {
+      holder.release();
+      await erasure.end();
+      await getPool().query("DELETE FROM accounts WHERE account_id=$1", [
+        current,
+      ]);
+    }
+  });
+
   describe("the real importers", () => {
     let dir: string;
     beforeEach(async () => {
@@ -1219,6 +1357,98 @@ describe("adminEraseLegacyAccount", () => {
         "purchases:q-address",
         "purchases:q-live",
       ]);
+    });
+
+    it("refuses erasing a dump-imported record whose id carries an address", async () => {
+      await legacyAccount("a1");
+      await writeNdjson("purchases", [
+        { id: "x@example.com", legacy_account_id: "a1", cost: 1 },
+      ]);
+      await quietly(() =>
+        runLegacyDumpImport(["--dir", dir, "--only", "purchases"]),
+      );
+      expect(await rawIds()).toEqual(["purchases:x@example.com"]);
+      for (const commit of [false, true]) {
+        const result = await erase("a1", { commit });
+        expect(result.status).toBe("refused");
+        expect(result.refusals.join(" ")).toMatch(/look like an email address/);
+      }
+      expect(await rawIds()).toEqual(["purchases:x@example.com"]);
+    });
+
+    it("imports a later record with an erased address and an unknown customer id, in both CSV paths (known gap)", async () => {
+      await legacyAccount("a1");
+      expect((await erase("a1", { commit: true })).status).toBe("erased");
+      const file = await writeStripeCsv([
+        ["c-late", "cus_unknownlate", "a1@example.com"],
+      ]);
+      for (const run of [
+        () => runStripeSubscriptionsCsvImport(["--file", file, "--apply"]),
+        () =>
+          runLegacyDumpImport(["--dir", dir, "--only", "stripe_subscriptions"]),
+      ]) {
+        await getPool().query(`DELETE FROM legacy_migration_raw_records`);
+        const warned = await quietly(run);
+        // imported, and nothing reports it (no form of the address is kept)
+        expect(await rawIds()).toEqual(["stripe_subscriptions:c-late"]);
+        expect(warned).not.toMatch(/c-late/);
+      }
+    });
+
+    it("attribution refuses conflicting customer ids and unsupported addresses, through both CSV paths", async () => {
+      const x = uuid();
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
+         VALUES ('b2', 'b2@gmail.com', 'cus_b2', '{}'::jsonb, NOW(), NOW()),
+                ('c3', 'c3@example.com', 'cus_c3', '{}'::jsonb, NOW(), NOW()),
+                ('d4', 'd4@gmail.com', NULL, '{}'::jsonb, NOW(), NOW())`,
+      );
+      await getPool().query(
+        `INSERT INTO legacy_migration_account_links
+           (legacy_account_id, account_id, claim_method, metadata, created, updated)
+         VALUES ('b2', $1, 'admin', '{}'::jsonb, NOW(), NOW()),
+                ('d4', $1, 'admin', '{}'::jsonb, NOW(), NOW())`,
+        [x],
+      );
+      const rows: [string, string, string, string][] = [
+        // attributed
+        ["s-own", "cus_b2", "b2@gmail.com", ""],
+        ["s-d4", "cus_unknown5", "D.4@gmail.com", ""],
+        // refused
+        ["s-unknown", "cus_unknownlate", "b.2@gmail.com", ""],
+        ["s-other", "cus_c3", "b2@gmail.com", ""],
+        ["s-metadata", "cus_b2", "b2@gmail.com", "c3"],
+        ["s-unsupported", "cus_unknown4", "d4@gmail.com@example.com", ""],
+        ["s-d4-other", "cus_c3", "d4@gmail.com", ""],
+      ];
+      const file = join(dir, "stripe_subscriptions.csv");
+      await writeFile(
+        file,
+        [
+          "id,Customer ID,Customer Email,Plan,Status,Interval,Amount,account_id (metadata)",
+          ...rows.map(
+            ([id, cus, email, metadata]) =>
+              `${id},${cus},${email},standard-monthly,active,month,7,${metadata}`,
+          ),
+        ].join("\n") + "\n",
+      );
+      for (const run of [
+        () => runStripeSubscriptionsCsvImport(["--file", file, "--apply"]),
+        () =>
+          runLegacyDumpImport(["--dir", dir, "--only", "stripe_subscriptions"]),
+      ]) {
+        await getPool().query(`DELETE FROM legacy_migration_raw_records`);
+        await quietly(run);
+        expect(await rawIds()).toHaveLength(rows.length);
+        const counts = Object.fromEntries(
+          (await financialRowsForAccount(x)).map((row) => [
+            row.legacy_account_id,
+            row.active_subscription_count,
+          ]),
+        );
+        expect(counts).toEqual({ b2: 1, d4: 1 });
+      }
     });
   });
 });
