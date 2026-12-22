@@ -364,6 +364,37 @@ describe("ChatStreamWriter", () => {
     },
   );
 
+  it("releases its pool reference once when initialization fails after a successful acquire", async () => {
+    const { EventEmitter } = await import("node:events");
+    const stuck: any = new EventEmitter();
+    stuck.isReady = () => false;
+    (chatServer.acquireChatSyncDB as any).mockResolvedValue(stuck);
+    (chatServer.releaseChatSyncDB as any).mockClear();
+    const writer = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+    });
+    // Wait until initialization listens on the SyncDB, then fail it.
+    for (let i = 0; i < 100 && stuck.listenerCount("error") === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(stuck.listenerCount("error")).toBeGreaterThan(0);
+    stuck.emit("error", new Error("placeholder row write failed"));
+    await writer.waitUntilReady();
+    expect(writer.isClosed()).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(chatServer.releaseChatSyncDB).toHaveBeenCalledTimes(1);
+    expect(chatServer.releaseChatSyncDB).toHaveBeenCalledWith(
+      baseMetadata.project_id,
+      baseMetadata.path,
+    );
+    writer.dispose(true);
+    await writer.waitUntilDisposed();
+    expect(chatServer.releaseChatSyncDB).toHaveBeenCalledTimes(1);
+  });
+
   it("an early dispose before a failed acquire releases no pool reference", async () => {
     let rejectAcquire!: (err: unknown) => void;
     (chatServer.acquireChatSyncDB as any).mockReturnValue(

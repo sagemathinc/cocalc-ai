@@ -2412,6 +2412,7 @@ export class ChatStreamWriter {
   // True once acquireChatSyncDB() gave this writer a pooled SyncDB, and so a
   // pool reference that dispose() must release.
   private pooledSyncdbAcquired = false;
+  private pooledSyncdbReleased = false;
   private initializationFailed = false;
   private metadata: AcpChatContext;
   private readonly chatKey: string;
@@ -3337,6 +3338,22 @@ export class ChatStreamWriter {
     this.threadKeys.clear();
     void this.liveLogBatcher?.close().catch(() => {});
     void this.livePreviewBatcher?.close().catch(() => {});
+    // The acquire may have succeeded and a later step of initialization
+    // failed: the pool reference is then this writer's to release, since
+    // dispose() does nothing for a closed writer.
+    void this.releasePooledSyncdb();
+  }
+
+  // Releases this writer's pool reference, at most once, and only if it has
+  // one.
+  private async releasePooledSyncdb(): Promise<void> {
+    if (!this.pooledSyncdbAcquired || this.pooledSyncdbReleased) return;
+    this.pooledSyncdbReleased = true;
+    try {
+      await releaseChatSyncDB(this.metadata.project_id, this.metadata.path);
+    } catch (err) {
+      logger.warn("failed to release chat syncdb", err);
+    }
   }
 
   isClosed = () => this.closed;
@@ -4453,12 +4470,7 @@ export class ChatStreamWriter {
           // Only a writer that got a pooled SyncDB holds a reference; an
           // early dispose before a failed acquire must not release another
           // caller's.
-          if (this.pooledSyncdbAcquired) {
-            await releaseChatSyncDB(
-              this.metadata.project_id,
-              this.metadata.path,
-            );
-          }
+          await this.releasePooledSyncdb();
         } else {
           await this.syncdb!.close();
         }
