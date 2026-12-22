@@ -3,32 +3,33 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// A funding switch requested while a stop after provision failures is under
-// way waits for that stop's billing: the stop is billed on the old lane from
-// when the provider confirmed it, and only then does the switch close the
-// old lane and open the new one. No purchase is backdated over time another
-// purchase already billed. Real work handler, real worker queue, real
-// purchase ledger (read back) on a real database, with an advancing clock;
+// A funding switch that runs while a stop after provision failures still
+// owes its stopped billing: the switch closes the old lane, and the stop's
+// later billing retry, from the provider-confirmed stop time, opens the new
+// lane. That purchase is never backdated over time the old lane already
+// billed, so no two purchases overlap. Real worker queue (work rows queued,
+// claimed and finished by the real worker), real work handler, real
+// purchase ledger read back, on a real database with an advancing clock;
 // only the provider (and project access) is faked.
 
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { enqueueComputeWork, getComputeVmById } from "./db";
+import { claimComputeWork, enqueueComputeWork, getComputeVmById } from "./db";
 import {
   ensureComputeScheduledStopSchema,
   ensureComputeWorkQueueSchema,
 } from "./schema";
-import type { ComputeVmRow, ComputeWorkRow } from "./types";
+import { requestScheduledVmState } from "./scheduled-stop";
+import type { ComputeVmRow } from "./types";
 import {
-  DeferredComputeWorkError,
-  FUNDING_TRANSITION_DEFER_MS,
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
   startComputeVmWorker,
 } from "./worker";
 import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
 import { stopProviderComputeVm } from "./provider";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 
 // the provider's instance: running until a stop
 let instance: "running" | "stopped" = "running";
@@ -36,7 +37,20 @@ let instance: "running" | "stopped" = "running";
 let creditLaneUnavailable = false;
 // the next purchase call fails
 let nextPurchaseFails = false;
+// the next call closing purchases fails
+let nextCloseFails = false;
 
+// (the queue is driven by the test: the worker's periodic reconciliation
+// would otherwise queue a reconcile at a moment of its own choosing)
+jest.mock("./db", () => ({
+  ...jest.requireActual("./db"),
+  enqueueComputeReconciliation: async () => 0,
+}));
+// the owner's balance is never what stops the VM here
+jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
+  ...jest.requireActual("@cocalc/server/project-host/spend-enforcement"),
+  evaluateDedicatedHostBillingEnforcement: () => ({ action: "none" }),
+}));
 jest.mock("./project-access", () => ({
   ...jest.requireActual("./project-access"),
   listComputeVmProjectAccess: async () => [],
@@ -82,11 +96,19 @@ jest.mock("@cocalc/server/project-host/spend", () => {
         );
       },
     ),
+    closeDedicatedHostPurchaseSessionForAccount: jest.fn(async (opts: any) => {
+      if (nextCloseFails) {
+        nextCloseFails = false;
+        throw new Error("purchases unavailable");
+      }
+      return await actual.closeDedicatedHostPurchaseSessionForAccount(opts);
+    }),
   };
 });
 
 const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
 const HOUR = 3600_000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const snapshot = (hourly: string, billing_state: "running" | "stopped") => ({
   version: 1,
   billing_state,
@@ -122,6 +144,7 @@ beforeEach(async () => {
   instance = "running";
   creditLaneUnavailable = false;
   nextPurchaseFails = false;
+  nextCloseFails = false;
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_resource_events");
   await getPool().query("DELETE FROM compute_vms");
@@ -150,21 +173,24 @@ function fakeClock(at: number) {
 // A prepaid GCP VM being brought up, one failure short of the limit, whose
 // instance runs (never ready: it has no address), billed as running from
 // `openedAt` on the real ledger.
-async function failingVm(openedAt: Date): Promise<ComputeVmRow> {
+async function failingVm(
+  openedAt: Date,
+  fundingMode = "account-prepaid",
+): Promise<ComputeVmRow> {
   const owner = randomUUID();
   await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
     owner,
   ]);
   const { rows } = await getPool().query<ComputeVmRow>(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,provider,region,zone,machine_type,provider_instance_id,desired_pricing_model,effective_pricing_model,instance_generation,state,desired_state,stop_after_minutes,stop_generation,billing_state,metadata)
-     VALUES ($1::uuid,$2,$3,'give-up-funding',$1::uuid::text || '.example',2,'account-prepaid','gcp','us-west1','us-west1-a','e2-small','give-up-instance','on_demand','on_demand',1,'starting','running',NULL,1,'running',$4) RETURNING *`,
+     VALUES ($1::uuid,$2,$3,'give-up-funding',$1::uuid::text || '.example',2,$5,'gcp','us-west1','us-west1-a','e2-small','give-up-instance','on_demand','on_demand',1,'starting','running',NULL,1,$6,$4) RETURNING *`,
     [
       randomUUID(),
       owner,
       getConfiguredBayId(),
       {
         billing: {
-          funding_mode: "account-prepaid",
+          funding_mode: fundingMode,
           stopped_rate: stoppedRate,
           running_rates: { on_demand: runningRate },
         },
@@ -174,9 +200,19 @@ async function failingVm(openedAt: Date): Promise<ComputeVmRow> {
           last_error: "Error: provider exploded",
         },
       },
+      fundingMode,
+      fundingMode === "site-funded" ? "site-funded-running" : "running",
     ],
   );
   const vm = rows[0];
+  if (fundingMode === "site-funded") {
+    // site-funded usage from `openedAt`: no purchase
+    await getPool().query(
+      "UPDATE compute_vms SET billing_updated_at=$2 WHERE id=$1",
+      [vm.id, openedAt],
+    );
+    return vm;
+  }
   await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
@@ -196,15 +232,40 @@ async function failingVm(openedAt: Date): Promise<ComputeVmRow> {
   return vm;
 }
 
-const work = (vm: ComputeVmRow, action: string, payload?: any) =>
-  handleComputeWork({
-    id: randomUUID(),
-    resource_kind: "vm",
+// queues the work, and runs the real worker until it is finished; returns
+// the work's final state and error
+async function runQueued(
+  vm: ComputeVmRow,
+  action: string,
+  payload?: Record<string, any>,
+) {
+  const id = await enqueueComputeWork({
     resource_id: vm.id,
     action,
-    idempotency_key: `${action}-${randomUUID()}`,
+    idempotency_key: `${action}:${randomUUID()}`,
     payload,
-  } as ComputeWorkRow);
+  });
+  expect(id).toBeDefined();
+  const finished = async () =>
+    (
+      await getPool().query(
+        "SELECT state, error FROM compute_resource_work WHERE id=$1 AND state IN ('done','failed')",
+        [id],
+      )
+    ).rows[0];
+  const stop = startComputeVmWorker({ interval_ms: 50, concurrency: 1 });
+  let row: { state: string; error: string | null } | undefined;
+  try {
+    for (let i = 0; i < 200 && !(row = await finished()); i += 1) {
+      await sleep(50);
+    }
+  } finally {
+    stop();
+    await sleep(300);
+  }
+  expect(row).toBeDefined();
+  return row!;
+}
 
 async function ledger(vm: ComputeVmRow) {
   const { rows } = await getPool().query(
@@ -241,15 +302,14 @@ async function requestFundingSwitch(vm: ComputeVmRow, mode: string) {
 }
 
 postgresIt(
-  "a funding switch waits for the give-up's billing, then takes effect",
+  "a give-up's billing retried after a funding switch is not backdated over the old lane",
   async () => {
     const base = Date.now() - 6 * HOUR;
-    const [opened, stopConfirmed, switchAt, recoveredAt, retriedAt] = [
+    const [opened, stopConfirmed, switchAt, recoveredAt] = [
       base,
       base + HOUR,
       base + 2 * HOUR,
       base + 3 * HOUR,
-      base + 4 * HOUR,
     ];
     fakeClock(opened);
     const vm = await failingVm(new Date(opened));
@@ -258,109 +318,84 @@ postgresIt(
     // and the stopped billing call fails
     jest.setSystemTime(stopConfirmed);
     nextPurchaseFails = true;
-    await expect(work(vm, "reconcile")).rejects.toThrow(
-      "purchases unavailable",
-    );
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("purchases unavailable"),
+    });
     expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
-    const marked = (await getComputeVmById(vm.id))!;
-    expect(marked.metadata?.provision_failures).toMatchObject({
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
+    ).toMatchObject({
       stop_requested: true,
       stopped_at: new Date(stopConfirmed).toISOString(),
     });
 
-    // an hour later the owner switches to postpaid (the postpaid lane would
-    // fail too): the switch closes nothing and stays pending
+    // an hour later the owner switches to postpaid: the switch closes the
+    // prepaid lane now, and its own stopped billing on postpaid fails
     jest.setSystemTime(switchAt);
     await requestFundingSwitch(vm, "account-postpaid");
     creditLaneUnavailable = true;
-    await expect(
-      work(marked, "funding_transition", { funding_mode: "account-postpaid" }),
-    ).rejects.toBeInstanceOf(DeferredComputeWorkError);
-    creditLaneUnavailable = false;
-    expect(await ledger(vm)).toEqual([
-      { state: "running", lane: "prepaid", from: opened, to: null },
-    ]);
-    expect((await getComputeVmById(vm.id))!).toMatchObject({
-      funding_mode: "account-prepaid",
-      billing_state: "transitioning",
-      metadata: expect.objectContaining({
-        billing: expect.objectContaining({
-          pending_funding_mode: "account-postpaid",
-        }),
+    expect(
+      await runQueued(vm, "funding_transition", {
+        funding_mode: "account-postpaid",
       }),
-    });
+    ).toMatchObject({ state: "failed" });
+    creditLaneUnavailable = false;
+    expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
+      "account-postpaid",
+    );
+    expect(await ledger(vm)).toEqual([
+      { state: "running", lane: "prepaid", from: opened, to: switchAt },
+    ]);
 
-    // reconcile finishes the give-up: billed as stopped, on the old lane,
-    // from when the provider confirmed the stop
+    // reconcile finishes the give-up, billing from the recorded stop time
+    // on the new lane: it starts where the prepaid lane's billing ended
     jest.setSystemTime(recoveredAt);
-    await work((await getComputeVmById(vm.id))!, "reconcile");
-    const stopped = (await getComputeVmById(vm.id))!;
-    expect(stopped.metadata?.provision_failures).toBeUndefined();
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
+    const after = (await getComputeVmById(vm.id))!;
+    expect(after.metadata?.provision_failures).toBeUndefined();
+    expect(after).toMatchObject({ state: "stopped", billing_state: "stopped" });
+    // prepaid stays billed as running from the stop to the switch
+    // (stopConfirmed..switchAt), as on main; postpaid starts at the switch,
+    // not at the stop time the retry asked for
+    const rows = await ledger(vm);
+    expect(rows).toEqual([
+      { state: "running", lane: "prepaid", from: opened, to: switchAt },
+      { state: "stopped", lane: "credit", from: switchAt, to: null },
+    ]);
+    expectNoOverlap(rows);
+    // the moved start was reported
+    expect(
+      jest
+        .mocked(adminAlert)
+        .mock.calls.map(([opts]: any) => opts.subject)
+        .filter((subject: string) => subject.includes(vm.id)),
+    ).toEqual([`Dedicated host purchase start moved: ${vm.id}`]);
+  },
+  60_000,
+);
+
+postgresIt(
+  "(as on main) a switch run after an owner's start, before the provider start, bills by the desired state",
+  async () => {
+    const base = Date.now() - 6 * HOUR;
+    const [opened, stopConfirmed, startedAt] = [
+      base,
+      base + HOUR,
+      base + 2 * HOUR,
+    ];
+    fakeClock(opened);
+    const vm = await failingVm(new Date(opened));
+    // a give-up, settled: prepaid stopped from the confirmed stop
+    jest.setSystemTime(stopConfirmed);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
     expect(await ledger(vm)).toEqual([
       { state: "running", lane: "prepaid", from: opened, to: stopConfirmed },
       { state: "stopped", lane: "prepaid", from: stopConfirmed, to: null },
     ]);
-
-    // the deferred switch then takes effect, from when it runs
-    jest.setSystemTime(retriedAt);
-    await work(stopped, "funding_transition", {
-      funding_mode: "account-postpaid",
-      deferred: true,
-    });
-    const switched = (await getComputeVmById(vm.id))!;
-    expect(switched).toMatchObject({
-      funding_mode: "account-postpaid",
-      billing_state: "stopped",
-    });
-    expect(switched.metadata?.billing?.pending_funding_mode).toBeNull();
-    const rows = await ledger(vm);
-    expect(rows).toEqual([
-      { state: "running", lane: "prepaid", from: opened, to: stopConfirmed },
-      { state: "stopped", lane: "prepaid", from: stopConfirmed, to: retriedAt },
-      { state: "stopped", lane: "credit", from: retriedAt, to: null },
-    ]);
-    expectNoOverlap(rows);
-  },
-  30_000,
-);
-
-postgresIt(
-  "a deferred switch is dropped when the VM is being deleted, or the switch changed",
-  async () => {
-    const vm = await failingVm(new Date(Date.now() - HOUR));
-    const before = await ledger(vm);
-    // no longer pending (made or replaced meanwhile)
-    await work(vm, "funding_transition", {
-      funding_mode: "account-postpaid",
-      deferred: true,
-    });
-    // being deleted
-    await requestFundingSwitch(vm, "account-postpaid");
-    await getPool().query(
-      "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
-      [vm.id],
-    );
-    await work(vm, "funding_transition", {
-      funding_mode: "account-postpaid",
-      deferred: true,
-    });
-    expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
-      "account-prepaid",
-    );
-    expect(await ledger(vm)).toEqual(before);
-  },
-);
-
-postgresIt(
-  "the worker queues a deferred switch again, without touching the VM's state",
-  async () => {
-    const vm = await failingVm(new Date(Date.now() - HOUR));
-    await getPool().query(
-      `UPDATE compute_vms SET desired_state='stopped', state='stopped',
-         metadata=jsonb_set(metadata,'{provision_failures,stop_requested}','true'::jsonb)
-       WHERE id=$1`,
-      [vm.id],
-    );
+    // the owner switches to postpaid, then starts the VM before the switch
+    // has run: the switch is first in the queue
+    jest.setSystemTime(startedAt);
     await requestFundingSwitch(vm, "account-postpaid");
     await enqueueComputeWork({
       resource_id: vm.id,
@@ -368,43 +403,107 @@ postgresIt(
       idempotency_key: `funding:${vm.id}`,
       payload: { funding_mode: "account-postpaid" },
     });
-    const queuedAt = Date.now();
-    const deferredRows = async () =>
-      (
-        await getPool().query(
-          `SELECT state, error, payload, not_before FROM compute_resource_work
-            WHERE resource_id=$1 AND action='funding_transition' ORDER BY queue_order`,
-          [vm.id],
-        )
-      ).rows;
-    const stop = startComputeVmWorker({ interval_ms: 100, concurrency: 1 });
-    try {
-      for (let i = 0; i < 100; i += 1) {
-        if ((await deferredRows()).length >= 2) break;
-        await new Promise((r) => setTimeout(r, 100));
-      }
-    } finally {
-      stop();
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    const rows = await deferredRows();
-    expect(rows).toHaveLength(2);
-    expect(rows[0].state).toBe("failed");
-    expect(rows[0].error).toContain("waits for the stop");
-    expect(rows[1]).toMatchObject({
-      state: "queued",
-      payload: { funding_mode: "account-postpaid", deferred: true },
+    await requestScheduledVmState({
+      vm: (await getComputeVmById(vm.id))!,
+      desired_state: "running",
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
     });
-    expect(new Date(rows[1].not_before).valueOf()).toBeGreaterThanOrEqual(
-      queuedAt + FUNDING_TRANSITION_DEFER_MS - 1000,
-    );
-    // the VM's own state is not the failure's ("failed", "recovering")
-    const after = (await getComputeVmById(vm.id))!;
-    expect(after.funding_mode).toBe("account-prepaid");
-    expect(after.metadata?.billing?.pending_funding_mode).toBe(
-      "account-postpaid",
-    );
-    expect(["stopped", "stopping"]).toContain(after.state);
+    // (other resources' work, e.g. leftover volumes, may be claimed too)
+    const claimed = (
+      await claimComputeWork({ worker_id: "test", limit: 100 })
+    ).filter((row) => row.resource_id === vm.id);
+    expect(claimed.map((row) => row.action)).toEqual(["funding_transition"]);
+    await handleComputeWork(claimed[0]);
+    // the switch follows the desired state (running), as main's does: the
+    // postpaid lane is billed as running from the switch, before any
+    // provider start; nothing overlaps
+    const rows = await ledger(vm);
+    expect(rows).toEqual([
+      { state: "running", lane: "prepaid", from: opened, to: stopConfirmed },
+      { state: "stopped", lane: "prepaid", from: stopConfirmed, to: startedAt },
+      { state: "running", lane: "credit", from: startedAt, to: null },
+    ]);
+    expectNoOverlap(rows);
   },
-  30_000,
+  60_000,
+);
+
+async function siteUsage(vm: ComputeVmRow) {
+  const { rows } = await getPool().query(
+    `SELECT usage_kind, started_at, ended_at FROM compute_site_funded_usage
+      WHERE resource_id=$1 ORDER BY started_at`,
+    [vm.id],
+  );
+  return rows.map((row) => ({
+    kind: row.usage_kind,
+    from: new Date(row.started_at).valueOf(),
+    to: new Date(row.ended_at).valueOf(),
+  }));
+}
+
+postgresIt(
+  "a give-up's billing retried after a switch from site funding bills the customer only from the switch",
+  async () => {
+    // (minutes apart: the worker's site-funded metering, every 5 minutes,
+    // stays out of the way)
+    const MINUTE = 60_000;
+    const base = Date.now() - HOUR;
+    const [opened, stopConfirmed, switchAt, recoveredAt] = [
+      base,
+      base + MINUTE,
+      base + 2 * MINUTE,
+      base + 3 * MINUTE,
+    ];
+    fakeClock(opened);
+    const vm = await failingVm(new Date(opened), "site-funded");
+
+    // given up; the provider stops it; its site-funded billing fails
+    jest.setSystemTime(stopConfirmed);
+    nextCloseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("purchases unavailable"),
+    });
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
+    ).toMatchObject({
+      stop_requested: true,
+      stopped_at: new Date(stopConfirmed).toISOString(),
+    });
+
+    // the switch to the owner's prepaid funding: site usage is recorded
+    // through the switch; the customer's stopped purchase fails
+    jest.setSystemTime(switchAt);
+    await requestFundingSwitch(vm, "account-prepaid");
+    nextPurchaseFails = true;
+    expect(
+      await runQueued(vm, "funding_transition", {
+        funding_mode: "account-prepaid",
+      }),
+    ).toMatchObject({ state: "failed" });
+    const switched = (await getComputeVmById(vm.id))!;
+    expect(switched.funding_mode).toBe("account-prepaid");
+    expect(switched.metadata?.billing?.funding_mode_since).toEqual({
+      funding_mode: "account-prepaid",
+      at: new Date(switchAt).toISOString(),
+    });
+    // (one interval, whose kind follows main's site-funded rules)
+    expect(await siteUsage(vm)).toEqual([
+      { kind: expect.any(String), from: opened, to: switchAt },
+    ]);
+    expect(await ledger(vm)).toEqual([]);
+
+    // the give-up's retry, from the stop time: the customer is billed (a
+    // nonzero stopped rate) only from the switch, never for site time
+    jest.setSystemTime(recoveredAt);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
+    ).toBeUndefined();
+    expect(await ledger(vm)).toEqual([
+      { state: "stopped", lane: "prepaid", from: switchAt, to: null },
+    ]);
+  },
+  60_000,
 );

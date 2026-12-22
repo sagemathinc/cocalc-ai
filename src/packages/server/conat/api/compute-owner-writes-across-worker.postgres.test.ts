@@ -25,7 +25,6 @@ import type {
   ComputeWorkRow,
 } from "@cocalc/server/compute/types";
 import {
-  DeferredComputeWorkError,
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
 } from "@cocalc/server/compute/worker";
@@ -283,21 +282,56 @@ postgresIt(
     expect(marked.metadata?.billing?.pending_funding_mode).toBe(
       "account-postpaid",
     );
-    // so the switch waits, and the next reconcile finishes the give-up
-    await expect(
-      handleComputeWork({
-        id: randomUUID(),
-        resource_kind: "vm",
-        resource_id: vm.id,
-        action: "funding_transition",
-        idempotency_key: randomUUID(),
-        payload: { funding_mode: "account-postpaid" },
-      } as ComputeWorkRow),
-    ).rejects.toBeInstanceOf(DeferredComputeWorkError);
+    // so the next reconcile finishes the give-up
     await work(marked, "reconcile");
     const after = (await getComputeVmById(vm.id))!;
     expect(after).toMatchObject({ state: "stopped", billing_state: "stopped" });
     expect(after.metadata?.provision_failures).toBeUndefined();
+  },
+  30_000,
+);
+
+postgresIt(
+  "a switch whose work failed is retried by requesting the same mode again",
+  async () => {
+    // an accepted switch to postpaid, whose work failed for good
+    const vm = await insertVm({
+      state: "stopped",
+      desired_state: "stopped",
+      metadata: {
+        billing: {
+          funding_mode: "account-prepaid",
+          stopped_rate: rate,
+          running_rates: { on_demand: rate },
+          pending_funding_mode: "account-postpaid",
+        },
+      },
+    });
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+       VALUES ($1,'vm',$2,'funding_transition',$3,$4,'failed',1,NOW(),NOW())`,
+      [randomUUID(), vm.id, randomUUID(), { funding_mode: "account-postpaid" }],
+    );
+    const queued = async () =>
+      (
+        await getPool().query(
+          "SELECT payload FROM compute_resource_work WHERE resource_id=$1 AND action='funding_transition' AND state='queued'",
+          [vm.id],
+        )
+      ).rows.map((row) => row.payload);
+    // a different mode waits for the pending one
+    await expect(
+      setVmFundingMode({
+        account_id: vm.owner_account_id,
+        id_or_name: vm.id,
+        funding_mode: "account-prepaid",
+        idempotency_key: randomUUID(),
+      }),
+    ).rejects.toThrow("already pending");
+    expect(await queued()).toEqual([]);
+    // the same mode queues the switch again
+    await switchToPostpaid(vm);
+    expect(await queued()).toEqual([{ funding_mode: "account-postpaid" }]);
   },
   30_000,
 );
