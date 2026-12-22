@@ -1335,7 +1335,9 @@ describe("adminEraseLegacyAccount", () => {
         for (const commit of [false, true]) {
           const result = await erase(id, { commit });
           expect(result.status).toBe("refused");
-          expect(result.refusals.join(" ")).toMatch(/customer id is malformed/);
+          expect(result.refusals.join(" ")).toMatch(
+            /customer id has an unrecognized format/,
+          );
         }
         expect((await accountRow(id)).stripe_customer_id).toBe(customer);
       }
@@ -1387,7 +1389,8 @@ describe("adminEraseLegacyAccount", () => {
       await writeNdjson("purchases", [
         { id: 17, legacy_account_id: "ok", cost: 1 },
         { id: "17", legacy_account_id: "other", cost: 1 },
-        { id: 17, legacy_account_id: "ok", cost: 1 },
+        // the same content, keys in another order
+        { cost: 1, legacy_account_id: "ok", id: 17 },
         { subscription_id: ["17"], legacy_account_id: "other" },
         { invoice_id: { id: "in_1" }, legacy_account_id: "other" },
         { id: 1.5, legacy_account_id: "ok" },
@@ -1410,6 +1413,75 @@ describe("adminEraseLegacyAccount", () => {
            FROM legacy_migration_raw_records ORDER BY 1`,
       );
       expect(rows).toEqual([{ legacy_id: "17", owner: "ok" }]);
+    });
+
+    it("trusts a live account's customer id only if its stored form is well-formed", async () => {
+      await legacyAccount("a1");
+      await legacyAccount("b2");
+      // what an older import stored for the number 123
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, stripe_customer_id, metadata, created, updated)
+         VALUES ('n3', '123', '{}'::jsonb, NOW(), NOW())`,
+      );
+      expect((await erase("a1", { commit: true })).status).toBe("erased");
+      const file = await writeStripeCsv([
+        ["c-coerced", "123", "a1@example.com"],
+        ["c-unknown", "cus_unknown", "a1@example.com"],
+        ["c-live", "cus_b2", "a1@example.com"],
+      ]);
+      await writeNdjson("purchases", [
+        {
+          id: "q-coerced",
+          customer_email: "a1@example.com",
+          stripe_customer_id: "123",
+        },
+        {
+          id: "q-live",
+          customer_email: "a1@example.com",
+          account_id_metadata: "b2",
+        },
+      ]);
+      for (const run of [
+        () => runStripeSubscriptionsCsvImport(["--file", file, "--apply"]),
+        () =>
+          runLegacyDumpImport([
+            "--dir",
+            dir,
+            "--only",
+            "stripe_subscriptions,purchases",
+          ]),
+      ]) {
+        await getPool().query(`DELETE FROM legacy_migration_raw_records`);
+        const log = jest.spyOn(console, "log").mockImplementation(() => {});
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          await run();
+          const logged = log.mock.calls.map((c) => `${c[0]}`).join("\n");
+          const warned = warn.mock.calls.map((c) => `${c[0]}`).join("\n");
+          expect(logged).toMatch(
+            /stripe_subscriptions: processed 3 raw record\(s\): wrote 1, held back 2/i,
+          );
+          expect(warned).toMatch(
+            /held back 2 records that need review.*stripe_subscriptions:c-coerced, stripe_subscriptions:c-unknown/,
+          );
+          expect(warned).toMatch(
+            /wrote 1 records that need review.*stripe_subscriptions:c-live/,
+          );
+        } finally {
+          log.mockRestore();
+          warn.mockRestore();
+        }
+        const ids = await rawIds();
+        expect(ids).toContain("stripe_subscriptions:c-live");
+        expect(ids).not.toContain("stripe_subscriptions:c-coerced");
+        expect(ids).not.toContain("stripe_subscriptions:c-unknown");
+      }
+      // the dump run also took the purchases
+      expect(await rawIds()).toEqual([
+        "purchases:q-live",
+        "stripe_subscriptions:c-live",
+      ]);
     });
   });
 });

@@ -233,6 +233,7 @@ function emailKeyMatchSql({
 
 // A well-formed Stripe customer id.
 const STRIPE_CUSTOMER_ID = /^cus_[A-Za-z0-9]+$/;
+const STRIPE_CUSTOMER_ID_SQL = "^cus_[A-Za-z0-9]+$";
 
 // SQL: a payload field's text only when it is a JSON string (->> would also
 // turn the number 7 into "7", or an object into its JSON text).
@@ -249,7 +250,10 @@ function liveAttributionSql(payload: string): string {
     SELECT 1 FROM legacy_migration_accounts live
      WHERE NOT ${isErasedLegacyAccountSql("live")}
        AND (live.legacy_account_id = ${jsonStringSql(payload, "account_id_metadata")}
-            OR live.stripe_customer_id = ${jsonStringSql(payload, "stripe_customer_id")})
+            -- the live account's stored id must be well-formed too: an
+            -- older import stored the number 123 as "123"
+            OR (live.stripe_customer_id COLLATE "C" ~ '${STRIPE_CUSTOMER_ID_SQL}'
+                AND live.stripe_customer_id = ${jsonStringSql(payload, "stripe_customer_id")}))
   )`;
 }
 
@@ -297,12 +301,31 @@ export async function legacyErasureImportConflicts(
   client: PoolClient,
   input: unknown[],
 ): Promise<string[]> {
-  const { rows } = await client.query<{ id: string }>(
+  const { admitted, held } = await classifyLegacyErasureImportConflicts(
+    client,
+    input,
+  );
+  return [...admitted, ...held].sort();
+}
+
+// The same, split into the records the import writes anyway (a live account
+// is named) and those it holds back.
+async function classifyLegacyErasureImportConflicts(
+  client: PoolClient,
+  input: unknown[],
+): Promise<{ admitted: string[]; held: string[] }> {
+  const { rows } = await client.query<{ id: string; admitted: boolean }>(
     `WITH input AS (
        SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
          source TEXT, legacy_id TEXT, payload JSONB, email_keys TEXT[])
      )
-     SELECT input.source || ':' || input.legacy_id AS id
+     SELECT input.source || ':' || input.legacy_id AS id,
+            ${notErasedRawRecordSql({
+              source: "input.source",
+              legacyId: "input.legacy_id",
+              payload: "input.payload",
+              emailKeys: "input.email_keys",
+            })} AS admitted
        FROM input
       -- any record carrying an erased address (quarantined, or imported
       -- because a live account is named)
@@ -331,14 +354,112 @@ export async function legacyErasureImportConflicts(
       ORDER BY 1`,
     [JSON.stringify(input)],
   );
-  const ids = rows.map(({ id }) => id);
-  if (ids.length > 0) {
+  const admitted = rows.filter((r) => r.admitted).map(({ id }) => id);
+  const held = rows.filter((r) => !r.admitted).map(({ id }) => id);
+  if (rows.length > 0) {
     logger.warn(
       "import records that need review: they carry an erased address, or name an erased and a live account",
-      { ids },
+      { admitted, held },
     );
   }
-  return ids;
+  return { admitted, held };
+}
+
+export interface LegacyRawImportReport {
+  // records given to the import
+  processed: number;
+  // records inserted or updated
+  written: number;
+  // held back: an address erasure can't compare, while an account is erased
+  unsupported: string[];
+  // need review: written anyway (a live account is named), or held back
+  admittedForReview: string[];
+  heldForReview: string[];
+}
+
+// Write raw dump records (both importers): under the caller's writer lock,
+// key their addresses, hold back what erasure couldn't compare or what
+// belongs to an erased account, and report what was actually written.
+export async function writeLegacyRawRecords(
+  client: PoolClient,
+  rows: { source: string; legacy_id: string; payload: any }[],
+): Promise<LegacyRawImportReport> {
+  // keyed email addresses, checked against erased accounts (never stored);
+  // keyed under the lock, so the keyring check sees every tombstone an
+  // erasure could have written
+  const emailKeys = createLegacyErasureEmailKeyer(client);
+  const input = await Promise.all(
+    rows.map(async (row) => ({
+      ...row,
+      email_keys: await emailKeys(row.payload?.customer_email),
+    })),
+  );
+  const { kept, skipped } = await withoutUnsupportedEmails(client, input);
+  const { admitted, held } = await classifyLegacyErasureImportConflicts(
+    client,
+    kept,
+  );
+  const { rowCount } = await client.query(
+    `
+    WITH input AS (
+      SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
+        source TEXT, legacy_id TEXT, payload JSONB, email_keys TEXT[])
+    )
+    INSERT INTO legacy_migration_raw_records (
+      source, legacy_id, payload, created, updated
+    )
+    SELECT source, legacy_id, COALESCE(payload, '{}'::jsonb), NOW(), NOW()
+      FROM input
+     WHERE COALESCE(source, '') <> ''
+       AND COALESCE(legacy_id, '') <> ''
+       -- records of an erased account are not imported again
+       AND ${notErasedRawRecordSql({
+         source: "input.source",
+         legacyId: "input.legacy_id",
+         payload: "input.payload",
+         emailKeys: "input.email_keys",
+       })}
+    -- a re-run replaces a record under the same key (owner included)
+    ON CONFLICT (source, legacy_id) DO UPDATE SET
+      payload=EXCLUDED.payload,
+      updated=NOW()
+    `,
+    [JSON.stringify(kept)],
+  );
+  return {
+    processed: rows.length,
+    written: rowCount ?? 0,
+    unsupported: skipped,
+    admittedForReview: admitted,
+    heldForReview: held,
+  };
+}
+
+// The importers' report lines (warnings first).
+export function describeLegacyRawImport(report: LegacyRawImportReport): {
+  warnings: string[];
+  summary: string;
+} {
+  const warnings: string[] = [];
+  if (report.unsupported.length > 0) {
+    warnings.push(
+      `held back ${report.unsupported.length} records whose email address can't be compared with erased legacy accounts (not printable ASCII with one @); review: ${report.unsupported.join(", ")}`,
+    );
+  }
+  if (report.heldForReview.length > 0) {
+    warnings.push(
+      `held back ${report.heldForReview.length} records that need review (they carry an erased legacy address, or name an erased and a live account): ${report.heldForReview.join(", ")}`,
+    );
+  }
+  if (report.admittedForReview.length > 0) {
+    warnings.push(
+      `wrote ${report.admittedForReview.length} records that need review (they carry an erased legacy address, but name a live account): ${report.admittedForReview.join(", ")}`,
+    );
+  }
+  return {
+    warnings,
+    summary: `processed ${report.processed} raw record(s): wrote ${report.written}, held back ${report.processed - report.written}`,
+  };
 }
 
 function requiredText(value: unknown, name: string): string {
@@ -899,7 +1020,7 @@ export async function adminEraseLegacyAccount({
       // e.g. coerced by an older import from a number or an object (which
       // could hold personal data, and would be kept in the payment record)
       refusals.push(
-        "the account's Stripe customer id is malformed (not cus_ followed by letters and digits); validate it against the source dump first",
+        "the account's Stripe customer id has an unrecognized format (not cus_ followed by letters and digits); validate it manually against the source dump and Stripe first",
       );
     }
     const { owned: ownedProjects = 0, shared: sharedProjects = 0 } =

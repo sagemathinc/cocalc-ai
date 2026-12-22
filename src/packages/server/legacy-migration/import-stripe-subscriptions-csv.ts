@@ -7,12 +7,11 @@ import { readFile } from "fs/promises";
 
 import getPool from "@cocalc/database/pool";
 import {
-  createLegacyErasureEmailKeyer,
+  describeLegacyRawImport,
   importedEmail,
-  legacyErasureImportConflicts,
-  withoutUnsupportedEmails,
-  notErasedRawRecordSql,
+  type LegacyRawImportReport,
   withLegacyMigrationWriterLock,
+  writeLegacyRawRecords,
 } from "./erase-account";
 
 const SOURCE = "stripe_subscriptions";
@@ -190,65 +189,21 @@ async function ensureRawRecordsSchema(): Promise<void> {
   `);
 }
 
-async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
+async function upsertRows(
+  rows: StripeSubscriptionCsvRow[],
+): Promise<LegacyRawImportReport> {
   await ensureRawRecordsSchema();
-  await withLegacyMigrationWriterLock(async (client) => {
-    // keyed email addresses, checked against erased accounts (never
-    // stored); keyed under the lock, so the keyring check sees every
-    // tombstone an erasure could have written
-    const emailKeys = createLegacyErasureEmailKeyer(client);
-    const input = await Promise.all(
-      rows.map(async (row) => ({
-        source: SOURCE,
-        legacy_id: row.subscription_id,
-        payload: row,
-        email_keys: await emailKeys(row.customer_email),
-      })),
-    );
-    const { kept, skipped } = await withoutUnsupportedEmails(client, input);
-    if (skipped.length > 0) {
-      console.warn(
-        `skipped ${skipped.length} records whose email address can't be compared with erased legacy accounts (not printable ASCII with one @); review: ${skipped.join(", ")}`,
-      );
-    }
-    const conflicts = await legacyErasureImportConflicts(client, kept);
-    if (conflicts.length > 0) {
-      console.warn(
-        `${conflicts.length} records need review (they carry an erased legacy address, or name an erased and a live account): ${conflicts.join(", ")}`,
-      );
-    }
-    await client.query(
-      `
-    WITH input AS (
-      SELECT *
-        FROM jsonb_to_recordset($1::jsonb) AS x(
-          source TEXT,
-          legacy_id TEXT,
-          payload JSONB,
-          email_keys TEXT[]
-        )
-    )
-    INSERT INTO legacy_migration_raw_records (
-      source, legacy_id, payload, created, updated
-    )
-    SELECT source, legacy_id, payload, NOW(), NOW()
-      FROM input
-     WHERE COALESCE(source, '') <> ''
-       AND COALESCE(legacy_id, '') <> ''
-       -- records of an erased account are not imported again
-       AND ${notErasedRawRecordSql({
-         source: "input.source",
-         legacyId: "input.legacy_id",
-         payload: "input.payload",
-         emailKeys: "input.email_keys",
-       })}
-    ON CONFLICT (source, legacy_id) DO UPDATE SET
-      payload=EXCLUDED.payload,
-      updated=NOW()
-    `,
-      [JSON.stringify(kept)],
-    );
-  });
+  return await withLegacyMigrationWriterLock(
+    async (client) =>
+      await writeLegacyRawRecords(
+        client,
+        rows.map((row) => ({
+          source: SOURCE,
+          legacy_id: row.subscription_id,
+          payload: row,
+        })),
+      ),
+  );
 }
 
 function summarize(rows: StripeSubscriptionCsvRow[]): void {
@@ -278,8 +233,11 @@ export async function runStripeSubscriptionsCsvImport(
   console.log(`${options.apply ? "apply" : "dry-run"} ${options.file}`);
   summarize(rows);
   if (options.apply) {
-    await upsertRows(rows);
-    console.log(`imported ${rows.length} Stripe subscription row(s)`);
+    const { warnings, summary } = describeLegacyRawImport(
+      await upsertRows(rows),
+    );
+    for (const warning of warnings) console.warn(warning);
+    console.log(`${SOURCE}: ${summary}`);
   }
 }
 

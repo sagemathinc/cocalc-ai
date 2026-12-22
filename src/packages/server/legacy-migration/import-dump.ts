@@ -24,12 +24,10 @@ import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/le
 import {
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
-  createLegacyErasureEmailKeyer,
+  describeLegacyRawImport,
   importedEmail,
-  legacyErasureImportConflicts,
-  withoutUnsupportedEmails,
-  notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
+  writeLegacyRawRecords,
   withoutErasedLegacyUsersSql,
 } from "./erase-account";
 
@@ -913,69 +911,16 @@ async function upsertRawRecords(
         (source !== "public_paths" || !row.payload.__skip_public_path),
     );
   if (payload.length === 0) return;
-  await withLegacyMigrationWriterLock(async (client) => {
-    // keyed email addresses, checked against erased accounts (never
-    // stored); keyed under the lock, so the keyring check sees every
-    // tombstone an erasure could have written
-    const emailKeys = createLegacyErasureEmailKeyer(client);
-    const input = await Promise.all(
-      payload.map(async (row) => ({
-        ...row,
-        email_keys: await emailKeys(row.payload?.customer_email),
-      })),
-    );
-    const { kept, skipped } = await withoutUnsupportedEmails(client, input);
-    if (skipped.length > 0) {
-      console.warn(
-        `skipped ${skipped.length} records whose email address can't be compared with erased legacy accounts (not printable ASCII with one @); review: ${skipped.join(", ")}`,
-      );
-    }
-    const conflicts = await legacyErasureImportConflicts(client, kept);
-    if (conflicts.length > 0) {
-      console.warn(
-        `${conflicts.length} records need review (they carry an erased legacy address, or name an erased and a live account): ${conflicts.join(", ")}`,
-      );
-    }
-    await client.query(
-      `
-    WITH input AS (
-      SELECT *
-        FROM jsonb_to_recordset($1::jsonb) AS x(
-          source TEXT,
-          legacy_id TEXT,
-          payload JSONB,
-          email_keys TEXT[]
-        )
-    )
-    INSERT INTO legacy_migration_raw_records (
-      source,
-      legacy_id,
-      payload,
-      created,
-      updated
-    )
-    SELECT source,
-           legacy_id,
-           COALESCE(payload, '{}'::jsonb),
-           NOW(),
-           NOW()
-      FROM input
-     WHERE COALESCE(source, '') <> ''
-       AND COALESCE(legacy_id, '') <> ''
-       -- records of an erased account are not imported again
-       AND ${notErasedRawRecordSql({
-         source: "input.source",
-         legacyId: "input.legacy_id",
-         payload: "input.payload",
-         emailKeys: "input.email_keys",
-       })}
-    ON CONFLICT (source, legacy_id) DO UPDATE SET
-      payload=EXCLUDED.payload,
-      updated=NOW()
-    `,
-      [JSON.stringify(kept)],
-    );
-  });
+  const report = await withLegacyMigrationWriterLock(
+    async (client) =>
+      await writeLegacyRawRecords(
+        client,
+        payload as { source: string; legacy_id: string; payload: any }[],
+      ),
+  );
+  const { warnings, summary } = describeLegacyRawImport(report);
+  for (const warning of warnings) console.warn(warning);
+  console.log(`${source}: ${summary}`);
 }
 
 async function writeBatch(
@@ -1050,7 +995,7 @@ async function importFile({
       const id = rawRecordId(row);
       if (id != null) {
         const digest = createHash("sha256")
-          .update(JSON.stringify(row))
+          .update(stableJson(row))
           .digest("base64");
         const first = seen.get(id);
         if (first != null) {
@@ -1097,6 +1042,18 @@ async function importFile({
 // numbers). Missing (null or undefined) is not malformed. clean() would
 // stringify such a value, e.g. turn a purchase's legacy_account_id ["a"]
 // into the owner "a", which erasure would then take as positive evidence.
+// JSON with object keys sorted, so key order alone is no difference
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value != null && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 const DEDUPLICATED_RAW_TARGETS = new Set<ImportTarget>([
   "purchases",
   "subscriptions",
