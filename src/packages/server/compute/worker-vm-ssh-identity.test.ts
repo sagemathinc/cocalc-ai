@@ -13,6 +13,10 @@ import { join } from "node:path";
 let vmRow: any;
 const order: string[] = [];
 
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -20,6 +24,16 @@ jest.mock("./db", () => ({
     if (patch.state === "deleted") order.push("marked deleted");
     vmRow = { ...vmRow, ...patch };
     return vmRow;
+  },
+  updateComputeVmIf: async (
+    _id: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
+  ) => {
+    // (the conditional update, on the in-memory row)
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    vmRow = { ...vmRow, ...updates(vmRow) };
+    return { vm: vmRow, applied: true };
   },
   updateComputeInstance: async () => undefined,
   appendComputeEvent: async () => undefined,

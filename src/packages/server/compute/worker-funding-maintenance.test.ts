@@ -166,6 +166,14 @@ it("claims queued cleanup while funding is pending and never overlaps the pendin
       deleting = { ...deleting, ...patch };
       return deleting;
     });
+    jest
+      .mocked(db.updateComputeVmIf)
+      .mockImplementation(async (_, applies, updates) => {
+        if (!applies(deleting as any))
+          return { vm: deleting as any, applied: false };
+        deleting = { ...deleting, ...(updates(deleting as any) as any) };
+        return { vm: deleting as any, applied: true };
+      });
     jest.mocked(db.claimComputeWork).mockResolvedValueOnce([
       {
         id: "cleanup-work",
@@ -246,6 +254,13 @@ it("completes provider deletion without requiring a missing binding or an availa
     vm = { ...vm, ...patch };
     return vm;
   });
+  jest
+    .mocked(db.updateComputeVmIf)
+    .mockImplementation(async (_, applies, updates) => {
+      if (!applies(vm as any)) return { vm: vm as any, applied: false };
+      vm = { ...vm, ...(updates(vm as any) as any) };
+      return { vm: vm as any, applied: true };
+    });
   jest
     .mocked(funding.meterCourseVm)
     .mockRejectedValue(new Error("payer unavailable"));

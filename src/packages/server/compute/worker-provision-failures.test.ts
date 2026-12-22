@@ -43,6 +43,10 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   getComputeVmById: async () => vmRow,
@@ -96,6 +100,7 @@ jest.mock("./provider", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: async () => undefined,
+  closeDedicatedHostPurchaseSessionForAccount: async () => undefined,
 }));
 
 import {
@@ -186,6 +191,11 @@ describe.each([
     for (let i = 0; i < PROVISION_FAILURE_LIMIT - 1; i += 1) {
       await expect(startWork(spaced(i))).rejects.toThrow("provider exploded");
       expect(vmRow.desired_state).toBe("running");
+      expect(vmRow.metadata.provision_failures).toEqual({
+        count: i + 1,
+        last_at: new Date(spaced(i)).toISOString(),
+        last_error: "Error: provider exploded",
+      });
     }
     await startWork(spaced(PROVISION_FAILURE_LIMIT - 1));
     expect(vmRow).toMatchObject({
@@ -231,7 +241,12 @@ describe("what does not count", () => {
     for (let i = 0; i < 5; i += 1) {
       await expect(startWork(T0 + i * 1000)).rejects.toThrow();
     }
-    expect(vmRow.metadata.provision_failures.count).toBe(1);
+    // the first one only: its time too is unchanged
+    expect(vmRow.metadata.provision_failures).toEqual({
+      count: 1,
+      last_at: new Date(T0).toISOString(),
+      last_error: "Error: provider exploded",
+    });
     expect(vmRow.desired_state).toBe("running");
   });
 

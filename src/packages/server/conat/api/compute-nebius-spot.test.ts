@@ -15,6 +15,8 @@ const updateComputeVm = jest.fn(async () => {
   throw new Error(STOP);
 });
 let ownedVm: any;
+// the VM as the locked write finds it (when unset, as it was read)
+let lockedVm: any;
 const quote = jest.fn(async () => ({
   region: "eu-north1",
   platform: "gpu-h100-sxm",
@@ -154,6 +156,18 @@ jest.mock("@cocalc/server/compute/db", () => ({
   ...jest.requireActual("@cocalc/server/compute/db"),
   insertComputeVm: (...a: any[]) => (insertComputeVm as any)(...a),
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
+  // the locked writes, on the owned VM as the current row
+  updateComputeVmIf: async (
+    id: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
+  ) =>
+    applies(lockedVm ?? ownedVm)
+      ? {
+          vm: await (updateComputeVm as any)(id, updates(lockedVm ?? ownedVm)),
+          applied: true,
+        }
+      : { vm: lockedVm ?? ownedVm, applied: false },
   allocateComputeVmPublicHostname: async () => "vm.example",
   resolveOwnedComputeVm: async () => ownedVm,
   appendComputeEvent: async () => undefined,
@@ -392,6 +406,7 @@ describe("compute API provider change modes", () => {
     quote.mockClear();
   });
   afterEach(() => {
+    lockedVm = undefined;
     capabilityOverrides = {};
     maxBootDiskGb = 1000;
     mockMachineGpus = 1;
@@ -585,5 +600,131 @@ describe("compute API provider change modes", () => {
       } as any),
     ).rejects.toThrow("volumes can't be enlarged");
     expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+});
+
+describe("a stopped-VM change awaiting authorization across the worker's writes", () => {
+  // read stopped, with a start's mark and failures from an earlier run
+  const readVm = () =>
+    stoppedVm({
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      machine_type: "e2-standard-2",
+      provider_spec: {},
+      gpu_type: null,
+      gpu_count: 0,
+      metadata: {
+        start_awaiting_ready: true,
+        provision_failures: { count: 2, last_at: "2026-11-06T00:00:00Z" },
+        billing: {
+          spot_supported: true,
+          running_rates: { spot: catalogRate(1), on_demand: catalogRate(4.5) },
+        },
+      },
+    });
+  // started and ready meanwhile: mark and failures cleared, runtime observed
+  const startedVm = (vm: any) => ({
+    ...vm,
+    state: "ready",
+    desired_state: "running",
+    metadata: {
+      runtime: { instance_id: "i-1" },
+      billing: vm.metadata.billing,
+    },
+  });
+  beforeEach(() => {
+    updateComputeVm.mockClear();
+    quote.mockClear();
+  });
+  afterEach(() => {
+    lockedVm = undefined;
+  });
+
+  it("a pricing change is refused once the VM was started", async () => {
+    ownedVm = readVm();
+    lockedVm = startedVm(ownedVm);
+    await expect(
+      setVmPricingModel({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        pricing_model: "spot",
+        idempotency_key: "pricing-started",
+      } as any),
+    ).rejects.toThrow("stop the VM before changing its pricing model");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("a Nebius Spot pricing change patches its keys on the current metadata", async () => {
+    ownedVm = stoppedVm({
+      metadata: { ...stoppedVm().metadata, start_awaiting_ready: true },
+    });
+    // stopped again, after a run that was ready
+    lockedVm = {
+      ...ownedVm,
+      metadata: {
+        runtime: { instance_id: "i-1" },
+        billing: ownedVm.metadata.billing,
+      },
+    };
+    await expect(
+      setVmPricingModel({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        pricing_model: "spot",
+        idempotency_key: "pricing-current",
+      } as any),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.metadata.start_awaiting_ready).toBeUndefined();
+    expect(patch.metadata.runtime).toEqual({ instance_id: "i-1" });
+    expect(patch.metadata.billing.nebius_spot.max_price_per_gpu_hour).toBe(
+      "2.400",
+    );
+  });
+
+  it("a machine change is refused once the VM was started", async () => {
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb" });
+    lockedVm = startedVm(ownedVm);
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-started",
+      } as any),
+    ).rejects.toThrow("stop the VM before changing its machine type");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("a machine change patches its keys on the current metadata", async () => {
+    ownedVm = stoppedVm({
+      machine_type: "1gpu-32vcpu-400gb",
+      metadata: {
+        ...stoppedVm().metadata,
+        start_awaiting_ready: true,
+        provision_failures: { count: 2 },
+      },
+    });
+    lockedVm = {
+      ...ownedVm,
+      metadata: {
+        runtime: { instance_id: "i-1" },
+        billing: ownedVm.metadata.billing,
+      },
+    };
+    await expect(
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-current",
+      } as any),
+    ).rejects.toThrow(STOP);
+    const patch = (updateComputeVm.mock.calls[0] as any)[1];
+    expect(patch.metadata.start_awaiting_ready).toBeUndefined();
+    expect(patch.metadata.provision_failures).toBeUndefined();
+    expect(patch.metadata.runtime).toEqual({ instance_id: "i-1" });
+    expect(patch.metadata.machine).toEqual({ cpu: 16, ram_gb: 200 });
   });
 });

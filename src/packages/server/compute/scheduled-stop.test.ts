@@ -258,6 +258,12 @@ describe("durable scheduled stops", () => {
     const started = await requestScheduledVmState(opts);
     expect(started.desired_state).toBe("running");
     expect(started.metadata?.provision_failures).toBeUndefined();
+    expect(started.metadata?.start_awaiting_ready).toBe(true);
+    // (it became ready: the worker clears the mark)
+    await getPool().query(
+      `UPDATE compute_vms SET metadata=metadata - 'start_awaiting_ready' WHERE id=$1`,
+      [due.id],
+    );
     // later attempts fail again; a replay of the same start keeps the count
     await setFailures(due.id, 2);
     await requestScheduledVmState(opts);
@@ -270,9 +276,10 @@ describe("durable scheduled stops", () => {
       vm: (await getComputeVmById(due.id))!,
       idempotency_key: randomUUID(),
     });
-    expect(
-      (await getComputeVmById(due.id))!.metadata?.provision_failures?.count,
-    ).toBe(2);
+    const repeated = (await getComputeVmById(due.id))!;
+    expect(repeated.metadata?.provision_failures?.count).toBe(2);
+    // and neither marks the start as awaiting readiness again
+    expect(repeated.metadata?.start_awaiting_ready).toBeUndefined();
   });
   it("a conditional VM update applies only while its condition holds on the locked row", async () => {
     const running = await vm(getConfiguredBayId(), null);
