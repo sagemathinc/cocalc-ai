@@ -135,8 +135,11 @@ export function catalogRevisionMatches(
 }
 
 // How often a mounted picker rediscovers on its own after a changed report
-// left it without a usable catalog (e.g. a turn on an older host).
-const MAX_AUTO_REDISCOVERIES = 3;
+// left it without a usable catalog (e.g. a turn on an older host): at most
+// this many times in any window of this length, so a long session keeps
+// recovering while a stream of changing reports cannot loop.
+const AUTO_REDISCOVERY_LIMIT = 3;
+const AUTO_REDISCOVERY_WINDOW_MS = 60_000;
 const discoveredCatalogs = new Map<
   string,
   { profile: unknown; controls: unknown; at: number }
@@ -701,8 +704,13 @@ function HarnessRuntimeSummaryContent({
   // A changed report (a turn publishes its catalog, also when configuring
   // failed) invalidates an earlier live discovery. If the new report is not
   // usable either, e.g. from an older host pin, ask the host again: once per
-  // changed report, a few times per mounted picker, and only while idle.
-  const rediscovered = useRef({ count: 0, reported: "" });
+  // changed report, a few times a minute, and only while idle. Refresh stays
+  // available beyond that, e.g. after a failure that left the report as it
+  // was.
+  const rediscovered = useRef<{ at: number[]; reported: string }>({
+    at: [],
+    reported: "",
+  });
   useEffect(() => {
     const now = JSON.stringify(reported);
     if (
@@ -714,14 +722,15 @@ function HarnessRuntimeSummaryContent({
       !autoDiscovered ||
       !discovered ||
       discovered.reportedAtLoad === now ||
-      rediscovered.current.reported === now ||
-      rediscovered.current.count >= MAX_AUTO_REDISCOVERIES
+      rediscovered.current.reported === now
     )
       return;
-    rediscovered.current = {
-      count: rediscovered.current.count + 1,
-      reported: now,
-    };
+    const time = Date.now();
+    const recent = rediscovered.current.at.filter(
+      (at) => time - at < AUTO_REDISCOVERY_WINDOW_MS,
+    );
+    if (recent.length >= AUTO_REDISCOVERY_LIMIT) return;
+    rediscovered.current = { at: [...recent, time], reported: now };
     if (catalogKey) discoveredCatalogs.delete(catalogKey);
     setAutoDiscovered(false);
   }, [

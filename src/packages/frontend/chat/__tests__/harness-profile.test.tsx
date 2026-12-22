@@ -1376,40 +1376,69 @@ describe("the picker recovers when a turn reports another pin", () => {
     expect(onDiscover).toHaveBeenCalledTimes(2);
   });
 
-  test("rediscovery after a changed report is bounded when it keeps failing", async () => {
+  test("rediscovery after changed reports is rate limited, then resumes", async () => {
     const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
-    const onDiscover = jest
-      .fn()
-      .mockResolvedValueOnce({ profile: older(), controls: claudeControls })
-      .mockRejectedValue(Error("Discovery unavailable"));
-    const props = {
-      compact: true,
-      runtime,
-      onSettings: jest.fn(),
-      onDiscover,
-    };
-    const { rerender } = render(<HarnessRuntimeControl {...props} />);
-    await screen.findByRole("combobox", { name: "Claude Code Model" });
-    for (let i = 0; i < 6; i++) {
-      const controls = {
-        ...claudeControls,
-        configOptions: claudeControls.configOptions.map((option) => ({
-          ...option,
-          currentValue: `${option.currentValue}-${i}`,
-        })),
+    let now = 1_000_000;
+    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const onDiscover = jest
+        .fn()
+        .mockResolvedValueOnce({ profile: older(), controls: claudeControls })
+        .mockRejectedValue(Error("Discovery unavailable"));
+      const props = {
+        compact: true,
+        runtime,
+        onSettings: jest.fn(),
+        onDiscover,
       };
-      rerender(
-        <HarnessRuntimeControl
-          {...props}
-          reported={{ profile: older(), controls }}
-        />,
-      );
-      await waitFor(() =>
-        expect(onDiscover.mock.calls.length).toBeLessThanOrEqual(4),
-      );
+      const { rerender } = render(<HarnessRuntimeControl {...props} />);
+      await screen.findByRole("combobox", { name: "Claude Code Model" });
+      let i = 0;
+      const report = async () => {
+        i++;
+        const controls = {
+          ...claudeControls,
+          configOptions: claudeControls.configOptions.map((option) =>
+            option.id === "effort"
+              ? { ...option, currentValue: i % 2 ? "high" : "default" }
+              : { ...option, name: `${option.name} ${i}` },
+          ),
+        };
+        rerender(
+          <HarnessRuntimeControl
+            {...props}
+            reported={{ profile: older(), controls }}
+          />,
+        );
+        await act(async () => {});
+      };
+      // A stream of changed reports: one initial discovery plus at most 3
+      // automatic rediscoveries within the window.
+      for (let n = 0; n < 6; n++) await report();
+      await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(4));
+      // The user can still retry by hand.
+      await userEvent
+        .setup()
+        .click(
+          await screen.findByRole("button", {
+            name: "Model unavailable - retry",
+          }),
+        );
+      await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(5));
+      // After the window, automatic recovery resumes for a new report.
+      now += 61_000;
+      onDiscover.mockResolvedValueOnce({
+        profile: older(),
+        controls: claudeControls,
+      });
+      await report();
+      await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(6));
+      expect(
+        await screen.findByRole("combobox", { name: "Claude Code Model" }),
+      ).toBeTruthy();
+    } finally {
+      clock.mockRestore();
     }
-    // One initial discovery plus at most three automatic rediscoveries.
-    await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(4));
   });
 
   test("a changed report at this client's pin is used directly", async () => {
@@ -1430,10 +1459,18 @@ describe("the picker recovers when a turn reports another pin", () => {
       ...claudeControls,
       configOptions: claudeControls.configOptions.map((option) =>
         option.id === "model"
-          ? { ...option, currentValue: option.options.at(-1)!.value }
+          ? {
+              ...option,
+              options: option.options.map((choice) =>
+                choice.value === "opus"
+                  ? { ...choice, name: "Opus 5.6" }
+                  : choice,
+              ),
+            }
           : option,
       ),
     };
+    expect(screen.queryAllByText("Opus 5.6")).toHaveLength(0);
     rerender(
       <HarnessRuntimeControl
         {...props}
@@ -1443,6 +1480,8 @@ describe("the picker recovers when a turn reports another pin", () => {
     expect(
       screen.getByRole("combobox", { name: "Claude Code Model" }),
     ).toBeTruthy();
+    // The new report's catalog is shown, not the earlier discovery's.
+    expect(screen.getAllByText("Opus 5.6").length).toBeGreaterThan(0);
     expect(onDiscover).toHaveBeenCalledTimes(1);
   });
 });
