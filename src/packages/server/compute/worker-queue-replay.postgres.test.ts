@@ -32,9 +32,15 @@ import {
 
 // the next conditional VM write for which this returns true fails with a
 // lock conflict (`code`: a serialization failure, 40001, or a deadlock,
-// 40P01); then `after` runs
+// 40P01), once `after` (an owner's newer intent) has completed: awaited
+// in the conflicting write itself, before it fails, so the newer intent has
+// always landed when the work fails
 let conflictOn:
-  | { code: string; matches: (patch: any) => boolean; after?: () => void }
+  | {
+      code: string;
+      matches: (patch: any) => boolean;
+      after?: () => Promise<unknown>;
+    }
   | undefined;
 
 jest.mock("./db", () => {
@@ -51,7 +57,7 @@ jest.mock("./db", () => {
         if (row && applies(row) && conflictOn.matches(updates(row))) {
           const { after, code } = conflictOn;
           conflictOn = undefined;
-          setTimeout(() => after?.(), 50);
+          await after?.();
           throw Object.assign(new Error(`lock conflict ${code}`), { code });
         }
       }
@@ -182,6 +188,17 @@ async function workStates(id: string, action: string) {
   return rows.map((r) => r.state);
 }
 
+// a failure handled as retryable (the whole work to be retried): recorded
+// even when the retry's queue row is not inserted because the same action
+// is already queued (e.g. the owner's own reconcile)
+async function retryingEvents(id: string) {
+  const { rows } = await getPool().query(
+    "SELECT action FROM compute_resource_events WHERE resource_id=$1 AND status='retrying'",
+    [id],
+  );
+  return rows.map((r) => r.action);
+}
+
 // any work queued again as a whole after a failure
 async function retriesQueued(id: string) {
   const { rows } = await getPool().query(
@@ -208,7 +225,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
         code,
         matches: (patch) => patch?.funding_mode === "account-postpaid",
         after: () =>
-          void (async () => {
+          (async () => {
             await getPool().query(
               "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
               [vm.id],
@@ -238,6 +255,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
       ).not.toHaveBeenCalled();
       expect(await workStates(vm.id, "funding_transition")).toEqual(["failed"]);
       expect(await retriesQueued(vm.id)).toEqual([]);
+      expect(await retryingEvents(vm.id)).toEqual([]);
       expect(
         jest.mocked(closeDedicatedHostPurchaseSessionForAccount),
       ).toHaveBeenCalled();
@@ -259,7 +277,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
         matches: (patch) =>
           "stopped_at" in (patch ?? {}) && patch?.state !== undefined,
         after: () =>
-          void requestScheduledVmState({
+          requestScheduledVmState({
             vm: vm,
             desired_state: "running",
             actor_kind: "human",
@@ -286,6 +304,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
       expect(jest.mocked(stopProviderComputeVm)).toHaveBeenCalledTimes(1);
       expect(await workStates(vm.id, "stop")).toEqual(["failed"]);
       expect(await retriesQueued(vm.id)).toEqual([]);
+      expect(await retryingEvents(vm.id)).toEqual([]);
       expect(instance).toBe("running");
       expect(jest.mocked(inspectProviderComputeVm)).toHaveBeenCalled();
     },
@@ -307,7 +326,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
         code,
         matches: (patch) => patch?.state === "ready",
         after: () =>
-          void requestScheduledVmState({
+          requestScheduledVmState({
             vm: vm,
             desired_state: "stopped",
             actor_kind: "human",
@@ -333,6 +352,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
       // the owner's stop then ran as its own reconcile
       expect((await workStates(vm.id, "reconcile"))[0]).toBe("failed");
       expect(await retriesQueued(vm.id)).toEqual([]);
+      expect(await retryingEvents(vm.id)).toEqual([]);
     },
     90_000,
   );
