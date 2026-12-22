@@ -14239,16 +14239,39 @@ async function handleAcpControlRequestNow(
       };
     }
 
+    // What this control's own job is now, as a refusal if it has meanwhile
+    // been ended at the requeue cap.
+    const capRefusal = (): AcpControlResponse | undefined =>
+      endedAtRequeueCap(getAcpJob({ project_id, path, user_message_id }))
+        ? { ok: false, state: "error", reason: "requeue_cap" }
+        : undefined;
+    // Puts back in the queue the job this control took out of it: only that
+    // job, only while it is still canceled, and at most once. A job that ran
+    // and ended meanwhile (for example at the requeue cap) is never requeued
+    // here; only an explicit resend does that.
+    let restoreAttempted = false;
     const restoreQueuedImmediate = async (): Promise<AcpControlResponse> => {
+      if (restoreAttempted) {
+        return (
+          capRefusal() ?? {
+            ok: false,
+            state:
+              getAcpJob({ project_id, path, user_message_id })?.state ??
+              "missing",
+          }
+        );
+      }
+      restoreAttempted = true;
       const resent = resendCanceledAcpJob({
         project_id,
         path,
         user_message_id,
         account_id: request.account_id,
         thread_id,
+        onlyCanceledOpId: row.op_id,
       });
       if (!resent || resent.state !== "queued") {
-        return { ok: false, state: resent?.state ?? "missing" };
+        return capRefusal() ?? { ok: false, state: resent?.state ?? "missing" };
       }
       reprioritizeAcpJobImmediate({
         project_id,
@@ -14257,23 +14280,30 @@ async function handleAcpControlRequestNow(
         account_id: request.account_id,
         thread_id,
       });
-      await persistQueuedUserMessageProjection({
-        client,
-        project_id,
-        path,
-        thread_id,
-        user_message_id,
-        queued: true,
-      });
-      const after = getAcpJob({ project_id, path, user_message_id });
-      if (endedAtRequeueCap(after))
-        return { ok: false, state: "error", reason: "requeue_cap" };
+      try {
+        await persistQueuedUserMessageProjection({
+          client,
+          project_id,
+          path,
+          thread_id,
+          user_message_id,
+          queued: true,
+        });
+      } catch (err) {
+        const refusal = capRefusal();
+        if (refusal) return refusal;
+        throw err;
+      }
+      const capped = capRefusal();
+      if (capped) return capped;
       if (liteUseDetachedAcpWorker()) {
         await ensureDetachedWorkerRunning({ force: true });
       } else {
         kickAllQueuedAcpJobs();
       }
-      return { ok: true, state: "queued" };
+      // Checked again: the job can be claimed and ended while the worker
+      // starts.
+      return capRefusal() ?? { ok: true, state: "queued" };
     };
 
     try {
@@ -14316,6 +14346,9 @@ async function handleAcpControlRequestNow(
       });
       return { ok: true, state: "running" };
     } catch (err) {
+      // A cap reached meanwhile is the answer, not the exception.
+      const refusal = capRefusal();
+      if (refusal) return refusal;
       const restored = await restoreQueuedImmediate().catch((restoreErr) => {
         logger.warn("failed to restore queued ACP job after steer failure", {
           project_id,
@@ -14334,6 +14367,7 @@ async function handleAcpControlRequestNow(
         err,
         restored,
       });
+      if (restored?.reason === "requeue_cap") return restored;
       throw err;
     }
   }
@@ -14440,6 +14474,10 @@ async function handleAcpControlRequestNow(
     } else {
       kickAllQueuedAcpJobs();
     }
+    // Checked again: the job can be claimed and ended while the worker
+    // starts.
+    if (endedAtRequeueCap(getAcpJob({ project_id, path, user_message_id })))
+      return { ok: false, state: "error", reason: "requeue_cap" };
     return { ok: true, state: "queued" };
   }
   throw new Error(`unsupported ACP control action: ${request.action}`);

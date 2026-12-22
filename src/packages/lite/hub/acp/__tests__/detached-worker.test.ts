@@ -1956,6 +1956,145 @@ describe("terminal failure recovery", () => {
     expect(rows[0].acp_state).toBe("not-sent");
   });
 
+  // A queued turn that send-now cannot steer (nothing runs): the control
+  // takes it out of the queue and puts it back.
+  function sendNowFixture() {
+    acpTestInternals.initializeAcpRuntime({
+      sync: { akv: () => ({}) },
+    } as unknown as ConatClient);
+    const job = enqueueAcpJob(makeRequest() as any);
+    const rows: any[] = [
+      { ...userRow(job), acp_state: "queued" },
+      // Another turn runs, so the restoration writes and saves the chat.
+      threadStateRow({
+        thread_id: job.thread_id,
+        state: "running",
+        active_message_id: "assistant-of-another-turn",
+      }),
+    ];
+    const syncdb: any = makeSyncdb(rows);
+    (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(
+      async () => syncdb,
+    );
+    const control = () =>
+      acpTestInternals.handleAcpControlRequest({
+        action: "send_immediately",
+        account_id: job.account_id,
+        project_id: job.project_id,
+        path: job.path,
+        thread_id: job.thread_id,
+        user_message_id: job.user_message_id,
+      } as any);
+    // The restored job is claimed, loses its worker at the cap, and recovery
+    // ends it.
+    const capIt = () => {
+      claimNextQueuedAcpJobForThread({
+        project_id: job.project_id,
+        path: job.path,
+        thread_id: job.thread_id,
+        worker_id: "gone",
+      });
+      getAcpDatabase()
+        .prepare("UPDATE acp_jobs SET requeue_count = 3 WHERE op_id = ?")
+        .run(job.op_id);
+      expect(
+        requeueRunningAcpJob({
+          op_id: job.op_id,
+          observed: getAcpJobByOpId(job.op_id)!,
+        }),
+      ).toBe("terminalized");
+    };
+    return { job, rows, syncdb, control, capIt };
+  }
+  const until = async (ready: () => boolean) => {
+    for (let i = 0; i < 200 && !ready(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(ready()).toBe(true);
+  };
+
+  it("send-now does not requeue a job that the cap ended while its restoration was saving, even if that save fails", async () => {
+    const { job, syncdb, control, capIt } = sendNowFixture();
+    let rejectSave: ((err: Error) => void) | undefined;
+    syncdb.save = jest.fn(() =>
+      getAcpJobByOpId(job.op_id)?.state === "queued" && rejectSave == null
+        ? new Promise<void>((_, reject) => {
+            rejectSave = reject;
+          })
+        : Promise.resolve(),
+    );
+    const sending = control();
+    await until(() => rejectSave != null);
+    capIt();
+    rejectSave!(new Error("chat save failed"));
+    await expect(sending).resolves.toEqual({
+      ok: false,
+      state: "error",
+      reason: "requeue_cap",
+    });
+    // Restored once, and the cap is intact: not requeued a second time.
+    expect(getAcpJobByOpId(job.op_id)).toMatchObject({
+      state: "error",
+      recovery_code: "requeue_cap",
+      requeue_count: 3,
+    });
+  });
+
+  it("send-now reports the cap if the job is ended while the worker starts", async () => {
+    const { job, control, capIt } = sendNowFixture();
+    let startWorker: (() => void) | undefined;
+    configureAcpDetachedWorkerRunning(
+      (async () =>
+        await new Promise<void>((resolve) => {
+          startWorker = resolve;
+        })) as any,
+    );
+    const previous = process.env.COCALC_LITE_ACP_DETACHED_WORKER;
+    delete process.env.COCALC_LITE_ACP_DETACHED_WORKER;
+    try {
+      const sending = control();
+      await until(() => startWorker != null);
+      capIt();
+      startWorker!();
+      await expect(sending).resolves.toEqual({
+        ok: false,
+        state: "error",
+        reason: "requeue_cap",
+      });
+      expect(getAcpJobByOpId(job.op_id)?.recovery_code).toBe("requeue_cap");
+    } finally {
+      configureAcpDetachedWorkerRunning(undefined);
+      if (previous === undefined)
+        delete process.env.COCALC_LITE_ACP_DETACHED_WORKER;
+      else process.env.COCALC_LITE_ACP_DETACHED_WORKER = previous;
+    }
+  });
+
+  it("an explicit resend still retries a job ended at the cap", async () => {
+    const { job, control, capIt } = sendNowFixture();
+    capIt();
+    // Send-now refuses it...
+    await expect(control()).resolves.toMatchObject({
+      ok: false,
+      reason: "requeue_cap",
+    });
+    expect(getAcpJobByOpId(job.op_id)?.state).toBe("error");
+    // ...but a resend retries it, with fresh attempts.
+    expect(
+      resendCanceledAcpJob({
+        project_id: job.project_id,
+        path: job.path,
+        user_message_id: job.user_message_id,
+        account_id: job.account_id!,
+        thread_id: job.thread_id,
+      }),
+    ).toMatchObject({
+      state: "queued",
+      recovery_code: null,
+      requeue_count: null,
+    });
+  });
+
   it("does not hang recovery on a chat save that never settles", async () => {
     jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
     try {

@@ -1961,7 +1961,28 @@ export function requeueRunningAcpJob({
       now,
       ...claimParams,
     );
-  if (ended.changes === 0) return "unchanged";
+  if (ended.changes === 0) {
+    const current = getAcpJobByOpId(op_id);
+    if (
+      current?.state === "running" &&
+      current.recovery_code != null &&
+      (current.worker_id ?? null) === observedWorker &&
+      Number(current.requeue_count ?? 0) === observedCount &&
+      (current.started_at ?? null) === observedStartedAt
+    ) {
+      // The claim matched, but the job carries an intent another part
+      // owns (a fence): it is left to that part, and stays running here.
+      logger.warn(
+        "orphaned ACP job reached its requeue cap but carries a recovery intent; not ending it",
+        {
+          op_id,
+          recovery_code: current.recovery_code,
+          requeue_count: observedCount,
+        },
+      );
+    }
+    return "unchanged";
+  }
   mirrorAcpJobSession(getAcpJobByOpId(op_id));
   return "terminalized";
 }
@@ -2319,6 +2340,7 @@ export function resendCanceledAcpJob({
   thread_id,
   modelRecovery,
   fundingRecovery,
+  onlyCanceledOpId,
 }: {
   project_id: string;
   path: string;
@@ -2338,6 +2360,12 @@ export function resendCanceledAcpJob({
     payment_source: CodexPaymentSourcePreference;
     credential_id?: string;
   };
+  /**
+   * Restore only this job, and only while it is still canceled: a control
+   * that took it out of the queue puts it back, but never requeues a job
+   * that has meanwhile run and ended (an error, the requeue cap).
+   */
+  onlyCanceledOpId?: string;
 }): AcpJobRow | undefined {
   if (modelRecovery && fundingRecovery) return undefined;
   ensureInit();
@@ -2421,7 +2449,8 @@ export function resendCanceledAcpJob({
         AND state IN ('canceled', 'error')
         AND (recovery_code IS NULL
           OR recovery_code NOT IN (${LIVE_RESUME_PLACEHOLDERS}))
-        AND (? IS NULL OR (state = 'error' AND request_json = ?))`,
+        AND (? IS NULL OR (state = 'error' AND request_json = ?))
+        AND (? IS NULL OR (state = 'canceled' AND op_id = ?))`,
     )
     .run(
       replacement,
@@ -2434,8 +2463,13 @@ export function resendCanceledAcpJob({
       ...ACP_FENCE_LIVE_RESUME_INTENTS,
       expectedRequest,
       expectedRequest,
+      onlyCanceledOpId ?? null,
+      onlyCanceledOpId ?? null,
     );
-  if ((modelRecovery || fundingRecovery) && updated.changes !== 1)
+  if (
+    (modelRecovery || fundingRecovery || onlyCanceledOpId) &&
+    updated.changes !== 1
+  )
     return undefined;
   const job = getOwnedAcpJob({
     project_id,
