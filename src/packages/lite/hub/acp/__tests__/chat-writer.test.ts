@@ -376,12 +376,13 @@ describe("ChatStreamWriter", () => {
       approverAccountId: "u",
       logStoreFactory: () => ({ set: async () => {} }) as any,
     });
-    // Wait until initialization listens on the SyncDB, then fail it.
-    for (let i = 0; i < 100 && stuck.listenerCount("error") === 0; i++) {
+    // Wait until initialization waits on the SyncDB, then fail it: the
+    // SyncDB closes before it becomes ready.
+    for (let i = 0; i < 100 && stuck.listenerCount("closed") === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    expect(stuck.listenerCount("error")).toBeGreaterThan(0);
-    stuck.emit("error", new Error("placeholder row write failed"));
+    expect(stuck.listenerCount("closed")).toBeGreaterThan(0);
+    stuck.emit("closed");
     await writer.waitUntilReady();
     expect(writer.isClosed()).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 0));

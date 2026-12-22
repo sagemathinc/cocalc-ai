@@ -193,7 +193,26 @@ describe("chat SyncDB pool", () => {
     expect(__test__.pendingOpens()).toBe(0);
   });
 
+  it("does not count short timeouts of a slow chat toward the backoff", async () => {
+    mockImmerdb.mockImplementation(() => new MockSyncDB(false));
+    // Short (recovery-length) waits give up on a slow but healthy chat.
+    for (let n = 0; n < __test__.OPEN_FAILURE_THRESHOLD + 1; n++) {
+      await expect(
+        acquireChatSyncDB(chat("p-slow", "/root/slow.chat", 5)),
+      ).rejects.toThrow("timed out waiting for chat SyncDB");
+    }
+    expect(__test__.failures("p-slow", "/root/slow.chat")).toBe(0);
+    // A turn with its full deadline still gets to try, and succeeds.
+    const ready = new MockSyncDB(true);
+    mockImmerdb.mockReturnValueOnce(ready);
+    await expect(
+      acquireChatSyncDB(chat("p-slow", "/root/slow.chat", 60_000)),
+    ).resolves.toBe(ready);
+    await releaseChatSyncDB("p-slow", "/root/slow.chat");
+  });
+
   it("backs off one chat that keeps failing, without stopping the project's other chats", async () => {
+    __test__.setMinCountedTimeoutMs(5);
     mockImmerdb.mockImplementation(() => new MockSyncDB(false));
     for (let n = 0; n < __test__.OPEN_FAILURE_THRESHOLD; n++) {
       await expect(
@@ -214,6 +233,7 @@ describe("chat SyncDB pool", () => {
   });
 
   it("backs off a whole project when two of its chats keep failing, then tries again", async () => {
+    __test__.setMinCountedTimeoutMs(5);
     let now = 1_000_000;
     jest.spyOn(Date, "now").mockImplementation(() => now);
     mockImmerdb.mockImplementation(() => new MockSyncDB(false));

@@ -9085,7 +9085,9 @@ async function settleTerminalizedOrphanedJob({
       thread_id: job.thread_id,
       user_message_id: job.user_message_id,
       queued: false,
+      failed: true,
       readyTimeoutMs: ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS,
+      saveTimeoutMs: ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS,
     });
   } catch (err) {
     logger.warn(
@@ -9101,6 +9103,39 @@ async function settleTerminalizedOrphanedJob({
   }
 }
 
+// Bounds a chat save for callers that must not block on it (the recovery
+// loop). The save itself goes on; only the wait ends.
+async function withSaveDeadline(
+  save: Promise<unknown>,
+  timeoutMs: number | undefined,
+  where: { project_id: string; path: string },
+): Promise<void> {
+  if (!(Number.isFinite(timeoutMs) && (timeoutMs ?? 0) > 0)) {
+    await save;
+    return;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      save,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `timed out saving chat '${where.project_id}:${where.path}' after ${timeoutMs}ms`,
+              ),
+            ),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
+}
+
 async function persistQueuedUserMessageProjection({
   client,
   project_id,
@@ -9109,6 +9144,8 @@ async function persistQueuedUserMessageProjection({
   user_message_id,
   queued: requestedQueued,
   readyTimeoutMs,
+  failed = false,
+  saveTimeoutMs,
 }: {
   client: ConatClient;
   project_id: string;
@@ -9117,6 +9154,10 @@ async function persistQueuedUserMessageProjection({
   user_message_id: string;
   queued: boolean;
   readyTimeoutMs?: number;
+  /** The message's turn ended in an error without running: show it as not sent. */
+  failed?: boolean;
+  /** Bounds the save as well as the open (for callers in a recovery loop). */
+  saveTimeoutMs?: number;
 }): Promise<"queued" | "running" | null> {
   const projected = await withChatSyncDB({
     client,
@@ -9133,6 +9174,9 @@ async function persistQueuedUserMessageProjection({
       const queued =
         requestedQueued &&
         (jobState == null || jobState === "queued" || jobState === "running");
+      // A late request for a job that ended in an error keeps it shown as
+      // not sent.
+      const showFailed = failed || (requestedQueued && jobState === "error");
       const versionCountBefore = syncdbVersionCount(syncdb);
       const waitingInLine =
         threadHasRunningState(syncdb, thread_id) ||
@@ -9163,7 +9207,9 @@ async function persistQueuedUserMessageProjection({
             ? "queued"
             : Number.isFinite(deliveredAtMs) && deliveredAtMs > 0
               ? "sent"
-              : null;
+              : !queued && showFailed
+                ? "not-sent"
+                : null;
         if (currentState !== nextState) {
           syncdb.set({
             event: "chat",
@@ -9176,22 +9222,56 @@ async function persistQueuedUserMessageProjection({
           touched = true;
         }
       }
-      if (waitingInLine) {
-        const nextQueued = queued
-          ? user_message_id
-          : listQueuedAcpJobsForThread({
-              project_id,
-              path,
-              thread_id,
-            })[0]?.user_message_id;
+      // The thread's state row. Queuing this message points it here; when the
+      // message leaves the queue, only its own queued marker is replaced. A
+      // row for other work (a running turn, a newer queued message) stays.
+      const threadRow = syncdbRowsMatching(syncdb, {
+        event: THREAD_STATE_EVENT,
+        thread_id,
+      })[0];
+      const ownQueuedMarker =
+        syncdbField<string>(threadRow, "active_message_id") ===
+          user_message_id &&
+        syncdbField<string>(threadRow, "state") === "queued";
+      if (queued && waitingInLine) {
         replaceThreadScopedRow(
           syncdb,
           THREAD_STATE_EVENT,
           thread_id,
           buildThreadStateRecord({
             thread_id,
-            state: nextQueued ? "queued" : "idle",
-            active_message_id: nextQueued,
+            state: "queued",
+            active_message_id: user_message_id,
+            updated_at: new Date().toISOString(),
+            schema_version: THREAD_STATE_SCHEMA_VERSION,
+          }),
+        );
+        touched = true;
+      } else if (!queued && ownQueuedMarker) {
+        const nextQueued = listQueuedAcpJobsForThread({
+          project_id,
+          path,
+          thread_id,
+        }).find((row) => row.user_message_id !== user_message_id);
+        const running = nextQueued
+          ? undefined
+          : listRunningAcpJobs().find(
+              (row) =>
+                row.project_id === project_id &&
+                row.path === path &&
+                row.thread_id === thread_id &&
+                row.user_message_id !== user_message_id,
+            );
+        replaceThreadScopedRow(
+          syncdb,
+          THREAD_STATE_EVENT,
+          thread_id,
+          buildThreadStateRecord({
+            thread_id,
+            state: nextQueued ? "queued" : running ? "running" : "idle",
+            active_message_id: nextQueued
+              ? nextQueued.user_message_id
+              : running?.assistant_message_id,
             updated_at: new Date().toISOString(),
             schema_version: THREAD_STATE_SCHEMA_VERSION,
           }),
@@ -9201,7 +9281,10 @@ async function persistQueuedUserMessageProjection({
 
       if (touched) {
         syncdb.commit();
-        await syncdb.save();
+        await withSaveDeadline(syncdb.save(), saveTimeoutMs, {
+          project_id,
+          path,
+        });
         logSyncdbPatchflowDelta({
           syncdb,
           before: versionCountBefore,
@@ -9219,14 +9302,18 @@ async function persistQueuedUserMessageProjection({
       return projectedMessageState;
     },
   });
-  // Checked again once saved: a withdrawal (in another process) may have
-  // canceled it and written its own projection while this one was being
-  // written, so that this one landed last. Its cancel is recorded before
-  // its projection, so it is seen here, and corrected.
+  // Checked again once saved: the job may have ended in another process
+  // (a withdrawal canceled it, or recovery ended it) and that process written
+  // its own projection while this one was being written, so that this one
+  // landed last. The end is recorded before its projection, so it is seen
+  // here, and corrected; the correction keeps newer work.
+  const endedState = getAcpJob({ project_id, path, user_message_id })?.state;
   if (
     requestedQueued &&
     projected !== null &&
-    getAcpJob({ project_id, path, user_message_id })?.state === "canceled"
+    endedState != null &&
+    endedState !== "queued" &&
+    endedState !== "running"
   )
     return await persistQueuedUserMessageProjection({
       client,
@@ -9236,6 +9323,8 @@ async function persistQueuedUserMessageProjection({
       user_message_id,
       queued: false,
       readyTimeoutMs,
+      failed: endedState === "error",
+      saveTimeoutMs,
     });
   return projected;
 }

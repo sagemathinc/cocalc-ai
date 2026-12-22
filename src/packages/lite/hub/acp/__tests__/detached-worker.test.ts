@@ -1586,7 +1586,14 @@ describe("terminal failure recovery", () => {
     ).toHaveLength(0);
   });
 
-  it("ends a job that lost its worker too often, and clears its queued projection", async () => {
+  // The thread's state row under its real key, so a write replaces it.
+  const threadStateRow = (fields: any) => ({
+    event: "chat-thread-state",
+    sender_id: `__thread_state__:${fields.thread_id}`,
+    date: "1970-01-01T00:00:00.000Z",
+    ...fields,
+  });
+  function orphanAtCap() {
     const queued = enqueueAcpJob(makeRequest() as any);
     claimNextQueuedAcpJobForThread({
       project_id: queued.project_id,
@@ -1600,16 +1607,27 @@ describe("terminal failure recovery", () => {
         "UPDATE acp_jobs SET started_at = ?, updated_at = ?, requeue_count = 3 WHERE op_id = ?",
       )
       .run(Date.now() - 60_000, Date.now() - 60_000, queued.op_id);
-    // An earlier requeue showed the message as queued.
+    return queued;
+  }
+  const userRow = (queued: any) => ({
+    event: "chat",
+    date: "2026-03-16T00:00:00.000Z",
+    sender_id: "00000000-1000-4000-8000-000000000001",
+    message_id: queued.user_message_id,
+    thread_id: queued.thread_id,
+    acp_state: "queued",
+  });
+
+  it("ends a job that lost its worker too often, shows it as not sent, and clears its queued thread marker", async () => {
+    const queued = orphanAtCap();
+    // An earlier requeue showed the message as queued, on both records.
     const rows: any[] = [
-      {
-        event: "chat",
-        date: "2026-03-16T00:00:00.000Z",
-        sender_id: "00000000-1000-4000-8000-000000000001",
-        message_id: queued.user_message_id,
+      userRow(queued),
+      threadStateRow({
         thread_id: queued.thread_id,
-        acp_state: "queued",
-      },
+        state: "queued",
+        active_message_id: queued.user_message_id,
+      }),
     ];
     (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(async () =>
       makeSyncdb(rows),
@@ -1628,7 +1646,13 @@ describe("terminal failure recovery", () => {
     expect(ended?.state).toBe("error");
     expect(ended?.error).toContain("already restarted 3 times");
     expect(listQueuedAcpJobs()).toHaveLength(0);
-    expect(rows[0].acp_state).toBeNull();
+    // A visible failure on the message, and no queued marker left that a
+    // reload would map back to "queued".
+    expect(rows[0].acp_state).toBe("not-sent");
+    const thread = rows.filter((row) => row.event === "chat-thread-state");
+    expect(thread).toHaveLength(1);
+    expect(thread[0].state).toBe("idle");
+    expect(thread[0].active_message_id).toBeUndefined();
 
     // A late "queued" projection for the ended job is not shown again.
     await acpTestInternals.persistQueuedUserMessageProjection({
@@ -1639,7 +1663,117 @@ describe("terminal failure recovery", () => {
       user_message_id: queued.user_message_id,
       queued: true,
     });
-    expect(rows[0].acp_state).toBeNull();
+    expect(rows[0].acp_state).toBe("not-sent");
+    expect(
+      rows.filter((row) => row.event === "chat-thread-state")[0].state,
+    ).toBe("idle");
+  });
+
+  it("keeps another turn's thread state when it ends a job at the cap", async () => {
+    const queued = orphanAtCap();
+    const other = threadStateRow({
+      thread_id: queued.thread_id,
+      state: "running",
+      active_message_id: "assistant-of-a-newer-turn",
+    });
+    const rows: any[] = [userRow(queued), { ...other }];
+    (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(async () =>
+      makeSyncdb(rows),
+    );
+    await recoverOrphanedRunningAcpJobsWithoutLease({
+      graceMs: 0,
+      client: {} as ConatClient,
+    });
+    expect(rows[0].acp_state).toBe("not-sent");
+    expect(rows.filter((row) => row.event === "chat-thread-state")).toEqual([
+      other,
+    ]);
+  });
+
+  it("corrects a queued projection whose save lands after the job ended", async () => {
+    const job = enqueueAcpJob(makeRequest() as any);
+    claimNextQueuedAcpJobForThread({
+      project_id: job.project_id,
+      path: job.path,
+      thread_id: job.thread_id,
+      worker_id: "live",
+    });
+    // Another turn runs in the thread, so the write shows this one queued.
+    const rows: any[] = [
+      { ...userRow(job), acp_state: null },
+      threadStateRow({
+        thread_id: job.thread_id,
+        state: "running",
+        active_message_id: "assistant-of-another-turn",
+      }),
+    ];
+    let releaseSave!: () => void;
+    let saves = 0;
+    const syncdb: any = makeSyncdb(rows);
+    syncdb.save = jest.fn(() => {
+      saves += 1;
+      return saves === 1
+        ? new Promise<void>((resolve) => {
+            releaseSave = resolve;
+          })
+        : Promise.resolve();
+    });
+    (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(
+      async () => syncdb,
+    );
+    const writing = acpTestInternals.persistQueuedUserMessageProjection({
+      client: {} as ConatClient,
+      project_id: job.project_id,
+      path: job.path,
+      thread_id: job.thread_id,
+      user_message_id: job.user_message_id,
+      queued: true,
+    });
+    for (let i = 0; i < 100 && releaseSave == null; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(rows[0].acp_state).toBe("queued");
+    // Meanwhile another process ends the job and clears its projection.
+    setAcpJobState({ op_id: job.op_id, state: "error", error: "lost" });
+    releaseSave();
+    await writing;
+    expect(rows[0].acp_state).toBe("not-sent");
+    expect(
+      rows.filter((row) => row.event === "chat-thread-state")[0].state,
+    ).not.toBe("queued");
+  });
+
+  it("does not hang recovery on a chat save that never settles", async () => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+    try {
+      const queued = orphanAtCap();
+      const rows: any[] = [userRow(queued)];
+      const syncdb: any = makeSyncdb(rows);
+      syncdb.save = jest.fn(() => new Promise<void>(() => {}));
+      (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(
+        async () => syncdb,
+      );
+      let done = false;
+      const recovering = recoverOrphanedRunningAcpJobsWithoutLease({
+        graceMs: 0,
+        client: {} as ConatClient,
+      }).then(() => {
+        done = true;
+      });
+      await jest.advanceTimersByTimeAsync(10_000);
+      await recovering;
+      expect(done).toBe(true);
+      expect(syncdb.save).toHaveBeenCalled();
+      expect(
+        getAcpJob({
+          project_id: queued.project_id,
+          path: queued.path,
+          user_message_id: queued.user_message_id,
+        })?.state,
+      ).toBe("error");
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("resumes a harness turn whose agent was killed once, with memory guidance", async () => {

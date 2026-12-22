@@ -157,9 +157,16 @@ type PendingOpen = {
   project_id: string;
   db: ImmerDB;
   waiters: Set<OpenWaiter>;
+  // The longest deadline any caller of this open had.
+  longestTimeoutMs: number;
   settled: boolean;
   detach: () => void;
 };
+
+// A timeout counts toward the backoff only if some caller was willing to wait
+// at least this long. A slow but healthy chat must not be backed off because
+// a few short (recovery) waits gave up on it.
+let minCountedTimeoutMs = CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS;
 const pendingOpens = new Map<string, PendingOpen>();
 
 function startOpen(key: string, opts: CreateChatSyncDBOptions): PendingOpen {
@@ -170,11 +177,12 @@ function startOpen(key: string, opts: CreateChatSyncDBOptions): PendingOpen {
     project_id: opts.project_id,
     db,
     waiters: new Set(),
+    longestTimeoutMs: 0,
     settled: false,
     detach: () => {},
   };
   const onReady = () => settleOpen(open, { ready: true });
-  const onError = (err: unknown) => settleOpen(open, { err });
+  const onError = (err: unknown) => settleOpen(open, { err, counted: true });
   db.once("ready", onReady);
   db.once("error", onError);
   open.detach = () => {
@@ -190,7 +198,7 @@ function startOpen(key: string, opts: CreateChatSyncDBOptions): PendingOpen {
 // starts a new open.
 function settleOpen(
   open: PendingOpen,
-  outcome: { ready: true } | { err: unknown },
+  outcome: { ready: true } | { err: unknown; counted: boolean },
 ): void {
   if (open.settled) return;
   open.settled = true;
@@ -211,7 +219,9 @@ function settleOpen(
     for (const waiter of waiters) waiter.resolve(open.db);
     return;
   }
-  noteOpenFailure(open.project_id, open.key, outcome.err);
+  if (outcome.counted) {
+    noteOpenFailure(open.project_id, open.key, outcome.err);
+  }
   void closeQuietly(open.db, open.key);
   for (const waiter of waiters) waiter.reject(outcome.err);
 }
@@ -220,14 +230,21 @@ function waitForOpen(open: PendingOpen, timeoutMs: number): Promise<ImmerDB> {
   return new Promise<ImmerDB>((resolve, reject) => {
     const waiter: OpenWaiter = { resolve, reject };
     open.waiters.add(waiter);
+    open.longestTimeoutMs = Math.max(open.longestTimeoutMs, timeoutMs);
     waiter.timer = setTimeout(() => {
       if (!open.waiters.delete(waiter)) return;
       const err = new Error(
         `timed out waiting for chat SyncDB '${open.key}' after ${timeoutMs}ms`,
       );
       reject(err);
-      // The last waiting caller gave up: the open failed.
-      if (open.waiters.size === 0) settleOpen(open, { err });
+      // The last waiting caller gave up: the open failed. It counts toward
+      // the backoff only if a caller had a full-length deadline.
+      if (open.waiters.size === 0) {
+        settleOpen(open, {
+          err,
+          counted: open.longestTimeoutMs >= minCountedTimeoutMs,
+        });
+      }
     }, timeoutMs);
     waiter.timer.unref?.();
     if (open.db.isReady()) settleOpen(open, { ready: true });
@@ -358,6 +375,11 @@ export const __test__ = {
   reset: () => {
     openFailures.clear();
     pendingOpens.clear();
+    minCountedTimeoutMs = CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS;
+  },
+  // Lets tests count short timeouts toward the backoff.
+  setMinCountedTimeoutMs: (ms: number) => {
+    minCountedTimeoutMs = ms;
   },
   failures: (project_id: string, path: string) =>
     openFailures.get(poolKey(project_id, path))?.count ?? 0,
