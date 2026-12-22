@@ -435,6 +435,14 @@ const ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS = envNumber(
   "COCALC_ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS",
   10_000,
 );
+// How long a turn waits for its chat SyncDB to open. Without a bound, a chat
+// whose SyncDB never becomes ready holds the turn forever: it neither runs
+// nor fails, the worker's queue makes no progress, and the supervisor kills
+// the worker, which requeues the same turn on the next one.
+const ACP_TURN_SYNCDB_READY_TIMEOUT_MS = envNumber(
+  "COCALC_ACP_TURN_SYNCDB_READY_TIMEOUT_MS",
+  60_000,
+);
 
 function acpAdmissionContextFromRequest(request: AcpJobRequest) {
   return {
@@ -3187,6 +3195,7 @@ export class ChatStreamWriter {
             client,
             project_id: metadata.project_id,
             path: metadata.path,
+            readyTimeoutMs: ACP_TURN_SYNCDB_READY_TIMEOUT_MS,
           });
     if (syncdbOverride != null) {
       this.syncdb = syncdbOverride as any;
@@ -7029,12 +7038,24 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
       terminalized += 1;
       continue;
     }
-    requeueRunningAcpJob({
+    const requeueResult = requeueRunningAcpJob({
       op_id: job.op_id,
       error: recoveryReason,
       worker_id: job.worker_id ?? undefined,
     });
     noteDetachedWorkerQueueProgress();
+    if (requeueResult === "terminalized") {
+      logger.warn("not requeuing an orphaned ACP job again", {
+        op_id: job.op_id,
+        project_id: job.project_id,
+        path: job.path,
+        thread_id: job.thread_id,
+        recovery_reason: recoveryReason,
+      });
+      recovered += 1;
+      terminalized += 1;
+      continue;
+    }
     const requeuedJob = getAcpJob({
       project_id: job.project_id,
       path: job.path,

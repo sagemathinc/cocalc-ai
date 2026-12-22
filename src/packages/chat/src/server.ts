@@ -130,6 +130,132 @@ function popRelease(key: string): (() => Promise<void>) | undefined {
   return rel;
 }
 
+// Opens still in progress, one per key: concurrent acquires of the same chat
+// share one open instead of each starting its own (a slow or stuck chat would
+// otherwise be opened again by every turn and recovery that touches it).
+const pendingOpens = new Map<string, Promise<ImmerDB>>();
+
+// Per project, chat SyncDB opens that failed recently. Chat SyncDBs are served
+// by the host's persist service; when it cannot serve a project's chats,
+// every open waits for its full timeout. After a few failures in a window,
+// opens for that project fail at once for a short backoff, with an error
+// that says why. Opens are tried again after the backoff, and a success
+// clears the record.
+const OPEN_FAILURE_THRESHOLD = 3;
+const OPEN_FAILURE_WINDOW_MS = 5 * 60_000;
+const OPEN_FAILURE_BACKOFF_MS = 60_000;
+const openFailures = new Map<
+  string,
+  { count: number; firstAt: number; openUntil?: number }
+>();
+
+function noteOpenFailure(project_id: string, err: unknown, now = Date.now()) {
+  const previous = openFailures.get(project_id);
+  const record =
+    previous == null || now - previous.firstAt > OPEN_FAILURE_WINDOW_MS
+      ? { count: 0, firstAt: now }
+      : previous;
+  record.count += 1;
+  if (record.count >= OPEN_FAILURE_THRESHOLD) {
+    (record as { openUntil?: number }).openUntil =
+      now + OPEN_FAILURE_BACKOFF_MS;
+    logger.warn("chat SyncDB opens keep failing for a project; backing off", {
+      project_id,
+      failures: record.count,
+      backoff_ms: OPEN_FAILURE_BACKOFF_MS,
+      err: `${err}`,
+    });
+  }
+  openFailures.set(project_id, record);
+}
+
+function noteOpenSuccess(project_id: string) {
+  openFailures.delete(project_id);
+}
+
+function throwIfOpenBackoff(project_id: string, now = Date.now()) {
+  const record = openFailures.get(project_id);
+  const openUntil = record?.openUntil;
+  if (record == null || openUntil == null || now >= openUntil) return;
+  throw new Error(
+    `chat SyncDBs of this project failed to open ${record.count} times recently; not trying again for ${Math.ceil((openUntil - now) / 1000)} s`,
+  );
+}
+
+function openShared(key: string, opts: CreateChatSyncDBOptions) {
+  const inFlight = pendingOpens.get(key);
+  if (inFlight != null) return inFlight;
+  const pending = (async () => {
+    logger.debug("acquireChatSyncDB: create new", { key });
+    const db = createChatSyncDB(opts);
+    try {
+      await waitForChatSyncDBReady(db, {
+        key,
+        timeoutMs: opts.readyTimeoutMs,
+      });
+    } catch (err) {
+      noteOpenFailure(opts.project_id, err);
+      await closeQuietly(db, key);
+      throw err;
+    }
+    noteOpenSuccess(opts.project_id);
+    if (leases.getCount(key) === 0) {
+      // Every acquire gave up before the open finished. Nobody holds a lease
+      // that would close it later, so close it now.
+      await closeQuietly(db, key);
+      throw new Error(`chat SyncDB '${key}' opened after every caller left`);
+    }
+    openSyncdbs.set(key, db);
+    return db;
+  })();
+  pendingOpens.set(key, pending);
+  pending
+    .finally(() => {
+      if (pendingOpens.get(key) === pending) pendingOpens.delete(key);
+    })
+    .catch(() => {});
+  return pending;
+}
+
+async function closeQuietly(db: ImmerDB, key: string) {
+  try {
+    await db.close();
+  } catch (closeErr) {
+    logger.debug("close failed after syncdb acquisition error", {
+      key,
+      err: closeErr,
+    });
+  }
+}
+
+// Waits for a shared open, but no longer than this caller's own timeout.
+async function withReadyDeadline(
+  open: Promise<ImmerDB>,
+  { key, timeoutMs }: { key: string; timeoutMs?: number },
+): Promise<ImmerDB> {
+  if (!(Number.isFinite(timeoutMs) && (timeoutMs ?? 0) > 0)) return await open;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      open,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `timed out waiting for chat SyncDB '${key}' after ${timeoutMs}ms`,
+              ),
+            ),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
+}
+
 export async function acquireChatSyncDB(
   opts: CreateChatSyncDBOptions,
 ): Promise<ImmerDB> {
@@ -140,29 +266,28 @@ export async function acquireChatSyncDB(
     pushRelease(key, release);
     return existing;
   }
-  logger.debug("acquireChatSyncDB: create new", { key });
-  const db = createChatSyncDB(opts);
   try {
-    await waitForChatSyncDBReady(db, {
+    if (!pendingOpens.has(key)) throwIfOpenBackoff(opts.project_id);
+    const db = await withReadyDeadline(openShared(key, opts), {
       key,
       timeoutMs: opts.readyTimeoutMs,
     });
-    openSyncdbs.set(key, db);
     pushRelease(key, release);
     return db;
   } catch (err) {
-    try {
-      await db.close();
-    } catch (closeErr) {
-      logger.debug("close failed after syncdb acquisition error", {
-        key,
-        err: closeErr,
-      });
-    }
     await release();
     throw err;
   }
 }
+
+export const __test__ = {
+  reset: () => {
+    openFailures.clear();
+    pendingOpens.clear();
+  },
+  OPEN_FAILURE_THRESHOLD,
+  OPEN_FAILURE_BACKOFF_MS,
+};
 
 async function waitForChatSyncDBReady(
   db: ImmerDB,

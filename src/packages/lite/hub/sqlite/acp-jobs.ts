@@ -80,6 +80,8 @@ export interface AcpJobRow {
   recovery_parent_op_id?: string | null;
   recovery_reason?: string | null;
   recovery_count?: number | null;
+  /** How often recovery put this running job back in the queue. */
+  requeue_count?: number | null;
   recovery_code?: string | null;
   recovery_detail?: string | null;
   /** How the turn ended (conat/ai/acp/turn-outcome.ts), as JSON. */
@@ -212,6 +214,7 @@ function init(): void {
       recovery_parent_op_id TEXT,
       recovery_reason TEXT,
       recovery_count INTEGER,
+      requeue_count INTEGER,
       recovery_code TEXT,
       recovery_detail TEXT,
       outcome_json TEXT,
@@ -252,6 +255,9 @@ function init(): void {
   }
   if (!hasColumn("recovery_count")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN recovery_count INTEGER`);
+  }
+  if (!hasColumn("requeue_count")) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN requeue_count INTEGER`);
   }
   if (!hasColumn("available_at")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN available_at INTEGER`);
@@ -1850,24 +1856,47 @@ export function clearAcpJobRecoveryIntent(op_id: string): void {
     .run(Date.now(), op_id);
 }
 
+// How often orphan recovery may put one running job back in the queue. A job
+// whose turn keeps getting its worker killed (for example a chat whose
+// SyncDB never opens) would otherwise be requeued, claimed and lost forever,
+// taking a worker down each time.
+export const ACP_ORPHAN_REQUEUE_MAX = (() => {
+  const raw = `${process.env.COCALC_ACP_ORPHAN_REQUEUE_MAX ?? ""}`.trim();
+  const value = raw === "" ? NaN : Number(raw);
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 3;
+})();
+
+export type RequeueRunningAcpJobResult =
+  | "requeued"
+  | "terminalized"
+  | "unchanged";
+
+// Puts a running job back in the queue, at most maxRequeues times. After
+// that the job ends in state "error" with a message that says why.
 export function requeueRunningAcpJob({
   op_id,
   error,
   worker_id,
+  maxRequeues = ACP_ORPHAN_REQUEUE_MAX,
 }: {
   op_id: string;
   error?: string;
   worker_id?: string;
-}): void {
+  maxRequeues?: number;
+}): RequeueRunningAcpJobResult {
   ensureInit();
   const db = getAcpDatabase();
   const now = Date.now();
-  if (`${worker_id ?? ""}`.trim()) {
-    db.prepare(
+  const owned = `${worker_id ?? ""}`.trim() !== "";
+  const ownerClause = owned ? "AND (worker_id IS NULL OR worker_id = ?)" : "";
+  const ownerParams = owned ? [worker_id] : [];
+  const requeued = db
+    .prepare(
       `UPDATE ${TABLE}
         SET state = 'queued',
             available_at = NULL,
             error = COALESCE(?, error),
+            requeue_count = COALESCE(requeue_count, 0) + 1,
             updated_at = ?,
             started_at = NULL,
             finished_at = NULL,
@@ -1875,28 +1904,37 @@ export function requeueRunningAcpJob({
             worker_bundle_version = NULL
         WHERE op_id = ?
           AND state = 'running'
-          AND (
-            worker_id IS NULL
-            OR worker_id = ?
-          )`,
-    ).run(error ?? null, now, op_id, worker_id);
+          AND COALESCE(requeue_count, 0) < ?
+          ${ownerClause}`,
+    )
+    .run(error ?? null, now, op_id, maxRequeues, ...ownerParams);
+  if (requeued.changes > 0) {
     mirrorAcpJobSession(getAcpJobByOpId(op_id));
-    return;
+    return "requeued";
   }
-  db.prepare(
-    `UPDATE ${TABLE}
-      SET state = 'queued',
-          available_at = NULL,
-          error = COALESCE(?, error),
-          updated_at = ?,
-          started_at = NULL,
-          finished_at = NULL,
-          worker_id = NULL,
-          worker_bundle_version = NULL
-      WHERE op_id = ?
-        AND state = 'running'`,
-  ).run(error ?? null, now, op_id);
+  const reason = `${error ?? ""}`.trim() || "the ACP worker stopped";
+  const ended = db
+    .prepare(
+      `UPDATE ${TABLE}
+        SET state = 'error',
+            error = ?,
+            updated_at = ?,
+            finished_at = ?
+        WHERE op_id = ?
+          AND state = 'running'
+          AND COALESCE(requeue_count, 0) >= ?
+          ${ownerClause}`,
+    )
+    .run(
+      `${reason}; this turn was already restarted ${maxRequeues} time${maxRequeues === 1 ? "" : "s"} after losing its worker and is not restarted again`,
+      now,
+      now,
+      op_id,
+      maxRequeues,
+      ...ownerParams,
+    );
   mirrorAcpJobSession(getAcpJobByOpId(op_id));
+  return ended.changes > 0 ? "terminalized" : "unchanged";
 }
 
 export function clearQueuedAcpJobWorkerAffinity({

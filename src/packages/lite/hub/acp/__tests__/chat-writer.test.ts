@@ -307,6 +307,30 @@ function flattenLivePayloads(
 }
 
 describe("ChatStreamWriter", () => {
+  it("bounds how long a turn waits for its chat SyncDB, and closes on a timeout", async () => {
+    const acquire = chatServer.acquireChatSyncDB as any;
+    acquire.mockRejectedValue(
+      new Error("timed out waiting for chat SyncDB 'p:chat' after 60000ms"),
+    );
+    const writer = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+    });
+    expect(acquire).toHaveBeenCalledWith(
+      expect.objectContaining({ readyTimeoutMs: 60_000 }),
+    );
+    await writer.waitUntilReady();
+    // The turn path then fails the turn ("failed to initialize chat writer")
+    // instead of waiting forever.
+    expect(writer.isClosed()).toBe(true);
+    expect(`${writer.syncdbError}`).toContain(
+      "timed out waiting for chat SyncDB",
+    );
+    writer.dispose?.(true);
+  });
+
   it("requires thread_id in metadata", async () => {
     const { syncdb } = makeFakeSyncDB();
     expect(
