@@ -3084,6 +3084,8 @@ async function provisionOnce(
     return;
   }
   if (runningVmWorkAlreadySatisfied(vm, opts)) return;
+  // (no provider call while the previous stop is still owed; see start)
+  await settlePendingStop(vm.id, "starting");
   await refreshCourseVmForProvider(vm);
   const beginningNewGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
@@ -3266,6 +3268,12 @@ async function start(vm: ComputeVmRow) {
     return await remove(vm);
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
+  // A restart waits for the previous stop's billing: no provider call while
+  // a stop is still owed, so a run is never left unbilled behind it. It is
+  // retried with backoff (never a failed provision), showing why, and the
+  // owner's intent to run is kept; once settled, running is billed from the
+  // actual start. A settlement parked for review no longer holds it.
+  await settlePendingStop(vm.id, "starting");
   if (incompleteStopAttempts(vm)) {
     // a new run; its next stop gets the full number of retries
     await updateComputeVmProviderObservation(vm.id, {

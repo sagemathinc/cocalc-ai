@@ -1348,3 +1348,76 @@ describe("the pending settlement a stop records", () => {
     ).toBeUndefined();
   });
 });
+
+describe("a restart waits for the previous stop's billing", () => {
+  const HOUR = 3_600_000;
+  // given up after readiness failures: the provider stops the instance at
+  // spaced(2), and billing it as stopped fails; then the owner starts again
+  async function owedThenRestarted(provider: "gcp" | "nebius") {
+    vmRow = vm(provider);
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    stoppedBillingError = new Error("purchases unavailable");
+    await expect(work("reconcile", spaced(2))).rejects.toBeInstanceOf(
+      RetryableComputeWorkError,
+    );
+    expect(vmRow.metadata.pending_stop_settlement).toBeTruthy();
+    const { provision_failures: _reset, ...metadata } = vmRow.metadata;
+    vmRow = {
+      ...vmRow,
+      desired_state: "running",
+      state: "starting",
+      error: null,
+      stop_generation: (vmRow.stop_generation ?? 0) + 1,
+      metadata: { ...metadata, start_awaiting_ready: true },
+    };
+    log.length = 0;
+    billingCalls.length = 0;
+  }
+
+  it.each([
+    ["gcp", "start"],
+    ["nebius", "provision"],
+  ] as const)(
+    "%s (%s): no provider call while owed, not counted; then billed stopped, started, billed running from the start",
+    async (provider, action) => {
+      await owedThenRestarted(provider);
+      for (let i = 0; i < 2; i += 1) {
+        stoppedBillingError = new Error("purchases unavailable");
+        const waiting = work(action, spaced(3) + i * HOUR);
+        await expect(waiting).rejects.toBeInstanceOf(RetryableComputeWorkError);
+        await expect(waiting).rejects.toThrow(
+          "waiting for the previous stop's billing",
+        );
+        expect(
+          log.filter((e) => e === "provider:start" || e === "provider:create"),
+        ).toEqual([]);
+        expect(vmRow.desired_state).toBe("running");
+        expect(vmRow.metadata.provision_failures).toBeUndefined();
+      }
+      // settled now: billed stopped from T0, then the provider starts it
+      readinessOk = true;
+      const startedAt = spaced(3) + 3 * HOUR;
+      await work(action, startedAt);
+      // (markReady bills running again: the same session, a no-op)
+      expect(billingCalls[0]).toEqual({
+        billing_state: "stopped",
+        started_at: new Date(spaced(2)),
+      });
+      expect(billingCalls.length).toBeGreaterThan(1);
+      for (const call of billingCalls.slice(1)) {
+        expect(call).toEqual({
+          billing_state: "running",
+          started_at: new Date(startedAt),
+        });
+      }
+      const settled = log.indexOf("billing:stopped");
+      const started = log.findIndex(
+        (e) => e === "provider:start" || e === "provider:create",
+      );
+      expect(settled).toBeGreaterThanOrEqual(0);
+      expect(settled).toBeLessThan(started);
+      expect(vmRow.metadata.pending_stop_settlement).toBeUndefined();
+    },
+  );
+});
