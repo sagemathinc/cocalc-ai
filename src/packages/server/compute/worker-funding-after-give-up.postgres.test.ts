@@ -5,12 +5,12 @@
 
 // A funding switch that runs while a stop after provision failures still
 // owes its stopped billing: the switch closes the old lane, and the stop's
-// later billing retry, from the provider-confirmed stop time, opens the new
-// lane. That purchase is never backdated over time the old lane already
-// billed, so no two purchases overlap. Real worker queue (work rows queued,
-// claimed and finished by the real worker), real work handler, real
-// purchase ledger read back, on a real database with an advancing clock;
-// only the provider (and project access) is faked.
+// billing retry opens the new lane from the retry's own time, as on main
+// (never backdated), so no two purchases overlap and the new lane never
+// bills before it was chosen. Real worker queue (work rows queued, claimed
+// and finished by the real worker), real work handler, real purchase ledger
+// read back, on a real database with an advancing clock; only the provider
+// (and project access) is faked.
 
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
@@ -20,16 +20,20 @@ import {
   ensureComputeScheduledStopSchema,
   ensureComputeWorkQueueSchema,
 } from "./schema";
-import { requestScheduledVmState } from "./scheduled-stop";
+import {
+  enqueueScheduledComputeStops,
+  requestScheduledVmState,
+} from "./scheduled-stop";
 import type { ComputeVmRow } from "./types";
 import {
   handleComputeWork,
+  PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_LIMIT,
   startComputeVmWorker,
 } from "./worker";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
 import { stopProviderComputeVm } from "./provider";
-import adminAlert from "@cocalc/server/messages/admin-alert";
 
 // the provider's instance: running until a stop
 let instance: "running" | "stopped" = "running";
@@ -40,17 +44,40 @@ let nextPurchaseFails = false;
 // the next call closing purchases fails
 let nextCloseFails = false;
 
-// (the queue is driven by the test: the worker's periodic reconciliation
-// would otherwise queue a reconcile at a moment of its own choosing)
-jest.mock("./db", () => ({
-  ...jest.requireActual("./db"),
-  enqueueComputeReconciliation: async () => 0,
-}));
+// (the queue is driven by the test, unless this is set: the worker's
+// periodic reconciliation would otherwise queue a reconcile at a moment of
+// its own choosing)
+let periodicReconciliation = false;
+jest.mock("./db", () => {
+  const actual = jest.requireActual("./db");
+  return {
+    ...actual,
+    enqueueComputeReconciliation: async (...args: any[]) =>
+      periodicReconciliation
+        ? await actual.enqueueComputeReconciliation(...args)
+        : 0,
+  };
+});
 // the owner's balance is never what stops the VM here
 jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend-enforcement"),
   evaluateDedicatedHostBillingEnforcement: () => ({ action: "none" }),
 }));
+// a course-funded VM's sponsorship (its binding, metering and enforcement)
+// is out of scope here: stubbed for such a VM only
+jest.mock("./funding/vm-funding", () => {
+  const actual = jest.requireActual("./funding/vm-funding");
+  const course = (vm: any) => actual.hasCourseVmFunding(vm);
+  return {
+    ...actual,
+    enforceCourseVmFunding: async (vm: any, ...rest: any[]) =>
+      course(vm) ? undefined : actual.enforceCourseVmFunding(vm, ...rest),
+    refreshCourseVmForProvider: async (vm: any, ...rest: any[]) =>
+      course(vm) ? undefined : actual.refreshCourseVmForProvider(vm, ...rest),
+    meterCourseVm: async (vm: any, ...rest: any[]) =>
+      course(vm) ? undefined : actual.meterCourseVm(vm, ...rest),
+  };
+});
 jest.mock("./project-access", () => ({
   ...jest.requireActual("./project-access"),
   listComputeVmProjectAccess: async () => [],
@@ -145,11 +172,15 @@ beforeEach(async () => {
   creditLaneUnavailable = false;
   nextPurchaseFails = false;
   nextCloseFails = false;
+  periodicReconciliation = false;
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_resource_events");
   await getPool().query("DELETE FROM compute_vms");
 });
-afterEach(() => jest.useRealTimers());
+afterEach(() => {
+  jest.useRealTimers();
+  delete process.env[PER_START_GIVE_UP_ENV];
+});
 
 // the clock, faked for dates only (the database and timers are real)
 function fakeClock(at: number) {
@@ -176,6 +207,7 @@ function fakeClock(at: number) {
 async function failingVm(
   openedAt: Date,
   fundingMode = "account-prepaid",
+  provider: "gcp" | "nebius" = "gcp",
 ): Promise<ComputeVmRow> {
   const owner = randomUUID();
   await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
@@ -183,7 +215,7 @@ async function failingVm(
   ]);
   const { rows } = await getPool().query<ComputeVmRow>(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,provider,region,zone,machine_type,provider_instance_id,desired_pricing_model,effective_pricing_model,instance_generation,state,desired_state,stop_after_minutes,stop_generation,billing_state,metadata)
-     VALUES ($1::uuid,$2,$3,'give-up-funding',$1::uuid::text || '.example',2,$5,'gcp','us-west1','us-west1-a','e2-small','give-up-instance','on_demand','on_demand',1,'starting','running',NULL,1,$6,$4) RETURNING *`,
+     VALUES ($1::uuid,$2,$3,'give-up-funding',$1::uuid::text || '.example',2,$5,$7,$8,$9,'e2-small','give-up-instance','on_demand','on_demand',1,'starting','running',NULL,1,$6,$4) RETURNING *`,
     [
       randomUUID(),
       owner,
@@ -202,6 +234,9 @@ async function failingVm(
       },
       fundingMode,
       fundingMode === "site-funded" ? "site-funded-running" : "running",
+      provider,
+      provider === "gcp" ? "us-west1" : "eu-north1",
+      provider === "gcp" ? "us-west1-a" : null,
     ],
   );
   const vm = rows[0];
@@ -301,8 +336,21 @@ async function requestFundingSwitch(vm: ComputeVmRow, mode: string) {
   );
 }
 
+async function siteUsage(vm: ComputeVmRow) {
+  const { rows } = await getPool().query(
+    `SELECT usage_kind, started_at, ended_at FROM compute_site_funded_usage
+      WHERE resource_id=$1 ORDER BY started_at`,
+    [vm.id],
+  );
+  return rows.map((row) => ({
+    kind: row.usage_kind,
+    from: new Date(row.started_at).valueOf(),
+    to: new Date(row.ended_at).valueOf(),
+  }));
+}
+
 postgresIt(
-  "a give-up's billing retried after a funding switch is not backdated over the old lane (by the ledger alone)",
+  "a give-up's billing retried after a funding switch starts the new lane at the retry",
   async () => {
     const base = Date.now() - 6 * HOUR;
     const [opened, stopConfirmed, switchAt, recoveredAt] = [
@@ -324,11 +372,9 @@ postgresIt(
     });
     expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
     expect(
-      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
-    ).toMatchObject({
-      stop_requested: true,
-      stopped_at: new Date(stopConfirmed).toISOString(),
-    });
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures
+        ?.stop_requested,
+    ).toBe(true);
 
     // an hour later the owner switches to postpaid: the switch closes the
     // prepaid lane now, and its own stopped billing on postpaid fails
@@ -347,37 +393,129 @@ postgresIt(
     expect(await ledger(vm)).toEqual([
       { state: "running", lane: "prepaid", from: opened, to: switchAt },
     ]);
-    // Only the ledger guards this retry: without the switch's floor (as for
-    // a switch made before floors were recorded), the clamp on the purchase
-    // rows is what keeps postpaid after prepaid.
-    await getPool().query(
-      "UPDATE compute_vms SET metadata=metadata #- '{billing,funding_mode_since}' WHERE id=$1",
-      [vm.id],
-    );
 
-    // reconcile finishes the give-up, billing from the recorded stop time
-    // on the new lane: it starts where the prepaid lane's billing ended
+    // reconcile finishes the give-up: postpaid is billed as stopped from
+    // the retry (as on main), after the switch closed prepaid; prepaid
+    // stays billed as running until the switch, as on main
     jest.setSystemTime(recoveredAt);
     expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
     const after = (await getComputeVmById(vm.id))!;
     expect(after.metadata?.provision_failures).toBeUndefined();
     expect(after).toMatchObject({ state: "stopped", billing_state: "stopped" });
-    // prepaid stays billed as running from the stop to the switch
-    // (stopConfirmed..switchAt), as on main; postpaid starts at the switch,
-    // not at the stop time the retry asked for
     const rows = await ledger(vm);
     expect(rows).toEqual([
       { state: "running", lane: "prepaid", from: opened, to: switchAt },
-      { state: "stopped", lane: "credit", from: switchAt, to: null },
+      { state: "stopped", lane: "credit", from: recoveredAt, to: null },
     ]);
     expectNoOverlap(rows);
-    // the moved start was reported
+    expect(rows[1].from).toBeGreaterThanOrEqual(switchAt);
+  },
+  60_000,
+);
+
+postgresIt(
+  "a give-up left unfinished by an earlier version, then switched from site funding, bills the owner from the retry",
+  async () => {
+    // As an earlier version leaves it: a site-funded give-up whose stop
+    // billing failed (marked, with its failure time, nothing else), then
+    // switched to postpaid, whose purchase failed: no purchase at all.
+    const MINUTE = 60_000;
+    const base = Date.now() - HOUR;
+    const [failedAt, switchAt, recoveredAt] = [
+      base,
+      base + MINUTE,
+      base + 2 * MINUTE,
+    ];
+    fakeClock(switchAt);
+    instance = "stopped";
+    const vm = await failingVm(new Date(failedAt), "site-funded");
+    await getPool().query(
+      `UPDATE compute_vms SET funding_mode='account-postpaid',
+         desired_state='stopped', state='stopped', billing_state='transitioning',
+         billing_updated_at=$2,
+         metadata=jsonb_set(jsonb_set(metadata,'{billing,funding_mode}','"account-postpaid"'),
+           '{provision_failures}', $3::jsonb)
+       WHERE id=$1`,
+      [
+        vm.id,
+        new Date(switchAt),
+        {
+          count: PROVISION_FAILURE_LIMIT,
+          last_at: new Date(failedAt).toISOString(),
+          last_error: "Error: provider exploded",
+          stop_requested: true,
+        },
+      ],
+    );
+    expect(await ledger(vm)).toEqual([]);
+
+    // the new version's reconcile finishes the give-up: from the retry,
+    // never from the earlier failure time
+    jest.setSystemTime(recoveredAt);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
     expect(
-      jest
-        .mocked(adminAlert)
-        .mock.calls.map(([opts]: any) => opts.subject)
-        .filter((subject: string) => subject.includes(vm.id)),
-    ).toEqual([`Dedicated host purchase start moved: ${vm.id}`]);
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
+    ).toBeUndefined();
+    const rows = await ledger(vm);
+    expect(rows).toEqual([
+      { state: "stopped", lane: "credit", from: recoveredAt, to: null },
+    ]);
+    expect(rows[0].from).toBeGreaterThan(failedAt);
+    expect(rows[0].from).toBeGreaterThanOrEqual(switchAt);
+  },
+  60_000,
+);
+
+postgresIt(
+  "a give-up's billing retried after a switch from site funding bills the owner from the retry",
+  async () => {
+    // (minutes apart: the worker's site-funded metering, every 5 minutes,
+    // stays out of the way)
+    const MINUTE = 60_000;
+    const base = Date.now() - HOUR;
+    const [opened, stopConfirmed, switchAt, recoveredAt] = [
+      base,
+      base + MINUTE,
+      base + 2 * MINUTE,
+      base + 3 * MINUTE,
+    ];
+    fakeClock(opened);
+    const vm = await failingVm(new Date(opened), "site-funded");
+
+    // given up; the provider stops it; its site-funded billing fails
+    jest.setSystemTime(stopConfirmed);
+    nextCloseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("purchases unavailable"),
+    });
+
+    // the switch to the owner's prepaid funding: site usage is recorded
+    // through the switch; the owner's stopped purchase fails
+    jest.setSystemTime(switchAt);
+    await requestFundingSwitch(vm, "account-prepaid");
+    nextPurchaseFails = true;
+    expect(
+      await runQueued(vm, "funding_transition", {
+        funding_mode: "account-prepaid",
+      }),
+    ).toMatchObject({ state: "failed" });
+    expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
+      "account-prepaid",
+    );
+    // (one interval, whose kind follows main's site-funded rules)
+    expect(await siteUsage(vm)).toEqual([
+      { kind: expect.any(String), from: opened, to: switchAt },
+    ]);
+    expect(await ledger(vm)).toEqual([]);
+
+    // the give-up's retry: the owner is billed from the retry, after the
+    // switch, never for site-funded time (the gap is not billed, as on main)
+    jest.setSystemTime(recoveredAt);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
+    expect(await ledger(vm)).toEqual([
+      { state: "stopped", lane: "prepaid", from: recoveredAt, to: null },
+    ]);
   },
   60_000,
 );
@@ -393,7 +531,7 @@ postgresIt(
     ];
     fakeClock(opened);
     const vm = await failingVm(new Date(opened));
-    // a give-up, settled: prepaid stopped from the confirmed stop
+    // a give-up, settled: prepaid stopped from its billing call
     jest.setSystemTime(stopConfirmed);
     expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
     expect(await ledger(vm)).toEqual([
@@ -436,216 +574,277 @@ postgresIt(
   60_000,
 );
 
-async function siteUsage(vm: ComputeVmRow) {
-  const { rows } = await getPool().query(
-    `SELECT usage_kind, started_at, ended_at FROM compute_site_funded_usage
-      WHERE resource_id=$1 ORDER BY started_at`,
-    [vm.id],
-  );
-  return rows.map((row) => ({
-    kind: row.usage_kind,
-    from: new Date(row.started_at).valueOf(),
-    to: new Date(row.ended_at).valueOf(),
-  }));
+// Known residual, as on main (a ledger with receipts closes it): a give-up
+// after an accepted create (billed as running from the create) whose stopped
+// billing fails stays billed as running until the retry that succeeds.
+postgresIt(
+  "(known residual) a give-up after an accepted create stays billed running until its billing retry",
+  async () => {
+    const base = Date.now() - 6 * HOUR;
+    const [created, stopConfirmed, retriedAt] = [
+      base,
+      base + HOUR,
+      base + 2 * HOUR,
+    ];
+    fakeClock(created);
+    const vm = await failingVm(new Date(created));
+    jest.setSystemTime(stopConfirmed);
+    nextPurchaseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+    });
+    jest.setSystemTime(retriedAt);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
+    // running from the create to the retry: stopConfirmed..retriedAt is
+    // billed as running
+    expect(await ledger(vm)).toEqual([
+      { state: "running", lane: "prepaid", from: created, to: retriedAt },
+      { state: "stopped", lane: "prepaid", from: retriedAt, to: null },
+    ]);
+  },
+  60_000,
+);
+
+// runs the real worker until `done` holds (or 30 s)
+async function runWorkerUntil(done: () => Promise<boolean>) {
+  const stop = startComputeVmWorker({ interval_ms: 50, concurrency: 1 });
+  try {
+    for (let i = 0; i < 600 && !(await done()); i += 1) await sleep(50);
+  } finally {
+    stop();
+    await sleep(300);
+  }
+  expect(await done()).toBe(true);
 }
 
-postgresIt(
-  "a give-up's billing retried after a switch from site funding bills the customer only from the switch",
-  async () => {
-    // (minutes apart: the worker's site-funded metering, every 5 minutes,
-    // stays out of the way)
-    const MINUTE = 60_000;
-    const base = Date.now() - HOUR;
-    const [opened, stopConfirmed, switchAt, recoveredAt] = [
-      base,
-      base + MINUTE,
-      base + 2 * MINUTE,
-      base + 3 * MINUTE,
-    ];
-    fakeClock(opened);
-    const vm = await failingVm(new Date(opened), "site-funded");
-
-    // given up; the provider stops it; its site-funded billing fails
-    jest.setSystemTime(stopConfirmed);
-    nextCloseFails = true;
-    expect(await runQueued(vm, "reconcile")).toMatchObject({
-      state: "failed",
-      error: expect.stringContaining("purchases unavailable"),
-    });
-    expect(
-      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
-    ).toMatchObject({
-      stop_requested: true,
-      stopped_at: new Date(stopConfirmed).toISOString(),
-    });
-
-    // the switch to the owner's prepaid funding: site usage is recorded
-    // through the switch; the customer's stopped purchase fails
-    jest.setSystemTime(switchAt);
-    await requestFundingSwitch(vm, "account-prepaid");
-    nextPurchaseFails = true;
-    expect(
-      await runQueued(vm, "funding_transition", {
-        funding_mode: "account-prepaid",
-      }),
-    ).toMatchObject({ state: "failed" });
-    const switched = (await getComputeVmById(vm.id))!;
-    expect(switched.funding_mode).toBe("account-prepaid");
-    expect(switched.metadata?.billing?.funding_mode_since).toEqual({
-      funding_mode: "account-prepaid",
-      at: new Date(switchAt).toISOString(),
-    });
-    // (one interval, whose kind follows main's site-funded rules)
-    expect(await siteUsage(vm)).toEqual([
-      { kind: expect.any(String), from: opened, to: switchAt },
-    ]);
-    expect(await ledger(vm)).toEqual([]);
-
-    // the give-up's retry, from the stop time: the customer is billed (a
-    // nonzero stopped rate) only from the switch, never for site time
-    jest.setSystemTime(recoveredAt);
-    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
-    expect(
-      (await getComputeVmById(vm.id))!.metadata?.provision_failures,
-    ).toBeUndefined();
-    expect(await ledger(vm)).toEqual([
-      { state: "stopped", lane: "prepaid", from: switchAt, to: null },
-    ]);
-  },
-  60_000,
-);
-
-postgresIt(
-  "a second switch keeps the floor from site funding: the retry never bills site time",
-  async () => {
-    const MINUTE = 60_000;
-    const base = Date.now() - HOUR;
-    const [opened, stopConfirmed, toPrepaid, toPostpaid, recoveredAt] = [
-      base,
-      base + MINUTE,
-      base + 2 * MINUTE,
-      base + 3 * MINUTE,
-      base + 4 * MINUTE,
-    ];
-    fakeClock(opened);
-    const vm = await failingVm(new Date(opened), "site-funded");
-
-    // given up; its site-funded billing fails
-    jest.setSystemTime(stopConfirmed);
-    nextCloseFails = true;
-    expect(await runQueued(vm, "reconcile")).toMatchObject({
-      state: "failed",
-    });
-
-    // to prepaid, whose stopped purchase fails: no purchase row
-    jest.setSystemTime(toPrepaid);
-    await requestFundingSwitch(vm, "account-prepaid");
-    nextPurchaseFails = true;
-    expect(
-      await runQueued(vm, "funding_transition", {
-        funding_mode: "account-prepaid",
-      }),
-    ).toMatchObject({ state: "failed" });
-
-    // then to postpaid, whose stopped purchase fails too: still no row
-    jest.setSystemTime(toPostpaid);
-    await requestFundingSwitch(vm, "account-postpaid");
-    creditLaneUnavailable = true;
-    expect(
-      await runQueued(vm, "funding_transition", {
-        funding_mode: "account-postpaid",
-      }),
-    ).toMatchObject({ state: "failed" });
-    creditLaneUnavailable = false;
-    expect(await ledger(vm)).toEqual([]);
-    // the floor moved forward to the second switch, for the new mode
-    expect(
-      (await getComputeVmById(vm.id))!.metadata?.billing?.funding_mode_since,
-    ).toEqual({
-      funding_mode: "account-postpaid",
-      at: new Date(toPostpaid).toISOString(),
-    });
-
-    // the give-up's retry, from the stop time: never before the lane was
-    // chosen (so never site-funded time)
-    jest.setSystemTime(recoveredAt);
-    expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
-    const rows = await ledger(vm);
-    expect(rows).toEqual([
-      { state: "stopped", lane: "credit", from: toPostpaid, to: null },
-    ]);
-    expect(rows[0].from).toBeGreaterThanOrEqual(toPrepaid);
-    expect((await siteUsage(vm)).every(({ to }) => to <= rows[0].from)).toBe(
-      true,
-    );
-  },
-  60_000,
-);
-
-describe("the worker's clock ahead of the account bay's database", () => {
-  // A site-funded give-up whose billing failed, then a switch to prepaid
-  // made by a worker whose clock is `skewMs` ahead of the database's (whose
-  // stopped purchase fails), then the give-up's retry.
-  async function siteGiveUpThenSwitchWithSkew(skewMs: number) {
-    const MINUTE = 60_000;
-    const real = jest.getRealSystemTime();
-    fakeClock(real - 2 * MINUTE);
-    const vm = await failingVm(new Date(real - 2 * MINUTE), "site-funded");
-    jest.setSystemTime(real - MINUTE);
-    nextCloseFails = true;
-    expect(await runQueued(vm, "reconcile")).toMatchObject({
-      state: "failed",
-    });
-    const switchAt = jest.getRealSystemTime() + skewMs;
-    jest.setSystemTime(switchAt);
-    await requestFundingSwitch(vm, "account-prepaid");
-    nextPurchaseFails = true;
-    expect(
-      await runQueued(vm, "funding_transition", {
-        funding_mode: "account-prepaid",
-      }),
-    ).toMatchObject({ state: "failed" });
-    jest.setSystemTime(jest.getRealSystemTime() + skewMs + 10_000);
-    return { vm, switchAt, retry: await runQueued(vm, "reconcile") };
-  }
-
+// An eligible marked give-up (its stopped billing failed) recovers whenever
+// the worker's own reconciliation next reaches it, however late: there is no
+// finite bound (the scan is every 15 s, of the 100 least recently updated
+// VMs), and its open purchase is closed then.
+describe.each(["gcp", "nebius"] as const)("%s", (provider) => {
   postgresIt(
-    "within clock skew: the floor is kept, never lowered to the database's clock",
+    "a give-up whose billing failed is recovered by the worker's own reconciliation, days later",
     async () => {
-      const { vm, switchAt, retry } =
-        await siteGiveUpThenSwitchWithSkew(30_000);
-      expect(retry).toMatchObject({ state: "done" });
-      const rows = await ledger(vm);
-      expect(rows).toEqual([
-        { state: "stopped", lane: "prepaid", from: switchAt, to: null },
-      ]);
-      expect((await siteUsage(vm)).every(({ to }) => to <= switchAt)).toBe(
-        true,
+      const base = Date.now() - 6 * 24 * HOUR;
+      const [created, stopConfirmed, recoveredAt] = [
+        base,
+        base + HOUR,
+        base + HOUR + 3 * 24 * HOUR,
+      ];
+      fakeClock(created);
+      const vm = await failingVm(
+        new Date(created),
+        "account-prepaid",
+        provider,
       );
-    },
-    60_000,
-  );
-
-  postgresIt(
-    "beyond clock skew: refused and reported, nothing billed before it",
-    async () => {
-      const { vm, retry } = await siteGiveUpThenSwitchWithSkew(10 * 60_000);
-      expect(retry).toMatchObject({
+      jest.setSystemTime(stopConfirmed);
+      nextPurchaseFails = true;
+      expect(await runQueued(vm, "reconcile")).toMatchObject({
         state: "failed",
-        error: expect.stringContaining("may not be billed before"),
       });
-      expect(await ledger(vm)).toEqual([]);
-      expect(
-        jest.mocked(adminAlert).mock.calls.map(([opts]: any) => opts.subject),
-      ).toContain(
-        `Dedicated host purchase refused, lower bound ahead: ${vm.id}`,
+      jest.setSystemTime(recoveredAt);
+      periodicReconciliation = true;
+      await runWorkerUntil(
+        async () =>
+          !(await getComputeVmById(vm.id))!.metadata?.provision_failures,
       );
-      // still marked: a later retry (once the clocks agree) bills it
-      expect(
-        (await getComputeVmById(vm.id))!.metadata?.provision_failures
-          ?.stop_requested,
-      ).toBe(true);
+      // running until the recovery (the known residual), stopped from then
+      expect(await ledger(vm)).toEqual([
+        { state: "running", lane: "prepaid", from: created, to: recoveredAt },
+        { state: "stopped", lane: "prepaid", from: recoveredAt, to: null },
+      ]);
     },
     60_000,
   );
 });
+
+// An owner's in-place restart of a VM that was ready, which never comes up:
+// for every funding mode, by default it only alerts and is never stopped (as
+// before); with the per-start gate on, it is given up.
+describe.each([
+  "site-funded",
+  "account-prepaid",
+  "account-postpaid",
+  "course",
+] as const)("an in-place restart that never comes up, %s", (mode) => {
+  const MINUTE = 60_000;
+  // ready an hour before `at`, stopped, then restarted by the owner (the
+  // mark set); its instance runs, without an address (never ready)
+  async function restartedVm(at: number) {
+    const vm = await failingVm(new Date(at), "site-funded");
+    await getPool().query(
+      `UPDATE compute_vms SET funding_mode=$2, ready_at=$3,
+         billing_state=$4,
+         metadata=jsonb_set(metadata,'{start_awaiting_ready}','true'::jsonb)
+           || CASE WHEN $5::boolean THEN jsonb_build_object('billing',
+                metadata->'billing' || jsonb_build_object('course_funding',
+                  jsonb_build_object('binding', jsonb_build_object('id','b'),
+                                     'funding_epoch','e1')))
+              ELSE '{}'::jsonb END
+       WHERE id=$1`,
+      [
+        vm.id,
+        mode === "course" ? "account-prepaid" : mode,
+        new Date(at - HOUR),
+        mode === "site-funded" ? "site-funded-stopped" : "stopped",
+        mode === "course",
+      ],
+    );
+    const restarted = (await getComputeVmById(vm.id))!;
+    if (mode === "account-prepaid" || mode === "account-postpaid") {
+      // billed as stopped (a restart is billed as running only once ready)
+      await reconcileDedicatedHostPurchaseSessionForAccount({
+        account_id: restarted.owner_account_id,
+        host_id: restarted.id,
+        resource_kind: "compute-vm",
+        host_name: `VM: ${restarted.name}`,
+        host_bay_id: restarted.owning_bay_id,
+        provider: restarted.provider,
+        region: restarted.region,
+        billing_state: "stopped",
+        machine_type: null,
+        pricing_model: null,
+        funding_lane: mode === "account-prepaid" ? "prepaid" : "credit",
+        hourly_cost_usd: stoppedRate.hourly_cost_usd,
+        pricing_snapshot: stoppedRate.pricing_snapshot as any,
+        started_at: new Date(at),
+      });
+    }
+    return restarted;
+  }
+
+  postgresIt("by default: only alerts, and is never stopped", async () => {
+    const at = Date.now() - HOUR;
+    fakeClock(at);
+    const vm = await restartedVm(at);
+    const before = await ledger(vm);
+    jest.setSystemTime(at + MINUTE);
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("no public IPv4"),
+    });
+    const after = (await getComputeVmById(vm.id))!;
+    expect(after.desired_state).toBe("running");
+    // (the failure is not counted)
+    expect(after.metadata?.provision_failures).toEqual(
+      vm.metadata?.provision_failures,
+    );
+    expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    expect(
+      jest
+        .mocked(adminAlert)
+        .mock.calls.filter(([a]: any) => a.subject.includes("lost readiness")),
+    ).toHaveLength(1);
+    expect(await ledger(vm)).toEqual(before);
+  });
+
+  postgresIt(
+    "with the per-start gate on: given up (an open stopped purchase is kept as is)",
+    async () => {
+      process.env[PER_START_GIVE_UP_ENV] = "1";
+      const at = Date.now() - HOUR;
+      fakeClock(at);
+      const vm = await restartedVm(at);
+      const before = await ledger(vm);
+      jest.setSystemTime(at + MINUTE);
+      expect(await runQueued(vm, "reconcile")).toMatchObject({
+        state: "done",
+      });
+      const after = (await getComputeVmById(vm.id))!;
+      expect(after).toMatchObject({
+        desired_state: "stopped",
+        state: "stopped",
+      });
+      expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+      // the stopped purchase already open matches: nothing new (and never
+      // a purchase for a site- or course-funded VM)
+      expect(await ledger(vm)).toEqual(before);
+    },
+  );
+});
+
+// A scheduled stop falls due seconds after a restart's readiness check
+// fails while the account is unavailable: as before, the VM is still meant
+// to run, so the scheduled stop takes it (and bills it stopped) then.
+postgresIt(
+  "a scheduled stop due after a restart's failed check stops it on schedule",
+  async () => {
+    const at = Date.now() - HOUR;
+    fakeClock(at);
+    // ready before, restarted by the owner, and (switched while meant to
+    // run) billed as running; never comes up
+    const vm = await failingVm(new Date(at));
+    await getPool().query(
+      `UPDATE compute_vms SET ready_at=$2,
+         metadata=jsonb_set(metadata,'{start_awaiting_ready}','true'::jsonb)
+       WHERE id=$1`,
+      [vm.id, new Date(at - HOUR)],
+    );
+    // T0: its readiness check fails; the account is unavailable
+    const t0 = at + 60_000;
+    jest.setSystemTime(t0);
+    nextPurchaseFails = true;
+    await runQueued(vm, "reconcile");
+    nextPurchaseFails = false;
+    expect((await getComputeVmById(vm.id))!.desired_state).toBe("running");
+    // T0 + 6 s: the scheduled stop falls due, and takes it
+    const due = t0 + 6_000;
+    jest.setSystemTime(due);
+    await getPool().query(
+      "UPDATE compute_vms SET stop_at=clock_timestamp() - interval '1 second' WHERE id=$1",
+      [vm.id],
+    );
+    expect(await enqueueScheduledComputeStops(10, vm.id)).toBe(1);
+    await runWorkerUntil(
+      async () => (await getComputeVmById(vm.id))!.state === "stopped",
+    );
+    expect(await ledger(vm)).toEqual([
+      { state: "running", lane: "prepaid", from: at, to: due },
+      { state: "stopped", lane: "prepaid", from: due, to: null },
+    ]);
+  },
+  60_000,
+);
+
+// Known residual: a new owner start clears a give-up's marker (with its
+// failure count), so a stopped billing still owed by that give-up is not
+// made, and its age alert can no longer fire; billing follows the new
+// start from then.
+postgresIt(
+  "(known residual) an owner's new start drops a give-up's owed stopped billing",
+  async () => {
+    const base = Date.now() - 6 * HOUR;
+    const [created, stopConfirmed, startedAt] = [
+      base,
+      base + HOUR,
+      base + 2 * HOUR,
+    ];
+    fakeClock(created);
+    const vm = await failingVm(new Date(created));
+    jest.setSystemTime(stopConfirmed);
+    nextPurchaseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+    });
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures
+        ?.stop_requested,
+    ).toBe(true);
+    jest.setSystemTime(startedAt);
+    await requestScheduledVmState({
+      vm: (await getComputeVmById(vm.id))!,
+      desired_state: "running",
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    });
+    const started = (await getComputeVmById(vm.id))!;
+    expect(started.desired_state).toBe("running");
+    expect(started.metadata?.provision_failures).toBeUndefined();
+    // the running purchase from the create stays open: the stop was never
+    // billed
+    expect(await ledger(vm)).toEqual([
+      { state: "running", lane: "prepaid", from: created, to: null },
+    ]);
+  },
+  60_000,
+);

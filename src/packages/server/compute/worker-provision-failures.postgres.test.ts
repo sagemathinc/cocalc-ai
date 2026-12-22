@@ -356,7 +356,6 @@ postgresIt(
       count: PROVISION_FAILURE_LIMIT,
       stop_requested: true,
     });
-    expect(marked.metadata?.provision_failures?.stopped_at).toBeTruthy();
     expect(marked.desired_state).toBe("stopped");
     // so the next reconcile finishes the give-up and bills it as stopped
     jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount).mockClear();

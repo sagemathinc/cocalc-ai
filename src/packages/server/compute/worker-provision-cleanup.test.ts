@@ -289,9 +289,20 @@ jest.mock("./provider", () => {
 import {
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
+  PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_SPACING_MS,
   RetryableComputeWorkError,
 } from "./worker";
+
+// the per-start give-up gate (off by default), on for the tests that need it
+const withPerStartGiveUp = () => {
+  beforeEach(() => {
+    process.env[PER_START_GIVE_UP_ENV] = "1";
+  });
+  afterEach(() => {
+    delete process.env[PER_START_GIVE_UP_ENV];
+  });
+};
 
 const rate = {
   hourly_cost_usd: "0.010000",
@@ -413,7 +424,10 @@ beforeEach(() => {
   deletedProviderVms.length = 0;
   desiredStateWrites.length = 0;
 });
-afterEach(() => jest.useRealTimers());
+afterEach(() => {
+  jest.useRealTimers();
+  delete process.env[PER_START_GIVE_UP_ENV];
+});
 
 function expectProviderFirstStop(opts: {
   stopKeepsInstance: boolean;
@@ -989,7 +1003,51 @@ describe("a give-up whose stopped billing fails", () => {
   );
 });
 
-describe("an owner's restart of a VM that was ready", () => {
+describe("an owner's restart of a VM that was ready, by default", () => {
+  it("that never comes up only alerts, and is never stopped", async () => {
+    vmRow = vm("gcp", {
+      state: "stopped",
+      desired_state: "stopped",
+      ready_at: new Date(T0 - 7_200_000),
+      stopped_at: new Date(T0 - 3_600_000),
+      billing_state: "stopped",
+      stop_generation: 2,
+      metadata: { provider_generation_provisioning: false, runtime: {} },
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "stopped",
+        ip: "1.2.3.4",
+      },
+    ];
+    const { provision_failures: _reset, ...metadata } = vmRow.metadata;
+    vmRow = {
+      ...vmRow,
+      desired_state: "running",
+      state: "starting",
+      stop_generation: 3,
+      metadata: { ...metadata, start_awaiting_ready: true },
+    };
+    await expect(work("start", spaced(0), "start-1")).rejects.toThrow(
+      READINESS_ERROR,
+    );
+    for (let i = 1; i <= PROVISION_FAILURE_LIMIT + 1; i += 1) {
+      await expect(work("reconcile", spaced(i))).rejects.toThrow(
+        READINESS_ERROR,
+      );
+    }
+    expect(vmRow).toMatchObject({ desired_state: "running" });
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(providerStops()).toBe(0);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].subject).toContain("lost readiness");
+  });
+});
+
+describe("an owner's restart of a VM that was ready, with the per-start gate on", () => {
+  withPerStartGiveUp();
   // a GCP VM that was ready, then stopped: its instance is kept, stopped
   function stoppedAfterReady() {
     vmRow = vm("gcp", {
@@ -1084,13 +1142,16 @@ describe("an owner's restart of a VM that was ready", () => {
   });
 });
 
-describe("a give-up's stop is billed from when the provider stopped", () => {
+// As on main: a stopped-billing call that failed is billed, when retried,
+// from the retry's own time (backdating it to the provider's stop is left
+// to a ledger with receipts and fences).
+describe("a give-up's stopped billing, retried, bills from the retry", () => {
   const HOUR = 3_600_000;
   const stoppedBilling = () =>
     billingCalls.filter((c) => c.billing_state === "stopped");
 
   it.each(["gcp", "nebius"] as const)(
-    "%s: a stopped-billing call retried an hour later bills from the stop",
+    "%s: a stopped-billing call retried an hour later bills from then",
     async (provider) => {
       vmRow = vm(provider);
       await expect(work("provision", spaced(0))).rejects.toThrow();
@@ -1103,7 +1164,7 @@ describe("a give-up's stop is billed from when the provider stopped", () => {
       expect(stoppedBilling()).toEqual([]);
       await work("reconcile", spaced(2) + HOUR);
       expect(stoppedBilling()).toEqual([
-        { billing_state: "stopped", started_at: new Date(spaced(2)) },
+        { billing_state: "stopped", started_at: new Date(spaced(2) + HOUR) },
       ]);
       expect(vmRow).toMatchObject({
         state: "stopped",
@@ -1114,7 +1175,8 @@ describe("a give-up's stop is billed from when the provider stopped", () => {
     },
   );
 
-  it("a restart's give-up bills from its own stop, not from an earlier stopped_at", async () => {
+  it("a restart's give-up bills from the retry, and keeps the earlier stopped_at, as main", async () => {
+    process.env[PER_START_GIVE_UP_ENV] = "1";
     // stopped at T0 - 1 h, restarted at spaced(0), never ready
     vmRow = vm("gcp", {
       state: "stopped",
@@ -1152,13 +1214,93 @@ describe("a give-up's stop is billed from when the provider stopped", () => {
     );
     await work("reconcile", spaced(3) + HOUR);
     expect(stoppedBilling()).toEqual([
-      { billing_state: "stopped", started_at: new Date(spaced(3)) },
+      { billing_state: "stopped", started_at: new Date(spaced(3) + HOUR) },
     ]);
     expect(vmRow).toMatchObject({
       state: "stopped",
       billing_state: "stopped",
-      stopped_at: new Date(spaced(3)),
+      stopped_at: new Date(T0 - HOUR),
     });
+  });
+});
+
+// No stored time is ever a billing start: every stopped billing call bills
+// from its own time (the VM's stopped_at, the give-up's failure time and the
+// provider's stop are records only).
+describe("a stopped purchase starts at its billing call", () => {
+  const HOUR = 3_600_000;
+  const stoppedBilling = () =>
+    billingCalls.filter((c) => c.billing_state === "stopped");
+
+  it("a normal stop, with an earlier stopped_at", async () => {
+    vmRow = vm("gcp", {
+      state: "ready",
+      desired_state: "stopped",
+      ready_at: new Date(T0 - 2 * HOUR),
+      stopped_at: new Date(T0 - HOUR),
+      billing_state: "running",
+      metadata: { runtime: {} },
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "running",
+        ip: "1.2.3.4",
+      },
+    ];
+    await work("stop", spaced(5));
+    expect(providerStops()).toBe(1);
+    expect(stoppedBilling()).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(5)) },
+    ]);
+  });
+
+  it("a give-up with no instance, its billing retried an hour later", async () => {
+    vmRow = vm("gcp");
+    createFailures = 100;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    stoppedBillingError = new Error("purchases unavailable");
+    await expect(work("reconcile", spaced(2))).rejects.toThrow(
+      "purchases unavailable",
+    );
+    expect(vmRow.metadata.provision_failures?.stop_requested).toBe(true);
+    await work("reconcile", spaced(2) + HOUR);
+    expect(stoppedBilling()).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(2) + HOUR) },
+    ]);
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+  });
+});
+
+describe("a give-up whose stopped billing keeps failing", () => {
+  const HOUR = 3_600_000;
+  const pendingAlerts = () =>
+    alerts.filter((a: any) => a.subject.includes("still unfinished"));
+
+  it("alerts once it has been unfinished for an hour, and only once", async () => {
+    vmRow = vm("gcp");
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    const retry = async (at: number) => {
+      stoppedBillingError = new Error("purchases unavailable");
+      await expect(work("reconcile", at)).rejects.toThrow(
+        "purchases unavailable",
+      );
+    };
+    await retry(spaced(2)); // given up at spaced(2); billing fails
+    await retry(spaced(2) + HOUR / 2);
+    expect(pendingAlerts()).toHaveLength(0);
+    await retry(spaced(2) + HOUR + 1_000);
+    expect(pendingAlerts()).toHaveLength(1);
+    expect(pendingAlerts()[0].subject).toContain(vmRow.id);
+    await retry(spaced(2) + 2 * HOUR);
+    expect(pendingAlerts()).toHaveLength(1);
+    // the first retry that succeeds finishes it
+    await work("reconcile", spaced(2) + 3 * HOUR);
+    expect(vmRow.metadata.provision_failures).toBeUndefined();
+    expect(vmRow.billing_state).toBe("stopped");
   });
 });
 
@@ -1180,37 +1322,4 @@ it("a stop and new start during a readiness check: the old check does not mark t
   expect(vmRow.state).not.toBe("ready");
   expect(vmRow.ready_at).toBeUndefined();
   expect(vmRow.metadata.start_awaiting_ready).toBe(true);
-});
-
-describe("a lock conflict on recording when the give-up's stop took effect", () => {
-  const HOUR = 3_600_000;
-  // the failure is counted at spaced(2); the provider stops 30 s later
-  // (when the write commits, the stopped billing fails once instead, so
-  // that it too is retried an hour later)
-  async function giveUpWithConflicts(times: number) {
-    vmRow = vm("gcp");
-    await expect(work("provision", spaced(0))).rejects.toThrow();
-    await expect(work("reconcile", spaced(1))).rejects.toThrow();
-    onProviderStop = () => {
-      onProviderStop = undefined;
-      jest.setSystemTime(spaced(2) + 30_000);
-      lockConflict = { code: "40001", writing: "provision_failures", times };
-    };
-    if (times < 3) stoppedBillingError = new Error("purchases unavailable");
-    await expect(work("reconcile", spaced(2))).rejects.toThrow();
-    await work("reconcile", spaced(2) + HOUR);
-    return billingCalls.filter((c) => c.billing_state === "stopped");
-  }
-
-  it("is retried in place with the same time: billed stopped from the stop", async () => {
-    expect(await giveUpWithConflicts(1)).toEqual([
-      { billing_state: "stopped", started_at: new Date(spaced(2) + 30_000) },
-    ]);
-  });
-
-  it("if it never commits, a later retry bills from when the give-up began, never from its own time", async () => {
-    expect(await giveUpWithConflicts(3)).toEqual([
-      { billing_state: "stopped", started_at: new Date(spaced(2)) },
-    ]);
-  });
 });

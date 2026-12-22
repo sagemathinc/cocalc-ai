@@ -26,6 +26,7 @@ import type {
 } from "@cocalc/server/compute/types";
 import {
   handleComputeWork,
+  PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_LIMIT,
 } from "@cocalc/server/compute/worker";
 import { stopProviderComputeVm } from "@cocalc/server/compute/provider";
@@ -117,7 +118,10 @@ beforeEach(async () => {
   await getPool().query("DELETE FROM compute_resource_events");
   await getPool().query("DELETE FROM compute_vms");
 });
-afterEach(() => jest.useRealTimers());
+afterEach(() => {
+  jest.useRealTimers();
+  delete process.env[PER_START_GIVE_UP_ENV];
+});
 
 // the clock, faked for dates only (the database and timers are real)
 function fakeClock() {
@@ -183,6 +187,9 @@ const switchToPostpaid = (vm: ComputeVmRow) =>
 postgresIt(
   "a funding change awaiting authorization across readiness does not bring back the start's mark",
   async () => {
+    // (with the per-start give-up on, a mark brought back would let drift
+    // checks stop this ready VM)
+    process.env[PER_START_GIVE_UP_ENV] = "1";
     fakeClock();
     const vm = await insertVm({
       state: "stopped",
@@ -278,7 +285,6 @@ postgresIt(
       count: PROVISION_FAILURE_LIMIT,
       stop_requested: true,
     });
-    expect(marked.metadata?.provision_failures?.stopped_at).toBeTruthy();
     expect(marked.metadata?.billing?.pending_funding_mode).toBe(
       "account-postpaid",
     );

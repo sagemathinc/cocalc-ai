@@ -348,49 +348,10 @@ async function recordSiteFundedVmInterval(
   return endedAt;
 }
 
-// metadata.billing key: the time before which the VM's current funding mode
-// never bills, with the mode it is for: written by every funding switch, in
-// the same write as the mode (see nextFundingLaneSince)
-const FUNDING_LANE_SINCE = "funding_mode_since";
-
-// The floor after a switch to `target` at `switchedAt`, from the locked
-// row's `previous` floor: the switch time, and never earlier than the
-// previous floor (it only ever moves forward), for the new mode. So a
-// billing retry with an older start (e.g. a stop after provision failures,
-// from when the provider confirmed it) never bills a lane for time before it
-// was chosen, through any number of switches, including site-funded time,
-// which leaves no purchase for the spend helper's own clamp to see.
-export function nextFundingLaneSince(
-  previous: { funding_mode?: unknown; at?: unknown } | null | undefined,
-  target: ComputeVmRow["funding_mode"],
-  switchedAt: Date,
-): { funding_mode: ComputeVmRow["funding_mode"]; at: string } {
-  const before = Date.parse(`${previous?.at ?? ""}`);
-  return {
-    funding_mode: target,
-    at: new Date(
-      Number.isFinite(before)
-        ? Math.max(before, switchedAt.valueOf())
-        : switchedAt.valueOf(),
-    ).toISOString(),
-  };
-}
-
-// The hard lower bound of the VM's purchases on its current lane: when its
-// current funding mode took effect, if a switch recorded it.
-export function vmLaneBillingFloor(
-  vm: Pick<ComputeVmRow, "funding_mode" | "metadata">,
-): Date | undefined {
-  const since = vm.metadata?.billing?.[FUNDING_LANE_SINCE];
-  if (since?.funding_mode !== vm.funding_mode) return undefined;
-  const floor = new Date(since.at);
-  return Number.isFinite(floor.valueOf()) ? floor : undefined;
-}
-
 async function reconcileVmBilling(
   vm: ComputeVmRow,
   billingState: "running" | "stopped",
-  requestedStart = new Date(),
+  startedAt = new Date(),
 ) {
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm);
@@ -433,10 +394,7 @@ async function reconcileVmBilling(
     funding_lane: fundingLane(vm),
     hourly_cost_usd: rate.hourly_cost_usd,
     pricing_snapshot: rate.pricing_snapshot,
-    started_at: requestedStart,
-    // a hard bound, separate from the requested start: the account bay's
-    // clock never lowers it
-    not_before: vmLaneBillingFloor(vm) ?? null,
+    started_at: startedAt,
   });
   await updateComputeVm(vm.id, {
     billing_state: billingState,
@@ -613,26 +571,14 @@ async function transitionVmFunding(
     } else {
       await closeVmBilling(vm);
     }
-    // the new lane's floor (see nextFundingLaneSince), in the same write
-    const switchedAt = new Date();
     vm = (await updateVmPatchingBilling(
       vm.id,
       {
         funding_mode: target,
         billing_state: "transitioning",
-        billing_updated_at: switchedAt,
+        billing_updated_at: new Date(),
       },
-      (billing) => {
-        return {
-          funding_mode: target,
-          pending_funding_mode: null,
-          [FUNDING_LANE_SINCE]: nextFundingLaneSince(
-            billing[FUNDING_LANE_SINCE],
-            target,
-            switchedAt,
-          ),
-        };
-      },
+      () => ({ funding_mode: target, pending_funding_mode: null }),
     ))!;
   }
   await reconcileVmBilling(
@@ -2403,18 +2349,33 @@ async function provision(
   return await countProvisionFailures(vm, () => provisionOnce(vm, opts));
 }
 
+// Deployment gate, off unless set to "1": an owner's in-place restart of a
+// VM that was ready before counts as a bring-up (START_AWAITING_READY), so a
+// restart that never comes up reaches the give-up. Off, for every funding
+// mode, until a stop can be settled across a later start: a restart may
+// already be billed as running (e.g. after a funding switch while meant to
+// run), and a give-up whose stopped billing is retried later would bill
+// that stopped time at the running rate. Off, such a restart only alerts,
+// as before; a first boot and a replacement generation still give up.
+export const PER_START_GIVE_UP_ENV = "COCALC_COMPUTE_PER_START_GIVE_UP";
+
+export function perStartGiveUpEnabled(): boolean {
+  return process.env[PER_START_GIVE_UP_ENV] === "1";
+}
+
 // The current generation is being brought up: the VM never became ready, a
-// new generation (a replacement instance) is being provisioned, or an
-// owner's new start has not become ready yet (START_AWAITING_READY, set by
-// the start's own write and cleared when ready). A session that was ready in
-// this start and then lost its readiness is not.
+// new generation (a replacement instance) is being provisioned, or (only
+// with the per-start gate on) an owner's new start has not become ready yet
+// (START_AWAITING_READY, set by the start's own write and cleared when
+// ready). A session that was ready in this start and then lost its
+// readiness is not.
 export function bringingUpCurrentGeneration(
   vm: Pick<ComputeVmRow, "ready_at" | "metadata">,
 ): boolean {
   return (
     !vm.ready_at ||
     vm.metadata?.provider_generation_provisioning === true ||
-    vm.metadata?.[START_AWAITING_READY] === true
+    (perStartGiveUpEnabled() && vm.metadata?.[START_AWAITING_READY] === true)
   );
 }
 
@@ -2535,25 +2496,6 @@ async function updateVmIf(
   }
 }
 
-// updateVmIf, with a lock conflict retried in place a few times (a conflict
-// aborts the transaction without writing): for a write of a value that a
-// later retry of the whole work could not capture again, such as the time
-// the provider confirmed a stop.
-const LOCK_CONFLICT_RETRIES = 3;
-async function updateVmIfRetryingLockConflicts(
-  ...args: Parameters<typeof updateComputeVmIf>
-): ReturnType<typeof updateComputeVmIf> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await updateComputeVmIf(...args);
-    } catch (err) {
-      if (!isTransientLockConflict(err) || attempt >= LOCK_CONFLICT_RETRIES) {
-        throw retryableLockConflict(err);
-      }
-    }
-  }
-}
-
 // updateComputeVm, with the metadata keys this code owns patched on the
 // locked current row: a concurrent write to its other keys (e.g. an owner's
 // new start, which resets the failure count and marks the start) is kept,
@@ -2654,6 +2596,34 @@ async function alertReadinessLost(vm: ComputeVmRow, err: unknown) {
   });
 }
 
+// A give-up still unfinished (its stopped billing still pending) this long
+// after it began alerts the admins, once per generation. Reconcile retries
+// it every pass (about every 15 s), and its open purchase is closed at the
+// first successful retry; under a persistent failure, nothing else bounds
+// how long that purchase stays open.
+export const GIVE_UP_PENDING_ALERT_MS = 60 * 60_000;
+
+async function alertGiveUpStillPending(
+  vm: ComputeVmRow,
+  failedAt: unknown,
+  err: unknown,
+) {
+  const since = Date.parse(`${failedAt ?? ""}`);
+  if (!Number.isFinite(since) || Date.now() - since < GIVE_UP_PENDING_ALERT_MS)
+    return;
+  try {
+    await alertOncePerGeneration(vm, "give_up_pending_alerted_generation", {
+      subject: `Managed compute VM stop after provision failures still unfinished: ${vm.id}`,
+      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider}, generation ${vm.instance_generation}) was given up at ${new Date(since).toISOString()}, and finishing its stop (its stopped billing) still fails; its open purchase stays open until that succeeds. Last error: ${`${err}`.slice(0, 1000)}`,
+    });
+  } catch (alertErr) {
+    logger.warn("could not alert about an unfinished give-up", {
+      vm: vm.id.slice(0, 8),
+      err: `${alertErr}`.slice(0, 300),
+    });
+  }
+}
+
 // A give-up without a confirmed instance id: the provider uses provisional
 // ids and never reported one, so an instance may exist that inspection
 // cannot see (and a stop cannot reach).
@@ -2673,35 +2643,6 @@ function giveUpStillCurrent(generation: number) {
     row.desired_state === "stopped" &&
     row.instance_generation === generation &&
     row.metadata?.provision_failures?.stop_requested === true;
-}
-
-// The time the give-up's stop took effect, kept on its mark the first time
-// (when the provider confirmed the stop, or when no instance was found) and
-// reused on every retry: billed as stopped from then, however late a failed
-// billing call is retried. Not vm.stopped_at, which can predate this start.
-async function recordGiveUpStopBoundary(
-  vm: ComputeVmRow,
-  stillCurrent: (row: ComputeVmRow) => boolean,
-  confirmedAt: Date,
-): Promise<Date> {
-  const { vm: row } = await updateVmIfRetryingLockConflicts(
-    vm.id,
-    stillCurrent,
-    (row) =>
-      row.metadata?.provision_failures?.stopped_at
-        ? {}
-        : {
-            metadata: {
-              ...(row.metadata ?? {}),
-              provision_failures: {
-                ...row.metadata!.provision_failures,
-                stopped_at: confirmedAt.toISOString(),
-              },
-            },
-          },
-  );
-  const recorded = row?.metadata?.provision_failures?.stopped_at;
-  return recorded ? new Date(recorded) : confirmedAt;
 }
 
 function withoutProvisionFailures(metadata: ComputeVmRow["metadata"]) {
@@ -2738,11 +2679,9 @@ async function finishStopAfterProvisionFailures(
 ) {
   const stillCurrent = giveUpStillCurrent(vm.instance_generation);
   let instanceMayExist = true;
-  let alreadyStopped = false;
   try {
-    const { status } = await inspectProviderComputeVm(vm);
-    instanceMayExist = status !== "missing";
-    alreadyStopped = status === "stopped";
+    instanceMayExist =
+      (await inspectProviderComputeVm(vm)).status !== "missing";
   } catch (err) {
     logger.warn("managed compute VM inspection failed; stopping it anyway", {
       vm: vm.id.slice(0, 8),
@@ -2760,6 +2699,7 @@ async function finishStopAfterProvisionFailures(
   if (providerInstanceIdIsProvisional(current)) {
     await alertUnconfirmedInstance(current);
   }
+  // (the give-up's event key)
   const failedAt = current.metadata?.provision_failures?.last_at;
   if (!failedAt) {
     throw new Error("a stop after provision failures has no failure time");
@@ -2767,16 +2707,7 @@ async function finishStopAfterProvisionFailures(
   let stopped: ComputeVmRow;
   if (instanceMayExist) {
     // (stopCurrentVm itself follows an intent that changes during the stop)
-    await stopCurrentVm(current, error, {
-      // (an instance an earlier try already stopped, whose stop time was
-      // never recorded: from when this give-up began, never from now)
-      stopBoundary: (confirmedAt) =>
-        recordGiveUpStopBoundary(
-          current,
-          stillCurrent,
-          alreadyStopped ? new Date(failedAt) : confirmedAt,
-        ),
-    });
+    await stopCurrentVm(current, error);
     const claim = await updateVmIf(vm.id, stillCurrent, () => ({}));
     if (!claim.applied) return;
     stopped = claim.vm!;
@@ -2788,16 +2719,9 @@ async function finishStopAfterProvisionFailures(
   } else {
     // no instance (e.g. every create failed, or an earlier try of this
     // give-up stopped one that its provider deleted): nothing to stop
-    // (when an earlier try stopped an instance that its provider then
-    // deleted, without recording when: from when this give-up began)
-    const stoppedAt = await recordGiveUpStopBoundary(
-      current,
-      stillCurrent,
-      new Date(failedAt),
-    );
-    const claim = await updateVmIf(vm.id, stillCurrent, () => ({
+    const claim = await updateVmIf(vm.id, stillCurrent, (row) => ({
       state: "stopped",
-      stopped_at: stoppedAt,
+      stopped_at: row.stopped_at ?? new Date(),
       error,
     }));
     if (!claim.applied) return await followNewerIntent(claim.vm);
@@ -2807,7 +2731,7 @@ async function finishStopAfterProvisionFailures(
       terminal_reason: "provision_failed",
     });
     if (!hasCourseVmFunding(stopped)) {
-      await reconcileVmBilling(stopped, "stopped", stoppedAt);
+      await reconcileVmBilling(stopped, "stopped");
     }
   }
   await appendComputeEvent({
@@ -3323,22 +3247,11 @@ async function stop(vm: ComputeVmRow, keepError = false) {
   await stopCurrentVm(vm, error);
 }
 
-async function stopCurrentVm(
-  vm: ComputeVmRow,
-  error: string | null = null,
-  opts?: {
-    // keeps the time the provider confirmed this stop across retries, and
-    // returns the one to bill from (see recordGiveUpStopBoundary)
-    stopBoundary?: (confirmedAt: Date) => Promise<Date>;
-  },
-) {
+async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   await updateComputeVm(vm.id, { state: "stopping", error });
   await observeVmPhase(vm, "provider_stop", async () =>
     stopProviderComputeVm(vm),
   );
-  const stoppedAt = opts?.stopBoundary
-    ? await opts.stopBoundary(new Date())
-    : new Date();
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);
@@ -3373,9 +3286,7 @@ async function stopCurrentVm(
         const unchanged = row.desired_state === current.desired_state;
         return {
           state: final.state,
-          stopped_at: opts?.stopBoundary
-            ? stoppedAt
-            : (current.stopped_at ?? stoppedAt),
+          stopped_at: current.stopped_at ?? new Date(),
           public_ip:
             row.desired_state === "running" ? networkState.public_ip : null,
           error: unchanged ? error : row.error,
@@ -3384,9 +3295,7 @@ async function stopCurrentVm(
     )
   ).vm!;
   await updateComputeInstance(next, { stopped: true });
-  if (!hasCourseVmFunding(next)) {
-    await reconcileVmBilling(next, "stopped", stoppedAt);
-  }
+  if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
   const transitionAction = final.action;
   if (transitionAction) {
     await enqueueComputeWork({
@@ -3778,11 +3687,16 @@ async function reconcile(vm: ComputeVmRow) {
     if (failures?.stop_requested === true) {
       // a stop after provision failures whose provider stop failed: finish
       // it, with its reason (the failed work replaced the VM's error)
-      return await finishStopAfterProvisionFailures(
-        vm,
-        provisionFailedError(failures.count, failures.last_error),
-        failures.count,
-      );
+      try {
+        return await finishStopAfterProvisionFailures(
+          vm,
+          provisionFailedError(failures.count, failures.last_error),
+          failures.count,
+        );
+      } catch (err) {
+        await alertGiveUpStillPending(vm, failures.last_at, err);
+        throw err;
+      }
     }
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
