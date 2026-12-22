@@ -12,6 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   adminEraseLegacyAccount,
+  classifyEmail,
+  withoutUnsupportedEmails,
   canonicalEmail,
   canonicalEmailSql,
   legacyErasureEmailKeys,
@@ -628,7 +630,7 @@ describe("adminEraseLegacyAccount", () => {
     expect(row.metadata.erased.email_key).toBe(
       (await legacyErasureEmailKeys("legacyerasefixtureg1@gmail.com"))[0],
     );
-    expect(row.metadata.erased.email_key_id).toBe("test-0");
+    expect(row.metadata.erased.email_key_id).toMatch(/^test-[0-9a-f]{8}$/);
     expect(JSON.stringify(row.metadata)).not.toMatch(/@|fixture/);
     const guard = async (payload: Record<string, unknown>) =>
       (
@@ -694,7 +696,9 @@ describe("adminEraseLegacyAccount", () => {
           email_keys: await legacyErasureEmailKeys(variant),
         },
       ]);
+      // q-live is imported (a live account is named) but still reported
       expect(reported).toEqual([
+        "stripe_subscriptions:q-live",
         "stripe_subscriptions:q-plain",
         "stripe_subscriptions:q-unknown",
       ]);
@@ -706,9 +710,11 @@ describe("adminEraseLegacyAccount", () => {
     setLegacyErasureEmailKeysForTesting([KEY_2, KEY_1]);
     try {
       expect(await guard({ customer_email: variant })).toBe(false);
-      // dropping the old key ends the quarantine
+      // a keyring without the key the erasure used fails closed
       setLegacyErasureEmailKeysForTesting([KEY_2]);
-      expect(await guard({ customer_email: variant })).toBe(true);
+      await expect(legacyErasureEmailKeys(variant)).rejects.toThrow(
+        /lacks keys erased accounts were keyed with/,
+      );
     } finally {
       setLegacyErasureEmailKeysForTesting([KEY_1]);
     }
@@ -883,6 +889,17 @@ describe("adminEraseLegacyAccount", () => {
   it("fails closed on the real key path, and never creates a master key", async () => {
     await legacyAccount("a1");
     const dir = await mkdtemp(join(tmpdir(), "legacy-erasure-secrets-"));
+    // the option, credential and env paths would take precedence
+    const env = { ...process.env };
+    for (const name of [
+      "CREDENTIALS_DIRECTORY",
+      "COCALC_SITE_MASTER_KEY_PATH",
+      "COCALC_SITE_MASTER_KEYRING_PATH",
+      "COCALC_REQUIRE_SITE_MASTER_KEY",
+      "SECRETS",
+    ]) {
+      delete process.env[name];
+    }
     setLegacyErasureEmailKeysForTesting(undefined);
     setLegacyErasureSecretsDirForTesting(dir);
     try {
@@ -899,6 +916,7 @@ describe("adminEraseLegacyAccount", () => {
     } finally {
       setLegacyErasureSecretsDirForTesting(undefined);
       setLegacyErasureEmailKeysForTesting([KEY_1]);
+      process.env = env;
       await rm(dir, { recursive: true, force: true });
     }
     expect((await accountRow("a1")).email_address).toBe("a1@example.com");
@@ -910,6 +928,10 @@ describe("adminEraseLegacyAccount", () => {
       " Legacy.Erase.Fixture.G1+x@GoogleMail.com\t",
       "\u00fc@example.com",
       "a b@example.com",
+      "\u212a@example.com",
+      "\u00a0a1@example.com\u00a0",
+      "\ufeffa1@example.com",
+      "\u2028a1@example.com",
     ]) {
       const { rows } = await getPool().query(
         `SELECT ${canonicalEmailSql("$1::text")} AS c`,
@@ -929,5 +951,101 @@ describe("adminEraseLegacyAccount", () => {
     const result = await erase("a1", { commit: true });
     expect(result.status).toBe("refused");
     expect(result.refusals.join(" ")).toMatch(/stripe_subscriptions:ss-ws/);
+  });
+
+  describe("unsupported addresses", () => {
+    it("refuses an account whose own address can't be compared, keeping its records", async () => {
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
+         VALUES ('u1', 'fixture\u00fc@example.com', NULL, '{}'::jsonb, NOW(), NOW())`,
+      );
+      await raw("stripe_subscriptions", "ss-u", {
+        subscription_id: "ss-u",
+        stripe_customer_id: "cus_unknown",
+        customer_email: "fixture\u00fc@example.com",
+      });
+      for (const commit of [false, true]) {
+        const result = await erase("u1", { commit });
+        expect(result.status).toBe("refused");
+        expect(result.refusals.join(" ")).toMatch(/can compare/);
+      }
+      expect(await rawIds()).toEqual(["stripe_subscriptions:ss-u"]);
+      expect((await accountRow("u1")).email_address).toBe(
+        "fixture\u00fc@example.com",
+      );
+    });
+
+    it("never treats a Kelvin-sign address as its ASCII look-alike", async () => {
+      expect(classifyEmail("\u212a@example.com")).toEqual({
+        kind: "unsupported",
+      });
+      await getPool().query(
+        `INSERT INTO legacy_migration_accounts
+           (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
+         VALUES ('k1', 'k@example.com', 'cus_k1', '{}'::jsonb, NOW(), NOW())`,
+      );
+      expect((await erase("k1", { commit: true })).status).toBe("erased");
+      await raw("stripe_subscriptions", "ss-kelvin", {
+        subscription_id: "ss-kelvin",
+        account_id_metadata: "k1",
+        stripe_customer_id: "cus_k1",
+        customer_email: "\u212a@example.com",
+      });
+      const result = await erase("k1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(await rawIds()).toEqual(["stripe_subscriptions:ss-kelvin"]);
+    });
+
+    it("holds back unsupported import addresses while an account is erased", async () => {
+      const input = [
+        {
+          source: "stripe_subscriptions",
+          legacy_id: "in-kelvin",
+          payload: {
+            stripe_customer_id: "cus_unknown_1",
+            customer_email: "\u212a@example.com",
+          },
+        },
+        {
+          source: "stripe_subscriptions",
+          legacy_id: "in-umlaut",
+          payload: {
+            stripe_customer_id: "cus_unknown_2",
+            customer_email: "fixture\u00fc@example.com",
+          },
+        },
+        {
+          source: "stripe_subscriptions",
+          legacy_id: "in-ascii",
+          payload: {
+            stripe_customer_id: "cus_unknown_3",
+            customer_email: "someone@example.com",
+          },
+        },
+      ];
+      const client = await getTransactionClient();
+      try {
+        // nothing erased: nothing to compare with
+        expect(await withoutUnsupportedEmails(client, input)).toEqual({
+          kept: input,
+          skipped: [],
+        });
+        await client.query(
+          `INSERT INTO legacy_migration_accounts
+             (legacy_account_id, metadata, created, updated)
+           VALUES ('gone', '{"erased":{}}'::jsonb, NOW(), NOW())`,
+        );
+        const { kept, skipped } = await withoutUnsupportedEmails(client, input);
+        expect(kept.map(({ legacy_id }) => legacy_id)).toEqual(["in-ascii"]);
+        expect(skipped).toEqual([
+          "stripe_subscriptions:in-kelvin",
+          "stripe_subscriptions:in-umlaut",
+        ]);
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+      }
+    });
   });
 });

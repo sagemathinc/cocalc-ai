@@ -25,6 +25,7 @@ import {
   isErasedLegacyAccountSql,
   createLegacyErasureEmailKeyer,
   legacyErasureImportConflicts,
+  withoutUnsupportedEmails,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
   withoutErasedLegacyUsersSql,
@@ -912,10 +913,16 @@ async function upsertRawRecords(
     })),
   );
   await withLegacyMigrationWriterLock(async (client) => {
-    const conflicts = await legacyErasureImportConflicts(client, input);
+    const { kept, skipped } = await withoutUnsupportedEmails(client, input);
+    if (skipped.length > 0) {
+      console.warn(
+        `skipped ${skipped.length} records whose email address can't be compared with erased legacy accounts (not printable ASCII with one @); review: ${skipped.join(", ")}`,
+      );
+    }
+    const conflicts = await legacyErasureImportConflicts(client, kept);
     if (conflicts.length > 0) {
       console.warn(
-        `skipped ${conflicts.length} records of an erased legacy account that need review (they also name a live account, or match only the erased address): ${conflicts.join(", ")}`,
+        `${conflicts.length} records need review (they carry an erased legacy address, or name an erased and a live account): ${conflicts.join(", ")}`,
       );
     }
     await client.query(
@@ -955,7 +962,7 @@ async function upsertRawRecords(
       payload=EXCLUDED.payload,
       updated=NOW()
     `,
-      [JSON.stringify(input)],
+      [JSON.stringify(kept)],
     );
   });
 }

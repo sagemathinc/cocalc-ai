@@ -91,7 +91,10 @@ import {
   readExistingSiteMasterKeyring,
 } from "@cocalc/util/master-key-lifecycle";
 import getLogger from "@cocalc/backend/logger";
-import { getTransactionClient, type PoolClient } from "@cocalc/database/pool";
+import getPool, {
+  getTransactionClient,
+  type PoolClient,
+} from "@cocalc/database/pool";
 import type {
   LegacyMigrationAdminEraseLegacyAccountOptions,
   LegacyMigrationAdminEraseLegacyAccountResponse,
@@ -279,21 +282,21 @@ export async function legacyErasureImportConflicts(
      )
      SELECT input.source || ':' || input.legacy_id AS id
        FROM input
-      WHERE NOT ${notErasedRawRecordSql({
+      -- any record carrying an erased address (quarantined, or imported
+      -- because a live account is named)
+      WHERE EXISTS (
+          SELECT 1 FROM legacy_migration_accounts erased
+           WHERE ${isErasedLegacyAccountSql("erased")}
+             AND erased.metadata->'${ERASED_METADATA_KEY}'->>'email_key'
+                 = ANY(input.email_keys))
+      -- or skipped for naming an erased account while naming a live one
+      OR (NOT ${notErasedRawRecordSql({
         source: "input.source",
         legacyId: "input.legacy_id",
         payload: "input.payload",
         emailKeys: "input.email_keys",
       })}
-        AND (EXISTS (
-          SELECT 1 FROM legacy_migration_accounts erased
-           WHERE ${isErasedLegacyAccountSql("erased")}
-             AND ${emailKeyMatchSql({
-               payload: "input.payload",
-               emailKeys: "input.email_keys",
-               erased: "erased",
-             })})
-        OR EXISTS (
+        AND EXISTS (
           SELECT 1 FROM legacy_migration_accounts live
            WHERE NOT ${isErasedLegacyAccountSql("live")}
              AND (live.legacy_account_id IN (
@@ -309,7 +312,7 @@ export async function legacyErasureImportConflicts(
   const ids = rows.map(({ id }) => id);
   if (ids.length > 0) {
     logger.warn(
-      "import skipped records of an erased account that need review (they also name a live account, or match only the erased address)",
+      "import records that need review: they carry an erased address, or name an erased and a live account",
       { ids },
     );
   }
@@ -407,18 +410,49 @@ const rawCandidatesSql = () => `
 
 // An email address compared as the importers and claims do: lowercase, and
 // Gmail/Googlemail addresses without dots or a +suffix.
-export function canonicalEmail(value: unknown): string | null {
-  const email = `${value ?? ""}`.trim().toLowerCase();
-  // printable ASCII with exactly one @, as canonicalEmailSql requires (so
-  // case folding cannot differ between JavaScript and the database)
-  if (!/^[!-~]+$/.test(email)) return null;
-  const parts = email.split("@");
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-  const [local, domain] = parts;
-  if (domain === "gmail.com" || domain === "googlemail.com") {
-    return `${local.split("+")[0].replace(/\./g, "")}@gmail.com`;
+// The ASCII whitespace both sides trim (JavaScript's trim() would also strip
+// Unicode spaces, which the database would not).
+const ASCII_SPACE = " \t\n\r\f\v";
+
+export type EmailClass =
+  | { kind: "absent" }
+  | { kind: "unsupported" }
+  | { kind: "ok"; canonical: string };
+
+// An email address as erasure compares it, in the same order as
+// canonicalEmailSql: any non-ASCII character makes it unsupported (checked
+// before trimming or lowercasing); then ASCII whitespace is trimmed, it must
+// be printable ASCII with exactly one @, and only then is it lowercased, with
+// Gmail/Googlemail addresses without dots or a +suffix.
+export function classifyEmail(value: unknown): EmailClass {
+  if (value === undefined || value === null) return { kind: "absent" };
+  if (typeof value !== "string") return { kind: "unsupported" };
+  if (/[^\x00-\x7f]/.test(value)) return { kind: "unsupported" };
+  let start = 0;
+  let end = value.length;
+  while (start < end && ASCII_SPACE.includes(value[start])) start++;
+  while (end > start && ASCII_SPACE.includes(value[end - 1])) end--;
+  const trimmed = value.slice(start, end);
+  if (trimmed === "") return { kind: "absent" };
+  if (!/^[!-~]+$/.test(trimmed)) return { kind: "unsupported" };
+  const parts = trimmed.split("@");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { kind: "unsupported" };
   }
-  return email;
+  const local = parts[0].toLowerCase();
+  const domain = parts[1].toLowerCase();
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    return {
+      kind: "ok",
+      canonical: `${local.split("+")[0].replace(/\./g, "")}@gmail.com`,
+    };
+  }
+  return { kind: "ok", canonical: `${local}@${domain}` };
+}
+
+export function canonicalEmail(value: unknown): string | null {
+  const c = classifyEmail(value);
+  return c.kind === "ok" ? c.canonical : null;
 }
 
 let emailKeysForTesting: Buffer[] | undefined;
@@ -430,7 +464,10 @@ let emailKeysForTesting: Buffer[] | undefined;
 async function emailHmacKeys(): Promise<{ id: string; key: Buffer }[]> {
   if (emailKeysForTesting != null) {
     if (emailKeysForTesting.length === 0) throw Error("no site master key");
-    return emailKeysForTesting.map((key, i) => ({ id: `test-${i}`, key }));
+    return emailKeysForTesting.map((key) => ({
+      id: `test-${createHmac("sha256", key).update("id").digest("hex").slice(0, 8)}`,
+      key,
+    }));
   }
   // never creates a master key: a fresh one would match no earlier hash
   const keyring = deriveSiteMasterKeyring(
@@ -479,8 +516,60 @@ export function createLegacyErasureEmailKeyer(): (
   return async (email) => {
     const canonical = canonicalEmail(email);
     if (canonical == null) return [];
-    keys ??= emailHmacKeys();
+    keys ??= keyringWithErasedKeyIds();
     return (await keys).map(({ key }) => emailHmac(key, canonical));
+  };
+}
+
+// The keyring, refusing one that lacks a master key an erasure keyed an
+// address with (a wrong or partial keyring would match nothing: fail open).
+async function keyringWithErasedKeyIds(): Promise<
+  { id: string; key: Buffer }[]
+> {
+  const keys = await emailHmacKeys();
+  const { rows } = await getPool().query<{ id: string }>(
+    `SELECT DISTINCT metadata->'${ERASED_METADATA_KEY}'->>'email_key_id' AS id
+       FROM legacy_migration_accounts
+      WHERE metadata->'${ERASED_METADATA_KEY}'->>'email_key_id' IS NOT NULL`,
+  );
+  const have = new Set(keys.map(({ id }) => id));
+  const missing = rows.map(({ id }) => id).filter((id) => !have.has(id));
+  if (missing.length > 0) {
+    throw new Error(
+      `the site master keyring lacks keys erased accounts were keyed with (${missing.join(", ")}); use the site's keyring`,
+    );
+  }
+  return keys;
+}
+
+// Is any legacy account erased? (Then an unsupported address can't be
+// compared with the erased ones.)
+export async function anyLegacyAccountErased(
+  client?: PoolClient,
+): Promise<boolean> {
+  const { rows } = await (client ?? getPool()).query(
+    `SELECT 1 FROM legacy_migration_accounts a
+      WHERE ${isErasedLegacyAccountSql("a")} LIMIT 1`,
+  );
+  return rows.length > 0;
+}
+
+// An importer's records without those whose email address is present but
+// unsupported, while any account is erased: such an address can't be
+// compared with the erased ones, so it is held back and reported instead.
+export async function withoutUnsupportedEmails<
+  T extends { source: string; legacy_id: string | null; payload: any },
+>(client: PoolClient, input: T[]): Promise<{ kept: T[]; skipped: string[] }> {
+  const unsupported = (row: T) =>
+    classifyEmail(row.payload?.customer_email).kind === "unsupported";
+  if (!input.some(unsupported) || !(await anyLegacyAccountErased(client))) {
+    return { kept: input, skipped: [] };
+  }
+  return {
+    kept: input.filter((row) => !unsupported(row)),
+    skipped: input
+      .filter(unsupported)
+      .map(({ source, legacy_id }) => `${source}:${legacy_id}`),
   };
 }
 
@@ -500,12 +589,11 @@ async function erasedEmailKey(
 
 // The same in SQL, for an email SQL expression.
 export function canonicalEmailSql(email: string): string {
-  // trimmed like canonicalEmail; printable ASCII only, so lower() cannot
-  // depend on the database collation
-  // the ASCII whitespace JavaScript's trim() removes
+  // the same steps as classifyEmail: non-ASCII first, ASCII trim, then
+  // printable ASCII with one @, then lower()
   const trimmed = `btrim(${email}, E' \\t\\n\\r\\f\\x0B')`;
   const e = `lower(${trimmed})`;
-  return `(CASE WHEN ${email} IS NULL
+  return `(CASE WHEN ${email} IS NULL OR ${email} ~ '[^\\x01-\\x7f]'
       OR ${trimmed} !~ '^[!-~]+$'
       OR ${trimmed} !~ '^[^@]+@[^@]+$' THEN NULL
     WHEN split_part(${e}, '@', 2) IN ('gmail.com', 'googlemail.com')
@@ -745,6 +833,12 @@ export async function adminEraseLegacyAccount({
     const conflicts = candidates.filter((record) => !owned.includes(record));
 
     const refusals: string[] = [];
+    if (classifyEmail(account.email_address).kind === "unsupported") {
+      // its records could be neither found by address nor quarantined
+      refusals.push(
+        "the account's email address is not one erasure can compare (printable ASCII with one @); it needs a manual erasure decision",
+      );
+    }
     const { owned: ownedProjects = 0, shared: sharedProjects = 0 } =
       projects.rows[0] ?? {};
     if (ownedProjects > 0 || sharedProjects > 0) {
