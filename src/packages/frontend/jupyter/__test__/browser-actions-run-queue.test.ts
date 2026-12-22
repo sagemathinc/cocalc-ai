@@ -161,6 +161,22 @@ describe("JupyterActions run queue cleanup", () => {
     expect(actions.getJupyterClient).toHaveBeenCalled();
   });
 
+  it("does not run cells when the gate itself fails, and shows why", async () => {
+    const { actions, state } = gateActions();
+    actions.set_error = jest.fn();
+    actions.setRunGate(async () => {
+      throw Error("gate failed");
+    });
+    actions.runQueue.push([["a"], {}]);
+    await actions.runCells(["a"]);
+    expect(actions.getJupyterClient).not.toHaveBeenCalled();
+    expect(actions.runQueue).toHaveLength(0);
+    expect(state().get("pendingCells").has("a")).toBe(false);
+    expect(actions.set_error).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "gate failed" }),
+    );
+  });
+
   it("leaves a failed run's error to the gate's owner when it explains it", async () => {
     for (const explained of [true, false]) {
       const { actions } = gateActions();

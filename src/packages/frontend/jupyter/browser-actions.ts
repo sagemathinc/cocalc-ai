@@ -3906,8 +3906,9 @@ export class JupyterActions extends JupyterActions0 {
         try {
           proceed = await runGate.gate(kernel, held.signal);
         } catch (err) {
+          // not run: the kernel may be on a machine that isn't up
           console.warn("jupyter run gate", err);
-          proceed = true;
+          if (!this.isClosed() && !held.signal.aborted) this.set_error(err);
         } finally {
           if (this.heldRun === held) this.heldRun = undefined;
         }
