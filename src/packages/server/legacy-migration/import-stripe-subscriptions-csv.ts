@@ -6,6 +6,13 @@
 import { readFile } from "fs/promises";
 
 import getPool from "@cocalc/database/pool";
+import {
+  describeLegacyRawImport,
+  importedEmail,
+  type LegacyRawImportReport,
+  withLegacyMigrationWriterLock,
+  writeLegacyRawRecords,
+} from "./erase-account";
 
 const SOURCE = "stripe_subscriptions";
 
@@ -143,7 +150,9 @@ function normalizeRows(text: string): StripeSubscriptionCsvRow[] {
     .map((row) => ({
       subscription_id: clean(get(row, "id")) ?? "",
       stripe_customer_id: clean(get(row, "Customer ID")) ?? "",
-      customer_email: clean(get(row, "Customer Email")),
+      customer_email: importedEmail(get(row, "Customer Email"), {
+        lowercase: false,
+      }),
       plan: clean(get(row, "Plan")) ?? "",
       quantity: numberValue(get(row, "Quantity")) || 1,
       currency: (clean(get(row, "Currency")) ?? "").toLowerCase(),
@@ -180,38 +189,20 @@ async function ensureRawRecordsSchema(): Promise<void> {
   `);
 }
 
-async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
+async function upsertRows(
+  rows: StripeSubscriptionCsvRow[],
+): Promise<LegacyRawImportReport> {
   await ensureRawRecordsSchema();
-  await pool().query(
-    `
-    WITH input AS (
-      SELECT *
-        FROM jsonb_to_recordset($1::jsonb) AS x(
-          source TEXT,
-          legacy_id TEXT,
-          payload JSONB
-        )
-    )
-    INSERT INTO legacy_migration_raw_records (
-      source, legacy_id, payload, created, updated
-    )
-    SELECT source, legacy_id, payload, NOW(), NOW()
-      FROM input
-     WHERE COALESCE(source, '') <> ''
-       AND COALESCE(legacy_id, '') <> ''
-    ON CONFLICT (source, legacy_id) DO UPDATE SET
-      payload=EXCLUDED.payload,
-      updated=NOW()
-    `,
-    [
-      JSON.stringify(
+  return await withLegacyMigrationWriterLock(
+    async (client) =>
+      await writeLegacyRawRecords(
+        client,
         rows.map((row) => ({
           source: SOURCE,
           legacy_id: row.subscription_id,
           payload: row,
         })),
       ),
-    ],
   );
 }
 
@@ -233,24 +224,32 @@ function summarize(rows: StripeSubscriptionCsvRow[]): void {
   }
 }
 
-async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+// The whole import, as the command line runs it (exported for tests).
+export async function runStripeSubscriptionsCsvImport(
+  argv: string[],
+): Promise<void> {
+  const options = parseArgs(argv);
   const rows = normalizeRows(await readFile(options.file!, "utf8"));
   console.log(`${options.apply ? "apply" : "dry-run"} ${options.file}`);
   summarize(rows);
   if (options.apply) {
-    await upsertRows(rows);
-    console.log(`imported ${rows.length} Stripe subscription row(s)`);
+    const { warnings, summary } = describeLegacyRawImport(
+      await upsertRows(rows),
+    );
+    for (const warning of warnings) console.warn(warning);
+    console.log(`${SOURCE}: ${summary}`);
   }
 }
 
-main()
-  .catch((err) => {
-    console.error(err);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    if (poolUsed) {
-      await getPool().end();
-    }
-  });
+if (require.main === module) {
+  runStripeSubscriptionsCsvImport(process.argv.slice(2))
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      if (poolUsed) {
+        await getPool().end();
+      }
+    });
+}
