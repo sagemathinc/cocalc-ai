@@ -26,6 +26,7 @@ function adminDeps(overrides: Record<string, any> = {}) {
           adminSupport: {},
           adminCrashes: {},
           purchases: {},
+          legacyMigration: {},
         },
       };
       Object.assign(ctx.hub.system, overrides.system ?? {});
@@ -36,6 +37,7 @@ function adminDeps(overrides: Record<string, any> = {}) {
       Object.assign(ctx.hub.adminSupport, overrides.adminSupport ?? {});
       Object.assign(ctx.hub.adminCrashes, overrides.adminCrashes ?? {});
       Object.assign(ctx.hub.purchases, overrides.purchases ?? {});
+      Object.assign(ctx.hub.legacyMigration, overrides.legacyMigration ?? {});
       return await fn(ctx);
     },
     resolveAccountByIdentifier: async (_ctx: unknown, identifier: string) => ({
@@ -454,6 +456,54 @@ test("scheduled collection expiry repair previews by default and forwards review
     commit: false,
   });
   assert.deepEqual(captured[1], { ...captured[0], commit: true });
+});
+
+test("legacy account erase previews by default and forwards the audit reason", async () => {
+  const captured: any[] = [];
+  const program = new Command();
+  registerAdminCommand(
+    program,
+    adminDeps({
+      legacyMigration: {
+        adminEraseLegacyAccount: async (opts) => {
+          captured.push(opts);
+          return {};
+        },
+      },
+    }) as any,
+  );
+  const args = [
+    "node",
+    "test",
+    "admin",
+    "legacy-account",
+    "erase",
+    "legacy-1",
+    "--reason",
+    "synthetic erasure request",
+  ];
+  await program.parseAsync(args);
+  await program.parseAsync([
+    ...args,
+    "--support-reference",
+    "ref-1",
+    "--force-linked",
+    "--commit",
+  ]);
+  assert.deepEqual(captured[0], {
+    legacy_account_id: "legacy-1",
+    reason: "synthetic erasure request",
+    support_reference: undefined,
+    force_linked: false,
+    commit: false,
+  });
+  assert.deepEqual(captured[1], {
+    legacy_account_id: "legacy-1",
+    reason: "synthetic erasure request",
+    support_reference: "ref-1",
+    force_linked: true,
+    commit: true,
+  });
 });
 
 test("admin host logs forwards audited bounded log options", async () => {
