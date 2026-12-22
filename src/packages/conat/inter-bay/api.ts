@@ -3907,6 +3907,7 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "extendVmAutoStop"
   | "deleteVm"
   | "setVmTtl"
   | "setVmFundingMode"

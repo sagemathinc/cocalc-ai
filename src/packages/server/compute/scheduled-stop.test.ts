@@ -6,6 +6,7 @@ import { ensureComputeScheduledStopSchema } from "./schema";
 import {
   createStopSchedule,
   startStopSchedule,
+  extendScheduledVmStop,
   requestScheduledVmState,
   enqueueScheduledComputeStops,
   scheduledStopLockKey,
@@ -188,6 +189,100 @@ describe("durable scheduled stops", () => {
     expect(updated.stop_at!.valueOf()).toBeGreaterThan(
       Date.now() + 119 * 60_000,
     );
+  });
+  describe("extending the auto-stop", () => {
+    const extend = async (row: ComputeVmRow, opts: any = {}) =>
+      await extendScheduledVmStop({
+        vm_id: row.id,
+        owner_account_id: row.owner_account_id,
+        extend_minutes: 60,
+        stop_generation: row.stop_generation ?? 0,
+        idempotency_key: randomUUID(),
+        ...opts,
+      });
+    const inMinutes = (n: number) => new Date(Date.now() + n * 60_000);
+
+    it("moves the current deadline, each request once, and keeps the saved choice", async () => {
+      const seen = await vm(getConfiguredBayId(), inMinutes(10));
+      const idempotency_key = randomUUID();
+      const first = await extend(seen, { idempotency_key });
+      expect(first.stop_at!.valueOf()).toBe(
+        seen.stop_at!.valueOf() + 60 * 60_000,
+      );
+      expect((await extend(seen, { idempotency_key })).stop_at).toEqual(
+        first.stop_at,
+      );
+      // another view that still shows the old deadline adds to the new one
+      const second = await extend(seen);
+      expect(second.stop_at!.valueOf()).toBe(
+        seen.stop_at!.valueOf() + 120 * 60_000,
+      );
+      expect(second).toMatchObject({
+        stop_after_minutes: 360,
+        stop_generation: seen.stop_generation,
+        state: "ready",
+        desired_state: "running",
+      });
+    });
+
+    it("starts nothing when the VM stopped meanwhile", async () => {
+      const seen = await vm(getConfiguredBayId(), inMinutes(10));
+      const stopped = await requestScheduledVmState({
+        vm: seen,
+        desired_state: "stopped",
+        actor_kind: "human",
+        idempotency_key: randomUUID(),
+      });
+      for (const stop_generation of [
+        seen.stop_generation,
+        stopped.stop_generation,
+      ]) {
+        await expect(extend(seen, { stop_generation })).rejects.toThrow(
+          "no longer running",
+        );
+      }
+      expect(await getComputeVmById(seen.id)).toMatchObject({
+        desired_state: "stopped",
+        stop_at: seen.stop_at,
+      });
+    });
+
+    it("refuses a VM that was started again, is past its deadline or expired, or is not the caller's", async () => {
+      const seen = await vm(getConfiguredBayId(), inMinutes(10));
+      const stopped = await requestScheduledVmState({
+        vm: seen,
+        desired_state: "stopped",
+        actor_kind: "human",
+        idempotency_key: randomUUID(),
+      });
+      const restarted = await requestScheduledVmState({
+        vm: stopped,
+        desired_state: "running",
+        stop_after_minutes: 600,
+        actor_kind: "human",
+        idempotency_key: randomUUID(),
+      });
+      await expect(extend(seen)).rejects.toThrow("started again");
+      expect((await getComputeVmById(seen.id))!.stop_at).toEqual(
+        restarted.stop_at,
+      );
+      await expect(
+        extend(restarted, { owner_account_id: randomUUID() }),
+      ).rejects.toThrow("belongs to another bay");
+      await expect(extend(restarted, { extend_minutes: 0 })).rejects.toThrow(
+        "extend_minutes",
+      );
+      await expect(extend(await vm())).rejects.toThrow("no longer running");
+      await expect(
+        extend(await vm(getConfiguredBayId(), null)),
+      ).rejects.toThrow("no auto-stop");
+      const expired = await vm(getConfiguredBayId(), inMinutes(10));
+      await getPool().query(
+        "UPDATE compute_vms SET expires_at=NOW() - INTERVAL '1 minute' WHERE id=$1",
+        [expired.id],
+      );
+      await expect(extend(expired)).rejects.toThrow("no longer running");
+    });
   });
   it("rejects an expired agent restart without changing durable state", async () => {
     const due = await vm();
