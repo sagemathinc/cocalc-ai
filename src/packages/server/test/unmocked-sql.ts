@@ -13,8 +13,6 @@
 
 export const UNMOCKED_SQL = "unmocked SQL in a DB-mocked suite";
 
-const heldLocks = new Set<string>();
-
 function refuse(): never {
   throw new Error(UNMOCKED_SQL);
 }
@@ -34,21 +32,6 @@ export function unmockedSqlPoolModule() {
     getTransactionClient: async () => refuse(),
     getPoolClient: async () => refuse(),
     getClient: () => refuse(),
-    // advisory locks, emulated in process (busy while held), not SQL
-    withSessionAdvisoryLock: async <T>({
-      lockKey,
-      fn,
-    }: {
-      lockKey: string;
-      fn: () => Promise<T>;
-    }): Promise<T | undefined> => {
-      if (heldLocks.has(lockKey)) return undefined;
-      heldLocks.add(lockKey);
-      try {
-        return await fn();
-      } finally {
-        heldLocks.delete(lockKey);
-      }
-    },
+    withSessionAdvisoryLock: async () => refuse(),
   };
 }

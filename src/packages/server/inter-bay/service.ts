@@ -417,7 +417,6 @@ import {
 } from "@cocalc/server/project-host/admission";
 import {
   closeDedicatedHostPurchaseSessionLocal,
-  settleDedicatedHostStopLocal,
   recordDedicatedHostMeteredUsageLocal,
   reconcileDedicatedHostPurchaseSessionLocal,
 } from "@cocalc/server/project-host/spend";
@@ -1566,8 +1565,6 @@ async function startAccountLocalService(): Promise<void> {
     closeDedicatedHostPurchaseSession: async (opts) => {
       await closeDedicatedHostPurchaseSessionLocal(opts);
     },
-    settleDedicatedHostStop: async (opts) =>
-      await settleDedicatedHostStopLocal(opts),
     recordDedicatedHostMeteredUsage: async (opts) => {
       return await recordDedicatedHostMeteredUsageLocal(opts);
     },

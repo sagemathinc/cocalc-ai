@@ -87,7 +87,6 @@ import {
   removeComputeVmSshPublicKey,
   resolveOwnedComputeVm,
   updateComputeVm,
-  updateComputeVmPatchingMetadata,
 } from "@cocalc/server/compute/db";
 import type {
   ComputeVmInstanceTimingRow,
@@ -3043,15 +3042,16 @@ async function setVmFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  // (only this key, on the locked row: the VM read above is stale by now)
-  const next = (await updateComputeVmPatchingMetadata(
-    vm.id,
-    { billing_state: "transitioning" },
-    (metadata) => ({
-      ...metadata,
-      billing: { ...metadata.billing, pending_funding_mode: fundingMode },
-    }),
-  ))!;
+  const next = (await updateComputeVm(vm.id, {
+    billing_state: "transitioning",
+    metadata: {
+      ...vm.metadata,
+      billing: {
+        ...vm.metadata?.billing,
+        pending_funding_mode: fundingMode,
+      },
+    },
+  }))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3253,30 +3253,26 @@ async function setVmMachineTypeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  // (its metadata keys only, on the locked row: the VM read above is stale)
-  const next = (await updateComputeVmPatchingMetadata(
-    vm.id,
-    {
-      machine_type: machine.machine_type,
-      boot_disk_gb: bootDiskGb,
-      cpu: machine.cpu,
-      ram_gb: machine.ram_gb,
-      gpu_type: machine.gpu_type,
-      gpu_count: machine.gpu_count,
-      provider_spec: {
-        ...machine.provider_spec,
-        operating_system: vm.operating_system,
-        operating_system_version: vm.operating_system_version,
-      },
-      os_license_hourly_price: `${osLicenseHourlyPrice}`,
-      spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-      on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
+  const next = (await updateComputeVm(vm.id, {
+    machine_type: machine.machine_type,
+    boot_disk_gb: bootDiskGb,
+    cpu: machine.cpu,
+    ram_gb: machine.ram_gb,
+    gpu_type: machine.gpu_type,
+    gpu_count: machine.gpu_count,
+    provider_spec: {
+      ...machine.provider_spec,
+      operating_system: vm.operating_system,
+      operating_system_version: vm.operating_system_version,
     },
-    (metadata) => ({
-      ...metadata,
+    os_license_hourly_price: `${osLicenseHourlyPrice}`,
+    spot_hourly_price: `${spotRate.hourly_cost_usd}`,
+    on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
+    metadata: {
+      ...vm.metadata,
       machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
       billing: {
-        ...metadata.billing,
+        ...vm.metadata?.billing,
         spot_supported: spotSupported,
         running_rates: {
           spot: spotRate,
@@ -3286,8 +3282,8 @@ async function setVmMachineTypeLocal(opts: {
         // a cap from the previous machine no longer matches the Spot rate
         nebius_spot: nebiusSpot,
       },
-    }),
-  ))!;
+    },
+  }))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3345,11 +3341,7 @@ async function setVmPricingModelLocal(opts: {
   // Switching a stopped Nebius VM to Spot sets a new cap and Spot rate from a
   // live quote (#684); the stored Spot rate may be the daily catalog's.
   let nebiusSpotUpdate:
-    | {
-        spot_hourly_price: string;
-        // the billing keys it sets, patched on the locked row
-        billing: Record<string, any>;
-      }
+    | { spot_hourly_price: string; metadata: ComputeVmRow["metadata"] }
     | undefined;
   if (
     opts.pricing_model === "spot" &&
@@ -3380,7 +3372,17 @@ async function setVmPricingModelLocal(opts: {
     const spotRate = rateWithProviderCost(vm.provider, priced.rate, settings);
     nebiusSpotUpdate = {
       spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-      billing: { spot: spotRate, nebius_spot: priced.spot },
+      metadata: {
+        ...vm.metadata,
+        billing: {
+          ...vm.metadata?.billing,
+          running_rates: {
+            ...vm.metadata?.billing?.running_rates,
+            spot: spotRate,
+          },
+          nebius_spot: priced.spot,
+        },
+      },
     };
   }
   const hourlyRate = Number(
@@ -3407,36 +3409,13 @@ async function setVmPricingModelLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const pricingUpdates: Partial<ComputeVmRow> = {
+  const next = (await updateComputeVm(vm.id, {
+    ...(nebiusSpotUpdate ?? {}),
     desired_pricing_model: opts.pricing_model,
     effective_pricing_model: opts.pricing_model,
     spot_recovery_state: { phase: "idle" },
     error: null,
-  };
-  const spotBilling = nebiusSpotUpdate?.billing;
-  const next = (
-    nebiusSpotUpdate && spotBilling
-      ? await updateComputeVmPatchingMetadata(
-          vm.id,
-          {
-            ...pricingUpdates,
-            spot_hourly_price: nebiusSpotUpdate.spot_hourly_price,
-          },
-          // (only these keys, on the locked row: the VM read above is stale)
-          (metadata) => ({
-            ...metadata,
-            billing: {
-              ...metadata.billing,
-              running_rates: {
-                ...metadata.billing?.running_rates,
-                spot: spotBilling.spot,
-              },
-              nebius_spot: spotBilling.nebius_spot,
-            },
-          }),
-        )
-      : await updateComputeVm(vm.id, pricingUpdates)
-  )!;
+  }))!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,

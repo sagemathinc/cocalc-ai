@@ -100,7 +100,6 @@ jest.mock("./provider", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: async () => undefined,
-  settleDedicatedHostStopForAccount: async () => ({ outcome: "applied" }),
 }));
 
 import {

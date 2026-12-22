@@ -154,12 +154,6 @@ jest.mock("@cocalc/server/compute/db", () => ({
   ...jest.requireActual("@cocalc/server/compute/db"),
   insertComputeVm: (...a: any[]) => (insertComputeVm as any)(...a),
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
-  // (the metadata patch, applied to the owned row: one recorded update)
-  updateComputeVmPatchingMetadata: (id: string, updates: any, patch: any) =>
-    (updateComputeVm as any)(id, {
-      ...updates,
-      metadata: patch(ownedVm?.metadata ?? {}),
-    }),
   allocateComputeVmPublicHostname: async () => "vm.example",
   resolveOwnedComputeVm: async () => ownedVm,
   appendComputeEvent: async () => undefined,
