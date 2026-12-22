@@ -19,6 +19,7 @@ import {
   writeHarnessCredentialSelection,
 } from "../harness-credential-selection";
 import {
+  catalogRevisionMatches,
   claudeCredentialTrustWarning,
   HarnessRuntimeSummary,
   HarnessRuntimeControl,
@@ -1232,4 +1233,72 @@ test("a stored CoCalc Membership choice shows as selected", async () => {
     list.mockRestore();
     getStore.mockRestore();
   }
+});
+
+describe("model catalogs across a release rollout", () => {
+  const claudeProfile = () =>
+    qualifiedHarnessRuntime("claude-code", "/home/user").profile;
+  const pin = () => claudeProfile().revision;
+
+  test("a custom profile needs its exact revision", () => {
+    const { profile } = customRuntime(draft, "/home/user");
+    expect(catalogRevisionMatches(profile, draft.revision, false)).toBe(true);
+    expect(catalogRevisionMatches(profile, "0.99.0", true)).toBe(false);
+  });
+
+  test("a qualified profile accepts its pin, a newer host pin, and a live superseded one", () => {
+    const profile = claudeProfile();
+    expect(catalogRevisionMatches(profile, pin(), false)).toBe(true);
+    // A host ahead of this client: its catalog describes what it runs.
+    expect(catalogRevisionMatches(profile, "99.0.0", false)).toBe(true);
+    // A host behind this client: only a catalog it reported live counts.
+    expect(catalogRevisionMatches(profile, "0.93.0", false)).toBe(false);
+    expect(catalogRevisionMatches(profile, "0.93.0", true)).toBe(true);
+    for (const live of [false, true]) {
+      expect(catalogRevisionMatches(profile, "old", live)).toBe(false);
+      expect(catalogRevisionMatches(profile, undefined, live)).toBe(false);
+    }
+  });
+
+  test("a reported catalog from a newer host pin offers its models", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    render(
+      <HarnessRuntimeControl
+        compact
+        runtime={runtime}
+        reported={{
+          profile: { ...runtime.profile, revision: "99.0.0" },
+          controls: claudeControls,
+        }}
+        onSettings={jest.fn()}
+      />,
+    );
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+  });
+
+  test("a stale catalog from a superseded pin is replaced by live discovery", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    const older = { ...runtime.profile, revision: "0.93.0" };
+    const onDiscover = jest.fn(async () => ({
+      profile: older,
+      controls: claudeControls,
+    }));
+    render(
+      <HarnessRuntimeControl
+        compact
+        runtime={runtime}
+        reported={{ profile: older, controls: claudeControls }}
+        onSettings={jest.fn()}
+        onDiscover={onDiscover}
+      />,
+    );
+    // The stored catalog is not used; the host is asked, and its live
+    // answer is, though the host still runs the older pin.
+    await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+  });
 });

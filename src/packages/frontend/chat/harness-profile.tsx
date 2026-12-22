@@ -17,8 +17,14 @@ import {
   parseAcpHarnessProfile,
   parseAcpHarnessRuntime,
 } from "@cocalc/util/ai/runtime";
-import type { AcpHarnessRuntime } from "@cocalc/util/ai/runtime";
-import { getQualifiedHarnessCandidate } from "@cocalc/util/ai/qualified-harnesses";
+import type {
+  AcpHarnessProfile,
+  AcpHarnessRuntime,
+} from "@cocalc/util/ai/runtime";
+import {
+  getQualifiedHarnessCandidate,
+  isQualifiedHarnessRevision,
+} from "@cocalc/util/ai/qualified-harnesses";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { redux, useTypedRedux } from "@cocalc/frontend/app-framework";
 import type { ExternalCredentialInfo } from "@cocalc/conat/hub/api/system";
@@ -90,6 +96,30 @@ export function claudeCredentialTrustWarning(
 }
 
 const CATALOG_TTL_MS = 30 * 60_000;
+
+/**
+ * Whether a model catalog reported for `revision` describes this profile.
+ * A custom profile needs its exact revision. A qualified one runs the host's
+ * own pin, which differs from this client's while a release rolls out: a
+ * catalog the host just reported live describes what it runs, and a stored
+ * one is usable unless it names a pin this client knows was superseded (an
+ * older adapter, with other models).
+ */
+export function catalogRevisionMatches(
+  profile: AcpHarnessProfile,
+  revision: unknown,
+  live: boolean,
+): boolean {
+  if (revision === profile.revision) return true;
+  if (profile.version !== 2 || !isQualifiedHarnessRevision(revision))
+    return false;
+  const candidate = getQualifiedHarnessCandidate(profile.id);
+  if (!candidate) return false;
+  return (
+    live ||
+    !(candidate.package.supersededVersions ?? []).includes(revision as string)
+  );
+}
 const discoveredCatalogs = new Map<
   string,
   { profile: unknown; controls: unknown; at: number }
@@ -530,12 +560,15 @@ function HarnessRuntimeSummaryContent({
     threadKey,
   );
   let controls: HarnessSessionControls | undefined;
-  for (const candidate of [
-    discovered?.reportedAtLoad === JSON.stringify(reported)
-      ? discovered
-      : undefined,
-    JSON.stringify(reported) !== ignoredReported ? reported : undefined,
-  ]) {
+  for (const [candidate, live] of [
+    [
+      discovered?.reportedAtLoad === JSON.stringify(reported)
+        ? discovered
+        : undefined,
+      true,
+    ],
+    [JSON.stringify(reported) !== ignoredReported ? reported : undefined, false],
+  ] as const) {
     try {
       const snapshot = candidate as {
         profile: unknown;
@@ -544,8 +577,11 @@ function HarnessRuntimeSummaryContent({
       if (
         // A catalog from a superseded harness pin describes other models,
         // even though its profile now parses as the current one.
-        (snapshot.profile as { revision?: unknown })?.revision ===
-          profile.revision &&
+        catalogRevisionMatches(
+          profile,
+          (snapshot.profile as { revision?: unknown })?.revision,
+          live,
+        ) &&
         JSON.stringify(parseAcpHarnessProfile(snapshot.profile)) ===
           JSON.stringify(profile)
       ) {
