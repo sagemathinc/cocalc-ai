@@ -3211,9 +3211,15 @@ async function recordAcceptedCreate(
               return {};
             }
             outcome = "conflict";
+            const zone = sent ? (sent.zone ?? null) : (row.zone ?? null);
+            // (recorded again, not twice; the same id in another zone is
+            // another instance, and stays recorded)
             const conflicts: ConflictingInstance[] = (
               row.metadata?.conflicting_instances ?? []
-            ).filter((c: ConflictingInstance) => c.instance_id !== assigned);
+            ).filter(
+              (c: ConflictingInstance) =>
+                c.instance_id !== assigned || (c.zone ?? null) !== zone,
+            );
             return {
               metadata: {
                 ...(row.metadata ?? {}),
@@ -3224,7 +3230,7 @@ async function recordAcceptedCreate(
                     generation,
                     requested_at: sent?.requested_at ?? acceptedAt,
                     region: sent?.region ?? row.region,
-                    zone: sent ? (sent.zone ?? null) : (row.zone ?? null),
+                    zone,
                     recorded_at: acceptedAt,
                   },
                 ],

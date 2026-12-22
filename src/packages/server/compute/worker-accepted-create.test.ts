@@ -1323,6 +1323,35 @@ describe("a late first answer and a newer create", () => {
     },
   );
 
+  it("a second conflicting instance with the same id in another zone does not replace the first; the same one is recorded once", async () => {
+    // (a GCP id is the name, so it is the same in every zone)
+    vmRow = replacement();
+    afterCreateMade = () => {
+      vmRow = {
+        ...vmRow,
+        metadata: {
+          ...vmRow.metadata,
+          provider_create: bPending(),
+          conflicting_instances: [
+            { instance_id: NEW_ID, generation: 1, zone: "zone-a" },
+            { instance_id: NEW_ID, generation: 1, zone: null },
+          ],
+        },
+      };
+    };
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "kept as a conflicting instance",
+    );
+    expect(vmRow.metadata.conflicting_instances).toEqual([
+      { instance_id: NEW_ID, generation: 1, zone: "zone-a" },
+      expect.objectContaining({
+        instance_id: NEW_ID,
+        generation: 2,
+        zone: null,
+      }),
+    ]);
+  });
+
   it("GCP: the same id (the name) in another zone is a conflicting instance, not the VM's", () => {
     const gcpVm = {
       provider: "gcp",
