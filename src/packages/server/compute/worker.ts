@@ -2157,6 +2157,9 @@ export function managedVmProjectAccessNeedsSync(
   const hasProjectAccessHistory = access.length > 0 || recordedKeys.length > 0;
   return (
     desiredKeys.join("\n") !== recordedKeys.join("\n") ||
+    // running, but a lost worker left the projects' "stopped" SSH config
+    ((opts.require_provider_persistence ?? true) &&
+      vm.metadata?.project_ssh_config_stopped === true) ||
     ((opts.require_provider_persistence ?? true) &&
       hasProjectAccessHistory &&
       providerFingerprint !== expectedProviderFingerprint) ||
@@ -2196,6 +2199,7 @@ async function syncVmProjectAccess(
   let next = (await updateVmPatchingMetadata(vm.id, {}, (metadata) => ({
     ...metadata,
     project_ssh_public_keys: desiredKeys,
+    ...(vm.public_ip ? {} : { project_ssh_config_stopped: true }),
   })))!;
   if (enabled) {
     await observeVmPhase(next, "sync_project_ssh_authorized_keys", async () =>
@@ -2259,6 +2263,12 @@ async function syncVmProjectAccess(
         sync_failed: true,
       });
     }
+  }
+  if (vm.public_ip && next.metadata?.project_ssh_config_stopped) {
+    await updateVmPatchingMetadata(vm.id, {}, (metadata) => ({
+      ...metadata,
+      project_ssh_config_stopped: false,
+    }));
   }
   next = (await getComputeVmById(vm.id)) ?? next;
   return next;
@@ -3460,8 +3470,8 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   const networkState =
     current.desired_state === "running"
       ? current
-      : // projects' SSH config stops pointing at the address being released
-        // (it may soon be someone else's machine): written as stopped
+      : // projects' SSH config says "stopped" before the address is released
+        // (it may soon be someone else's machine)
         await releaseVmNetwork(
           await syncVmProjectAccess({ ...current, public_ip: null }, false),
         );
@@ -3925,8 +3935,8 @@ async function reconcile(vm: ComputeVmRow) {
       // the provider finished the stop after all
       vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
-    // the address goes away with the server: projects' SSH config must stop
-    // pointing at it (it may be reused by someone else's machine)
+    // the address goes away with the server (and may soon be someone else's
+    // machine): projects' SSH config must say "stopped"
     const releasedAddress = !!vm.public_ip;
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
       vm = await releaseVmNetwork(vm);

@@ -150,7 +150,11 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
   },
 }));
 
-import { handleComputeWork, noCapacityMessage } from "./worker";
+import {
+  handleComputeWork,
+  managedVmProjectAccessKeyFingerprint,
+  noCapacityMessage,
+} from "./worker";
 import { ComputeCapacityError } from "./providers/types";
 
 function vm(overrides: any = {}) {
@@ -202,18 +206,18 @@ beforeEach(() => {
   };
 });
 
-describe("stopping a VM", () => {
-  it("points the projects' SSH config away from the released address", async () => {
-    mockGrants = [
-      {
-        vm_id: "11111111-1111-4111-8111-111111111111",
-        project_id: "44444444-4444-4444-8444-444444444444",
-        ssh_public_key: "ssh-ed25519 AAAAproject",
-        state: "ready",
-        revoked_at: null,
-        metadata: {},
-      },
-    ];
+describe("the projects' SSH config of a VM that stops and starts", () => {
+  const grant = {
+    vm_id: "11111111-1111-4111-8111-111111111111",
+    project_id: "44444444-4444-4444-8444-444444444444",
+    ssh_public_key: "ssh-ed25519 AAAAproject",
+    state: "ready",
+    revoked_at: null,
+    metadata: {},
+  };
+
+  it("says the VM is stopped before its address is released", async () => {
+    mockGrants = [grant];
     vmRow = vm({
       state: "stopping",
       desired_state: "stopped",
@@ -235,6 +239,39 @@ describe("stopping a VM", () => {
         enabled: true,
       }),
     );
+    expect(vmRow.metadata.project_ssh_config_stopped).toBe(true);
+  });
+
+  it("is repaired if the worker was lost after the VM became ready", async () => {
+    mockGrants = [grant];
+    vmRow = vm({
+      state: "ready",
+      public_ip: "1.2.3.4",
+      public_hostname: "vmd-x.example.test",
+      dns_state: "ready",
+      home_volume_id: null,
+      metadata: {
+        project_ssh_public_keys: [grant.ssh_public_key],
+        project_ssh_provider_key_fingerprint:
+          managedVmProjectAccessKeyFingerprint(mockGrants),
+        project_ssh_config_stopped: true,
+      },
+    });
+    const reconcile = () =>
+      handleComputeWork({
+        id: "w",
+        resource_kind: "vm",
+        resource_id: vmRow.id,
+        action: "reconcile",
+        idempotency_key: "reconcile-1",
+      } as any);
+    await reconcile();
+    expect(sshConfigSyncs).toEqual([
+      expect.objectContaining({ stopped: false, enabled: true }),
+    ]);
+    // (control) once: the next pass has nothing to do
+    await reconcile();
+    expect(sshConfigSyncs).toHaveLength(1);
   });
 });
 
