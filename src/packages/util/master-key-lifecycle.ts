@@ -47,9 +47,6 @@ export type SiteMasterKeyPurpose =
   | "project-secrets:v1"
   // Keyed hashes of session ids in the federated connector access audit.
   | "federated-audit-session:v1"
-  // Keyed hashes of an erased legacy account's email address, so importers
-  // can quarantine records naming only that address.
-  | "legacy-erasure-email:v1"
   // Sealed bay configuration in R2; derived identically by
   // src/scripts/bay-systemd/libexec/bay-config-escrow.mjs, which must run with
   // no dependencies on a fresh machine during a restore.
@@ -597,29 +594,6 @@ export async function getSiteMasterKeyring(
   opts: SiteMasterKeyPathOptions & { keyringPath?: string } = {},
 ): Promise<SiteMasterKeyEntry[]> {
   const active = await getOrCreateSiteMasterKey(opts);
-  const activeId = siteMasterKeyId(active);
-  return [
-    { id: activeId, key: active, role: "active" },
-    ...(await readSiteMasterKeyring(opts)).filter(
-      (entry) => entry.id !== activeId,
-    ),
-  ];
-}
-
-/**
- * Like getSiteMasterKeyring, but never creates a site master key: it throws
- * when the active key is missing. For callers that must fail closed rather
- * than proceed with a fresh key (one that matches no keyed hash made
- * before, e.g. from an operator shell on another host).
- */
-export async function readExistingSiteMasterKeyring(
-  opts: SiteMasterKeyPathOptions & { keyringPath?: string } = {},
-): Promise<SiteMasterKeyEntry[]> {
-  const file = resolveSiteMasterKeyFile(opts);
-  const active = await readOptionalMasterKeyFile(file.path);
-  if (active == null) {
-    throw new Error(`no site master key at ${file.path}`);
-  }
   const activeId = siteMasterKeyId(active);
   return [
     { id: activeId, key: active, role: "active" },

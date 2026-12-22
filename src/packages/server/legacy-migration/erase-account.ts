@@ -34,34 +34,23 @@ listed. A record an earlier erasure deleted is only a candidate when it
 reappears: it is deleted again only if it passes the same test.
 
 The tombstone keeps, besides the payment record, the deleted (source,
-legacy_id) pairs, so no importer restores them. It also keeps an HMAC-SHA256
-of the canonical email address (email_key, with the id of the master key it
-was computed with). This is retained pseudonymous data, kept only so the
-importers can quarantine later records that name that address and are
-attributed to no live account. Its key is derived from the site master key
-(purpose legacy-erasure-email:v1), which is held outside the database. The
-keyring must still hold every key id a tombstone names: otherwise erasure
-and every import of a record with a supported address fail closed (checked
-under the lock, on the same transaction; an erasure checks only when it
-needs a key: a fresh one of an account with a supported address, or a
-re-sweep with a candidate that has one). Without a master key an erasure is
-refused, as is an import of a record with a supported address; records with
-no or an unsupported address need no key. When a record's address can no
-longer be compared (an erased account without a key), the record is a
-conflict. Unsupported addresses (anything but printable ASCII with one @)
-are never trimmed or folded by the importers: while any account is erased
-they are held back, and an account with one is refused. Gap: rows imported
-before this change may already hold a folded address (a Kelvin sign stored
-as "k"), which can't be recovered; and existing email-only rows with an
-unsupported address are not candidates, so erasure neither finds nor
-reports them. An import skips a record that matches an erased address unless it is
-positively attributed to a live account (a live account's id in its metadata,
-or a live account's customer id); unknown or missing attribution is
-quarantined. Every quarantined record, and every skipped record that also
-names a live account, is reported for review. Gap: once the address is
-erased, a repeat erasure cannot find a record that names only that address
-under a new id (it no longer knows the address); the importers' quarantine is
-what keeps such records out, and it fails closed without the key.
+legacy_id) pairs, so no importer restores them; the importers also skip any
+record that names an erased account by id or Stripe customer id. It keeps
+no form of the email address, not even a keyed hash (a policy decision). So
+once an account is erased:
+- a later record that names only its old address (a new id, with no
+  account id or customer id) is imported, and a repeat erasure cannot find
+  it: a known gap;
+- a reappearing candidate's customer email can no longer be compared with
+  the erased address, so such a record is a conflict (it might be another
+  person's).
+Addresses erasure can't compare (anything but printable ASCII with exactly
+one @, after an ASCII-only trim) are never trimmed or folded by the
+importers, and an account with one is refused. Gap: rows imported before
+this change may already hold a folded address (a Kelvin sign stored as "k")
+or a coerced id, which can't be recovered here; and existing email-only
+rows with an unsupported address are not candidates, so erasure neither
+finds nor reports them.
 
 Concurrency. Every writer of legacy rows tied to an account (both importers'
 account, project and raw-record upserts, email links including the bulk
@@ -95,17 +84,8 @@ Copies outside this database (the original dump files, database backups)
 are not touched; operators handle those.
 */
 
-import { createHmac } from "node:crypto";
-import { secrets } from "@cocalc/backend/data";
-import {
-  deriveSiteMasterKeyring,
-  readExistingSiteMasterKeyring,
-} from "@cocalc/util/master-key-lifecycle";
 import getLogger from "@cocalc/backend/logger";
-import getPool, {
-  getTransactionClient,
-  type PoolClient,
-} from "@cocalc/database/pool";
+import { getTransactionClient, type PoolClient } from "@cocalc/database/pool";
 import type {
   LegacyMigrationAdminEraseLegacyAccountOptions,
   LegacyMigrationAdminEraseLegacyAccountResponse,
@@ -213,49 +193,8 @@ export function withoutErasedLegacyUsersSql(legacyUsers: string): string {
   ), '{}'::text[]))`;
 }
 
-// SQL true when an erased account's (alias) email key matches the record's
-// email keys and the record is not positively attributed to a live account
-// (by a live account's id in its metadata, or a live account's customer id):
-// such a record is quarantined. Unknown or missing attribution is
-// quarantined too (and reported for review).
-function emailKeyMatchSql({
-  payload,
-  emailKeys,
-  erased,
-}: {
-  payload: string;
-  emailKeys: string;
-  erased: string;
-}): string {
-  return `${erased}.metadata->'${ERASED_METADATA_KEY}'->>'email_key' = ANY(${emailKeys})
-    AND NOT ${liveAttributionSql(payload)}`;
-}
-
 // A well-formed Stripe customer id.
 const STRIPE_CUSTOMER_ID = /^cus_[A-Za-z0-9]+$/;
-const STRIPE_CUSTOMER_ID_SQL = "^cus_[A-Za-z0-9]+$";
-
-// SQL: a payload field's text only when it is a JSON string (->> would also
-// turn the number 7 into "7", or an object into its JSON text).
-function jsonStringSql(payload: string, field: string): string {
-  return `(CASE WHEN jsonb_typeof(${payload}->'${field}') = 'string'
-    THEN ${payload}->>'${field}' END)`;
-}
-
-// SQL true when the record names a live (not erased) legacy account by id
-// in its Stripe metadata or by Stripe customer id. Only JSON strings count:
-// the live exception lets a record with an erased address in.
-function liveAttributionSql(payload: string): string {
-  return `EXISTS (
-    SELECT 1 FROM legacy_migration_accounts live
-     WHERE NOT ${isErasedLegacyAccountSql("live")}
-       AND (live.legacy_account_id = ${jsonStringSql(payload, "account_id_metadata")}
-            -- the live account's stored id must be well-formed too: an
-            -- older import stored the number 123 as "123"
-            OR (live.stripe_customer_id COLLATE "C" ~ '${STRIPE_CUSTOMER_ID_SQL}'
-                AND live.stripe_customer_id = ${jsonStringSql(payload, "stripe_customer_id")}))
-  )`;
-}
 
 // SQL true unless the raw dump record (source, legacy_id and payload SQL
 // expressions) belongs to an erased account: it was deleted by an erasure,
@@ -265,13 +204,10 @@ export function notErasedRawRecordSql({
   source,
   legacyId,
   payload,
-  emailKeys,
 }: {
   source: string;
   legacyId: string;
   payload: string;
-  // text[] SQL expression: the record's email keys (legacyErasureEmailKeys)
-  emailKeys?: string;
 }): string {
   return `NOT EXISTS (
     SELECT 1 FROM legacy_migration_accounts erased
@@ -285,61 +221,28 @@ export function notErasedRawRecordSql({
               ${payload}#>>'{info,purchased,account_id}')
          OR erased.stripe_customer_id = ${payload}->>'stripe_customer_id'
          OR COALESCE(${payload}->'managers', '[]'::jsonb) ? erased.legacy_account_id
-         ${
-           emailKeys == null
-             ? ""
-             : `OR (${emailKeyMatchSql({ payload, emailKeys, erased: "erased" })})`
-         }
        )
   )`;
 }
 
 // Records an import skips that need review, not silent loss: those that
-// also name a live account, and those quarantined by an erased address only. input is
-// the importer's JSON array of {source, legacy_id, payload, email_keys}.
+// name an erased account while also naming a live one. input is the
+// importer's JSON array of {source, legacy_id, payload}.
 export async function legacyErasureImportConflicts(
   client: PoolClient,
   input: unknown[],
 ): Promise<string[]> {
-  const { admitted, held } = await classifyLegacyErasureImportConflicts(
-    client,
-    input,
-  );
-  return [...admitted, ...held].sort();
-}
-
-// The same, split into the records the import writes anyway (a live account
-// is named) and those it holds back.
-async function classifyLegacyErasureImportConflicts(
-  client: PoolClient,
-  input: unknown[],
-): Promise<{ admitted: string[]; held: string[] }> {
-  const { rows } = await client.query<{ id: string; admitted: boolean }>(
+  const { rows } = await client.query<{ id: string }>(
     `WITH input AS (
        SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
-         source TEXT, legacy_id TEXT, payload JSONB, email_keys TEXT[])
+         source TEXT, legacy_id TEXT, payload JSONB)
      )
-     SELECT input.source || ':' || input.legacy_id AS id,
-            ${notErasedRawRecordSql({
-              source: "input.source",
-              legacyId: "input.legacy_id",
-              payload: "input.payload",
-              emailKeys: "input.email_keys",
-            })} AS admitted
+     SELECT input.source || ':' || input.legacy_id AS id
        FROM input
-      -- any record carrying an erased address (quarantined, or imported
-      -- because a live account is named)
-      WHERE EXISTS (
-          SELECT 1 FROM legacy_migration_accounts erased
-           WHERE ${isErasedLegacyAccountSql("erased")}
-             AND erased.metadata->'${ERASED_METADATA_KEY}'->>'email_key'
-                 = ANY(input.email_keys))
-      -- or skipped for naming an erased account while naming a live one
-      OR (NOT ${notErasedRawRecordSql({
+      WHERE NOT ${notErasedRawRecordSql({
         source: "input.source",
         legacyId: "input.legacy_id",
         payload: "input.payload",
-        emailKeys: "input.email_keys",
       })}
         AND EXISTS (
           SELECT 1 FROM legacy_migration_accounts live
@@ -350,19 +253,18 @@ async function classifyLegacyErasureImportConflicts(
                     input.payload#>>'{info,purchased,account_id}')
                   OR live.stripe_customer_id = input.payload->>'stripe_customer_id'
                   OR COALESCE(input.payload->'managers', '[]'::jsonb)
-                       ? live.legacy_account_id)))
+                       ? live.legacy_account_id))
       ORDER BY 1`,
     [JSON.stringify(input)],
   );
-  const admitted = rows.filter((r) => r.admitted).map(({ id }) => id);
-  const held = rows.filter((r) => !r.admitted).map(({ id }) => id);
-  if (rows.length > 0) {
+  const ids = rows.map(({ id }) => id);
+  if (ids.length > 0) {
     logger.warn(
-      "import records that need review: they carry an erased address, or name an erased and a live account",
-      { admitted, held },
+      "import records that need review: they name an erased and a live account",
+      { ids },
     );
   }
-  return { admitted, held };
+  return ids;
 }
 
 export interface LegacyRawImportReport {
@@ -370,40 +272,23 @@ export interface LegacyRawImportReport {
   processed: number;
   // records inserted or updated
   written: number;
-  // held back: an address erasure can't compare, while an account is erased
-  unsupported: string[];
-  // need review: written anyway (a live account is named), or held back
-  admittedForReview: string[];
+  // held back for naming an erased account while naming a live one
   heldForReview: string[];
 }
 
-// Write raw dump records (both importers): under the caller's writer lock,
-// key their addresses, hold back what erasure couldn't compare or what
-// belongs to an erased account, and report what was actually written.
+// Write raw dump records (both importers), under the caller's writer lock:
+// skip what an erasure deleted or what names an erased account, and report
+// what was actually written.
 export async function writeLegacyRawRecords(
   client: PoolClient,
   rows: { source: string; legacy_id: string; payload: any }[],
 ): Promise<LegacyRawImportReport> {
-  // keyed email addresses, checked against erased accounts (never stored);
-  // keyed under the lock, so the keyring check sees every tombstone an
-  // erasure could have written
-  const emailKeys = createLegacyErasureEmailKeyer(client);
-  const input = await Promise.all(
-    rows.map(async (row) => ({
-      ...row,
-      email_keys: await emailKeys(row.payload?.customer_email),
-    })),
-  );
-  const { kept, skipped } = await withoutUnsupportedEmails(client, input);
-  const { admitted, held } = await classifyLegacyErasureImportConflicts(
-    client,
-    kept,
-  );
+  const heldForReview = await legacyErasureImportConflicts(client, rows);
   const { rowCount } = await client.query(
     `
     WITH input AS (
       SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
-        source TEXT, legacy_id TEXT, payload JSONB, email_keys TEXT[])
+        source TEXT, legacy_id TEXT, payload JSONB)
     )
     INSERT INTO legacy_migration_raw_records (
       source, legacy_id, payload, created, updated
@@ -417,22 +302,15 @@ export async function writeLegacyRawRecords(
          source: "input.source",
          legacyId: "input.legacy_id",
          payload: "input.payload",
-         emailKeys: "input.email_keys",
        })}
     -- a re-run replaces a record under the same key (owner included)
     ON CONFLICT (source, legacy_id) DO UPDATE SET
       payload=EXCLUDED.payload,
       updated=NOW()
     `,
-    [JSON.stringify(kept)],
+    [JSON.stringify(rows)],
   );
-  return {
-    processed: rows.length,
-    written: rowCount ?? 0,
-    unsupported: skipped,
-    admittedForReview: admitted,
-    heldForReview: held,
-  };
+  return { processed: rows.length, written: rowCount ?? 0, heldForReview };
 }
 
 // The importers' report lines (warnings first).
@@ -441,19 +319,9 @@ export function describeLegacyRawImport(report: LegacyRawImportReport): {
   summary: string;
 } {
   const warnings: string[] = [];
-  if (report.unsupported.length > 0) {
-    warnings.push(
-      `held back ${report.unsupported.length} records whose email address can't be compared with erased legacy accounts (not printable ASCII with one @); review: ${report.unsupported.join(", ")}`,
-    );
-  }
   if (report.heldForReview.length > 0) {
     warnings.push(
-      `held back ${report.heldForReview.length} records that need review (they carry an erased legacy address, or name an erased and a live account): ${report.heldForReview.join(", ")}`,
-    );
-  }
-  if (report.admittedForReview.length > 0) {
-    warnings.push(
-      `wrote ${report.admittedForReview.length} records that need review (they carry an erased legacy address, but name a live account): ${report.admittedForReview.join(", ")}`,
+      `held back ${report.heldForReview.length} records that need review (they name an erased and a live legacy account): ${report.heldForReview.join(", ")}`,
     );
   }
   return {
@@ -622,145 +490,6 @@ export function canonicalEmail(value: unknown): string | null {
   return c.kind === "ok" ? c.canonical : null;
 }
 
-let emailKeysForTesting: Buffer[] | undefined;
-
-// HMAC keys for erased email addresses: one per site master key in the
-// keyring (active first), derived for this purpose. The keys never touch the
-// database. Dropping a key a tombstone names doesn't end its quarantine:
-// keyringWithErasedKeyIds then refuses the keyring (fail closed).
-async function emailHmacKeys(): Promise<{ id: string; key: Buffer }[]> {
-  if (emailKeysForTesting != null) {
-    if (emailKeysForTesting.length === 0) throw Error("no site master key");
-    return emailKeysForTesting.map((key) => ({
-      id: `test-${createHmac("sha256", key).update("id").digest("hex").slice(0, 8)}`,
-      key,
-    }));
-  }
-  // never creates a master key: a fresh one would match no earlier hash
-  const keyring = deriveSiteMasterKeyring(
-    await readExistingSiteMasterKeyring({
-      secretsDir: secretsDirForTesting ?? secrets,
-    }),
-    "legacy-erasure-email:v1",
-  );
-  const ordered = [
-    ...keyring.filter(({ role }) => role === "active"),
-    ...keyring.filter(({ role }) => role !== "active"),
-  ];
-  if (ordered.length === 0) throw Error("no site master key");
-  return ordered.map(({ id, key }) => ({ id, key }));
-}
-
-export function setLegacyErasureEmailKeysForTesting(keys?: Buffer[]): void {
-  emailKeysForTesting = keys;
-}
-
-let secretsDirForTesting: string | undefined;
-export function setLegacyErasureSecretsDirForTesting(dir?: string): void {
-  secretsDirForTesting = dir;
-}
-
-function emailHmac(key: Buffer, canonical: string): string {
-  return createHmac("sha256", key)
-    .update(`legacy-erasure-email:${canonical}`)
-    .digest("hex");
-}
-
-// The keys an importer checks a record's email address against (one per
-// master key), for notErasedRawRecordSql's emailKeys.
-export async function legacyErasureEmailKeys(
-  email: unknown,
-  client?: PoolClient,
-): Promise<string[]> {
-  return await createLegacyErasureEmailKeyer(client)(email);
-}
-
-// For a batch: reads the keyring at most once, and only if some address
-// needs keys (a batch without supported email addresses needs no master
-// key). The keyring is checked against the tombstones' key ids on the given
-// client, which must hold the writer lock (or the erasure's exclusive lock)
-// so no erasure can add a key id between the check and the write.
-export function createLegacyErasureEmailKeyer(
-  client?: PoolClient,
-): (email: unknown) => Promise<string[]> {
-  let keys: Promise<{ id: string; key: Buffer }[]> | undefined;
-  return async (email) => {
-    const canonical = canonicalEmail(email);
-    if (canonical == null) return [];
-    keys ??= keyringWithErasedKeyIds(client);
-    return (await keys).map(({ key }) => emailHmac(key, canonical));
-  };
-}
-
-// The keyring, refusing one that lacks a master key an erasure keyed an
-// address with (a wrong or partial keyring would match nothing: fail open).
-async function keyringWithErasedKeyIds(
-  client?: PoolClient,
-): Promise<{ id: string; key: Buffer }[]> {
-  const keys = await emailHmacKeys();
-  const { rows } = await (client ?? getPool()).query<{ id: string }>(
-    `SELECT DISTINCT metadata->'${ERASED_METADATA_KEY}'->>'email_key_id' AS id
-       FROM legacy_migration_accounts
-      WHERE metadata->'${ERASED_METADATA_KEY}'->>'email_key_id' IS NOT NULL`,
-  );
-  const have = new Set(keys.map(({ id }) => id));
-  const missing = rows.map(({ id }) => id).filter((id) => !have.has(id));
-  if (missing.length > 0) {
-    throw new Error(
-      `the site master keyring lacks keys erased accounts were keyed with (${missing.join(", ")}); use the site's keyring`,
-    );
-  }
-  return keys;
-}
-
-// Is any legacy account erased? (Then an unsupported address can't be
-// compared with the erased ones.)
-export async function anyLegacyAccountErased(
-  client?: PoolClient,
-): Promise<boolean> {
-  const { rows } = await (client ?? getPool()).query(
-    `SELECT 1 FROM legacy_migration_accounts a
-      WHERE ${isErasedLegacyAccountSql("a")} LIMIT 1`,
-  );
-  return rows.length > 0;
-}
-
-// An importer's records without those whose email address is present but
-// unsupported, while any account is erased: such an address can't be
-// compared with the erased ones, so it is held back and reported instead.
-export async function withoutUnsupportedEmails<
-  T extends { source: string; legacy_id: string | null; payload: any },
->(client: PoolClient, input: T[]): Promise<{ kept: T[]; skipped: string[] }> {
-  const unsupported = (row: T) =>
-    classifyEmail(row.payload?.customer_email).kind === "unsupported";
-  if (!input.some(unsupported) || !(await anyLegacyAccountErased(client))) {
-    return { kept: input, skipped: [] };
-  }
-  return {
-    kept: input.filter((row) => !unsupported(row)),
-    skipped: input
-      .filter(unsupported)
-      .map(({ source, legacy_id }) => `${source}:${legacy_id}`),
-  };
-}
-
-// The key kept in an erased account's tombstone (active master key).
-async function erasedEmailKey(
-  client: PoolClient,
-  email: unknown,
-): Promise<{ email_key: string; email_key_id: string } | null> {
-  const canonical = canonicalEmail(email);
-  if (canonical == null) return null;
-  // fails (and so refuses the erasure) when no site master key is available,
-  // or the keyring lacks a key an earlier erasure used (a wrong keyring's
-  // hash would later block imports under the right one)
-  const [active] = await keyringWithErasedKeyIds(client);
-  return {
-    email_key: emailHmac(active.key, canonical),
-    email_key_id: active.id,
-  };
-}
-
 // The same in SQL, for an email SQL expression.
 export function canonicalEmailSql(email: string): string {
   // the same steps as classifyEmail: non-ASCII first, ASCII trim, then
@@ -783,7 +512,7 @@ interface Owner {
   // other legacy accounts with the same Stripe customer id
   customerIdShared: boolean;
   // Does a record's customer email match the account? true, false, or
-  // undefined when it cannot be compared (erased: no address, no key).
+  // undefined when it cannot be compared (erased: no address is kept).
   emailMatches: (record: RawRecord) => boolean | undefined;
 }
 
@@ -970,20 +699,8 @@ export async function adminEraseLegacyAccount({
       ).rows.length > 0;
     // A previously deleted id only makes a record a candidate: it is deleted
     // again only if it is still the account's beyond doubt.
-    // Compare a record's customer email with the account's address, or,
-    // once erased, with the address's keyed hash.
-    const recordEmailKeys = new Map<RawRecord, string[]>();
-    if (account.email_address == null && previous?.email_key != null) {
-      const legacyErasureEmailKeys = createLegacyErasureEmailKeyer(client);
-      for (const record of candidates) {
-        if (typeof record.payload?.customer_email === "string") {
-          recordEmailKeys.set(
-            record,
-            await legacyErasureEmailKeys(record.payload.customer_email),
-          );
-        }
-      }
-    }
+    // Compare a record's customer email with the account's address; once
+    // erased, the address is gone (no hash is kept), so it can't be compared.
     const owner: Owner = {
       legacyAccountId,
       stripeCustomerId: account.stripe_customer_id,
@@ -998,9 +715,7 @@ export async function adminEraseLegacyAccount({
             canonical === canonicalEmail(account.email_address)
           );
         }
-        const keys = recordEmailKeys.get(record);
-        if (keys == null) return undefined;
-        return keys.includes(previous.email_key);
+        return undefined;
       },
     };
     const owned = candidates.filter((record) => ownedBy(record, owner));
@@ -1008,7 +723,7 @@ export async function adminEraseLegacyAccount({
 
     const refusals: string[] = [];
     if (classifyEmail(account.email_address).kind === "unsupported") {
-      // its records could be neither found by address nor quarantined
+      // its records could not be compared with its address
       refusals.push(
         "the account's email address is not one erasure can compare (printable ASCII with one @); it needs a manual erasure decision",
       );
@@ -1097,9 +812,6 @@ export async function adminEraseLegacyAccount({
           }
         : {}),
       deleted_raw_records: deleted,
-      ...(previous?.email_key != null
-        ? { email_key: previous.email_key, email_key_id: previous.email_key_id }
-        : ((await erasedEmailKey(client, account.email_address)) ?? {})),
       linked_accounts: links.rows.length,
       forced_linked: links.rows.length > 0,
       payment_record: {
