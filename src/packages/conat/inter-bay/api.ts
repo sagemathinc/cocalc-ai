@@ -1239,6 +1239,29 @@ export interface AccountLocalReconcileDedicatedHostPurchaseSessionRequest {
   started_at?: Date | string | number | null;
 }
 
+/** Settles a VM stop that took effect at `at` but may still be billed as
+ * running: bill it as stopped from `at`, at the given stopped rate. */
+export interface AccountLocalSettleDedicatedHostStopRequest extends Omit<
+  AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
+  "billing_state" | "started_at"
+> {
+  stop_id: string;
+  at: Date | string | number;
+  /** The VM was never billed (no purchase was ever posted): a first stopped
+   * purchase from `at` is legitimate. Otherwise, with no open purchase, the
+   * session was closed and nothing is reopened. */
+  allow_initial?: boolean;
+}
+
+export interface AccountLocalSettleDedicatedHostStopResult {
+  /** applied: billed as stopped from `at` now; already_stopped: it was
+   * (e.g. a retry after a lost reply); closed: no open purchase, the session
+   * was closed, nothing reopened; refused: a purchase opened after `at`, so
+   * `at` can't be billed as stopped without correcting it. */
+  outcome: "applied" | "already_stopped" | "closed" | "refused";
+  reason?: string;
+}
+
 export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
   account_id: string;
   host_id: string;
@@ -2800,6 +2823,7 @@ export type AccountLocalMethod =
   | "reconcile-dedicated-host-purchase-session"
   | "record-dedicated-host-metered-usage"
   | "close-dedicated-host-purchase-session"
+  | "settle-dedicated-host-stop"
   | "reserve-project-runtime-slot"
   | "heartbeat-project-runtime-slot"
   | "heartbeat-project-runtime-slots-batch"
@@ -4230,6 +4254,9 @@ export interface InterBayAccountLocalApi
   closeDedicatedHostPurchaseSession: (
     opts: AccountLocalCloseDedicatedHostPurchaseSessionRequest,
   ) => Promise<void>;
+  settleDedicatedHostStop: (
+    opts: AccountLocalSettleDedicatedHostStopRequest,
+  ) => Promise<AccountLocalSettleDedicatedHostStopResult>;
   recordDedicatedHostMeteredUsage: (
     opts: AccountLocalRecordDedicatedHostMeteredUsageRequest,
   ) => Promise<AccountLocalRecordDedicatedHostMeteredUsageResult>;
@@ -7041,6 +7068,15 @@ export function createInterBayAccountLocalClient({
       method: "reconcile-dedicated-host-purchase-session",
     }),
   });
+  const settleDedicatedHostStopClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "settleDedicatedHostStop">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "settle-dedicated-host-stop",
+    }),
+  });
   const closeDedicatedHostPurchaseSessionClient = createServiceClient<
     Pick<InterBayAccountLocalApi, "closeDedicatedHostPurchaseSession">
   >({
@@ -8273,6 +8309,8 @@ export function createInterBayAccountLocalClient({
       await closeDedicatedHostPurchaseSessionClient.closeDedicatedHostPurchaseSession(
         opts,
       ),
+    settleDedicatedHostStop: async (opts) =>
+      await settleDedicatedHostStopClient.settleDedicatedHostStop(opts),
     recordDedicatedHostMeteredUsage: async (opts) =>
       await recordDedicatedHostMeteredUsageClient.recordDedicatedHostMeteredUsage(
         opts,
@@ -9315,6 +9353,20 @@ export function createInterBayAccountLocalHandler({
       impl: {
         reconcileDedicatedHostPurchaseSession: async (opts) =>
           await impl.reconcileDedicatedHostPurchaseSession(opts),
+      },
+    }),
+    createServiceHandler<
+      Pick<InterBayAccountLocalApi, "settleDedicatedHostStop">
+    >({
+      ...options,
+      service: "inter-bay-account-local",
+      subject: accountLocalSubject({
+        dest_bay: bay_id,
+        method: "settle-dedicated-host-stop",
+      }),
+      impl: {
+        settleDedicatedHostStop: async (opts) =>
+          await impl.settleDedicatedHostStop(opts),
       },
     }),
     createServiceHandler<

@@ -10,6 +10,8 @@ import {
   type AccountLocalRecordDedicatedHostMeteredUsageRequest,
   type AccountLocalRecordDedicatedHostMeteredUsageResult,
   type AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
+  type AccountLocalSettleDedicatedHostStopRequest,
+  type AccountLocalSettleDedicatedHostStopResult,
 } from "@cocalc/conat/inter-bay/api";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
@@ -943,6 +945,119 @@ export async function reconcileDedicatedHostPurchaseSessionLocal(
       });
     },
   });
+}
+
+async function hasAnyDedicatedHostPurchase({
+  account_id,
+  host_id,
+  client,
+}: {
+  account_id: string;
+  host_id: string;
+  client: PoolClient;
+}): Promise<boolean> {
+  const { rows } = await client.query(
+    `SELECT 1 FROM purchases WHERE account_id=$1 AND service=$2 AND tag=$3 LIMIT 1`,
+    [account_id, "dedicated-host", purchaseTag(host_id)],
+  );
+  return rows.length > 0;
+}
+
+// The rules, evaluated on the open purchase before anything else (in
+// particular before a credit-lane month rotation, which would move the open
+// running segment past `at`):
+// - none open: a first stopped purchase from `at` if the VM was never billed
+//   (allow_initial and no purchase ever), else "closed" (nothing reopened);
+// - newest open is stopped: from at or before `at`, "already_stopped";
+//   from after `at`, "refused" (time after `at` may have been billed running);
+// - newest open is running, from at or before `at`: close it at `at` and open
+//   the stopped purchase at the same instant, "applied";
+// - newest open is running, from after `at`: "refused", never closed: a
+//   later run's purchase, or a stale request.
+async function settleDedicatedHostStopUnlocked(
+  opts: AccountLocalSettleDedicatedHostStopRequest & { client: PoolClient },
+): Promise<AccountLocalSettleDedicatedHostStopResult> {
+  const { account_id, host_id, client } = opts;
+  const at = new Date(opts.at as string | number | Date);
+  if (!Number.isFinite(at.valueOf())) {
+    throw new Error(`invalid stop time '${opts.at}' to settle`);
+  }
+  const open = await listOpenDedicatedHostPurchasesLocal({
+    account_id,
+    host_id,
+    client,
+  });
+  const newest = open[0];
+  const openedAt = newest?.period_start
+    ? new Date(newest.period_start)
+    : undefined;
+  if (!newest) {
+    if (
+      !opts.allow_initial ||
+      (await hasAnyDedicatedHostPurchase({ account_id, host_id, client }))
+    ) {
+      return { outcome: "closed", reason: "no open purchase" };
+    }
+  } else if (newest.description?.billing_state === "stopped") {
+    if (openedAt && openedAt <= at) return { outcome: "already_stopped" };
+    return {
+      outcome: "refused",
+      reason: `a stopped purchase opened at ${openedAt?.toISOString()}, after the stop at ${at.toISOString()}`,
+    };
+  } else if (!openedAt || openedAt > at) {
+    return {
+      outcome: "refused",
+      reason: `a ${newest.description?.billing_state ?? "unknown"} purchase opened at ${openedAt?.toISOString()}, after the stop at ${at.toISOString()}`,
+    };
+  }
+  // (closes the running session at `at`, never earlier than its start)
+  await reconcileDedicatedHostPurchaseSessionUnlocked({
+    ...opts,
+    billing_state: "stopped",
+    machine_type: null,
+    pricing_model: null,
+    started_at: at,
+    client,
+  });
+  return { outcome: "applied" };
+}
+
+export async function settleDedicatedHostStopLocal(
+  opts: AccountLocalSettleDedicatedHostStopRequest & { client?: PoolClient },
+): Promise<AccountLocalSettleDedicatedHostStopResult> {
+  const at = new Date(opts.at as string | number | Date);
+  await ensureAccountUsageWindowsForEvent({
+    account_id: opts.account_id,
+    occurred_at: at,
+  });
+  await ensureAccountUsageWindowsForEvent({
+    account_id: opts.account_id,
+    occurred_at: new Date(),
+  });
+  return await withDedicatedHostPurchaseMutation({
+    ...opts,
+    fn: async (client) =>
+      await settleDedicatedHostStopUnlocked({ ...opts, client }),
+  });
+}
+
+/** Settles a VM stop at the account's home bay. */
+export async function settleDedicatedHostStopForAccount(
+  opts: AccountLocalSettleDedicatedHostStopRequest,
+): Promise<AccountLocalSettleDedicatedHostStopResult> {
+  const location = await resolveAccountHomeBay({
+    account_id: opts.account_id,
+    user_account_id: opts.account_id,
+  });
+  const home_bay_id =
+    `${location.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
+  if (home_bay_id === getConfiguredBayId()) {
+    return await settleDedicatedHostStopLocal(opts);
+  }
+  return await createInterBayAccountLocalClient({
+    client: getInterBayFabricClient(),
+    dest_bay: home_bay_id,
+  }).settleDedicatedHostStop(opts);
 }
 
 export async function reconcileDedicatedHostPurchaseSessionForAccount(
