@@ -70,6 +70,10 @@ import {
   writeFile,
 } from "fs/promises";
 import { isAbsolute, join, posix } from "node:path";
+import {
+  managedVmMarkers,
+  managedVmShortId,
+} from "@cocalc/util/managed-vm-ssh-config";
 import type {
   HostRootfsBuildLogResponse,
   HostRootfsBuildStatusResponse,
@@ -119,7 +123,7 @@ export async function managedVmSshPublicKey(): Promise<string | null> {
 
 function managedVmAlias(vmName: string, vmId: string): string {
   const name = vmName.trim();
-  const shortId = vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
+  const shortId = managedVmShortId(vmId);
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(name) || !/^[a-f0-9]{8}$/.test(shortId)) {
     throw new Error("invalid managed VM identity");
   }
@@ -137,14 +141,6 @@ function hasExactSshHostAlias(content: string, alias: string): boolean {
       .split(/\s+/)
       .some((token) => token.toLowerCase() === normalizedAlias);
   });
-}
-
-function managedVmMarkers(vmId: string) {
-  const shortId = vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
-  return {
-    start: `# >>> cocalc managed vm ${shortId} >>>`,
-    end: `# <<< cocalc managed vm ${shortId} <<<`,
-  };
 }
 
 export function updateManagedVmSshConfig(opts: {

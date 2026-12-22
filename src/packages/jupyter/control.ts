@@ -3,6 +3,7 @@ import { SYNCDB_OPTIONS } from "@cocalc/jupyter/redux/sync";
 import { type Filesystem } from "@cocalc/conat/files/fs";
 import { initJupyterRedux, removeJupyterRedux } from "@cocalc/jupyter/kernel";
 import { get_kernel_data } from "@cocalc/jupyter/kernel/kernel-data";
+import { kernels } from "@cocalc/jupyter/kernel/kernels";
 import type { Kernels } from "@cocalc/jupyter/util/misc";
 import { syncdbPath, ipynbPath } from "@cocalc/util/jupyter/names";
 import { once } from "@cocalc/util/async-utils";
@@ -783,6 +784,28 @@ export async function signal(opts: { path: string; signal: string }) {
   const kernel = getKernel(opts.path);
   await kernel.signal(opts.signal);
   return { identity: kernel.identity };
+}
+
+export async function haltKernelIf({
+  path,
+  identity,
+  kernel,
+}: {
+  path: string;
+  identity: string;
+  kernel: string;
+}): Promise<{ halted: boolean }> {
+  const current = kernels.get(ipynbPath(path));
+  if (
+    current == null ||
+    current.isClosed() ||
+    current.identity !== identity ||
+    current.name !== kernel
+  ) {
+    return { halted: false };
+  }
+  current.close();
+  return { halted: true };
 }
 
 export async function sendCommMessageToKernel({ path, msg }) {
