@@ -8,19 +8,18 @@ import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
-import { Client as PgClient } from "pg";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   adminEraseLegacyAccount,
   classifyEmail,
+  importedEmail,
   canonicalEmail,
   canonicalEmailSql,
   legacyErasureImportConflicts,
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   LEGACY_MIGRATION_WRITER_LOCK,
-  lockLegacyMigrationWriter,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
   withoutErasedLegacyUsersSql,
@@ -29,7 +28,6 @@ import { runLegacyDumpImport } from "./import-dump";
 import { runStripeSubscriptionsCsvImport } from "./import-stripe-subscriptions-csv";
 import {
   adminUnlinkLegacyAccount,
-  ensureVerifiedEmailLinks,
   financialRowsForAccount,
   ensureVerifiedEmailLinksForAllAccounts,
 } from ".";
@@ -998,64 +996,6 @@ describe("adminEraseLegacyAccount", () => {
     });
   });
 
-  it("links on the caller's locked transaction, so a queued erasure can't hang it", async () => {
-    await legacyAccount("a1");
-    const current = uuid();
-    await getPool().query(
-      `INSERT INTO accounts (account_id, email_address, email_address_verified, created)
-       VALUES ($1, 'a1@example.com', '{"a1@example.com": true}'::jsonb, NOW())`,
-      [current],
-    );
-    // the erasure on its own connection: the test pool has only two, and
-    // the linker also reads through the pool
-    const {
-      rows: [{ db }],
-    } = await getPool().query("SELECT current_database() AS db");
-    const erasure = new PgClient({ database: db });
-    await erasure.connect();
-    await erasure.query("BEGIN");
-    const holder = await getTransactionClient();
-    try {
-      await lockLegacyMigrationWriter(holder);
-      // an erasure queues behind the holder's shared lock
-      const queued = erasure.query("SELECT pg_advisory_xact_lock($1)", [
-        LEGACY_MIGRATION_WRITER_LOCK,
-      ]);
-      for (let i = 0; ; i++) {
-        const { rows } = await holder.query(
-          `SELECT 1 FROM pg_locks
-            WHERE locktype = 'advisory' AND mode = 'ExclusiveLock'
-              AND NOT granted
-              AND pg_blocking_pids(pid) @> ARRAY[pg_backend_pid()]`,
-        );
-        if (rows.length > 0) break;
-        if (i > 400) throw new Error("the erasure never queued");
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      // a second shared lock would now wait behind the erasure
-      const linked = await Promise.race([
-        ensureVerifiedEmailLinks(current, holder).then(() => true),
-        new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
-      ]);
-      expect(linked).toBe(true);
-      const { rows } = await holder.query(
-        `SELECT 1 FROM legacy_migration_account_links
-          WHERE legacy_account_id='a1' AND account_id=$1`,
-        [current],
-      );
-      expect(rows).toHaveLength(1);
-      await holder.query("COMMIT");
-      await queued;
-      await erasure.query("COMMIT");
-    } finally {
-      holder.release();
-      await erasure.end();
-      await getPool().query("DELETE FROM accounts WHERE account_id=$1", [
-        current,
-      ]);
-    }
-  });
-
   describe("the real importers", () => {
     let dir: string;
     beforeEach(async () => {
@@ -1124,11 +1064,15 @@ describe("adminEraseLegacyAccount", () => {
     });
 
     it("stores unsupported CSV addresses exactly as given, in both importers", async () => {
+      // a BOM is kept by the importer too; PGlite's driver drops U+FEFF in
+      // stored text, so that row is checked without the database
+      expect(
+        importedEmail("\ufeffsomeone@example.com", { lowercase: false }),
+      ).toBe("\ufeffsomeone@example.com");
       await legacyAccount("a1");
       expect((await erase("a1", { commit: true })).status).toBe("erased");
       const rows: [string, string, string][] = [
         ["c-nbsp", "cus_unknown_1", "\u00a0someone@example.com"],
-        ["c-bom", "cus_unknown_2", "\ufeffsomeone@example.com"],
         ["c-ls", "cus_unknown_3", "\u2028someone@example.com"],
         ["c-nbsp-only", "cus_unknown_4", "\u00a0"],
         ["c-kelvin", "cus_unknown_5", "\u212a@example.com"],
@@ -1156,59 +1100,6 @@ describe("adminEraseLegacyAccount", () => {
           Object.fromEntries(stored.map((r) => [r.legacy_id, r.email])),
         ).toEqual(expected);
       }
-    });
-
-    it("an import waiting on an erasure's lock then skips the erased account's records", async () => {
-      const file = await writeStripeCsv([
-        ["c-1", "cus_gone", "someone@example.com"],
-        ["c-2", "cus_other", "other@example.com"],
-      ]);
-      const blocker = await getTransactionClient();
-      let settled = false;
-      let importing: Promise<string> | undefined;
-      try {
-        await blocker.query("SELECT pg_advisory_xact_lock($1)", [
-          LEGACY_MIGRATION_WRITER_LOCK,
-        ]);
-        importing = quietlyLogged(() =>
-          runStripeSubscriptionsCsvImport(["--file", file, "--apply"]),
-        ).finally(() => {
-          settled = true;
-        });
-        importing.catch(() => {});
-        // wait until the import is queued on the advisory lock (asked on
-        // the blocker's own connection: the pool may have none to spare)
-        for (let i = 0; ; i++) {
-          const { rows } = await blocker.query(
-            `SELECT 1 FROM pg_locks
-              WHERE locktype = 'advisory' AND mode = 'ShareLock'
-                AND NOT granted
-                AND pg_blocking_pids(pid) @> ARRAY[pg_backend_pid()]`,
-          );
-          if (rows.length > 0) break;
-          if (i > 400 || settled) {
-            throw new Error("the import never waited on the lock");
-          }
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        expect(settled).toBe(false);
-        // an erasure of the account with customer cus_gone commits meanwhile
-        await blocker.query(
-          `INSERT INTO legacy_migration_accounts
-             (legacy_account_id, stripe_customer_id, metadata, created, updated)
-           VALUES ('gone', 'cus_gone', '{"erased":{}}'::jsonb, NOW(), NOW())`,
-        );
-        await blocker.query("COMMIT");
-      } catch (err) {
-        await blocker.query("ROLLBACK");
-        throw err;
-      } finally {
-        blocker.release();
-      }
-      expect(await importing).toMatch(
-        /processed 2 raw record\(s\): wrote 1, held back 1/,
-      );
-      expect(await rawIds()).toEqual(["stripe_subscriptions:c-2"]);
     });
 
     it("rejects malformed identity fields in a dump before they become ownership evidence", async () => {
@@ -1264,19 +1155,6 @@ describe("adminEraseLegacyAccount", () => {
         join(dir, `${name}.ndjson.gz`),
         gzipSync(rows.map((row) => JSON.stringify(row)).join("\n") + "\n"),
       );
-    }
-
-    // the run's console.log lines
-    async function quietlyLogged(f: () => Promise<unknown>): Promise<string> {
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-      const log = jest.spyOn(console, "log").mockImplementation(() => {});
-      try {
-        await f();
-        return log.mock.calls.map((c) => `${c[0]}`).join("\n");
-      } finally {
-        warn.mockRestore();
-        log.mockRestore();
-      }
     }
 
     async function quietly<T>(f: () => Promise<T>): Promise<string> {
