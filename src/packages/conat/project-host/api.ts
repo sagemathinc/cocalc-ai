@@ -602,6 +602,8 @@ export interface ProjectHostOriginHealth {
   pid?: number;
   activity?: Record<string, any>;
   event_loop?: Record<string, any>;
+  // Live memory and CPU of the project-host app process.
+  process?: Record<string, any>;
   error?: string;
 }
 
