@@ -3,7 +3,10 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
-import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  getManagedComputeProviderCapabilities,
+  vmHasCloudHome,
+} from "@cocalc/util/compute-vm-providers";
 import getPool from "@cocalc/database/pool";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
@@ -240,6 +243,18 @@ export function courseVmBinding(vm: ComputeVmRow): ComputeVmFundingBinding {
   return binding;
 }
 
+/** The stopped rate a VM's sponsored reservation is quoted with, from its
+ * row: a cloud /home VM keeps nothing when it stops (its stop saves /home,
+ * then deletes the server and its boot disk), so it has none, whatever rate
+ * is recorded; any other VM has its recorded stopped rate. The payer accepts
+ * the zero only after checking the same row (vm-reservations.ts). */
+export function sponsoredStoppedRate(
+  vm: Pick<ComputeVmRow, "home_volume_id" | "metadata">,
+): string {
+  if (vmHasCloudHome(vm)) return moneyToDbString(0);
+  return vm.metadata?.billing?.stopped_rate?.hourly_cost_usd;
+}
+
 export function denyCourseVmMutation(
   vm: Pick<ComputeVmRow, "metadata">,
   operation: string,
@@ -278,7 +293,6 @@ export async function reserveCourseVmLaunch(
       "Sponsored volumes and automatic price fallback need separate reservations.",
     );
   const rate = vm.metadata.billing.running_rates?.[vm.effective_pricing_model];
-  const storage = vm.metadata.billing.stopped_rate;
   const requestedUntil = new Date(
     vm.created_at.valueOf() + VM_FUNDING_RUN_MS + 2 * VM_FUNDING_MARGIN_MS,
   );
@@ -294,7 +308,7 @@ export async function reserveCourseVmLaunch(
       funding_epoch: course.funding_epoch,
       provider: vm.provider,
       hourly_cost_usd: rate?.hourly_cost_usd,
-      storage_hourly_cost_usd: storage?.hourly_cost_usd,
+      storage_hourly_cost_usd: sponsoredStoppedRate(vm),
       pricing_snapshot: rate?.pricing_snapshot,
       requested_until: requestedUntil.toISOString(),
       requested_stop_at: vm.stop_at?.toISOString(),

@@ -20,6 +20,7 @@ import {
   payerApi,
   meterCourseVm,
   requireSponsoredVmAdmission,
+  sponsoredStoppedRate,
 } from "./vm-funding";
 
 export interface PreparedCourseRestart {
@@ -79,7 +80,7 @@ export async function prepareCourseVmRestart(
     funding_epoch: randomUUID(),
     provider: vm.provider,
     hourly_cost_usd: rate?.hourly_cost_usd,
-    storage_hourly_cost_usd: vm.metadata.billing.stopped_rate?.hourly_cost_usd,
+    storage_hourly_cost_usd: sponsoredStoppedRate(vm),
     pricing_snapshot: rate?.pricing_snapshot,
     requested_until: until.toISOString(),
     previous_reservation_id: previous.reservation_id,
