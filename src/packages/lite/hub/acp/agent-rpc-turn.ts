@@ -22,6 +22,7 @@ import {
 } from "@cocalc/conat/ai/acp/turn-outcome";
 import {
   ACP_FENCE_INTENT_PREFIX,
+  ACP_REQUEUE_CAP_RECOVERY_CODE,
   acpJobHasLiveFenceResume,
   countQueuedAcpJobsAhead,
   decodeAcpJobRequest,
@@ -98,7 +99,9 @@ export function agentRpcWithdrawable(
   if (
     last.state === "error" &&
     last.recovery_code &&
-    !last.recovery_code.startsWith(ACP_FENCE_INTENT_PREFIX)
+    !last.recovery_code.startsWith(ACP_FENCE_INTENT_PREFIX) &&
+    // Ended by recovery at its requeue cap: a final marker, not an intent.
+    last.recovery_code !== ACP_REQUEUE_CAP_RECOVERY_CODE
   )
     return { job: last, jobs, intent: last.recovery_code };
   if (last.state === "running")

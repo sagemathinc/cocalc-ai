@@ -1096,6 +1096,40 @@ describe("queued ACP controls", () => {
     );
   });
 
+  it.each([
+    [{ ok: false, state: "error", reason: "requeue_cap" }, "not-sent"],
+    [{ ok: false, state: "error" }, "queue"],
+    [{ ok: false, state: "running" }, "queue"],
+  ])(
+    "keeps a turn ended at its requeue cap shown as not sent when send-now is refused (%j)",
+    async (response, expected) => {
+      mockControlAcp.mockResolvedValue(response);
+      const acpState = new FakeAcpState();
+      const actions: any = {
+        store: {
+          get: (key: string) =>
+            ({ project_id: "proj", path: "x.chat", acpState })[key],
+          setState: jest.fn(),
+        },
+        syncdb: { set: jest.fn(), commit: jest.fn() },
+        getThreadMetadata: () => ({}),
+        getMessagesInThread: () => [],
+      };
+      const message: any = {
+        message_id: "user-msg-capped",
+        thread_id: "thread-capped",
+        history: [{ content: "hello" }],
+      };
+      await expect(
+        sendQueuedAcpTurnImmediately({ actions, message }),
+      ).resolves.toBe(false);
+      expect(acpState.get("message:user-msg-capped")).toBe(expected);
+      expect(actions.syncdb.set).toHaveBeenLastCalledWith(
+        expect.objectContaining({ acp_state: expected }),
+      );
+    },
+  );
+
   it("tells the hub which clear a send-now follows", async () => {
     mockControlAcp.mockResolvedValue({ ok: true, state: "queued" });
     const acpState = new FakeAcpState();

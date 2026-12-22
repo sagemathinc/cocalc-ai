@@ -9161,6 +9161,7 @@ async function persistQueuedUserMessageProjection({
   /** Bounds the save as well as the open (for callers in a recovery loop). */
   saveTimeoutMs?: number;
 }): Promise<"queued" | "running" | null> {
+  let shownAsNotSent = false;
   const projected = await withChatSyncDB({
     client,
     project_id,
@@ -9183,6 +9184,7 @@ async function persistQueuedUserMessageProjection({
       const showFailed = endedAtRequeueCap(
         getAcpJob({ project_id, path, user_message_id }),
       );
+      shownAsNotSent = showFailed;
       const versionCountBefore = syncdbVersionCount(syncdb);
       const waitingInLine =
         threadHasRunningState(syncdb, thread_id) ||
@@ -9310,7 +9312,21 @@ async function persistQueuedUserMessageProjection({
   // its own projection while this one was being written, so that this one
   // landed last. The end is recorded before its projection, so it is seen
   // here, and corrected; the correction keeps newer work.
-  const endedState = getAcpJob({ project_id, path, user_message_id })?.state;
+  const after = getAcpJob({ project_id, path, user_message_id });
+  const endedState = after?.state;
+  // Likewise a write that showed the message as not sent, if the message was
+  // resent meanwhile: it is projected again as what it is now.
+  if (shownAsNotSent && !endedAtRequeueCap(after))
+    return await persistQueuedUserMessageProjection({
+      client,
+      project_id,
+      path,
+      thread_id,
+      user_message_id,
+      queued: endedState === "queued" || endedState === "running",
+      readyTimeoutMs,
+      saveTimeoutMs,
+    });
   if (
     requestedQueued &&
     projected !== null &&
@@ -12664,6 +12680,12 @@ async function fallbackAcpSteerToQueuedTurn(
   await enqueueChatAcpTurn({
     request,
     stream: async (payload?: AcpStreamPayload | null) => {
+      // The turn was not queued (it was ended at its requeue cap): fail,
+      // so that neither the client nor the background steer poller takes
+      // it as queued.
+      if (payload?.type === "error") {
+        throw new Error(payload.error);
+      }
       if (payload?.type !== "status") {
         return;
       }
@@ -14210,7 +14232,11 @@ async function handleAcpControlRequestNow(
     });
     // Only the control that took the job out of the queue may act on it.
     if (!row || !canceled) {
-      return { ok: false, state: row?.state ?? "missing" };
+      return {
+        ok: false,
+        state: row?.state ?? "missing",
+        ...(endedAtRequeueCap(row) ? { reason: "requeue_cap" as const } : {}),
+      };
     }
 
     const restoreQueuedImmediate = async (): Promise<AcpControlResponse> => {
@@ -14240,7 +14266,8 @@ async function handleAcpControlRequestNow(
         queued: true,
       });
       const after = getAcpJob({ project_id, path, user_message_id });
-      if (endedAtRequeueCap(after)) return { ok: false, state: "error" };
+      if (endedAtRequeueCap(after))
+        return { ok: false, state: "error", reason: "requeue_cap" };
       if (liteUseDetachedAcpWorker()) {
         await ensureDetachedWorkerRunning({ force: true });
       } else {
@@ -14406,7 +14433,8 @@ async function handleAcpControlRequestNow(
       queued: true,
     });
     const after = getAcpJob({ project_id, path, user_message_id });
-    if (endedAtRequeueCap(after)) return { ok: false, state: "error" };
+    if (endedAtRequeueCap(after))
+      return { ok: false, state: "error", reason: "requeue_cap" };
     if (liteUseDetachedAcpWorker()) {
       await ensureDetachedWorkerRunning({ force: true });
     } else {

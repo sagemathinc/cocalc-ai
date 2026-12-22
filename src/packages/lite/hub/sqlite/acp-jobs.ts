@@ -1486,11 +1486,15 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
        WHERE state = 'error'
          AND recovery_code IS NOT NULL
          AND substr(recovery_code, 1, ${ACP_FENCE_INTENT_PREFIX.length}) != ?
+         AND recovery_code != ?
        ORDER BY finished_at ASC, created_at ASC
        LIMIT ?`,
     )
     .all(
       ACP_FENCE_INTENT_PREFIX,
+      // A job ended at the requeue cap carries a final marker, not an
+      // intent: recovery must neither act on it nor clear it.
+      ACP_REQUEUE_CAP_RECOVERY_CODE,
       Math.max(1, Math.floor(limit)),
     ) as AcpJobRow[];
 }
@@ -1946,7 +1950,9 @@ export function requeueRunningAcpJob({
             recovery_detail = NULL,
             updated_at = ?,
             finished_at = ?
-        WHERE ${claim}`,
+        WHERE ${claim}
+          -- An intent another part owns (a fence) is left to it.
+          AND recovery_code IS NULL`,
     )
     .run(
       `${reason}; this turn was already restarted ${observedCount} time${observedCount === 1 ? "" : "s"} after losing its worker and is not restarted again`,
