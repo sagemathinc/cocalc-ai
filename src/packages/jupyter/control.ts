@@ -3,7 +3,6 @@ import { SYNCDB_OPTIONS } from "@cocalc/jupyter/redux/sync";
 import { type Filesystem } from "@cocalc/conat/files/fs";
 import { initJupyterRedux, removeJupyterRedux } from "@cocalc/jupyter/kernel";
 import { get_kernel_data } from "@cocalc/jupyter/kernel/kernel-data";
-import { kernels } from "@cocalc/jupyter/kernel/kernels";
 import type { Kernels } from "@cocalc/jupyter/util/misc";
 import { syncdbPath, ipynbPath } from "@cocalc/util/jupyter/names";
 import { once } from "@cocalc/util/async-utils";
@@ -795,7 +794,8 @@ export async function haltKernelIf({
   identity: string;
   kernel: string;
 }): Promise<{ halted: boolean }> {
-  const current = kernels.get(ipynbPath(path));
+  // (as in getKernelStatus, which gave out the identity)
+  const current = jupyterActions[ipynbPath(path)]?.jupyter_kernel;
   if (
     current == null ||
     current.isClosed() ||
