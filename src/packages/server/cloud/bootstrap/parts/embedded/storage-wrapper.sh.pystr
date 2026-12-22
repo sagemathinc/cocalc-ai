@@ -3205,6 +3205,21 @@ case "$cmd" in
       verify_io_max "$MAINTENANCE_CGROUP_DEFAULT" "maintenance"
     fi
     ;;
+  project-io-normal-limits)
+    # Read-only: the policy's normal ("pool" scope) limits per device, as the
+    # helper's TSV rows. Nothing is applied or verified; empty unless the
+    # policy is enforced. The storage admission gate compares the pool's rate
+    # with these, never with reduced caps in force.
+    if [ "$#" -ne 0 ]; then
+      echo "usage: cocalc-runtime-storage project-io-normal-limits" >&2
+      exit 2
+    fi
+    fields="$(project_io_policy_fields standard)" || deny "project-io-policy-invalid" "normal-limits"
+    IFS=$'\t' read -r io_mode _rest <<< "$fields"
+    if [ "$io_mode" = "enforce" ]; then
+      project_io_limit_rows pool || deny "project-io-device-unavailable" "pool"
+    fi
+    ;;
   project-io-status)
     if [ "$#" -ne 0 ]; then
       echo "usage: cocalc-runtime-storage project-io-status" >&2

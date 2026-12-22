@@ -737,47 +737,25 @@ describe("storage admission controller", () => {
       expect(result.slice(24)).not.toContain(false);
     });
 
-    it("reads the normal budget from project-io-status", () => {
-      const status = {
-        policy_mode: "enforce",
-        devices: [
-          {
-            major_minor: "8:32",
-            limits: {
-              rbps: 125829120,
-              wbps: 52428800,
-              riops: 15000,
-              wiops: 7500,
-            },
-          },
-        ],
-      };
-      expect(parsePoolBudget(JSON.stringify(status))?.get("8:32")).toEqual({
+    it("reads the normal budget from project-io-normal-limits", () => {
+      const row =
+        "8:32\t125829120\t52428800\t15000\t7500\t/dev/sdc\tnone\t1\tgcp\n";
+      expect(parsePoolBudget(row)?.get("8:32")).toEqual({
         rbps: 125829120,
         wbps: 52428800,
         riops: 15000,
         wiops: 7500,
       });
-      // anything else is no budget (the fallback rule applies)
-      expect(
-        parsePoolBudget(JSON.stringify({ ...status, policy_mode: "observe" })),
-      ).toBeUndefined();
-      expect(
-        parsePoolBudget(
-          JSON.stringify({
-            ...status,
-            devices: [{ major_minor: "8:32", limits: { rbps: 1 } }],
-          }),
-        ),
-      ).toBeUndefined();
-      expect(parsePoolBudget("not json")).toBeUndefined();
+      // not enforced (empty) or any malformed row: no budget
+      expect(parsePoolBudget("")).toBeUndefined();
+      expect(parsePoolBudget(row + "8:48\t1\t\t3\t4\n")).toBeUndefined();
+      expect(parsePoolBudget("not rows")).toBeUndefined();
     });
 
     // A closed loop from a cold start, every 5 s sample, through the async
-    // path: PoolEvidence with a project-io-status that answers after 5 s (or
-    // fails), a pool helper that applies a requested policy by the next
-    // sample, a start's reservation, and caps that bound the workload. The
-    // completed I/O is what the verdict sees next.
+    // path: PoolEvidence with a read-only normal-limits command that answers
+    // after 5 s (or fails), the gate's state applying its pool policy by the
+    // next sample, a start's reservation, and caps that bound the workload.
     const closedLoop = ({
       writes = 0,
       reads = 0,
@@ -796,21 +774,14 @@ describe("storage admission controller", () => {
       reservationUntil?: number;
     }) => {
       let t = 0;
-      let requested: "normal" | "protect" = "normal";
-      let applied: "normal" | "protect" | undefined = "normal";
-      let applyAt: number | undefined;
+      let applied: "normal" | "protect" = "normal";
+      let pending: { mode: "normal" | "protect"; at: number } | undefined;
       const statusCalls: Array<{ due: number; done: Function }> = [];
       const states: Array<{ t: number; state: string }> = [];
       const sources = new Set<string>();
       let rios = 0;
       let wios = 0;
       let busyMs = 0;
-      const request = (mode: "normal" | "protect") => {
-        if (mode === requested && applyAt == null) return;
-        requested = mode;
-        applied = undefined;
-        applyAt = t + 2_000;
-      };
       const capsNow = () => {
         const n = normal(t);
         const reduced = applied !== "normal" || t < reservationUntil;
@@ -820,7 +791,6 @@ describe("storage admission controller", () => {
           wiops: reduced ? Math.floor(n.wiops * 0.6) : n.wiops,
         };
       };
-      let controller: ReturnType<typeof createStorageAdmissionController>;
       const evidence = createPoolEvidence({
         now: () => t,
         read: () => {
@@ -832,7 +802,7 @@ describe("storage admission controller", () => {
           };
         },
         maxUtilization: () => 0.5,
-        readStatus: (done) => {
+        readNormalLimits: (done) => {
           const ok = status(t);
           const n = normal(t);
           statusCalls.push({
@@ -841,28 +811,13 @@ describe("storage admission controller", () => {
               ok
                 ? done(
                     null,
-                    JSON.stringify({
-                      policy_mode: "enforce",
-                      devices: [
-                        {
-                          major_minor: "8:32",
-                          limits: { rbps: 125829120, wbps: 52428800, ...n },
-                        },
-                      ],
-                    }),
+                    `8:32\t125829120\t52428800\t${n.riops}\t${n.wiops}\n`,
                   )
                 : done(new Error("sudo: a password is required")),
           });
         },
-        appliedMode: () => applied,
-        gateMode: () =>
-          controller.getStatus().pressure_state === "normal"
-            ? "normal"
-            : "protect",
-        lifecycleActive: () => (t < reservationUntil ? 1 : 0),
-        requestMode: request,
       });
-      controller = createStorageAdmissionController({
+      const controller = createStorageAdmissionController({
         mode: "enforce",
         now: () => t,
         readInputs: () => {
@@ -885,16 +840,19 @@ describe("storage admission controller", () => {
         },
         onPressureStateChange: (state) => {
           states.push({ t, state });
-          request(state === "normal" ? "normal" : "protect");
+          pending = {
+            mode: state === "normal" ? "normal" : "protect",
+            at: t + 2_000,
+          };
         },
       });
       for (t = 0; t <= seconds * 1000; t += 5_000) {
         while (statusCalls.length > 0 && statusCalls[0].due <= t) {
           statusCalls.shift()!.done();
         }
-        if (applyAt != null && applyAt <= t) {
-          applied = requested;
-          applyAt = undefined;
+        if (pending != null && pending.at <= t) {
+          applied = pending.mode;
+          pending = undefined;
         }
         if (t > 0) {
           const c = capsNow();
@@ -976,22 +934,23 @@ describe("storage admission controller", () => {
       expect(run.sources).toContain("missing");
     });
 
-    it("probes the normal policy when status is down and the disks idle", () => {
-      // No budget at all: protect caps 4500 bind 5200 writes/s. After 5 min
-      // the pool asks for its normal policy, sees 7500 in force, and the
-      // workload fits: the gate leaves emergency.
-      // A start's reservation at restart: the normal caps are never in
-      // force before protect, so nothing has been observed either.
+    it("keeps counting while the normal limits cannot be read", () => {
+      // No budget: the near-cap check uses the caps in force, so 5200
+      // writes/s pinned at protect's 4500 keep counting. No cap is changed
+      // to find out (review on #1842); the stall counts until the read works.
       const run = closedLoop({
         writes: 5200,
         busy: () => 0.3,
-        status: () => false,
+        status: (t) => t >= 900_000,
         reservationUntil: 40_000,
         seconds: 1800,
       });
+      expect(run.states[0]).toEqual({ t: 10_000, state: "emergency" });
+      expect(run.states.filter((s) => s.t < 900_000)).toHaveLength(1);
+      // once the read works: normal within minutes
       expect(run.final).toBe("normal");
-      expect(run.last.t).toBeLessThan(600_000);
-      expect(run.sources).toContain("observed");
+      expect(run.last.t).toBeLessThan(900_000 + 300_000);
+      expect(run.sources).toEqual(new Set(["missing", "policy"]));
     });
 
     it("retries normal at 96% of its normal budget (intended, paced)", () => {
@@ -1061,20 +1020,20 @@ describe("storage admission controller", () => {
     describe("two disks, through the sampler", () => {
       // Review on #1842: A idle, B busy, both used by the pool and capped.
       // If B's line vanishes from io.stat, the verdict must not turn idle on
-      // A alone while B is still configured (and busy).
-      const iomax = capsLine(7500, "8:32") + capsLine(7500, "8:48");
-      const run = (
-        seconds: number,
-        frame: (t: number) => {
-          b: "present" | "dropped" | "malformed" | "removed";
-          bBusy: number;
-          loop?: boolean;
-          // this sample only: B's diskstats row missing, io.max unreadable
-          blind?: boolean;
-          // the policy inventory (default: B while configured)
-          inventoryHasB?: boolean;
-        },
-      ) => {
+      // A alone while B may still be in use.
+      type Frame = {
+        // B in the pool's io.stat: counters, a malformed line, or absent
+        b: "present" | "dropped" | "malformed";
+        bBusy: number;
+        // B's configuration this sample (default: present everywhere)
+        bInIoMax?: boolean;
+        bInDiskstats?: boolean;
+        bInInventory?: boolean;
+        // io.max unreadable, or B's line partial ("8:48 rbps=")
+        iomax?: "ok" | "unreadable" | "partial";
+        loop?: boolean;
+      };
+      const run = (seconds: number, frame: (t: number) => Frame) => {
         let state = emptyPoolSamplerState();
         const out: Array<{ t: number; idle: boolean }> = [];
         let aBusy = 0;
@@ -1089,12 +1048,20 @@ describe("storage admission controller", () => {
             aIos += 4_000;
             if (f.b === "present") bIos += 4_000;
           }
-          const bConfigured = f.b !== "removed";
+          const iomaxText =
+            f.iomax === "unreadable"
+              ? undefined
+              : capsLine(7500, "8:32") +
+                (f.iomax === "partial"
+                  ? "8:48 rbps=\n"
+                  : (f.bInIoMax ?? true)
+                    ? capsLine(7500, "8:48")
+                    : "");
           const step = poolSamplerStep(state, {
             at_ms: t,
             diskstats:
               diskstatsLine("8:32", aBusy) +
-              (bConfigured && !f.blind ? diskstatsLine("8:48", bBusy) : "") +
+              ((f.bInDiskstats ?? true) ? diskstatsLine("8:48", bBusy) : "") +
               (f.loop ? diskstatsLine("7:0", t) : ""),
             iostat:
               iostatLine("8:32", aIos) +
@@ -1103,15 +1070,10 @@ describe("storage admission controller", () => {
                 : f.b === "malformed"
                   ? "8:48 rios=1\n"
                   : ""),
-            iomax: f.blind
-              ? undefined
-              : bConfigured
-                ? iomax
-                : capsLine(7500, "8:32"),
+            iomax: iomaxText,
             maxUtilization: 0.5,
-            // the policy's devices (project-io-status)
             inventory: new Set(
-              (f.inventoryHasB ?? bConfigured) ? ["8:32", "8:48"] : ["8:32"],
+              (f.bInInventory ?? true) ? ["8:32", "8:48"] : ["8:32"],
             ),
           });
           state = step.state;
@@ -1119,36 +1081,23 @@ describe("storage admission controller", () => {
         }
         return out;
       };
+      const idleIn = (
+        out: Array<{ t: number; idle: boolean }>,
+        from: number,
+        to = Infinity,
+      ) => out.filter((o) => o.t >= from && o.t < to).map((o) => o.idle);
 
       it("counts while both lines are intact", () => {
         const out = run(600, () => ({ b: "present", bBusy: 0.9 }));
-        expect(out.map((o) => o.idle)).not.toContain(true);
+        expect(idleIn(out, 0)).not.toContain(true);
       });
 
       it("counts through 2400 s after B's io.stat line disappears", () => {
-        // B still busy in diskstats and capped in io.max from t=150 s on
         const out = run(2400, (t) => ({
           b: t < 150_000 ? "present" : "dropped",
           bBusy: 0.9,
         }));
-        expect(out.map((o) => o.idle)).not.toContain(true);
-      });
-
-      it("keeps B required across an uncertain read", () => {
-        // Review on #1842: B omitted from io.stat from 150 s on; at 150 s
-        // only, B's diskstats row is missing and io.max unreadable; from
-        // 155 s B is capped and 90% busy again, still absent from io.stat.
-        for (const inventoryHasB of [true, false]) {
-          // also when the policy inventory no longer lists B: an unreadable
-          // io.max is no evidence of removal
-          const out = run(1200, (t) => ({
-            b: t < 150_000 ? "present" : "dropped",
-            bBusy: 0.9,
-            blind: t === 150_000,
-            inventoryHasB: t === 150_000 ? inventoryHasB : true,
-          }));
-          expect(out.map((o) => o.idle)).not.toContain(true);
-        }
+        expect(idleIn(out, 0)).not.toContain(true);
       });
 
       it("counts through 2400 s while B's line is malformed", () => {
@@ -1156,21 +1105,83 @@ describe("storage admission controller", () => {
           b: t < 150_000 ? "present" : "malformed",
           bBusy: 0.9,
         }));
-        expect(out.map((o) => o.idle)).not.toContain(true);
+        expect(idleIn(out, 0)).not.toContain(true);
       });
 
-      it("retires B only once it is removed from io.max and diskstats", () => {
-        // removed at 150 s: the history restarts there, 120 s to a verdict
-        const out = run(600, (t) => ({
-          b: t < 150_000 ? "present" : "removed",
+      it("keeps B required across an uncertain read", () => {
+        // B omitted from io.stat from 150 s on; at 150 s only, B's diskstats
+        // row is missing and io.max unreadable (with or without B in the
+        // inventory); from 155 s B is capped and 90% busy again.
+        for (const bInInventory of [true, false]) {
+          const out = run(1200, (t) => ({
+            b: t < 150_000 ? "present" : "dropped",
+            bBusy: 0.9,
+            iomax: t === 150_000 ? "unreadable" : "ok",
+            bInDiskstats: t !== 150_000,
+            bInInventory: t === 150_000 ? bInInventory : true,
+          }));
+          expect(idleIn(out, 0)).not.toContain(true);
+        }
+      });
+
+      it("requires B again when its configuration returns", () => {
+        // Review on #1842: B dropped from io.stat at 150 s; the policy
+        // excludes B 180-235, io.max lacks B 180-185, diskstats lacks it at
+        // 185 only; from 190 s B is capped and 90% busy, back in the policy
+        // at 240 s, still missing from io.stat.
+        const out = run(2400, (t) => ({
+          b: t < 150_000 ? "present" : "dropped",
           bBusy: 0.9,
+          bInInventory: !(t >= 180_000 && t < 240_000),
+          bInIoMax: !(t >= 180_000 && t <= 185_000),
+          bInDiskstats: t !== 185_000,
         }));
-        expect(
-          out.filter((o) => o.t < 270_000).map((o) => o.idle),
-        ).not.toContain(true);
-        expect(
-          out.filter((o) => o.t >= 270_000).map((o) => o.idle),
-        ).not.toContain(false);
+        expect(idleIn(out, 0)).not.toContain(true);
+      });
+
+      it("treats a partial io.max line as uncertain, not as B removed", () => {
+        const out = run(2400, (t) => ({
+          b: t < 150_000 ? "present" : "dropped",
+          bBusy: 0.9,
+          iomax: t >= 180_000 ? "partial" : "ok",
+          bInInventory: t < 180_000,
+          bInDiskstats: t < 180_000,
+        }));
+        expect(idleIn(out, 0)).not.toContain(true);
+      });
+
+      it("retires B only after a sustained verified removal", () => {
+        // removed everywhere at 150 s: required for 10 more minutes, then
+        // the history since 150 s (consistent) gives the verdict
+        const out = run(1200, (t) => {
+          const gone = t >= 150_000;
+          return {
+            b: gone ? "dropped" : "present",
+            bBusy: 0.9,
+            bInIoMax: !gone,
+            bInDiskstats: !gone,
+            bInInventory: !gone,
+          };
+        });
+        expect(idleIn(out, 0, 750_000)).not.toContain(true);
+        expect(idleIn(out, 750_000)).not.toContain(false);
+      });
+
+      it("requires a retired B again when it is configured again", () => {
+        // removed everywhere 150-900 s (retired at 750 s), then B is capped
+        // and 90% busy again from 900 s, still absent from io.stat
+        const out = run(1800, (t) => {
+          const gone = t >= 150_000 && t < 900_000;
+          return {
+            b: t < 150_000 ? "present" : "dropped",
+            bBusy: 0.9,
+            bInIoMax: !gone,
+            bInDiskstats: !gone,
+            bInInventory: !gone,
+          };
+        });
+        expect(idleIn(out, 750_000, 900_000)).not.toContain(false);
+        expect(idleIn(out, 900_000)).not.toContain(true);
       });
 
       it("restarts the window after one partial sample", () => {
@@ -1182,12 +1193,8 @@ describe("storage admission controller", () => {
         const at = (t: number) => out.find((o) => o.t === t)!.idle;
         expect(at(145_000)).toBe(true);
         expect(at(150_000)).toBe(false);
-        expect(
-          out.filter((o) => o.t > 150_000 && o.t < 275_000).map((o) => o.idle),
-        ).not.toContain(true);
-        expect(
-          out.filter((o) => o.t >= 280_000).map((o) => o.idle),
-        ).not.toContain(false);
+        expect(idleIn(out, 155_000, 275_000)).not.toContain(true);
+        expect(idleIn(out, 280_000)).not.toContain(false);
       });
 
       it("ignores diskstats churn of devices the pool never used", () => {
@@ -1198,10 +1205,117 @@ describe("storage admission controller", () => {
           bBusy: 0.3,
           loop: Math.floor(t / 60_000) % 2 === 0,
         }));
-        expect(
-          out.filter((o) => o.t >= 120_000).map((o) => o.idle),
-        ).not.toContain(false);
+        expect(idleIn(out, 120_000)).not.toContain(false);
       });
+    });
+
+    it("never lets a stale retry undo a newer pool policy request", async () => {
+      // SA on #1842: the probe asks for normal and the helper fails once; the
+      // probe's restore to protect succeeds; the retry for normal then fires
+      // and must not apply normal caps under protect.
+      const { createPoolPolicySetter } = _test;
+      const calls: string[] = [];
+      const timers: Array<() => void> = [];
+      let failNext = true;
+      const setter = createPoolPolicySetter({
+        run: (mode, done) => {
+          calls.push(mode);
+          if (failNext) {
+            failNext = false;
+            done(new Error("helper failed"));
+          } else {
+            done(null);
+          }
+        },
+        schedule: (fn) => timers.push(fn),
+      });
+      const settle = () => new Promise((resolve) => setImmediate(resolve));
+      setter.request("protect");
+      failNext = false;
+      await settle();
+      expect(setter.applied()).toBe("protect");
+      failNext = true;
+      setter.request("normal"); // the probe; fails once
+      await settle();
+      expect(setter.applied()).toBeUndefined();
+      expect(timers).toHaveLength(1);
+      setter.request("protect"); // the probe's restore; succeeds
+      await settle();
+      expect(setter.applied()).toBe("protect");
+      timers.shift()!(); // the stale retry fires
+      await settle();
+      expect(setter.applied()).toBe("protect");
+      expect(calls).toEqual(["protect", "normal", "protect"]);
+      // a retry that is still the newest request does run
+      failNext = true;
+      setter.request("normal");
+      await settle();
+      timers.shift()!();
+      await settle();
+      expect(setter.applied()).toBe("normal");
+      expect(calls).toEqual([
+        "protect",
+        "normal",
+        "protect",
+        "normal",
+        "normal",
+      ]);
+    });
+
+    it("binds every policy retry to the newest request (gate and shutdown)", async () => {
+      // vanta on #1842: the gate's normal request fails, the gate moves to
+      // protect (applied), then the stale retry fires: the pool stays protect.
+      // Staggered callbacks: each helper run answers on its own timer.
+      const { createPoolPolicySetter } = _test;
+      const timers: Array<{ at: number; fn: () => void }> = [];
+      let clock = 0;
+      const later = (ms: number, fn: () => void) =>
+        timers.push({ at: clock + ms, fn });
+      const advance = async (to: number) => {
+        while (true) {
+          // let queued helper runs register their timers first
+          await new Promise((resolve) => setImmediate(resolve));
+          timers.sort((x, y) => x.at - y.at);
+          const next = timers[0];
+          if (next == null || next.at > to) break;
+          timers.shift();
+          clock = next.at;
+          next.fn();
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        clock = to;
+      };
+      const fails = new Set<string>();
+      const applied: string[] = [];
+      const setter = createPoolPolicySetter({
+        run: (mode, done) =>
+          later(200, () => {
+            if (fails.has(mode)) done(new Error("helper failed"));
+            else {
+              applied.push(mode);
+              done(null);
+            }
+          }),
+        schedule: (fn, ms) => later(ms, fn),
+      });
+      fails.add("normal");
+      setter.request("normal"); // the gate: fails, arms a retry at +5 s
+      await advance(1_000);
+      fails.delete("normal");
+      setter.request("protect"); // the gate moves to protect
+      await advance(2_000);
+      expect(setter.applied()).toBe("protect");
+      await advance(20_000); // the stale retry's time has passed
+      expect(setter.applied()).toBe("protect");
+      expect(applied).toEqual(["protect"]);
+      // shutdown: a pending retry never fires after reset
+      fails.add("normal");
+      setter.request("normal");
+      await advance(21_000);
+      setter.reset();
+      fails.delete("normal");
+      await advance(40_000);
+      expect(applied).toEqual(["protect"]);
     });
 
     it("counts the stall while the pool is near its own normal cap", () => {

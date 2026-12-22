@@ -99,8 +99,8 @@ type StorageAdmissionInputs = {
   // policy lowers the same caps and deepens the stall.
   project_pool_io_capped?: boolean;
   project_pool_disks_idle?: boolean;
-  // where the pool's normal budget for the near-cap check came from
-  project_pool_budget_source?: "policy" | "observed" | "missing";
+  // whether the pool's normal budget for the near-cap check was current
+  project_pool_budget_source?: "policy" | "missing";
   starting_projects: number;
   stopping_projects: number;
   btrfs_mutation_locks: number;
@@ -510,8 +510,7 @@ function consistentStep(
 // the gate in emergency, and so the pool in protect, for good (review on
 // #1842). Without a budget the check uses the caps in force: that fails
 // closed (the stall counts) and never masks a cap that binds unchanged in
-// protect. PoolEvidence below supplies the budget and, when there is none,
-// probes the normal policy instead of discounting.
+// protect. PoolEvidence below supplies the budget, read-only.
 type PoolVerdict = "idle" | "near-cap" | "no";
 
 function projectPoolVerdict(
@@ -608,15 +607,35 @@ function projectPoolStallOnIdleDisks(
 // file contents (undefined = unreadable) give the verdict and the next state.
 type PoolSamplerState = {
   samples: PoolDiskSample[];
-  // Devices the pool's io.stat has reported. Each stays required until its
-  // removal is verified: absent from a readable io.max, a readable diskstats
-  // and the policy's current device inventory. An uncertain read (any of
-  // them unreadable or partial) never retires one; it breaks the history.
-  seen: Set<string>;
+  // Devices the pool's io.stat has reported, required until their removal is
+  // verified and SUSTAINED: absent from a readable, well-formed io.max, a
+  // readable diskstats and the policy's current device inventory for every
+  // sample of POOL_DEVICE_RETIRE_MS. Value: when that absence began.
+  required: Map<string, number | undefined>;
+  // Retired devices are remembered: one that reappears in io.max, diskstats
+  // or the inventory is required again, even while io.stat still omits it.
+  retired: Set<string>;
 };
 
+const POOL_DEVICE_RETIRE_MS = 10 * 60_000;
+
 function emptyPoolSamplerState(): PoolSamplerState {
-  return { samples: [], seen: new Set() };
+  return { samples: [], required: new Map(), retired: new Set() };
+}
+
+// Every io.max line names a device and only well-formed known limits; a
+// partial line ("8:48 rbps=") makes the whole read uncertain.
+function ioMaxWellFormed(text: string): boolean {
+  for (const line of text.split("\n")) {
+    const [device, ...fields] = line.trim().split(/\s+/);
+    if (!device) continue;
+    if (!/^\d+:\d+$/.test(device)) return false;
+    for (const field of fields) {
+      const match = /^(rbps|wbps|riops|wiops)=(max|\d+)$/.exec(field);
+      if (match == null) return false;
+    }
+  }
+  return true;
 }
 
 function poolSamplerStep(
@@ -628,7 +647,7 @@ function poolSamplerStep(
     iomax?: string;
     maxUtilization: number;
     budget?: Map<string, IoLimits>;
-    // the policy's devices (project-io-status); undefined = unknown
+    // the policy's devices (from the normal limits); undefined = unknown
     inventory?: Set<string>;
   },
 ): {
@@ -637,34 +656,58 @@ function poolSamplerStep(
   idle: boolean;
   verdict: PoolVerdict;
 } {
-  const caps = input.iomax == null ? undefined : parseIoMaxLimits(input.iomax);
+  const caps =
+    input.iomax == null || !ioMaxWellFormed(input.iomax)
+      ? undefined
+      : parseIoMaxLimits(input.iomax);
   const pool =
     input.iostat == null ? undefined : parseIoStatCounters(input.iostat);
   const busy =
     input.diskstats == null ? undefined : parseDiskstatsBusyMs(input.diskstats);
-  const seen = new Set(state.seen);
-  if (pool != null) for (const device of pool.keys()) seen.add(device);
+  const required = new Map(state.required);
+  const retired = new Set(state.retired);
+  const require = (device: string) => {
+    retired.delete(device);
+    required.set(device, undefined);
+  };
+  if (pool != null) for (const device of pool.keys()) require(device);
+  // a retired device back in any configuration is required again
+  for (const device of [...retired]) {
+    if (
+      caps?.has(device) ||
+      busy?.has(device) ||
+      input.inventory?.has(device)
+    ) {
+      require(device);
+    }
+  }
   const capped = (caps?.size ?? 0) > 0;
+  const certain =
+    pool != null && busy != null && caps != null && input.inventory != null;
+  for (const [device, absentSince] of [...required]) {
+    const absent =
+      certain &&
+      !pool!.has(device) &&
+      !caps!.has(device) &&
+      !busy!.has(device) &&
+      !input.inventory!.has(device);
+    if (!absent) {
+      required.set(device, undefined);
+    } else if (absentSince == null) {
+      required.set(device, input.at_ms);
+    } else if (elapsedMs(absentSince, input.at_ms) >= POOL_DEVICE_RETIRE_MS) {
+      required.delete(device);
+      retired.add(device);
+    }
+  }
   if (pool == null || busy == null || caps == null) {
-    // unreadable or partial: the history is broken, nothing is retired
+    // unreadable or partial: the history is broken
     return {
-      state: { samples: [], seen },
+      state: { samples: [], required, retired },
       capped,
       idle: false,
       verdict: "no",
     };
-  }
-  if (input.inventory != null) {
-    for (const device of [...seen]) {
-      if (
-        !pool.has(device) &&
-        !caps.has(device) &&
-        !busy.has(device) &&
-        !input.inventory.has(device)
-      ) {
-        seen.delete(device);
-      }
-    }
   }
   const samples = [
     ...state.samples,
@@ -676,78 +719,58 @@ function poolSamplerStep(
   while (samples.length > 2 && samples[1].at_ms <= keepFrom) samples.shift();
   const verdict = projectPoolVerdict(samples, caps, input.maxUtilization, {
     budget: input.budget,
-    required: seen,
+    required: new Set(required.keys()),
   });
   return {
-    state: { samples, seen },
+    state: { samples, required, retired },
     capped,
     idle: verdict === "idle",
     verdict,
   };
 }
 
-// The pool's normal budget comes from two kinds of positive evidence, each
-// used while under POOL_BUDGET_MAX_AGE_MS old:
-// - "policy": the "pool" scope limits per device from the privileged
-//   project-io-status, refreshed in the background every
-//   POOL_BUDGET_REFRESH_MS (the gate samples every 5 s and must not wait on
-//   sudo). A failed or invalid refresh invalidates it at once.
-// - "observed": the caps in force while the normal policy is confirmed
-//   applied (the helper returned) and no project is starting or stopping
-//   (a start's reservation also lowers the caps).
-// With neither, the stall is judged against the caps in force (it counts if
-// the pool is near them). If that keeps the pool in protect while its disks
-// are idle for POOL_PROBE_AFTER_MS, PoolEvidence asks for the normal policy
-// once (at most every POOL_PROBE_INTERVAL_MS), without changing the gate's
-// state: the caps then in force are observed normal ones, and the verdict
-// follows from them; the gate's own policy is restored after the probe.
+// The pool's normal budget: the policy's "pool" scope limits per device, read
+// READ-ONLY with `cocalc-runtime-storage project-io-normal-limits` (the
+// helper's rows, nothing applied), refreshed in the background every
+// POOL_BUDGET_REFRESH_MS (the gate samples every 5 s and must not wait on
+// sudo) and used while under POOL_BUDGET_MAX_AGE_MS old. A failed or invalid
+// read invalidates it at once. Without a budget the near-cap check uses the
+// caps in force: the stall keeps counting. No cap is ever changed to learn
+// the budget (review on #1842: a probe of the normal policy could leave the
+// pool at normal caps under protect).
 const POOL_BUDGET_REFRESH_MS = 60_000;
 const POOL_BUDGET_MAX_AGE_MS = 5 * 60_000;
-const POOL_PROBE_AFTER_MS = 5 * 60_000;
-const POOL_PROBE_INTERVAL_MS = 15 * 60_000;
-const POOL_PROBE_MAX_MS = 60_000;
 
-type PoolMode = "normal" | "protect";
-type PoolBudgetSource = "policy" | "observed" | "missing";
+type PoolBudgetSource = "policy" | "missing";
 
+// TSV rows: major:minor, rbps, wbps, riops, wiops, then descriptive columns.
+// Empty output (policy not enforced) or any malformed row: no budget.
 function parsePoolBudget(stdout: string): Map<string, IoLimits> | undefined {
-  try {
-    const status = JSON.parse(stdout);
-    if (status?.policy_mode !== "enforce" || !Array.isArray(status.devices)) {
-      return undefined;
+  const budget = new Map<string, IoLimits>();
+  for (const line of stdout.split("\n")) {
+    if (line.trim() === "") continue;
+    const [device, ...values] = line.split("\t");
+    if (!/^\d+:\d+$/.test(device ?? "")) return undefined;
+    const limits: IoLimits = {};
+    const keys = ["rbps", "wbps", "riops", "wiops"] as const;
+    for (let i = 0; i < keys.length; i++) {
+      const raw = values[i] ?? "";
+      if (!/^\d+$/.test(raw)) return undefined;
+      const n = Number(raw);
+      if (!(n > 0)) return undefined;
+      limits[keys[i]] = n;
     }
-    const budget = new Map<string, IoLimits>();
-    for (const row of status.devices) {
-      const device = row?.major_minor;
-      if (typeof device !== "string" || !/^\d+:\d+$/.test(device)) {
-        return undefined;
-      }
-      const limits: IoLimits = {};
-      for (const key of ["rbps", "wbps", "riops", "wiops"] as const) {
-        const n = Number(row?.limits?.[key]);
-        if (!Number.isFinite(n) || n <= 0) return undefined;
-        limits[key] = n;
-      }
-      budget.set(device, limits);
-    }
-    return budget.size > 0 ? budget : undefined;
-  } catch {
-    return undefined;
+    budget.set(device, limits);
   }
+  return budget.size > 0 ? budget : undefined;
 }
 
 type PoolEvidenceDeps = {
   now: () => number;
   read: () => { diskstats?: string; iostat?: string; iomax?: string };
   maxUtilization: () => number;
-  // project-io-status; calls back once with an error or its stdout
-  readStatus: (done: (err: unknown, stdout?: string) => void) => void;
-  // the pool policy the helper last applied (undefined: pending or failed)
-  appliedMode: () => PoolMode | undefined;
-  // the pool policy the gate's state asks for
-  gateMode: () => PoolMode;
-  lifecycleActive: () => number;
-  requestMode: (mode: PoolMode) => void;
+  // project-io-normal-limits; calls back once with an error or its stdout
+  readNormalLimits: (done: (err: unknown, stdout?: string) => void) => void;
 };
 
 type PoolEvidenceResult = {
@@ -759,12 +782,8 @@ type PoolEvidenceResult = {
 function createPoolEvidence(deps: PoolEvidenceDeps) {
   let state = emptyPoolSamplerState();
   let policy: { at_ms: number; budget: Map<string, IoLimits> } | undefined;
-  let observed: { at_ms: number; budget: Map<string, IoLimits> } | undefined;
   let refreshing = false;
   let attemptAt: number | undefined;
-  let nearCapSince: number | undefined;
-  let probeStartedAt: number | undefined;
-  let lastProbeAt: number | undefined;
   let lastSource: PoolBudgetSource | undefined;
 
   const refresh = (at: number) => {
@@ -777,88 +796,36 @@ function createPoolEvidence(deps: PoolEvidenceDeps) {
     }
     refreshing = true;
     attemptAt = at;
-    deps.readStatus((err, stdout) => {
+    deps.readNormalLimits((err, stdout) => {
       refreshing = false;
       const budget = err ? undefined : parsePoolBudget(`${stdout ?? ""}`);
       policy = budget == null ? undefined : { at_ms: deps.now(), budget };
     });
   };
-  const fresh = (entry: { at_ms: number } | undefined, at: number) =>
-    entry != null && elapsedMs(entry.at_ms, at) <= POOL_BUDGET_MAX_AGE_MS;
 
   const sample = (): PoolEvidenceResult => {
     const at = deps.now();
     refresh(at);
-    const files = deps.read();
-    const caps =
-      files.iomax == null ? undefined : parseIoMaxLimits(files.iomax);
-    if (
-      caps != null &&
-      caps.size > 0 &&
-      deps.appliedMode() === "normal" &&
-      deps.lifecycleActive() === 0
-    ) {
-      observed = { at_ms: at, budget: caps };
-    }
-    const source: PoolBudgetSource = fresh(policy, at)
-      ? "policy"
-      : fresh(observed, at)
-        ? "observed"
-        : "missing";
+    const fresh =
+      policy != null && elapsedMs(policy.at_ms, at) <= POOL_BUDGET_MAX_AGE_MS;
+    const source: PoolBudgetSource = fresh ? "policy" : "missing";
     if (source !== lastSource) {
-      if (source !== "policy") {
-        logger.info("project pool normal budget not from the policy", {
-          source,
+      if (source === "missing") {
+        logger.info("project pool normal budget missing or stale", {
           policy_age_ms:
             policy == null ? undefined : elapsedMs(policy.at_ms, at),
         });
       }
       lastSource = source;
     }
-    const budget =
-      source === "policy"
-        ? policy!.budget
-        : source === "observed"
-          ? observed!.budget
-          : undefined;
     const step = poolSamplerStep(state, {
       at_ms: at,
-      ...files,
+      ...deps.read(),
       maxUtilization: deps.maxUtilization(),
-      budget,
-      inventory: fresh(policy, at) ? new Set(policy!.budget.keys()) : undefined,
+      budget: fresh ? policy!.budget : undefined,
+      inventory: fresh ? new Set(policy!.budget.keys()) : undefined,
     });
     state = step.state;
-    // The probe: only without a budget, only while the pool is held at the
-    // protect caps and nothing but those caps stops the discount.
-    if (probeStartedAt != null) {
-      const confirmed = observed != null && observed.at_ms >= probeStartedAt;
-      if (confirmed || elapsedMs(probeStartedAt, at) >= POOL_PROBE_MAX_MS) {
-        probeStartedAt = undefined;
-        // back to what the gate asks for; a fitting workload now has an
-        // observed budget and the gate leaves emergency by itself
-        deps.requestMode(deps.gateMode());
-      }
-    } else if (
-      source === "missing" &&
-      deps.appliedMode() === "protect" &&
-      step.verdict === "near-cap"
-    ) {
-      nearCapSince ??= at;
-      if (
-        elapsedMs(nearCapSince, at) >= POOL_PROBE_AFTER_MS &&
-        (lastProbeAt == null ||
-          elapsedMs(lastProbeAt, at) >= POOL_PROBE_INTERVAL_MS)
-      ) {
-        probeStartedAt = at;
-        lastProbeAt = at;
-        nearCapSince = undefined;
-        logger.info("probing the normal project pool policy", {});
-        deps.requestMode("normal");
-      }
-    } else {
-      nearCapSince = undefined;
-    }
     return { capped: step.capped, idle: step.idle, budget_source: source };
   };
   return { sample };
@@ -901,21 +868,13 @@ function readProjectPoolDisksIdle(): PoolEvidenceResult {
         process.env.COCALC_PROJECT_HOST_STORAGE_PROJECT_POOL_IDLE_UTILIZATION,
         DEFAULT_MAINTENANCE_IDLE_UTILIZATION,
       ),
-    readStatus: (done) =>
+    readNormalLimits: (done) =>
       execFile(
         "/usr/bin/sudo",
-        ["-n", RUNTIME_STORAGE, "project-io-status"],
+        ["-n", RUNTIME_STORAGE, "project-io-normal-limits"],
         { timeout: 10_000, maxBuffer: 1024 * 1024 },
         (err, stdout) => done(err, `${stdout ?? ""}`),
       ),
-    appliedMode: () => appliedPressureMode,
-    gateMode: () =>
-      (activeController?.getStatus().pressure_state ?? "normal") === "normal"
-        ? "normal"
-        : "protect",
-    lifecycleActive: () => lifecycleActiveNow(),
-    requestMode: (mode) =>
-      setProjectPoolPressurePolicy(mode === "normal" ? "normal" : "emergency"),
   });
   lastPoolVerdict = poolEvidence.sample();
   return lastPoolVerdict;
@@ -1684,33 +1643,48 @@ export function createStorageAdmissionController(
 
 let activeController: StorageAdmissionController | undefined;
 let activeTimer: ReturnType<typeof setInterval> | undefined;
-let pressurePolicyQueue: Promise<void> = Promise.resolve();
-let lastRequestedPressureMode: "normal" | "protect" | undefined;
+// The pool policy requests to the helper, one at a time. Every request gets
+// a sequence number: the result of a request (applied, or a retry after a
+// failure) counts only while no newer request was made. A retry that fired
+// after a newer request once re-applied a stale mode: the probe's normal
+// request failed, its restore to protect succeeded, and the 5 s retry then
+// set normal caps under protect for good (SA on #1842).
+type PoolPolicyMode = "normal" | "protect";
 
-// The pool policy the helper last applied: undefined while a change is
-// pending or after one failed, so PoolEvidence never takes a requested mode
-// for an applied one (vanta on #1842).
-let appliedPressureMode: "normal" | "protect" | undefined;
-
-function setProjectPoolPressurePolicy(state: HostStoragePressureState): void {
-  const mode = state === "normal" ? "normal" : "protect";
-  if (mode === lastRequestedPressureMode) return;
-  lastRequestedPressureMode = mode;
-  appliedPressureMode = undefined;
-  pressurePolicyQueue = pressurePolicyQueue
-    .catch(() => {})
-    .then(
-      () =>
-        new Promise<void>((resolve) => {
-          execFile(
-            "/usr/bin/sudo",
-            ["-n", RUNTIME_STORAGE, "set-project-pool-pressure-mode", mode],
-            { timeout: 5_000, maxBuffer: 1024 * 1024 },
-            (err, _stdout, stderr) => {
-              if (!err && lastRequestedPressureMode === mode) {
-                appliedPressureMode = mode;
+function createPoolPolicySetter(deps: {
+  run: (
+    mode: PoolPolicyMode,
+    done: (err: unknown, stderr?: string) => void,
+  ) => void;
+  schedule: (fn: () => void, ms: number) => void;
+  retryMs?: number;
+}) {
+  let queue: Promise<void> = Promise.resolve();
+  let requested: PoolPolicyMode | undefined;
+  // The pool policy the helper last applied: undefined while a change is
+  // pending or after one failed, so PoolEvidence never takes a requested mode
+  // for an applied one (vanta on #1842).
+  let applied: PoolPolicyMode | undefined;
+  let seq = 0;
+  const request = (mode: PoolPolicyMode): void => {
+    if (mode === requested) return;
+    requested = mode;
+    applied = undefined;
+    const mine = ++seq;
+    queue = queue
+      .catch(() => {})
+      .then(
+        () =>
+          new Promise<void>((resolve) => {
+            deps.run(mode, (err, stderr) => {
+              if (mine !== seq) {
+                // superseded meanwhile: its outcome is not the pool's policy
+                resolve();
+                return;
               }
-              if (err) {
+              if (!err) {
+                applied = mode;
+              } else {
                 logger.warn(
                   "failed to reconcile project pool pressure policy",
                   {
@@ -1719,20 +1693,44 @@ function setProjectPoolPressurePolicy(state: HostStoragePressureState): void {
                     stderr: `${stderr ?? ""}`.trim().slice(0, 2_000),
                   },
                 );
-                if (lastRequestedPressureMode === mode) {
-                  lastRequestedPressureMode = undefined;
-                  const retry = setTimeout(
-                    () => setProjectPoolPressurePolicy(state),
-                    5_000,
-                  );
-                  retry.unref?.();
-                }
+                requested = undefined;
+                deps.schedule(() => {
+                  // only if still the newest request
+                  if (mine === seq) request(mode);
+                }, deps.retryMs ?? 5_000);
               }
               resolve();
-            },
-          );
-        }),
-    );
+            });
+          }),
+      );
+  };
+  return {
+    request,
+    applied: () => applied,
+    reset: () => {
+      requested = undefined;
+      applied = undefined;
+      seq++;
+    },
+  };
+}
+
+const poolPolicy = createPoolPolicySetter({
+  run: (mode, done) =>
+    execFile(
+      "/usr/bin/sudo",
+      ["-n", RUNTIME_STORAGE, "set-project-pool-pressure-mode", mode],
+      { timeout: 5_000, maxBuffer: 1024 * 1024 },
+      (err, _stdout, stderr) => done(err, `${stderr ?? ""}`),
+    ),
+  schedule: (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    timer.unref?.();
+  },
+});
+
+function setProjectPoolPressurePolicy(state: HostStoragePressureState): void {
+  poolPolicy.request(state === "normal" ? "normal" : "protect");
 }
 
 export function startStorageAdmissionController(): () => void {
@@ -1766,7 +1764,7 @@ export function startStorageAdmissionController(): () => void {
     activeTimer = undefined;
     configureBtrfsBackgroundMutationGuard(undefined);
     activeController = undefined;
-    lastRequestedPressureMode = undefined;
+    poolPolicy.reset();
   };
 }
 
@@ -1834,4 +1832,5 @@ export const _test = {
   poolSamplerStep,
   parsePoolBudget,
   createPoolEvidence,
+  createPoolPolicySetter,
 };

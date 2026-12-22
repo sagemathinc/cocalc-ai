@@ -9979,6 +9979,68 @@ echo "done" >> "$LOG"
                     self.assertEqual(proc.returncode, 0, err)
                     self.assertEqual(log.read_text(), "done\n")
 
+    def test_normal_limits_command_is_read_only(self) -> None:
+        # The storage admission gate reads the pool's normal limits with this
+        # command; it must print the helper's "pool" rows and change nothing.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = replace(
+                make_cfg(tmpdir),
+                container_runtime_bundle=bootstrap.BundleSpec(
+                    "", None, "", "", "", ""
+                ),
+            )
+            captured: dict[str, str] = {}
+            original_text_write_atomic = bootstrap.text_write_atomic
+            original_chmod = bootstrap.os.chmod
+            original_chown = bootstrap.os.chown
+
+            def capture_write(path, data, **_kwargs):
+                captured[str(path)] = data
+                return len(data)
+
+            try:
+                bootstrap.text_write_atomic = capture_write
+                bootstrap.os.chmod = lambda *_args, **_kwargs: None
+                bootstrap.os.chown = lambda *_args, **_kwargs: None
+                bootstrap.install_privileged_wrappers(cfg)
+            finally:
+                bootstrap.text_write_atomic = original_text_write_atomic
+                bootstrap.os.chmod = original_chmod
+                bootstrap.os.chown = original_chown
+            script = captured["/usr/local/sbin/cocalc-runtime-storage"]
+            body = script.split("  project-io-normal-limits)\n", 1)[1].split(
+                "\n    ;;\n", 1
+            )[0]
+            self.assertIn("project_io_limit_rows pool", body)
+            for mutating in ("apply_", "verify_", "> ", "rm ", "mv "):
+                self.assertNotIn(mutating, body)
+            harness = f"""
+set -euo pipefail
+project_io_policy_fields() {{ printf '%s\\t\\n' "$POLICY_MODE"; }}
+project_io_limit_rows() {{ printf '8:32\\t125829120\\t52428800\\t15000\\t7500\\n'; }}
+deny() {{ printf 'SECURITY_DENY code=%s\\n' "$1" >&2; exit 2; }}
+set -- project-io-normal-limits
+case "$1" in
+  project-io-normal-limits)
+    shift
+{body}
+    ;;
+esac
+"""
+            for mode, expected in (
+                ("enforce", "8:32\t125829120\t52428800\t15000\t7500\n"),
+                ("observe", ""),
+            ):
+                result = subprocess.run(
+                    ["bash"],
+                    input=harness,
+                    text=True,
+                    capture_output=True,
+                    env={**os.environ, "POLICY_MODE": mode},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
     def test_policy_change_during_a_reservation_restores_the_new_normal_limits(
         self,
     ) -> None:
