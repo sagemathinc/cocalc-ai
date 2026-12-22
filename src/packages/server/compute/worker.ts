@@ -556,12 +556,37 @@ function requireFundingTransitionTarget(
   return value;
 }
 
+export const FUNDING_TRANSITION_DEFER_MS = 30_000;
+
 async function transitionVmFunding(
   vm: ComputeVmRow,
   targetValue: unknown,
+  opts: { deferred?: boolean } = {},
 ): Promise<void> {
   denyCourseVmMutation(vm, "Funding transition");
   const target = requireFundingTransitionTarget(targetValue);
+  if (
+    opts.deferred &&
+    (vm.deleted_at ||
+      vm.desired_state === "deleted" ||
+      vm.metadata?.billing?.pending_funding_mode !== target)
+  ) {
+    // a deferred switch is no longer wanted: the VM is (being) deleted, or
+    // the switch was made or replaced meanwhile
+    return;
+  }
+  if (vm.metadata?.provision_failures?.stop_requested === true) {
+    // A stop after provision failures is under way: it bills the current
+    // lane as stopped from when the provider confirmed the stop, and may
+    // still have to. Switching first would bill the old lane as running
+    // until now, and leave the stop's billing to the new lane. Nothing is
+    // closed or written: the switch stays pending, and runs once the stop
+    // is finished.
+    throw new DeferredComputeWorkError(
+      "funding switch waits for the stop after provision failures to finish",
+      new Date(Date.now() + FUNDING_TRANSITION_DEFER_MS),
+    );
+  }
   if (vm.funding_mode !== target) {
     if (vm.funding_mode === "site-funded") {
       await reconcileVmBilling(
@@ -1454,6 +1479,19 @@ export class RetryableComputeWorkError extends Error {
   ) {
     super(message);
     this.name = "RetryableComputeWorkError";
+  }
+}
+
+/** Work that must wait for other work on its resource to finish first: it
+ * did nothing, writes nothing to the resource, and is queued again (with its
+ * payload and `deferred: true`) for `retryAt`. */
+export class DeferredComputeWorkError extends Error {
+  constructor(
+    message: string,
+    readonly retryAt: Date,
+  ) {
+    super(message);
+    this.name = "DeferredComputeWorkError";
   }
 }
 
@@ -4079,7 +4117,9 @@ export async function handleComputeWork(row: ComputeWorkRow) {
     case "reconcile_ssh_access":
       return await reconcileVmSshAccess(vm);
     case "funding_transition":
-      return await transitionVmFunding(vm, row.payload?.funding_mode);
+      return await transitionVmFunding(vm, row.payload?.funding_mode, {
+        deferred: row.payload?.deferred === true,
+      });
     case "probe_spot":
       return await probeAndReturnToSpot(vm);
     default:
@@ -4180,6 +4220,33 @@ export function startComputeVmWorker(
       });
     } catch (err) {
       const error = `${err}`.slice(0, 4000);
+      if (err instanceof DeferredComputeWorkError) {
+        logger.info("managed compute work deferred", {
+          id: row.id,
+          resource_id: row.resource_id,
+          action: row.action,
+          retry_at: err.retryAt.toISOString(),
+          reason: error,
+        });
+        const finished = await finishComputeWork({
+          id: row.id,
+          worker_id: workerId,
+          attempt: row.attempt,
+          state: "failed",
+          error,
+        });
+        if (!finished) return;
+        markCurrentComputeWorkLeaseCompleted();
+        await enqueueComputeWork({
+          resource_kind: row.resource_kind,
+          resource_id: row.resource_id,
+          action: row.action,
+          idempotency_key: `deferred:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
+          payload: { ...(row.payload ?? {}), deferred: true },
+          not_before: err.retryAt,
+        });
+        return;
+      }
       logger.warn("compute work failed", {
         id: row.id,
         resource_id: row.resource_id,
