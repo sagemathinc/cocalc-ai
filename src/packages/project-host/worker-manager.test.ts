@@ -901,6 +901,65 @@ describe("unresponsive ACP workers", () => {
     ).toBe(false);
   });
 
+  it("protects a heartbeating worker only up to the bound, then replaces it", () => {
+    // Fresh heartbeat: the worker's timers still write SQLite while its
+    // control service does not answer.
+    mockGetAcpWorker.mockReturnValue(row(now - 5_000));
+    expect(
+      __test__.shouldTerminateUnresponsiveWorker({
+        worker,
+        failingForMs: 4 * 60_000,
+        now,
+        processState: sleeping,
+      }),
+    ).toBe(false);
+    expect(
+      __test__.shouldTerminateUnresponsiveWorker({
+        worker,
+        failingForMs: 5 * 60_000,
+        now,
+        processState: sleeping,
+      }),
+    ).toBe(true);
+  });
+
+  it("replaces a worker holding a running turn lease once the bound has passed", () => {
+    mockGetAcpWorker.mockReturnValue(row(now - 5_000));
+    mockCountRunningAcpTurnLeasesForWorker.mockReturnValue(1);
+    try {
+      expect(
+        __test__.shouldTerminateUnresponsiveWorker({
+          worker,
+          failingForMs: 60_000,
+          now,
+          processState: sleeping,
+        }),
+      ).toBe(false);
+      expect(
+        __test__.shouldTerminateUnresponsiveWorker({
+          worker,
+          failingForMs: 6 * 60_000,
+          now,
+          processState: sleeping,
+        }),
+      ).toBe(true);
+    } finally {
+      mockCountRunningAcpTurnLeasesForWorker.mockReturnValue(0);
+    }
+  });
+
+  it("still does not kill a protected worker blocked on I/O past the bound", () => {
+    mockGetAcpWorker.mockReturnValue(row(now - 5_000));
+    expect(
+      __test__.shouldTerminateUnresponsiveWorker({
+        worker,
+        failingForMs: 10 * 60_000,
+        now,
+        processState: () => "D",
+      }),
+    ).toBe(false);
+  });
+
   it("does not kill a worker blocked on I/O", () => {
     mockGetAcpWorker.mockReturnValue(row(now - 120_000));
     expect(

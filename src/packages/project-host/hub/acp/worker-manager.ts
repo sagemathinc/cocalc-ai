@@ -92,6 +92,18 @@ const ACP_WORKER_UNRESPONSIVE_HEARTBEAT_STALE_MS = Math.max(
     process.env.COCALC_ACP_WORKER_UNRESPONSIVE_HEARTBEAT_STALE_MS ?? 60_000,
   ),
 );
+// The database state (a running turn lease, a fresh heartbeat, a backlog in
+// grace) protects a worker that does not answer its control probe, but only
+// for this long. A worker whose timers still write heartbeats to SQLite while
+// its control service no longer answers (a lost Conat subscription, a wedged
+// handler, long event-loop stalls) is otherwise never replaced, and every new
+// turn on the host fails until someone kills it by hand.
+const ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS = Math.max(
+  ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS,
+  Number(
+    process.env.COCALC_ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS ?? 5 * 60_000,
+  ),
+);
 const ACP_WORKER_DRAIN_TERMINATE_MS = Math.max(
   30_000,
   Number(process.env.COCALC_ACP_WORKER_DRAIN_TERMINATE_MS ?? 120_000),
@@ -466,7 +478,9 @@ function workerBlockedOnIo(
  * Whether a worker that does not answer its control probe should be killed:
  * past its startup grace, failing the probe for a while, not protected by its
  * database state (running turns, fresh heartbeat, a backlog still in grace),
- * and not blocked on I/O.
+ * and not blocked on I/O. The database protection is bounded: after
+ * ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS of failed probes the worker is
+ * replaced even if its database state still looks live.
  */
 function shouldTerminateUnresponsiveWorker({
   worker,
@@ -481,7 +495,18 @@ function shouldTerminateUnresponsiveWorker({
 }): boolean {
   if (!workerControlStartupGraceExpired(worker, now)) return false;
   if (failingForMs < ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS) return false;
-  if (workerDatabaseStateProtectsUnresponsiveWorker(worker, now)) return false;
+  if (workerDatabaseStateProtectsUnresponsiveWorker(worker, now)) {
+    if (failingForMs < ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS) return false;
+    logger.warn(
+      "ACP worker control is unresponsive past the protection bound; replacing it despite its database state",
+      {
+        pid: worker.pid,
+        worker_id: workerIdOf(worker) || null,
+        control_failing_for_ms: failingForMs,
+        max_protected_ms: ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS,
+      },
+    );
+  }
   return !workerBlockedOnIo(worker, "unresponsive_worker", processState);
 }
 
