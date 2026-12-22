@@ -112,7 +112,9 @@ jest.mock("./provider", () => ({
   inspectProviderComputeVolume: async () => ({ users: [], size_gb: 50 }),
   ensureProviderComputeSshAccess: async () => undefined,
   stopProviderComputeVm: async () => undefined,
-  releaseProviderComputePublicAddress: async () => undefined,
+  releaseProviderComputePublicAddress: async () => {
+    calls.push("release address");
+  },
   attachProviderComputeHomeVolume: async () => {
     calls.push("attach");
     return "/dev/disk/by-id/virtio-abc";
@@ -128,14 +130,36 @@ jest.mock("./provider", () => ({
 }));
 let mockGrants: any[] = [];
 const sshConfigSyncs: any[] = [];
+const failingProjects = new Set<string>();
+let loseWorkerAfterConfigWrite = false;
 jest.mock("./project-access", () => ({
   ...jest.requireActual("./project-access"),
   listComputeVmProjectAccess: async () => mockGrants,
-  updateComputeVmProjectAccessState: async () => undefined,
+  // (as in SQL)
+  updateComputeVmProjectAccessState: async (opts: any) => {
+    if (loseWorkerAfterConfigWrite) throw Error("worker lost");
+    mockGrants = mockGrants.map((grant) => {
+      if (grant.project_id !== opts.project_id) return grant;
+      const { sync_failures = 0, ...metadata } = grant.metadata;
+      return {
+        ...grant,
+        state: opts.state,
+        error: opts.error,
+        updated_at: new Date(),
+        metadata: {
+          ...metadata,
+          ...(opts.sync_failed ? { sync_failures: sync_failures + 1 } : {}),
+          ...(opts.ssh_config ? { ssh_config: opts.ssh_config } : {}),
+        },
+      };
+    });
+  },
 }));
 jest.mock("@cocalc/server/projects/managed-vm-ssh-config", () => ({
   syncManagedVmProjectSshConfig: async (opts: any) => {
     sshConfigSyncs.push(opts);
+    calls.push(`config ${opts.stopped ? "stopped" : "running"}`);
+    if (failingProjects.has(opts.project_id)) throw Error("no such service");
     return { alias: opts.vm_name, changed: true };
   },
 }));
@@ -198,6 +222,8 @@ beforeEach(() => {
   volumeUpdates.length = 0;
   instanceUpdates.length = 0;
   sshConfigSyncs.length = 0;
+  failingProjects.clear();
+  loseWorkerAfterConfigWrite = false;
   mockGrants = [];
   createError = undefined;
   observed = {
@@ -207,70 +233,148 @@ beforeEach(() => {
 });
 
 describe("the projects' SSH config of a VM that stops and starts", () => {
-  const grant = {
+  const PROJECT = "44444444-4444-4444-8444-444444444444";
+  const OTHER = "55555555-5555-4555-8555-555555555555";
+  const grant = (project_id = PROJECT, metadata: any = {}) => ({
     vm_id: "11111111-1111-4111-8111-111111111111",
-    project_id: "44444444-4444-4444-8444-444444444444",
+    project_id,
     ssh_public_key: "ssh-ed25519 AAAAproject",
     state: "ready",
     revoked_at: null,
-    metadata: {},
-  };
-
-  it("says the VM is stopped before its address is released", async () => {
-    mockGrants = [grant];
-    vmRow = vm({
+    updated_at: new Date(),
+    metadata,
+  });
+  const stoppable = (overrides: any = {}) =>
+    vm({
       state: "stopping",
       desired_state: "stopped",
       public_ip: "1.2.3.4",
+      public_address_id: "addr-1",
       public_hostname: "vmd-x.example.test",
+      home_volume_id: null,
+      ...overrides,
+      metadata: {
+        billing: {
+          stopped_rate: {
+            hourly_cost_usd: "0.000000",
+            pricing_snapshot: { version: 1, components: [] },
+          },
+        },
+        project_ssh_public_keys: ["ssh-ed25519 AAAAproject"],
+        ...overrides.metadata,
+      },
     });
-    observed = { status: "missing" };
-    await handleComputeWork({
+  const work = (action: "stop" | "reconcile") =>
+    handleComputeWork({
       id: "w",
       resource_kind: "vm",
       resource_id: vmRow.id,
-      action: "stop",
-      idempotency_key: "stop-1",
-    } as any).catch(() => undefined); // billing is not set up here
-    expect(sshConfigSyncs).toContainEqual(
-      expect.objectContaining({
-        hostname: "vmd-x.example.test",
-        stopped: true,
-        enabled: true,
-      }),
-    );
-    expect(vmRow.metadata.project_ssh_config_stopped).toBe(true);
+      action,
+      idempotency_key: `${action}-1`,
+    } as any);
+
+  // the reconcile path: the server is already gone
+  for (const action of ["stop", "reconcile"] as const) {
+    it(`says the VM is stopped before its address is released (${action})`, async () => {
+      mockGrants = [grant()];
+      vmRow = stoppable();
+      observed = { status: "missing" };
+      await work(action);
+      expect(calls.filter((c) => /config|release/.test(c))).toEqual([
+        "config stopped",
+        "release address",
+      ]);
+      expect(sshConfigSyncs).toEqual([
+        expect.objectContaining({
+          hostname: "vmd-x.example.test",
+          stopped: true,
+          enabled: true,
+        }),
+      ]);
+      expect(mockGrants[0].metadata.ssh_config).toBe("stopped");
+      expect(vmRow).toMatchObject({ state: "stopped", public_ip: null });
+      // confirmed: the next pass has nothing to do
+      await work("reconcile");
+      expect(sshConfigSyncs).toHaveLength(1);
+    });
+
+    it(`releases the address although a project can't be told, and retries that project (${action})`, async () => {
+      failingProjects.add(PROJECT);
+      mockGrants = [grant(), grant(OTHER)];
+      vmRow = stoppable();
+      observed = { status: "missing" };
+      await work(action);
+      expect(calls.filter((c) => /config|release/.test(c))).toEqual([
+        "config stopped",
+        "config stopped",
+        "release address",
+      ]);
+      expect(vmRow).toMatchObject({ state: "stopped", public_ip: null });
+      // its access is not broken: only the note is missing
+      expect(mockGrants).toMatchObject([
+        {
+          state: "ready",
+          metadata: { ssh_config: "unknown", sync_failures: 1 },
+        },
+        { state: "ready", metadata: { ssh_config: "stopped" } },
+      ]);
+      // not before its backoff has passed
+      await work("reconcile");
+      expect(sshConfigSyncs).toHaveLength(2);
+      failingProjects.clear();
+      mockGrants[0].updated_at = new Date(Date.now() - 61_000);
+      await work("reconcile");
+      expect(sshConfigSyncs.slice(2)).toContainEqual(
+        expect.objectContaining({ project_id: PROJECT, stopped: true }),
+      );
+      expect(mockGrants[0].metadata).toEqual({ ssh_config: "stopped" });
+    });
+  }
+
+  it("is repaired by the next pass if the worker is lost before the release", async () => {
+    mockGrants = [grant()];
+    vmRow = stoppable();
+    observed = { status: "missing" };
+    loseWorkerAfterConfigWrite = true;
+    await expect(work("reconcile")).rejects.toThrow("worker lost");
+    expect(calls).not.toContain("release address");
+    loseWorkerAfterConfigWrite = false;
+    calls.length = 0;
+    await work("reconcile");
+    expect(calls).toEqual(["config stopped", "release address"]);
+    expect(mockGrants[0].metadata.ssh_config).toBe("stopped");
+  });
+
+  it("is written for a stopped VM whose address is gone but whose project was never told", async () => {
+    mockGrants = [grant()];
+    vmRow = stoppable({
+      state: "stopped",
+      public_ip: null,
+      public_address_id: null,
+    });
+    observed = { status: "missing" };
+    await work("reconcile");
+    expect(calls).toEqual(["config stopped"]);
+    await work("reconcile");
+    expect(calls).toEqual(["config stopped"]);
   });
 
   it("is repaired if the worker was lost after the VM became ready", async () => {
-    mockGrants = [grant];
-    vmRow = vm({
+    mockGrants = [grant(PROJECT, { ssh_config: "stopped" })];
+    vmRow = stoppable({
       state: "ready",
-      public_ip: "1.2.3.4",
-      public_hostname: "vmd-x.example.test",
+      desired_state: "running",
       dns_state: "ready",
-      home_volume_id: null,
       metadata: {
-        project_ssh_public_keys: [grant.ssh_public_key],
         project_ssh_provider_key_fingerprint:
           managedVmProjectAccessKeyFingerprint(mockGrants),
-        project_ssh_config_stopped: true,
       },
     });
-    const reconcile = () =>
-      handleComputeWork({
-        id: "w",
-        resource_kind: "vm",
-        resource_id: vmRow.id,
-        action: "reconcile",
-        idempotency_key: "reconcile-1",
-      } as any);
-    await reconcile();
-    expect(sshConfigSyncs).toEqual([
-      expect.objectContaining({ stopped: false, enabled: true }),
-    ]);
+    await work("reconcile");
+    expect(calls).toEqual(["config running"]);
+    expect(mockGrants[0].metadata.ssh_config).toBe("running");
     // (control) once: the next pass has nothing to do
-    await reconcile();
+    await work("reconcile");
     expect(sshConfigSyncs).toHaveLength(1);
   });
 });

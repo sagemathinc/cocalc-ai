@@ -2127,7 +2127,12 @@ export function projectAccessSyncBackingOff(
   grant: Pick<ComputeVmProjectAccessRow, "state" | "updated_at" | "metadata">,
   now = Date.now(),
 ): boolean {
-  if (grant.state !== "degraded") return false;
+  // ("ready" with failures: a write that says the VM is stopped failed)
+  if (
+    grant.state !== "degraded" &&
+    !(grant.state === "ready" && grant.metadata?.sync_failures > 0)
+  )
+    return false;
   const updated = new Date(grant.updated_at as any).valueOf();
   if (!Number.isFinite(updated)) return false;
   return (
@@ -2136,8 +2141,22 @@ export function projectAccessSyncBackingOff(
   );
 }
 
+/** Whether a project's SSH config is not known to say what it should: that
+ * the VM is stopped (no address), confirmed by a write that succeeded, or,
+ * for a running VM, anything but that. */
+function projectSshConfigOutdated(
+  grant: ComputeVmProjectAccessRow,
+  public_ip: string | null,
+): boolean {
+  if (grant.revoked_at) return false;
+  const said = grant.metadata?.ssh_config;
+  return public_ip
+    ? said === "stopped" || said === "unknown"
+    : said !== "stopped";
+}
+
 export function managedVmProjectAccessNeedsSync(
-  vm: Pick<ComputeVmRow, "metadata">,
+  vm: Pick<ComputeVmRow, "metadata"> & Partial<Pick<ComputeVmRow, "public_ip">>,
   access: ComputeVmProjectAccessRow[],
   opts: { require_provider_persistence?: boolean; now?: number } = {},
 ): boolean {
@@ -2157,9 +2176,6 @@ export function managedVmProjectAccessNeedsSync(
   const hasProjectAccessHistory = access.length > 0 || recordedKeys.length > 0;
   return (
     desiredKeys.join("\n") !== recordedKeys.join("\n") ||
-    // running, but a lost worker left the projects' "stopped" SSH config
-    ((opts.require_provider_persistence ?? true) &&
-      vm.metadata?.project_ssh_config_stopped === true) ||
     ((opts.require_provider_persistence ?? true) &&
       hasProjectAccessHistory &&
       providerFingerprint !== expectedProviderFingerprint) ||
@@ -2167,7 +2183,9 @@ export function managedVmProjectAccessNeedsSync(
       (grant) =>
         (grant.revoked_at
           ? grant.state !== "revoked"
-          : grant.state !== "ready") &&
+          : grant.state !== "ready" ||
+            (vm.public_ip !== undefined &&
+              projectSshConfigOutdated(grant, vm.public_ip))) &&
         !projectAccessSyncBackingOff(grant, opts.now),
     )
   );
@@ -2187,9 +2205,13 @@ export function managedVmProjectConfigShouldBeEnabled(
   return !grant.revoked_at;
 }
 
+/** Without vm.public_ip, projects' SSH config says that the VM is stopped.
+ * now: also try projects that are waiting out their backoff, as when the VM
+ * starts or is about to lose its address. */
 async function syncVmProjectAccess(
   vm: ComputeVmRow,
   enabled: boolean,
+  { now = false }: { now?: boolean } = {},
 ): Promise<ComputeVmRow> {
   const access = await listComputeVmProjectAccess({
     vm_id: vm.id,
@@ -2199,7 +2221,6 @@ async function syncVmProjectAccess(
   let next = (await updateVmPatchingMetadata(vm.id, {}, (metadata) => ({
     ...metadata,
     project_ssh_public_keys: desiredKeys,
-    ...(vm.public_ip ? {} : { project_ssh_config_stopped: true }),
   })))!;
   if (enabled) {
     await observeVmPhase(next, "sync_project_ssh_authorized_keys", async () =>
@@ -2216,7 +2237,7 @@ async function syncVmProjectAccess(
     if (!shouldEnableConfig && grant.state === "revoked") continue;
     // Another grant may have triggered this pass; a failing one waits out
     // its backoff (the VM-level keys above are already in sync).
-    if (projectAccessSyncBackingOff(grant)) continue;
+    if (!now && projectAccessSyncBackingOff(grant)) continue;
     if (shouldEnableConfig && !grant.ssh_public_key?.trim()) {
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
@@ -2243,6 +2264,11 @@ async function syncVmProjectAccess(
         project_id: grant.project_id,
         state: grant.revoked_at ? "revoked" : "ready",
         error: null,
+        ssh_config: grant.revoked_at
+          ? "none"
+          : vm.public_ip
+            ? "running"
+            : "stopped",
       });
     } catch (err) {
       const message = `${(err as Error)?.message ?? err}`.slice(0, 4000);
@@ -2258,17 +2284,18 @@ async function syncVmProjectAccess(
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
         project_id: grant.project_id,
-        state: "degraded",
+        // The project's access still works if only the note that the VM is
+        // stopped is missing, e.g. as the project isn't running either: it is
+        // retried, and the VM's next start needs nothing from it.
+        state:
+          grant.state === "ready" && !grant.revoked_at && !vm.public_ip
+            ? "ready"
+            : "degraded",
         error: message,
         sync_failed: true,
+        ssh_config: "unknown",
       });
     }
-  }
-  if (vm.public_ip && next.metadata?.project_ssh_config_stopped) {
-    await updateVmPatchingMetadata(vm.id, {}, (metadata) => ({
-      ...metadata,
-      project_ssh_config_stopped: false,
-    }));
   }
   next = (await getComputeVmById(vm.id)) ?? next;
   return next;
@@ -2391,7 +2418,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   }
   let next = readyWrite.vm;
   next = await ensureVmDns(next!);
-  next = await syncVmProjectAccess(next!, true);
+  next = await syncVmProjectAccess(next!, true, { now: true });
   await updateComputeInstance(next!, {
     public_ip: publicIp,
     running: true,
@@ -3473,7 +3500,9 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       : // projects' SSH config says "stopped" before the address is released
         // (it may soon be someone else's machine)
         await releaseVmNetwork(
-          await syncVmProjectAccess({ ...current, public_ip: null }, false),
+          await syncVmProjectAccess({ ...current, public_ip: null }, false, {
+            now: true,
+          }),
         );
   const providerStoppedAt = new Date().toISOString();
   await updateComputeVmProviderObservation(vm.id, {
@@ -3526,7 +3555,11 @@ async function remove(vm: ComputeVmRow) {
     await stopProviderComputeVm(vm);
     await renewCurrentComputeWorkLease();
   }
-  vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);
+  vm = await syncVmProjectAccess(
+    { ...((await getComputeVmById(vm.id)) ?? vm), public_ip: null },
+    false,
+    { now: true },
+  );
   await observeVmPhase(vm, "provider_delete", async () =>
     deleteProviderComputeVm(vm),
   );
@@ -3935,23 +3968,23 @@ async function reconcile(vm: ComputeVmRow) {
       // the provider finished the stop after all
       vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
-    // the address goes away with the server (and may soon be someone else's
-    // machine): projects' SSH config must say "stopped"
-    const releasedAddress = !!vm.public_ip;
-    if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
-      vm = await releaseVmNetwork(vm);
-    }
     const projectAccess = await listComputeVmProjectAccess({
       vm_id: vm.id,
       include_revoked: true,
     });
+    const stopped = { ...vm, public_ip: null };
+    // before the address is released, as in stopCurrentVm; and until each
+    // project's config is confirmed to say "stopped"
     if (
-      releasedAddress ||
-      managedVmProjectAccessNeedsSync(vm, projectAccess, {
+      vm.public_ip ||
+      managedVmProjectAccessNeedsSync(stopped, projectAccess, {
         require_provider_persistence: false,
       })
     ) {
-      vm = await syncVmProjectAccess(vm, false);
+      vm = await syncVmProjectAccess(stopped, false, { now: !!vm.public_ip });
+    }
+    if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
+      vm = await releaseVmNetwork(vm);
     }
     if (vm.state !== "stopped") {
       await updateComputeVm(vm.id, {

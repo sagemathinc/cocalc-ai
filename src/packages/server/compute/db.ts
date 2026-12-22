@@ -371,7 +371,12 @@ export async function listProjectComputeVms(opts: {
 }) {
   const deletedClause = opts.include_deleted ? "" : "AND deleted_at IS NULL";
   const { rows } = await pool().query<ComputeVmRow>(
-    `SELECT vm.* FROM compute_vms vm
+    `SELECT vm.*, (
+         SELECT access.state FROM compute_vm_project_access access
+          WHERE access.vm_id=vm.id AND access.project_id=$1
+            AND access.revoked_at IS NULL
+       ) AS project_access_state
+     FROM compute_vms vm
      WHERE (
          EXISTS (
            SELECT 1 FROM compute_vm_project_access access
@@ -1038,6 +1043,21 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
+         -- and until each project's SSH config is confirmed to say that the
+         -- VM is stopped (failed writes wait out their backoff; its worker
+         -- function is projectAccessSyncBackoffMs)
+         OR EXISTS (
+           SELECT 1 FROM compute_vm_project_access access
+            WHERE access.vm_id=compute_vms.id AND access.revoked_at IS NULL
+              AND NULLIF(BTRIM(access.ssh_public_key), '') IS NOT NULL
+              AND COALESCE(access.metadata->>'ssh_config', '') <> 'stopped'
+              AND (
+                COALESCE((access.metadata->>'sync_failures')::int, 0) = 0
+                OR access.updated_at + LEAST(
+                     1800, 60 * 2 ^ LEAST((access.metadata->>'sync_failures')::int - 1, 16)
+                   ) * INTERVAL '1 second' <= NOW()
+              )
+         )
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

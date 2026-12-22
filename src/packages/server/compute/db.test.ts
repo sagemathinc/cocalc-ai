@@ -302,7 +302,9 @@ describe("compute VM durable state", () => {
     ).resolves.toMatchObject({ id: vm.id });
     await expect(
       listProjectComputeVms({ project_id: project }),
-    ).resolves.toEqual([expect.objectContaining({ id: vm.id })]);
+    ).resolves.toEqual([
+      expect.objectContaining({ id: vm.id, project_access_state: "pending" }),
+    ]);
     await expect(activeComputeVmProjectKeys(vm.id)).resolves.toEqual([key]);
 
     const revoked = await revokeComputeVmProjectAccess({
@@ -996,6 +998,60 @@ describe("compute VM durable state", () => {
       [vm.id],
     );
     expect(work.rows).toEqual([]);
+  });
+
+  it("reconciles a stopped Nebius VM until its projects are known to have been told", async () => {
+    const owner = randomUUID();
+    const project = randomUUID();
+    const vm = await insertComputeVm(
+      vmInput({ provider: "nebius", owner_account_id: owner }),
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped', desired_state='stopped' WHERE id=$1",
+      [vm.id],
+    );
+    await grantComputeVmProjectAccess({
+      owner_account_id: owner,
+      vm_id: vm.id,
+      project_id: project,
+      ssh_public_key: "ssh-ed25519 AAAAPROJECT project",
+      created_by_account_id: owner,
+    });
+    const told = async (
+      ssh_config: "stopped" | "unknown",
+      sync_failed = false,
+    ) =>
+      await updateComputeVmProjectAccessState({
+        vm_id: vm.id,
+        project_id: project,
+        state: "ready",
+        ssh_config,
+        sync_failed,
+      });
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    // failed: again once its backoff has passed
+    await told("unknown", true);
+    const failed = await told("unknown", true);
+    expect(failed?.metadata).toEqual({
+      sync_failures: 2,
+      ssh_config: "unknown",
+    });
+    expect(await enqueueComputeReconciliation()).toBe(0);
+    const ago = async (seconds: number) =>
+      await getPool().query(
+        `UPDATE compute_vm_project_access
+            SET updated_at=NOW() - $2 * INTERVAL '1 second' WHERE vm_id=$1`,
+        [vm.id, seconds],
+      );
+    await ago(110);
+    expect(await enqueueComputeReconciliation()).toBe(0);
+    await ago(130);
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    // confirmed
+    expect((await told("stopped"))?.metadata).toEqual({
+      ssh_config: "stopped",
+    });
+    expect(await enqueueComputeReconciliation()).toBe(0);
   });
 
   it("reconciles a stopped Nebius VM whose stop after provision failures is unfinished", async () => {
