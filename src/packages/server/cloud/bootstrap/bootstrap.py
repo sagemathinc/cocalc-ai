@@ -188,6 +188,22 @@ POLICY_VERSION = 1
 CAPACITY_VERSION = 1
 DYNAMIC_CAPACITY_MODE = "gcp-pd-balanced"
 GCP_BALANCED_BTRFS_HEADROOM_PERCENT = 90
+# cgroup v2 io.max riops/wiops are enforced by blk-throttle, which counts bios
+# when they are submitted, BEFORE the I/O scheduler merges adjacent ones into
+# device requests. The Persistent Disk IOPS figures below count device
+# requests. Many small sequential reads (git, node_modules, page cache
+# readahead misses) are merged several to one: on a prod scratch disk
+# (2026-12-22) a project pinned at its riops cap issued ~2800 bios/s that
+# reached the disk as ~800 requests/s (iostat r/s + rrqm/s vs r/s), while the
+# disk was 22-41% busy with 0.4 ms read await. Its IOPS limit, sized in device
+# requests, therefore throttled it at about a quarter of the device rate it
+# was budgeted. Converting the device IOPS budget to pre-merge bios with this
+# factor restores the intended share for merged workloads. Unmerged random
+# I/O can then exceed the budget in device requests; the bps limits still
+# bound it, and a saturated disk shows as busy and counts as contention in
+# the storage admission gate. Maintenance keeps its device-request budget:
+# its low ceiling is deliberate and its throttle stall is not host pressure.
+BLK_THROTTLE_IOPS_PREMERGE_PERCENT = 400
 CLASSES = ("standard", "member", "premium")
 SCOPES = ("pool", "lifecycle-pool", "maintenance", "startup", *CLASSES)
 METRICS = ("rbps", "wbps", "riops", "wiops")
@@ -651,11 +667,23 @@ def effective_limits(
                 "wiops": max(1, (capacity["physical_iops"] * 25) // 100),
             }
             scope_factors = factors
+        premerge = {
+            key: (
+                BLK_THROTTLE_IOPS_PREMERGE_PERCENT
+                if key in ("riops", "wiops") and scope != "maintenance"
+                else 100
+            )
+            for key in METRICS
+        }
         rows.append(
             {
                 **row,
                 "limits": {
-                    key: max(1, (pool[key] * scope_factors[key]) // 100)
+                    key: max(
+                        1,
+                        (pool[key] * scope_factors[key] * premerge[key])
+                        // 10000,
+                    )
                     for key in METRICS
                 },
             }

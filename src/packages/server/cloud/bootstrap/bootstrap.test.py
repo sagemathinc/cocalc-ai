@@ -8452,8 +8452,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8461,8 +8461,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 50 * 1024**2,
-                "riops": 3000,
-                "wiops": 1500,
+                "riops": 12000,
+                "wiops": 6000,
             },
         )
 
@@ -8474,8 +8474,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8483,8 +8483,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 90 * 1024**2,
                 "wbps": 39_321_600,
-                "riops": 2250,
-                "wiops": 1125,
+                "riops": 9000,
+                "wiops": 4500,
             },
         )
 
@@ -8517,8 +8517,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8526,8 +8526,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 100 * 1024**2,
-                "riops": 3000,
-                "wiops": 3000,
+                "riops": 12000,
+                "wiops": 12000,
             },
         )
 
@@ -8539,8 +8539,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 3510,
-                "wiops": 3510,
+                "riops": 14040,
+                "wiops": 14040,
             },
         )
         self.assertEqual(
@@ -8548,9 +8548,51 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 30 * 1024**2,
-                "riops": 3000,
-                "wiops": 900,
+                "riops": 12000,
+                "wiops": 3600,
             },
+        )
+
+    def test_iops_limits_count_pre_merge_bios(self) -> None:
+        # blk-throttle counts bios before the scheduler merges them, while
+        # the Persistent Disk IOPS budget counts device requests. Synthetic
+        # host shaped like a prod scratch disk (2026-12-22): a 750 GiB
+        # balanced ext4 disk, 7500 device IOPS. A premium project issuing
+        # ~2800 small sequential read bios/s (~800 device requests/s) was
+        # pinned at riops 2812 while the disk was mostly idle.
+        devices = [
+            {
+                "device": "/dev/sdc",
+                "major_minor": "8:32",
+                "size_bytes": 750 * 1024**3,
+                "provider": "gcp",
+                "disk_type": "balanced",
+                "mountpoints": ["/mnt/cocalc-scratch"],
+                "filesystems": ["ext4"],
+            }
+        ]
+        observed_read_bios_per_s = 2806
+        expected = {
+            # 4x the device-request budget: 50% of 7500, then the scope share
+            "pool": (15000, 7500),
+            "lifecycle-pool": (15000, 4500),
+            "standard": (3750, 1875),
+            "member": (7500, 3750),
+            "premium": (11250, 5625),
+            # unchanged: maintenance keeps its deliberate device budget
+            "maintenance": (375, 187),
+        }
+        for scope, (riops, wiops) in expected.items():
+            with self.subTest(scope=scope):
+                result = self.run_calculation(devices, scope)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                limits = json.loads(result.stdout)["rows"][0]["limits"]
+                self.assertEqual((limits["riops"], limits["wiops"]), (riops, wiops))
+                # bps limits are unchanged by the bio conversion
+                self.assertLessEqual(limits["rbps"], 120 * 1024**2)
+        premium = json.loads(self.run_calculation(devices, "premium").stdout)
+        self.assertGreater(
+            premium["rows"][0]["limits"]["riops"], observed_read_bios_per_s
         )
 
     def test_dynamic_capacity_rejects_unmodeled_storage(self) -> None:
