@@ -49,6 +49,21 @@ same lock exclusively before it reads anything. So a writer that started
 before an erasure commits first and its rows are erased, and one that starts
 after sees the tombstone and skips the account.
 
+Legacy writers that run without the lock, and why that is safe:
+- upsertProjectNames, upsertArtifacts (import-dump.ts): they write only a
+  project's name or artifact fields, keyed by project id; no owner, users
+  or other account fields.
+- finishFinancialClaim: sets a claim's status, purchase and subscription
+  ids and membership choice; it never writes metadata.
+- adminListLinkedLegacyProjects: its link event's metadata is only
+  {limit, returned}.
+- project imports, restore retries and remediation (project_imports*,
+  recordImportAccount, requeueSkippedRestoresWithArtifacts), and
+  adminReplayPublicPaths: they work on legacy projects and store ids,
+  roles and statuses, never names or email addresses. An erased account
+  had no legacy projects (erasure refuses otherwise), and the project
+  importer never adds one back, so none of them reaches it.
+
 Erasing an already erased account sweeps again: it deletes any of its records
 that reappeared and still pass the ownership test, refuses on any that now
 contradict it, and reduces its metadata again.
