@@ -524,15 +524,41 @@ async function updateComputeVmWith(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** Updates a VM's columns. Never its metadata: a whole-metadata write from
+ * a copy read earlier erases keys written meanwhile (e.g. a give-up's stop
+ * time); patch the keys you own on the locked row instead
+ * (updateComputeVmPatchingMetadata, updateComputeVmIf). */
 export async function updateComputeVm(
   id: string,
   updates: Partial<ComputeVmRow>,
 ) {
+  if ("metadata" in updates) {
+    throw new Error(
+      "updateComputeVm cannot replace metadata; patch it on the locked row (updateComputeVmPatchingMetadata)",
+    );
+  }
   if (
     !Object.keys(updates).some((key) => UPDATABLE_COMPUTE_VM_COLUMNS.has(key))
   )
     return await getComputeVmById(id);
   return await updateComputeVmWith(pool(), id, updates);
+}
+
+/** updateComputeVm, with the metadata keys the caller owns patched on the
+ * locked current row: every other key, written concurrently, is kept. */
+export async function updateComputeVmPatchingMetadata(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+  patch: (
+    metadata: NonNullable<ComputeVmRow["metadata"]>,
+  ) => ComputeVmRow["metadata"],
+): Promise<ComputeVmRow | undefined> {
+  const { vm } = await updateComputeVmIf(
+    id,
+    () => true,
+    (row) => ({ ...updates, metadata: patch(row.metadata ?? {}) }),
+  );
+  return vm;
 }
 
 /** updateComputeVm, applied only if `applies` holds for the row as it is
@@ -617,12 +643,11 @@ export async function addComputeVmSshPublicKey({
       throw new Error("compute VM SSH public key metadata is too large");
     }
     sshPublicKeys.push(ssh_public_key);
-    const metadata = { ...vm.metadata, ssh_public_keys: sshPublicKeys };
     const updated = await client.query<ComputeVmRow>(
       "UPDATE compute_vms " +
-        "SET metadata=$2::jsonb, updated_at=NOW() " +
+        "SET metadata=jsonb_set(COALESCE(metadata, '{}'::jsonb), '{ssh_public_keys}', $2::jsonb), updated_at=NOW() " +
         "WHERE id=$1 RETURNING *",
-      [id, JSON.stringify(metadata)],
+      [id, JSON.stringify(sshPublicKeys)],
     );
     await client.query("COMMIT");
     return { vm: updated.rows[0]!, added: true };
@@ -677,12 +702,11 @@ export async function removeComputeVmSshPublicKey({
       await client.query("COMMIT");
       return { vm, removed: false };
     }
-    const metadata = { ...vm.metadata, ssh_public_keys: remaining };
     const updated = await client.query<ComputeVmRow>(
       "UPDATE compute_vms " +
-        "SET ssh_public_key=$2, metadata=$3::jsonb, updated_at=NOW() " +
+        "SET ssh_public_key=$2, metadata=jsonb_set(COALESCE(metadata, '{}'::jsonb), '{ssh_public_keys}', $3::jsonb), updated_at=NOW() " +
         "WHERE id=$1 RETURNING *",
-      [id, remaining[0] ?? "", JSON.stringify(metadata)],
+      [id, remaining[0] ?? "", JSON.stringify(remaining)],
     );
     await client.query("COMMIT");
     return { vm: updated.rows[0]!, removed: true };
