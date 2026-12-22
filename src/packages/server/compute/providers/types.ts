@@ -206,7 +206,13 @@ export interface ManagedComputeProviderAdapter {
     name: string,
     scope: { region: string; zone?: string | null },
     creds: any,
+    /** ids of instances known not to be the VM's (conflicting ones) */
+    exclude?: string[],
   ): Promise<string | undefined>;
+  /** The provider account these creds act in (GCP project, Nebius parent
+   * project): a create records it, and a lookup in another account fails
+   * rather than finding "none" there. */
+  scopeAccount(creds: any): string | undefined;
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;

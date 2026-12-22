@@ -26,7 +26,7 @@ jest.mock("@cocalc/cloud", () => {
 });
 jest.mock("@cocalc/server/cloud/provider-context", () => ({
   getProviderContext: jest.fn(async (_provider: string, opts: any) => ({
-    creds: { region: opts?.region },
+    creds: { region: opts?.region, parentId: "project-1" },
   })),
 }));
 jest.mock("./config", () => ({
@@ -38,7 +38,7 @@ import {
   findProviderComputeInstanceIdByName,
   pickProviderInstanceIdByName,
 } from "./provider";
-import { findGcpInstanceIdByName } from "./providers/gcp";
+import { findGcpInstanceIdByName, gcpCredsProject } from "./providers/gcp";
 import type { ComputeVmRow } from "./types";
 
 beforeEach(() => {
@@ -101,7 +101,7 @@ describe("Nebius", () => {
       findProviderComputeInstanceIdByName(vm, { region: "us-central1" }),
     ).resolves.toBe("id-new");
     expect(nebiusListInstances).toHaveBeenCalledWith(
-      { region: "us-central1" },
+      { region: "us-central1", parentId: "project-1" },
       { namePrefix: "cocalc-box", strict: true },
     );
   });
@@ -158,5 +158,45 @@ describe("GCP: read by name in the create's zone", () => {
       findGcpInstanceIdByName("cocalc-box", scope(null), {}),
     ).rejects.toThrow("needs its zone");
     expect(gcpGetInstance).not.toHaveBeenCalled();
+  });
+});
+
+describe("the account the create was sent in", () => {
+  const vm = {
+    provider: "nebius",
+    region: "eu-north1",
+    zone: null,
+    provider_instance_id: "id-old",
+    metadata: { provider_instance_name: "cocalc-box" },
+  } as unknown as ComputeVmRow;
+
+  it("the same account: looked up", async () => {
+    nebiusListInstances.mockResolvedValue([]);
+    await expect(
+      findProviderComputeInstanceIdByName(vm, {
+        region: "eu-north1",
+        account: "project-1",
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("another account (the configured one changed): a failure, never 'none'", async () => {
+    nebiusListInstances.mockResolvedValue([]);
+    await expect(
+      findProviderComputeInstanceIdByName(vm, {
+        region: "eu-north1",
+        account: "project-0",
+      }),
+    ).rejects.toThrow("sent in provider account 'project-0'");
+    expect(nebiusListInstances).not.toHaveBeenCalled();
+  });
+
+  it("GCP: the project of the service account", () => {
+    expect(
+      gcpCredsProject({
+        service_account_json: JSON.stringify({ project_id: "proj-a" }),
+      }),
+    ).toBe("proj-a");
+    expect(gcpCredsProject({ project_id: "proj-b" })).toBe("proj-b");
   });
 });

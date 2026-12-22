@@ -24,7 +24,8 @@ import type { ComputeVmRow } from "./types";
 type FakeInstance = {
   id: string;
   name: string;
-  status: "running";
+  status: "running" | "stopped";
+  zone?: string | null;
   unlisted?: boolean;
   deleting?: boolean;
 };
@@ -156,6 +157,11 @@ jest.mock("./db", () => {
     },
   };
 });
+// (a delete detaches the VM's volumes; there are none here)
+jest.mock("./volume-db", () => ({
+  ...jest.requireActual("./volume-db"),
+  detachComputeVolumeFromVm: async () => undefined,
+}));
 jest.mock("./contract", () => ({
   ...jest.requireActual("./contract"),
   isComputeVmV2: () => true,
@@ -224,6 +230,7 @@ jest.mock("./provider", () => {
     findProviderComputeInstanceIdByName: async (
       vm: ComputeVmRow,
       scope: any,
+      exclude: string[] = [],
     ) => {
       log.push("provider:find");
       lookupScopes.push(scope);
@@ -231,10 +238,20 @@ jest.mock("./provider", () => {
       if (lookupError) throw lookupError;
       return actual.pickProviderInstanceIdByName(
         instances
-          .filter((i) => !i.unlisted)
+          .filter(
+            (i) =>
+              !i.unlisted &&
+              !exclude.includes(i.id) &&
+              (!scope?.zone || !i.zone || i.zone === scope.zone),
+          )
           .map((i) => ({ instance_id: i.id, name: i.name })),
         nameOf(vm),
       );
+    },
+    startProviderComputeVm: async (vm: ComputeVmRow) => {
+      log.push(`provider:start:${vm.provider_instance_id}`);
+      const instance = instanceOf(vm);
+      if (instance) instance.status = "running";
     },
     ensureProviderComputePublicAddress: async () => ({
       id: "addr-1",
@@ -242,6 +259,7 @@ jest.mock("./provider", () => {
     }),
     releaseProviderComputePublicAddress: async () => undefined,
     ensureProviderComputeSshAccess: async () => undefined,
+    providerComputeScopeAccount: async () => "project-1",
     // As Nebius: an instance of the VM's name is adopted, else one is made
     // with an id the provider assigns.
     createProviderComputeVm: async (
@@ -273,6 +291,7 @@ jest.mock("./provider", () => {
           id: vm.provider === "gcp" ? name : `${name}-id-${createCalls}`,
           name,
           status: "running",
+          zone: vm.zone,
           unlisted: createUnlisted,
         };
         instances.push(instance);
@@ -311,6 +330,7 @@ import {
   PROVIDER_CREATE_SETTLE_MS,
   PROVISION_FAILURE_LIMIT,
   PROVISION_FAILURE_SPACING_MS,
+  providerComputeInstanceIsExpected,
   RetryableComputeWorkError,
 } from "./worker";
 import {
@@ -837,7 +857,9 @@ describe("where the create was sent", () => {
     // a later placement moved the VM
     vmRow = { ...vmRow, zone: "us-west1-b", desired_state: "stopped" };
     await work("stop", spaced(1));
-    expect(lookupScopes).toEqual([{ region: "us-west1", zone: "us-west1-a" }]);
+    expect(lookupScopes).toEqual([
+      { region: "us-west1", zone: "us-west1-a", account: "project-1" },
+    ]);
   });
 });
 
@@ -1066,60 +1088,288 @@ describe("a VM made ready by work that then lost its lease", () => {
   }
   const billing = () => log.filter((e) => e.startsWith("billing:"));
 
-  it("is billed running from the next reconcile, and a stop replayed after a restart does not stop it", async () => {
-    vmRow = replacement();
-    sshReady = true;
-    // the create's answer is lost; the instance is listed
+  // never billed yet, or billed stopped from before a restart (a normal
+  // stop and start keeps the stopped billing until the VM is ready)
+  it.each(["pending", "stopped"])(
+    "billing %s: is billed running from the next reconcile, and a stop replayed after a restart does not stop it",
+    async (initialBilling) => {
+      vmRow = { ...replacement(), billing_state: initialBilling };
+      sshReady = true;
+      // the create's answer is lost; the instance is listed
+      createAnswersLost = 1;
+      await expect(work("provision", spaced(0))).rejects.toThrow(
+        "provider timed out",
+      );
+      // a reconcile adopts the instance and marks the VM ready, then loses
+      // its lease while publishing DNS: before its running billing
+      dnsLosesLease = true;
+      expect(await asWorker("reconcile", spaced(1), true)).toMatch(
+        "lease was lost",
+      );
+      expect(vmRow).toMatchObject({
+        state: "ready",
+        desired_state: "running",
+        provider_instance_id: NEW_ID,
+        billing_state: initialBilling,
+      });
+      expect(billing()).toEqual([]);
+      // the reclaimed work's reconcile starts the running billing; the
+      // periodic reconciles after it keep it
+      expect(await asWorker("reconcile", spaced(2))).toBeUndefined();
+      expect(billing()).toEqual(["billing:running"]);
+      expect(vmRow.billing_state).toBe("running");
+      for (let i = 3; i <= 5; i += 1) {
+        expect(await asWorker("reconcile", spaced(i))).toBeUndefined();
+      }
+      expect(billing()).toEqual(["billing:running"]);
+      // a billing stop is queued; its provider stop fails, retryably, and
+      // the raw stop is queued again
+      vmRow = { ...vmRow, desired_state: "stopped" };
+      providerStopFails = new RetryableComputeWorkError(
+        "provider busy",
+        new Date(spaced(6) + 2_000),
+      );
+      const replay = await asWorker("stop", spaced(6));
+      expect(replay).toBe("stop");
+      expect(vmRow).toMatchObject({
+        desired_state: "stopped",
+        state: "recovering",
+      });
+      // the owner starts it again: a reconcile brings it back, billed running
+      vmRow = { ...vmRow, desired_state: "running" };
+      expect(await asWorker("reconcile", spaced(7))).toBeUndefined();
+      expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
+      expect(billing().at(-1)).toBe("billing:running");
+      // the raw stop replayed: it does not stop the running VM
+      expect(await asWorker(replay!, spaced(8))).toBeUndefined();
+      expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
+      expect(instances.map(({ id }) => id)).toEqual([NEW_ID]);
+      expect(billing().at(-1)).toBe("billing:running");
+      expect(billing()).not.toContain("billing:stopped");
+      expect(log.filter((e) => e.startsWith("provider:stop"))).toHaveLength(1);
+    },
+  );
+});
+
+describe("a stop completed while no instance remains", () => {
+  it("a VM billed running whose replacement create made nothing: the running charge is settled before it is marked stopped", async () => {
+    // ready and billed running; its instance is gone
+    vmRow = {
+      ...replacement(),
+      state: "ready",
+      billing_state: "running",
+      public_ip: "1.2.3.4",
+    };
+    // the replacement's create is sent and times out, making nothing
     createAnswersLost = 1;
-    await expect(work("provision", spaced(0))).rejects.toThrow(
+    afterCreateMade = () => {
+      instances = [];
+    };
+    await expect(work("reconcile", spaced(0))).rejects.toThrow(
       "provider timed out",
     );
-    // a reconcile adopts the instance and marks the VM ready, then loses
-    // its lease while publishing DNS: before its running billing
-    dnsLosesLease = true;
-    expect(await asWorker("reconcile", spaced(1), true)).toMatch(
-      "lease was lost",
-    );
-    expect(vmRow).toMatchObject({
-      state: "ready",
-      desired_state: "running",
-      provider_instance_id: NEW_ID,
-      billing_state: "pending",
-    });
-    expect(billing()).toEqual([]);
-    // the reclaimed work's reconcile starts the running billing; the
-    // periodic reconciles after it keep it
-    expect(await asWorker("reconcile", spaced(2))).toBeUndefined();
-    expect(billing()).toEqual(["billing:running"]);
-    expect(vmRow.billing_state).toBe("running");
-    for (let i = 3; i <= 5; i += 1) {
-      expect(await asWorker("reconcile", spaced(i))).toBeUndefined();
-    }
-    expect(billing()).toEqual(["billing:running"]);
-    // a billing stop is queued; its provider stop fails, retryably, and
-    // the raw stop is queued again
+    expect(vmRow.instance_generation).toBe(2);
+    expect(vmRow.metadata.provider_create.state).toBe("pending");
+    // the owner stops it; until the settle time nothing is written
     vmRow = { ...vmRow, desired_state: "stopped" };
-    providerStopFails = new RetryableComputeWorkError(
-      "provider busy",
-      new Date(spaced(6) + 2_000),
+    await expect(work("reconcile", spaced(1))).rejects.toThrow("not found");
+    expect(vmRow.billing_state).toBe("running");
+    log.length = 0;
+    await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS);
+    expect(vmRow).toMatchObject({ state: "stopped", desired_state: "stopped" });
+    // the running purchase is closed: the kept boot disk is billed stopped
+    expect(log.filter((e) => e.startsWith("billing:"))).toEqual([
+      "billing:stopped",
+    ]);
+    expect(vmRow.billing_state).toBe("stopped");
+    expect(log.indexOf("billing:stopped")).toBeLessThan(
+      log.indexOf("vm:public_ip,state,stopped_at"),
     );
-    const replay = await asWorker("stop", spaced(6));
-    expect(replay).toBe("stop");
+    // settled once: a later pass makes no billing call
+    log.length = 0;
+    await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS + 60_000);
+    expect(log.filter((e) => e.startsWith("billing:"))).toEqual([]);
+  });
+});
+
+describe("an intent that changed during the lookup", () => {
+  // an instance whose create's answer was lost, found by name and stopped
+  async function pendingStoppedInstance() {
+    vmRow = replacement();
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    instances[0].status = "stopped";
+  }
+
+  it("stopped during start's lookup: nothing is started, and the VM is stopped", async () => {
+    await pendingStoppedInstance();
+    duringLookup = () => {
+      vmRow = { ...vmRow, desired_state: "stopped" };
+    };
+    await work("start", spaced(1));
+    expect(log.filter((e) => e.startsWith("provider:start"))).toEqual([]);
+    expect(log.filter((e) => e.startsWith("provider:create"))).toHaveLength(1);
     expect(vmRow).toMatchObject({
       desired_state: "stopped",
-      state: "recovering",
+      state: "stopped",
+      provider_instance_id: NEW_ID,
     });
-    // the owner starts it again: a reconcile brings it back, billed running
-    vmRow = { ...vmRow, desired_state: "running" };
-    expect(await asWorker("reconcile", spaced(7))).toBeUndefined();
-    expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
-    expect(billing().at(-1)).toBe("billing:running");
-    // the raw stop replayed: it does not stop the running VM
-    expect(await asWorker(replay!, spaced(8))).toBeUndefined();
-    expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
-    expect(instances.map(({ id }) => id)).toEqual([NEW_ID]);
-    expect(billing().at(-1)).toBe("billing:running");
-    expect(billing()).not.toContain("billing:stopped");
-    expect(log.filter((e) => e.startsWith("provider:stop"))).toHaveLength(1);
+  });
+
+  it("deleted during reconcile's lookup: the instance is deleted, nothing started", async () => {
+    await pendingStoppedInstance();
+    duringLookup = () => {
+      vmRow = { ...vmRow, desired_state: "deleted" };
+    };
+    await work("reconcile", spaced(1));
+    expect(log).toContain(`provider:delete:${NEW_ID}`);
+    expect(log).not.toContain("enqueue:start");
+    expect(log.filter((e) => e.startsWith("provider:start"))).toEqual([]);
+    expect(vmRow).toMatchObject({ desired_state: "deleted", state: "deleted" });
+  });
+});
+
+describe("an intent that changed during a provision's lookup", () => {
+  it("stopped while the pending create is taken as absent: no other create is sent", async () => {
+    vmRow = replacement();
+    createAnswersLost = 1;
+    afterCreateMade = () => {
+      instances = []; // (made nothing)
+    };
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    afterCreateMade = undefined;
+    duringLookup = () => {
+      vmRow = { ...vmRow, desired_state: "stopped" };
+    };
+    await work("provision", spaced(0) + PROVIDER_CREATE_SETTLE_MS);
+    expect(createCalls).toBe(1);
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+    expect(vmRow.metadata.provider_create.state).toBe("absent");
+  });
+});
+
+describe("a late first answer and a newer create", () => {
+  // attempt A's create is sent (and made its instance); meanwhile A's mark
+  // was taken as absent and attempt B sent its own create
+  const B_ID = "box-instance-id-B";
+  const bPending = () => ({
+    generation: 2,
+    provider: "nebius",
+    name: "box-instance",
+    state: "pending",
+    requested_at: new Date(spaced(0) + 1_000).toISOString(),
+    region: "eu-north1",
+    zone: null,
+    account: "project-1",
+    prior_instance_id: "box-instance-id-prior",
+  });
+
+  it.each([
+    ["A answers while B is pending", false],
+    ["B answered before A", true],
+  ])(
+    "%s: A's instance is kept aside as conflicting, and B's is the VM's",
+    async (_label, bAnsweredFirst) => {
+      vmRow = replacement();
+      afterCreateMade = () => {
+        instances.push({ id: B_ID, name: "box-instance", status: "running" });
+        vmRow = {
+          ...vmRow,
+          ...(bAnsweredFirst ? { provider_instance_id: B_ID } : {}),
+          metadata: {
+            ...vmRow.metadata,
+            provider_create: bAnsweredFirst
+              ? {
+                  ...bPending(),
+                  state: "confirmed",
+                  instance_id: B_ID,
+                  resolved_by: "create",
+                }
+              : bPending(),
+          },
+        };
+      };
+      await expect(work("provision", spaced(0))).rejects.toThrow(
+        "kept as a conflicting instance",
+      );
+      expect(vmRow.metadata.conflicting_instances).toEqual([
+        expect.objectContaining({ instance_id: NEW_ID, generation: 2 }),
+      ]);
+      expect(vmRow.metadata.provider_create).toMatchObject({
+        requested_at: bPending().requested_at,
+        state: bAnsweredFirst ? "confirmed" : "pending",
+      });
+      expect(alerts.map((a) => a.subject)).toEqual([
+        expect.stringContaining("has a second provider instance"),
+      ]);
+      if (!bAnsweredFirst) {
+        // B's create resolves by name, past A's instance
+        vmRow = { ...vmRow, desired_state: "stopped" };
+        await work("reconcile", spaced(1));
+      }
+      expect(vmRow.provider_instance_id).toBe(B_ID);
+      // the provider inventory takes A's instance as an orphan, not B's
+      const named = (id: string) => ({
+        provider: "nebius" as const,
+        instance_id: id,
+        name: "box-instance",
+      });
+      expect(providerComputeInstanceIsExpected(named(NEW_ID), [vmRow])).toBe(
+        false,
+      );
+      expect(providerComputeInstanceIsExpected(named(B_ID), [vmRow])).toBe(
+        true,
+      );
+    },
+  );
+
+  it("GCP: the same id (the name) in another zone is a conflicting instance, not the VM's", () => {
+    const gcpVm = {
+      provider: "gcp",
+      provider_instance_id: "box-instance",
+      zone: "us-west1-b",
+      metadata: {
+        provider_instance_name: "box-instance",
+        conflicting_instances: [
+          { instance_id: "box-instance", zone: "us-west1-a" },
+        ],
+      },
+    } as any;
+    const at = (zone: string) => ({
+      provider: "gcp" as const,
+      instance_id: "box-instance",
+      name: "box-instance",
+      zone,
+    });
+    expect(providerComputeInstanceIsExpected(at("us-west1-a"), [gcpVm])).toBe(
+      false,
+    );
+    expect(providerComputeInstanceIsExpected(at("us-west1-b"), [gcpVm])).toBe(
+      true,
+    );
+  });
+});
+
+describe("a queued admin alert", () => {
+  it("a failed first send of the absent alert is delivered by a later pass, and does not hold up the stop", async () => {
+    vmRow = replacement();
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    instances = []; // (never made)
+    vmRow = { ...vmRow, desired_state: "stopped", state: "failed" };
+    // (its first send, and the retry at the same pass's re-dispatch, fail)
+    alertFailures = 2;
+    await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS);
+    expect(vmRow).toMatchObject({ state: "stopped", desired_state: "stopped" });
+    expect(vmRow.metadata.provider_create.state).toBe("absent");
+    expect(alerts).toEqual([]);
+    expect(vmRow.metadata.pending_alerts).toHaveLength(1);
+    // a later pass delivers it, once
+    await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS + 60_000);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].subject).toContain("was never listed");
+    expect(vmRow.metadata.pending_alerts).toEqual([]);
+    await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS + 120_000);
+    expect(alertAttempts).toBe(3);
   });
 });

@@ -13,7 +13,12 @@
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { claimComputeWork, enqueueComputeWork, getComputeVmById } from "./db";
+import {
+  claimComputeWork,
+  enqueueComputeReconciliation,
+  enqueueComputeWork,
+  getComputeVmById,
+} from "./db";
 import { ensureComputeWorkQueueSchema } from "./schema";
 import type { ComputeVmRow, ComputeWorkRow } from "./types";
 import { handleComputeWork } from "./worker";
@@ -67,6 +72,7 @@ jest.mock("./provider", () => ({
     },
   ),
   findProviderComputeInstanceIdByName: jest.fn(async () => NEW_ID),
+  providerComputeScopeAccount: jest.fn(async () => "project-1"),
   inspectProviderComputeVm: jest.fn(async () => ({
     status: "missing",
     instance: undefined,
@@ -209,4 +215,28 @@ it("a lock conflict on the id write is retried in place, and the attempt goes on
   });
   // the attempt went on past the id (its readiness check failed, counted)
   expect(after.metadata.provision_failures.count).toBe(1);
+});
+
+it("the periodic scan still reconciles a stopped Nebius VM with a running charge or a queued alert", async () => {
+  const stopped = async (patch: string) => {
+    const vm = await newVm();
+    await getPool().query(
+      `UPDATE compute_vms SET desired_state='stopped', state='stopped', ${patch} WHERE id=$1`,
+      [vm.id],
+    );
+    return vm.id;
+  };
+  const settled = await stopped("billing_state='stopped'");
+  const charged = await stopped("billing_state='running'");
+  const alerting = await stopped(
+    `billing_state='stopped', metadata=metadata || '{"pending_alerts":[{"key":"k","generation":1,"subject":"s","body":"b","queued_at":"2026-12-12T00:00:00Z"}]}'::jsonb`,
+  );
+  await enqueueComputeReconciliation();
+  const { rows } = await getPool().query<{ resource_id: string }>(
+    "SELECT resource_id FROM compute_resource_work WHERE action='reconcile'",
+  );
+  const queued = rows.map(({ resource_id }) => resource_id);
+  expect(queued).toContain(charged);
+  expect(queued).toContain(alerting);
+  expect(queued).not.toContain(settled);
 });

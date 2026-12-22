@@ -401,13 +401,16 @@ fi
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
   },
+  scopeAccount: (creds) => creds?.parentId || undefined,
   // the region's project (its creds), every page; no project is a failure
-  findInstanceIdByName: async (name, _scope, creds) =>
+  findInstanceIdByName: async (name, _scope, creds, exclude = []) =>
     pickProviderInstanceIdByName(
-      await nebiusProvider.listInstances(creds, {
-        namePrefix: name,
-        strict: true,
-      }),
+      (
+        await nebiusProvider.listInstances(creds, {
+          namePrefix: name,
+          strict: true,
+        })
+      ).filter(({ instance_id }) => !exclude.includes(instance_id)),
       name,
     ),
   ensureSshAccess: async (vm, _creds, controller) => {

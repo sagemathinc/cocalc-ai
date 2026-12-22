@@ -1038,6 +1038,10 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
+         -- and one with work left: a running charge to settle, or an admin
+         -- alert to deliver
+         OR COALESCE(billing_state, '') IN ('running', 'site-funded-running')
+         OR jsonb_array_length(COALESCE(metadata->'pending_alerts', '[]'::jsonb)) > 0
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

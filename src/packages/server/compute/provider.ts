@@ -1019,6 +1019,18 @@ export function pickProviderInstanceIdByName(
 export interface ProviderCreateScope {
   region: string;
   zone?: string | null;
+  /** the provider account the create was sent in (GCP project, Nebius
+   * parent project) */
+  account?: string | null;
+}
+
+/** The provider account a create for this VM is sent in now. */
+export async function providerComputeScopeAccount(
+  vm: ComputeVmRow,
+  region = vm.region,
+): Promise<string | undefined> {
+  const { creds } = await context(vm.provider, region);
+  return getComputeProviderAdapter(vm.provider).scopeAccount(creds);
 }
 
 /** The id the provider assigned the instance named as this VM's in `scope`,
@@ -1029,12 +1041,23 @@ export interface ProviderCreateScope {
 export async function findProviderComputeInstanceIdByName(
   vm: ComputeVmRow,
   scope: ProviderCreateScope = { region: vm.region, zone: vm.zone },
+  exclude: string[] = [],
 ): Promise<string | undefined> {
   const { creds } = await context(vm.provider, scope.region);
-  return await getComputeProviderAdapter(vm.provider).findInstanceIdByName(
+  const adapter = getComputeProviderAdapter(vm.provider);
+  // A "not found" in another account than the create's (the configured
+  // project changed since) says nothing about the instance: a failure.
+  const account = adapter.scopeAccount(creds);
+  if (scope.account && account !== scope.account) {
+    throw new Error(
+      `the create was sent in provider account '${scope.account}', and the lookup would be in '${account ?? "none"}'`,
+    );
+  }
+  return await adapter.findInstanceIdByName(
     providerComputeInstanceName(vm),
     scope,
     creds,
+    exclude,
   );
 }
 
