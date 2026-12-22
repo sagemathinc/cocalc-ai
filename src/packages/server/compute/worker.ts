@@ -349,47 +349,42 @@ async function recordSiteFundedVmInterval(
 }
 
 // metadata.billing key: the time before which the VM's current funding mode
-// never bills, with the mode it is for (set when leaving site funding, and
-// carried forward by every later switch; see nextFundingLaneSince)
+// never bills, with the mode it is for: written by every funding switch, in
+// the same write as the mode (see nextFundingLaneSince)
 const FUNDING_LANE_SINCE = "funding_mode_since";
 
-// The floor after a switch to `target`, from the locked row's `previous`
-// floor: it only ever moves forward, and is kept for the new mode. Leaving
-// site funding moves it to the switch (`leftSiteAt`): site usage leaves no
-// purchase for the spend helper's clamp to see. A switch between the owner's
-// own lanes carries an existing floor over (e.g. site -> prepaid -> postpaid,
-// with both purchases failing, still never bills site time) and sets none
-// otherwise: there, the old lane's purchase, closed at the switch, is what
-// the clamp keeps the new lane after.
+// The floor after a switch to `target` at `switchedAt`, from the locked
+// row's `previous` floor: the switch time, and never earlier than the
+// previous floor (it only ever moves forward), for the new mode. So a
+// billing retry with an older start (e.g. a stop after provision failures,
+// from when the provider confirmed it) never bills a lane for time before it
+// was chosen, through any number of switches, including site-funded time,
+// which leaves no purchase for the spend helper's own clamp to see.
 export function nextFundingLaneSince(
   previous: { funding_mode?: unknown; at?: unknown } | null | undefined,
   target: ComputeVmRow["funding_mode"],
-  leftSiteAt?: Date,
-): { funding_mode: ComputeVmRow["funding_mode"]; at: string } | undefined {
+  switchedAt: Date,
+): { funding_mode: ComputeVmRow["funding_mode"]; at: string } {
   const before = Date.parse(`${previous?.at ?? ""}`);
-  const candidates = [
-    ...(Number.isFinite(before) ? [before] : []),
-    ...(leftSiteAt ? [leftSiteAt.valueOf()] : []),
-  ];
-  if (!candidates.length) return undefined;
   return {
     funding_mode: target,
-    at: new Date(Math.max(...candidates)).toISOString(),
+    at: new Date(
+      Number.isFinite(before)
+        ? Math.max(before, switchedAt.valueOf())
+        : switchedAt.valueOf(),
+    ).toISOString(),
   };
 }
 
-// The VM's customer lane bills from `startedAt`, but never from before its
-// current funding mode took effect.
-export function vmLaneBillingStart(
+// The hard lower bound of the VM's purchases on its current lane: when its
+// current funding mode took effect, if a switch recorded it.
+export function vmLaneBillingFloor(
   vm: Pick<ComputeVmRow, "funding_mode" | "metadata">,
-  startedAt: Date,
-): Date {
+): Date | undefined {
   const since = vm.metadata?.billing?.[FUNDING_LANE_SINCE];
-  if (since?.funding_mode !== vm.funding_mode) return startedAt;
+  if (since?.funding_mode !== vm.funding_mode) return undefined;
   const floor = new Date(since.at);
-  return Number.isFinite(floor.valueOf()) && floor > startedAt
-    ? floor
-    : startedAt;
+  return Number.isFinite(floor.valueOf()) ? floor : undefined;
 }
 
 async function reconcileVmBilling(
@@ -423,15 +418,6 @@ async function reconcileVmBilling(
       `compute VM '${vm.id}' has no ${billingState} pricing snapshot`,
     );
   }
-  const startedAt = vmLaneBillingStart(vm, requestedStart);
-  if (startedAt !== requestedStart) {
-    logger.warn("managed compute VM billing starts when its funding switched", {
-      vm: vm.id.slice(0, 8),
-      funding_mode: vm.funding_mode,
-      requested: requestedStart.toISOString(),
-      started_at: startedAt.toISOString(),
-    });
-  }
   await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
@@ -447,7 +433,10 @@ async function reconcileVmBilling(
     funding_lane: fundingLane(vm),
     hourly_cost_usd: rate.hourly_cost_usd,
     pricing_snapshot: rate.pricing_snapshot,
-    started_at: startedAt,
+    started_at: requestedStart,
+    // a hard bound, separate from the requested start: the account bay's
+    // clock never lowers it
+    not_before: vmLaneBillingFloor(vm) ?? null,
   });
   await updateComputeVm(vm.id, {
     billing_state: billingState,
@@ -624,11 +613,7 @@ async function transitionVmFunding(
     } else {
       await closeVmBilling(vm);
     }
-    // The floor of the new lane's billing (see nextFundingLaneSince), in
-    // the same write as the switch: a billing retry with an older start
-    // (e.g. a stop after provision failures, from when the provider
-    // confirmed it) can't bill the owner for site-funded time.
-    const fromSiteFunding = vm.funding_mode === "site-funded";
+    // the new lane's floor (see nextFundingLaneSince), in the same write
     const switchedAt = new Date();
     vm = (await updateVmPatchingBilling(
       vm.id,
@@ -638,15 +623,14 @@ async function transitionVmFunding(
         billing_updated_at: switchedAt,
       },
       (billing) => {
-        const since = nextFundingLaneSince(
-          billing[FUNDING_LANE_SINCE],
-          target,
-          fromSiteFunding ? switchedAt : undefined,
-        );
         return {
           funding_mode: target,
           pending_funding_mode: null,
-          ...(since ? { [FUNDING_LANE_SINCE]: since } : {}),
+          [FUNDING_LANE_SINCE]: nextFundingLaneSince(
+            billing[FUNDING_LANE_SINCE],
+            target,
+            switchedAt,
+          ),
         };
       },
     ))!;
