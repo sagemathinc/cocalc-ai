@@ -21,6 +21,12 @@ import {
   reconcileDedicatedHostPurchaseSessionLocal,
 } from "./spend";
 import { ensureAccountUsageWindowsForEvent } from "@cocalc/server/membership/usage-windows";
+import adminAlert from "@cocalc/server/messages/admin-alert";
+
+jest.mock("@cocalc/server/messages/admin-alert", () => ({
+  __esModule: true,
+  default: jest.fn(async () => undefined),
+}));
 
 beforeAll(async () => {
   await before({ noConat: true });
@@ -889,6 +895,9 @@ describe("dedicated host spend accounting", () => {
   });
 
   describe("a backdated start is never billed over time already billed", () => {
+    beforeEach(() => jest.mocked(adminAlert).mockClear());
+    const alerts = () =>
+      jest.mocked(adminAlert).mock.calls.map(([opts]: any) => opts);
     const hour = 3600_000;
     const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * hour);
     const host = (
@@ -946,6 +955,14 @@ describe("dedicated host spend accounting", () => {
       expect(rows[0].period_end.valueOf()).toBe(closed.valueOf());
       expect(rows[1]).toMatchObject({ state: "stopped", lane: "credit" });
       expect(rows[1].period_start.valueOf()).toBe(closed.valueOf());
+      // reported: one admin alert, deduplicated per host
+      expect(alerts()).toEqual([
+        expect.objectContaining({
+          subject: `Dedicated host purchase start moved: ${host_id}`,
+          dedupBySubject: true,
+        }),
+      ]);
+      expect(alerts()[0].body).toContain("already billed");
     });
 
     it("before an open purchase's start: ends it, and starts, there", async () => {
@@ -971,6 +988,87 @@ describe("dedicated host spend accounting", () => {
       expect(rows).toHaveLength(2);
       expect(rows[0].period_end.valueOf()).toBe(stopConfirmed.valueOf());
       expect(rows[1].period_start.valueOf()).toBe(stopConfirmed.valueOf());
+      expect(alerts()).toEqual([]);
+    });
+
+    // a closed purchase ending `endsIn` ms from now
+    const closedPurchaseEnding = async (
+      account_id: string,
+      host_id: string,
+      endsIn: number,
+    ) =>
+      await createPurchase({
+        account_id,
+        service: "dedicated-host",
+        description: {
+          type: "dedicated-host",
+          host_id,
+          provider: "gcp",
+          billing_state: "running",
+          funding_lane: "prepaid",
+          hourly_cost_usd: "2",
+        } as any,
+        client: null,
+        cost_per_hour: "2",
+        period_start: at(3),
+        period_end: new Date(Date.now() + endsIn),
+        tag: `dedicated-host:${host_id}`,
+      });
+
+    it("a ledger billed into the future is refused, never overlapped", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      await closedPurchaseEnding(account_id, host_id, 24 * hour);
+      await expect(
+        host(account_id, host_id, "stopped", "prepaid", at(2)),
+      ).rejects.toThrow("is in the future");
+      expect(await ledger(account_id, host_id)).toHaveLength(1);
+      expect(alerts()).toEqual([
+        expect.objectContaining({
+          subject: `Dedicated host purchase refused, ledger ahead: ${host_id}`,
+        }),
+      ]);
+    });
+
+    it("an end just ahead (clock skew) is kept as the start", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      await closedPurchaseEnding(account_id, host_id, 5_000);
+      await host(account_id, host_id, "stopped", "prepaid", at(2));
+      const rows = await ledger(account_id, host_id);
+      expect(rows).toHaveLength(2);
+      expect(rows[1].period_start.valueOf()).toBe(rows[0].period_end.valueOf());
+    });
+
+    it("a start requested in the future starts now, and is reported", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      const before = Date.now();
+      await host(account_id, host_id, "stopped", "prepaid", at(-1));
+      const after = Date.now();
+      const [row] = await ledger(account_id, host_id);
+      expect(row.period_start.valueOf()).toBeGreaterThanOrEqual(before);
+      expect(row.period_start.valueOf()).toBeLessThanOrEqual(after);
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0].body).toContain("in the future");
+    });
+
+    it("(control) a start just ahead (clock skew) starts now, unreported", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      const before = Date.now();
+      await host(
+        account_id,
+        host_id,
+        "stopped",
+        "prepaid",
+        new Date(Date.now() + 5_000),
+      );
+      const after = Date.now();
+      const [row] = await ledger(account_id, host_id);
+      expect(row.period_start.valueOf()).toBeGreaterThanOrEqual(before);
+      expect(row.period_start.valueOf()).toBeLessThanOrEqual(after);
+      expect(alerts()).toEqual([]);
     });
   });
 

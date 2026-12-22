@@ -16,6 +16,8 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { isDeepStrictEqual } from "node:util";
+import { getLogger } from "@cocalc/backend/logger";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import { randomUUID } from "node:crypto";
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
@@ -815,10 +817,42 @@ export async function closeDedicatedHostPurchaseSessionLocal(
   });
 }
 
-// The later of `requested` and the time this host's purchases already bill
-// through: the latest end of a closed purchase, or start of any purchase (an
-// open one bills from its start on).
-async function notBeforeBilledTime({
+const logger = getLogger("server:project-host:spend");
+
+// A time this far ahead of the database's clock is in the future; a smaller
+// lead is clock skew between hosts.
+export const PURCHASE_START_FUTURE_TOLERANCE_MS = 60_000;
+
+type PurchaseStartAdjustment = {
+  reason: "before-billed-time" | "in-the-future";
+  requested: Date;
+  start: Date;
+};
+
+// The host's purchases already bill through a time in the future: no new
+// purchase can start without overlapping one, so none is opened.
+export class DedicatedHostPurchaseLedgerAheadError extends Error {
+  constructor(
+    readonly account_id: string,
+    readonly host_id: string,
+    readonly billed_through: Date,
+  ) {
+    super(
+      `dedicated host ${host_id} is already billed through ${billed_through.toISOString()}, which is in the future`,
+    );
+    this.name = "DedicatedHostPurchaseLedgerAheadError";
+  }
+}
+
+// When a host's new purchase starts: `requested`, but never in the future
+// (clamped to the database's clock), and never before the time the host's
+// purchases already bill through (the latest end of a closed purchase, or
+// start of any purchase: an open one bills from its start on). That
+// billed-through time is read under the host's purchase lock, after any
+// earlier holder committed, and is never lowered; one truly in the future
+// (beyond clock skew) is refused. Returns the adjustment made, if it should
+// be reported.
+async function purchaseStartNotBeforeBilledTime({
   account_id,
   host_id,
   requested,
@@ -828,10 +862,14 @@ async function notBeforeBilledTime({
   host_id: string;
   requested: Date;
   client: PoolClient;
-}): Promise<Date> {
-  const { rows } = await client.query<{ billed_through: Date | null }>(
+}): Promise<{ start: Date; adjustment?: PurchaseStartAdjustment }> {
+  const { rows } = await client.query<{
+    billed_through: Date | null;
+    now: Date;
+  }>(
     `
-      SELECT MAX(GREATEST(period_start, period_end)) AS billed_through
+      SELECT MAX(GREATEST(period_start, period_end)) AS billed_through,
+             clock_timestamp() AS now
       FROM purchases
       WHERE account_id=$1
         AND service=$2
@@ -839,10 +877,79 @@ async function notBeforeBilledTime({
     `,
     [account_id, "dedicated-host", purchaseTag(host_id)],
   );
-  const billedThrough = rows[0]?.billed_through;
-  return billedThrough && new Date(billedThrough) > requested
-    ? new Date(billedThrough)
-    : requested;
+  const now = new Date(rows[0].now);
+  let start = requested;
+  let adjustment: PurchaseStartAdjustment | undefined;
+  if (requested > now) {
+    start = now;
+    if (
+      requested.valueOf() - now.valueOf() >
+      PURCHASE_START_FUTURE_TOLERANCE_MS
+    ) {
+      adjustment = { reason: "in-the-future", requested, start };
+    }
+  }
+  const billed = rows[0].billed_through;
+  if (billed) {
+    const billedThrough = new Date(billed);
+    if (
+      billedThrough.valueOf() - now.valueOf() >
+      PURCHASE_START_FUTURE_TOLERANCE_MS
+    ) {
+      throw new DedicatedHostPurchaseLedgerAheadError(
+        account_id,
+        host_id,
+        billedThrough,
+      );
+    }
+    if (billedThrough > start) {
+      start = billedThrough;
+      adjustment = { reason: "before-billed-time", requested, start };
+    }
+  }
+  return { start, adjustment };
+}
+
+// Logged, and an admin alert (one a day per host): a moved start means a
+// caller billed from a time that was already billed (or not yet reached).
+async function reportPurchaseStartAdjusted({
+  account_id,
+  host_id,
+  adjustment,
+}: {
+  account_id: string;
+  host_id: string;
+  adjustment: PurchaseStartAdjustment;
+}) {
+  const details = {
+    account_id,
+    host_id,
+    reason: adjustment.reason,
+    requested: adjustment.requested.toISOString(),
+    start: adjustment.start.toISOString(),
+  };
+  logger.warn("dedicated host purchase start moved", details);
+  await sendPurchaseLedgerAlert(
+    `Dedicated host purchase start moved: ${host_id}`,
+    `A purchase for host ${host_id} (account ${account_id}) was requested to start at ${details.requested}, ${
+      adjustment.reason === "in-the-future"
+        ? "which is in the future"
+        : "which is before time this host was already billed for"
+    }. It starts at ${details.start} instead, so no two purchases overlap.`,
+  );
+}
+
+async function sendPurchaseLedgerAlert(subject: string, body: string) {
+  try {
+    await adminAlert({
+      subject,
+      body,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+    });
+  } catch (err) {
+    logger.warn("could not send the purchase ledger alert", { err });
+  }
 }
 
 async function reconcileDedicatedHostPurchaseSessionUnlocked({
@@ -863,7 +970,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   client,
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
-}): Promise<void> {
+}): Promise<PurchaseStartAdjustment | undefined> {
   const requestedStart =
     started_at == null
       ? new Date()
@@ -905,12 +1012,13 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   // applied only after a later purchase was opened or closed (e.g. by a
   // funding switch made while the stop's billing was being retried) starts
   // where that billing ends, so no two purchases overlap.
-  const periodStart = await notBeforeBilledTime({
-    account_id,
-    host_id,
-    requested: requestedStart,
-    client,
-  });
+  const { start: periodStart, adjustment } =
+    await purchaseStartNotBeforeBilledTime({
+      account_id,
+      host_id,
+      requested: requestedStart,
+      client,
+    });
   await closeDedicatedHostPurchaseSessionUnlocked({
     account_id,
     host_id,
@@ -947,13 +1055,12 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     await rotateDedicatedHostPostpaidSegmentForCalendarMonthUnlocked({
       account_id,
       host_id,
-      through:
-        started_at == null
-          ? new Date()
-          : new Date(started_at as string | number | Date),
+      // (through the start as clamped: never a month not yet reached)
+      through: periodStart,
       client,
     });
   }
+  return adjustment;
 }
 
 export async function reconcileDedicatedHostPurchaseSessionLocal(
@@ -975,15 +1082,38 @@ export async function reconcileDedicatedHostPurchaseSessionLocal(
       occurred_at: new Date(),
     });
   }
-  await withDedicatedHostPurchaseMutation({
-    ...opts,
-    fn: async (client) => {
-      await reconcileDedicatedHostPurchaseSessionUnlocked({
-        ...opts,
-        client,
+  let adjustment: PurchaseStartAdjustment | undefined;
+  try {
+    adjustment = await withDedicatedHostPurchaseMutation({
+      ...opts,
+      fn: async (client) =>
+        await reconcileDedicatedHostPurchaseSessionUnlocked({
+          ...opts,
+          client,
+        }),
+    });
+  } catch (err) {
+    if (err instanceof DedicatedHostPurchaseLedgerAheadError) {
+      logger.error("dedicated host purchase refused: ledger is ahead", {
+        account_id: err.account_id,
+        host_id: err.host_id,
+        billed_through: err.billed_through.toISOString(),
       });
-    },
-  });
+      await sendPurchaseLedgerAlert(
+        `Dedicated host purchase refused, ledger ahead: ${err.host_id}`,
+        `${err.message} (account ${err.account_id}). No purchase was opened; correct the purchase rows for this host, and the next billing retry opens it.`,
+      );
+    }
+    throw err;
+  }
+  // (after the purchase is committed, unless the caller owns the transaction)
+  if (adjustment) {
+    await reportPurchaseStartAdjusted({
+      account_id: opts.account_id,
+      host_id: opts.host_id,
+      adjustment,
+    });
+  }
 }
 
 export async function reconcileDedicatedHostPurchaseSessionForAccount(
