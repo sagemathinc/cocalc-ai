@@ -97,13 +97,30 @@ export function claudeCredentialTrustWarning(
 
 const CATALOG_TTL_MS = 30 * 60_000;
 
+/** A release's [major, minor, patch], or undefined for anything else. */
+function releaseVersion(
+  revision: string,
+): [number, number, number] | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(revision);
+  return match ? [+match[1], +match[2], +match[3]] : undefined;
+}
+
+/** Whether release `a` is strictly newer than release `b`. */
+function newerRelease(a: string, b: string): boolean {
+  const [x, y] = [releaseVersion(a), releaseVersion(b)];
+  if (!x || !y) return false;
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+
 /**
  * Whether a model catalog reported for `revision` describes this profile.
  * A custom profile needs its exact revision. A qualified one runs the host's
  * own pin, which differs from this client's while a release rolls out: a
  * catalog the host just reported live describes what it runs, and a stored
- * one is usable unless it names a pin this client knows was superseded (an
- * older adapter, with other models).
+ * one is usable only from a release strictly newer than this client's pin
+ * (a host ahead of this client). A stored catalog from an older pin describes
+ * an older adapter's models, so the picker asks the host live instead.
  */
 export function catalogRevisionMatches(
   profile: AcpHarnessProfile,
@@ -113,13 +130,13 @@ export function catalogRevisionMatches(
   if (revision === profile.revision) return true;
   if (profile.version !== 2 || !isQualifiedHarnessRevision(revision))
     return false;
-  const candidate = getQualifiedHarnessCandidate(profile.id);
-  if (!candidate) return false;
-  return (
-    live ||
-    !(candidate.package.supersededVersions ?? []).includes(revision as string)
-  );
+  if (!getQualifiedHarnessCandidate(profile.id)) return false;
+  return live || newerRelease(revision as string, profile.revision);
 }
+
+// How often a mounted picker rediscovers on its own after a changed report
+// left it without a usable catalog (e.g. a turn on an older host).
+const MAX_AUTO_REDISCOVERIES = 3;
 const discoveredCatalogs = new Map<
   string,
   { profile: unknown; controls: unknown; at: number }
@@ -567,7 +584,10 @@ function HarnessRuntimeSummaryContent({
         : undefined,
       true,
     ],
-    [JSON.stringify(reported) !== ignoredReported ? reported : undefined, false],
+    [
+      JSON.stringify(reported) !== ignoredReported ? reported : undefined,
+      false,
+    ],
   ] as const) {
     try {
       const snapshot = candidate as {
@@ -678,6 +698,42 @@ function HarnessRuntimeSummaryContent({
     };
   }, [claude, projectId, threadKey]);
   const autoDiscover = useEffectEvent(discover);
+  // A changed report (a turn publishes its catalog, also when configuring
+  // failed) invalidates an earlier live discovery. If the new report is not
+  // usable either, e.g. from an older host pin, ask the host again: once per
+  // changed report, a few times per mounted picker, and only while idle.
+  const rediscovered = useRef({ count: 0, reported: "" });
+  useEffect(() => {
+    const now = JSON.stringify(reported);
+    if (
+      !compact ||
+      !claude ||
+      controls ||
+      !onDiscover ||
+      loading ||
+      !autoDiscovered ||
+      !discovered ||
+      discovered.reportedAtLoad === now ||
+      rediscovered.current.reported === now ||
+      rediscovered.current.count >= MAX_AUTO_REDISCOVERIES
+    )
+      return;
+    rediscovered.current = {
+      count: rediscovered.current.count + 1,
+      reported: now,
+    };
+    if (catalogKey) discoveredCatalogs.delete(catalogKey);
+    setAutoDiscovered(false);
+  }, [
+    compact,
+    claude,
+    !!controls,
+    !!onDiscover,
+    loading,
+    autoDiscovered,
+    discovered,
+    JSON.stringify(reported),
+  ]);
   useEffect(() => {
     if (
       !compact ||
@@ -789,7 +845,9 @@ function HarnessRuntimeSummaryContent({
             </>
           )}
           <dt>
-            {claude ? "Claude integration version (ACP adapter)" : "Revision"}
+            {claude
+              ? "Claude integration version (ACP adapter, this app's pin)"
+              : "Revision"}
           </dt>
           <dd>{profile.revision}</dd>
           {profile.version === 1 ? (
