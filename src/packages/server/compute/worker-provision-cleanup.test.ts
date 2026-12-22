@@ -32,6 +32,9 @@ let providerStopError: Error | undefined;
 let readinessOk = false;
 // runs once, during the next readiness check
 let duringReadinessCheck: (() => void) | undefined;
+// the next conditional VM write finds the work's lease lost (as a fenced
+// write does once another worker has reclaimed the work)
+let leaseLostOnNextLockedWrite = false;
 // the next call that bills the VM as stopped fails with this
 let stoppedBillingError: Error | undefined;
 // the next call closing the VM's purchases fails with this
@@ -122,6 +125,11 @@ jest.mock("./db", () => ({
       const inject = beforeFailureIsRecorded;
       beforeFailureIsRecorded = undefined;
       inject();
+    }
+    if (leaseLostOnNextLockedWrite) {
+      leaseLostOnNextLockedWrite = false;
+      const { ComputeWorkLeaseLostError } = jest.requireActual("./work-lease");
+      throw new ComputeWorkLeaseLostError();
     }
     if (!applies(vmRow)) return { vm: vmRow, applied: false };
     const patch = updates(vmRow);
@@ -420,6 +428,7 @@ beforeEach(() => {
   providerStopError = undefined;
   readinessOk = false;
   duringReadinessCheck = undefined;
+  leaseLostOnNextLockedWrite = false;
   stoppedBillingError = undefined;
   closeBillingError = undefined;
   inspectError = undefined;
@@ -1042,6 +1051,44 @@ describe("recording an accepted create's boot storage", () => {
       { billing_state: "stopped", started_at: new Date(spaced(2)) },
     ]);
   });
+});
+
+it("a start whose lease is lost after the owner stops it meanwhile is abandoned, not followed by more work", async () => {
+  // stopped after being ready; the owner starts it again
+  vmRow = vm("gcp", {
+    state: "starting",
+    desired_state: "running",
+    ready_at: new Date(T0 - 7_200_000),
+    stopped_at: new Date(T0 - 3_600_000),
+    stop_generation: 2,
+    metadata: { runtime: {} },
+  });
+  instances = [
+    {
+      id: "box-instance",
+      name: "box-instance",
+      status: "stopped",
+      ip: "1.2.3.4",
+    },
+  ];
+  readinessOk = true;
+  // during its readiness check the owner stops it, and the work is
+  // reclaimed: its ready write finds the lease lost
+  duringReadinessCheck = () => {
+    vmRow = {
+      ...vmRow,
+      desired_state: "stopped",
+      state: "stopping",
+      stop_generation: 3,
+    };
+    leaseLostOnNextLockedWrite = true;
+  };
+  await expect(work("start", spaced(0))).rejects.toBeInstanceOf(
+    ComputeWorkLeaseLostError,
+  );
+  expect(log).toContain("provider:start");
+  // the new owner of the work stops it; this one does nothing more
+  expect(providerStops()).toBe(0);
 });
 
 describe("boot storage found by an inspection", () => {

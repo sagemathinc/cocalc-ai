@@ -406,13 +406,20 @@ async function recordBootStorage(vm: ComputeVmRow): Promise<void> {
       vm.metadata = row.metadata;
     }
   } catch (err) {
-    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    rethrowLeaseLoss(err);
     logger.warn("could not record a managed compute VM's boot storage", {
       vm: vm.id.slice(0, 8),
       generation: vm.instance_generation,
       err: `${err}`.slice(0, 300),
     });
   }
+}
+
+// A lost work lease is never handled like another error (logged, or
+// followed by more work): it propagates to the worker, which abandons the
+// work.
+function rethrowLeaseLoss(err: unknown): void {
+  if (err instanceof ComputeWorkLeaseLostError) throw err;
 }
 
 // an inspection result that means the instance exists
@@ -1747,6 +1754,7 @@ async function inspectAndRecordProviderComputeVm(vm: ComputeVmRow) {
     if (instanceExists(observed.status)) await recordBootStorage(vm);
     return observed;
   } catch (err) {
+    rethrowLeaseLoss(err);
     const updated = await updateComputeVmProviderObservation(vm.id, {
       checked_at: checkedAt,
       error: `${err}`.slice(0, 4000),
@@ -2669,6 +2677,7 @@ async function alertOncePerGeneration(
         },
       );
     } catch (clearErr) {
+      rethrowLeaseLoss(clearErr);
       logger.warn("could not clear a failed admin alert's mark", {
         vm: vm.id.slice(0, 8),
         err: `${clearErr}`.slice(0, 300),
@@ -2743,6 +2752,7 @@ async function alertGiveUpStillPending(
     );
     if (!applied) return false;
   } catch (markErr) {
+    rethrowLeaseLoss(markErr);
     logger.warn("could not mark an unfinished give-up's alert", {
       vm: vm.id.slice(0, 8),
       err: `${markErr}`.slice(0, 300),
@@ -2773,6 +2783,7 @@ async function alertGiveUpStillPending(
         (row) => withMark(row, false),
       );
     } catch (clearErr) {
+      rethrowLeaseLoss(clearErr);
       logger.warn("could not clear an unfinished give-up's alert mark", {
         vm: vm.id.slice(0, 8),
         err: `${clearErr}`.slice(0, 300),
@@ -2863,6 +2874,7 @@ async function finishStopAfterProvisionFailures(
     instanceMayExist = status !== "missing";
     if (instanceExists(status)) await recordBootStorage(vm);
   } catch (err) {
+    rethrowLeaseLoss(err);
     logger.warn("managed compute VM inspection failed; stopping it anyway", {
       vm: vm.id.slice(0, 8),
       provider: vm.provider,
@@ -3231,6 +3243,7 @@ async function start(vm: ComputeVmRow) {
     }
     await markReady(vm, observed.instance ?? {});
   } catch (err) {
+    rethrowLeaseLoss(err);
     const current = await getComputeVmById(vm.id);
     if (current?.desired_state === "stopped") return await reconcile(current);
     if (current?.desired_state === "deleted") return await remove(current);
@@ -3887,6 +3900,7 @@ async function reconcile(vm: ComputeVmRow) {
           failures.count,
         );
       } catch (err) {
+        rethrowLeaseLoss(err);
         await alertGiveUpStillPending(vm, failures.last_at, err);
         throw err;
       }

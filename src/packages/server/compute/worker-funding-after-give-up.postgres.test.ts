@@ -31,6 +31,10 @@ import {
 } from "./scheduled-stop";
 import type { ComputeVmRow } from "./types";
 import {
+  ComputeWorkLeaseLostError,
+  runWithComputeWorkLease,
+} from "./work-lease";
+import {
   alertUnfinishedComputeGiveUps,
   handleComputeWork,
   PER_START_GIVE_UP_ENV,
@@ -1145,3 +1149,74 @@ postgresIt(
   },
   60_000,
 );
+
+// A lost work lease always propagates, even from the give-up's inspection
+// (where any other error is logged and the stop goes ahead): the work is
+// abandoned, and nothing more is done by it, at the provider or in billing.
+describe("a give-up whose work is reclaimed during its inspection", () => {
+  for (const newerStart of [true, false]) {
+    postgresIt(
+      `rejects with the lost lease, and sends no provider stop (${newerStart ? "an owner's newer start meanwhile" : "intent unchanged"})`,
+      async () => {
+        const base = Date.now() - HOUR;
+        fakeClock(base);
+        // one failure short of the limit; its instance exists (found by the
+        // give-up's inspection, which records its boot storage)
+        const vm = await failingVm(new Date(base));
+        await getPool().query(
+          "UPDATE compute_vms SET state='failed' WHERE id=$1",
+          [vm.id],
+        );
+        await enqueueComputeWork({
+          resource_id: vm.id,
+          action: "provision",
+          idempotency_key: `provision:${vm.id}`,
+        });
+        const [row] = (
+          await claimComputeWork({ worker_id: "worker-1", limit: 100 })
+        ).filter((r) => r.resource_id === vm.id);
+        expect(row.action).toBe("provision");
+        // during the give-up's inspection, the work goes stale and another
+        // worker reclaims it (the real claim); maybe the owner starts again
+        jest
+          .mocked(inspectProviderComputeVm)
+          .mockImplementationOnce(async () => {
+            await getPool().query(
+              "UPDATE compute_resource_work SET locked_at = NOW() - interval '11 minutes' WHERE id=$1",
+              [row.id],
+            );
+            const stolen = (
+              await claimComputeWork({ worker_id: "worker-2", limit: 100 })
+            ).filter((r) => r.id === row.id);
+            expect(stolen).toHaveLength(1);
+            if (newerStart) {
+              await requestScheduledVmState({
+                vm: (await getComputeVmById(vm.id))!,
+                desired_state: "running",
+                actor_kind: "human",
+                idempotency_key: randomUUID(),
+              });
+            }
+            return {
+              status: "running",
+              instance: { instance_id: "give-up-instance", status: "running" },
+            } as any;
+          });
+        jest.setSystemTime(base + 60_000);
+        await expect(
+          runWithComputeWorkLease(
+            { id: row.id, worker_id: "worker-1", attempt: row.attempt },
+            () => handleComputeWork(row),
+          ),
+        ).rejects.toBeInstanceOf(ComputeWorkLeaseLostError);
+        expect(inspectProviderComputeVm).toHaveBeenCalledTimes(1);
+        expect(stopProviderComputeVm).not.toHaveBeenCalled();
+        // billing as it was: running, from the create
+        expect(await ledger(vm)).toEqual([
+          { state: "running", lane: "prepaid", from: base, to: null },
+        ]);
+      },
+      60_000,
+    );
+  }
+});
