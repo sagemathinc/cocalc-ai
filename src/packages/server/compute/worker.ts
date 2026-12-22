@@ -917,11 +917,23 @@ function requireFundingTransitionTarget(
 }
 
 async function transitionVmFunding(
-  vm: ComputeVmRow,
+  listed: ComputeVmRow,
   targetValue: unknown,
 ): Promise<void> {
-  denyCourseVmMutation(vm, "Funding transition");
+  denyCourseVmMutation(listed, "Funding transition");
   const target = requireFundingTransitionTarget(targetValue);
+  // serialized with the VM's other billing changes (settlements, the
+  // site-funded sweep), and decided from the row as it is now
+  await withVmBillingLock(listed.id, async () => {
+    const vm = (await getComputeVmById(listed.id)) ?? listed;
+    await transitionVmFundingLocked(vm, target);
+  });
+}
+
+async function transitionVmFundingLocked(
+  vm: ComputeVmRow,
+  target: ComputeVmRow["funding_mode"],
+): Promise<void> {
   if (vm.funding_mode !== target) {
     await billingStepOrRetry(vm, "closing billing for a funding change", () =>
       vm.funding_mode === "site-funded"
@@ -983,6 +995,37 @@ async function transitionVolumeFunding(
   await reconcileVolumeBilling(volume);
 }
 
+// The site-funded sweep of one VM, serialized with its funding changes and
+// settlements (the per-VM billing lock) and decided from the row as it is
+// now: a funding change since the pass listed the VM may have opened a
+// customer purchase, which a stale sweep would close. Busy: next pass.
+async function recordSiteFundedSweep(vmId: string) {
+  try {
+    await withVmBillingLock(vmId, async () => {
+      const vm = await getComputeVmById(vmId);
+      if (
+        !vm ||
+        vm.deleted_at ||
+        vm.funding_mode !== "site-funded" ||
+        hasCourseVmFunding(vm) ||
+        (vm.billing_updated_at &&
+          Date.now() - vm.billing_updated_at.valueOf() < 5 * 60_000)
+      ) {
+        return;
+      }
+      await reconcileVmBilling(
+        vm,
+        vm.state === "stopped" ? "stopped" : "running",
+      );
+    });
+  } catch (err) {
+    if (!(err instanceof RetryableComputeWorkError)) throw err;
+    logger.debug("site-funded VM is busy; its sweep waits", {
+      vm: vmId.slice(0, 8),
+    });
+  }
+}
+
 function vmHourlyRate(vm: ComputeVmRow): string {
   const billing = vm.metadata?.billing;
   const rate =
@@ -1035,10 +1078,7 @@ export async function enforceComputeVmFunding() {
         !vm.billing_updated_at ||
         Date.now() - vm.billing_updated_at.valueOf() >= 5 * 60_000
       ) {
-        await reconcileVmBilling(
-          vm,
-          vm.state === "stopped" ? "stopped" : "running",
-        );
+        await recordSiteFundedSweep(vm.id);
       }
       continue;
     }

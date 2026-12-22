@@ -45,6 +45,8 @@ let beforeFailureIsRecorded: (() => Promise<void>) | undefined;
 let duringProjectAccessSync: (() => Promise<void>) | undefined;
 // the next write that clears the give-up's mark fails with this SQLSTATE
 let markClearConflict: string | undefined;
+// runs once, after the funding pass listed the VMs (its copies are stale)
+let afterBillingList: (() => Promise<void>) | undefined;
 
 const changes = (patch: any, row: any, key: string) =>
   patch?.metadata !== undefined &&
@@ -54,6 +56,13 @@ jest.mock("./db", () => {
   const actual = jest.requireActual("./db");
   return {
     ...actual,
+    listComputeVmsForBillingEnforcement: async () => {
+      const rows = await actual.listComputeVmsForBillingEnforcement();
+      const inject = afterBillingList;
+      afterBillingList = undefined;
+      await inject?.();
+      return rows;
+    },
     updateComputeVmIf: async (
       id: string,
       applies: (vm: any) => boolean,
@@ -167,6 +176,7 @@ beforeEach(async () => {
   beforeFailureIsRecorded = undefined;
   duringProjectAccessSync = undefined;
   duringFundingSnapshot = undefined;
+  afterBillingList = undefined;
   markClearConflict = undefined;
   jest.mocked(inspectProviderComputeVm).mockResolvedValue({
     status: "missing",
@@ -596,3 +606,50 @@ describe("billing failures in a removal or a funding change", () => {
     },
   );
 });
+
+postgresIt(
+  "the site-funded sweep never closes the customer purchase of a funding change made since it listed the VM",
+  async () => {
+    const vm = await failingVm({
+      state: "stopped",
+      desired_state: "stopped",
+      funding_mode: "site-funded",
+      billing_state: "site-funded-stopped",
+      billing_updated_at: new Date(Date.now() - 3_600_000),
+      metadata: {
+        billing: {
+          funding_mode: "site-funded",
+          stopped_rate: rate,
+          running_rates: { on_demand: rate },
+        },
+      },
+    });
+    const close = jest.mocked(closeDedicatedHostPurchaseSessionForAccount);
+    const customer = jest.mocked(
+      reconcileDedicatedHostPurchaseSessionForAccount,
+    );
+    // after the pass listed it (site-funded), the owner's change to a
+    // customer lane runs: it opens a customer purchase
+    afterBillingList = async () => {
+      await handleComputeWork({
+        id: randomUUID(),
+        resource_kind: "vm",
+        resource_id: vm.id,
+        action: "funding_transition",
+        idempotency_key: randomUUID(),
+        payload: { funding_mode: "account-prepaid" },
+      } as ComputeWorkRow);
+    };
+    await enforceComputeVmFunding().catch(() => undefined);
+    expect(customer).toHaveBeenCalledTimes(1);
+    // nothing closed after the customer purchase opened
+    const opened = customer.mock.invocationCallOrder[0];
+    expect(
+      close.mock.invocationCallOrder.filter((order) => order > opened),
+    ).toEqual([]);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      funding_mode: "account-prepaid",
+      billing_state: "stopped",
+    });
+  },
+);
