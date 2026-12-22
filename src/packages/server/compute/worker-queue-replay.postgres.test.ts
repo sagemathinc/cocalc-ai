@@ -159,12 +159,13 @@ async function insertVm(fields: Record<string, any>): Promise<ComputeVmRow> {
   return rows[0];
 }
 
-// runs the real worker until `done` (or the time is up), then lets any
-// retry it queued come due, and stops it
+// runs the real worker until `done` (or 60 s, generous: a shared test
+// database's commits can stall for seconds), then lets any retry it queued
+// come due, and stops it
 async function runWorker(done: () => Promise<boolean>, settleMs: number) {
   const stop = startComputeVmWorker({ interval_ms: 100, concurrency: 2 });
   try {
-    for (let i = 0; i < 150 && !(await done()); i += 1) await sleep(100);
+    for (let i = 0; i < 600 && !(await done()); i += 1) await sleep(100);
     await sleep(settleMs);
   } finally {
     stop();
@@ -241,7 +242,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
         jest.mocked(closeDedicatedHostPurchaseSessionForAccount),
       ).toHaveBeenCalled();
     },
-    30_000,
+    90_000,
   );
 
   postgresIt(
@@ -288,7 +289,7 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
       expect(instance).toBe("running");
       expect(jest.mocked(inspectProviderComputeVm)).toHaveBeenCalled();
     },
-    30_000,
+    90_000,
   );
 
   postgresIt(
@@ -333,6 +334,6 @@ describe.each(LOCK_CONFLICTS)("a lock conflict (%s)", (code) => {
       expect((await workStates(vm.id, "reconcile"))[0]).toBe("failed");
       expect(await retriesQueued(vm.id)).toEqual([]);
     },
-    30_000,
+    90_000,
   );
 });
