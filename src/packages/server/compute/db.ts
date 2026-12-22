@@ -404,6 +404,23 @@ export async function listComputeVmsForBillingEnforcement() {
   return rows;
 }
 
+/** The owner's VMs (on this bay) with a stop not yet billed as stopped: a
+ * pending stop settlement, or one parked for review. Their open running
+ * charges make the account's balance unknown. */
+export async function listComputeVmsWithUnresolvedStopCharges(
+  owner_account_id: string,
+): Promise<string[]> {
+  const { rows } = await pool().query<{ id: string }>(
+    `SELECT id FROM compute_vms
+      WHERE owner_account_id=$1
+        AND (metadata ? 'pending_stop_settlement'
+             OR jsonb_typeof(metadata->'stop_settlement_reviews') = 'array'
+                AND jsonb_array_length(metadata->'stop_settlement_reviews') > 0)`,
+    [owner_account_id],
+  );
+  return rows.map(({ id }) => id);
+}
+
 export async function listComputeVmsForInventory() {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms

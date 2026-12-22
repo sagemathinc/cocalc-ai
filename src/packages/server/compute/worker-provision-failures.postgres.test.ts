@@ -143,15 +143,18 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
   applyDedicatedHostFundingModeOverride: (snapshot: any) => snapshot,
   selectDedicatedHostFundingLane: () => "prepaid",
 }));
-// the funding decision: the account is at risk (marked, nothing stopped)
+// the funding decision: by default the account is at risk (marked, nothing
+// stopped); a test may make it drain (stop, then delete after the grace)
+const AT_RISK = {
+  action: "mark_at_risk",
+  state: "at_risk",
+  reason_code: "test",
+  reason: "low balance",
+};
+let fundingDecision: Record<string, unknown> = AT_RISK;
 jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend-enforcement"),
-  evaluateDedicatedHostBillingEnforcement: () => ({
-    action: "mark_at_risk",
-    state: "at_risk",
-    reason_code: "test",
-    reason: "low balance",
-  }),
+  evaluateDedicatedHostBillingEnforcement: () => fundingDecision,
 }));
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
@@ -177,6 +180,7 @@ beforeEach(async () => {
   duringProjectAccessSync = undefined;
   duringFundingSnapshot = undefined;
   afterBillingList = undefined;
+  fundingDecision = AT_RISK;
   markClearConflict = undefined;
   jest.mocked(inspectProviderComputeVm).mockResolvedValue({
     status: "missing",
@@ -653,3 +657,87 @@ postgresIt(
     });
   },
 );
+
+describe("a billing-triggered deletion while a stop is not yet billed as stopped", () => {
+  const DRAIN = {
+    action: "request_drain",
+    state: "draining",
+    reason_code: "test",
+    reason: "no balance",
+  };
+  // a stopped VM past its deletion grace, and another VM of the same owner
+  // whose stop is still owed
+  async function dueForDeletion() {
+    const due = await failingVm({
+      state: "stopped",
+      desired_state: "stopped",
+      metadata: {
+        billing: {
+          funding_mode: "account-prepaid",
+          stopped_rate: rate,
+          running_rates: { on_demand: rate },
+          enforcement: {
+            state: "stopped_billing_blocked",
+            deprovision_after: new Date(Date.now() - 60_000).toISOString(),
+          },
+        },
+      },
+    });
+    const other = await failingVm({
+      owner_account_id: due.owner_account_id,
+      state: "stopped",
+      desired_state: "stopped",
+      metadata: {
+        billing: { stopped_rate: rate },
+        pending_stop_settlement: {
+          stop_id: randomUUID(),
+          at: new Date(Date.now() - 3_600_000).toISOString(),
+        },
+      },
+    });
+    return { due, other };
+  }
+
+  postgresIt("is deferred when decided", async () => {
+    const { due } = await dueForDeletion();
+    fundingDecision = DRAIN;
+    await enforceComputeVmFunding();
+    expect(await getComputeVmById(due.id)).toMatchObject({
+      desired_state: "stopped",
+      deleted_at: null,
+    });
+    expect(await queuedWork(due.id)).not.toContain("delete");
+  });
+
+  postgresIt(
+    "is deferred when it runs, even if decided before the stop was owed",
+    async () => {
+      const { due } = await dueForDeletion();
+      await getPool().query(
+        `UPDATE compute_vms SET desired_state='deleted', state='deleting',
+           metadata=jsonb_set(metadata,'{billing,enforcement,state}','"deprovision_pending"')
+         WHERE id=$1`,
+        [due.id],
+      );
+      await expect(work(due, "delete")).rejects.toBeInstanceOf(
+        RetryableComputeWorkError,
+      );
+      expect((await getComputeVmById(due.id))!.deleted_at).toBeNull();
+      expect(
+        jest.mocked(closeDedicatedHostPurchaseSessionForAccount),
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  postgresIt("(control) proceeds when no stop is owed", async () => {
+    const { due, other } = await dueForDeletion();
+    await getPool().query(
+      "UPDATE compute_vms SET metadata=metadata - 'pending_stop_settlement' WHERE id=$1",
+      [other.id],
+    );
+    fundingDecision = DRAIN;
+    await enforceComputeVmFunding();
+    expect((await getComputeVmById(due.id))!.desired_state).toBe("deleted");
+    expect(await queuedWork(due.id)).toContain("delete");
+  });
+});

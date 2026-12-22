@@ -50,6 +50,7 @@ import {
   updateComputeInstance,
   updateComputeVmProviderObservation,
   updateComputeVmIf,
+  listComputeVmsWithUnresolvedStopCharges,
   updateComputeVmEgressMetadata,
   updateComputeVm,
 } from "./db";
@@ -999,6 +1000,26 @@ async function transitionVolumeFunding(
 // settlements (the per-VM billing lock) and decided from the row as it is
 // now: a funding change since the pass listed the VM may have opened a
 // customer purchase, which a stale sweep would close. Busy: next pass.
+// A billing-triggered deletion waits while the owner has a stop not yet
+// billed as stopped, on this VM or another: its running charge stays open
+// meanwhile, so the account's balance (and the decision) is uncertain.
+// Alerted; the VM stays stopped. Returns true when deferred.
+async function deferBillingDeletion(vm: ComputeVmRow): Promise<boolean> {
+  const unresolved = await listComputeVmsWithUnresolvedStopCharges(
+    vm.owner_account_id,
+  );
+  if (!unresolved.length) return false;
+  logger.warn("billing-triggered deletion deferred: unresolved stop charges", {
+    vm: vm.id.slice(0, 8),
+    unresolved: unresolved.map((id) => id.slice(0, 8)),
+  });
+  await sendStopSettlementAlert(
+    `Managed compute VM billing deletion deferred: ${vm.id}`,
+    `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}) is due for deletion because of its account's funding, but the account has stops not yet billed as stopped (VMs ${unresolved.map((id) => id.slice(0, 8)).join(", ")}), so its balance is uncertain. The deletion waits; review the account.`,
+  );
+  return true;
+}
+
 async function recordSiteFundedSweep(vmId: string) {
   try {
     await withVmBillingLock(vmId, async () => {
@@ -1135,7 +1156,8 @@ export async function enforceComputeVmFunding() {
       ).toISOString();
     if (
       vm.state === "stopped" &&
-      new Date(deprovisionAfter).getTime() <= now.getTime()
+      new Date(deprovisionAfter).getTime() <= now.getTime() &&
+      !(await deferBillingDeletion(vm))
     ) {
       await updateVmPatchingBilling(
         vm.id,
@@ -3749,6 +3771,17 @@ async function stopCurrentVm(
 }
 
 async function remove(vm: ComputeVmRow) {
+  // a billing-triggered deletion revalidates when it runs, not only when it
+  // was queued (an owner's own delete never sets deprovision_pending)
+  if (
+    vm.metadata?.billing?.enforcement?.state === "deprovision_pending" &&
+    (await deferBillingDeletion(vm))
+  ) {
+    throw new RetryableComputeWorkError(
+      "deletion for billing deferred: the account has stops not yet billed as stopped",
+      new Date(Date.now() + 15 * 60_000),
+    );
+  }
   await updateComputeVm(vm.id, {
     state: "deleting",
     desired_state: "deleted",
