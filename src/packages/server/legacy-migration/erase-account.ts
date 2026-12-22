@@ -43,9 +43,14 @@ attributed to no live account. Its key is derived from the site master key
 retiring and then dropping the master key it was computed with ends the
 quarantine of that address. Without a master key an erasure is refused (fail
 closed), as is an import. When a record's address can no longer be compared
-(an erased account without a key), the record is a conflict. An import that
-skips a record of an erased account which also names a live account reports
-it for review.
+(an erased account without a key), the record is a conflict. An import skips a record that matches an erased address unless it is
+positively attributed to a live account (a live account's id in its metadata,
+or a live account's customer id); unknown or missing attribution is
+quarantined. Every quarantined record, and every skipped record that also
+names a live account, is reported for review. Gap: once the address is
+erased, a repeat erasure cannot find a record that names only that address
+under a new id (it no longer knows the address); the importers' quarantine is
+what keeps such records out, and it fails closed without the key.
 
 Concurrency. Every writer of legacy rows tied to an account (both importers'
 account, project and raw-record upserts, email links including the bulk
@@ -83,7 +88,7 @@ import { createHmac } from "node:crypto";
 import { secrets } from "@cocalc/backend/data";
 import {
   deriveSiteMasterKeyring,
-  getSiteMasterKeyring,
+  readExistingSiteMasterKeyring,
 } from "@cocalc/util/master-key-lifecycle";
 import getLogger from "@cocalc/backend/logger";
 import { getTransactionClient, type PoolClient } from "@cocalc/database/pool";
@@ -194,6 +199,35 @@ export function withoutErasedLegacyUsersSql(legacyUsers: string): string {
   ), '{}'::text[]))`;
 }
 
+// SQL true when an erased account's (alias) email key matches the record's
+// email keys and the record is not positively attributed to a live account
+// (by a live account's id in its metadata, or a live account's customer id):
+// such a record is quarantined. Unknown or missing attribution is
+// quarantined too (and reported for review).
+function emailKeyMatchSql({
+  payload,
+  emailKeys,
+  erased,
+}: {
+  payload: string;
+  emailKeys: string;
+  erased: string;
+}): string {
+  return `${erased}.metadata->'${ERASED_METADATA_KEY}'->>'email_key' = ANY(${emailKeys})
+    AND NOT ${liveAttributionSql(payload)}`;
+}
+
+// SQL true when the record names a live (not erased) legacy account by id
+// in its Stripe metadata or by Stripe customer id.
+function liveAttributionSql(payload: string): string {
+  return `EXISTS (
+    SELECT 1 FROM legacy_migration_accounts live
+     WHERE NOT ${isErasedLegacyAccountSql("live")}
+       AND (live.legacy_account_id = ${payload}->>'account_id_metadata'
+            OR live.stripe_customer_id = ${payload}->>'stripe_customer_id')
+  )`;
+}
+
 // SQL true unless the raw dump record (source, legacy_id and payload SQL
 // expressions) belongs to an erased account: it was deleted by an erasure,
 // or it names an erased account. Every importer uses it, so re-importing
@@ -225,21 +259,14 @@ export function notErasedRawRecordSql({
          ${
            emailKeys == null
              ? ""
-             : `OR (erased.metadata->'${ERASED_METADATA_KEY}'->>'email_key' = ANY(${emailKeys})
-             -- only a record attributed to no live account: one with another
-             -- account's metadata or customer id is that account's
-             AND COALESCE(${payload}->>'account_id_metadata', '') = ''
-             AND NOT EXISTS (
-               SELECT 1 FROM legacy_migration_accounts live
-                WHERE live.stripe_customer_id = ${payload}->>'stripe_customer_id'
-                  AND NOT ${isErasedLegacyAccountSql("live")}))`
+             : `OR (${emailKeyMatchSql({ payload, emailKeys, erased: "erased" })})`
          }
        )
   )`;
 }
 
-// Records an import skips (they name an erased account) that are also
-// attributed to a live account: they need review, not silent loss. input is
+// Records an import skips that need review, not silent loss: those that
+// also name a live account, and those quarantined by an erased address only. input is
 // the importer's JSON array of {source, legacy_id, payload, email_keys}.
 export async function legacyErasureImportConflicts(
   client: PoolClient,
@@ -258,7 +285,15 @@ export async function legacyErasureImportConflicts(
         payload: "input.payload",
         emailKeys: "input.email_keys",
       })}
-        AND EXISTS (
+        AND (EXISTS (
+          SELECT 1 FROM legacy_migration_accounts erased
+           WHERE ${isErasedLegacyAccountSql("erased")}
+             AND ${emailKeyMatchSql({
+               payload: "input.payload",
+               emailKeys: "input.email_keys",
+               erased: "erased",
+             })})
+        OR EXISTS (
           SELECT 1 FROM legacy_migration_accounts live
            WHERE NOT ${isErasedLegacyAccountSql("live")}
              AND (live.legacy_account_id IN (
@@ -267,14 +302,14 @@ export async function legacyErasureImportConflicts(
                     input.payload#>>'{info,purchased,account_id}')
                   OR live.stripe_customer_id = input.payload->>'stripe_customer_id'
                   OR COALESCE(input.payload->'managers', '[]'::jsonb)
-                       ? live.legacy_account_id))
+                       ? live.legacy_account_id)))
       ORDER BY 1`,
     [JSON.stringify(input)],
   );
   const ids = rows.map(({ id }) => id);
   if (ids.length > 0) {
     logger.warn(
-      "import skipped records of an erased account that also name a live account; review them",
+      "import skipped records of an erased account that need review (they also name a live account, or match only the erased address)",
       { ids },
     );
   }
@@ -374,7 +409,9 @@ const rawCandidatesSql = () => `
 // Gmail/Googlemail addresses without dots or a +suffix.
 export function canonicalEmail(value: unknown): string | null {
   const email = `${value ?? ""}`.trim().toLowerCase();
-  // exactly one @, as canonicalEmailSql requires
+  // printable ASCII with exactly one @, as canonicalEmailSql requires (so
+  // case folding cannot differ between JavaScript and the database)
+  if (!/^[!-~]+$/.test(email)) return null;
   const parts = email.split("@");
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
   const [local, domain] = parts;
@@ -395,8 +432,11 @@ async function emailHmacKeys(): Promise<{ id: string; key: Buffer }[]> {
     if (emailKeysForTesting.length === 0) throw Error("no site master key");
     return emailKeysForTesting.map((key, i) => ({ id: `test-${i}`, key }));
   }
+  // never creates a master key: a fresh one would match no earlier hash
   const keyring = deriveSiteMasterKeyring(
-    await getSiteMasterKeyring({ secretsDir: secrets }),
+    await readExistingSiteMasterKeyring({
+      secretsDir: secretsDirForTesting ?? secrets,
+    }),
     "legacy-erasure-email:v1",
   );
   const ordered = [
@@ -411,6 +451,11 @@ export function setLegacyErasureEmailKeysForTesting(keys?: Buffer[]): void {
   emailKeysForTesting = keys;
 }
 
+let secretsDirForTesting: string | undefined;
+export function setLegacyErasureSecretsDirForTesting(dir?: string): void {
+  secretsDirForTesting = dir;
+}
+
 function emailHmac(key: Buffer, canonical: string): string {
   return createHmac("sha256", key)
     .update(`legacy-erasure-email:${canonical}`)
@@ -422,9 +467,21 @@ function emailHmac(key: Buffer, canonical: string): string {
 export async function legacyErasureEmailKeys(
   email: unknown,
 ): Promise<string[]> {
-  const canonical = canonicalEmail(email);
-  if (canonical == null) return [];
-  return (await emailHmacKeys()).map(({ key }) => emailHmac(key, canonical));
+  return await createLegacyErasureEmailKeyer()(email);
+}
+
+// For a batch: reads the keyring at most once, and only if some address
+// needs keys (a batch without email addresses needs no master key).
+export function createLegacyErasureEmailKeyer(): (
+  email: unknown,
+) => Promise<string[]> {
+  let keys: Promise<{ id: string; key: Buffer }[]> | undefined;
+  return async (email) => {
+    const canonical = canonicalEmail(email);
+    if (canonical == null) return [];
+    keys ??= emailHmacKeys();
+    return (await keys).map(({ key }) => emailHmac(key, canonical));
+  };
 }
 
 // The key kept in an erased account's tombstone (active master key).
@@ -443,10 +500,17 @@ async function erasedEmailKey(
 
 // The same in SQL, for an email SQL expression.
 export function canonicalEmailSql(email: string): string {
-  return `(CASE WHEN ${email} IS NULL OR ${email} !~ '^[^@]+@[^@]+$' THEN NULL
-    WHEN split_part(lower(${email}), '@', 2) IN ('gmail.com', 'googlemail.com')
-    THEN replace(split_part(split_part(lower(${email}), '@', 1), '+', 1), '.', '') || '@gmail.com'
-    ELSE lower(${email}) END)`;
+  // trimmed like canonicalEmail; printable ASCII only, so lower() cannot
+  // depend on the database collation
+  // the ASCII whitespace JavaScript's trim() removes
+  const trimmed = `btrim(${email}, E' \\t\\n\\r\\f\\x0B')`;
+  const e = `lower(${trimmed})`;
+  return `(CASE WHEN ${email} IS NULL
+      OR ${trimmed} !~ '^[!-~]+$'
+      OR ${trimmed} !~ '^[^@]+@[^@]+$' THEN NULL
+    WHEN split_part(${e}, '@', 2) IN ('gmail.com', 'googlemail.com')
+    THEN replace(split_part(split_part(${e}, '@', 1), '+', 1), '.', '') || '@gmail.com'
+    ELSE ${e} END)`;
 }
 
 interface Owner {
@@ -648,6 +712,7 @@ export async function adminEraseLegacyAccount({
     // once erased, with the address's keyed hash.
     const recordEmailKeys = new Map<RawRecord, string[]>();
     if (account.email_address == null && previous?.email_key != null) {
+      const legacyErasureEmailKeys = createLegacyErasureEmailKeyer();
       for (const record of candidates) {
         if (typeof record.payload?.customer_email === "string") {
           recordEmailKeys.set(

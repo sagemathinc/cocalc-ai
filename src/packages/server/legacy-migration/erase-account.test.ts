@@ -7,6 +7,9 @@ import getPool, { getTransactionClient } from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
 import { randomBytes } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   adminEraseLegacyAccount,
   canonicalEmail,
@@ -14,6 +17,7 @@ import {
   legacyErasureEmailKeys,
   legacyErasureImportConflicts,
   setLegacyErasureEmailKeysForTesting,
+  setLegacyErasureSecretsDirForTesting,
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   LEGACY_MIGRATION_WRITER_LOCK,
@@ -651,6 +655,53 @@ describe("adminEraseLegacyAccount", () => {
     expect(
       await guard({ customer_email: variant, account_id_metadata: "live" }),
     ).toBe(true);
+    // unknown attribution is quarantined, not imported
+    expect(
+      await guard({
+        customer_email: variant,
+        account_id_metadata: "unknown-account",
+      }),
+    ).toBe(false);
+    expect(
+      await guard({
+        customer_email: variant,
+        stripe_customer_id: "cus_unknown",
+      }),
+    ).toBe(false);
+    // and reported for review, as is a plain email-only match
+    const client = await getTransactionClient();
+    try {
+      const reported = await legacyErasureImportConflicts(client, [
+        {
+          source: "stripe_subscriptions",
+          legacy_id: "q-unknown",
+          payload: {
+            customer_email: variant,
+            account_id_metadata: "unknown-account",
+          },
+          email_keys: await legacyErasureEmailKeys(variant),
+        },
+        {
+          source: "stripe_subscriptions",
+          legacy_id: "q-plain",
+          payload: { customer_email: variant },
+          email_keys: await legacyErasureEmailKeys(variant),
+        },
+        {
+          source: "stripe_subscriptions",
+          legacy_id: "q-live",
+          payload: { customer_email: variant, account_id_metadata: "live" },
+          email_keys: await legacyErasureEmailKeys(variant),
+        },
+      ]);
+      expect(reported).toEqual([
+        "stripe_subscriptions:q-plain",
+        "stripe_subscriptions:q-unknown",
+      ]);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
     // a rotated master key still quarantines while the old key is kept
     setLegacyErasureEmailKeysForTesting([KEY_2, KEY_1]);
     try {
@@ -827,5 +878,56 @@ describe("adminEraseLegacyAccount", () => {
         client.release();
       }
     });
+  });
+
+  it("fails closed on the real key path, and never creates a master key", async () => {
+    await legacyAccount("a1");
+    const dir = await mkdtemp(join(tmpdir(), "legacy-erasure-secrets-"));
+    setLegacyErasureEmailKeysForTesting(undefined);
+    setLegacyErasureSecretsDirForTesting(dir);
+    try {
+      await expect(erase("a1", { commit: true })).rejects.toThrow(
+        /no site master key at/,
+      );
+      // what an import does for a record with a customer email
+      await expect(
+        legacyErasureEmailKeys("someone@example.com"),
+      ).rejects.toThrow(/no site master key at/);
+      // a record without an address needs no key
+      expect(await legacyErasureEmailKeys(undefined)).toEqual([]);
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      setLegacyErasureSecretsDirForTesting(undefined);
+      setLegacyErasureEmailKeysForTesting([KEY_1]);
+      await rm(dir, { recursive: true, force: true });
+    }
+    expect((await accountRow("a1")).email_address).toBe("a1@example.com");
+  });
+
+  it("trims and restricts addresses alike in JavaScript and SQL", async () => {
+    for (const email of [
+      "  A1@Example.com ",
+      " Legacy.Erase.Fixture.G1+x@GoogleMail.com\t",
+      "\u00fc@example.com",
+      "a b@example.com",
+    ]) {
+      const { rows } = await getPool().query(
+        `SELECT ${canonicalEmailSql("$1::text")} AS c`,
+        [email],
+      );
+      expect(rows[0].c).toBe(canonicalEmail(email));
+    }
+    expect(canonicalEmail("\u00fc@example.com")).toBeNull();
+  });
+
+  it("finds an email-only record despite surrounding whitespace, and refuses", async () => {
+    await legacyAccount("a1");
+    await raw("stripe_subscriptions", "ss-ws", {
+      subscription_id: "ss-ws",
+      customer_email: "  A1@example.com ",
+    });
+    const result = await erase("a1", { commit: true });
+    expect(result.status).toBe("refused");
+    expect(result.refusals.join(" ")).toMatch(/stripe_subscriptions:ss-ws/);
   });
 });

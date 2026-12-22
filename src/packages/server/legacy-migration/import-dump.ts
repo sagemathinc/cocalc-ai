@@ -23,7 +23,7 @@ import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/le
 import {
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
-  legacyErasureEmailKeys,
+  createLegacyErasureEmailKeyer,
   legacyErasureImportConflicts,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
@@ -904,17 +904,18 @@ async function upsertRawRecords(
     );
   if (payload.length === 0) return;
   // keyed email addresses, checked against erased accounts (never stored)
+  const emailKeys = createLegacyErasureEmailKeyer();
   const input = await Promise.all(
     payload.map(async (row) => ({
       ...row,
-      email_keys: await legacyErasureEmailKeys(row.payload?.customer_email),
+      email_keys: await emailKeys(row.payload?.customer_email),
     })),
   );
   await withLegacyMigrationWriterLock(async (client) => {
     const conflicts = await legacyErasureImportConflicts(client, input);
     if (conflicts.length > 0) {
       console.warn(
-        `skipped ${conflicts.length} records of an erased legacy account that also name a live account; review: ${conflicts.join(", ")}`,
+        `skipped ${conflicts.length} records of an erased legacy account that need review (they also name a live account, or match only the erased address): ${conflicts.join(", ")}`,
       );
     }
     await client.query(

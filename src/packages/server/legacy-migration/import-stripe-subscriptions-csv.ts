@@ -7,7 +7,7 @@ import { readFile } from "fs/promises";
 
 import getPool from "@cocalc/database/pool";
 import {
-  legacyErasureEmailKeys,
+  createLegacyErasureEmailKeyer,
   legacyErasureImportConflicts,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
@@ -189,19 +189,20 @@ async function ensureRawRecordsSchema(): Promise<void> {
 async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
   await ensureRawRecordsSchema();
   // keyed email addresses, checked against erased accounts (never stored)
+  const emailKeys = createLegacyErasureEmailKeyer();
   const input = await Promise.all(
     rows.map(async (row) => ({
       source: SOURCE,
       legacy_id: row.subscription_id,
       payload: row,
-      email_keys: await legacyErasureEmailKeys(row.customer_email),
+      email_keys: await emailKeys(row.customer_email),
     })),
   );
   await withLegacyMigrationWriterLock(async (client) => {
     const conflicts = await legacyErasureImportConflicts(client, input);
     if (conflicts.length > 0) {
       console.warn(
-        `skipped ${conflicts.length} records of an erased legacy account that also name a live account; review: ${conflicts.join(", ")}`,
+        `skipped ${conflicts.length} records of an erased legacy account that need review (they also name a live account, or match only the erased address): ${conflicts.join(", ")}`,
       );
     }
     await client.query(

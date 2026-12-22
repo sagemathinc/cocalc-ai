@@ -606,6 +606,29 @@ export async function getSiteMasterKeyring(
   ];
 }
 
+/**
+ * Like getSiteMasterKeyring, but never creates a site master key: it throws
+ * when the active key is missing. For callers that must fail closed rather
+ * than proceed with a fresh key (one that matches no keyed hash made
+ * before, e.g. from an operator shell on another host).
+ */
+export async function readExistingSiteMasterKeyring(
+  opts: SiteMasterKeyPathOptions & { keyringPath?: string } = {},
+): Promise<SiteMasterKeyEntry[]> {
+  const file = resolveSiteMasterKeyFile(opts);
+  const active = await readOptionalMasterKeyFile(file.path);
+  if (active == null) {
+    throw new Error(`no site master key at ${file.path}`);
+  }
+  const activeId = siteMasterKeyId(active);
+  return [
+    { id: activeId, key: active, role: "active" },
+    ...(await readSiteMasterKeyring(opts)).filter(
+      (entry) => entry.id !== activeId,
+    ),
+  ];
+}
+
 async function syncDirectory(path: string): Promise<void> {
   const handle = await open(path, "r");
   try {
