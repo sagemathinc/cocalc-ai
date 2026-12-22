@@ -2637,6 +2637,7 @@ const {
   projectChatArtifactData,
   projectChatTurnMetaData,
   projectChatThreadStatusData,
+  projectChatThreadSetModelData,
   projectChatActivityData,
 } = createProjectChatOps<CommandContext, ProjectRow>({
   resolveProjectConatClient,
@@ -3265,6 +3266,7 @@ const projectCommandDeps = {
   projectChatArtifactData,
   projectChatTurnMetaData,
   projectChatThreadStatusData,
+  projectChatThreadSetModelData,
   projectChatActivityData,
   projectJupyterCellsData,
   projectJupyterKernelData,
