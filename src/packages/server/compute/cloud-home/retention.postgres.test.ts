@@ -50,6 +50,16 @@ jest.mock("@cocalc/backend/logger", () => ({
     error: (message: string) => mockErrors.push(message),
   }),
 }));
+const mockAlerts: { subject: string; body: string }[] = [];
+const mockCleared: string[] = [];
+jest.mock("@cocalc/server/hosts/condition-alert", () => ({
+  conditionAlert: async ({ subject, body }) => {
+    mockAlerts.push({ subject, body });
+  },
+  conditionCleared: async (subject: string) => {
+    mockCleared.push(subject);
+  },
+}));
 jest.mock("./config", () => ({
   getCloudHomeConfig: async () => ({
     r2: { account_id: "acct", api_token: "t", parent_access_key_id: "p" },
@@ -96,6 +106,16 @@ echo "sb-cloud: a message with a path vols/x and token=SECRET-ON-STDERR" >&2
 case "$(cat "$d/mode")" in
   ok) printf '{"applied": true, "plan": [], "repository_bytes": 123456789}\\n'; exit 0 ;;
   stale) printf '{"error": "stale"}\\n'; exit 3 ;;
+  relist) printf '{"error": "relist-inconclusive"}\\n'; exit 3 ;;
+  unreadable) printf '{"error": "snapshots-unreadable"}\\n'; exit 3 ;;
+  rescue) printf '{"error": "rescue-unverified"}\\n'; exit 3 ;;
+  unknown3) printf '{"error": "something-new"}\\n'; exit 3 ;;
+  silent3) exit 3 ;;
+  head5) printf '{"error": "head"}\\n'; exit 5 ;;
+  reclaim) printf '{"error": "reclaim-inconclusive"}\\n'; exit 3 ;;
+  panic) echo "thread 'main' panicked" >&2; exit 101 ;;
+  sigkill) kill -9 $$ ;;
+  bigplan) head -c 17000000 /dev/zero | tr '\\0' ' '; printf '{"plan": [], "error": "rescue-unverified"}\\n'; exit 3 ;;
   lease) printf '{"error": "lease-held"}\\n'; exit 1 ;;
   orphaned) printf '{"error": "history-orphaned"}\\n'; exit 1 ;;
   raw) printf '{"error": "s3 said: token=SECRET-IN-ERROR"}\\n'; exit 1 ;;
@@ -174,7 +194,8 @@ describePostgres(
         stored_bytes_at timestamp, retention_next_at timestamp,
         retention_running_until timestamp, retention_run_id uuid,
         retention_last_at timestamp, retention_error text,
-        retention_blocked varchar(32));
+        retention_blocked varchar(32), retention_failures integer,
+        retention_failing_since timestamp);
       CREATE UNIQUE INDEX ON compute_cloud_volumes (vm_id, role);
       CREATE TABLE compute_resource_events(id uuid PRIMARY KEY,
         resource_kind text, resource_id uuid, owner_account_id uuid,
@@ -198,6 +219,8 @@ describePostgres(
       mode("ok");
       mints = [];
       mockErrors.length = 0;
+      mockAlerts.length = 0;
+      mockCleared.length = 0;
       mockSettings.managed_vm_home_retention_enabled = true;
       resetRetentionSupportCache();
       // (the fake sb-cloud runs unsandboxed, as in development)
@@ -252,6 +275,19 @@ describePostgres(
           id,
         ])
       ).rows[0];
+    /** milliseconds from the database's NOW() to a timestamp column of the
+     * volume: computed in the database, so the test doesn't depend on the
+     * time zones of Node and the server */
+    const msFromNow = async (id: string, column: string) =>
+      Number(
+        (
+          await pool.query(
+            `SELECT EXTRACT(EPOCH FROM ${column} - NOW()) * 1000 AS ms
+               FROM compute_cloud_volumes WHERE id=$1`,
+            [id],
+          )
+        ).rows[0].ms,
+      );
     const events = async (id: string) =>
       (
         await pool.query(
@@ -313,9 +349,9 @@ describePostgres(
       // live and ours: extended
       await set("NOW() + interval '1 minute'", mine);
       expect(await renewRetentionHold(v.id, mine)).toBe(true);
-      expect(
-        (await row(v.id)).retention_running_until.valueOf(),
-      ).toBeGreaterThan(Date.now() + 5 * 60_000);
+      expect(await msFromNow(v.id, "retention_running_until")).toBeGreaterThan(
+        5 * 60_000,
+      );
       // expired: never extended (a save may have been admitted meanwhile)
       await set("NOW() - interval '1 second'", mine);
       expect(await renewRetentionHold(v.id, mine)).toBe(false);
@@ -418,13 +454,13 @@ describePostgres(
       let held: any;
       d.mint = (async (opts: any) => {
         await setVm(v.vm_id!, "stopped", "running");
-        held = (await row(v.id)).retention_running_until;
+        held = await msFromNow(v.id, "retention_running_until");
         return await (mint as any)(opts);
       }) as any;
       expect(await runCloudVolumeRetention(d)).toEqual({ outcomes: [] });
-      expect(held.valueOf()).toBeGreaterThan(Date.now());
+      expect(held).toBeGreaterThan(0);
       // (a short hold, renewed while the run lasts: not the claim's hours)
-      expect(held.valueOf()).toBeLessThanOrEqual(Date.now() + 10 * 60_000);
+      expect(held).toBeLessThanOrEqual(10 * 60_000);
       // released after the run
       expect((await row(v.id)).retention_running_until).toBeNull();
       expect(mints.length).toBe(1);
@@ -523,7 +559,7 @@ describePostgres(
       expect(r.retention_last_at).toBeInstanceOf(Date);
       expect(r.retention_error).toBeNull();
       // next run: a day later, so nothing is due now
-      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+      expect(await msFromNow(v.id, "retention_next_at")).toBeGreaterThan(
         23 * 3600_000,
       );
       expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
@@ -660,27 +696,260 @@ describePostgres(
       expect((await row(c.id)).retention_error).toBeNull();
     });
 
-    test("exit 3 (HEAD moved) and lease-held are retried within the hour", async () => {
-      for (const m of ["stale", "lease"]) {
+    test("exit 3 retry classes, an unknown or missing one, and lease-held are retried within the hour", async () => {
+      for (const [m, reason] of [
+        ["stale", "stale"],
+        ["relist", "relist-inconclusive"],
+        ["unknown3", "unclassified"],
+        ["silent3", "unclassified"],
+        ["lease", "lease-held"],
+      ]) {
         const v = await readyVolume();
         mode(m);
         const result = await runCloudVolumeRetention(deps());
         expect(result).toEqual({
-          outcomes: [
-            {
-              id: v.id,
-              kind: "retry",
-              reason: m === "stale" ? "head-moved" : "lease-held",
-            },
-          ],
+          outcomes: [{ id: v.id, kind: "retry", reason }],
         });
+        // (one failed run: counted, no alert yet)
+        expect(mockAlerts).toEqual([]);
         const r = await row(v.id);
-        const wait = r.retention_next_at.valueOf() - Date.now();
+        const wait = await msFromNow(v.id, "retention_next_at");
         expect(wait).toBeGreaterThan(50 * 60_000);
         expect(wait).toBeLessThanOrEqual(60 * 60_000 + 5_000);
         expect(r.retention_blocked).toBeNull();
         expect(r.stored_bytes).toBeNull();
         expect(r.retention_error).toMatch(/retried within the hour/);
+        expect(r.retention_failures).toBe(1);
+        expect(r.retention_failing_since).not.toBeNull();
+        await pool.query("DELETE FROM compute_cloud_volumes");
+      }
+    });
+
+    const due = async (id: string) =>
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_next_at=NULL WHERE id=$1",
+        [id],
+      );
+
+    test("a failure that repeats alerts on the 3rd run in a row, whatever its class; a successful run resets the count and clears the alert", async () => {
+      const v = await readyVolume();
+      const subject = `Cloud /home retention needs attention: volume ${v.id}`;
+      for (const [i, m] of ["stale", "lease", "relist"].entries()) {
+        mode(m);
+        await due(v.id);
+        await runCloudVolumeRetention(deps());
+        expect((await row(v.id)).retention_failures).toBe(i + 1);
+        expect(mockAlerts.length).toBe(i < 2 ? 0 : 1);
+      }
+      expect(mockAlerts[0].subject).toBe(subject);
+      expect(mockAlerts[0].body).toMatch(/keeps failing/);
+      expect(mockAlerts[0].body).toContain(v.id);
+      // (the 4th: the same alert, the class not in it, so the dedupe holds)
+      mode("stale");
+      await due(v.id);
+      await runCloudVolumeRetention(deps());
+      expect(mockAlerts.length).toBe(2);
+      expect(mockAlerts[1]).toEqual(mockAlerts[0]);
+
+      mode("ok");
+      await due(v.id);
+      await runCloudVolumeRetention(deps());
+      let r = await row(v.id);
+      expect(r.retention_failures).toBe(0);
+      expect(r.retention_failing_since).toBeNull();
+      expect(mockCleared).toContain(subject);
+
+      // counted again from zero: two more failures don't alert
+      mockAlerts.length = 0;
+      for (const m of ["stale", "stale"]) {
+        mode(m);
+        await due(v.id);
+        await runCloudVolumeRetention(deps());
+      }
+      r = await row(v.id);
+      expect(r.retention_failures).toBe(2);
+      expect(mockAlerts).toEqual([]);
+    });
+
+    test("reclaim-inconclusive is retried once: its 2nd failed run in a row alerts", async () => {
+      const v = await readyVolume();
+      mode("reclaim");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [{ id: v.id, kind: "retry", reason: "reclaim-inconclusive" }],
+      });
+      expect(mockAlerts).toEqual([]);
+      await due(v.id);
+      await runCloudVolumeRetention(deps());
+      expect((await row(v.id)).retention_failures).toBe(2);
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toMatch(/keeps failing/);
+      // (two runs of another retry class don't)
+      const w = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_next_at=now() + interval '1 day' WHERE id=$1",
+        [v.id],
+      );
+      mockAlerts.length = 0;
+      mode("stale");
+      await runCloudVolumeRetention(deps());
+      await due(w.id);
+      await runCloudVolumeRetention(deps());
+      expect((await row(w.id)).retention_failures).toBe(2);
+      expect(mockAlerts).toEqual([]);
+    });
+
+    test("a run killed (-1) or a panic (101) alerts at once; one provably never started only on repeat", async () => {
+      const v = await readyVolume();
+      mode("panic");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [
+          {
+            id: v.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: 101,
+            alert: true,
+          },
+        ],
+      });
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain("class: failed");
+      expect((await row(v.id)).retention_failures).toBe(1);
+      await pool.query("DELETE FROM compute_cloud_volumes");
+
+      // killed by a signal, through the real runner: -1
+      const w = await readyVolume();
+      mockAlerts.length = 0;
+      mode("sigkill");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [
+          {
+            id: w.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: -1,
+            alert: true,
+          },
+        ],
+      });
+      expect(mockAlerts.length).toBe(1);
+      await pool.query("DELETE FROM compute_cloud_volumes");
+
+      // couldn't start (the hub's own failure before the run, e.g. the
+      // mint): -1, no alert until it repeats
+      const x = await readyVolume();
+      mockAlerts.length = 0;
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          mint: (async () => {
+            throw new Error("mint failed");
+          }) as any,
+        }),
+      ).toEqual({
+        outcomes: [
+          {
+            id: x.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: -1,
+          },
+        ],
+      });
+      expect(mockAlerts).toEqual([]);
+      expect((await row(x.id)).retention_failures).toBe(1);
+      await pool.query("DELETE FROM compute_cloud_volumes");
+
+      // the runner says the process never started: the same
+      const y = await readyVolume();
+      expect(
+        await runCloudVolumeRetention({
+          ...deps(),
+          runner: withPolicy(async () => ({
+            exit_code: -1,
+            stdout: "",
+            not_started: true,
+          })),
+        }),
+      ).toEqual({
+        outcomes: [
+          { id: y.id, kind: "error", error_class: "failed", exit_code: -1 },
+        ],
+      });
+      expect(mockAlerts).toEqual([]);
+    });
+
+    test("exit 3 whose summary is past the bound (a big plan before the class) alerts at once, through the real runner", async () => {
+      const v = await readyVolume();
+      mode("bigplan");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [
+          {
+            id: v.id,
+            kind: "error",
+            error_class: "output-overflow",
+            exit_code: 3,
+            alert: true,
+          },
+        ],
+      });
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain("class: output-overflow");
+      // (an ok next doesn't hide it: the alert was already sent)
+    });
+
+    test("failures that last 24 hours alert, even fewer than 3 runs", async () => {
+      const v = await readyVolume();
+      mode("stale");
+      await runCloudVolumeRetention(deps());
+      expect(mockAlerts).toEqual([]);
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET retention_next_at=NULL,
+                retention_failing_since=NOW() - interval '25 hours'
+          WHERE id=$1`,
+        [v.id],
+      );
+      await runCloudVolumeRetention(deps());
+      expect((await row(v.id)).retention_failures).toBe(2);
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toMatch(/keeps failing/);
+      // (23 hours isn't enough)
+      const w = await readyVolume();
+      await pool.query(
+        `UPDATE compute_cloud_volumes
+            SET retention_failures=1,
+                retention_failing_since=NOW() - interval '23 hours'
+          WHERE id=$1`,
+        [w.id],
+      );
+      mockAlerts.length = 0;
+      await runCloudVolumeRetention(deps());
+      expect((await row(w.id)).retention_failures).toBe(2);
+      expect(mockAlerts).toEqual([]);
+    });
+
+    test("snapshots-unreadable, rescue-unverified (exit 3) and a HEAD problem (exit 5) alert at once", async () => {
+      for (const [m, error_class, exit_code] of [
+        ["unreadable", "snapshots-unreadable", 3],
+        ["rescue", "rescue-unverified", 3],
+        ["head5", "head", 5],
+      ] as const) {
+        const v = await readyVolume();
+        mode(m);
+        mockAlerts.length = 0;
+        expect(await runCloudVolumeRetention(deps())).toEqual({
+          outcomes: [
+            { id: v.id, kind: "error", error_class, exit_code, alert: true },
+          ],
+        });
+        const r = await row(v.id);
+        expect(r.retention_failures).toBe(1);
+        expect(r.retention_blocked).toBeNull();
+        expect(mockAlerts.length).toBe(1);
+        expect(mockAlerts[0].subject).toContain(v.id);
+        expect(mockAlerts[0].body).toContain(`class: ${error_class}`);
+        expect(mockAlerts[0].body).not.toMatch(/SECRET|vols\//);
         await pool.query("DELETE FROM compute_cloud_volumes");
       }
     });
@@ -696,6 +965,9 @@ describePostgres(
       expect(r.retention_error).toMatch(/history-orphaned/);
       expect(r.retention_next_at).toBeNull();
       expect(mockErrors.some((m) => /history-orphaned/.test(m))).toBe(true);
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain("class: history-orphaned");
+      expect(r.retention_failures).toBe(1);
       // never --allow-orphaned-history
       expect(runLog()).not.toContain("allow-orphaned");
       // not retried, even when due
@@ -705,6 +977,24 @@ describePostgres(
       );
       mode("ok");
       expect(await runCloudVolumeRetention(deps())).toEqual({ outcomes: [] });
+      // but every sweep repeats its alert, unchanged (the condition alert's
+      // daily reminder, and a retry if a delivery failed), without running
+      // sb-cloud, even with retention turned off
+      expect(mockAlerts.length).toBe(2);
+      expect(mockAlerts[1]).toEqual(mockAlerts[0]);
+      mockSettings.managed_vm_home_retention_enabled = false;
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        skipped: "disabled",
+      });
+      expect(mockAlerts.length).toBe(3);
+      expect(mockAlerts[2]).toEqual(mockAlerts[0]);
+      // (once an operator clears the block: no more)
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET retention_blocked=NULL, retention_next_at=now() + interval '1 day' WHERE id=$1",
+        [v.id],
+      );
+      await runCloudVolumeRetention(deps());
+      expect(mockAlerts.length).toBe(3);
       const ev = await events(v.id);
       expect(
         ev.find((e) => e.action === "cloud_home_retention_failed"),
@@ -714,17 +1004,43 @@ describePostgres(
       });
     });
 
-    test("any other failure keeps only a fixed class, retried later", async () => {
+    test("a detached volume's blocked reminder repeats its first alert exactly (the VM it was detached from)", async () => {
+      const k = await readyVolume();
+      await pool.query(
+        "UPDATE compute_cloud_volumes SET vm_id=NULL, detached_from_vm_id=$2 WHERE id=$1",
+        [k.id, k.vm_id],
+      );
+      mode("orphaned");
+      expect(await runCloudVolumeRetention(deps())).toEqual({
+        outcomes: [{ id: k.id, kind: "orphaned" }],
+      });
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain(`VM: ${k.vm_id}`);
+      await runCloudVolumeRetention(deps());
+      expect(mockAlerts.length).toBe(2);
+      expect(mockAlerts[1]).toEqual(mockAlerts[0]);
+    });
+
+    test("any other failure (exit 1 'failed') keeps only a fixed class, alerts at once, retried later", async () => {
       const v = await readyVolume();
       mode("raw");
       expect(await runCloudVolumeRetention(deps())).toEqual({
         outcomes: [
-          { id: v.id, kind: "error", error_class: "failed", exit_code: 1 },
+          {
+            id: v.id,
+            kind: "error",
+            error_class: "failed",
+            exit_code: 1,
+            alert: true,
+          },
         ],
       });
+      expect(mockAlerts.length).toBe(1);
+      expect(mockAlerts[0].body).toContain("class: failed");
+      expect(JSON.stringify(mockAlerts)).not.toContain("SECRET");
       const r = await row(v.id);
       expect(r.retention_error).toBe("sb-cloud forget failed (exit 1, failed)");
-      expect(r.retention_next_at.valueOf() - Date.now()).toBeGreaterThan(
+      expect(await msFromNow(v.id, "retention_next_at")).toBeGreaterThan(
         5 * 3600_000,
       );
       expect(JSON.stringify([r, await events(v.id)])).not.toContain("SECRET");

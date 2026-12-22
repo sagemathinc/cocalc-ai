@@ -360,14 +360,20 @@ function track(child: ChildProcess) {
 }
 
 export interface HubSbCloudResult {
-  /** -1: killed (timeout) or couldn't start */
+  /** -1: killed (timeout, abort, a signal) or couldn't start */
   exit_code: number;
   stdout: string;
+  /** the process never started: nothing ran */
+  not_started?: true;
+  /** stdout went past maxStdoutBytes (and is then "") */
+  stdout_overflow?: true;
 }
 
 /** Spawn sb-cloud on the hub (wrapped, see above) with exactly `env`.
  * stderr is read and dropped; stdout is kept up to `maxStdoutBytes`
- * (beyond it: empty, as if unreadable). */
+ * (beyond it: empty, as if unreadable, and `stdout_overflow` set). A process
+ * that never started is `not_started`; one that started and was killed is
+ * exit -1 without it. */
 export function spawnHubSbCloud({
   binary,
   args,
@@ -388,6 +394,7 @@ export function spawnHubSbCloud({
     let stdout = "";
     let bytes = 0;
     let overflow = false;
+    let started = false;
     let child: ChildProcess;
     try {
       const t = wrapperTools();
@@ -409,9 +416,12 @@ export function spawnHubSbCloud({
       logger.warn("cloud /home: could not start sb-cloud on the hub", {
         err: `${(err as Error)?.message ?? err}`.slice(0, 300),
       });
-      resolve({ exit_code: -1, stdout: "" });
+      resolve({ exit_code: -1, stdout: "", not_started: true });
       return;
     }
+    child.once("spawn", () => {
+      started = true;
+    });
     track(child);
     const timer = setTimeout(() => killGroup(child), timeoutMs);
     const abort = () => killGroup(child);
@@ -430,12 +440,21 @@ export function spawnHubSbCloud({
     child.on("error", () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      resolve({ exit_code: -1, stdout: "" });
+      // (an error after the start, e.g. a failed kill: as if killed)
+      resolve(
+        started
+          ? { exit_code: -1, stdout: "" }
+          : { exit_code: -1, stdout: "", not_started: true },
+      );
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      resolve({ exit_code: code ?? -1, stdout: overflow ? "" : stdout });
+      resolve({
+        exit_code: code ?? -1,
+        stdout: overflow ? "" : stdout,
+        ...(overflow ? { stdout_overflow: true as const } : {}),
+      });
     });
   });
 }

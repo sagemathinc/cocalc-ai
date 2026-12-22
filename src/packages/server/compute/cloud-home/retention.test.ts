@@ -83,13 +83,68 @@ describe("reading a run's result", () => {
     ).toEqual({ kind: "ok", repository_bytes: 7 });
   });
 
-  test("exit 3 (HEAD moved) and a held or lost lease are retried", () => {
-    expect(
-      classifyRetentionResult({
-        exit_code: 3,
-        stdout: out({ error: "stale" }),
-      }),
-    ).toEqual({ kind: "retry", reason: "head-moved" });
+  test("exit 3: each retry class of sb-cloud is retried with its own reason", () => {
+    for (const reason of [
+      "stale",
+      "relist-inconclusive",
+      "lease-lost",
+      "reclaim-inconclusive",
+    ]) {
+      expect(
+        classifyRetentionResult({
+          exit_code: 3,
+          stdout: out({ error: reason }),
+        }),
+      ).toEqual({ kind: "retry", reason });
+    }
+  });
+
+  test("exit 3 with an unknown class or none is retried as unclassified", () => {
+    for (const stdout of [
+      out({ error: "head-moved" }),
+      out({ error: "s3 said: token=SECRET" }),
+      out({ applied: false }),
+      "",
+      "garbage",
+    ]) {
+      expect(classifyRetentionResult({ exit_code: 3, stdout })).toEqual({
+        kind: "retry",
+        reason: "unclassified",
+      });
+    }
+  });
+
+  test("exit 3 classes that need a person alert at once", () => {
+    for (const error_class of ["snapshots-unreadable", "rescue-unverified"]) {
+      expect(
+        classifyRetentionResult({
+          exit_code: 3,
+          stdout: out({ error: error_class }),
+        }),
+      ).toEqual({ kind: "error", error_class, exit_code: 3, alert: true });
+    }
+  });
+
+  test("exit 5 (a HEAD problem) alerts at once, whatever its class", () => {
+    for (const stdout of [out({ error: "head" }), out({}), ""]) {
+      expect(classifyRetentionResult({ exit_code: 5, stdout })).toEqual({
+        kind: "error",
+        error_class: "head",
+        exit_code: 5,
+        alert: true,
+      });
+    }
+  });
+
+  test("a held or lost lease (exit 1 or 2) is retried", () => {
+    for (const reason of ["lease-held", "lease-lost"]) {
+      expect(
+        classifyRetentionResult({
+          exit_code: 2,
+          stdout: out({ error: reason }),
+        }),
+      ).toEqual({ kind: "retry", reason });
+    }
     expect(
       classifyRetentionResult({
         exit_code: 1,
@@ -119,21 +174,102 @@ describe("reading a run's result", () => {
         exit_code: 1,
         stdout: out({ error: "prune-failed" }),
       }),
-    ).toEqual({ kind: "error", error_class: "prune-failed", exit_code: 1 });
+    ).toEqual({
+      kind: "error",
+      error_class: "prune-failed",
+      exit_code: 1,
+      alert: true,
+    });
     expect(
       classifyRetentionResult({
         exit_code: 1,
         stdout: out({ error: "s3://bucket/vols/x token=SECRET" }),
       }),
-    ).toEqual({ kind: "error", error_class: "failed", exit_code: 1 });
-    expect(
-      classifyRetentionResult({ exit_code: 5, stdout: out({ error: "head" }) }),
-    ).toEqual({ kind: "error", error_class: "head", exit_code: 5 });
-    expect(classifyRetentionResult({ exit_code: -1, stdout: "" })).toEqual({
+    ).toEqual({
       kind: "error",
       error_class: "failed",
-      exit_code: -1,
+      exit_code: 1,
+      alert: true,
     });
+  });
+
+  test("a run that never started alerts only on repeat", () => {
+    expect(
+      classifyRetentionResult({ exit_code: -1, stdout: "", not_started: true }),
+    ).toEqual({ kind: "error", error_class: "failed", exit_code: -1 });
+  });
+
+  test("exit 3 with a summary past its bound alerts at once (it may hide a class that needs a person)", () => {
+    expect(
+      classifyRetentionResult({
+        exit_code: 3,
+        stdout: "",
+        stdout_overflow: true,
+      }),
+    ).toEqual({
+      kind: "error",
+      error_class: "output-overflow",
+      exit_code: 3,
+      alert: true,
+    });
+    // (exit 0: ok, only without the size)
+    expect(
+      classifyRetentionResult({
+        exit_code: 0,
+        stdout: "",
+        stdout_overflow: true,
+      }),
+    ).toEqual({ kind: "ok" });
+  });
+
+  test("any other exit (a run killed, a panic, …) alerts at once", () => {
+    for (const exit_code of [-1, 101, 4, 137]) {
+      expect(classifyRetentionResult({ exit_code, stdout: "" })).toEqual({
+        kind: "error",
+        error_class: "failed",
+        exit_code,
+        alert: true,
+      });
+    }
+    // (a class it printed is kept, and alerts at once too)
+    expect(
+      classifyRetentionResult({
+        exit_code: 101,
+        stdout: out({ error: "stale" }),
+      }),
+    ).toEqual({
+      kind: "error",
+      error_class: "stale",
+      exit_code: 101,
+      alert: true,
+    });
+  });
+
+  test("exit 1 or 2 with any class but a lease alerts at once", () => {
+    for (const exit_code of [1, 2]) {
+      for (const error_class of [
+        "failed",
+        "prune-failed",
+        "delete-failed",
+        "forgotten-list",
+        "server-clock",
+        "usage",
+      ]) {
+        expect(
+          classifyRetentionResult({
+            exit_code,
+            stdout: out({ error: error_class }),
+          }),
+        ).toEqual({ kind: "error", error_class, exit_code, alert: true });
+      }
+      // (no class at all: "failed")
+      expect(classifyRetentionResult({ exit_code, stdout: "" })).toEqual({
+        kind: "error",
+        error_class: "failed",
+        exit_code,
+        alert: true,
+      });
+    }
   });
 });
 

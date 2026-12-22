@@ -226,6 +226,14 @@ Table({
       type: "string",
       desc: "Why the last retention run failed (a fixed class, never sb-cloud's text).",
     },
+    retention_failures: {
+      type: "integer",
+      desc: "Consecutive retention runs that didn't succeed (reset by a successful run); 3 or more alerts the admins.",
+    },
+    retention_failing_since: {
+      type: "timestamp",
+      desc: "When the current run of failed retention runs began (cleared by a successful run); 24 h of them alerts the admins.",
+    },
     retention_blocked: {
       type: "string",
       pg_type: "VARCHAR(32)",

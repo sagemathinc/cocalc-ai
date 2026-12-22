@@ -158,7 +158,55 @@ test("a run that times out is killed", async () => {
     timeoutMs: 300,
   });
   expect(r.exit_code).toBe(-1);
+  // (killed after it started: never "not started")
+  expect(r.not_started).toBeUndefined();
   expect(Date.now() - started).toBeLessThan(10_000);
+});
+
+test("a run that never started says so; one killed by a signal doesn't", async () => {
+  // (spawn refuses an argument with a NUL byte before anything runs)
+  expect(
+    await spawnHubSbCloud({
+      binary: "/bin/sh",
+      args: ["-c", "true\0"],
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs: 5_000,
+    }),
+  ).toEqual({ exit_code: -1, stdout: "", not_started: true });
+  expect(
+    await spawnHubSbCloud({
+      binary: "/bin/sh",
+      args: ["-c", "kill -9 $$"],
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs: 5_000,
+    }),
+  ).toEqual({ exit_code: -1, stdout: "" });
+});
+
+test("stdout past its bound: empty, and flagged, with the real exit code", async () => {
+  const r = await spawnHubSbCloud({
+    binary: "/bin/sh",
+    // (two writes: the first fits, the second goes past the bound; what was
+    //  kept before it isn't returned either)
+    args: [
+      "-c",
+      "head -c 800 /dev/zero | tr '\\0' x; sleep 0.3; head -c 800 /dev/zero | tr '\\0' x; exit 3",
+    ],
+    env: { PATH: "/usr/bin:/bin" },
+    timeoutMs: 5_000,
+    maxStdoutBytes: 1000,
+  });
+  expect(r).toEqual({ exit_code: 3, stdout: "", stdout_overflow: true });
+  // (within the bound: no flag)
+  expect(
+    await spawnHubSbCloud({
+      binary: "/bin/sh",
+      args: ["-c", "printf ok; exit 3"],
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs: 5_000,
+      maxStdoutBytes: 1000,
+    }),
+  ).toEqual({ exit_code: 3, stdout: "ok" });
 });
 
 test("an aborted run is killed", async () => {
