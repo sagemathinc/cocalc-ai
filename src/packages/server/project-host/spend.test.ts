@@ -888,6 +888,92 @@ describe("dedicated host spend accounting", () => {
     expect(rows[1].notes).toBeNull();
   });
 
+  describe("a backdated start is never billed over time already billed", () => {
+    const hour = 3600_000;
+    const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * hour);
+    const host = (
+      account_id: string,
+      host_id: string,
+      billing_state: "running" | "stopped",
+      funding_lane: "prepaid" | "credit",
+      started_at: Date,
+    ) =>
+      reconcileDedicatedHostPurchaseSessionLocal({
+        account_id,
+        host_id,
+        host_name: "VM",
+        host_bay_id: "bay-0",
+        provider: "gcp",
+        region: "us-central1",
+        billing_state,
+        machine_type: billing_state === "running" ? "e2-small" : null,
+        pricing_model: billing_state === "running" ? "on_demand" : null,
+        funding_lane,
+        hourly_cost_usd: billing_state === "running" ? "2" : "0.25",
+        pricing_snapshot: pricingSnapshot(
+          billing_state === "running" ? "2" : "0.25",
+          billing_state,
+        ),
+        started_at,
+      });
+    const ledger = async (account_id: string, host_id: string) =>
+      (
+        await getPool().query(
+          `SELECT period_start, period_end, description->>'billing_state' AS state,
+                  description->>'funding_lane' AS lane
+             FROM purchases WHERE account_id=$1 AND service=$2 AND tag=$3
+            ORDER BY id ASC`,
+          [account_id, "dedicated-host", `dedicated-host:${host_id}`],
+        )
+      ).rows;
+
+    it("after a later close: starts where that billing ended", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      const [opened, stopConfirmed, closed] = [at(3), at(2), at(1)];
+      // running on one lane until a close an hour after the stop was
+      // confirmed; the stop's boundary is applied (on the other lane) after
+      await host(account_id, host_id, "running", "prepaid", opened);
+      await closeDedicatedHostPurchaseSessionLocal({
+        account_id,
+        host_id,
+        ended_at: closed,
+      });
+      await host(account_id, host_id, "stopped", "credit", stopConfirmed);
+      const rows = await ledger(account_id, host_id);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({ state: "running", lane: "prepaid" });
+      expect(rows[0].period_end.valueOf()).toBe(closed.valueOf());
+      expect(rows[1]).toMatchObject({ state: "stopped", lane: "credit" });
+      expect(rows[1].period_start.valueOf()).toBe(closed.valueOf());
+    });
+
+    it("before an open purchase's start: ends it, and starts, there", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      const [stopConfirmed, opened] = [at(2), at(1)];
+      await host(account_id, host_id, "running", "credit", opened);
+      await host(account_id, host_id, "stopped", "credit", stopConfirmed);
+      const rows = await ledger(account_id, host_id);
+      expect(rows).toHaveLength(2);
+      expect(rows[0].period_end.valueOf()).toBe(opened.valueOf());
+      expect(rows[1].period_start.valueOf()).toBe(opened.valueOf());
+      expect(rows[1].period_end).toBeNull();
+    });
+
+    it("(control) a stop confirmed while running is billed from then", async () => {
+      const account_id = await account();
+      const host_id = uuid();
+      const [opened, stopConfirmed] = [at(3), at(2)];
+      await host(account_id, host_id, "running", "prepaid", opened);
+      await host(account_id, host_id, "stopped", "prepaid", stopConfirmed);
+      const rows = await ledger(account_id, host_id);
+      expect(rows).toHaveLength(2);
+      expect(rows[0].period_end.valueOf()).toBe(stopConfirmed.valueOf());
+      expect(rows[1].period_start.valueOf()).toBe(stopConfirmed.valueOf());
+    });
+  });
+
   it("computes postpaid unbilled exposure from credit-funded host segments", async () => {
     const account_id = await account();
     await createPurchase({

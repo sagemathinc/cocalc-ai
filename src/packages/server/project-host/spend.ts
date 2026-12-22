@@ -815,6 +815,36 @@ export async function closeDedicatedHostPurchaseSessionLocal(
   });
 }
 
+// The later of `requested` and the time this host's purchases already bill
+// through: the latest end of a closed purchase, or start of any purchase (an
+// open one bills from its start on).
+async function notBeforeBilledTime({
+  account_id,
+  host_id,
+  requested,
+  client,
+}: {
+  account_id: string;
+  host_id: string;
+  requested: Date;
+  client: PoolClient;
+}): Promise<Date> {
+  const { rows } = await client.query<{ billed_through: Date | null }>(
+    `
+      SELECT MAX(GREATEST(period_start, period_end)) AS billed_through
+      FROM purchases
+      WHERE account_id=$1
+        AND service=$2
+        AND tag=$3
+    `,
+    [account_id, "dedicated-host", purchaseTag(host_id)],
+  );
+  const billedThrough = rows[0]?.billed_through;
+  return billedThrough && new Date(billedThrough) > requested
+    ? new Date(billedThrough)
+    : requested;
+}
+
 async function reconcileDedicatedHostPurchaseSessionUnlocked({
   account_id,
   host_id,
@@ -834,7 +864,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
 }): Promise<void> {
-  const periodStart =
+  const requestedStart =
     started_at == null
       ? new Date()
       : new Date(started_at as string | number | Date);
@@ -870,10 +900,21 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     }
     return;
   }
+  // A start time is never backdated over time this host already billed: a
+  // boundary recorded earlier (e.g. when the provider confirmed a stop) and
+  // applied only after a later purchase was opened or closed (e.g. by a
+  // funding switch made while the stop's billing was being retried) starts
+  // where that billing ends, so no two purchases overlap.
+  const periodStart = await notBeforeBilledTime({
+    account_id,
+    host_id,
+    requested: requestedStart,
+    client,
+  });
   await closeDedicatedHostPurchaseSessionUnlocked({
     account_id,
     host_id,
-    ended_at: started_at ?? null,
+    ended_at: periodStart,
     client,
   });
   const description: DedicatedHostPurchase = {
