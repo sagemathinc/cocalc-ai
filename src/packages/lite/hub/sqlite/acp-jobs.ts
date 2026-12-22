@@ -1871,6 +1871,20 @@ export type RequeueRunningAcpJobResult =
   | "terminalized"
   | "unchanged";
 
+// The recovery code of a job that orphan recovery ended at the requeue cap.
+// It never ran to an end of its own, so its message may be shown as not sent
+// and offered for a resend. A resend clears it, with the requeue count.
+export const ACP_REQUEUE_CAP_RECOVERY_CODE = "requeue_cap";
+
+export function endedAtRequeueCap(
+  row: Pick<AcpJobRow, "state" | "recovery_code"> | null | undefined,
+): boolean {
+  return (
+    row?.state === "error" &&
+    row.recovery_code === ACP_REQUEUE_CAP_RECOVERY_CODE
+  );
+}
+
 // Puts a running job back in the queue, at most maxRequeues times. After
 // that the job ends in state "error" with a message that says why.
 //
@@ -1928,12 +1942,15 @@ export function requeueRunningAcpJob({
       `UPDATE ${TABLE}
         SET state = 'error',
             error = ?,
+            recovery_code = ?,
+            recovery_detail = NULL,
             updated_at = ?,
             finished_at = ?
         WHERE ${claim}`,
     )
     .run(
       `${reason}; this turn was already restarted ${observedCount} time${observedCount === 1 ? "" : "s"} after losing its worker and is not restarted again`,
+      ACP_REQUEUE_CAP_RECOVERY_CODE,
       now,
       now,
       ...claimParams,
@@ -2388,7 +2405,8 @@ export function resendCanceledAcpJob({
           worker_id = NULL,
           worker_bundle_version = NULL,
           recovery_code = NULL,
-          recovery_detail = NULL
+          recovery_detail = NULL,
+          requeue_count = NULL
       WHERE project_id = ?
         AND path = ?
         AND user_message_id = ?

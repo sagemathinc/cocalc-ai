@@ -2247,6 +2247,18 @@ describe("requeuing orphaned running jobs", () => {
     expect(row?.error).toBe(
       "ACP worker stopped unexpectedly; this turn was already restarted 3 times after losing its worker and is not restarted again",
     );
+    // Durably marked as ended at the cap; a resend clears that and the count.
+    expect(row?.recovery_code).toBe("requeue_cap");
+    const resent = resendCanceledAcpJob({
+      project_id: job.project_id,
+      path: job.path,
+      user_message_id: job.user_message_id,
+      account_id: job.account_id!,
+      thread_id: job.thread_id,
+    });
+    expect(resent).toMatchObject({ state: "queued" });
+    expect(resent?.recovery_code ?? null).toBeNull();
+    expect(resent?.requeue_count ?? null).toBeNull();
   });
 
   it("states the real count when the cap is lower than it", () => {

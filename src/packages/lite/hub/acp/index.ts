@@ -262,6 +262,7 @@ import {
   releaseAcpProjectFenceResumes,
   requeueFencedAcpJob,
   requeueRunningAcpJob,
+  endedAtRequeueCap,
   resendCanceledAcpJob,
   stopAcpFenceResumesForThread,
   reprioritizeAcpJobImmediate,
@@ -9068,6 +9069,11 @@ async function settleTerminalizedOrphanedJob({
   request: AcpRequest;
 }): Promise<void> {
   const ended = getAcpJobByOpId(job.op_id) ?? job;
+  // Always bounded, even if the configured recovery timeout is 0 or less.
+  const recoveryTimeoutMs =
+    ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS > 0
+      ? ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS
+      : 10_000;
   try {
     reportFailedAgentMessageTurn(ended, request, ended.error ?? undefined);
   } catch (err) {
@@ -9085,9 +9091,8 @@ async function settleTerminalizedOrphanedJob({
       thread_id: job.thread_id,
       user_message_id: job.user_message_id,
       queued: false,
-      failed: true,
-      readyTimeoutMs: ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS,
-      saveTimeoutMs: ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS,
+      readyTimeoutMs: recoveryTimeoutMs,
+      saveTimeoutMs: recoveryTimeoutMs,
     });
   } catch (err) {
     logger.warn(
@@ -9144,7 +9149,6 @@ async function persistQueuedUserMessageProjection({
   user_message_id,
   queued: requestedQueued,
   readyTimeoutMs,
-  failed = false,
   saveTimeoutMs,
 }: {
   client: ConatClient;
@@ -9154,8 +9158,6 @@ async function persistQueuedUserMessageProjection({
   user_message_id: string;
   queued: boolean;
   readyTimeoutMs?: number;
-  /** The message's turn ended in an error without running: show it as not sent. */
-  failed?: boolean;
   /** Bounds the save as well as the open (for callers in a recovery loop). */
   saveTimeoutMs?: number;
 }): Promise<"queued" | "running" | null> {
@@ -9174,9 +9176,13 @@ async function persistQueuedUserMessageProjection({
       const queued =
         requestedQueued &&
         (jobState == null || jobState === "queued" || jobState === "running");
-      // A late request for a job that ended in an error keeps it shown as
-      // not sent.
-      const showFailed = failed || (requestedQueued && jobState === "error");
+      // Shown as not sent only for a job that recovery ended at the requeue
+      // cap, as recorded on the job now: it never ran to an end of its own.
+      // Not for other errors (a held turn may have run and queued its own
+      // continuation), and not once the message was resent.
+      const showFailed = endedAtRequeueCap(
+        getAcpJob({ project_id, path, user_message_id }),
+      );
       const versionCountBefore = syncdbVersionCount(syncdb);
       const waitingInLine =
         threadHasRunningState(syncdb, thread_id) ||
@@ -9225,10 +9231,7 @@ async function persistQueuedUserMessageProjection({
       // The thread's state row. Queuing this message points it here; when the
       // message leaves the queue, only its own queued marker is replaced. A
       // row for other work (a running turn, a newer queued message) stays.
-      const threadRow = syncdbRowsMatching(syncdb, {
-        event: THREAD_STATE_EVENT,
-        thread_id,
-      })[0];
+      const threadRow = preferredThreadStateRow(syncdb, thread_id);
       const ownQueuedMarker =
         syncdbField<string>(threadRow, "active_message_id") ===
           user_message_id &&
@@ -9323,7 +9326,6 @@ async function persistQueuedUserMessageProjection({
       user_message_id,
       queued: false,
       readyTimeoutMs,
-      failed: endedState === "error",
       saveTimeoutMs,
     });
   return projected;
@@ -12627,6 +12629,18 @@ async function enqueueChatAcpTurn({
     user_message_id: row.user_message_id,
     queued: row.state === "queued",
   });
+  // A job that recovery ended at the requeue cap (already, for a retry with
+  // the same message id, or while the projection was being written) is not
+  // queued: say so, so that the client does not persist "queued" again.
+  const current = getAcpJobByOpId(row.op_id) ?? row;
+  if (endedAtRequeueCap(current)) {
+    await stream({
+      type: "error",
+      error: current.error ?? "this turn was not restarted again",
+    });
+    await stream(null);
+    return;
+  }
   await stream({
     type: "status",
     state:
@@ -14225,6 +14239,8 @@ async function handleAcpControlRequestNow(
         user_message_id,
         queued: true,
       });
+      const after = getAcpJob({ project_id, path, user_message_id });
+      if (endedAtRequeueCap(after)) return { ok: false, state: "error" };
       if (liteUseDetachedAcpWorker()) {
         await ensureDetachedWorkerRunning({ force: true });
       } else {
@@ -14389,6 +14405,8 @@ async function handleAcpControlRequestNow(
       user_message_id,
       queued: true,
     });
+    const after = getAcpJob({ project_id, path, user_message_id });
+    if (endedAtRequeueCap(after)) return { ok: false, state: "error" };
     if (liteUseDetachedAcpWorker()) {
       await ensureDetachedWorkerRunning({ force: true });
     } else {

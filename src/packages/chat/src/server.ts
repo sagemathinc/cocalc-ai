@@ -165,7 +165,9 @@ type PendingOpen = {
 
 // A timeout counts toward the backoff only if some caller was willing to wait
 // at least this long. A slow but healthy chat must not be backed off because
-// a few short (recovery) waits gave up on it.
+// a few short (recovery) waits gave up on it. This is the pool's fixed
+// default (60 s), not a caller's configured deadline: a turn configured with a
+// shorter deadline does not count either.
 let minCountedTimeoutMs = CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS;
 const pendingOpens = new Map<string, PendingOpen>();
 
