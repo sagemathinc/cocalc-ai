@@ -706,7 +706,58 @@ async function reconcileVmBilling(
   });
 }
 
-async function closeVmBilling(vm: ComputeVmRow) {
+// The time billing ends for a deleted VM: recorded with the first
+// deletion and reused by a retry (never the retry's own time).
+async function recordDeleteBillingCutoff(
+  vm: ComputeVmRow,
+  deletedAt: Date,
+): Promise<Date> {
+  const { vm: row } = await updateVmIfRetryingLockConflicts(
+    vm.id,
+    () => true,
+    (row) =>
+      row.metadata?.delete_billing_cutoff
+        ? {}
+        : {
+            metadata: {
+              ...(row.metadata ?? {}),
+              delete_billing_cutoff: deletedAt.toISOString(),
+            },
+          },
+  );
+  const recorded = row?.metadata?.delete_billing_cutoff;
+  return recorded ? new Date(recorded) : deletedAt;
+}
+
+// A billing step of a removal or a funding transition: a failure is
+// retryable (the work keeps its place), alerted once per VM and step, and
+// never swallowed.
+async function billingStepOrRetry<T>(
+  vm: ComputeVmRow,
+  step: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (
+      err instanceof RetryableComputeWorkError ||
+      err instanceof ComputeWorkLeaseLostError
+    ) {
+      throw err;
+    }
+    await sendStopSettlementAlert(
+      `Managed compute VM billing step failed: ${vm.id} (${step})`,
+      `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}): ${step} failed and is retried: ${`${err}`.slice(0, 1000)}`,
+    );
+    throw new RetryableComputeWorkError(
+      `${step} failed; retrying: ${`${err}`.slice(0, 500)}`,
+      new Date(Date.now() + SETTLEMENT_RETRY_MS),
+    );
+  }
+}
+
+async function closeVmBilling(vm: ComputeVmRow, endedAt = new Date()) {
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm, true);
     return;
@@ -720,7 +771,7 @@ async function closeVmBilling(vm: ComputeVmRow) {
       vm.state === "stopped" || vm.desired_state === "stopped"
         ? "stopped"
         : "running";
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    await recordSiteFundedVmInterval(vm, billingState, endedAt);
     await updateComputeVm(vm.id, {
       billing_state: "closed",
       billing_updated_at: endedAt,
@@ -730,10 +781,11 @@ async function closeVmBilling(vm: ComputeVmRow) {
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
+    ended_at: endedAt,
   });
   await updateComputeVm(vm.id, {
     billing_state: "closed",
-    billing_updated_at: new Date(),
+    billing_updated_at: endedAt,
   });
 }
 
@@ -871,14 +923,14 @@ async function transitionVmFunding(
   denyCourseVmMutation(vm, "Funding transition");
   const target = requireFundingTransitionTarget(targetValue);
   if (vm.funding_mode !== target) {
-    if (vm.funding_mode === "site-funded") {
-      await reconcileVmBilling(
-        vm,
-        vm.desired_state === "running" ? "running" : "stopped",
-      );
-    } else {
-      await closeVmBilling(vm);
-    }
+    await billingStepOrRetry(vm, "closing billing for a funding change", () =>
+      vm.funding_mode === "site-funded"
+        ? reconcileVmBilling(
+            vm,
+            vm.desired_state === "running" ? "running" : "stopped",
+          )
+        : closeVmBilling(vm),
+    );
     vm = (await updateVmPatchingBilling(
       vm.id,
       {
@@ -889,9 +941,11 @@ async function transitionVmFunding(
       () => ({ funding_mode: target, pending_funding_mode: null }),
     ))!;
   }
-  await reconcileVmBilling(
-    vm,
-    vm.desired_state === "running" ? "running" : "stopped",
+  await billingStepOrRetry(vm, "billing after a funding change", () =>
+    reconcileVmBilling(
+      vm,
+      vm.desired_state === "running" ? "running" : "stopped",
+    ),
   );
 }
 
@@ -3667,6 +3721,9 @@ async function remove(vm: ComputeVmRow) {
   await observeVmPhase(vm, "provider_delete", async () =>
     deleteProviderComputeVm(vm),
   );
+  // when the VM stopped existing (and billing ends): the first deletion's
+  // time, kept on the VM, so a retried removal closes billing there too
+  const deletedAt = await recordDeleteBillingCutoff(vm, new Date());
   vm = await releaseVmNetwork(vm);
   if (vm.home_volume_id) {
     const volume = await getComputeVolumeById(vm.home_volume_id);
@@ -3696,17 +3753,24 @@ async function remove(vm: ComputeVmRow) {
   }
   await renewCurrentComputeWorkLease();
   await detachComputeVolumeFromVm(vm.id);
+  // Billing ends (an owed stop settled first) BEFORE the VM is marked
+  // deleted: a deleted VM is never selected again, so a failure here must
+  // leave it "deleting", retryable, and the retry closes at the same time.
+  // Sponsored settlement is durable maintenance: payer outages must not turn
+  // a confirmed provider deletion into failed resource work.
+  if (!hasCourseVmFunding(vm)) {
+    await billingStepOrRetry(vm, "closing its billing", () =>
+      closeVmBilling(vm, deletedAt),
+    );
+  }
   const next = (await updateComputeVm(vm.id, {
     state: "deleted",
     desired_state: "deleted",
     public_ip: null,
-    deleted_at: new Date(),
+    deleted_at: deletedAt,
     error: null,
   }))!;
   await updateComputeInstance(next, { deleted: true });
-  // Sponsored settlement is durable maintenance: payer outages must not turn
-  // a confirmed provider deletion into failed resource work.
-  if (!hasCourseVmFunding(next)) await closeVmBilling(next);
   // The provider confirmed the deletion, so the VM's own key reaches
   // nothing. A failure here is retried by the worker's startup sweep.
   try {

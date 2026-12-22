@@ -25,7 +25,9 @@ import {
   enforceComputeVmFunding,
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
+  RetryableComputeWorkError,
 } from "./worker";
+import { enqueueComputeReconciliation } from "./db";
 import {
   closeDedicatedHostPurchaseSessionForAccount,
   reconcileDedicatedHostPurchaseSessionForAccount,
@@ -484,6 +486,113 @@ describe("a give-up's stop whose stopped billing failed (the stop still owed)", 
       expect(
         jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount),
       ).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("billing failures in a removal or a funding change", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 25));
+
+  postgresIt(
+    "a removal after a failed settle and a failed close stays retryable, and closes at the first deletion's time",
+    async () => {
+      const vm = await failingVm();
+      // a give-up whose stopped billing failed: the stop is still owed
+      jest
+        .mocked(settleDedicatedHostStopForAccount)
+        .mockRejectedValueOnce(new Error("purchases unavailable"));
+      await expect(work(vm, "provision")).rejects.toThrow();
+      const at = (await getComputeVmById(vm.id))!.metadata
+        ?.pending_stop_settlement?.at;
+      expect(at).toBeTruthy();
+      await getPool().query(
+        "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+        [vm.id],
+      );
+      const close = jest.mocked(closeDedicatedHostPurchaseSessionForAccount);
+      // the settle fails
+      jest
+        .mocked(settleDedicatedHostStopForAccount)
+        .mockRejectedValueOnce(new Error("purchases unavailable"));
+      await expect(work(vm, "delete")).rejects.toBeInstanceOf(
+        RetryableComputeWorkError,
+      );
+      const cutoff = (await getComputeVmById(vm.id))!.metadata
+        ?.delete_billing_cutoff;
+      expect(cutoff).toBeTruthy();
+      await tick();
+      // then the close fails
+      close.mockRejectedValueOnce(new Error("purchases unavailable"));
+      await expect(work(vm, "delete")).rejects.toBeInstanceOf(
+        RetryableComputeWorkError,
+      );
+      const still = (await getComputeVmById(vm.id))!;
+      expect(still).toMatchObject({ state: "deleting", deleted_at: null });
+      // still selected for another try
+      await getPool().query("DELETE FROM compute_resource_work");
+      await enqueueComputeReconciliation();
+      expect(await queuedWork(vm.id)).toContain("reconcile");
+      await tick();
+      close.mockClear();
+      await work(still, "delete");
+      const after = (await getComputeVmById(vm.id))!;
+      expect(after.state).toBe("deleted");
+      expect(after.deleted_at!.toISOString()).toBe(cutoff);
+      expect(
+        close.mock.calls.map(([o]: any) => new Date(o.ended_at).toISOString()),
+      ).toEqual([cutoff]);
+      expect(
+        jest
+          .mocked(settleDedicatedHostStopForAccount)
+          .mock.calls.map(([o]: any) => new Date(o.at).toISOString()),
+      ).toEqual([at, at, at]); // failed, failed, then settled once
+    },
+  );
+
+  postgresIt(
+    "a funding change whose billing fails is retryable, not a failed work",
+    async () => {
+      const vm = await failingVm({
+        state: "stopped",
+        desired_state: "stopped",
+        metadata: {
+          billing: {
+            funding_mode: "account-prepaid",
+            pending_funding_mode: "account-postpaid",
+            stopped_rate: rate,
+            running_rates: { on_demand: rate },
+          },
+        },
+      });
+      const close = jest.mocked(closeDedicatedHostPurchaseSessionForAccount);
+      close.mockRejectedValueOnce(new Error("purchases unavailable"));
+      const transition = () =>
+        handleComputeWork({
+          id: randomUUID(),
+          resource_kind: "vm",
+          resource_id: vm.id,
+          action: "funding_transition",
+          idempotency_key: randomUUID(),
+          payload: { funding_mode: "account-postpaid" },
+        } as ComputeWorkRow);
+      await expect(transition()).rejects.toBeInstanceOf(
+        RetryableComputeWorkError,
+      );
+      expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
+        "account-prepaid",
+      );
+      // the change itself is made; then billing in the new mode fails
+      jest
+        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
+        .mockRejectedValueOnce(new Error("purchases unavailable"));
+      await expect(transition()).rejects.toBeInstanceOf(
+        RetryableComputeWorkError,
+      );
+      expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
+        "account-postpaid",
+      );
+      await transition();
+      expect((await getComputeVmById(vm.id))!.billing_state).toBe("stopped");
     },
   );
 });
