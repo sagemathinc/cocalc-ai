@@ -53,6 +53,12 @@ let idWriteConflicts:
   | undefined;
 let alertFailures = 0;
 let alertAttempts = 0;
+// the readiness check over SSH succeeds (else it never does)
+let sshReady = false;
+// the lease is lost while DNS is published
+let dnsLosesLease = false;
+// the next provider stop fails, retryably
+let providerStopFails: Error | undefined;
 // the first work heartbeat, or VM read, after a create fails
 let heartbeatAfterCreateError: Error | undefined;
 let readAfterCreateError: Error | undefined;
@@ -110,7 +116,9 @@ jest.mock("./db", () => {
         heartbeatAfterCreateError = undefined;
         throw err;
       }
-      return await actual.renewCurrentComputeWorkLease();
+      // (the work row is not in a database here: a held lease renews, a
+      // lost one fails)
+      requireCurrentComputeWorkLease();
     },
     updateComputeVm: async (_id: string, patch: any) => {
       requireCurrentComputeWorkLease();
@@ -158,15 +166,24 @@ jest.mock("./project-access", () => ({
 }));
 jest.mock("./vm-ssh-identity", () => ({
   ...jest.requireActual("./vm-ssh-identity"),
-  // the readiness check over SSH never succeeds
   withComputeVmControllerIdentity: async () => {
+    if (sshReady) return;
     throw new Error(READINESS_ERROR);
   },
   deleteComputeVmSshIdentity: async () => undefined,
 }));
 jest.mock("../cloud/dns", () => ({
   ...jest.requireActual("../cloud/dns"),
-  ensureUnproxiedAddressDns: async () => ({ record_id: "dns-1" }),
+  ensureUnproxiedAddressDns: async () => {
+    if (dnsLosesLease) {
+      dnsLosesLease = false;
+      const { ComputeWorkLeaseLostError, markCurrentComputeWorkLeaseLost } =
+        jest.requireActual("./work-lease");
+      markCurrentComputeWorkLeaseLost();
+      throw new ComputeWorkLeaseLostError();
+    }
+    return { record_id: "dns-1" };
+  },
   deleteHostDns: async () => undefined,
 }));
 jest.mock("@cocalc/server/project-host/spend", () => ({
@@ -224,6 +241,7 @@ jest.mock("./provider", () => {
       ip: "1.2.3.4",
     }),
     releaseProviderComputePublicAddress: async () => undefined,
+    ensureProviderComputeSshAccess: async () => undefined,
     // As Nebius: an instance of the VM's name is adopted, else one is made
     // with an id the provider assigns.
     createProviderComputeVm: async (
@@ -270,6 +288,11 @@ jest.mock("./provider", () => {
     // a Nebius stop deletes the instance
     stopProviderComputeVm: async (vm: ComputeVmRow) => {
       log.push(`provider:stop:${vm.provider_instance_id}`);
+      if (providerStopFails) {
+        const err = providerStopFails;
+        providerStopFails = undefined;
+        throw err;
+      }
       const instance = instanceOf(vm);
       instances = instances.filter((i) => i !== instance);
     },
@@ -408,6 +431,9 @@ beforeEach(() => {
   idWriteConflicts = undefined;
   alertFailures = 0;
   alertAttempts = 0;
+  sshReady = false;
+  dnsLosesLease = false;
+  providerStopFails = undefined;
   heartbeatAfterCreateError = undefined;
   readAfterCreateError = undefined;
   log.length = 0;
@@ -1004,5 +1030,96 @@ describe("admin alert delivery", () => {
     // recorded once sent: no more attempts
     await expect(work("stop", spaced(3))).rejects.toThrow("unavailable");
     expect(alertAttempts).toBe(2);
+  });
+});
+
+describe("a VM made ready by work that then lost its lease", () => {
+  // As the worker does with a failed work: a retryable failure sets its
+  // state (if any) and queues its retry action; the action is returned.
+  async function asWorker(action: string, at: number, lease = false) {
+    jest.setSystemTime(at);
+    const run = () =>
+      handleComputeWork({
+        id: "w",
+        resource_kind: "vm",
+        resource_id: vmRow.id,
+        action,
+        idempotency_key: `${action}-${at}`,
+      } as any);
+    try {
+      await (lease
+        ? runWithComputeWorkLease(
+            { id: "w", worker_id: "worker-1", attempt: 1 },
+            run,
+          )
+        : run());
+      return undefined;
+    } catch (err) {
+      if (err instanceof RetryableComputeWorkError) {
+        if (err.failureState) {
+          vmRow = { ...vmRow, state: err.failureState };
+        }
+        return err.retryAction ?? action;
+      }
+      return `failed:${err}`;
+    }
+  }
+  const billing = () => log.filter((e) => e.startsWith("billing:"));
+
+  it("is billed running from the next reconcile, and a stop replayed after a restart does not stop it", async () => {
+    vmRow = replacement();
+    sshReady = true;
+    // the create's answer is lost; the instance is listed
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "provider timed out",
+    );
+    // a reconcile adopts the instance and marks the VM ready, then loses
+    // its lease while publishing DNS: before its running billing
+    dnsLosesLease = true;
+    expect(await asWorker("reconcile", spaced(1), true)).toMatch(
+      "lease was lost",
+    );
+    expect(vmRow).toMatchObject({
+      state: "ready",
+      desired_state: "running",
+      provider_instance_id: NEW_ID,
+      billing_state: "pending",
+    });
+    expect(billing()).toEqual([]);
+    // the reclaimed work's reconcile starts the running billing; the
+    // periodic reconciles after it keep it
+    expect(await asWorker("reconcile", spaced(2))).toBeUndefined();
+    expect(billing()).toEqual(["billing:running"]);
+    expect(vmRow.billing_state).toBe("running");
+    for (let i = 3; i <= 5; i += 1) {
+      expect(await asWorker("reconcile", spaced(i))).toBeUndefined();
+    }
+    expect(billing()).toEqual(["billing:running"]);
+    // a billing stop is queued; its provider stop fails, retryably, and
+    // the raw stop is queued again
+    vmRow = { ...vmRow, desired_state: "stopped" };
+    providerStopFails = new RetryableComputeWorkError(
+      "provider busy",
+      new Date(spaced(6) + 2_000),
+    );
+    const replay = await asWorker("stop", spaced(6));
+    expect(replay).toBe("stop");
+    expect(vmRow).toMatchObject({
+      desired_state: "stopped",
+      state: "recovering",
+    });
+    // the owner starts it again: a reconcile brings it back, billed running
+    vmRow = { ...vmRow, desired_state: "running" };
+    expect(await asWorker("reconcile", spaced(7))).toBeUndefined();
+    expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
+    expect(billing().at(-1)).toBe("billing:running");
+    // the raw stop replayed: it does not stop the running VM
+    expect(await asWorker(replay!, spaced(8))).toBeUndefined();
+    expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
+    expect(instances.map(({ id }) => id)).toEqual([NEW_ID]);
+    expect(billing().at(-1)).toBe("billing:running");
+    expect(billing()).not.toContain("billing:stopped");
+    expect(log.filter((e) => e.startsWith("provider:stop"))).toHaveLength(1);
   });
 });

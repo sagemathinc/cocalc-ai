@@ -431,6 +431,17 @@ function rethrowLeaseLoss(err: unknown): void {
 const instanceExists = (status: string | undefined) =>
   status !== undefined && status !== "missing";
 
+// Billing that was never started for this VM (pending, or no state at all);
+// sponsored (course) VMs are metered on their own.
+export function runningBillingNeverStarted(
+  vm: Pick<ComputeVmRow, "billing_state" | "metadata">,
+): boolean {
+  return (
+    !hasCourseVmFunding(vm) &&
+    (vm.billing_state == null || vm.billing_state === "pending")
+  );
+}
+
 async function reconcileVmBilling(
   vm: ComputeVmRow,
   billingState: "running" | "stopped",
@@ -4461,6 +4472,14 @@ async function reconcile(vm: ComputeVmRow) {
     });
     if (checked !== true) return; // stopped after provision failures
     if (!needsReady) {
+      // A ready VM meant to run whose running billing never started (e.g.
+      // the work that marked it ready lost its lease before billing it) is
+      // billed from now on, as the normal path bills from when it acts:
+      // first, before DNS or project access can fail.
+      if (runningBillingNeverStarted(vm)) {
+        await reconcileVmBilling(vm, "running");
+        vm = (await getComputeVmById(vm.id)) ?? vm;
+      }
       if (vm.dns_state !== "ready") vm = await ensureVmDns(vm);
       const projectAccess = await listComputeVmProjectAccess({
         vm_id: vm.id,
