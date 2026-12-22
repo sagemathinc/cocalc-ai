@@ -1417,13 +1417,11 @@ describe("the picker recovers when a turn reports another pin", () => {
       for (let n = 0; n < 6; n++) await report();
       await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(4));
       // The user can still retry by hand.
-      await userEvent
-        .setup()
-        .click(
-          await screen.findByRole("button", {
-            name: "Model unavailable - retry",
-          }),
-        );
+      await userEvent.setup().click(
+        await screen.findByRole("button", {
+          name: "Model unavailable - retry",
+        }),
+      );
       await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(5));
       // After the window, automatic recovery resumes for a new report.
       now += 61_000;
