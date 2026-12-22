@@ -24,9 +24,16 @@ export const CLAUDE_SUBSCRIPTION_MAX_ACTIVE = 15;
 function caller() {
   const client = getMasterConatClient();
   const host_id = getLocalHostId();
-  if (!client || !host_id)
+  // Say which part is missing: this process may have no hub connection (not
+  // set up, or already closed while the ACP worker stops) even though the
+  // host itself is connected.
+  if (!client)
     throw Error(
-      "Claude account credentials are unavailable while the host is disconnected",
+      "Claude account credentials are unavailable: this ACP worker has no hub connection",
+    );
+  if (!host_id)
+    throw Error(
+      "Claude account credentials are unavailable: this host's id is not known",
     );
   return { client, host_id };
 }
