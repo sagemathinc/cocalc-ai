@@ -656,6 +656,28 @@ verify_project_pool_io_snapshot() {
   done < "$snapshot"
 }
 
+# Rewrite the normal-limits snapshot from the current policy (scope "pool").
+# Callers hold the reservation lock. A reconcile that applies a changed
+# policy (an upgrade that changes the limits) while a start holds a
+# reservation must refresh it: the snapshot taken at reservation time holds
+# the old normal limits, and restoring those on the last release would fail
+# the next verification of the new policy (project-io-limit-mismatch).
+refresh_project_pool_normal_snapshot() {
+  local rows snapshot_tmp device rbps wbps riops wiops
+  rows="$(project_io_limit_rows pool)" ||
+    deny "project-io-device-unavailable" "pool"
+  snapshot_tmp="${PROJECT_IO_NORMAL_LIMITS_SNAPSHOT}.$$"
+  umask 077
+  : > "$snapshot_tmp"
+  while IFS=$'\t' read -r device rbps wbps riops wiops _rest; do
+    [ -n "$device" ] || continue
+    printf '%s rbps=%s wbps=%s riops=%s wiops=%s\n' \
+      "$device" "$rbps" "$wbps" "$riops" "$wiops" >> "$snapshot_tmp"
+  done <<< "$rows"
+  [ -s "$snapshot_tmp" ] || deny "project-io-normal-snapshot-empty" "$snapshot_tmp"
+  mv -f "$snapshot_tmp" "$PROJECT_IO_NORMAL_LIMITS_SNAPSHOT"
+}
+
 reserve_project_startup_io_capacity() {
   local fields mode snapshot_tmp
   acquire_project_io_reservation_lock
@@ -732,12 +754,19 @@ set_project_pool_pressure_mode() {
 }
 
 reconcile_project_pool_io_reservation() {
-  local scope
+  local scope fields mode
   acquire_project_io_reservation_lock
   scope="$(current_project_pool_io_scope)"
   apply_project_pool_io_policy "$scope"
   if [ "$scope" = "pool" ]; then
     rm -f "$PROJECT_IO_NORMAL_LIMITS_SNAPSHOT"
+  elif [ -s "$PROJECT_IO_NORMAL_LIMITS_SNAPSHOT" ]; then
+    fields="$(project_io_policy_fields standard)" ||
+      deny "project-io-policy-invalid" "pool"
+    IFS=$'\t' read -r mode _rest <<< "$fields"
+    if [ "$mode" = "enforce" ]; then
+      refresh_project_pool_normal_snapshot
+    fi
   fi
   release_project_io_reservation_lock
 }
@@ -3174,6 +3203,21 @@ case "$cmd" in
       verify_io_max "$PROJECT_POOL_CGROUP_DEFAULT" "$pool_scope"
       release_project_io_reservation_lock
       verify_io_max "$MAINTENANCE_CGROUP_DEFAULT" "maintenance"
+    fi
+    ;;
+  project-io-normal-limits)
+    # Read-only: the policy's normal ("pool" scope) limits per device, as the
+    # helper's TSV rows. Nothing is applied or verified; empty unless the
+    # policy is enforced. The storage admission gate compares the pool's rate
+    # with these, never with reduced caps in force.
+    if [ "$#" -ne 0 ]; then
+      echo "usage: cocalc-runtime-storage project-io-normal-limits" >&2
+      exit 2
+    fi
+    fields="$(project_io_policy_fields standard)" || deny "project-io-policy-invalid" "normal-limits"
+    IFS=$'\t' read -r io_mode _rest <<< "$fields"
+    if [ "$io_mode" = "enforce" ]; then
+      project_io_limit_rows pool || deny "project-io-device-unavailable" "pool"
     fi
     ;;
   project-io-status)
