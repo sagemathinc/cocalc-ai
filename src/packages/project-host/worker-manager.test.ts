@@ -1199,6 +1199,9 @@ describe("unresponsive ACP workers", () => {
     afterEach(() => {
       jest.mocked(getProjectHostConatClient).mockReset();
       jest.mocked(acpDaemonControlClient).mockReset();
+      // These tests reuse one worker process and restart the clock: a run of
+      // failures from one test must not carry into the next.
+      __test__.forgetWorkerControlProbes([]);
     });
 
     function workerRow({ heartbeatAt }: { heartbeatAt: number }) {
