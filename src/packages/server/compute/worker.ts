@@ -3010,6 +3010,27 @@ async function alertReadinessLost(vm: ComputeVmRow, err: unknown) {
   });
 }
 
+// A stopped VM still billed as running with no stop recorded as owed (e.g.
+// stuck before stop settlements existed, or a stop interrupted before its
+// time was recorded): when it stopped is not known, so it is not billed
+// here; an admin corrects it. Alerted once per VM generation.
+async function alertUnrecordedStoppedBilling(vm: ComputeVmRow) {
+  if (
+    vm.desired_state !== "stopped" ||
+    vm.state !== "stopped" ||
+    (vm.billing_state !== "running" &&
+      vm.billing_state !== "site-funded-running") ||
+    hasCourseVmFunding(vm) ||
+    pendingStopSettlementOf(vm)
+  ) {
+    return;
+  }
+  await alertOncePerGeneration(vm, "unrecorded_stop_alerted_generation", {
+    subject: `Managed compute VM stopped but billed as running: ${vm.id}`,
+    body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) is stopped (since ${vm.stopped_at?.toISOString?.() ?? "unknown"}), but is still billed as running, and no stop time was recorded to bill it as stopped from. Review and correct its billing.`,
+  });
+}
+
 // A give-up without a confirmed instance id: the provider uses provisional
 // ids and never reported one, so an instance may exist that inspection
 // cannot see (and a stop cannot reach).
@@ -4208,12 +4229,14 @@ async function reconcile(vm: ComputeVmRow) {
       vm = await syncVmProjectAccess(vm, false);
     }
     if (vm.state !== "stopped") {
-      await updateComputeVm(vm.id, {
-        state: "stopped",
-        public_ip: null,
-        stopped_at: vm.stopped_at ?? new Date(),
-      });
+      vm =
+        (await updateComputeVm(vm.id, {
+          state: "stopped",
+          public_ip: null,
+          stopped_at: vm.stopped_at ?? new Date(),
+        })) ?? vm;
     }
+    await alertUnrecordedStoppedBilling((await getComputeVmById(vm.id)) ?? vm);
     return;
   }
   const nextRetryAt = vm.spot_recovery_state?.next_retry_at;

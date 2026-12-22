@@ -1421,3 +1421,40 @@ describe("a restart waits for the previous stop's billing", () => {
     },
   );
 });
+
+describe("a stopped VM still billed as running, with no stop recorded", () => {
+  it("is alerted once, and not billed from a guess", async () => {
+    vmRow = vm("gcp", {
+      state: "stopped",
+      desired_state: "stopped",
+      billing_state: "running",
+      stopped_at: new Date(spaced(0) - 3_600_000),
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "stopped",
+        ip: "1.2.3.4",
+      },
+    ];
+    for (let i = 0; i < 3; i += 1) await work("reconcile", spaced(i));
+    const alerted = alerts.filter((a) =>
+      /stopped but billed as running/.test(a.subject),
+    );
+    expect(alerted).toHaveLength(1);
+    expect(alerted[0].subject).toContain(vmRow.id);
+    expect(billingCalls).toEqual([]);
+    expect(vmRow.billing_state).toBe("running");
+  });
+
+  it("(control) a VM billed as stopped, or with its stop owed, is not alerted", async () => {
+    vmRow = vm("gcp", {
+      state: "stopped",
+      desired_state: "stopped",
+      billing_state: "stopped",
+    });
+    await work("reconcile", spaced(0));
+    expect(alerts).toEqual([]);
+  });
+});
