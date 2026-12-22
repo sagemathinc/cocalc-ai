@@ -36,6 +36,7 @@ import type {
 import type { AcpStreamMessage } from "@cocalc/conat/ai/acp/types";
 import type { CodexSessionConfig } from "@cocalc/util/ai/codex";
 import { prepareChatSend, submitChatSend } from "./project-chat-send";
+import { planThreadModelChange, type ThreadModelPlan } from "./thread-model";
 
 type ProjectIdentity = {
   project_id: string;
@@ -662,6 +663,158 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
     });
   }
 
+  /**
+   * Change the model of existing agent threads in one .chat document, without
+   * opening them (`project chat thread set-model`). A preview unless commit is
+   * true. Writes go through the document's live sync session, like the
+   * browser: the thread's config row is replaced with the same row plus the
+   * new model fields.
+   */
+  async function projectChatThreadSetModelData({
+    ctx,
+    projectIdentifier,
+    path,
+    threadIds,
+    explicit,
+    from,
+    to,
+    commit,
+    busyThreadIds,
+    cwd,
+  }: {
+    ctx: Ctx;
+    projectIdentifier?: string;
+    path: string;
+    /** Only these threads (all agent threads when omitted). */
+    threadIds?: string[];
+    /** threadIds were named by the user (--thread-id): archived ones are
+     * changed too. Otherwise (bulk, --agents) archived threads are skipped. */
+    explicit?: boolean;
+    from?: string;
+    to: string;
+    commit?: boolean;
+    /** Threads their host reports busy (skipped like a running turn). */
+    busyThreadIds?: string[];
+    cwd?: string;
+  }): Promise<Record<string, unknown>> {
+    const target = `${to ?? ""}`.trim();
+    if (!target) throw new Error("--to is required");
+    return await withProjectChatFile({
+      deps,
+      ctx,
+      projectIdentifier,
+      chatPath: path,
+      cwd,
+      fn: async ({ project, rows, syncdb }) => {
+        const wanted = threadIds
+          ?.map((id) => `${id ?? ""}`.trim())
+          .filter(Boolean);
+        const busy = new Set(busyThreadIds ?? []);
+        const ids = wanted?.length
+          ? [...new Set(wanted)]
+          : [
+              ...new Set(
+                listThreadConfigRecords(rows).map((row) =>
+                  `${row.thread_id ?? ""}`.trim(),
+                ),
+              ),
+            ].filter(Boolean);
+        const plan = (rows: any[], thread_id: string): ThreadModelPlan => {
+          const row = getThreadConfigRecord(rows, thread_id);
+          if (!row)
+            return {
+              thread_id,
+              name: null,
+              kind: "none",
+              saved: null,
+              reported_name: null,
+              to: null,
+              action: "skip",
+              reason: "thread not found",
+            };
+          const result = planThreadModelChange({ row, rows, to: target, from });
+          if (result.action !== "set") return result;
+          const skip = (reason: string): ThreadModelPlan => ({
+            ...result,
+            to: null,
+            action: "skip",
+            reason,
+            patch: undefined,
+          });
+          if (row.archived && !explicit) return skip("archived");
+          if (busy.has(thread_id))
+            return skip("its host reports a running or queued turn");
+          return result;
+        };
+        const plans = ids.map((thread_id) => plan(rows, thread_id));
+        let failure: string | undefined;
+        if (commit && plans.some((p) => p.action === "set")) {
+          const updated_at = new Date().toISOString();
+          // Re-read the document right before writing: a thread that changed
+          // since the preview rows were read is planned again.
+          const current = chatRows(syncdb);
+          for (let k = 0; k < plans.length; k += 1) {
+            if (plans[k].action !== "set") continue;
+            const fresh = plan(current, plans[k].thread_id);
+            if (fresh.action !== "set" || fresh.to !== plans[k].to) {
+              plans[k] = {
+                ...fresh,
+                ...(fresh.action === "set"
+                  ? { action: "skip", to: null, patch: undefined }
+                  : {}),
+                reason: `changed while preparing: ${fresh.reason ?? "plan differs"}`,
+              };
+              continue;
+            }
+            const row = getThreadConfigRecord(current, fresh.thread_id)!;
+            (syncdb as any).delete({
+              event: "chat-thread-config",
+              thread_id: fresh.thread_id,
+            });
+            syncdb.set({
+              ...(row as unknown as Record<string, unknown>),
+              ...threadConfigRecordKey(fresh.thread_id),
+              updated_at,
+              updated_by: (ctx as any).accountId ?? row.updated_by,
+              schema_version: CHAT_SCHEMA_V2,
+              ...fresh.patch,
+            });
+            plans[k] = fresh;
+          }
+          const written = plans.filter((p) => p.action === "set");
+          if (written.length) {
+            try {
+              syncdb.commit();
+              await syncdb.save();
+            } catch (err) {
+              failure = `not saved: ${(err as Error)?.message ?? err}`;
+            }
+            if (!failure) {
+              try {
+                await syncdb.save_to_disk();
+              } catch (err) {
+                failure = `saved to the live document but not to disk: ${(err as Error)?.message ?? err}`;
+              }
+            }
+          }
+        }
+        return {
+          project_id: project.project_id,
+          path,
+          commit: !!commit,
+          ...(failure ? { error: failure } : {}),
+          threads: plans.map(({ patch: _patch, ...p }) => ({
+            ...p,
+            ...(p.action === "set" && !commit ? { action: "would-set" } : {}),
+            ...(p.action === "set" && failure
+              ? { action: "error", reason: failure }
+              : {}),
+          })),
+        };
+      },
+    });
+  }
+
   async function projectChatActivityData({
     ctx,
     projectIdentifier,
@@ -790,6 +943,7 @@ export function createProjectChatOps<Ctx, Project extends ProjectIdentity>(
     projectChatThreadCreateData,
     projectChatThreadForkData,
     projectChatThreadStatusData,
+    projectChatThreadSetModelData,
     projectChatActivityData,
   };
 }
