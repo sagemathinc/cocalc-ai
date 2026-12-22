@@ -627,6 +627,16 @@ function emptyPoolSamplerState(): PoolSamplerState {
   return { samples: [], required: new Map(), retired: new Set() };
 }
 
+// "major:minor" of every io.max row (all-"max" rows included).
+function ioMaxDevices(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const line of text.split("\n")) {
+    const device = line.trim().split(/\s+/)[0];
+    if (device && /^\d+:\d+$/.test(device)) out.add(device);
+  }
+  return out;
+}
+
 // "major:minor" of every diskstats row that names a device, well-formed or
 // not: a tracked device whose row is truncated is uncertain, not absent.
 function diskstatsDevices(text: string): Set<string> {
@@ -697,19 +707,24 @@ function poolSamplerStep(
     required.set(device, undefined);
   };
   if (pool != null) for (const device of pool.keys()) require(device);
+  // Device NAMES, apart from usable measurements: a diskstats row or an
+  // io.max row that names a device (truncated, or all "max") still says the
+  // device is there. Names decide absence and re-requiring; only finite caps
+  // and parsed busy times feed the verdict.
+  const named =
+    input.diskstats == null ? undefined : diskstatsDevices(input.diskstats);
+  const namedMax = input.iomax == null ? undefined : ioMaxDevices(input.iomax);
   // a retired device back in any configuration is required again
   for (const device of [...retired]) {
     if (
-      caps?.has(device) ||
-      busy?.has(device) ||
+      namedMax?.has(device) ||
+      named?.has(device) ||
       input.inventory?.has(device)
     ) {
       require(device);
     }
   }
   const capped = (caps?.size ?? 0) > 0;
-  const named =
-    input.diskstats == null ? undefined : diskstatsDevices(input.diskstats);
   const malformedTracked =
     busy != null &&
     named != null &&
@@ -728,8 +743,8 @@ function poolSamplerStep(
     const absent =
       certain &&
       !pool!.has(device) &&
-      !caps!.has(device) &&
-      !busy!.has(device) &&
+      !namedMax!.has(device) &&
+      !named!.has(device) &&
       !input.inventory!.has(device);
     if (!absent) {
       required.set(device, undefined);
@@ -897,8 +912,9 @@ function createPoolEvidence(deps: PoolEvidenceDeps) {
     });
     state = step.state;
     if (source === "missing" && step.capped) {
-      missingSince ??= at;
-      const missingMs = elapsedMs(missingSince, at);
+      // a clock step back restarts the episode (a finite duration, always)
+      if (missingSince == null || at < missingSince) missingSince = at;
+      const missingMs = at - missingSince;
       if (!missingAlerted && missingMs >= POOL_BUDGET_MISSING_ALERT_MS) {
         missingAlerted = true;
         warn("project pool normal budget missing on an enforcing host", {

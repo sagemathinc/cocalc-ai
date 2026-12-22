@@ -1467,12 +1467,97 @@ describe("storage admission controller", () => {
         expect(run(times).required.has("8:48")).toBe(true);
       });
 
+      // After retirement: B named again without a usable measurement.
+      const after = (bRow: (t: number) => { disk?: string; max?: string }) => {
+        let state = emptyPoolSamplerState();
+        const out: Array<{ t: number; idle: boolean; required: boolean }> = [];
+        for (let t = 0; t <= 2_400_000; t += 5_000) {
+          const bThere = t < 150_000;
+          const extra = bThere ? {} : bRow(t);
+          const r = poolSamplerStep(state, {
+            at_ms: t,
+            diskstats:
+              diskstatsLine("8:32", t * 0.3) +
+              (bThere ? diskstatsLine("8:48", t * 0.9) : (extra.disk ?? "")),
+            iostat:
+              iostatLine("8:32", t) + (bThere ? iostatLine("8:48", t) : ""),
+            iomax:
+              capsLine(7500, "8:32") +
+              (bThere ? capsLine(7500, "8:48") : (extra.max ?? "")),
+            maxUtilization: 0.5,
+            inventory: new Set(bThere ? ["8:32", "8:48"] : ["8:32"]),
+          });
+          state = r.state;
+          out.push({ t, idle: r.idle, required: state.required.has("8:48") });
+        }
+        return out;
+      };
+
+      it("requires a retired B again when only a truncated diskstats row names it", () => {
+        const out = after((t) =>
+          t >= 900_000 ? { disk: "   8 48 sdb 1 2 3\n" } : {},
+        );
+        // retired (and discounted) before 900 s, required and counted after
+        expect(out.find((o) => o.t === 895_000)!.required).toBe(false);
+        expect(
+          out.filter((o) => o.t >= 900_000).map((o) => o.idle),
+        ).not.toContain(true);
+        expect(
+          out.filter((o) => o.t >= 900_000).map((o) => o.required),
+        ).not.toContain(false);
+      });
+
+      it("requires a retired B again when an all-max io.max row names it", () => {
+        const out = after((t) =>
+          t >= 900_000
+            ? { max: "8:48 rbps=max wbps=max riops=max wiops=max\n" }
+            : {},
+        );
+        expect(
+          out.filter((o) => o.t >= 900_000).map((o) => o.idle),
+        ).not.toContain(true);
+      });
+
+      it("never retires B while an all-max io.max row still names it", () => {
+        const out = after(() => ({
+          max: "8:48 rbps=max wbps=max riops=max wiops=max\n",
+        }));
+        expect(out.map((o) => o.required).slice(30)).not.toContain(false);
+        expect(out.map((o) => o.idle)).not.toContain(true);
+      });
+
       it("does not count a truncated diskstats row as absence", () => {
         const state = run(every5(0, 1_200_000), (t) => ({
           truncatedB: t >= 150_000,
         }));
         expect(state.required.has("8:48")).toBe(true);
       });
+    });
+
+    it("restarts a missing-budget episode on a clock step back", () => {
+      // Review on #1842: samples at 100, 105 and then 75 s gave an
+      // immediate alert with missing_ms = Infinity.
+      const warnings: string[] = [];
+      let t = 0;
+      const evidence = createPoolEvidence({
+        now: () => t,
+        read: () => ({
+          diskstats: diskstatsLine("8:32", 1000),
+          iostat: iostatLine("8:32", 1000),
+          iomax: capsLine(7500),
+        }),
+        maxUtilization: () => 0.5,
+        readNormalLimits: () => {},
+        warn: (message) => warnings.push(message),
+      });
+      const results = [100_000, 105_000, 75_000].map((at) => {
+        t = at;
+        return evidence.sample();
+      });
+      expect(results.map((r) => r.budget_missing_ms)).toEqual([0, 5_000, 0]);
+      expect(
+        warnings.filter((w) => w.includes("missing on an enforcing host")),
+      ).toEqual([]);
     });
 
     it("warns on failed reads (throttled) and on a long-missing budget", () => {
