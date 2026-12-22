@@ -141,9 +141,9 @@ export function getProcessResourceStatus(
 
 // The /healthz field: { process } when it can be read, otherwise nothing, so
 // that the rest of the health response is unchanged.
-export function processResourceHealthField(
-  readers?: ProcessResourceReaders,
-): { process?: ProcessResourceStatus } {
+export function processResourceHealthField(readers?: ProcessResourceReaders): {
+  process?: ProcessResourceStatus;
+} {
   const status = getProcessResourceStatus(readers);
   return status == null ? {} : { process: status };
 }
