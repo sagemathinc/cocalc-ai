@@ -12,6 +12,7 @@ import {
   canonicalEmail,
   canonicalEmailSql,
   legacyErasureEmailKeys,
+  legacyErasureImportConflicts,
   setLegacyErasureEmailKeysForTesting,
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
@@ -709,5 +710,122 @@ describe("adminEraseLegacyAccount", () => {
         reason: "erasure follow-up",
       }),
     ).toEqual({ removed: true });
+  });
+
+  describe("review regressions", () => {
+    for (const force_linked of [false, true]) {
+      it(`refuses a record that comes back with another account's email (force_linked=${force_linked})`, async () => {
+        await legacyAccount("a1");
+        await legacyAccount("b2");
+        await raw("stripe_subscriptions", "ss-r", {
+          subscription_id: "ss-r",
+          account_id_metadata: "a1",
+          stripe_customer_id: "cus_a1",
+          customer_email: "b2@example.com",
+        });
+        expect((await erase("a1", { commit: true, force_linked })).status).toBe(
+          "refused",
+        );
+        // fix the row, erase, then the conflicting row comes back
+        await raw("stripe_subscriptions", "ss-r", {
+          subscription_id: "ss-r",
+          account_id_metadata: "a1",
+          stripe_customer_id: "cus_a1",
+          customer_email: "a1@example.com",
+        });
+        expect((await erase("a1", { commit: true, force_linked })).status).toBe(
+          "erased",
+        );
+        await raw("stripe_subscriptions", "ss-r", {
+          subscription_id: "ss-r",
+          account_id_metadata: "a1",
+          stripe_customer_id: "cus_a1",
+          customer_email: "b2@example.com",
+        });
+        const retry = await erase("a1", { commit: true, force_linked });
+        expect(retry.status).toBe("refused");
+        expect(retry.committed).toBe(false);
+        expect(await rawIds()).toEqual(["stripe_subscriptions:ss-r"]);
+      });
+    }
+
+    it("deletes a returning record whose email matches the erased key", async () => {
+      await legacyAccount("a1");
+      await erase("a1", { commit: true });
+      await raw("stripe_subscriptions", "ss-same", {
+        subscription_id: "ss-same",
+        stripe_customer_id: "cus_a1",
+        customer_email: "A1@Example.com",
+      });
+      expect(await erase("a1", { commit: true })).toMatchObject({
+        status: "already-erased",
+        committed: true,
+      });
+      expect(await rawIds()).toEqual([]);
+    });
+
+    it("refuses malformed ownership fields instead of coercing them", async () => {
+      await legacyAccount("a1");
+      await raw("site_licenses", "l-nested", {
+        info: { purchased: { account_id: "a1" } },
+        managers: [["a1"]],
+      });
+      await raw("site_licenses", "l-obj-purchaser", {
+        info: { purchased: { account_id: ["a1"] } },
+        managers: ["a1"],
+      });
+      await raw("stripe_subscriptions", "ss-obj", {
+        subscription_id: "ss-obj",
+        account_id_metadata: ["a1"],
+        stripe_customer_id: "cus_a1",
+      });
+      const result = await erase("a1", { commit: true });
+      expect(result.status).toBe("refused");
+      expect(result.refusals.join(" ")).toMatch(/site_licenses:l-nested/);
+      expect(await rawIds()).toHaveLength(3);
+    });
+
+    it("fails closed without a site master key", async () => {
+      await legacyAccount("a1");
+      setLegacyErasureEmailKeysForTesting([]);
+      try {
+        await expect(erase("a1", { commit: true })).rejects.toThrow(
+          /no site master key/,
+        );
+      } finally {
+        setLegacyErasureEmailKeysForTesting([KEY_1]);
+      }
+      expect((await accountRow("a1")).email_address).toBe("a1@example.com");
+    });
+
+    it("reports, for review, an import record of an erased account that names a live one", async () => {
+      await legacyAccount("a1");
+      await legacyAccount("b2");
+      await erase("a1", { commit: true });
+      const client = await getTransactionClient();
+      try {
+        const conflicts = await legacyErasureImportConflicts(client, [
+          {
+            source: "stripe_subscriptions",
+            legacy_id: "ss-b2",
+            payload: {
+              account_id_metadata: "b2",
+              stripe_customer_id: "cus_a1",
+            },
+            email_keys: [],
+          },
+          {
+            source: "purchases",
+            legacy_id: "p-a1-only",
+            payload: { legacy_account_id: "a1" },
+            email_keys: [],
+          },
+        ]);
+        expect(conflicts).toEqual(["stripe_subscriptions:ss-b2"]);
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+      }
+    });
   });
 });

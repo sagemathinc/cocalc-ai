@@ -24,6 +24,7 @@ import {
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   legacyErasureEmailKeys,
+  legacyErasureImportConflicts,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
   withoutErasedLegacyUsersSql,
@@ -910,6 +911,12 @@ async function upsertRawRecords(
     })),
   );
   await withLegacyMigrationWriterLock(async (client) => {
+    const conflicts = await legacyErasureImportConflicts(client, input);
+    if (conflicts.length > 0) {
+      console.warn(
+        `skipped ${conflicts.length} records of an erased legacy account that also name a live account; review: ${conflicts.join(", ")}`,
+      );
+    }
     await client.query(
       `
     WITH input AS (

@@ -8,6 +8,7 @@ import { readFile } from "fs/promises";
 import getPool from "@cocalc/database/pool";
 import {
   legacyErasureEmailKeys,
+  legacyErasureImportConflicts,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
 } from "./erase-account";
@@ -197,6 +198,12 @@ async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
     })),
   );
   await withLegacyMigrationWriterLock(async (client) => {
+    const conflicts = await legacyErasureImportConflicts(client, input);
+    if (conflicts.length > 0) {
+      console.warn(
+        `skipped ${conflicts.length} records of an erased legacy account that also name a live account; review: ${conflicts.join(", ")}`,
+      );
+    }
     await client.query(
       `
     WITH input AS (

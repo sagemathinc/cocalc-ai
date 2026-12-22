@@ -41,7 +41,11 @@ importers can quarantine later records that name that address and are
 attributed to no live account. Its key is derived from the site master key
 (purpose legacy-erasure-email:v1), which is held outside the database;
 retiring and then dropping the master key it was computed with ends the
-quarantine of that address.
+quarantine of that address. Without a master key an erasure is refused (fail
+closed), as is an import. When a record's address can no longer be compared
+(an erased account without a key), the record is a conflict. An import that
+skips a record of an erased account which also names a live account reports
+it for review.
 
 Concurrency. Every writer of legacy rows tied to an account (both importers'
 account, project and raw-record upserts, email links including the bulk
@@ -55,8 +59,9 @@ Legacy writers that run without the lock, and why that is safe:
 - upsertProjectNames, upsertArtifacts (import-dump.ts): they write only a
   project's name or artifact fields, keyed by project id; no owner, users
   or other account fields.
-- finishFinancialClaim: sets a claim's status, purchase and subscription
-  ids and membership choice; it never writes metadata.
+- finishFinancialClaim: it runs on applyFinancialMigration's client, which
+  holds the lock; it sets a claim's status, purchase and subscription ids and
+  membership choice, never metadata.
 - adminListLinkedLegacyProjects: its link event's metadata is only
   {limit, returned}.
 - project imports, restore retries and remediation (project_imports*,
@@ -233,6 +238,49 @@ export function notErasedRawRecordSql({
   )`;
 }
 
+// Records an import skips (they name an erased account) that are also
+// attributed to a live account: they need review, not silent loss. input is
+// the importer's JSON array of {source, legacy_id, payload, email_keys}.
+export async function legacyErasureImportConflicts(
+  client: PoolClient,
+  input: unknown[],
+): Promise<string[]> {
+  const { rows } = await client.query<{ id: string }>(
+    `WITH input AS (
+       SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
+         source TEXT, legacy_id TEXT, payload JSONB, email_keys TEXT[])
+     )
+     SELECT input.source || ':' || input.legacy_id AS id
+       FROM input
+      WHERE NOT ${notErasedRawRecordSql({
+        source: "input.source",
+        legacyId: "input.legacy_id",
+        payload: "input.payload",
+        emailKeys: "input.email_keys",
+      })}
+        AND EXISTS (
+          SELECT 1 FROM legacy_migration_accounts live
+           WHERE NOT ${isErasedLegacyAccountSql("live")}
+             AND (live.legacy_account_id IN (
+                    input.payload->>'legacy_account_id',
+                    input.payload->>'account_id_metadata',
+                    input.payload#>>'{info,purchased,account_id}')
+                  OR live.stripe_customer_id = input.payload->>'stripe_customer_id'
+                  OR COALESCE(input.payload->'managers', '[]'::jsonb)
+                       ? live.legacy_account_id))
+      ORDER BY 1`,
+    [JSON.stringify(input)],
+  );
+  const ids = rows.map(({ id }) => id);
+  if (ids.length > 0) {
+    logger.warn(
+      "import skipped records of an erased account that also name a live account; review them",
+      { ids },
+    );
+  }
+  return ids;
+}
+
 function requiredText(value: unknown, name: string): string {
   const text = `${value ?? ""}`.trim();
   if (!text) throw new Error(`${name} is required`);
@@ -322,10 +370,6 @@ const rawCandidatesSql = () => `
    ORDER BY source, legacy_id
 `;
 
-function blank(value: unknown): boolean {
-  return value == null || `${value}`.trim() === "";
-}
-
 // An email address compared as the importers and claims do: lowercase, and
 // Gmail/Googlemail addresses without dots or a +suffix.
 export function canonicalEmail(value: unknown): string | null {
@@ -348,6 +392,7 @@ let emailKeysForTesting: Buffer[] | undefined;
 // old key) ends the quarantine of addresses keyed with it.
 async function emailHmacKeys(): Promise<{ id: string; key: Buffer }[]> {
   if (emailKeysForTesting != null) {
+    if (emailKeysForTesting.length === 0) throw Error("no site master key");
     return emailKeysForTesting.map((key, i) => ({ id: `test-${i}`, key }));
   }
   const keyring = deriveSiteMasterKeyring(
@@ -388,19 +433,12 @@ async function erasedEmailKey(
 ): Promise<{ email_key: string; email_key_id: string } | null> {
   const canonical = canonicalEmail(email);
   if (canonical == null) return null;
-  try {
-    const [active] = await emailHmacKeys();
-    return {
-      email_key: emailHmac(active.key, canonical),
-      email_key_id: active.id,
-    };
-  } catch (err) {
-    // erase anyway; only the quarantine of later email-only records is lost
-    logger.warn("no site master key for the erased email key", {
-      err: `${err}`,
-    });
-    return null;
-  }
+  // fails (and so refuses the erasure) when no site master key is available
+  const [active] = await emailHmacKeys();
+  return {
+    email_key: emailHmac(active.key, canonical),
+    email_key_id: active.id,
+  };
 }
 
 // The same in SQL, for an email SQL expression.
@@ -418,6 +456,15 @@ interface Owner {
   email: string | null;
   // other legacy accounts with the same Stripe customer id
   customerIdShared: boolean;
+  // Does a record's customer email match the account? true, false, or
+  // undefined when it cannot be compared (erased: no address, no key).
+  emailMatches: (record: RawRecord) => boolean | undefined;
+}
+
+// A scalar string id field, or undefined when absent; null when malformed.
+function idField(value: unknown): string | undefined | null {
+  if (value === undefined || value === null || value === "") return undefined;
+  return typeof value === "string" ? value : null;
 }
 
 // Is the record the account's beyond doubt? It needs positive evidence and
@@ -425,31 +472,37 @@ interface Owner {
 function ownedBy(record: RawRecord, owner: Owner): boolean {
   const { source, payload } = record;
   if (payload == null || typeof payload !== "object") return false;
-  const { legacyAccountId, stripeCustomerId, email } = owner;
+  const { legacyAccountId, stripeCustomerId } = owner;
   if (source === "purchases" || source === "subscriptions") {
-    return payload.legacy_account_id === legacyAccountId;
+    return idField(payload.legacy_account_id) === legacyAccountId;
   }
   if (source === "stripe_subscriptions") {
-    const metadataAccount = payload.account_id_metadata;
-    const customer = payload.stripe_customer_id;
-    const customerEmail = payload.customer_email;
+    const metadataAccount = idField(payload.account_id_metadata);
+    const customer = idField(payload.stripe_customer_id);
+    const customerEmail = idField(payload.customer_email);
+    // malformed evidence
+    if (
+      metadataAccount === null ||
+      customer === null ||
+      customerEmail === null
+    ) {
+      return false;
+    }
     // contradictions
-    if (!blank(metadataAccount) && metadataAccount !== legacyAccountId) {
+    if (metadataAccount !== undefined && metadataAccount !== legacyAccountId) {
       return false;
     }
     if (
-      !blank(customer) &&
+      customer !== undefined &&
       (stripeCustomerId == null ||
         customer !== stripeCustomerId ||
         owner.customerIdShared)
     ) {
       return false;
     }
-    if (
-      !blank(customerEmail) &&
-      email != null &&
-      canonicalEmail(customerEmail) !== canonicalEmail(email)
-    ) {
+    // an address that is not provably the account's (or cannot be
+    // compared any more) is a conflict
+    if (customerEmail !== undefined && owner.emailMatches(record) !== true) {
       return false;
     }
     // evidence: the account's metadata, or its own (unshared) customer id
@@ -459,13 +512,15 @@ function ownedBy(record: RawRecord, owner: Owner): boolean {
     );
   }
   if (source === "site_licenses") {
-    const purchaser = payload.info?.purchased?.account_id;
+    const purchaser = idField(payload.info?.purchased?.account_id);
     const managers = payload.managers;
     if (managers != null && !Array.isArray(managers)) return false;
-    // purchased by the account, and no other manager
+    // purchased by the account, and no other manager (string ids only)
     return (
       purchaser === legacyAccountId &&
-      (managers ?? []).every((m: unknown) => `${m}` === legacyAccountId)
+      (managers ?? []).every(
+        (m: unknown) => typeof m === "string" && m === legacyAccountId,
+      )
     );
   }
   return false;
@@ -589,11 +644,37 @@ export async function adminEraseLegacyAccount({
       ).rows.length > 0;
     // A previously deleted id only makes a record a candidate: it is deleted
     // again only if it is still the account's beyond doubt.
+    // Compare a record's customer email with the account's address, or,
+    // once erased, with the address's keyed hash.
+    const recordEmailKeys = new Map<RawRecord, string[]>();
+    if (account.email_address == null && previous?.email_key != null) {
+      for (const record of candidates) {
+        if (typeof record.payload?.customer_email === "string") {
+          recordEmailKeys.set(
+            record,
+            await legacyErasureEmailKeys(record.payload.customer_email),
+          );
+        }
+      }
+    }
     const owner: Owner = {
       legacyAccountId,
       stripeCustomerId: account.stripe_customer_id,
       email: account.email_address,
       customerIdShared,
+      emailMatches: (record) => {
+        const customerEmail = record.payload?.customer_email;
+        if (account.email_address != null) {
+          const canonical = canonicalEmail(customerEmail);
+          return (
+            canonical != null &&
+            canonical === canonicalEmail(account.email_address)
+          );
+        }
+        const keys = recordEmailKeys.get(record);
+        if (keys == null) return undefined;
+        return keys.includes(previous.email_key);
+      },
     };
     const owned = candidates.filter((record) => ownedBy(record, owner));
     const conflicts = candidates.filter((record) => !owned.includes(record));
