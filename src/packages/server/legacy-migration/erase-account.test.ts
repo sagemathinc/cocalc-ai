@@ -191,7 +191,7 @@ describe("adminEraseLegacyAccount", () => {
       `INSERT INTO legacy_migration_account_links
          (legacy_account_id, account_id, claim_method, metadata, created, updated)
        VALUES ('a1', $1, 'verified-email',
-               '{"match_method":"email","gmail_canonical_email":"a1@gmail.com"}'::jsonb,
+               '{"match_method":"email","gmail_canonical_email":"a1@example.com"}'::jsonb,
                NOW(), NOW())`,
       [uuid()],
     );
