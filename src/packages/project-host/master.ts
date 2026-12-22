@@ -1552,6 +1552,7 @@ export async function startMasterRegistration({
           pid: Number.isInteger(body.pid) ? body.pid : undefined,
           activity: body.activity,
           event_loop: body.event_loop,
+          process: body.process,
         };
       } catch (err) {
         return {
