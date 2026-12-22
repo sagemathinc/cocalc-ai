@@ -27,6 +27,7 @@ import type { ComputeVmRow } from "../types";
 import {
   detachNebiusComputeVmForIntentionalStop,
   inspectProviderComputeVm,
+  pickProviderInstanceIdByName,
   providerComputeSshHost,
   runtimeFor,
 } from "../provider";
@@ -400,6 +401,15 @@ fi
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
   },
+  // the region's project (its creds), every page; no project is a failure
+  findInstanceIdByName: async (name, _scope, creds) =>
+    pickProviderInstanceIdByName(
+      await nebiusProvider.listInstances(creds, {
+        namePrefix: name,
+        strict: true,
+      }),
+      name,
+    ),
   ensureSshAccess: async (vm, _creds, controller) => {
     const host = providerComputeSshHost(vm);
     if (!host) throw new Error("managed compute VM has no SSH address");

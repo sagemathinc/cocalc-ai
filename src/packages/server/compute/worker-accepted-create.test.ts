@@ -8,8 +8,9 @@
 // fail (the work heartbeat, a read), with transient database errors retried
 // in place. A create whose id was never confirmed (its answer, or every
 // write of its id, was lost) is resolved at the provider by the instance's
-// name before a stop or a give-up; if it cannot be, the VM is never marked
-// stopped, and an admin is alerted once per generation. A later stop or
+// name, where it was sent, before a stop, a give-up or another create; until
+// it is, nothing else is sent and the VM is never marked stopped, and an
+// admin is alerted once per generation if the lookup fails. A later stop or
 // give-up reaches the new instance by its id, also when the VM still had the
 // previous generation's id. Runs the real work handler against a small fake
 // provider (a list of instances, created under the VM's instance name).
@@ -18,11 +19,14 @@ import type { ComputeVmRow } from "./types";
 
 // `unlisted`: made, but not in the provider's listing yet (listings are
 // eventually consistent)
+// `deleting`: the previous generation's instance, still listed but never
+// adopted by a create
 type FakeInstance = {
   id: string;
   name: string;
   status: "running";
   unlisted?: boolean;
+  deleting?: boolean;
 };
 let instances: FakeInstance[] = [];
 let createCalls = 0;
@@ -30,12 +34,25 @@ let createCalls = 0;
 let createAnswersLost = 0;
 // the instance the next create makes is not listed yet
 let createUnlisted = false;
-// the provider refuses the next create for lack of capacity
-let createRefused = false;
+// the provider refuses the next create for lack of capacity (after it was
+// sent, or before)
+let createRefused: boolean | "before-send" = false;
 let loseLeaseDuringCreate = false;
+// runs inside the provider's create: before it sends (`beforeSend`), or
+// after it made the instance
+let beforeCreateSends: (() => void) | undefined;
+let afterCreateMade: (() => void) | undefined;
 let lookupError: Error | undefined;
-// the next writes of the id the create returned fail with this SQLSTATE
-let idWriteConflicts: { code: string; times: number } | undefined;
+// runs while a lookup is under way
+let duringLookup: (() => void) | undefined;
+const lookupScopes: any[] = [];
+// the next writes of an instance id (by the create's answer, or by a lookup
+// by name) fail with this SQLSTATE
+let idWriteConflicts:
+  | { code: string; times: number; by?: "create" | "name" }
+  | undefined;
+let alertFailures = 0;
+let alertAttempts = 0;
 // the first work heartbeat, or VM read, after a create fails
 let heartbeatAfterCreateError: Error | undefined;
 let readAfterCreateError: Error | undefined;
@@ -51,7 +68,15 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
 }));
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
+  // as the real one: a failure throws (errorOnFail), and a subject already
+  // sent is dropped (dedupBySubject)
   default: async (alert: any) => {
+    alertAttempts += 1;
+    if (alertFailures > 0) {
+      alertFailures -= 1;
+      throw new Error("messages unavailable");
+    }
+    if (alerts.some((a) => a.subject === alert.subject)) return;
     alerts.push(alert);
   },
 }));
@@ -103,7 +128,8 @@ jest.mock("./db", () => {
         idWriteConflicts &&
         idWriteConflicts.times > 0 &&
         patch.provider_instance_id &&
-        patch.metadata?.provider_create?.resolved_by === "create"
+        patch.metadata?.provider_create?.resolved_by ===
+          (idWriteConflicts.by ?? "create")
       ) {
         idWriteConflicts.times -= 1;
         const { code } = idWriteConflicts;
@@ -178,10 +204,20 @@ jest.mock("./provider", () => {
         },
       };
     },
-    findProviderComputeInstanceIdByName: async (vm: ComputeVmRow) => {
+    findProviderComputeInstanceIdByName: async (
+      vm: ComputeVmRow,
+      scope: any,
+    ) => {
       log.push("provider:find");
+      lookupScopes.push(scope);
+      duringLookup?.();
       if (lookupError) throw lookupError;
-      return instances.find((i) => i.name === nameOf(vm) && !i.unlisted)?.id;
+      return actual.pickProviderInstanceIdByName(
+        instances
+          .filter((i) => !i.unlisted)
+          .map((i) => ({ instance_id: i.id, name: i.name })),
+        nameOf(vm),
+      );
     },
     ensureProviderComputePublicAddress: async () => ({
       id: "addr-1",
@@ -196,6 +232,13 @@ jest.mock("./provider", () => {
       opts?: { beforeSend?: () => Promise<void> },
     ) => {
       createCalls += 1;
+      beforeCreateSends?.();
+      if (createRefused === "before-send") {
+        createRefused = false;
+        const { ComputeCapacityError } =
+          jest.requireActual("./providers/types");
+        throw new ComputeCapacityError(vm.machine_type, vm.region);
+      }
       await opts?.beforeSend?.();
       log.push("provider:create");
       if (createRefused) {
@@ -205,16 +248,18 @@ jest.mock("./provider", () => {
         throw new ComputeCapacityError(vm.machine_type, vm.region);
       }
       const name = nameOf(vm);
-      let instance = instances.find((i) => i.name === name);
+      let instance = instances.find((i) => i.name === name && !i.deleting);
       if (!instance) {
         instance = {
-          id: `${name}-id-${createCalls}`,
+          // (a GCP instance's id is its name)
+          id: vm.provider === "gcp" ? name : `${name}-id-${createCalls}`,
           name,
           status: "running",
           unlisted: createUnlisted,
         };
         instances.push(instance);
       }
+      afterCreateMade?.();
       if (loseLeaseDuringCreate) markCurrentComputeWorkLeaseLost();
       if (createAnswersLost > 0) {
         createAnswersLost -= 1;
@@ -355,8 +400,14 @@ beforeEach(() => {
   createUnlisted = false;
   createRefused = false;
   loseLeaseDuringCreate = false;
+  beforeCreateSends = undefined;
+  afterCreateMade = undefined;
   lookupError = undefined;
+  duringLookup = undefined;
+  lookupScopes.length = 0;
   idWriteConflicts = undefined;
+  alertFailures = 0;
+  alertAttempts = 0;
   heartbeatAfterCreateError = undefined;
   readAfterCreateError = undefined;
   log.length = 0;
@@ -515,9 +566,13 @@ describe.each(cases)("%s", (_label, makeVm, generation) => {
       state: "confirmed",
       instance_id: NEW_ID,
     });
-    // after the create: its id write, and nothing else
+    // after the create: its id write, and the reconcile that follows up a
+    // create answered after the lease was lost; nothing else
     const afterCreate = log.slice(log.indexOf("provider:create") + 1);
-    expect(afterCreate).toEqual(["vm:metadata,provider_instance_id"]);
+    expect(afterCreate).toEqual([
+      "vm:metadata,provider_instance_id",
+      "enqueue:reconcile",
+    ]);
     expect(vmRow.state).toBe("provisioning");
     expect(vmRow.metadata.provision_failures).toBeUndefined();
     expect(providerCalls()).toEqual(["provider:create"]);
@@ -548,14 +603,17 @@ describe("a reconcile of a stopped VM whose create's answer was lost", () => {
     vmRow = { ...vmRow, desired_state: "stopped", state: "failed" };
     // not listed, but too soon to tell: nothing is written
     await expect(work("reconcile", spaced(1))).rejects.toThrow(
-      "is not listed by its name 'box-instance' yet",
+      "is not found by its name 'box-instance' yet",
     );
     expect(vmRow.state).toBe("failed");
     expect(vmRow.metadata.provider_create.state).toBe("pending");
     await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS);
     expect(vmRow).toMatchObject({ state: "stopped", desired_state: "stopped" });
     expect(vmRow.metadata.provider_create.state).toBe("absent");
-    expect(alerts).toEqual([]);
+    // taken as never made: an alert, once
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].subject).toContain("was never listed");
+    expect(alerts[0].subject).toContain("generation 2");
     // marked absent: later passes do not look it up again
     log.length = 0;
     await work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS + 60_000);
@@ -576,7 +634,7 @@ describe.each(cases)(
       createAnswersLost = 1;
       createUnlisted = true;
       await expect(work("provision", spaced(0))).rejects.toThrow(
-        "is not listed by its name 'box-instance' yet",
+        "is not found by its name 'box-instance' yet",
       );
       const expectNotStopped = () => {
         expect(vmRow.desired_state).toBe("stopped");
@@ -591,7 +649,9 @@ describe.each(cases)(
       };
       expectNotStopped();
       // a later pass, still within the settle time and still not listed
-      await expect(work("reconcile", spaced(1))).rejects.toThrow("not listed");
+      await expect(work("reconcile", spaced(1))).rejects.toThrow(
+        "not found by its name",
+      );
       expectNotStopped();
       // not an unresolvable lookup: no alert
       expect(alerts).toEqual([]);
@@ -606,20 +666,50 @@ describe.each(cases)(
       expect(vmRow.metadata.provision_failures).toBeUndefined();
     });
 
-    it("a VM meant to run is not held up within the settle time: reconcile goes on to its next create", async () => {
+    it("no second create while the first is not listed: reconcile, start and a provision retry wait, then its instance is adopted", async () => {
       vmRow = makeVm();
       createAnswersLost = 1;
       createUnlisted = true;
       await expect(work("provision", spaced(0))).rejects.toThrow(
         "provider timed out",
       );
-      // meant to run: reconcile goes on (its next create adopts the
-      // instance by name)
-      await expect(work("reconcile", spaced(1))).rejects.toThrow(
+      expect(createCalls).toBe(1);
+      // every path into a create waits, uncounted, through reconcile
+      for (const [i, action] of [
+        [1, "reconcile"],
+        [2, "start"],
+        [3, "provision"],
+      ] as const) {
+        const waiting = work(action, spaced(i));
+        await expect(waiting).rejects.toThrow("not found by its name");
+        await expect(waiting).rejects.toMatchObject({
+          retryAction: "reconcile",
+          failureState: null,
+        });
+      }
+      expect(createCalls).toBe(1);
+      expect(instances).toHaveLength(1);
+      expect(vmRow.metadata.provider_create).toMatchObject({
+        generation,
+        state: "pending",
+      });
+      expect(vmRow.metadata.provision_failures.count).toBe(1);
+      // listed now: a provision retry adopts it (no create), and reconciles
+      instances[0].unlisted = false;
+      const adopted = work("provision", spaced(4));
+      await expect(adopted).rejects.toMatchObject({ retryAction: "reconcile" });
+      expect(createCalls).toBe(1);
+      expect(vmRow.provider_instance_id).toBe(NEW_ID);
+      // reconcile brings up the adopted instance (its readiness fails here)
+      await expect(work("reconcile", spaced(5))).rejects.toThrow(
         READINESS_ERROR,
       );
-      expect(vmRow.provider_instance_id).toBe(NEW_ID);
-      expect(instances).toHaveLength(1);
+      expect(createCalls).toBe(1);
+      expect(log).toContain(`provider:inspect:${NEW_ID}`);
+      // and the owner's stop stops it
+      vmRow = { ...vmRow, desired_state: "stopped" };
+      await work("stop", spaced(6));
+      expectNewInstanceStopped();
     });
   },
 );
@@ -653,5 +743,266 @@ describe("(scope) a lookup that cannot see the VM's scope", () => {
     expect(vmRow.state).toBe("failed");
     expect(vmRow.metadata.provider_create.state).toBe("pending");
     expect(alerts).toHaveLength(1);
+  });
+});
+
+describe("one pending create at a time", () => {
+  // another worker's create of this generation, sent while this attempt
+  // was getting ready to send its own
+  const foreignPending = () => {
+    vmRow = {
+      ...vmRow,
+      metadata: {
+        ...vmRow.metadata,
+        provider_create: {
+          generation: vmRow.instance_generation,
+          provider: "nebius",
+          name: "box-instance",
+          state: "pending",
+          requested_at: new Date(spaced(0)).toISOString(),
+          region: "eu-north1",
+          zone: null,
+          prior_instance_id: vmRow.provider_instance_id,
+        },
+      },
+    };
+  };
+
+  it("a create is not sent while another is pending, and never replaces its mark", async () => {
+    vmRow = replacement();
+    beforeCreateSends = foreignPending;
+    const refused = work("provision", spaced(0));
+    await expect(refused).rejects.toThrow("still unresolved; no other is sent");
+    await expect(refused).rejects.toMatchObject({ retryAction: "reconcile" });
+    expect(log).not.toContain("provider:create");
+    expect(instances).toEqual([]);
+    expect(vmRow.metadata.provider_create).toMatchObject({
+      state: "pending",
+      requested_at: new Date(spaced(0)).toISOString(),
+    });
+  });
+
+  it("a refusal before this attempt sent anything leaves another attempt's pending mark", async () => {
+    vmRow = replacement();
+    beforeCreateSends = foreignPending;
+    createRefused = "before-send";
+    await work("provision", spaced(0));
+    expect(vmRow.metadata.provider_create).toMatchObject({ state: "pending" });
+  });
+});
+
+describe("where the create was sent", () => {
+  it("GCP: the instance is looked up in the zone the create was sent to, even after the VM's zone changed", async () => {
+    vmRow = nebiusVm({
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      ready_at: new Date(T0 - 3_600_000),
+      metadata: { provider_generation_provisioning: false },
+    });
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "provider timed out",
+    );
+    expect(vmRow.metadata.provider_create).toMatchObject({
+      zone: "us-west1-a",
+      region: "us-west1",
+    });
+    // a later placement moved the VM
+    vmRow = { ...vmRow, zone: "us-west1-b", desired_state: "stopped" };
+    await work("stop", spaced(1));
+    expect(lookupScopes).toEqual([{ region: "us-west1", zone: "us-west1-a" }]);
+  });
+});
+
+describe("the previous generation's instance is not the new one", () => {
+  it("Nebius: an instance found by name with the previous generation's id is not confirmed; the new one is, once listed", async () => {
+    vmRow = replacement();
+    // the previous generation's instance is still listed (being deleted)
+    instances = [
+      {
+        id: "box-instance-id-prior",
+        name: "box-instance",
+        status: "running",
+        deleting: true,
+      },
+    ];
+    createAnswersLost = 1;
+    createUnlisted = true;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    vmRow = { ...vmRow, desired_state: "stopped" };
+    await expect(work("stop", spaced(1))).rejects.toThrow("not found");
+    expect(vmRow.metadata.provider_create.state).toBe("pending");
+    expect(vmRow.provider_instance_id).toBe("box-instance-id-prior");
+    // the old one is gone, the new one listed
+    instances = instances.filter((i) => !i.deleting);
+    instances[0].unlisted = false;
+    await work("stop", spaced(2));
+    expectNewInstanceStopped();
+  });
+
+  it("GCP: the instance id is its name, so the name found is confirmed", async () => {
+    vmRow = nebiusVm({
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      ready_at: new Date(T0 - 3_600_000),
+      metadata: { provider_generation_provisioning: false },
+    });
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    expect(vmRow.metadata.provider_create).toMatchObject({
+      state: "pending",
+      prior_instance_id: "box-instance",
+    });
+    vmRow = { ...vmRow, desired_state: "stopped" };
+    await work("stop", spaced(1));
+    expect(vmRow.metadata.provider_create).toMatchObject({
+      state: "confirmed",
+      instance_id: "box-instance",
+    });
+    expect(log).toContain("provider:stop:box-instance");
+  });
+});
+
+describe("the settle time", () => {
+  it("counts only lookups that started after it: one that started before and ended after leaves the create pending", async () => {
+    vmRow = replacement();
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    instances = []; // (never made)
+    vmRow = { ...vmRow, desired_state: "stopped", state: "failed" };
+    duringLookup = () => {
+      duringLookup = undefined;
+      jest.setSystemTime(spaced(0) + PROVIDER_CREATE_SETTLE_MS + 60_000);
+    };
+    await expect(
+      work("reconcile", spaced(0) + PROVIDER_CREATE_SETTLE_MS - 1_000),
+    ).rejects.toThrow("not found by its name");
+    expect(vmRow.metadata.provider_create.state).toBe("pending");
+    expect(vmRow.state).toBe("failed");
+  });
+});
+
+describe("a create answered late", () => {
+  it("after the create was taken as absent and the VM stopped: the id is saved, and a reconcile is queued to stop the instance", async () => {
+    vmRow = replacement();
+    // while the provider makes the instance, the lease lapses, and another
+    // worker takes the create as absent and stops the VM
+    afterCreateMade = () => {
+      vmRow = {
+        ...vmRow,
+        desired_state: "stopped",
+        state: "stopped",
+        metadata: {
+          ...vmRow.metadata,
+          provider_create: {
+            ...vmRow.metadata.provider_create,
+            state: "absent",
+            resolved_by: "name",
+          },
+        },
+      };
+    };
+    loseLeaseDuringCreate = true;
+    jest.setSystemTime(spaced(0));
+    await expect(
+      runWithComputeWorkLease(
+        { id: "w", worker_id: "worker-1", attempt: 1 },
+        () =>
+          handleComputeWork({
+            id: "w",
+            resource_kind: "vm",
+            resource_id: vmRow.id,
+            action: "provision",
+            idempotency_key: "provision",
+          } as any),
+      ),
+    ).rejects.toBeInstanceOf(ComputeWorkLeaseLostError);
+    expect(vmRow.provider_instance_id).toBe(NEW_ID);
+    expect(vmRow.metadata.provider_create.state).toBe("confirmed");
+    expect(log.slice(log.indexOf("provider:create") + 1)).toEqual([
+      "vm:metadata,provider_instance_id",
+      "enqueue:reconcile",
+    ]);
+    // the queued reconcile stops it
+    await work("reconcile", spaced(1));
+    expect(log).toContain(`provider:stop:${NEW_ID}`);
+    expect(instances).toEqual([]);
+  });
+
+  it("(held lease) for a VM stopped while it was created: a reconcile is queued too", async () => {
+    vmRow = replacement();
+    afterCreateMade = () => {
+      vmRow = { ...vmRow, desired_state: "stopped" };
+    };
+    await work("provision", spaced(0));
+    const afterCreate = log.slice(log.indexOf("provider:create") + 1);
+    expect(afterCreate.slice(0, 2)).toEqual([
+      "vm:metadata,provider_instance_id",
+      "enqueue:reconcile",
+    ]);
+    expect(log).toContain(`provider:stop:${NEW_ID}`);
+  });
+});
+
+describe("a stop replayed after the VM was started again", () => {
+  it("a lock conflict while a stop resolves the create retries through reconcile; the stop replayed later does not stop the running VM", async () => {
+    vmRow = replacement({ dns_state: "ready" });
+    vmRow = { ...vmRow, public_ip: "1.2.3.4", dns_state: "ready" };
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    // a billing stop
+    vmRow = { ...vmRow, desired_state: "stopped", state: "stopping" };
+    idWriteConflicts = { code: "40P01", times: 1, by: "name" };
+    const stopping = work("stop", spaced(1));
+    await expect(stopping).rejects.toBeInstanceOf(RetryableComputeWorkError);
+    await expect(stopping).rejects.toMatchObject({
+      retryAction: "reconcile",
+      failureState: null,
+    });
+    expect(log.filter((e) => e.startsWith("provider:stop"))).toEqual([]);
+    // the owner starts it again, and it becomes ready on the instance found
+    // by name
+    vmRow = {
+      ...vmRow,
+      desired_state: "running",
+      state: "ready",
+      provider_instance_id: NEW_ID,
+      metadata: {
+        ...vmRow.metadata,
+        provider_create: {
+          ...vmRow.metadata.provider_create,
+          state: "confirmed",
+          instance_id: NEW_ID,
+        },
+        provider_generation_provisioning: false,
+      },
+    };
+    // the raw stop, replayed
+    await work("stop", spaced(2));
+    expect(log.filter((e) => e.startsWith("provider:stop"))).toEqual([]);
+    expect(instances.map(({ id }) => id)).toEqual([NEW_ID]);
+    expect(vmRow).toMatchObject({ desired_state: "running", state: "ready" });
+  });
+});
+
+describe("admin alert delivery", () => {
+  it("a failed send is not recorded: the next failed lookup sends it", async () => {
+    vmRow = replacement();
+    createAnswersLost = 1;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    vmRow = { ...vmRow, desired_state: "stopped" };
+    lookupError = new Error("provider API unavailable");
+    alertFailures = 1;
+    await expect(work("stop", spaced(1))).rejects.toThrow("unavailable");
+    expect(alertAttempts).toBe(1);
+    expect(alerts).toEqual([]);
+    await expect(work("stop", spaced(2))).rejects.toThrow("unavailable");
+    expect(alertAttempts).toBe(2);
+    expect(alerts).toHaveLength(1);
+    // recorded once sent: no more attempts
+    await expect(work("stop", spaced(3))).rejects.toThrow("unavailable");
+    expect(alertAttempts).toBe(2);
   });
 });

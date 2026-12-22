@@ -507,6 +507,33 @@ export function gcpInstanceIdForEgress(vm: ComputeVmRow): string | undefined {
   throw new Error(`compute VM '${vm.id}' has no GCP numeric instance id`);
 }
 
+// A GCP instance's id is its name, unique per zone: it is read in the zone
+// the create was sent to (an aggregated listing could skip an unreachable
+// zone and read as "none"). Only the API's own not-found is "none".
+export async function findGcpInstanceIdByName(
+  name: string,
+  scope: { region: string; zone?: string | null },
+  creds: any,
+): Promise<string | undefined> {
+  if (!scope.zone) {
+    throw new Error(`a GCP instance lookup of '${name}' needs its zone`);
+  }
+  try {
+    const instance = await gcpProvider.getInstance(
+      { provider: "gcp", instance_id: name, zone: scope.zone } as HostRuntime,
+      creds,
+    );
+    if (!instance) {
+      throw new Error(`GCP returned no instance for '${name}'`);
+    }
+    return name;
+  } catch (err) {
+    const code = (err as any)?.code;
+    if (code === 404 || code === 5) return undefined;
+    throw err;
+  }
+}
+
 async function listGcpInventory(
   opts: ProviderInventoryRequest,
 ): Promise<ProviderInventory | undefined> {
@@ -916,6 +943,7 @@ chmod 0600 /home/user/.ssh/authorized_keys
   setPricingModel: async (runtime, pricingModel, creds) => {
     await gcpProvider.setPricingModel(runtime, pricingModel, creds);
   },
+  findInstanceIdByName: findGcpInstanceIdByName,
   ensureSshAccess: ensureGcpSshAccess,
 
   ensurePublicAddress: ensureGcpPublicAddress,

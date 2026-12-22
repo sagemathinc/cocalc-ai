@@ -4,67 +4,159 @@
  */
 
 // The lookup that resolves a create whose instance id was never confirmed:
-// the id of the one instance with exactly the VM's instance name.
+// the id of the one instance with exactly the VM's instance name, looked up
+// where the create was sent. A lookup that cannot tell (an error, a scope it
+// cannot see, two instances of the name) fails; only the provider's own
+// "not found" is "none".
 
-let listed: { instance_id: string; name: string }[] = [];
-const listInstances = jest.fn(async () => listed);
+const gcpGetInstance = jest.fn();
+const nebiusListInstances = jest.fn();
 
-jest.mock("./providers", () => ({
-  ...jest.requireActual("./providers"),
-  getComputeProviderAdapter: () => ({
-    getContext: async () => ({ config: {}, creds: { region: "r" } }),
-    cloud: { listInstances },
-  }),
+jest.mock("@cocalc/cloud", () => {
+  const actual = jest.requireActual("@cocalc/cloud");
+  return {
+    ...actual,
+    GcpProvider: class {
+      getInstance = gcpGetInstance;
+    },
+    NebiusProvider: class {
+      listInstances = nebiusListInstances;
+    },
+  };
+});
+jest.mock("@cocalc/server/cloud/provider-context", () => ({
+  getProviderContext: jest.fn(async (_provider: string, opts: any) => ({
+    creds: { region: opts?.region },
+  })),
+}));
+jest.mock("./config", () => ({
+  ...jest.requireActual("./config"),
+  getComputeVmConfig: jest.fn(async () => ({ environment: "test" })),
 }));
 
-import { findProviderComputeInstanceIdByName } from "./provider";
+import {
+  findProviderComputeInstanceIdByName,
+  pickProviderInstanceIdByName,
+} from "./provider";
+import { findGcpInstanceIdByName } from "./providers/gcp";
 import type { ComputeVmRow } from "./types";
 
-const vm = {
-  provider: "nebius",
-  region: "eu-north1",
-  provider_instance_id: "id-of-previous-generation",
-  metadata: { provider_instance_name: "cocalc-box" },
-} as unknown as ComputeVmRow;
-
 beforeEach(() => {
-  listed = [];
-  listInstances.mockClear();
+  gcpGetInstance.mockReset();
+  nebiusListInstances.mockReset();
 });
 
-it("finds the instance by its exact name, not by the previous id", async () => {
-  listed = [
-    { instance_id: "id-2", name: "cocalc-box-2" },
-    { instance_id: "id-new", name: "cocalc-box" },
-  ];
-  await expect(findProviderComputeInstanceIdByName(vm)).resolves.toBe("id-new");
-  expect(listInstances).toHaveBeenCalledWith(
-    { region: "r" },
-    // (a listing that cannot see its scope fails, never lists nothing)
-    { namePrefix: "cocalc-box", strict: true },
-  );
+describe("pickProviderInstanceIdByName", () => {
+  it("the one instance of the exact name", () => {
+    expect(
+      pickProviderInstanceIdByName(
+        [
+          { instance_id: "id-2", name: "cocalc-box-2" },
+          { instance_id: "id-new", name: "cocalc-box" },
+        ],
+        "cocalc-box",
+      ),
+    ).toBe("id-new");
+  });
+
+  it("none of the name: undefined", () => {
+    expect(
+      pickProviderInstanceIdByName(
+        [{ instance_id: "id-2", name: "cocalc-box-2" }],
+        "cocalc-box",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("two of the name, or one without an id: an error, never a guess", () => {
+    expect(() =>
+      pickProviderInstanceIdByName(
+        [
+          { instance_id: "id-a", name: "cocalc-box" },
+          { instance_id: "id-b", name: "cocalc-box" },
+        ],
+        "cocalc-box",
+      ),
+    ).toThrow("2 provider instances are named 'cocalc-box'");
+    expect(() =>
+      pickProviderInstanceIdByName([{ name: "cocalc-box" }], "cocalc-box"),
+    ).toThrow("listed without an id");
+  });
 });
 
-it("no instance of the name: undefined", async () => {
-  listed = [{ instance_id: "id-2", name: "cocalc-box-2" }];
-  await expect(
-    findProviderComputeInstanceIdByName(vm),
-  ).resolves.toBeUndefined();
+describe("Nebius", () => {
+  const vm = {
+    provider: "nebius",
+    region: "eu-north1",
+    zone: null,
+    provider_instance_id: "id-of-previous-generation",
+    metadata: { provider_instance_name: "cocalc-box" },
+  } as unknown as ComputeVmRow;
+
+  it("lists strictly (no project is a failure, not 'none'), in the create's region", async () => {
+    nebiusListInstances.mockResolvedValue([
+      { instance_id: "id-new", name: "cocalc-box" },
+    ]);
+    await expect(
+      findProviderComputeInstanceIdByName(vm, { region: "us-central1" }),
+    ).resolves.toBe("id-new");
+    expect(nebiusListInstances).toHaveBeenCalledWith(
+      { region: "us-central1" },
+      { namePrefix: "cocalc-box", strict: true },
+    );
+  });
+
+  it("a listing that fails: the error propagates", async () => {
+    nebiusListInstances.mockRejectedValue(
+      new Error("nebius parentId is required to list instances"),
+    );
+    await expect(findProviderComputeInstanceIdByName(vm)).rejects.toThrow(
+      "parentId is required",
+    );
+  });
 });
 
-it("two instances of the name: an error, never a guess", async () => {
-  listed = [
-    { instance_id: "id-a", name: "cocalc-box" },
-    { instance_id: "id-b", name: "cocalc-box" },
-  ];
-  await expect(findProviderComputeInstanceIdByName(vm)).rejects.toThrow(
-    "2 provider instances are named 'cocalc-box'",
-  );
-});
+describe("GCP: read by name in the create's zone", () => {
+  const scope = (zone: string | null) => ({ region: "us-west1", zone });
 
-it("a provider that cannot be asked: the error propagates", async () => {
-  listInstances.mockRejectedValueOnce(new Error("provider API unavailable"));
-  await expect(findProviderComputeInstanceIdByName(vm)).rejects.toThrow(
-    "provider API unavailable",
-  );
+  it("found: its id is its name", async () => {
+    gcpGetInstance.mockResolvedValue({ name: "cocalc-box" });
+    await expect(
+      findGcpInstanceIdByName("cocalc-box", scope("us-west1-b"), {}),
+    ).resolves.toBe("cocalc-box");
+    expect(gcpGetInstance).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instance_id: "cocalc-box",
+        zone: "us-west1-b",
+      }),
+      {},
+    );
+  });
+
+  it("the API's not-found (404): none", async () => {
+    gcpGetInstance.mockRejectedValue(
+      Object.assign(new Error("The resource was not found"), { code: 404 }),
+    );
+    await expect(
+      findGcpInstanceIdByName("cocalc-box", scope("us-west1-b"), {}),
+    ).resolves.toBeUndefined();
+  });
+
+  it("any other error, even one that mentions 'not found', fails", async () => {
+    gcpGetInstance.mockRejectedValue(
+      Object.assign(new Error("zone us-west1-b was not found reachable"), {
+        code: 503,
+      }),
+    );
+    await expect(
+      findGcpInstanceIdByName("cocalc-box", scope("us-west1-b"), {}),
+    ).rejects.toThrow("not found reachable");
+  });
+
+  it("no zone: a failure, never 'none'", async () => {
+    await expect(
+      findGcpInstanceIdByName("cocalc-box", scope(null), {}),
+    ).rejects.toThrow("needs its zone");
+    expect(gcpGetInstance).not.toHaveBeenCalled();
+  });
 });

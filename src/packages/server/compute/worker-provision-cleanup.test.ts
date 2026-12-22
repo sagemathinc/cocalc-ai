@@ -941,24 +941,18 @@ describe("admin alerts", () => {
     expect(alerts[0].body).toContain("'box-instance'");
   });
 
-  it("a lock conflict on the unconfirmed-instance alert is retried, and the alert is not lost", async () => {
+  it("a lock conflict on the unconfirmed-instance alert's record: the alert is sent, and the give-up goes on", async () => {
     vmRow = nebiusWithReservedAddress();
     createFailures = PROVISION_FAILURE_LIMIT;
     await expect(work("provision", spaced(0))).rejects.toThrow();
     await expect(work("reconcile", spaced(1))).rejects.toThrow();
-    // the count and stop request apply; the alert's write conflicts
+    // the count and stop request apply; the alert's record (written only
+    // once it was sent) conflicts
     lockConflict = {
       code: "40P01",
       writing: "unconfirmed_instance_alerted_generation",
     };
-    await expect(work("reconcile", spaced(2))).rejects.toBeInstanceOf(
-      RetryableComputeWorkError,
-    );
-    expect(alerts).toEqual([]);
-    expect(vmRow.desired_state).toBe("stopped");
-    expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([]);
-    // the retry finishes the give-up, alerting once
-    await work("reconcile", spaced(3));
+    await work("reconcile", spaced(2));
     expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
     expect(instanceUpdates.filter((u) => u.terminal_reason)).toEqual([
       { deleted: true, terminal_reason: "provision_failed" },

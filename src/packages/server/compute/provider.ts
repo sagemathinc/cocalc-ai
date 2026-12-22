@@ -694,9 +694,10 @@ export async function releaseProviderComputePublicAddress(
   await getComputeProviderAdapter(vm.provider).releasePublicAddress(vm);
 }
 
-/** `beforeSend` runs once everything before the provider's create call
- * succeeded, right before the call: from then on the provider may make an
- * instance even if the call fails. */
+/** `beforeSend` runs right before the provider's create request is sent
+ * (inside the provider's create, after its own checks, disks and listing;
+ * not when it adopts an existing instance): from then on the provider may
+ * make an instance even if the call fails. */
 export async function createProviderComputeVm(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
@@ -723,8 +724,9 @@ export async function createProviderComputeVm(
     undefined,
     volume,
   );
-  await opts?.beforeSend?.();
-  return await adapter.cloud.createHost(spec, creds);
+  return await adapter.cloud.createHost(spec, creds, {
+    beforeSend: opts?.beforeSend,
+  });
 }
 
 export async function startProviderComputeVm(vm: ComputeVmRow) {
@@ -994,29 +996,46 @@ export function providerComputeInstanceName(
   return `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}`;
 }
 
-/** The id the provider assigned the instance named as this VM's, or
- * undefined when the provider lists no instance of that name. Throws when
- * the provider cannot be asked, when its listing cannot see the VM's scope
- * (e.g. no project configured), or when more than one instance has the
- * name. */
-export async function findProviderComputeInstanceIdByName(
-  vm: ComputeVmRow,
-): Promise<string | undefined> {
-  const name = providerComputeInstanceName(vm);
-  const { creds } = await context(vm.provider, vm.region);
-  const matches = (
-    await getComputeProviderAdapter(vm.provider).cloud.listInstances(creds, {
-      namePrefix: name,
-      // a listing that cannot see the VM's scope fails: never "absent"
-      strict: true,
-    })
-  ).filter((instance) => instance.name === name && !!instance.instance_id);
+/** The id of the one listed instance with exactly this name, or undefined
+ * when none has it. More than one is an error, never a guess. */
+export function pickProviderInstanceIdByName(
+  instances: { instance_id?: string; name?: string }[],
+  name: string,
+): string | undefined {
+  const matches = instances.filter((instance) => instance.name === name);
   if (matches.length > 1) {
     throw new Error(
       `${matches.length} provider instances are named '${name}'; expected at most one`,
     );
   }
+  if (matches[0] && !matches[0].instance_id) {
+    throw new Error(`provider instance '${name}' is listed without an id`);
+  }
   return matches[0]?.instance_id;
+}
+
+/** Where a create was sent: the instance is looked up there, even if the
+ * VM's placement changed since (a GCP instance name is unique per zone). */
+export interface ProviderCreateScope {
+  region: string;
+  zone?: string | null;
+}
+
+/** The id the provider assigned the instance named as this VM's in `scope`,
+ * or undefined when the provider has no instance of that name there. Throws
+ * when the provider cannot be asked, when the lookup cannot see that scope
+ * (e.g. no project configured), or when more than one instance has the
+ * name. */
+export async function findProviderComputeInstanceIdByName(
+  vm: ComputeVmRow,
+  scope: ProviderCreateScope = { region: vm.region, zone: vm.zone },
+): Promise<string | undefined> {
+  const { creds } = await context(vm.provider, scope.region);
+  return await getComputeProviderAdapter(vm.provider).findInstanceIdByName(
+    providerComputeInstanceName(vm),
+    scope,
+    creds,
+  );
 }
 
 export async function setProviderComputePricing(

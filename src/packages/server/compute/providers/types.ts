@@ -197,6 +197,16 @@ export interface ManagedComputeProviderAdapter {
     pricingModel: "spot" | "on_demand",
     creds: any,
   ): Promise<void>;
+  /** The id of the instance with this exact name in `scope` (its region,
+   * and zone where names are unique per zone), or undefined when there is
+   * none. Throws when the provider cannot be asked or cannot see that scope,
+   * and when more than one instance has the name: a lookup that cannot
+   * tell must never answer "none". */
+  findInstanceIdByName(
+    name: string,
+    scope: { region: string; zone?: string | null },
+    creds: any,
+  ): Promise<string | undefined>;
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;
