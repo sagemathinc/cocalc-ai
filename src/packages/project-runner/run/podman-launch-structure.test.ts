@@ -120,7 +120,13 @@ const PROCESS_INVENTORY: Record<string, number> = {
   "project-host/rustic-backup-browser.ts": 2,
   "project-host/rustic-cache-maintenance.ts": 1,
   "project-host/shared-browser-containers.ts": 2,
-  "project-host/storage-admission.ts": 1,
+  // The storage gate's two root-helper runs, both execFile of /usr/bin/sudo
+  // -n cocalc-runtime-storage with fixed argv (no shell): the pool policy
+  // setter (set-project-pool-pressure-mode normal|protect, 5 s timeout) and,
+  // new in #1842, the read-only project-io-normal-limits read of the pool's
+  // normal budget (no arguments, 10 s timeout, one at a time and at most
+  // once a minute).
+  "project-host/storage-admission.ts": 2,
   "project-host/upgrade.ts": 4,
   "lite/http.ts": 1,
   "lite/hub/acp/executor/local.ts": 2,
@@ -205,7 +211,19 @@ const HELPER_CALLS: Record<string, number> = {
   // started runtime and uid/gid maps, or removal).
   "project-host/shared-browser-containers.ts": 17,
   "project-host/snapshot-backup-maintenance.ts": 22,
-  "project-host/storage-admission.ts": 4,
+  // Calls that reach the storage gate's two sudo helper runs (#1842 moved
+  // the policy run into a setter object and added the budget read):
+  // - the budget read: deps.readNormalLimits in refresh(), refresh() from
+  //   sample(), createPoolEvidence wiring the real execFile, and
+  //   readProjectPoolDisksIdle from the pool verdict;
+  // - the controller's three sample() calls: backgroundDeferralReason,
+  //   admit, and the first sample at construction;
+  // - the policy setter: deps.run, its seq-bound retry of request(), and
+  //   createPoolPolicySetter wiring the real execFile;
+  // - the two controller constructions (start, and lazily in controller())
+  //   that hand the setter in as onPressureStateChange, and the
+  //   controller() call in admit.
+  "project-host/storage-admission.ts": 13,
   // Artifact downloads and checksums in subprocesses (#1789), each through
   // runCommandCapture (spawn with an argv array, no shell, a timeout):
   // - sha256File runs `sha256sum -- <archive>` (it hashed in-process before),
