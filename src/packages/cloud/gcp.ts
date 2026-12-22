@@ -2735,9 +2735,12 @@ export class GcpProvider implements CloudProvider {
 
   async listInstances(
     creds: any,
-    opts?: { namePrefix?: string },
+    opts?: { namePrefix?: string; strict?: boolean },
   ): Promise<RemoteInstance[]> {
     const credentials = parseCredentials(creds ?? {});
+    if (opts?.strict && !credentials.projectId) {
+      throw new Error("a GCP project id is required to list instances");
+    }
     const client = new InstancesClient(credentials);
     const instances: RemoteInstance[] = [];
     for await (const [zoneName, scopedList] of client.aggregatedListAsync({

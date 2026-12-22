@@ -1976,11 +1976,16 @@ export class NebiusProvider implements CloudProvider {
 
   async listInstances(
     creds: NebiusProviderCreds,
-    opts?: { namePrefix?: string },
+    opts?: { namePrefix?: string; strict?: boolean },
   ): Promise<RemoteInstance[]> {
     await using client = new NebiusClient(creds);
     const parentId = client.parentId();
-    if (!parentId) return [];
+    if (!parentId) {
+      if (opts?.strict) {
+        throw new Error("nebius parentId is required to list instances");
+      }
+      return [];
+    }
     // every page: a caller looking for one name must not miss it on a later
     // page
     const items: NonNullable<

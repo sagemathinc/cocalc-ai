@@ -2140,3 +2140,19 @@ describe("GcpProvider", () => {
     expect(diskDeleteMock).not.toHaveBeenCalled();
   });
 });
+
+describe("GcpProvider.listInstances", () => {
+  it("a strict listing without a project id fails instead of listing nothing", async () => {
+    await expect(
+      new GcpProvider().listInstances(
+        {
+          service_account_json: JSON.stringify({
+            client_email: "svc@example.com",
+            private_key: "key",
+          }),
+        },
+        { namePrefix: "cocalc-box", strict: true },
+      ),
+    ).rejects.toThrow("project id is required");
+  });
+});

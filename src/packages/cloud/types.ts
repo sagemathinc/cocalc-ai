@@ -253,8 +253,11 @@ export interface CloudProvider {
     runtime: HostRuntime,
     creds: any,
   ): Promise<RemoteInstance | undefined>;
+  /** `strict`: a listing that cannot see its scope (e.g. no project
+   * configured) throws instead of returning no instances, so that a caller
+   * looking for one instance never takes "not configured" for "absent". */
   listInstances?(
     creds: any,
-    opts?: { namePrefix?: string },
+    opts?: { namePrefix?: string; strict?: boolean },
   ): Promise<RemoteInstance[]>;
 }

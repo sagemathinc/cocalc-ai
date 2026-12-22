@@ -257,6 +257,17 @@ describe("Nebius client lifecycle", () => {
     expect(clientDisposeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("a strict listing without a parent fails instead of listing nothing", async () => {
+    await expect(
+      new NebiusProvider().listInstances(
+        { ...creds, parentId: "" },
+        { namePrefix: "cocalc-box", strict: true },
+      ),
+    ).rejects.toThrow("parentId is required");
+    expect(instancesListMock).not.toHaveBeenCalled();
+    expect(clientDisposeMock).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])(
     "waits for operation completion before disposal (failure=%s)",
     async (fail) => {
