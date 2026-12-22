@@ -1007,6 +1007,8 @@ export interface HostStorageAdmissionMetrics {
   project_pool_disks_idle?: boolean;
   /** Whether the pool's normal budget (read from the policy) was current. */
   project_pool_budget_source?: "policy" | "missing";
+  /** How long that budget has been missing on an enforcing host (alert at >= 10 min). */
+  project_pool_budget_missing_ms?: number;
   uncontained_io_full_avg10?: number;
   effective_io_full_avg10?: number;
   lifecycle_active: number;

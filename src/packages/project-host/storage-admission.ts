@@ -101,6 +101,7 @@ type StorageAdmissionInputs = {
   project_pool_disks_idle?: boolean;
   // whether the pool's normal budget for the near-cap check was current
   project_pool_budget_source?: "policy" | "missing";
+  project_pool_budget_missing_ms?: number;
   starting_projects: number;
   stopping_projects: number;
   btrfs_mutation_locks: number;
@@ -615,12 +616,32 @@ type PoolSamplerState = {
   // Retired devices are remembered: one that reappears in io.max, diskstats
   // or the inventory is required again, even while io.stat still omits it.
   retired: Set<string>;
+  // when the last step ran: a clock step back, or a gap over
+  // PROJECT_POOL_MAX_SAMPLE_GAP_MS, restarts every absence timing
+  last_at_ms?: number;
 };
 
 const POOL_DEVICE_RETIRE_MS = 10 * 60_000;
 
 function emptyPoolSamplerState(): PoolSamplerState {
   return { samples: [], required: new Map(), retired: new Set() };
+}
+
+// "major:minor" of every diskstats row that names a device, well-formed or
+// not: a tracked device whose row is truncated is uncertain, not absent.
+function diskstatsDevices(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const line of text.split("\n")) {
+    const fields = line.trim().split(/\s+/);
+    if (
+      fields.length >= 2 &&
+      /^\d+$/.test(fields[0]) &&
+      /^\d+$/.test(fields[1])
+    ) {
+      out.add(`${fields[0]}:${fields[1]}`);
+    }
+  }
+  return out;
 }
 
 // Every io.max line names a device and only well-formed known limits; a
@@ -630,10 +651,15 @@ function ioMaxWellFormed(text: string): boolean {
     const [device, ...fields] = line.trim().split(/\s+/);
     if (!device) continue;
     if (!/^\d+:\d+$/.test(device)) return false;
+    // exactly one each of rbps, wbps, riops and wiops ("max" allowed): a
+    // truncated row ("8:32 rbps=125829120", or a bare "8:48") is partial
+    const keys: string[] = [];
     for (const field of fields) {
       const match = /^(rbps|wbps|riops|wiops)=(max|\d+)$/.exec(field);
       if (match == null) return false;
+      keys.push(match[1]);
     }
+    if (keys.length !== 4 || new Set(keys).size !== 4) return false;
   }
   return true;
 }
@@ -682,8 +708,22 @@ function poolSamplerStep(
     }
   }
   const capped = (caps?.size ?? 0) > 0;
+  const named =
+    input.diskstats == null ? undefined : diskstatsDevices(input.diskstats);
+  const malformedTracked =
+    busy != null &&
+    named != null &&
+    [...required.keys()].some((d) => named.has(d) && !busy.has(d));
+  const gap =
+    state.last_at_ms == null ? undefined : input.at_ms - state.last_at_ms;
+  const continuous =
+    gap != null && gap > 0 && gap <= PROJECT_POOL_MAX_SAMPLE_GAP_MS;
   const certain =
-    pool != null && busy != null && caps != null && input.inventory != null;
+    pool != null &&
+    busy != null &&
+    caps != null &&
+    input.inventory != null &&
+    !malformedTracked;
   for (const [device, absentSince] of [...required]) {
     const absent =
       certain &&
@@ -693,17 +733,19 @@ function poolSamplerStep(
       !input.inventory!.has(device);
     if (!absent) {
       required.set(device, undefined);
-    } else if (absentSince == null) {
+    } else if (absentSince == null || !continuous) {
+      // the absence (re)starts now: it must be seen in every sample, with no
+      // gap and no clock step back, for the whole retirement time
       required.set(device, input.at_ms);
-    } else if (elapsedMs(absentSince, input.at_ms) >= POOL_DEVICE_RETIRE_MS) {
+    } else if (input.at_ms - absentSince >= POOL_DEVICE_RETIRE_MS) {
       required.delete(device);
       retired.add(device);
     }
   }
-  if (pool == null || busy == null || caps == null) {
+  if (pool == null || busy == null || caps == null || malformedTracked) {
     // unreadable or partial: the history is broken
     return {
-      state: { samples: [], required, retired },
+      state: { samples: [], required, retired, last_at_ms: input.at_ms },
       capped,
       idle: false,
       verdict: "no",
@@ -722,7 +764,7 @@ function poolSamplerStep(
     required: new Set(required.keys()),
   });
   return {
-    state: { samples, required, retired },
+    state: { samples, required, retired, last_at_ms: input.at_ms },
     capped,
     idle: verdict === "idle",
     verdict,
@@ -769,15 +811,26 @@ type PoolEvidenceDeps = {
   now: () => number;
   read: () => { diskstats?: string; iostat?: string; iomax?: string };
   maxUtilization: () => number;
-  // project-io-normal-limits; calls back once with an error or its stdout
-  readNormalLimits: (done: (err: unknown, stdout?: string) => void) => void;
+  // project-io-normal-limits; calls back once with an error or its output
+  readNormalLimits: (
+    done: (err: unknown, stdout?: string, stderr?: string) => void,
+  ) => void;
+  warn?: (message: string, fields: Record<string, unknown>) => void;
 };
 
 type PoolEvidenceResult = {
   capped: boolean;
   idle: boolean;
   budget_source: PoolBudgetSource;
+  // how long the budget has been missing on a host whose pool is capped
+  budget_missing_ms?: number;
 };
+
+// A failed or invalid read is logged at most this often; a budget missing
+// this long on a capped (enforcing) host is logged as a warning, once per
+// episode, and shows in budget_missing_ms meanwhile.
+const POOL_BUDGET_WARN_INTERVAL_MS = 10 * 60_000;
+const POOL_BUDGET_MISSING_ALERT_MS = 10 * 60_000;
 
 function createPoolEvidence(deps: PoolEvidenceDeps) {
   let state = emptyPoolSamplerState();
@@ -785,6 +838,10 @@ function createPoolEvidence(deps: PoolEvidenceDeps) {
   let refreshing = false;
   let attemptAt: number | undefined;
   let lastSource: PoolBudgetSource | undefined;
+  let lastReadWarnAt: number | undefined;
+  let missingSince: number | undefined;
+  let missingAlerted = false;
+  const warn = deps.warn ?? ((message, fields) => logger.warn(message, fields));
 
   const refresh = (at: number) => {
     if (refreshing) return;
@@ -796,10 +853,23 @@ function createPoolEvidence(deps: PoolEvidenceDeps) {
     }
     refreshing = true;
     attemptAt = at;
-    deps.readNormalLimits((err, stdout) => {
+    deps.readNormalLimits((err, stdout, stderr) => {
       refreshing = false;
       const budget = err ? undefined : parsePoolBudget(`${stdout ?? ""}`);
       policy = budget == null ? undefined : { at_ms: deps.now(), budget };
+      const now = deps.now();
+      if (
+        budget == null &&
+        (lastReadWarnAt == null ||
+          elapsedMs(lastReadWarnAt, now) >= POOL_BUDGET_WARN_INTERVAL_MS)
+      ) {
+        lastReadWarnAt = now;
+        warn("project pool normal limits read failed or invalid", {
+          err: err ? `${err}`.slice(0, 500) : undefined,
+          stderr: `${stderr ?? ""}`.trim().slice(0, 500) || undefined,
+          stdout_bytes: `${stdout ?? ""}`.length,
+        });
+      }
     });
   };
 
@@ -826,6 +896,24 @@ function createPoolEvidence(deps: PoolEvidenceDeps) {
       inventory: fresh ? new Set(policy!.budget.keys()) : undefined,
     });
     state = step.state;
+    if (source === "missing" && step.capped) {
+      missingSince ??= at;
+      const missingMs = elapsedMs(missingSince, at);
+      if (!missingAlerted && missingMs >= POOL_BUDGET_MISSING_ALERT_MS) {
+        missingAlerted = true;
+        warn("project pool normal budget missing on an enforcing host", {
+          missing_ms: missingMs,
+        });
+      }
+      return {
+        capped: step.capped,
+        idle: step.idle,
+        budget_source: source,
+        budget_missing_ms: missingMs,
+      };
+    }
+    missingSince = undefined;
+    missingAlerted = false;
     return { capped: step.capped, idle: step.idle, budget_source: source };
   };
   return { sample };
@@ -873,7 +961,8 @@ function readProjectPoolDisksIdle(): PoolEvidenceResult {
         "/usr/bin/sudo",
         ["-n", RUNTIME_STORAGE, "project-io-normal-limits"],
         { timeout: 10_000, maxBuffer: 1024 * 1024 },
-        (err, stdout) => done(err, `${stdout ?? ""}`),
+        (err, stdout, stderr) =>
+          done(err, `${stdout ?? ""}`, `${stderr ?? ""}`),
       ),
   });
   lastPoolVerdict = poolEvidence.sample();
@@ -984,6 +1073,9 @@ function defaultReadInputs(): StorageAdmissionInputs {
     project_pool_io_capped: pooled.capped,
     project_pool_disks_idle: pooled.idle,
     project_pool_budget_source: pooled.budget_source,
+    ...(pooled.budget_missing_ms != null
+      ? { project_pool_budget_missing_ms: pooled.budget_missing_ms }
+      : {}),
     starting_projects: (projectCounts.starting ?? 0) + preparingStartCount(),
     stopping_projects: projectCounts.stopping ?? 0,
     btrfs_mutation_locks: locks.length,
@@ -1397,6 +1489,12 @@ export function createStorageAdmissionController(
             project_pool_budget_source: lastInputs.project_pool_budget_source,
           }
         : {}),
+      ...(lastInputs.project_pool_budget_missing_ms != null
+        ? {
+            project_pool_budget_missing_ms:
+              lastInputs.project_pool_budget_missing_ms,
+          }
+        : {}),
       ...(uncontained != null
         ? { uncontained_io_full_avg10: uncontained }
         : {}),
@@ -1676,6 +1774,12 @@ function createPoolPolicySetter(deps: {
       .then(
         () =>
           new Promise<void>((resolve) => {
+            // queued behind an older call: skip if superseded (or reset)
+            // before it starts, so a stale mode is never written
+            if (mine !== seq) {
+              resolve();
+              return;
+            }
             deps.run(mode, (err, stderr) => {
               if (mine !== seq) {
                 // superseded meanwhile: its outcome is not the pool's policy

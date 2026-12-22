@@ -1318,6 +1318,194 @@ describe("storage admission controller", () => {
       expect(applied).toEqual(["protect"]);
     });
 
+    it("never starts a queued request that was superseded or reset", async () => {
+      // Review on #1842: protect in flight, normal queued behind it, then a
+      // reset (or a newer protect): the queued normal must never run.
+      const { createPoolPolicySetter } = _test;
+      for (const supersede of ["reset", "protect"] as const) {
+        const timers: Array<{ at: number; fn: () => void }> = [];
+        let clock = 0;
+        const later = (ms: number, fn: () => void) =>
+          timers.push({ at: clock + ms, fn });
+        const advance = async (to: number) => {
+          while (true) {
+            await new Promise((resolve) => setImmediate(resolve));
+            timers.sort((x, y) => x.at - y.at);
+            const next = timers[0];
+            if (next == null || next.at > to) break;
+            timers.shift();
+            clock = next.at;
+            next.fn();
+          }
+          clock = to;
+        };
+        const calls: string[] = [];
+        let physical = "none";
+        const setter = createPoolPolicySetter({
+          run: (mode, done) => {
+            calls.push(mode);
+            later(250, () => {
+              physical = mode;
+              done(null);
+            });
+          },
+          schedule: (fn, ms) => later(ms, fn),
+        });
+        setter.request("protect"); // starts at 0, finishes at 250 ms
+        await advance(100);
+        setter.request("normal"); // queued behind it
+        await advance(200);
+        if (supersede === "reset") setter.reset();
+        else setter.request("protect");
+        await advance(5_000);
+        expect(calls).toEqual(
+          supersede === "reset" ? ["protect"] : ["protect", "protect"],
+        );
+        expect(physical).toBe("protect");
+      }
+    });
+
+    it("treats truncated io.max rows as uncertain", () => {
+      // Review on #1842: no budget, 14400 reads/s against the 15000 cap at
+      // 30% busy; one sample with A's row truncated to its rbps must not
+      // drop the near-cap check for that sample.
+      const near = series(Array(60).fill(0.3), 14_400);
+      let state = emptyPoolSamplerState();
+      const out: boolean[] = [];
+      near.forEach((sample: any, i: number) => {
+        const truncated = i === 30;
+        const step = poolSamplerStep(state, {
+          at_ms: sample.at_ms,
+          diskstats: diskstatsLine("8:32", sample.busy_ms.get("8:32")),
+          iostat: iostatLine("8:32", sample.pool.get("8:32").rios),
+          iomax: truncated ? "8:32 rbps=125829120\n" : capsLine(7500),
+          maxUtilization: 0.5,
+        });
+        state = step.state;
+        out.push(step.idle);
+      });
+      expect(out).not.toContain(true);
+      // and a device seen only as "8:48" or "8:48 rbps=max" is not capped
+      for (const row of ["8:48\n", "8:48 rbps=max\n"]) {
+        expect(
+          poolSamplerStep(emptyPoolSamplerState(), {
+            at_ms: 0,
+            diskstats: "",
+            iostat: "",
+            iomax: capsLine(7500) + row,
+            maxUtilization: 0.5,
+            inventory: new Set(["8:32"]),
+          }).verdict,
+        ).toBe("no");
+      }
+    });
+
+    describe("retirement timing", () => {
+      // Review on #1842: B used, then gone everywhere from 150 s; retirement
+      // needs 10 min of absence seen in every sample, without gaps or a
+      // clock step back, and with B's diskstats row not merely truncated.
+      const step = (
+        state: any,
+        at_ms: number,
+        opts: { b?: boolean; truncatedB?: boolean } = {},
+      ) => {
+        const bThere = opts.b ?? at_ms < 150_000;
+        return poolSamplerStep(state, {
+          at_ms,
+          diskstats:
+            diskstatsLine("8:32", at_ms * 0.3) +
+            (bThere
+              ? diskstatsLine("8:48", at_ms * 0.9)
+              : opts.truncatedB
+                ? "   8 48 sdb 1 2 3\n"
+                : ""),
+          iostat:
+            iostatLine("8:32", at_ms) +
+            (bThere ? iostatLine("8:48", at_ms) : ""),
+          iomax:
+            capsLine(7500, "8:32") + (bThere ? capsLine(7500, "8:48") : ""),
+          maxUtilization: 0.5,
+          inventory: new Set(bThere ? ["8:32", "8:48"] : ["8:32"]),
+        });
+      };
+      const run = (
+        times: number[],
+        opts: (t: number, i: number) => any = () => ({}),
+      ) => {
+        let state = emptyPoolSamplerState();
+        times.forEach((t, i) => {
+          state = step(state, t, opts(t, i)).state;
+        });
+        return state;
+      };
+      const every5 = (from: number, to: number) =>
+        Array.from(
+          { length: (to - from) / 5_000 + 1 },
+          (_, i) => from + i * 5_000,
+        );
+
+      it("retires B after 10 min of continuous verified absence", () => {
+        expect(run(every5(0, 745_000)).required.has("8:48")).toBe(true);
+        expect(run(every5(0, 755_000)).required.has("8:48")).toBe(false);
+      });
+
+      it("restarts the timing after a clock step back", () => {
+        // at 155 s the clock reads 125 s
+        // (B gone from index 30, t=150 s, on)
+        const times = [
+          ...every5(0, 150_000),
+          125_000,
+          ...every5(130_000, 720_000),
+        ];
+        expect(
+          run(times, (_t, i) => ({ b: i < 30 })).required.has("8:48"),
+        ).toBe(true);
+      });
+
+      it("restarts the timing after a gap in the samples", () => {
+        const times = [...every5(0, 150_000), 755_000];
+        expect(run(times).required.has("8:48")).toBe(true);
+      });
+
+      it("does not count a truncated diskstats row as absence", () => {
+        const state = run(every5(0, 1_200_000), (t) => ({
+          truncatedB: t >= 150_000,
+        }));
+        expect(state.required.has("8:48")).toBe(true);
+      });
+    });
+
+    it("warns on failed reads (throttled) and on a long-missing budget", () => {
+      const warnings: string[] = [];
+      let t = 0;
+      const calls: Function[] = [];
+      const evidence = createPoolEvidence({
+        now: () => t,
+        read: () => ({
+          diskstats: diskstatsLine("8:32", t * 0.3),
+          iostat: iostatLine("8:32", t),
+          iomax: capsLine(7500),
+        }),
+        maxUtilization: () => 0.5,
+        readNormalLimits: (done) =>
+          calls.push(() => done(new Error("exit 1"), "", "sudo: denied")),
+        warn: (message) => warnings.push(message),
+      });
+      let last: any;
+      for (t = 0; t <= 1_500_000; t += 5_000) {
+        while (calls.length) calls.shift()!();
+        last = evidence.sample();
+      }
+      const reads = warnings.filter((w) => w.includes("read failed"));
+      // one per 10 min over 25 min of failures
+      expect(reads.length).toBe(3);
+      expect(
+        warnings.filter((w) => w.includes("missing on an enforcing host")),
+      ).toHaveLength(1);
+      expect(last.budget_source).toBe("missing");
+      expect(last.budget_missing_ms).toBeGreaterThanOrEqual(1_500_000 - 5_000);
+    });
+
     it("counts the stall while the pool is near its own normal cap", () => {
       // SA on #1842: the pool cap is the host's budget for the disk; at 90%
       // of it the stall is the host at its budget, not one project's cap.
