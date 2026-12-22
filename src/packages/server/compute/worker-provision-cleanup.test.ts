@@ -129,6 +129,11 @@ jest.mock("./db", () => ({
       const { code } = lockConflict;
       lockConflict.times = (lockConflict.times ?? 1) - 1;
       if (lockConflict.times <= 0) lockConflict = undefined;
+      if (code === "lease-lost") {
+        const { ComputeWorkLeaseLostError } =
+          jest.requireActual("./work-lease");
+        throw new ComputeWorkLeaseLostError();
+      }
       throw Object.assign(new Error(`lock conflict ${code}`), { code });
     }
     return { vm: writeVm(patch), applied: true };
@@ -300,6 +305,7 @@ import {
   PROVISION_FAILURE_SPACING_MS,
   RetryableComputeWorkError,
 } from "./worker";
+import { ComputeWorkLeaseLostError } from "./work-lease";
 
 // the per-start give-up gate (off by default), on for the tests that need it
 const withPerStartGiveUp = () => {
@@ -962,6 +968,129 @@ it("an accepted create whose instance is gone by the give-up still bills its boo
   expect(billingCalls.filter((c) => c.billing_state === "stopped")).toEqual([
     { billing_state: "stopped", started_at: new Date(spaced(2)) },
   ]);
+});
+
+describe("recording an accepted create's boot storage", () => {
+  // Recording that an accepted create has boot storage is best effort,
+  // and comes after the assigned id is saved.
+  it("Nebius: a lock conflict recording boot storage after an accepted create is not a failure: the VM comes up", async () => {
+    vmRow = nebiusWithReservedAddress();
+    instanceIds = "assigned";
+    readinessOk = true;
+    // two creates fail; the third is accepted, and recording that it has
+    // boot storage conflicts once (counted, it would be the give-up)
+    createFailures = 2;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    lockConflict = { code: "40P01", writing: "boot_storage_generation" };
+    await work("reconcile", spaced(2));
+    expect(lockConflict).toBeUndefined(); // the conflict happened
+    expect(createCalls).toBe(3);
+    expect(vmRow.provider_instance_id).toBe("box-instance-id-3");
+    expect(vmRow).toMatchObject({ state: "ready", desired_state: "running" });
+    expect(providerStops()).toBe(0);
+    expect(vmRow.metadata.boot_storage_generation).toBeUndefined();
+    // the next inspection that finds the instance records it
+    await work("reconcile", spaced(3));
+    expect(vmRow.metadata.boot_storage_generation).toBe(
+      vmRow.instance_generation,
+    );
+  });
+
+  it("Nebius: a lost lease recording boot storage leaves the assigned id saved", async () => {
+    vmRow = nebiusWithReservedAddress();
+    instanceIds = "assigned";
+    lockConflict = { code: "lease-lost", writing: "boot_storage_generation" };
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      ComputeWorkLeaseLostError,
+    );
+    expect(lockConflict).toBeUndefined(); // the lease was lost there
+    expect(vmRow.provider_instance_id).toBe("box-instance-id-1");
+  });
+
+  it("Nebius replacement: a give-up after a conflict recording boot storage stops the new instance, by its id, never the prior one", async () => {
+    // ready before (generation 1, its instance since deleted); a new
+    // generation is provisioned while the VM still holds the prior id
+    vmRow = vm("nebius", {
+      provider_instance_id: "box-instance-id-old",
+      ready_at: new Date(T0 - 3_600_000),
+      metadata: { provider_instance_name: "box-instance" },
+    });
+    instanceIds = "assigned";
+    createFailures = 2;
+    await expect(work("provision", spaced(0))).rejects.toThrow();
+    expect(vmRow.instance_generation).toBe(2);
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    // the third create is accepted; recording its boot storage conflicts
+    // (not counted); its readiness check then fails: the third failure
+    lockConflict = { code: "40P01", writing: "boot_storage_generation" };
+    await work("reconcile", spaced(2));
+    expect(lockConflict).toBeUndefined(); // the conflict happened
+    expect(createCalls).toBe(3);
+    // the new instance's id was kept; the give-up reached and stopped it
+    // (a Nebius stop deletes it), never the prior id
+    expect(vmRow.provider_instance_id).toBe("box-instance-id-3");
+    expect(log).toContain("provider:stop");
+    expect(remaining()).toEqual([]);
+    expect(vmRow).toMatchObject({
+      state: "stopped",
+      desired_state: "stopped",
+      billing_state: "stopped",
+      error: giveUpError,
+    });
+    expect(billingCalls.filter((c) => c.billing_state === "stopped")).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(2)) },
+    ]);
+  });
+});
+
+describe("boot storage found by an inspection", () => {
+  const stoppedBilling = () =>
+    billingCalls.filter((c) => c.billing_state === "stopped");
+  const running = () => [
+    {
+      id: "box-instance",
+      name: "box-instance",
+      status: "running",
+      ip: "1.2.3.4",
+    },
+  ];
+
+  it("a reconcile's inspection that found the instance: its disk is billed after it is gone", async () => {
+    vmRow = vm("gcp");
+    // an instance exists (no create of this worker's was accepted); the
+    // reconcile finds it, and its readiness check fails
+    instances = running();
+    await expect(work("reconcile", spaced(0))).rejects.toThrow(READINESS_ERROR);
+    // then it is gone, and the creates fail: given up with no instance
+    instances = [];
+    createFailures = 100;
+    await expect(work("reconcile", spaced(1))).rejects.toThrow();
+    await work("reconcile", spaced(2));
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+    expect(stoppedBilling()).toEqual([
+      { billing_state: "stopped", started_at: new Date(spaced(2)) },
+    ]);
+  });
+
+  it("the give-up's own inspection that found the instance: its disk is billed", async () => {
+    vmRow = vm("gcp");
+    // creates fail (no reconcile ever inspects); an instance exists
+    instances = running();
+    createFailures = 100;
+    for (let i = 0; i < PROVISION_FAILURE_LIMIT - 1; i += 1) {
+      await expect(work("provision", spaced(i))).rejects.toThrow();
+    }
+    await work("provision", spaced(PROVISION_FAILURE_LIMIT - 1));
+    expect(providerStops()).toBe(1);
+    expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+    expect(stoppedBilling()).toEqual([
+      {
+        billing_state: "stopped",
+        started_at: new Date(spaced(PROVISION_FAILURE_LIMIT - 1)),
+      },
+    ]);
+  });
 });
 
 describe("a give-up whose stopped billing fails", () => {

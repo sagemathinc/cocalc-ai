@@ -15,7 +15,12 @@
 import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { claimComputeWork, enqueueComputeWork, getComputeVmById } from "./db";
+import {
+  claimComputeWork,
+  enqueueComputeReconciliation,
+  enqueueComputeWork,
+  getComputeVmById,
+} from "./db";
 import {
   ensureComputeScheduledStopSchema,
   ensureComputeWorkQueueSchema,
@@ -1096,4 +1101,47 @@ describe.each([
       60_000,
     );
   },
+);
+
+// The reconciliation selector skips a stopped VM on a provider whose stop
+// deletes the instance, unless it still carries a give-up's marker.
+postgresIt(
+  "a stopped Nebius VM with an unfinished give-up is selected by reconciliation, which finishes it",
+  async () => {
+    const base = Date.now() - 6 * HOUR;
+    fakeClock(base);
+    const vm = await failingVm(new Date(base), "account-prepaid", "nebius");
+    jest.setSystemTime(base + HOUR);
+    nextPurchaseFails = true;
+    expect(await runQueued(vm, "reconcile")).toMatchObject({
+      state: "failed",
+    });
+    // as the stop left it: stopped (its instance deleted), still marked
+    instance = "missing";
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped' WHERE id=$1",
+      [vm.id],
+    );
+    expect(
+      (await getComputeVmById(vm.id))!.metadata?.provision_failures
+        ?.stop_requested,
+    ).toBe(true);
+    periodicReconciliation = true;
+    await enqueueComputeReconciliation(1000);
+    const { rows } = await getPool().query(
+      "SELECT action FROM compute_resource_work WHERE resource_id=$1 AND state='queued'",
+      [vm.id],
+    );
+    expect(rows.map((r) => r.action)).toEqual(["reconcile"]);
+    jest.setSystemTime(base + 2 * HOUR);
+    await runWorkerUntil(
+      async () =>
+        !(await getComputeVmById(vm.id))!.metadata?.provision_failures,
+    );
+    expect(await ledger(vm)).toEqual([
+      { state: "running", lane: "prepaid", from: base, to: base + 2 * HOUR },
+      { state: "stopped", lane: "prepaid", from: base + 2 * HOUR, to: null },
+    ]);
+  },
+  60_000,
 );

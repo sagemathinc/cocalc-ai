@@ -381,23 +381,37 @@ export function vmHasBootStorage(
 }
 
 // Records that the provider has boot storage for `vm`'s generation, on the
-// locked row while that generation is still current.
+// locked row while that generation is still current (nothing is written for
+// a superseded generation). Best effort: a failed write (e.g. a lock
+// conflict) is logged, never a failure of the work or a provision failure.
+// The next inspection that finds the instance records it; until then the
+// VM's stopped billing only closes (a small under-charge, nothing open). A
+// lost work lease still propagates, as everywhere.
 async function recordBootStorage(vm: ComputeVmRow): Promise<void> {
   if (vm.metadata?.[BOOT_STORAGE_GENERATION] === vm.instance_generation) return;
-  const { vm: row } = await updateComputeVmIf(
-    vm.id,
-    (row) =>
-      row.instance_generation === vm.instance_generation &&
-      row.metadata?.[BOOT_STORAGE_GENERATION] !== vm.instance_generation,
-    (row) => ({
-      metadata: {
-        ...(row.metadata ?? {}),
-        [BOOT_STORAGE_GENERATION]: vm.instance_generation,
-      },
-    }),
-  );
-  if (row?.instance_generation === vm.instance_generation) {
-    vm.metadata = row.metadata;
+  try {
+    const { vm: row } = await updateComputeVmIf(
+      vm.id,
+      (row) =>
+        row.instance_generation === vm.instance_generation &&
+        row.metadata?.[BOOT_STORAGE_GENERATION] !== vm.instance_generation,
+      (row) => ({
+        metadata: {
+          ...(row.metadata ?? {}),
+          [BOOT_STORAGE_GENERATION]: vm.instance_generation,
+        },
+      }),
+    );
+    if (row?.instance_generation === vm.instance_generation) {
+      vm.metadata = row.metadata;
+    }
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    logger.warn("could not record a managed compute VM's boot storage", {
+      vm: vm.id.slice(0, 8),
+      generation: vm.instance_generation,
+      err: `${err}`.slice(0, 300),
+    });
   }
 }
 
@@ -2995,8 +3009,6 @@ async function provisionOnce(
     }
     throw err;
   }
-  // the provider accepted the create: it has boot storage for this generation
-  await recordBootStorage(provisioning);
   const latest = await getComputeVmById(provisioning.id);
   if (!latest) return;
   provisioning = latest;
@@ -3014,6 +3026,9 @@ async function provisionOnce(
       provider_instance_id: runtime.instance_id,
     }))!;
   }
+  // Then (never before the id: a failure here must leave this instance
+  // reachable by a stop) the record that this generation has boot storage.
+  await recordBootStorage(provisioning);
   if (providerInstanceIdIsProvisional(provisioning)) {
     throw new RetryableComputeWorkError(
       "the provider accepted the VM but has not reported its instance id",
