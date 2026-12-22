@@ -965,6 +965,7 @@ export const TABLE_OWNERSHIP = {
     [
       "cloud_catalog_cache",
       "cloud_pricing_cache",
+      "compute_cloud_home_buckets",
       "cloud_reconcile_state",
       "email_counter",
       "notification_email_outbox",
@@ -1035,6 +1036,7 @@ export const TABLE_OWNERSHIP = {
       "compute_vm_instances",
       "compute_vm_ssh_identities",
       "compute_volumes",
+      "compute_cloud_volumes",
     ],
     {
       ownership: "stable-bay",
@@ -1047,9 +1049,17 @@ export const TABLE_OWNERSHIP = {
           "Revocable project access controls discovery and SSH data-plane access, but not authority.",
       },
       notes:
-        "Managed resources remain at their owning bay across account rehome. Instance records and per-VM SSH identities inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
+        "Managed resources remain at their owning bay across account rehome. Instance records, per-VM SSH identities and cloud /home volumes inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
     },
   ),
+
+  ...entries(["compute_cloud_home_keys"], {
+    ownership: "stable-bay",
+    authority: "local",
+    portability: "stable",
+    notes:
+      "The bay's own cloud /home keys (e.g. the key its retention runs sign sb-cloud tombstones with), generated once and never given to a VM. Losing one only makes earlier tombstones count as unsigned (they then wait the VM-driven age before dropping anything).",
+  }),
 
   ...entries(["compute_egress_meter_intervals"], {
     ownership: "account-home",

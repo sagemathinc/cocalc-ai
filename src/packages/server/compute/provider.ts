@@ -16,8 +16,13 @@ import {
 } from "./vm-ssh-identity";
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
+import { prepareInstanceHostKey } from "./vm-host-key";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import {
+  findEffectiveVmCapabilities,
+  findManagedComputeProviderCapabilities,
+  getManagedComputeProviderCapabilities,
+} from "@cocalc/util/compute-vm-providers";
 import {
   managedComputeVmResourceBelongsToEnvironment,
   computeResourceIsOwned,
@@ -108,14 +113,28 @@ export function assertManagedVmHomeKnown(
 
 /** Whether the VM's SSH host identity is lost at every stop: it lives on
  * /home where a stop deletes the instance and its boot disk (Hyperstack,
- * RunPod), so a VM there without a persistent /home volume gets a new host
- * key at every start. */
+ * RunPod, and any cloud /home VM, Nebius included), so a VM there without
+ * a persistent /home volume gets a new host key at every start. */
 export function managedVmHostIdentityIsEphemeral(
-  vm: Pick<ComputeVmRow, "provider" | "home_volume_id">,
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id"> &
+    Partial<Pick<ComputeVmRow, "metadata">>,
 ): boolean {
   if (vm.home_volume_id) return false;
-  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  const capabilities = findEffectiveVmCapabilities(vm);
   return capabilities != null && !capabilities.stoppedVmKeepsBootDisk;
+}
+
+/** The VM's stop must delete the boot disk its provider's stops keep: a
+ * cloud /home VM on a provider whose other stopped VMs keep their boot disk
+ * (Nebius). Its stop deletes the instance and that disk, and its next start
+ * creates a fresh disk. */
+export function stopDeletesKeptBootDisk(
+  vm: Pick<ComputeVmRow, "provider" | "home_volume_id" | "metadata">,
+): boolean {
+  return (
+    getManagedComputeProviderCapabilities(vm.provider).stoppedVmKeepsBootDisk &&
+    !findEffectiveVmCapabilities(vm)?.stoppedVmKeepsBootDisk
+  );
 }
 
 /** ssh options for a port: none for 22. */
@@ -132,6 +151,7 @@ export function specFor(
   subnetwork: string | undefined,
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
+  bootstrap?: { hostKey?: string },
 ): HostSpec {
   const adapter = getComputeProviderAdapter(vm.provider);
   const operatingSystem = vm.operating_system ?? "linux";
@@ -170,6 +190,11 @@ export function specFor(
       boot_disk_name: vm.boot_disk_id,
       boot_disk_provider_id: vm.metadata?.runtime?.diskIds?.boot,
       persistent_boot_disk: true,
+      // no disk is recorded, and none may be reused by name: one left
+      // over (a failed start, a leak) holds no /home of this VM
+      ...(stopDeletesKeptBootDisk(vm) && !vm.metadata?.runtime?.diskIds?.boot
+        ? { fresh_boot_disk: true }
+        : {}),
       ...adapter.specMetadata(vm, pricingModel),
       ssh_user: vm.ssh_user,
       ssh_public_key: vm.ssh_public_key,
@@ -199,7 +224,7 @@ export function specFor(
       startup_script:
         operatingSystem === "windows"
           ? undefined
-          : managedVmBootstrapScript(vm, volume),
+          : managedVmBootstrapScript(vm, volume, bootstrap),
     },
   };
 }
@@ -210,14 +235,23 @@ async function resolvedSpecFor(
   subnetwork: string | undefined,
   pricingModel = vm.effective_pricing_model,
   volume?: ComputeVolumeRow,
+  bootstrap?: { hostKey?: string },
 ): Promise<HostSpec> {
   assertManagedVmHomeKnown(vm, volume);
-  const managed = specFor(vm, config, subnetwork, pricingModel, volume);
+  const managed = specFor(
+    vm,
+    config,
+    subnetwork,
+    pricingModel,
+    volume,
+    bootstrap,
+  );
   return await getComputeProviderAdapter(vm.provider).resolveSpec(
     vm,
     managed,
     pricingModel,
     volume,
+    bootstrap,
   );
 }
 
@@ -412,10 +446,92 @@ export function managedVmAuthorizedKeysBase64(vm: ComputeVmRow): string {
   return Buffer.from(`${keys}\n`, "utf8").toString("base64");
 }
 
+/** A VM whose /home is restored from cloud storage: sshd reads keys ONLY
+ * from a root-owned file outside /home, written here from the hub's list
+ * at every boot (each start is a new server) and by the worker's key sync,
+ * so a restored ~/.ssh/authorized_keys (which could hold a key revoked
+ * since) is never consulted. Its host keys already live outside /home. */
+export function managedVmCloudHomeSshKeysScript(encodedKeys: string): string {
+  if (!/^[A-Za-z0-9+/=]*$/.test(encodedKeys)) {
+    throw new Error("the managed SSH key list must be base64");
+  }
+  return `install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d
+printf '%s' '${encodedKeys}' | base64 -d >/etc/ssh/authorized_keys.d/user.new
+install -m 0644 -o root -g root /etc/ssh/authorized_keys.d/user.new /etc/ssh/authorized_keys.d/user
+rm -f /etc/ssh/authorized_keys.d/user.new
+install -d -m 0755 /etc/ssh/sshd_config.d
+printf 'AuthorizedKeysFile /etc/ssh/authorized_keys.d/%%u\\n' >/etc/ssh/sshd_config.d/01-cocalc-authorized-keys.conf
+/usr/sbin/sshd -t
+systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
+`;
+}
+
+/** A cloud /home VM's group `user` is gid 1001 wherever it can be, as on
+ * the container providers, so a /home saved on another provider keeps its
+ * group when restored. The user may already exist with another gid (on
+ * Nebius cloud-init creates it before this bootstrap runs): it is changed
+ * only while /home is still the fresh disk's (the restore comes later), and
+ * only if gid 1001 is free; otherwise the gid stays as it is. Needs to run
+ * before $user_gid is read. */
+export function managedVmCloudHomeUserGroupScript(): string {
+  return `old_gid=$(getent group user | cut -d: -f3)
+if test "$old_gid" != 1001 && ! getent group 1001 >/dev/null; then
+  groupmod --gid 1001 user
+  find /home/user -xdev -gid "$old_gid" -exec chgrp -h 1001 {} +
+fi`;
+}
+
+/** On a systemd VM, logind's RemoveIPC=yes (the default) deletes the
+ * user's files in /dev/shm a few seconds after their last session ends,
+ * including sb-cloud's credentials and password (SB_CLOUD_RUN_DIR). The
+ * worker writes them in the same shell as every sb-cloud run, so this is a
+ * second line: lingering keeps the user from being "logged out" (no IPC
+ * cleanup, effective at once), and RemoveIPC=no applies whenever logind
+ * restarts. logind itself is not restarted here. Nothing on a VM without
+ * logind (container providers). */
+export function managedVmCloudHomeKeepIpcScript(): string {
+  return `if command -v loginctl >/dev/null 2>&1 && test -d /run/systemd/system; then
+  install -d -m 0755 /etc/systemd/logind.conf.d
+  printf '[Login]\\nRemoveIPC=no\\n' >/etc/systemd/logind.conf.d/50-cocalc-keep-ipc.conf
+  loginctl enable-linger user || echo "bootstrap: could not enable linger for user" >&2
+fi`;
+}
+
+/** Bootstrap lines that install this instance's hub-generated SSH host key
+ * (vm-host-key.ts) as its ed25519 host key, root only (0600) in /etc/ssh,
+ * never under /home. The copy kept for the host identity script below is
+ * replaced too, and the other key types are removed, so sshd offers only
+ * the key the hub pinned. */
+export function managedVmInstanceHostKeyScript(privateKey: string): string {
+  if (
+    !/^-----BEGIN OPENSSH PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END OPENSSH PRIVATE KEY-----\n?$/.test(
+      privateKey,
+    )
+  ) {
+    throw new Error("unexpected SSH host private key");
+  }
+  const encoded = Buffer.from(privateKey, "utf8").toString("base64");
+  return `# this instance's SSH host key, generated and pinned by the hub
+install -d -m 0755 -o root -g root /etc/ssh
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+(umask 077; printf %s '${encoded}' | base64 -d >/etc/ssh/ssh_host_ed25519_key)
+chown root:root /etc/ssh/ssh_host_ed25519_key
+chmod 0600 /etc/ssh/ssh_host_ed25519_key
+ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key >/etc/ssh/ssh_host_ed25519_key.pub
+chmod 0644 /etc/ssh/ssh_host_ed25519_key.pub
+if test -d /var/lib/cocalc-managed-vm/ssh-host-keys; then
+  rm -f /var/lib/cocalc-managed-vm/ssh-host-keys/ssh_host_*
+fi
+`;
+}
+
 export function managedVmBootstrapScript(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
+  bootstrap?: { hostKey?: string },
 ) {
+  const cloudHome =
+    !volume && !vm.home_volume_id && vm.metadata?.cloud_home === true;
   const encodedKeys = managedVmAuthorizedKeysBase64(vm);
   const adapter = getComputeProviderAdapter(vm.provider);
   const sshKeyInstall = adapter.bootstrapSshKeysScript(encodedKeys);
@@ -425,6 +541,11 @@ export function managedVmBootstrapScript(
       ? adapter.homeVolumeDevicePath(volume)
       : undefined;
   const preserveSshHostIdentity = adapter.bootstrapSshHostIdentityScript();
+  // (before the identity script, which then keeps only this key)
+  const instanceHostKey =
+    cloudHome && bootstrap?.hostKey
+      ? managedVmInstanceHostKeyScript(bootstrap.hostKey)
+      : "";
   const volumeSetup =
     volume && adapter.capabilities.homeVolumeAttach === "in-spec"
       ? managedVmHomeVolumeSetup(volumeDevice!)
@@ -432,7 +553,9 @@ export function managedVmBootstrapScript(
   return `#!/bin/bash
 set -euo pipefail
 if ! getent group user >/dev/null; then
-  groupadd user
+  # the same gid as the container providers, so a /home restored from cloud
+  # storage keeps its group on any provider
+  groupadd --gid 1001 user 2>/dev/null || groupadd user
 fi
 if ! id user >/dev/null 2>&1; then
   useradd --uid 1001 --gid user --create-home --shell /bin/bash user
@@ -441,6 +564,7 @@ test "$(id -u user)" = 1001
 test "$(id -gn user)" = user
 test "$(getent passwd user | cut -d: -f6)" = /home/user
 test "$(getent passwd user | cut -d: -f7)" = /bin/bash
+${cloudHome ? managedVmCloudHomeUserGroupScript() : ""}
 user_uid=$(id -u user)
 user_gid=$(id -g user)
 usermod -aG sudo user
@@ -456,7 +580,9 @@ fi
 ${volumeSetup}
 install -d -m 0700 -o user -g user /home/user/.ssh
 ${sshKeyInstall}
-${preserveSshHostIdentity}
+${instanceHostKey}${preserveSshHostIdentity}
+${cloudHome ? managedVmCloudHomeSshKeysScript(encodedKeys) : ""}
+${cloudHome ? managedVmCloudHomeKeepIpcScript() : ""}
 install -d -m 0755 /var/lib/cocalc-managed-vm /run/cocalc-managed-vm
 printf '%s\n' '${vm.bootstrap_revision}' >/var/lib/cocalc-managed-vm/bootstrap-ready
 cp /var/lib/cocalc-managed-vm/bootstrap-ready /run/cocalc-managed-vm/bootstrap-ready
@@ -554,6 +680,28 @@ export function providerInstanceIdIsProvisional(
   return (
     getComputeProviderAdapter(vm.provider).capabilities
       .provisionalInstanceIds &&
+    typeof providerInstanceName === "string" &&
+    providerInstanceName.length > 0 &&
+    vm.provider_instance_id === providerInstanceName
+  );
+}
+
+/** No instance was ever created under the VM's current id: on a provider
+ * whose stop deletes the instance and whose instance ids are assigned by
+ * the provider (never the name CoCalc gives it), the id is still that name.
+ * This is a new VM, or a stopped cloud /home VM that moved to this
+ * provider. There is then nothing to inspect, stop or delete by id (a
+ * Hyperstack id must be a number); a create adopts an instance it made but
+ * did not record, by name. */
+export function providerInstanceNeverCreated(
+  vm: Pick<ComputeVmRow, "provider" | "provider_instance_id" | "metadata">,
+): boolean {
+  const { stopKeepsInstance, provisionalInstanceIds } =
+    getComputeProviderAdapter(vm.provider).capabilities;
+  const providerInstanceName = vm.metadata?.provider_instance_name;
+  return (
+    !stopKeepsInstance &&
+    !provisionalInstanceIds &&
     typeof providerInstanceName === "string" &&
     providerInstanceName.length > 0 &&
     vm.provider_instance_id === providerInstanceName
@@ -809,8 +957,12 @@ export async function createProviderComputeVm(
   };
   const subnetwork = await adapter.resolveSubnetwork(vm);
   await adapter.assertNetworkSecurity(config);
+  // pinned before the server exists, so the first connection is strict
+  const hostKey = await prepareInstanceHostKey(vm, volume);
   return await adapter.cloud.createHost(
-    await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume),
+    await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume, {
+      hostKey,
+    }),
     creds,
   );
 }
@@ -924,6 +1076,7 @@ Write-Output "rdp-ready"`;
 }
 
 export async function stopProviderComputeVm(vm: ComputeVmRow) {
+  if (providerInstanceNeverCreated(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
   try {
     await getComputeProviderAdapter(vm.provider).cloud.stopHost(
@@ -940,6 +1093,85 @@ export async function stopProviderComputeVm(vm: ComputeVmRow) {
   }
 }
 
+// Statuses of an instance that is gone for good, as provider lists show it.
+const GONE_INSTANCE_STATUS = /^(TERMINATED|DELETED)$/i;
+
+/** The VM's servers still at its provider: by its recorded id, and by its
+ * instance name where the provider lists instances, so a server whose id
+ * was never recorded (a create that failed after making it) is found too.
+ * For a provider whose stops delete the server, any of these after a stop
+ * is a server left behind (still billed). */
+export async function providerComputeInstancesLeft(
+  vm: ComputeVmRow,
+): Promise<RemoteInstance[]> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const { creds } = await context(vm.provider, vm.region);
+  const found = new Map<string, RemoteInstance>();
+  if (
+    !providerInstanceIdIsProvisional(vm) &&
+    !providerInstanceNeverCreated(vm)
+  ) {
+    try {
+      const instance = await adapter.cloud.getInstance(runtimeFor(vm), creds);
+      if (instance?.instance_id) found.set(instance.instance_id, instance);
+    } catch (err) {
+      if (!isProviderNotFound(err) && !/not found/i.test(`${err}`)) throw err;
+    }
+  }
+  const name = `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id ?? ""}`;
+  if (name && adapter.cloud.listInstances) {
+    for (const instance of await adapter.cloud.listInstances(creds, {
+      namePrefix: name,
+    })) {
+      if (instance.name === name && instance.instance_id) {
+        found.set(instance.instance_id, instance);
+      }
+    }
+  }
+  return [...found.values()].filter(
+    (instance) => !GONE_INSTANCE_STATUS.test(`${instance.status ?? ""}`),
+  );
+}
+
+/** Delete one server of the VM by its id (one providerComputeInstancesLeft
+ * found), keeping its disks and address, the way the provider's stops
+ * delete it. */
+export async function deleteProviderComputeInstanceLeft(
+  vm: ComputeVmRow,
+  instance: Pick<RemoteInstance, "instance_id">,
+): Promise<void> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.deleteInstanceOnly) {
+    throw new Error(
+      `${adapter.capabilities.label} can't delete a server it left behind`,
+    );
+  }
+  const { creds } = await context(vm.provider, vm.region);
+  const runtime = runtimeFor(vm);
+  await adapter.deleteInstanceOnly(
+    {
+      ...runtime,
+      instance_id: instance.instance_id,
+      metadata: { ...(runtime.metadata ?? {}), provisional_instance_id: false },
+    },
+    creds,
+  );
+}
+
+/** Delete the boot disk of a VM whose stop must not keep it
+ * (stopDeletesKeptBootDisk), after its instance is deleted: by its recorded
+ * id and by its name. Throws unless the disk is gone. */
+export async function deleteProviderComputeBootDisk(vm: ComputeVmRow) {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  if (!adapter.deleteBootDisk) {
+    throw new Error(
+      `${adapter.capabilities.label} can't delete a stopped VM's boot disk`,
+    );
+  }
+  const { creds } = await context(vm.provider, vm.region);
+  await adapter.deleteBootDisk(vm, creds);
+}
+
 /** Providers whose intentional stop does not keep the instance delete it
  * here, keeping its disks and address. */
 export async function detachNebiusComputeVmForIntentionalStop(
@@ -947,6 +1179,11 @@ export async function detachNebiusComputeVmForIntentionalStop(
 ) {
   const adapter = getComputeProviderAdapter(vm.provider);
   if (adapter.capabilities.stopKeepsInstance || !adapter.deleteInstanceOnly)
+    return;
+  // (an id that is still the instance's name, e.g. after a create that
+  //  failed, names no server to delete by id: the stop's confirmation finds
+  //  any server of that name and deletes it by its real id)
+  if (providerInstanceIdIsProvisional(vm) || providerInstanceNeverCreated(vm))
     return;
   const { creds } = await context(vm.provider, vm.region);
   await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
@@ -1038,13 +1275,14 @@ export function managedVmHomeMountSshArgs(opts: {
 }
 
 export async function deleteProviderComputeVm(vm: ComputeVmRow) {
+  if (providerInstanceNeverCreated(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
   const runtime = runtimeFor(vm);
   await getComputeProviderAdapter(vm.provider).deleteVm(runtime, creds);
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {
-  if (providerInstanceIdIsProvisional(vm)) {
+  if (providerInstanceIdIsProvisional(vm) || providerInstanceNeverCreated(vm)) {
     return { status: "missing" as const, instance: undefined };
   }
   const { config, creds } = await context(vm.provider, vm.region);

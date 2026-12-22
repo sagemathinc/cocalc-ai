@@ -8,7 +8,12 @@ import { getComputeVmById } from "../db";
 import { createProviderComputeVm, startProviderComputeVm } from "../provider";
 import { enforceCourseVmFunding, queueCourseVmEnforcement } from "./vm-funding";
 
-jest.mock("../db", () => ({ getComputeVmById: jest.fn() }));
+// the real module's pure helpers (e.g. stopCleanupPending), with the VM
+// read mocked
+jest.mock("../db", () => ({
+  ...jest.requireActual("../db"),
+  getComputeVmById: jest.fn(),
+}));
 jest.mock("../provider", () => ({
   createProviderComputeVm: jest.fn(),
   startProviderComputeVm: jest.fn(),

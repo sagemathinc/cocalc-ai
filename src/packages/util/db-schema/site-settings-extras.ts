@@ -288,6 +288,12 @@ export type SiteSettingsExtrasKeys =
   | "r2_access_key_id"
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
+  | "managed_vm_home_r2_access_key_id"
+  | "managed_vm_home_sb_cloud_sha256"
+  | "managed_vm_home_retention_enabled"
+  | "managed_vm_home_max_volume_gb"
+  | "managed_vm_home_allow_without_retention"
+  | "managed_vm_home_provision_buckets"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1643,6 +1649,82 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 60,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_r2_access_key_id: {
+    name: "Managed VM /home: R2 Access Key ID",
+    desc: "Access key ID of an R2 API token used only for managed VM cloud /home: Object Read & Write, limited to the VM /home bucket. The hub mints short-lived credentials limited to one volume from it with the R2 API token above; it never needs this token's secret. Rolling the token in Cloudflare revokes every credential minted from it within seconds.",
+    default: "",
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 62,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_sb_cloud_sha256: {
+    name: "Managed VM /home: sb-cloud sha256",
+    desc: "sha256 of the sb-cloud binary the hub may install on managed VMs (64 hex digits). Empty: the pin built into this CoCalc version. A VM's start fails, and nothing is installed, when the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) doesn't match. Set it only after checking the new binary's sha256 against its release.",
+    default: "",
+    valid: (val) =>
+      !`${val ?? ""}`.trim() || /^[0-9a-fA-F]{64}$/.test(`${val}`.trim()),
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 65,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_retention_enabled: {
+    name: "Managed VM /home: scheduled retention",
+    desc: "Run the hub's daily retention (sb-cloud forget --prune) on every cloud /home volume, by its role's policy. Leave off until the pinned sb-cloud binary supports forget and prune (sagebrush-agent #1131); the hub also skips the run, with a logged notice, while the binary doesn't.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 66,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_max_volume_gb: {
+    name: "Managed VM /home: storage cap per volume (GB)",
+    desc: "Periodic and owner-requested saves of a cloud /home volume are refused once its estimated size in R2 is above this many GB (the size from the last retention run plus what saves added since; history included). The final save before a stop is still done. Default 200.",
+    default: "200",
+    valid: only_pos_int,
+    to_val: to_int,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 67,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_provision_buckets: {
+    name: "Managed VM /home: provision storage buckets",
+    desc: "Create, configure and verify the cloud /home buckets, one per R2 region (`<r2_bucket_prefix>-vmhome-<region>`), with the R2 admin API token, hourly on every bay. Turn this on first; then create the VM /home parent key scoped to exactly those six buckets and set its id (Managed VM /home: R2 access key id). Leave off on sites that don't offer cloud /home.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 64,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_allow_without_retention: {
+    name: "Managed VM /home: allow without retention",
+    desc: "Allow new cloud /home VMs while scheduled retention is off or the pinned sb-cloud has no forget/prune. Without retention every saved version of /home is kept forever, including deleted files. For pilots and testing only; leave off for real users.",
+    default: "no",
+    valid: only_booleans,
+    to_val: to_bool,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 68,
     show: cloudflare_self_mode,
     hidden: true,
   },

@@ -23,6 +23,11 @@ import {
   vmRsyncArgs,
   vmWaitProgress,
   volumeListSummary,
+  waitForCloudHomeSave,
+  parseBootDiskGb,
+  saveCloudHomeAndWait,
+  waitForCloudHomeSaveSeq,
+  cloudHomeSaveError,
 } from "./vm";
 
 describe("scheduled stop options", () => {
@@ -130,8 +135,13 @@ function harness(
     agentAuth?: boolean;
     callbackAttempts?: number;
     createVmError?: Error;
+    quotaError?: Error;
+    saveError?: Error;
+    apiKey?: boolean;
   } = {},
 ) {
+  const discardCalls: any[] = [];
+  const quotaCalls: any[] = [];
   const deleteVolumeCalls: any[] = [];
   const sshCalls: string[][] = [];
   const rsyncCalls: string[][] = [];
@@ -151,6 +161,7 @@ function harness(
   const accessRevokeCalls: any[] = [];
   const rdpCalls: any[] = [];
   const stateCalls: Array<{ action: "start" | "stop"; opts: any }> = [];
+  const saveCalls: any[] = [];
   const program = new Command();
   program.exitOverride();
   program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
@@ -160,6 +171,7 @@ function harness(
       for (let attempt = 0; attempt < (opts.callbackAttempts ?? 1); attempt++) {
         result = await callback({
           globals: {},
+          ...(opts.apiKey ? { apiKey: "sk-test" } : {}),
           remote: {
             user: opts.agentAuth
               ? { auth_actor: "agent", auth_project_id: opts.projectId }
@@ -188,6 +200,36 @@ function harness(
                   limits: { max_active_per_account: 3 },
                   funding_modes: [],
                 };
+              },
+              listProviderQuotas: async (callOpts: any) => {
+                quotaCalls.push(callOpts);
+                if (opts.quotaError) throw opts.quotaError;
+                return [
+                  {
+                    provider: "nebius",
+                    region: "eu-north1",
+                    name: "compute.instance.gpu.h100",
+                    limit: 8,
+                    usage: 8,
+                    available: 0,
+                  },
+                  {
+                    provider: "nebius",
+                    region: "eu-north1",
+                    name: "compute.instance.non-gpu.vcpu",
+                    limit: 0,
+                    usage: 0,
+                    available: 0,
+                  },
+                  {
+                    provider: "nebius",
+                    region: "us-central1",
+                    name: "compute.instance.non-gpu.vcpu",
+                    limit: 0,
+                    usage: 0,
+                    available: 0,
+                  },
+                ];
               },
               listVms: async (callOpts: any) => {
                 listCalls.push(callOpts);
@@ -262,6 +304,34 @@ function harness(
                   metadata: { provider_internal: true },
                 };
               },
+              stopVmDiscardUnsaved: async (callOpts: any) => {
+                discardCalls.push(callOpts);
+                return {
+                  id: "vm-id",
+                  name: "build-vm",
+                  state: "ready",
+                  desired_state: "stopped",
+                  metadata: { provider_internal: true },
+                };
+              },
+              saveCloudHome: async (callOpts: any) => {
+                saveCalls.push(callOpts);
+                if (opts.saveError) throw opts.saveError;
+                return {
+                  id: "vm-id",
+                  name: "build-vm",
+                  state: "ready",
+                  cloud_home_status: {
+                    last_save_at: "2026-12-17T10:00:00.000Z",
+                    last_save_ms: 14000,
+                    last_save_bytes: 120,
+                    last_restore_at: null,
+                    saving: true,
+                    error: null,
+                  },
+                  metadata: { provider_internal: true },
+                };
+              },
               stopVm: async (opts: any) => {
                 stateCalls.push({ action: "stop", opts });
                 return {
@@ -315,6 +385,7 @@ function harness(
   });
   return {
     program,
+    quotaCalls,
     createVolumeCalls,
     deleteVolumeCalls,
     sshCalls,
@@ -334,8 +405,426 @@ function harness(
     accessRevokeCalls,
     rdpCalls,
     stateCalls,
+    saveCalls,
+    discardCalls,
   };
 }
+
+describe("vm save", () => {
+  it("passes the VM and a fresh idempotency key through", async () => {
+    const { program, saveCalls, callbackResults } = harness();
+    await program.parseAsync(["node", "cocalc", "vm", "save", "build-vm"]);
+    await program.parseAsync(["node", "cocalc", "vm", "save", "build-vm"]);
+    assert.equal(saveCalls.length, 2);
+    assert.equal(saveCalls[0].id_or_name, "build-vm");
+    assert.match(saveCalls[0].idempotency_key, /^[0-9a-f-]{36}$/);
+    assert.notEqual(saveCalls[0].idempotency_key, saveCalls[1].idempotency_key);
+    assert.deepEqual(Object.keys(saveCalls[0]).sort(), [
+      "id_or_name",
+      "idempotency_key",
+    ]);
+    assert.deepEqual(callbackResults[0], {
+      id: "vm-id",
+      name: "build-vm",
+      saving: true,
+      last_save_at: "2026-12-17T10:00:00.000Z",
+      last_save_ms: 14000,
+      last_save_bytes: 120,
+    });
+  });
+
+  it("rejects a bad --timeout before saving", async () => {
+    const { program, saveCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "save",
+        "build-vm",
+        "--wait",
+        "--timeout",
+        "soon",
+      ]),
+      /--timeout/,
+    );
+    assert.equal(saveCalls.length, 0);
+  });
+
+  it("--wait polls until the last save changes", async () => {
+    const before = "2026-12-17T10:00:00.000Z";
+    const rows = [
+      { cloud_home_status: { last_save_at: before, saving: true } },
+      { cloud_home_status: { last_save_at: before, saving: true } },
+      {
+        name: "build-vm",
+        cloud_home_status: {
+          last_save_at: "2026-12-17T10:20:00.000Z",
+          saving: false,
+        },
+      },
+    ];
+    const polled: string[] = [];
+    const final = await waitForCloudHomeSave(
+      async (id) => {
+        polled.push(id);
+        return rows.shift();
+      },
+      "vm-id",
+      before,
+      60_000,
+      0,
+    );
+    assert.equal(final.name, "build-vm");
+    assert.deepEqual(polled, ["vm-id", "vm-id", "vm-id"]);
+  });
+
+  it("--wait fails with the save's error, or at the timeout", async () => {
+    await assert.rejects(
+      waitForCloudHomeSave(
+        async () => ({
+          cloud_home_status: {
+            last_save_at: null,
+            saving: false,
+            error: "R2 credentials expired",
+          },
+        }),
+        "vm-id",
+        null,
+        60_000,
+        0,
+      ),
+      /saving \/home failed: R2 credentials expired/,
+    );
+    await assert.rejects(
+      waitForCloudHomeSave(
+        async () => ({
+          cloud_home_status: { last_save_at: null, saving: true },
+        }),
+        "vm-id",
+        null,
+        20,
+        5,
+      ),
+      /timed out/,
+    );
+  });
+});
+
+describe("vm save --wait's baseline", () => {
+  const before = "2026-12-17T10:00:00.000Z";
+  const after = "2026-12-17T10:01:00.000Z";
+
+  it("is read before the save: a save done before the request returns counts", async () => {
+    // the save finishes before saveCloudHome returns: the row it returns
+    // already has the new save, and is idle
+    let saved = false;
+    const calls: string[] = [];
+    const row = () => ({
+      id: "vm-id",
+      name: "build-vm",
+      cloud_home_status: {
+        last_save_at: saved ? after : before,
+        saving: false,
+      },
+    });
+    const final = await saveCloudHomeAndWait({
+      getVm: async (id) => {
+        calls.push(`get ${id}`);
+        return row();
+      },
+      save: async () => {
+        calls.push("save");
+        saved = true;
+        return row();
+      },
+      idOrName: "build-vm",
+      timeoutMs: 60_000,
+      pollMs: 0,
+    });
+    assert.equal(final.cloud_home_status.last_save_at, after);
+    // the baseline read comes first, then the save, then polls by id
+    assert.deepEqual(calls, ["get build-vm", "save", "get vm-id"]);
+  });
+
+  it("(control) a save that ends with no new save still fails", async () => {
+    await assert.rejects(
+      saveCloudHomeAndWait({
+        getVm: async () => ({
+          id: "vm-id",
+          cloud_home_status: {
+            last_save_at: before,
+            saving: false,
+            error: "exit 3",
+          },
+        }),
+        save: async () => ({ id: "vm-id" }),
+        idOrName: "build-vm",
+        timeoutMs: 60_000,
+        pollMs: 0,
+      }),
+      /saving \/home failed: exit 3/,
+    );
+  });
+});
+
+describe("vm save --wait's request sequence number", () => {
+  const before = "2026-12-17T10:00:00.000Z";
+  const after = "2026-12-17T10:01:00.000Z";
+  const status = (extra: any) => ({
+    id: "vm-id",
+    name: "build-vm",
+    cloud_home_status: { last_save_at: before, saving: true, ...extra },
+  });
+
+  it("waits for save_done_seq to reach the request, even if last_save_at changes first", async () => {
+    const rows = [
+      // a timer save that was already running finishes: new last_save_at,
+      // but it doesn't cover request 7
+      status({ last_save_at: after, save_done_seq: 6, save_done_ok: true }),
+      status({ last_save_at: after, saving: false, save_done_seq: 6 }),
+      status({
+        last_save_at: "2026-12-17T10:02:00.000Z",
+        saving: false,
+        save_done_seq: 7,
+        save_done_ok: true,
+      }),
+    ];
+    const polled: string[] = [];
+    const final = await saveCloudHomeAndWait({
+      getVm: async (id) => {
+        polled.push(id);
+        return polled.length === 1
+          ? status({ save_done_seq: 6 })
+          : rows.shift();
+      },
+      save: async () => ({
+        ...status({ save_request_seq: 7, save_done_seq: 6 }),
+        cloud_home_save_seq: 7,
+      }),
+      idOrName: "build-vm",
+      timeoutMs: 60_000,
+      pollMs: 0,
+    });
+    assert.equal(final.cloud_home_status.save_done_seq, 7);
+    assert.deepEqual(polled, ["build-vm", "vm-id", "vm-id", "vm-id"]);
+    assert.equal(rows.length, 0);
+  });
+
+  it("a later save covering the request counts", async () => {
+    const final = await waitForCloudHomeSaveSeq(
+      async () => status({ save_done_seq: 9, save_done_ok: true }),
+      "vm-id",
+      7,
+      60_000,
+      0,
+    );
+    assert.equal(final.cloud_home_status.save_done_seq, 9);
+  });
+
+  it("fails when the save covering the request failed", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({
+            saving: false,
+            save_done_seq: 7,
+            save_done_ok: false,
+            error: "exit 3",
+          }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /saving \/home failed: exit 3/,
+    );
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () =>
+          status({ saving: false, save_done_seq: 7, save_done_ok: false }),
+        "vm-id",
+        7,
+        60_000,
+        0,
+      ),
+      /the save failed/,
+    );
+  });
+
+  it("times out while the request isn't covered", async () => {
+    await assert.rejects(
+      waitForCloudHomeSaveSeq(
+        async () => status({ save_done_seq: 6, save_done_ok: true }),
+        "vm-id",
+        7,
+        20,
+        5,
+      ),
+      /timed out/,
+    );
+  });
+});
+
+describe("vm save's cooldown", () => {
+  it("is shown as the hub's plain message", async () => {
+    const { program } = harness({
+      saveError: new Error(
+        "Error: /home of compute VM 'build-vm' was saved less than a minute ago; try again in 42 s",
+      ),
+    });
+    await assert.rejects(
+      program.parseAsync(["node", "cocalc", "vm", "save", "build-vm"]),
+      (err: any) => {
+        assert.equal(
+          err.message,
+          "/home of compute VM 'build-vm' was saved less than a minute ago; try again in 42 s",
+        );
+        assert.equal(err.code, "cloud_home_save_cooldown");
+        return true;
+      },
+    );
+  });
+
+  it("(control) other refusals keep their message and code", () => {
+    const err = cloudHomeSaveError(
+      Object.assign(new Error("not running"), { code: 409 }),
+    );
+    assert.equal(err.message, "not running");
+    assert.equal((err as any).code, 409);
+  });
+});
+
+describe("vm stop --discard-unsaved", () => {
+  it("calls stopVmDiscardUnsaved, not stopVm", async () => {
+    const { program, discardCalls, stateCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "stop",
+      "build-vm",
+      "--discard-unsaved",
+    ]);
+    assert.equal(stateCalls.length, 0);
+    assert.equal(discardCalls.length, 1);
+    assert.equal(discardCalls[0].id_or_name, "build-vm");
+    assert.match(discardCalls[0].idempotency_key, /^[0-9a-f-]{36}$/);
+  });
+
+  it("(control) a plain stop saves first, as before", async () => {
+    const { program, discardCalls, stateCalls } = harness();
+    await program.parseAsync(["node", "cocalc", "vm", "stop", "build-vm"]);
+    assert.equal(discardCalls.length, 0);
+    assert.equal(stateCalls[0].action, "stop");
+  });
+
+  it("needs a cookie-backed session: refuses an API key or an agent", async () => {
+    for (const opts of [{ apiKey: true }, { agentAuth: true }]) {
+      const { program, discardCalls, stateCalls } = harness(opts);
+      await assert.rejects(
+        program.parseAsync([
+          "node",
+          "cocalc",
+          "vm",
+          "stop",
+          "build-vm",
+          "--discard-unsaved",
+        ]),
+        (err: any) => {
+          assert.match(err.message, /cookie-backed session with fresh auth/);
+          assert.equal(err.code, "fresh_auth_required");
+          return true;
+        },
+      );
+      assert.equal(discardCalls.length, 0);
+      assert.equal(stateCalls.length, 0);
+    }
+  });
+
+  it("applies only to vm stop", async () => {
+    const { program, discardCalls, stateCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "start",
+        "build-vm",
+        "--discard-unsaved",
+      ]),
+      /--discard-unsaved applies only to vm stop/,
+    );
+    assert.equal(discardCalls.length + stateCalls.length, 0);
+  });
+});
+
+describe("--boot-disk-gb", () => {
+  it("is a positive whole number of GB", () => {
+    assert.equal(parseBootDiskGb(undefined), undefined);
+    assert.equal(parseBootDiskGb("250"), 250);
+    assert.equal(parseBootDiskGb(" 40 "), 40);
+    for (const bad of ["abc", "", "0", "-5", "12.5", "1e3", "0x10", "40GB"]) {
+      assert.throws(
+        () => parseBootDiskGb(bad),
+        /--boot-disk-gb must be a positive whole number of GB/,
+        bad,
+      );
+    }
+  });
+
+  it("vm start refuses a bad size before any request", async () => {
+    const { program, stateCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "start",
+        "build-vm",
+        "--boot-disk-gb",
+        "abc",
+      ]),
+      /--boot-disk-gb must be a positive whole number of GB, not 'abc'/,
+    );
+    assert.equal(stateCalls.length, 0);
+  });
+
+  it("vm start passes a good size", async () => {
+    const { program, stateCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "start",
+      "build-vm",
+      "--boot-disk-gb",
+      "250",
+    ]);
+    assert.equal(stateCalls[0].opts.boot_disk_gb, 250);
+  });
+
+  it("vm create refuses a bad size before creating anything", async () => {
+    const { program, createCalls, createVolumeCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "create",
+        "plain",
+        "--no-ssh-key",
+        "--home-size-gb",
+        "50",
+        "--boot-disk-gb",
+        "0",
+      ]),
+      /--boot-disk-gb must be a positive whole number of GB/,
+    );
+    assert.equal(createVolumeCalls.length, 0);
+    assert.equal(createCalls.length, 0);
+  });
+});
 
 describe("vm project access", () => {
   it("lists access grants for one account-owned VM", async () => {
@@ -415,6 +904,69 @@ describe("vm catalog", () => {
       limits: { max_active_per_account: 3 },
       funding_modes: [],
     });
+  });
+});
+
+describe("vm quotas", () => {
+  it("lists the Nebius quotas, filtered by region and name", async () => {
+    const { program, quotaCalls, callbackResults } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "quotas",
+      "--region",
+      "eu-north1",
+      "--name",
+      "compute.instance.non-gpu",
+    ]);
+    assert.deepEqual(quotaCalls, [{ provider: "nebius" }]);
+    assert.deepEqual(callbackResults[0], [
+      {
+        provider: "nebius",
+        region: "eu-north1",
+        name: "compute.instance.non-gpu.vcpu",
+        limit: 0,
+        usage: 0,
+        available: 0,
+      },
+    ]);
+  });
+
+  it("refuses other providers before any request", async () => {
+    const { program, quotaCalls } = harness();
+    await assert.rejects(
+      program.parseAsync([
+        "node",
+        "cocalc",
+        "vm",
+        "quotas",
+        "--provider",
+        "gcp",
+      ]),
+      /nebius only/,
+    );
+    assert.deepEqual(quotaCalls, []);
+  });
+
+  it("passes the hub's admin refusal through", async () => {
+    const { program } = harness({ quotaError: new Error("not authorized") });
+    await assert.rejects(
+      program.parseAsync(["node", "cocalc", "vm", "quotas"]),
+      /not authorized/,
+    );
+  });
+
+  it("rejects project-scoped authentication", async () => {
+    const { program, quotaCalls } = harness({
+      projectId: "project-id",
+      projectAuth: true,
+    });
+    await assert.rejects(
+      program.parseAsync(["node", "cocalc", "vm", "quotas"]),
+      /account authentication/,
+    );
+    assert.deepEqual(quotaCalls, []);
   });
 });
 
@@ -943,6 +1495,28 @@ describe("vm machine", () => {
     assert.equal(machineCalls[0]?.id_or_name, "build-vm");
     assert.equal(machineCalls[0]?.machine_type, "n2d-standard-8");
     assert.equal(typeof machineCalls[0]?.idempotency_key, "string");
+    // nothing else unless asked
+    assert.equal("region" in machineCalls[0], false);
+    assert.equal("provider" in machineCalls[0], false);
+  });
+
+  it("passes another provider and region through", async () => {
+    const { program, machineCalls } = harness();
+    await program.parseAsync([
+      "node",
+      "cocalc",
+      "vm",
+      "machine",
+      "build-vm",
+      "n3-A100x1",
+      "--provider",
+      "hyperstack",
+      "--region",
+      "CANADA-1",
+    ]);
+    assert.equal(machineCalls[0]?.machine_type, "n3-A100x1");
+    assert.equal(machineCalls[0]?.provider, "hyperstack");
+    assert.equal(machineCalls[0]?.region, "CANADA-1");
   });
 });
 

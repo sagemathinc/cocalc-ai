@@ -56,6 +56,22 @@ export interface ComputeEgressSummary {
   error?: string | null;
 }
 
+/** A provider quota allowance in one region, e.g. Nebius
+ * compute.instance.non-gpu.vcpu in eu-north1: limit 0, usage 0. */
+export interface ComputeProviderQuota {
+  provider: ManagedComputeProviderId;
+  region: string;
+  name: string;
+  /** undefined when the provider reports no limit */
+  limit?: number;
+  usage: number;
+  /** limit - usage, when there is a limit */
+  available?: number;
+  state: string;
+  unit: string;
+  description: string;
+}
+
 export interface ComputeOrphan {
   id: string;
   provider: ManagedComputeProviderId | "cloudflare";
@@ -168,6 +184,82 @@ export interface ComputeVm {
   spot_recovery_state: Record<string, any>;
   error?: string | null;
   metadata: Record<string, any>;
+  /** Only for a VM whose /home is in cloud storage (metadata.cloud_home). */
+  cloud_home_status?: ComputeVmCloudHomeStatus | null;
+  /** Only in saveCloudHome's result: the save request's sequence number.
+   * The request is done once cloud_home_status.save_done_seq reaches it;
+   * cloud_home_status.save_done_ok then says whether that save succeeded. */
+  cloud_home_save_seq?: number;
+}
+
+/** A safe summary of a cloud /home VM's home volume: times, sizes and a
+ * short sanitized error; never credentials, bucket or repository details. */
+export interface ComputeVmCloudHomeStatus {
+  /** the last successful save (a save that found nothing new counts) */
+  last_save_at: string | Date | null;
+  /** how long it took */
+  last_save_ms: number | null;
+  /** bytes it added */
+  last_save_bytes: number | null;
+  last_restore_at: string | Date | null;
+  /** a save work item is queued or running */
+  saving: boolean;
+  /** the last save or restore failed with this (sanitized, short) message;
+   * cleared by the next success */
+  error: string | null;
+  /** a stop of the current server waits for the owner, because its final
+   * save of /home: kept failing for 30 minutes ("budget", still retried),
+   * found someone else's save ("stale"), needs an operator ("repair"), or
+   * can't be done safely ("unsaved"). The VM keeps running and billed; the
+   * owner may choose compute.stopVmDiscardUnsaved. */
+  stop_waiting_for_owner?: "stale" | "repair" | "unsaved" | "budget" | null;
+  /** restoring /home failed on the current server: the VM was stopped,
+   * and starting it again retries */
+  restore_failed?: boolean;
+  /** failed restores since the last successful one */
+  restore_failures?: number;
+  /** "Save /home now" requests so far (a sequence number per VM's home
+   * volume; saveCloudHome returns the one it made) */
+  save_request_seq?: number;
+  /** the latest request that a finished save covered (a save covers every
+   * request made before it started reading /home) */
+  save_done_seq?: number;
+  /** whether the save that covered save_done_seq succeeded (null: none yet) */
+  save_done_ok?: boolean | null;
+  /** the VM is running and /home hasn't been saved successfully for more
+   * than two periodic save intervals (since the later of the last save and
+   * the last restore): work since then is at risk if the server is lost */
+  save_overdue?: boolean;
+}
+
+/** A cloud /home volume without a live VM, as listed for its owner: kept
+ * when its VM was deleted, or being deleted. Never credentials, bucket or
+ * repository details. */
+export interface ComputeCloudVolume {
+  id: string;
+  role: "home" | "ckpt" | "base";
+  /** kept: detached and readable, billed as storage; deleting:
+   * crypto-shredded (the hub's copy of its key deleted), its stored bytes
+   * removed within 7 days */
+  state: "kept" | "deleting";
+  owning_bay_id: string;
+  /** the VM it belonged to */
+  vm_id: string | null;
+  vm_name: string | null;
+  detached_at: string | Date | null;
+  /** its last save */
+  last_save_at: string | Date | null;
+  created_at: string | Date | null;
+  delete_requested_at: string | Date | null;
+  /** deleting, but some stored bytes are still locked (retried daily) */
+  cleanup_waiting: boolean;
+  /** Legacy: kept volumes no longer expire (see docs: Deletion), so this
+   * is always null now. */
+  expires_at?: string | Date | null;
+  /** Legacy: always null (nothing to renew). */
+  renew_days?: number | null;
+  /** its place in the list (opaque): `after` for the next page */
+  cursor?: string;
 }
 
 export interface ComputeVmInstanceTiming {
@@ -203,6 +295,16 @@ export interface CreateComputeVmRequest {
   /** no /home volume on a provider whose stop deletes the boot disk: /home
    * is erased at every stop. Must be explicit (homeVolume "recommended"). */
   temporary_home?: boolean;
+  /** no /home volume: /home is saved to the site's cloud storage every 15
+   * minutes and before every stop, and restored at every start. Its stop
+   * deletes the server and its boot disk on every provider (on Nebius too,
+   * whose other VMs keep the boot disk). Only for providers in the
+   * catalog's cloud_home_providers. */
+  cloud_home?: boolean;
+  /** cloud /home only: the Cloudflare R2 region its storage is in (one of
+   * the catalog's cloud_home_regions). Omitted: the region nearest the VM.
+   * Fixed for the volume's life. */
+  cloud_home_region?: string;
   expected_home_volume_funding_version?: string;
   funding_mode?: ManagedComputeFundingMode;
   ssh_public_key?: string;
@@ -295,6 +397,12 @@ export interface ComputeCatalog {
   /** Providers whose catalog failed to load (e.g. a rejected API key): they
    * are left out of providers, and the others still work. */
   provider_errors?: Partial<Record<ManagedComputeProviderId, string>>;
+  /** Providers on which a VM may keep /home in the site's cloud storage
+   * (empty unless the site has cloud /home set up). */
+  cloud_home_providers?: ManagedComputeProviderId[];
+  /** The R2 regions whose cloud /home storage is verified: where a new
+   * cloud /home may be kept (a VM's default is the one nearest it). */
+  cloud_home_regions?: string[];
   funding_modes: Array<{
     value: ManagedComputeFundingMode;
     label: string;
@@ -367,7 +475,12 @@ export const compute = {
   authorizeProjectSshKeyFromHost: authFirstRequireHost,
   startVm: authFirstRequireAccountOrComputeAgent,
   stopVm: authFirstRequireAccountOrComputeAgent,
+  saveCloudHome: authFirstRequireAccount,
+  stopVmDiscardUnsaved: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
+  listCloudVolumes: authFirstRequireAccount,
+  deleteCloudVolume: authFirstRequireAccount,
+  renewCloudVolume: authFirstRequireAccount,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
   setVmMachineType: authFirstRequireAccountOrComputeAgent,
@@ -385,6 +498,7 @@ export const compute = {
   revokeAgentGrant: authFirstRequireAccount,
   listOrphans: authFirstRequireAccount,
   resolveOrphan: authFirstRequireAccount,
+  listProviderQuotas: authFirstRequireAccount,
 };
 
 export interface ComputeApi
@@ -476,6 +590,10 @@ export interface ComputeApi
     id_or_name: string;
     // Omitted: reuse the saved choice; explicit values also update it.
     stop_after_minutes?: number | null;
+    /** the boot disk size for this start: only for a stopped VM that gets a
+     * new boot disk at every start, of a size it chooses (a cloud /home VM
+     * on Nebius); it is kept for later starts and repriced */
+    boot_disk_gb?: number;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   stopVm: (opts: {
@@ -483,13 +601,78 @@ export interface ComputeApi
     id_or_name: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
-  deleteVm: (opts: {
+  /** Save a running cloud /home VM's /home now (queues the same save as the
+   * periodic one, never deferred for a checkpoint; a save already queued
+   * takes the request, one requested while a save runs runs after it).
+   * Refused within 60 s of the last save attempt. Agents can't call it.
+   * The result's cloud_home_save_seq identifies the request (see
+   * ComputeVmCloudHomeStatus.save_done_seq). */
+  saveCloudHome: (opts: {
+    account_id?: string;
+    id_or_name: string;
+    idempotency_key: string;
+  }) => Promise<ComputeVm>;
+  /** "Stop and discard unsaved changes": for a cloud /home VM whose stop
+   * waits for the owner (its final save of /home failed for 30 minutes,
+   * found someone else's save, or needs an operator), delete its server
+   * without saving. Changes to /home since the last save are lost. Owner
+   * only, fresh auth required, recorded as an audit event. */
+  stopVmDiscardUnsaved: (opts: {
     account_id?: string;
     browser_id?: string;
     session_hash?: string;
     id_or_name: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
+  /** Delete a VM. Deleting a VM with a cloud drive (/home in cloud
+   * storage) deletes the drive: `cloud_home: "delete"` is required, from
+   * the owner and from agents alike (an omitted value is refused). It
+   * removes the live database's copy of the drive's key at once (in the
+   * same transaction as the deletion); the stored bytes are cleaned up
+   * afterward. "keep" was removed (Dec 2026) and is refused before
+   * anything changes; it is still in the type only so that old clients get
+   * that refusal. The same request again is a no-op; a delete of a VM whose
+   * Keep was recorded before the removal is refused. */
+  deleteVm: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id_or_name: string;
+    idempotency_key: string;
+    cloud_home?: "delete" | "keep";
+  }) => Promise<ComputeVm>;
+  /** The caller's cloud /home volumes without a live VM (kept, or being
+   * deleted), from every bay that owns one (each volume's owning bay is
+   * authoritative). One page, newest first: pass the last volume's
+   * `cursor` as `after` for the next (fewer than `limit` returned: the
+   * end). `id`: just that volume. */
+  listCloudVolumes: (opts: {
+    account_id?: string;
+    id?: string;
+    after?: string;
+    /** at most 500 (the default) */
+    limit?: number;
+  }) => Promise<ComputeCloudVolume[]>;
+  /** Delete a kept cloud /home volume (owner only, fresh auth): the hub's
+   * copy of its key is deleted at once, its stored bytes within 7 days.
+   * Returns the first page of the new list. */
+  deleteCloudVolume: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id: string;
+    idempotency_key: string;
+  }) => Promise<ComputeCloudVolume[]>;
+  /** Legacy (owner only, fresh auth): kept volumes no longer expire (see
+   * docs: Deletion); this only clears an expiry set before that. Returns
+   * the first page of the list. */
+  renewCloudVolume: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id: string;
+    idempotency_key: string;
+  }) => Promise<ComputeCloudVolume[]>;
   setVmTtl: (opts: {
     account_id?: string;
     browser_id?: string;
@@ -513,6 +696,20 @@ export interface ComputeApi
     session_hash?: string;
     id_or_name: string;
     machine_type: string;
+    /** another region: only for a stopped VM whose /home is in cloud
+     * storage (nothing of it is tied to a location) */
+    region?: string;
+    /** another provider: only for such a VM, and only among the providers
+     * that offer cloud /home on this site; machine_type and region are then
+     * the new provider's */
+    provider?: ManagedComputeProviderId;
+    /** the boot disk size: only for a VM that gets a new boot disk at
+     * every start, of a size it chooses (a cloud /home VM on Nebius) */
+    boot_disk_gb?: number;
+    /** the machine type's provider platform (a Nebius preset name can be
+     * offered on several): only for such a VM; otherwise a VM keeps its
+     * platform */
+    provider_platform?: string;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   setVmPricingModel: (opts: {
@@ -601,4 +798,10 @@ export interface ComputeApi
     orphan_id: string;
     action: "stop" | "delete" | "ignore";
   }) => Promise<ComputeOrphan>;
+  // admin only: the provider's quota allowances of this site's account, read
+  // now (e.g. Nebius compute.instance.non-gpu.vcpu per region)
+  listProviderQuotas: (opts: {
+    account_id?: string;
+    provider: ManagedComputeProviderId;
+  }) => Promise<ComputeProviderQuota[]>;
 }

@@ -36,11 +36,24 @@ function vm(provider: string, name: string) {
   };
 }
 let mockVms: any[] = [];
+const mockSaveCloudHome = jest.fn(async (..._a: any[]) => mockVms[0]);
+const mockStopVmDiscardUnsaved = jest.fn(async (..._a: any[]) => mockVms[0]);
+const mockDeleteVm = jest.fn(async (..._a: any[]) => mockVms[0]);
+// fresh auth: the action runs (as after a fresh sign-in)
+const mockRunFreshAuthAction = jest.fn(async (action: () => Promise<void>) => {
+  await action();
+  return true;
+});
 beforeEach(() => {
+  mockSaveCloudHome.mockClear();
+  mockStopVmDiscardUnsaved.mockClear();
+  mockDeleteVm.mockClear();
+  mockRunFreshAuthAction.mockClear();
   mockVms = [vm("hyperstack", "hs-vm"), vm("gcp", "gcp-vm")];
 });
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
+    browser_id: "browser-1",
     conat_client: {
       hub: {
         compute: {
@@ -49,6 +62,10 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
           listProjectVms: async () => mockVms,
           listVolumes: async () => [],
           listVmProjectAccess: async () => [],
+          saveCloudHome: (...a: any[]) => mockSaveCloudHome(...a),
+          stopVmDiscardUnsaved: (...a: any[]) => mockStopVmDiscardUnsaved(...a),
+          deleteVm: (...a: any[]) => mockDeleteVm(...a),
+          listCloudVolumes: async () => [],
         },
       },
     },
@@ -60,7 +77,11 @@ jest.mock("@cocalc/frontend/app-framework", () => ({
   useTypedRedux: () => undefined,
 }));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
-  useFreshAuthAction: () => ({ freshAuthModalProps: {} }),
+  useFreshAuthAction: () => ({
+    freshAuthModalProps: {},
+    runFreshAuthAction: (action: () => Promise<void>) =>
+      mockRunFreshAuthAction(action),
+  }),
   FreshAuthModal: () => null,
 }));
 jest.mock("../hosts/hooks/use-host-pricing-settings", () => ({
@@ -221,4 +242,231 @@ it("offers a way out when a start found no capacity", async () => {
       "No other machine in CANADA-1 is in stock right now. Try again later.",
     ),
   ).toBeInTheDocument();
+});
+
+describe("Save /home now", () => {
+  const cloudHome = (overrides: any = {}) => ({
+    ...mockVms[0],
+    state: "ready",
+    desired_state: "running",
+    metadata: {
+      ...mockVms[0].metadata,
+      temporary_home: true,
+      cloud_home: true,
+    },
+    cloud_home_status: {
+      last_save_at: new Date(Date.now() - 6 * 60_000).toISOString(),
+      last_save_ms: 14_000,
+      last_save_bytes: 120_000_000,
+      last_restore_at: new Date(Date.now() - 3600_000).toISOString(),
+      saving: false,
+      error: null,
+    },
+    ...overrides,
+  });
+  const openManage = async (name: string) => {
+    const user = userEvent.setup();
+    const manage = within(await row(name)).getByRole("button", {
+      name: `Manage ${name}`,
+    });
+    manage.focus();
+    await user.keyboard("{Enter}");
+    await screen.findByRole("menuitem", { name: /Delete VM/ });
+    return user;
+  };
+
+  it("is in a running cloud /home VM's menu, and saves it", async () => {
+    mockVms[0] = cloudHome();
+    render(<ProjectComputeVms />);
+    expect(
+      within(await row("hs-vm")).getByRole("group", {
+        name: "Cloud /home save status",
+      }),
+    ).toHaveTextContent(/Saved .+ ago \(14 s, 120 MB new\)/);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: "Save /home now" }));
+    expect(mockSaveCloudHome).toHaveBeenCalledTimes(1);
+    expect(mockSaveCloudHome.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+    });
+    expect(
+      await screen.findByText("Saving /home of 'hs-vm' to cloud storage."),
+    ).toBeInTheDocument();
+  });
+
+  it("a second click while the request is in flight sends nothing", async () => {
+    mockVms[0] = cloudHome();
+    let resolve: () => void = () => {};
+    mockSaveCloudHome.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolve = () => r(mockVms[0]);
+        }),
+    );
+    render(<ProjectComputeVms />);
+    let user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: "Save /home now" }));
+    expect(mockSaveCloudHome).toHaveBeenCalledTimes(1);
+    user = await openManage("hs-vm");
+    const item = screen.getByRole("menuitem", { name: "Saving /home…" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    await user.click(item);
+    expect(mockSaveCloudHome).toHaveBeenCalledTimes(1);
+    resolve();
+    expect(
+      await screen.findByText("Saving /home of 'hs-vm' to cloud storage."),
+    ).toBeInTheDocument();
+  });
+
+  it("the Cloud /home tag explains itself in a tooltip, and to assistive tech", async () => {
+    mockVms[0] = cloudHome();
+    render(<ProjectComputeVms />);
+    const user = userEvent.setup();
+    const tip =
+      "/home is in cloud storage: restored at every start, saved every 15 minutes and before every stop.";
+    const tag = within(await row("hs-vm")).getByRole("note", {
+      name: "Cloud /home",
+    });
+    expect(tag).toHaveTextContent("Cloud /home");
+    expect(tag).not.toHaveAttribute("title");
+    expect(tag).toHaveAccessibleDescription(tip);
+    await user.hover(tag);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(tip);
+    // the tooltip's own aria-describedby doesn't replace the tag's
+    expect(tag).toHaveAccessibleDescription(tip);
+  });
+
+  it("the Cloud /home tag's tooltip opens from the keyboard", async () => {
+    mockVms[0] = cloudHome();
+    render(<ProjectComputeVms />);
+    const tag = within(await row("hs-vm")).getByRole("note", {
+      name: "Cloud /home",
+    });
+    tag.focus();
+    expect(tag).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /^\/home is in cloud storage/,
+    );
+  });
+
+  it("shows the Save-now cooldown error as returned", async () => {
+    mockVms[0] = cloudHome();
+    mockSaveCloudHome.mockImplementationOnce(async () => {
+      throw new Error(
+        "/home of compute VM 'hs-vm' was saved less than a minute ago; try again in 42 s",
+      );
+    });
+    render(<ProjectComputeVms />);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: "Save /home now" }));
+    expect(
+      await screen.findByText(
+        "/home of compute VM 'hs-vm' was saved less than a minute ago; try again in 42 s",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("a stop waiting for the owner offers to discard, behind fresh auth", async () => {
+    mockVms[0] = cloudHome({
+      desired_state: "stopped",
+      cloud_home_status: {
+        ...cloudHome().cloud_home_status,
+        stop_waiting_for_owner: "budget",
+      },
+    });
+    render(<ProjectComputeVms />);
+    const user = userEvent.setup();
+    const r = await row("hs-vm");
+    expect(
+      within(r).getByRole("group", { name: "Cloud /home save status" }),
+    ).toHaveTextContent(/failed for 30 minutes/);
+    await user.click(
+      within(r).getByRole("button", {
+        name: "Stop and discard unsaved changes",
+      }),
+    );
+    const confirm = await screen.findByRole("dialog", {
+      name: "Stop and discard unsaved changes?",
+    });
+    expect(confirm).toHaveTextContent(
+      /Changes to \/home since .+ will be lost, including those of everyone else using this VM \(other project or group members with access\)\. This can't be undone\./,
+    );
+    expect(mockStopVmDiscardUnsaved).not.toHaveBeenCalled();
+    await user.click(
+      within(confirm).getByRole("button", { name: "Discard and stop" }),
+    );
+    expect(mockRunFreshAuthAction).toHaveBeenCalledTimes(1);
+    expect(mockStopVmDiscardUnsaved).toHaveBeenCalledTimes(1);
+    expect(mockStopVmDiscardUnsaved.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+      browser_id: "browser-1",
+    });
+    expect(
+      await screen.findByText(/VM 'hs-vm' is stopping without saving \/home/),
+    ).toBeInTheDocument();
+  });
+
+  it("says Saving while a save is in progress", async () => {
+    mockVms[0] = cloudHome({
+      cloud_home_status: { ...cloudHome().cloud_home_status, saving: true },
+    });
+    render(<ProjectComputeVms />);
+    expect(
+      within(await row("hs-vm")).getByText("Saving /home…"),
+    ).toBeInTheDocument();
+    await openManage("hs-vm");
+    const item = screen.getByRole("menuitem", { name: "Saving /home…" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("is not offered for a stopped cloud /home VM", async () => {
+    mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
+    render(<ProjectComputeVms />);
+    expect(
+      within(await row("hs-vm")).getByRole("group", {
+        name: "Cloud /home save status",
+      }),
+    ).toHaveTextContent(/^\/home saved .+ ago$/);
+    await openManage("hs-vm");
+    expect(screen.queryByRole("menuitem", { name: /Save \/home/ })).toBeNull();
+  });
+
+  it("(control) is not offered for a running VM without cloud /home", async () => {
+    mockVms[1] = { ...mockVms[1], state: "ready" };
+    render(<ProjectComputeVms />);
+    await openManage("gcp-vm");
+    expect(screen.queryByRole("menuitem", { name: /Save \/home/ })).toBeNull();
+  });
+
+  it("deleting a cloud-drive VM says it deletes the drive, offers no Keep, and sends cloud_home: delete explicitly", async () => {
+    mockVms[0] = cloudHome({ state: "stopped", desired_state: "stopped" });
+    render(<ProjectComputeVms />);
+    const user = await openManage("hs-vm");
+    await user.click(screen.getByRole("menuitem", { name: /Delete VM/ }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete hs-vm?",
+    });
+    expect(dialog).not.toHaveTextContent(/recommended/i);
+    expect(dialog).toHaveTextContent(
+      "Deleting this VM also deletes its cloud drive (/home).",
+    );
+    expect(within(dialog).queryByRole("radio")).toBeNull();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Delete VM and drive" }),
+    );
+    expect(mockDeleteVm).toHaveBeenCalledTimes(1);
+    expect(mockDeleteVm.mock.calls[0][0]).toEqual({
+      id_or_name: "hs-vm-id",
+      idempotency_key: expect.any(String),
+      browser_id: "browser-1",
+      cloud_home: "delete",
+    });
+    expect(
+      await screen.findByText(
+        "VM 'hs-vm' is being deleted, with its cloud drive (/home).",
+      ),
+    ).toBeInTheDocument();
+  });
 });

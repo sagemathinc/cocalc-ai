@@ -28,6 +28,14 @@ describe("managed compute CLI equivalents", () => {
     expect(withVolume).toContain("--home-volume home1");
     expect(withVolume).not.toContain("--temporary-home");
   });
+  it("includes cloud /home instead of a temporary one", () => {
+    const command = vmCreateCli({
+      api: "",
+      values: { cloud_home: true, temporary_home: true },
+    });
+    expect(command).toContain("--cloud-home");
+    expect(command).not.toContain("--temporary-home");
+  });
   it("preserves an explicit course source in the CLI equivalent", () => {
     const command = vmCreateCli({ api: "", values: { funding_source } });
     expect(command).toContain(

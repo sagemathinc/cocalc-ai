@@ -25,6 +25,7 @@ import { resolveFreshAuthSessionHash } from "@cocalc/server/conat/socketio/fresh
 import { requireDangerousSessionAuth } from "@cocalc/server/conat/api/dangerous-session-auth";
 import {
   routeComputeOwnerRead,
+  listComputeOwnerCloudVolumesByBay,
   listComputeOwnerResources,
   selectOwnedComputeResource,
   withLocalComputeResource,
@@ -33,6 +34,8 @@ import {
 const kinds = {
   startVm: "vm",
   stopVm: "vm",
+  saveCloudHome: "vm",
+  stopVmDiscardUnsaved: "vm",
   deleteVm: "vm",
   setVmTtl: "vm",
   setVmFundingMode: "vm",
@@ -48,7 +51,10 @@ const kinds = {
   resizeVolume: "volume",
   setVolumeFundingMode: "volume",
   deleteVolume: "volume",
+  deleteCloudVolume: "cloud_volume",
+  renewCloudVolume: "cloud_volume",
 } as const;
+type CloudVolumeMutationMethod = "deleteCloudVolume" | "renewCloudVolume";
 
 async function home(account_id: string): Promise<string> {
   fundingId(account_id, "Account");
@@ -122,9 +128,22 @@ export async function computeOwnerMutationOnBay(
   const account_id = fundingId(computeCallerAccountId(request.opts), "Account");
   if ((await home(account_id)) !== request.account_home_bay)
     throw Error("Compute account home changed; refresh and retry.");
-  const id = fundingId(request.opts.id_or_name, "Resource");
+  const kind = kinds[request.method];
+  // cloud /home volumes: owner only, never an agent
+  if (kind === "cloud_volume" && request.opts.agent_auth)
+    throw Error("Compute resource not found or access denied.");
+  const id = fundingId(
+    kind === "cloud_volume"
+      ? (request.opts as { id?: string }).id
+      : (request.opts as { id_or_name?: string }).id_or_name,
+    "Resource",
+  );
   const table =
-    kinds[request.method] === "vm" ? "compute_vms" : "compute_volumes";
+    kind === "vm"
+      ? "compute_vms"
+      : kind === "volume"
+        ? "compute_volumes"
+        : "compute_cloud_volumes";
   const { rows } = await getPool().query(
     `SELECT id FROM ${table} WHERE id=$1 AND owner_account_id=$2 AND owning_bay_id=$3`,
     [id, account_id, getConfiguredBayId()],
@@ -138,6 +157,10 @@ export async function computeOwnerMutationOnBay(
         return api.startVm(request.opts);
       case "stopVm":
         return api.stopVm(request.opts);
+      case "saveCloudHome":
+        return api.saveCloudHome(request.opts);
+      case "stopVmDiscardUnsaved":
+        return api.stopVmDiscardUnsaved(request.opts);
       case "deleteVm":
         return api.deleteVm(request.opts);
       case "setVmTtl":
@@ -168,6 +191,10 @@ export async function computeOwnerMutationOnBay(
         return api.setVolumeFundingMode(request.opts);
       case "deleteVolume":
         return api.deleteVolume(request.opts);
+      case "deleteCloudVolume":
+        return api.deleteCloudVolume(request.opts);
+      case "renewCloudVolume":
+        return api.renewCloudVolume(request.opts);
     }
   })
     .then((value) => ({ value }))
@@ -183,7 +210,7 @@ export async function computeOwnerMutationOnBay(
 }
 
 export async function routeComputeOwnerMutation<
-  M extends ComputeOwnerMutationMethod,
+  M extends Exclude<ComputeOwnerMutationMethod, CloudVolumeMutationMethod>,
 >(
   method: M,
   opts: Parameters<ComputeApi[M]>[0] & {
@@ -246,4 +273,59 @@ export async function routeComputeOwnerMutation<
       result.approval_required,
     );
   return result.value as Awaited<ReturnType<ComputeApi[M]>>;
+}
+
+/** Delete or renew a cloud /home volume at the bay that owns it. Returns
+ * false when this bay should run it (single bay, a call already routed
+ * here, a volume this bay owns, or one not found anywhere: the local path
+ * then reports it missing). Owner only: an agent is never forwarded. Fresh
+ * auth is checked by the owning bay, at the account's home bay. */
+export async function routeCloudVolumeMutation(
+  method: CloudVolumeMutationMethod,
+  opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id: string;
+    idempotency_key: string;
+  },
+): Promise<boolean> {
+  if (!routeComputeOwnerRead()) return false;
+  const account_id = fundingId(opts.account_id, "Account");
+  const id = fundingId(opts.id, "Resource");
+  const account_home_bay = await home(account_id);
+  if (account_home_bay !== getConfiguredBayId())
+    throw Error("Compute account home changed; refresh and retry.");
+  // (a bay that can't be reached matters only if the volume isn't found;
+  //  looked up by id, so a long list never hides it)
+  const listed = await listComputeOwnerCloudVolumesByBay(account_id, { id });
+  const volume = listed.volumes.find((v) => v.id === id);
+  if (!volume && listed.unavailable.length) {
+    throw Error(
+      `Bay ${listed.unavailable[0].bay_id} can't be reached to find this volume; retry later.`,
+    );
+  }
+  if (!volume || volume.owning_bay_id === getConfiguredBayId()) return false;
+  const result = await client(volume.owning_bay_id).computeOwnerMutate({
+    method,
+    account_home_bay,
+    opts: {
+      account_id,
+      id,
+      idempotency_key: opts.idempotency_key,
+      session_hash: resolveFreshAuthSessionHash({
+        account_id,
+        browser_id: opts.browser_id,
+        session_hash: opts.session_hash,
+      }),
+    },
+  });
+  if (
+    result.id !== id ||
+    result.owner_account_id !== account_id ||
+    result.owning_bay_id !== volume.owning_bay_id ||
+    !("value" in result)
+  )
+    throw Error("Compute resource authority changed; refresh and retry.");
+  return true;
 }

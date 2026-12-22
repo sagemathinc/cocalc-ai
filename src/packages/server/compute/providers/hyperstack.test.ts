@@ -8,6 +8,8 @@ const mockAttach = jest.fn();
 const mockCreate = jest.fn();
 let mockVolumes: any[] = [];
 let mockMachines: any[] | undefined;
+const mockMachineLoads: any[] = [];
+let mockStartError: Error | undefined;
 
 jest.mock("@cocalc/cloud", () => {
   const actual = jest.requireActual("@cocalc/cloud");
@@ -20,6 +22,9 @@ jest.mock("@cocalc/cloud", () => {
     async attachVolume(opts: any) {
       return mockAttach(opts);
     }
+    async startHost() {
+      if (mockStartError) throw mockStartError;
+    }
   }
   return { ...actual, HyperstackManagedVmCloud };
 });
@@ -29,7 +34,10 @@ jest.mock("@cocalc/cloud/hyperstack/client", () => ({
 }));
 jest.mock("./hyperstack-catalog", () => ({
   ...jest.requireActual("./hyperstack-catalog"),
-  loadHyperstackMachines: async () => mockMachines,
+  loadHyperstackMachines: async (opts: any) => {
+    mockMachineLoads.push(opts);
+    return mockMachines;
+  },
   getHyperstackComputeSettings: async () => ({ apiKey: "k", enabled: true }),
 }));
 
@@ -62,6 +70,8 @@ beforeEach(() => {
   mockAttach.mockReset();
   mockVolumes = [];
   mockMachines = undefined;
+  mockMachineLoads.length = 0;
+  mockStartError = undefined;
 });
 
 describe("ingress", () => {
@@ -162,14 +172,47 @@ describe("capacity", () => {
     mockCreateError = new Error("Insufficient stock for flavor");
     const err = await adapter.cloud.createHost(spec, creds).catch((e) => e);
     expect(isComputeCapacityError(err)).toBe(true);
-    expect(err.message).toBe("no capacity for n3-A100x1 in CANADA-1 right now");
+    expect(err.message).toBe(
+      "no capacity in Hyperstack CANADA-1 for n3-A100x1 right now (Insufficient stock for flavor)",
+    );
+    expect(err.provider).toBe("hyperstack");
   });
 
-  it("a flavor the catalog shows out of stock fails before creating", async () => {
+  it("a flavor out of stock now (read live, not cached) fails before creating", async () => {
     mockMachines = [{ name: "n3-A100x1", region: "CANADA-1", in_stock: false }];
     const err = await adapter.cloud.createHost(spec, creds).catch((e) => e);
     expect(isComputeCapacityError(err)).toBe(true);
+    expect(err.message).toMatch(/none in stock/);
     expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockMachineLoads).toEqual([{ fresh: true }]);
+  });
+
+  it("a server that went into ERROR at start is no capacity, not a retry loop", async () => {
+    mockStartError = Object.assign(new Error("Hyperstack VM 7 is in ERROR"), {
+      code: "hyperstack_instance_failed",
+    });
+    const err = await adapter.cloud
+      .startHost(
+        {
+          provider: "hyperstack",
+          instance_id: "7",
+          zone: "NORWAY-1",
+          metadata: { machine_type: "n3-RTX-A4000x1" },
+        } as any,
+        creds,
+      )
+      .catch((e) => e);
+    expect(isComputeCapacityError(err)).toBe(true);
+    expect(err.message).toBe(
+      "no capacity in Hyperstack NORWAY-1 for n3-RTX-A4000x1 right now (the new server went into ERROR)",
+    );
+  });
+
+  it("(control) other start errors pass through", async () => {
+    mockStartError = new Error("Hyperstack VM 7 is not active yet");
+    await expect(
+      adapter.cloud.startHost({ instance_id: "7" } as any, creds),
+    ).rejects.toThrow("not active yet");
   });
 
   it("(control) other create errors pass through", async () => {

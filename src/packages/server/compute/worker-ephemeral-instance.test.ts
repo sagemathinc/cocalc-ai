@@ -36,14 +36,41 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
       ...actual.getManagedComputeProviderCapabilities(id),
       ...mockCapabilities,
     }),
+    effectiveVmCapabilities: (vm: any) =>
+      actual.applyVmCapabilityOverrides(
+        {
+          ...actual.getManagedComputeProviderCapabilities(vm.provider),
+          ...mockCapabilities,
+        },
+        vm,
+      ),
   };
 });
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({}),
 }));
 let mockGenerationEnded = false;
+// the stop's intent check reads the VM as the lock would (here: the mocked db)
+jest.mock("./scheduled-stop", () => {
+  const actual = jest.requireActual("./scheduled-stop");
+  return {
+    ...actual,
+    lockedStopIntent: async (id: string, expected: any, opts: any) => {
+      const row = await require("./db").getComputeVmById(id);
+      return actual.stopIntentHolds(row, expected, opts) ? row : undefined;
+    },
+  };
+});
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  // (updateComputeVmIf: the check and the write, against this mock)
+  updateComputeVmIf: async (id: string, patch: any, holds: any) => {
+    const m = jest.requireMock("./db") as any;
+    const current = await m.getComputeVmById(id);
+    return current && holds(current)
+      ? { vm: await m.updateComputeVm(id, patch) }
+      : { vm: current, skipped: true };
+  },
   computeInstanceGenerationEnded: async () => mockGenerationEnded,
   getComputeVmById: async () => vmRow,
   updateComputeVm: async (_id: string, patch: any) => {
@@ -330,7 +357,7 @@ describe("no capacity at start", () => {
       state: "stopped",
       desired_state: "stopped",
       error:
-        "no capacity for n3-A100x1 in CANADA-1 right now. Start it again later, or choose another machine type in us-west1.",
+        "no capacity in CANADA-1 for n3-A100x1 right now. Start it again later, or choose another machine type in us-west1.",
     });
     expect(instanceUpdates).toContainEqual(
       expect.objectContaining({
@@ -352,6 +379,6 @@ describe("no capacity at start", () => {
     const err = new ComputeCapacityError("m", "R");
     expect(
       noCapacityMessage({ provider: "gcp", region: "R" } as any, err),
-    ).toBe("no capacity for m in R right now. Start it again later.");
+    ).toBe("no capacity in R for m right now. Start it again later.");
   });
 });

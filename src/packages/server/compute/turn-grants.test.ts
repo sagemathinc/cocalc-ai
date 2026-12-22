@@ -642,3 +642,45 @@ it("refuses a credential that claims to live longer than any token", async () =>
     }),
   ).resolves.toBeDefined();
 });
+
+it("binds an approved VM deletion to the /home disposition the owner saw", async () => {
+  const deletion = (cloud_home: "delete" | "keep") =>
+    request({ operation: "delete-vm", cloud_home });
+  const grant = approvedGrant({
+    allowed_actions: ["read", "data-plane", "destructive"],
+    metadata: {
+      approved_request: { action: "destructive", ...deletion("keep") },
+    },
+  });
+  // approved "keep": a deletion that also deletes /home needs a new approval
+  query
+    .mockResolvedValueOnce({ rows: [grant] })
+    .mockResolvedValueOnce({ rows: [] });
+  await expect(
+    requireAgentComputeGrant({
+      auth: auth(),
+      action: "destructive",
+      project_id,
+      vm_id,
+      request: deletion("delete"),
+    }),
+  ).rejects.toMatchObject({ code: "agent_grant_required" });
+  // the owner is shown what happens to /home
+  expect(query.mock.calls[1][1][1].pending_request).toMatchObject({
+    operation: "delete-vm",
+    cloud_home: "delete",
+  });
+  query.mockReset();
+  query
+    .mockResolvedValueOnce({ rows: [grant] })
+    .mockResolvedValueOnce({ rows: [] });
+  await expect(
+    requireAgentComputeGrant({
+      auth: auth(),
+      action: "destructive",
+      project_id,
+      vm_id,
+      request: deletion("keep"),
+    }),
+  ).resolves.toMatchObject({ grant_id });
+});

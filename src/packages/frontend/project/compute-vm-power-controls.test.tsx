@@ -107,3 +107,31 @@ test("the stop confirmation of a VM with a temporary /home says that /home is er
   await screen.findByRole("button", { name: "Stop VM" });
   expect(screen.queryByText(/temporary \/home/)).not.toBeInTheDocument();
 });
+
+test("the stop confirmation of a VM with cloud /home says /home is saved, never erased", async () => {
+  const user = userEvent.setup();
+  render(
+    <VmPowerControls
+      vm={
+        {
+          ...vm,
+          state: "ready",
+          desired_state: "running",
+          provider: "runpod",
+          metadata: { temporary_home: true, cloud_home: true },
+        } as any
+      }
+      accountId="student"
+      accountMode
+      onStart={jest.fn()}
+      onStop={jest.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Stop" }));
+  expect(
+    await screen.findByText(
+      "Stopping saves /home to cloud storage first, then deletes the server. The next start restores /home.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(/erases everything in \/home/)).toBeNull();
+});

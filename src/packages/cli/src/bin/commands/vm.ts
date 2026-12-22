@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Command } from "commander";
+import type { ComputeCloudVolume } from "@cocalc/conat/hub/api/compute";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import {
   requireSponsoredHomeVolumes,
@@ -16,6 +17,7 @@ import {
 } from "@cocalc/util/compute-volume-funding";
 import { isValidUUID } from "@cocalc/util/misc";
 import { findManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
+import type { ManagedComputeProviderId } from "@cocalc/util/compute-vm-providers";
 import { registerVmPersonalFundingCommand } from "./vm-personal-funding";
 
 export type VmCommandDeps = {
@@ -248,6 +250,243 @@ export function isTransientVmPollError(err: unknown) {
   );
 }
 
+/** The cloud /home part of a VM, for `vm save`. */
+export function cloudHomeSaveSummary(row: any) {
+  const status = row?.cloud_home_status ?? {};
+  return {
+    id: row?.id,
+    name: row?.name,
+    saving: !!status.saving,
+    last_save_at: status.last_save_at ?? null,
+    last_save_ms: status.last_save_ms ?? null,
+    last_save_bytes: status.last_save_bytes ?? null,
+    ...(status.error ? { error: status.error } : {}),
+  };
+}
+
+function saveTime(row: any): string | null {
+  const at = row?.cloud_home_status?.last_save_at;
+  if (at == null) return null;
+  const date = new Date(at);
+  return Number.isNaN(date.valueOf()) ? null : date.toISOString();
+}
+
+/** Poll until the VM's last cloud /home save is newer than `before`. Fails
+ * as soon as the save is over without one (it failed), or at the timeout. */
+export async function waitForCloudHomeSave(
+  getVm: (idOrName: string) => Promise<any>,
+  idOrName: string,
+  before: string | null,
+  timeoutMs: number,
+  pollMs = 5000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollMs));
+    let row: any;
+    try {
+      row = await getVm(idOrName);
+    } catch (err) {
+      if (!isTransientVmPollError(err)) throw err;
+      continue;
+    }
+    const at = saveTime(row);
+    if (at != null && at !== before) return row;
+    const status = row?.cloud_home_status;
+    if (!status || !status.saving) {
+      throw new Error(
+        status?.error
+          ? `saving /home failed: ${status.error}`
+          : "the save ended without recording a new save of /home",
+      );
+    }
+  }
+  throw new Error(
+    `timed out after ${Math.round(timeoutMs / 60_000)} min waiting for /home of '${idOrName}' to be saved; it may still be saving`,
+  );
+}
+
+/** Whether the save request `seq` is done on `row`: undefined while not,
+ * else the row (a save covering it succeeded) or an error (it failed). */
+function cloudHomeSaveSeqOutcome(row: any, seq: number): any | Error {
+  const status = row?.cloud_home_status;
+  const done = status?.save_done_seq;
+  if (typeof done !== "number" || done < seq) return undefined;
+  if (status.save_done_ok === true) return row;
+  return new Error(
+    status.error
+      ? `saving /home failed: ${status.error}`
+      : "saving /home failed: the save failed",
+  );
+}
+
+/** Poll until a finished save covers the save request `seq`
+ * (cloud_home_status.save_done_seq >= seq), then succeed or fail as that
+ * save did. A timer save that was already running when the request was made
+ * doesn't cover it, so it doesn't end the wait. */
+export async function waitForCloudHomeSaveSeq(
+  getVm: (idOrName: string) => Promise<any>,
+  idOrName: string,
+  seq: number,
+  timeoutMs: number,
+  pollMs = 5000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollMs));
+    let row: any;
+    try {
+      row = await getVm(idOrName);
+    } catch (err) {
+      if (!isTransientVmPollError(err)) throw err;
+      continue;
+    }
+    if (row?.cloud_home_status == null) {
+      throw new Error(`'${idOrName}' no longer reports a cloud /home status`);
+    }
+    const outcome = cloudHomeSaveSeqOutcome(row, seq);
+    if (outcome instanceof Error) throw outcome;
+    if (outcome !== undefined) return outcome;
+  }
+  throw new Error(
+    `timed out after ${Math.round(timeoutMs / 60_000)} min waiting for /home of '${idOrName}' to be saved; it may still be saving`,
+  );
+}
+
+/** `vm save --wait`: waits for the save request's own sequence number
+ * (saveCloudHome's cloud_home_save_seq). Against a hub that doesn't return
+ * one, falls back to waiting for a new last save: the VM's last save is read
+ * BEFORE the save is requested, so a save that finishes before the request
+ * returns still counts as this save (not as the baseline, and then a false
+ * failure). */
+export async function saveCloudHomeAndWait({
+  getVm,
+  save,
+  idOrName,
+  timeoutMs,
+  pollMs = 5000,
+  onSaving,
+}: {
+  getVm: (idOrName: string) => Promise<any>;
+  save: () => Promise<any>;
+  idOrName: string;
+  timeoutMs: number;
+  pollMs?: number;
+  onSaving?: (name: string) => void;
+}) {
+  const before = await getVm(idOrName);
+  const baseline = saveTime(before);
+  const result = await save();
+  onSaving?.(result?.name ?? before?.name ?? idOrName);
+  const seq = result?.cloud_home_save_seq;
+  if (typeof seq === "number") {
+    const outcome = cloudHomeSaveSeqOutcome(result, seq);
+    if (outcome instanceof Error) throw outcome;
+    if (outcome !== undefined) return outcome;
+    return await waitForCloudHomeSaveSeq(
+      getVm,
+      result?.id ?? before?.id ?? idOrName,
+      seq,
+      timeoutMs,
+      pollMs,
+    );
+  }
+  return await waitForCloudHomeSave(
+    getVm,
+    result?.id ?? before?.id ?? idOrName,
+    baseline,
+    timeoutMs,
+    pollMs,
+  );
+}
+
+/** `vm delete`'s cloud /home decision: a cloud-drive VM needs --delete-home
+ * with --confirm repeating its name or id (deleting the VM deletes its
+ * drive; --keep-home was removed and is refused); any other VM neither. */
+export function vmDeleteCloudHomeChoice(
+  vm: any,
+  opts: { deleteHome?: boolean; keepHome?: boolean; confirm?: string },
+): "delete" | undefined {
+  const label = vm?.name || vm?.id;
+  if (vm?.metadata?.cloud_home !== true) {
+    if (opts.deleteHome || opts.keepHome) {
+      throw new Error(
+        `'${label}' has no cloud /home; omit --delete-home and --keep-home`,
+      );
+    }
+    return undefined;
+  }
+  if (opts.keepHome) {
+    // (William, Dec 18 2026: no Keep for cloud drives)
+    throw new Error(
+      `--keep-home was removed: deleting '${label}' deletes its cloud drive (/home), permanently. To keep /home, stop the VM instead (vm stop); to delete both, use --delete-home --confirm <name|id>`,
+    );
+  }
+  if (!opts.deleteHome) {
+    throw new Error(
+      `'${label}' has a cloud drive (/home): deleting the VM deletes the drive, permanently and it can't be undone. To confirm, give --delete-home --confirm <name|id>; to keep /home, stop the VM instead (vm stop)`,
+    );
+  }
+  const confirm = `${opts.confirm ?? ""}`.trim();
+  const names = [vm?.name, vm?.id]
+    .filter((x) => x != null && `${x}`.trim() !== "")
+    .map((x) => `${x}`.trim());
+  if (!confirm || !names.includes(confirm)) {
+    throw new Error(
+      "--delete-home needs --confirm repeating the VM's name or id exactly",
+    );
+  }
+  return "delete";
+}
+
+/** A `--boot-disk-gb` value: a positive whole number of GB, or an error
+ * (not silently ignored). */
+export function parseBootDiskGb(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const text = `${value}`.trim();
+  const gb = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(gb) || gb <= 0) {
+    throw new Error(
+      `--boot-disk-gb must be a positive whole number of GB, not '${value}'`,
+    );
+  }
+  return gb;
+}
+
+/** `vm save`: the hub's refusal (e.g. its 60 s cooldown after the last
+ * save) as a plain message, with no "Error: " wrapper. */
+export function cloudHomeSaveError(err: unknown): Error {
+  const message = `${(err as any)?.message ?? err ?? ""}`
+    .replace(/^(Error:\s*)+/, "")
+    .trim();
+  const cooldown = /saved less than a minute ago/i.test(message);
+  return Object.assign(new Error(message || "saving /home failed"), {
+    ...(cooldown
+      ? { code: "cloud_home_save_cooldown" }
+      : (err as any)?.code != null
+        ? { code: (err as any).code }
+        : {}),
+  });
+}
+
+/** `vm stop --discard-unsaved` is the owner's own decision, behind fresh
+ * auth: a cookie-backed human session, never an API key or an agent. */
+export function requireDiscardUnsavedSession(ctx: any) {
+  if (
+    ctx?.apiKey ||
+    ctx?.managedConnector ||
+    ctx?.remote?.user?.auth_actor === "agent" ||
+    projectScopedAuthId(ctx)
+  ) {
+    throw Object.assign(
+      new Error(
+        "vm stop --discard-unsaved requires the VM owner's cookie-backed session with fresh auth (`cocalc auth elevate`); API keys, project credentials and agents cannot discard unsaved /home changes",
+      ),
+      { code: "fresh_auth_required" },
+    );
+  }
+}
+
 function projectScopedAuthId(ctx: any): string | undefined {
   const projectId = `${
     ctx?.remote?.user?.project_id ?? ctx?.remote?.user?.auth_project_id ?? ""
@@ -467,6 +706,116 @@ export function vmLifecycleSummary(row: any) {
   };
 }
 
+/** A kept cloud /home volume by id, or by an unambiguous id prefix of at
+ * least 8 characters. */
+export function resolveCloudVolume(
+  rows: ComputeCloudVolume[],
+  id: string,
+): ComputeCloudVolume {
+  const wanted = `${id ?? ""}`.trim().toLowerCase();
+  const exact = rows.find((v) => v.id === wanted);
+  if (exact) return exact;
+  const matches =
+    wanted.length >= 8 ? rows.filter((v) => v.id.startsWith(wanted)) : [];
+  if (matches.length === 1) return matches[0];
+  throw Error(
+    matches.length > 1
+      ? `cloud volume id '${id}' is ambiguous`
+      : `cloud volume '${id}' not found (see vm volume cloud list)`,
+  );
+}
+
+/** One page of listCloudVolumes is at most this many. */
+const CLOUD_VOLUME_PAGE = 500;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+type CloudVolumeLister = {
+  listCloudVolumes: (opts: {
+    id?: string;
+    after?: string;
+    limit?: number;
+  }) => Promise<ComputeCloudVolume[]>;
+};
+
+/** Every page of the caller's cloud /home volumes without a live VM (kept
+ * volumes never expire, so the list can be long). */
+export async function listAllCloudVolumes(
+  compute: CloudVolumeLister,
+): Promise<ComputeCloudVolume[]> {
+  const all: ComputeCloudVolume[] = [];
+  const seen = new Set<string>();
+  let after: string | undefined;
+  for (;;) {
+    const page = await compute.listCloudVolumes(after ? { after } : {});
+    for (const v of page) {
+      // a page that doesn't move past the previous one would loop forever
+      if (seen.has(v.id)) throw Error("the cloud volume list didn't advance");
+      seen.add(v.id);
+    }
+    all.push(...page);
+    const last = page[page.length - 1];
+    if (page.length < CLOUD_VOLUME_PAGE || !last?.cursor) return all;
+    if (last.cursor === after)
+      throw Error("the cloud volume list didn't advance");
+    after = last.cursor;
+  }
+}
+
+/** What a renew or delete did to the volume: the returned list is only the
+ * first page, so the volume is looked up if it isn't in it; one already
+ * removed (purged) is reported as deleted. */
+export async function cloudVolumeOutcome(
+  compute: CloudVolumeLister,
+  id: string,
+  returned: ComputeCloudVolume[],
+) {
+  let rows = returned.filter((v) => v.id === id);
+  if (!rows.length) {
+    rows = (await compute.listCloudVolumes({ id })).filter((v) => v.id === id);
+  }
+  return rows.length
+    ? cloudVolumeListSummary(rows)
+    : [{ id, state: "deleted" as const }];
+}
+
+/** A volume by its full id (looked up directly) or an unambiguous prefix
+ * of at least 8 characters (searched in every page). */
+export async function findCloudVolume(
+  compute: CloudVolumeLister,
+  id: string,
+): Promise<ComputeCloudVolume> {
+  const wanted = `${id ?? ""}`.trim().toLowerCase();
+  if (UUID_RE.test(wanted)) {
+    const volume = (await compute.listCloudVolumes({ id: wanted })).find(
+      (v) => v.id === wanted,
+    );
+    if (volume) return volume;
+    throw Error(`cloud volume '${id}' not found (see vm volume cloud list)`);
+  }
+  return resolveCloudVolume(await listAllCloudVolumes(compute), id);
+}
+
+export function cloudVolumeListSummary(rows: ComputeCloudVolume[]) {
+  return rows.map((v) => ({
+    id: v.id,
+    role: v.role,
+    state:
+      v.state === "deleting"
+        ? v.cleanup_waiting
+          ? "deleting (key deleted; removing the stored bytes, cleanup will retry)"
+          : "deleting (key deleted)"
+        : "kept",
+    vm: v.vm_name ?? v.vm_id ?? null,
+    last_saved: v.last_save_at ?? null,
+    detached: v.detached_at ?? null,
+    // legacy: kept volumes no longer expire (always null; see docs: Deletion)
+    expires: v.state === "deleting" ? null : (v.expires_at ?? null),
+    renew_days: v.state === "deleting" ? null : (v.renew_days ?? null),
+    bay: v.owning_bay_id,
+  }));
+}
+
 export function volumeListSummary(rows: any[]) {
   return rows.map((row) => ({
     name: row.name,
@@ -664,6 +1013,35 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       });
     });
 
+  vm.command("quotas")
+    .description(
+      "list the provider's quota allowances per region: name, limit, usage (admin only)",
+    )
+    .option("--provider <provider>", "provider (nebius)", "nebius")
+    .option("--region <region>", "only this region")
+    .option("--name <prefix>", "only quotas whose name starts with this")
+    .action(
+      async (
+        opts: { provider: string; region?: string; name?: string },
+        command: Command,
+      ) => {
+        await withContext(command, "vm quotas", async (ctx) => {
+          requireAccountAuth(ctx, "vm quotas");
+          if (opts.provider !== "nebius") {
+            throw new Error("quotas can be listed for nebius only");
+          }
+          const quotas = await ctx.hub.compute.listProviderQuotas({
+            provider: "nebius",
+          });
+          return quotas.filter(
+            (quota) =>
+              (!opts.region || quota.region === opts.region) &&
+              (!opts.name || quota.name.startsWith(opts.name)),
+          );
+        });
+      },
+    );
+
   vm.command("orphan-resolve <orphan-id>")
     .description(
       "stop, delete, or ignore a managed-compute orphan (admin only)",
@@ -756,6 +1134,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--temporary-home",
       "no /home volume where a stop deletes the VM's disk (Hyperstack, RunPod): /home is ERASED every time the VM stops",
     )
+    .option(
+      "--cloud-home",
+      "no /home volume: /home is kept in the site's cloud storage, restored at start and saved every 15 minutes and before every stop (where the site offers it)",
+    )
     .option("--gpu-type <type>", "provider GPU type")
     .option("--gpu-count <count>", "number of GPUs")
     .option(
@@ -779,6 +1161,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         requireAccountAuth(ctx, "vm create");
         opts.region = await resolveCliRegion(ctx, opts.provider, opts.region);
         const fundingSource = courseFundingSource(opts);
+        // before anything is created (a /home volume, below)
+        const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
         if (opts.homeVolumeFundingVersion && !opts.homeVolume)
           throw Error("--home-volume-funding-version requires --home-volume");
         if (opts.homeVolume && opts.homeSizeGb != null)
@@ -786,6 +1170,13 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         if (opts.temporaryHome && (opts.homeVolume || opts.homeSizeGb != null))
           throw Error(
             "--temporary-home means no /home volume: drop --home-volume/--home-size-gb",
+          );
+        if (
+          opts.cloudHome &&
+          (opts.temporaryHome || opts.homeVolume || opts.homeSizeGb != null)
+        )
+          throw Error(
+            "--cloud-home means /home in cloud storage: drop --temporary-home/--home-volume/--home-size-gb",
           );
         if (opts.homeSizeGb != null && fundingSource)
           throw Error(
@@ -868,8 +1259,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             ...scheduledStopOptions(opts),
             // a machine-fixed boot disk is the machine's (the server sets it)
             boot_disk_gb:
-              opts.bootDiskGb != null
-                ? Number(opts.bootDiskGb)
+              bootDiskGb != null
+                ? bootDiskGb
                 : findManagedComputeProviderCapabilities(opts.provider)
                       ?.bootDiskFixedByMachine
                   ? undefined
@@ -878,6 +1269,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                     : 20,
             home_volume: homeVolume,
             ...(opts.temporaryHome ? { temporary_home: true } : {}),
+            ...(opts.cloudHome ? { cloud_home: true } : {}),
             expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
             ssh_public_key: key.key,
             configure_project_ssh:
@@ -1021,16 +1413,33 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
   vm.command("machine <vm> [machine_type]")
     .description("show or change the machine type of a stopped VM")
+    .option(
+      "--region <region>",
+      "move to this region (only a VM whose /home is in cloud storage)",
+    )
+    .option(
+      "--provider <provider>",
+      "move to this provider, e.g. runpod, hyperstack or nebius (only a VM whose /home is in cloud storage; give the new provider's machine type and region)",
+    )
+    .option(
+      "--platform <platform>",
+      "the provider platform of the machine type, for a Nebius preset offered on several (only a VM whose /home is in cloud storage)",
+    )
     .action(
       async (
         idOrName: string,
         machineType: string | undefined,
-        _opts: unknown,
+        opts: { region?: string; provider?: string; platform?: string },
         command: Command,
       ) => {
         await withContext(command, "vm machine", async (ctx) => {
           const current = await getVmForContext(ctx, idOrName);
           if (!machineType) {
+            if (opts.region || opts.provider || opts.platform) {
+              throw new Error(
+                "give the machine type to change to with --region, --provider or --platform",
+              );
+            }
             return {
               id: current.id,
               name: current.name,
@@ -1042,6 +1451,11 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           return await ctx.hub.compute.setVmMachineType({
             id_or_name: idOrName,
             machine_type: machineType,
+            ...(opts.region ? { region: opts.region } : {}),
+            ...(opts.provider
+              ? { provider: opts.provider as ManagedComputeProviderId }
+              : {}),
+            ...(opts.platform ? { provider_platform: opts.platform } : {}),
             idempotency_key: randomUUID(),
           });
         });
@@ -1065,6 +1479,15 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         "--no-scheduled-stop",
         "start without a scheduled stop (owner approval required)",
       )
+      .option(
+        "--boot-disk-gb <gb>",
+        "start with a boot disk of this size (only a cloud /home VM that gets a new boot disk at every start, e.g. on Nebius)",
+      )
+      .option(
+        "--discard-unsaved",
+        "vm stop only: stop a cloud /home VM whose stop waits for its owner (its final save of /home keeps failing) WITHOUT saving; changes to /home since the last save are lost (owner only, fresh auth required)",
+        false,
+      )
       .action(
         async (
           idOrName: string,
@@ -1073,6 +1496,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
             long?: boolean;
             stopAfter?: string;
             scheduledStop?: boolean;
+            bootDiskGb?: string;
+            discardUnsaved?: boolean;
           },
           command: Command,
         ) => {
@@ -1087,6 +1512,14 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
                 "scheduled stop options apply only to vm create or vm start",
               );
             }
+            if (action === "stop" && opts.bootDiskGb !== undefined) {
+              throw new Error("--boot-disk-gb applies only to vm start");
+            }
+            const bootDiskGb = parseBootDiskGb(opts.bootDiskGb);
+            if (action === "start" && opts.discardUnsaved) {
+              throw new Error("--discard-unsaved applies only to vm stop");
+            }
+            if (opts.discardUnsaved) requireDiscardUnsavedSession(ctx);
             requireAccountAuth(ctx, `vm ${action}`);
             if (!requestAnnounced) {
               progress(
@@ -1094,11 +1527,19 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               );
               requestAnnounced = true;
             }
-            const result = await ctx.hub.compute[`${action}Vm`]({
-              id_or_name: idOrName,
-              idempotency_key: idempotencyKey,
-              ...(action === "start" ? scheduledStopOptions(opts) : {}),
-            });
+            const result = opts.discardUnsaved
+              ? await ctx.hub.compute.stopVmDiscardUnsaved({
+                  id_or_name: idOrName,
+                  idempotency_key: idempotencyKey,
+                })
+              : await ctx.hub.compute[`${action}Vm`]({
+                  id_or_name: idOrName,
+                  idempotency_key: idempotencyKey,
+                  ...(action === "start" ? scheduledStopOptions(opts) : {}),
+                  ...(action === "start" && bootDiskGb !== undefined
+                    ? { boot_disk_gb: bootDiskGb }
+                    : {}),
+                });
             if (!opts.wait) {
               return opts.long ? result : vmLifecycleSummary(result);
             }
@@ -1117,16 +1558,93 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       );
   }
 
-  vm.command("delete <vm>")
-    .description("delete a VM lease and its persistent root disk")
-    .option("--wait", "wait for provider deletion", false)
+  vm.command("save <vm>")
+    .description(
+      "save a running cloud /home VM's /home to cloud storage now (it is also saved every 15 minutes and before every stop); refused within 60 s of the last save attempt",
+    )
+    .option("--wait", "wait until a save covering this request finishes", false)
+    .option("--timeout <minutes>", "how long --wait waits", "60")
     .action(
-      async (idOrName: string, opts: { wait?: boolean }, command: Command) => {
+      async (
+        idOrName: string,
+        opts: { wait?: boolean; timeout?: string },
+        command: Command,
+      ) => {
+        const idempotencyKey = randomUUID();
+        await withContext(command, "vm save", async (ctx) => {
+          const timeoutMinutes = Number(opts.timeout ?? "60");
+          if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) {
+            throw new Error("--timeout must be a positive number of minutes");
+          }
+          requireAccountAuth(ctx, "vm save");
+          // the hub's refusals (e.g. its cooldown) as plain messages
+          const save = async () => {
+            try {
+              return await ctx.hub.compute.saveCloudHome({
+                id_or_name: idOrName,
+                idempotency_key: idempotencyKey,
+              });
+            } catch (err) {
+              throw cloudHomeSaveError(err);
+            }
+          };
+          if (!opts.wait) return cloudHomeSaveSummary(await save());
+          const final = await saveCloudHomeAndWait({
+            getVm: (vm) => getVmForContext(ctx, vm),
+            save,
+            idOrName,
+            timeoutMs: timeoutMinutes * 60_000,
+            onSaving: (name) =>
+              progress(
+                `[vm save] Saving /home of '${name}'; waiting for the save to be recorded...`,
+              ),
+          });
+          return cloudHomeSaveSummary(final);
+        });
+      },
+    );
+
+  vm.command("delete <vm>")
+    .description(
+      "delete a VM lease and its persistent root disk. A VM with a cloud drive (/home) needs --delete-home --confirm <name|id>: deleting the VM deletes the drive, permanently (to keep /home, stop the VM instead)",
+    )
+    .option("--wait", "wait for provider deletion", false)
+    .option(
+      "--delete-home",
+      "delete the VM's cloud /home (permanent): access ends now, the stored bytes are cleaned up afterward; needs --confirm",
+      false,
+    )
+    .option(
+      "--keep-home",
+      "removed: a cloud drive can't be kept when its VM is deleted (refused with an explanation; stop the VM instead)",
+      false,
+    )
+    .option(
+      "--confirm <name|id>",
+      "with --delete-home: repeat the VM's name or id",
+    )
+    .action(
+      async (
+        idOrName: string,
+        opts: {
+          wait?: boolean;
+          deleteHome?: boolean;
+          keepHome?: boolean;
+          confirm?: string;
+        },
+        command: Command,
+      ) => {
+        const idempotencyKey = randomUUID();
         await withContext(command, "vm delete", async (ctx) => {
           requireAccountAuth(ctx, "vm delete");
+          const cloudHome = vmDeleteCloudHomeChoice(
+            await getVmForContext(ctx, idOrName),
+            opts,
+          );
           const result = await ctx.hub.compute.deleteVm({
             id_or_name: idOrName,
-            idempotency_key: randomUUID(),
+            idempotency_key: idempotencyKey,
+            ...(cloudHome ? { cloud_home: cloudHome } : {}),
           });
           if (!opts.wait) return result;
           return await waitForState(
@@ -1467,6 +1985,77 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         });
       },
     );
+
+  const cloudVolume = volume
+    .command("cloud")
+    .description(
+      "cloud /home volumes kept from deleted VMs (and ones being deleted)",
+    );
+
+  cloudVolume
+    .command("list")
+    .description(
+      "list your cloud /home volumes without a live VM: kept, or being deleted",
+    )
+    .action(async (_opts: unknown, command: Command) => {
+      await withContext(command, "vm volume cloud list", async (ctx) => {
+        requireAccountAuth(ctx, "vm volume cloud list");
+        return cloudVolumeListSummary(
+          await listAllCloudVolumes(ctx.hub.compute),
+        );
+      });
+    });
+
+  cloudVolume
+    .command("renew <id>")
+    .description(
+      "legacy: kept cloud /home volumes no longer expire (they stay until you delete them); this clears an expiry set before that changed",
+    )
+    .action(async (id: string, _opts: unknown, command: Command) => {
+      const idempotencyKey = randomUUID();
+      await withContext(command, "vm volume cloud renew", async (ctx) => {
+        requireAccountAuth(ctx, "vm volume cloud renew");
+        const volume = await findCloudVolume(ctx.hub.compute, id);
+        if (volume.state !== "kept") {
+          throw Error(
+            "this cloud volume is being deleted: it can't be renewed",
+          );
+        }
+        return await cloudVolumeOutcome(
+          ctx.hub.compute,
+          volume.id,
+          await ctx.hub.compute.renewCloudVolume({
+            id: volume.id,
+            idempotency_key: idempotencyKey,
+          }),
+        );
+      });
+    });
+
+  cloudVolume
+    .command("delete <id>")
+    .description(
+      "delete a kept cloud /home volume (permanent): access ends now, the stored bytes are cleaned up afterward",
+    )
+    .requiredOption("--confirm <id>", "repeat the volume id")
+    .action(async (id: string, opts: { confirm: string }, command: Command) => {
+      const idempotencyKey = randomUUID();
+      await withContext(command, "vm volume cloud delete", async (ctx) => {
+        requireAccountAuth(ctx, "vm volume cloud delete");
+        if (`${opts.confirm ?? ""}`.trim() !== `${id}`.trim()) {
+          throw Error("--confirm must repeat the volume id exactly");
+        }
+        const volume = await findCloudVolume(ctx.hub.compute, id);
+        return await cloudVolumeOutcome(
+          ctx.hub.compute,
+          volume.id,
+          await ctx.hub.compute.deleteCloudVolume({
+            id: volume.id,
+            idempotency_key: idempotencyKey,
+          }),
+        );
+      });
+    });
 
   volume
     .command("delete <volume>")

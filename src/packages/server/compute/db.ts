@@ -8,6 +8,7 @@ import getPool from "@cocalc/database/pool";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL } from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
+import { scheduledStopLockKey } from "./vm-lock";
 import type {
   ComputeVmInstanceTimingRow,
   ComputeVmRow,
@@ -74,6 +75,12 @@ export async function insertComputeVm(
     max_active_per_account: number;
     max_active_total: number;
   },
+  /** serialized with the starts in the same quota pool (scheduled-stop.ts
+   * ComputeQuotaAdmission) */
+  quotaAdmission?: {
+    lock_key: string;
+    check: () => Promise<void>;
+  },
 ): Promise<ComputeVmRow> {
   const client = await pool().connect();
   try {
@@ -128,6 +135,14 @@ export async function insertComputeVm(
     );
     if (collision.rowCount) {
       throw new Error(`compute VM name '${row.name}' is already in use`);
+    }
+    if (quotaAdmission) {
+      // last, after this transaction's row locks: a start holds its VM's
+      // row lock while it waits for this one
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        quotaAdmission.lock_key,
+      ]);
+      await quotaAdmission.check();
     }
     const { rows } = await client.query<ComputeVmRow>(
       `INSERT INTO compute_vms (
@@ -468,6 +483,86 @@ export async function updateComputeVmProviderObservation(
   return requireFencedResourceUpdate(rows[0]);
 }
 
+/** The stop of a VM whose stop deletes its boot disk deleted the
+ * instance, but not yet the disk (metadata.stop_cleanup_pending): recorded
+ * with the server's address cleared, in one statement, so a retry never
+ * saves from a dead host and nothing marks the VM stopped, moves or starts
+ * it until the disk is gone (clearComputeVmBootDiskId). */
+export async function markComputeVmStopCleanupPending(
+  id: string,
+  pending: ComputeVmStopCleanupPending,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=jsonb_set(COALESCE(metadata, '{}'::jsonb),
+                               '{stop_cleanup_pending}', $2::jsonb, true),
+            public_ip=NULL, public_ssh_port=NULL,
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, pending, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
+/** What a stop still has to delete (markComputeVmStopCleanupPending). */
+export interface ComputeVmStopCleanupPending {
+  provider: string;
+  region: string;
+  boot_disk_name: string | null;
+  boot_disk_provider_id: string | null;
+  instance_generation: number | null;
+  since: string;
+}
+
+/** The cleanup a stop left (markComputeVmStopCleanupPending), or undefined. */
+export function stopCleanupPending(
+  vm: Pick<ComputeVmRow, "metadata">,
+): ComputeVmStopCleanupPending | undefined {
+  return vm.metadata?.stop_cleanup_pending ?? undefined;
+}
+
+/** Forget the VM's recorded boot disk id (its stop deleted the disk), so
+ * the next start creates a new disk instead of attaching a missing one;
+ * the stop's pending cleanup is done with it. */
+export async function clearComputeVmBootDiskId(
+  id: string,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(2);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=(COALESCE(metadata, '{}'::jsonb) #- '{runtime,diskIds,boot}')
+                       - 'stop_cleanup_pending',
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
+/** Forget the VM's pending cleanup of the location it moved from
+ * (metadata.old_location_cleanup), if it is still this one. */
+export async function clearComputeVmOldLocationCleanup(
+  id: string,
+  cleanup: Record<string, unknown>,
+): Promise<ComputeVmRow | undefined> {
+  const lease = computeWorkLeaseSql(3);
+  const { rows } = await pool().query<ComputeVmRow>(
+    `${lease.cte} UPDATE compute_vms
+        SET metadata=CASE WHEN metadata->'old_location_cleanup' = $2::jsonb
+                THEN metadata - 'old_location_cleanup'
+                ELSE metadata
+              END,
+            updated_at=NOW()
+      WHERE id=$1${lease.clause}
+      RETURNING *`,
+    [id, cleanup, ...lease.values],
+  );
+  return requireFencedResourceUpdate(rows[0]);
+}
+
 /** Record (or with null, clear) a VM's consecutive provision failures. */
 export async function setComputeVmProvisionFailures(
   id: string,
@@ -489,16 +584,30 @@ export async function setComputeVmProvisionFailures(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-export async function updateComputeVm(
+/** The /home disposition of a VM being deleted (cloud-home/deletion.ts):
+ * decided once, under the VM's lock; never dropped by a write of the whole
+ * metadata from a copy read earlier. */
+const DISPOSITION_KEY = "cloud_home_on_delete";
+
+/** The UPDATE for updateComputeVm (lease fenced), or undefined if nothing
+ * is to be written. A metadata write keeps the row's /home disposition, and
+ * desired_state 'deleted' is never changed (both may have been set by the
+ * owner while the worker held an older copy of the row). */
+function computeVmUpdateQuery(
   id: string,
   updates: Partial<ComputeVmRow>,
-) {
+): { sql: string; values: unknown[] } | undefined {
   const allowed = new Set([
     "state",
     "desired_state",
     "effective_pricing_model",
     "funding_mode",
     "machine_type",
+    // only for a stopped cloud /home VM moving to another region or provider
+    "provider",
+    "region",
+    "zone",
+    "boot_disk_id",
     "boot_disk_gb",
     "cpu",
     "ram_gb",
@@ -539,16 +648,80 @@ export async function updateComputeVm(
     updates = { ...updates, public_ssh_port: null };
   }
   const entries = Object.entries(updates).filter(([key]) => allowed.has(key));
-  if (!entries.length) return await getComputeVmById(id);
+  if (!entries.length) return undefined;
   const values = entries.map(([, value]) => value);
-  const assignments = entries.map(([key], index) => `${key}=$${index + 2}`);
+  const assignments = entries.map(([key], index) => {
+    const p = `$${index + 2}`;
+    if (key === "metadata") {
+      return `metadata=CASE WHEN compute_vms.metadata ? '${DISPOSITION_KEY}'
+        THEN COALESCE(${p}::jsonb, '{}'::jsonb) || jsonb_build_object('${DISPOSITION_KEY}', compute_vms.metadata->'${DISPOSITION_KEY}')
+        ELSE ${p}::jsonb END`;
+    }
+    if (key === "desired_state") {
+      return `desired_state=CASE WHEN compute_vms.desired_state='deleted'
+        THEN compute_vms.desired_state ELSE ${p} END`;
+    }
+    return `${key}=${p}`;
+  });
   const lease = computeWorkLeaseSql(values.length + 2);
-  const { rows } = await pool().query<ComputeVmRow>(
-    `${lease.cte} UPDATE compute_vms SET ${assignments.join(", ")}, updated_at=NOW()
+  return {
+    sql: `${lease.cte} UPDATE compute_vms SET ${assignments.join(", ")}, updated_at=NOW()
      WHERE id=$1${lease.clause} RETURNING *`,
-    [id, ...values, ...lease.values],
-  );
+    values: [id, ...values, ...lease.values],
+  };
+}
+
+export async function updateComputeVm(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+) {
+  const query = computeVmUpdateQuery(id, updates);
+  if (!query) return await getComputeVmById(id);
+  const { rows } = await pool().query<ComputeVmRow>(query.sql, query.values);
   return requireFencedResourceUpdate(rows[0]);
+}
+
+/** updateComputeVm, but only if `holds` is true of the VM as it is now,
+ * read under the lock that starts, stops and deletions take (the
+ * scheduled-stop advisory lock and the row lock), held through the write:
+ * nothing can change the VM's intent between the check and the write.
+ * Returns the updated row, or `skipped` with the row as it was. */
+export async function updateComputeVmIf(
+  id: string,
+  updates: Partial<ComputeVmRow>,
+  holds: (current: ComputeVmRow) => boolean,
+): Promise<
+  { vm: ComputeVmRow; skipped?: false } | { vm?: ComputeVmRow; skipped: true }
+> {
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      scheduledStopLockKey(id),
+    ]);
+    const { rows } = await client.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 FOR UPDATE",
+      [id],
+    );
+    const current = rows[0];
+    if (!current || current.deleted_at || !holds(current)) {
+      await client.query("COMMIT");
+      return { vm: current, skipped: true };
+    }
+    const query = computeVmUpdateQuery(id, updates);
+    let vm: ComputeVmRow | undefined = current;
+    if (query) {
+      const updated = await client.query<ComputeVmRow>(query.sql, query.values);
+      vm = requireFencedResourceUpdate(updated.rows[0]);
+    }
+    await client.query("COMMIT");
+    return { vm: vm! };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function addComputeVmSshPublicKey({
@@ -825,8 +998,14 @@ export async function enqueueComputeWork(opts: {
   idempotency_key: string;
   payload?: Record<string, any>;
   not_before?: Date;
+  /** "queued": skip only if the same action is already queued, so work
+   * requested while one runs runs after it (e.g. "Save /home now" during a
+   * periodic save that read /home before the request) */
+  dedupe?: "queued" | "active";
 }) {
   const id = randomUUID();
+  const states =
+    opts.dedupe === "queued" ? ["queued"] : ["queued", "in_progress"];
   const { rowCount } = await pool().query(
     `INSERT INTO compute_resource_work (
        id, resource_kind, resource_id, action, idempotency_key, payload,
@@ -835,7 +1014,7 @@ export async function enqueueComputeWork(opts: {
      SELECT $1,$7,$2,$3,$4,$5,'queued',0,$6,NOW(),NOW()
      WHERE NOT EXISTS (
        SELECT 1 FROM compute_resource_work
-       WHERE resource_id=$2 AND action=$3 AND state IN ('queued','in_progress')
+       WHERE resource_id=$2 AND action=$3 AND state = ANY($8::text[])
      )`,
     [
       id,
@@ -845,6 +1024,7 @@ export async function enqueueComputeWork(opts: {
       opts.payload ?? {},
       opts.not_before ?? null,
       opts.resource_kind ?? "vm",
+      states,
     ],
   );
   return rowCount ? id : undefined;

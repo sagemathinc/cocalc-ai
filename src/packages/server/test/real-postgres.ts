@@ -82,6 +82,20 @@ export function startRealPostgres(
   };
 }
 
+/** The database of an opt-in real-PostgreSQL test file: the one named by
+ * COCALC_TEST_MANAGED_POSTGRES_DB if set; else, where this machine has the
+ * server binaries (as CI's image does), a throwaway server started now and
+ * stopped after the file's tests; else undefined (the tests skip). Call at
+ * the top of the test file. */
+export function managedPostgresTestDatabase(name: string): string | undefined {
+  const configured = `${process.env.COCALC_TEST_MANAGED_POSTGRES_DB ?? ""}`;
+  if (configured) return configured;
+  if (postgresBinDir() == null) return undefined;
+  const pg = startRealPostgres(name);
+  afterAll(() => pg.stop());
+  return name;
+}
+
 /** Wait until n backends are blocked waiting for a lock. */
 export async function waitForLockWaiters(
   query: (sql: string) => Promise<{ rows: any[] }>,

@@ -36,6 +36,29 @@ function capacityAlertType(
   return "info";
 }
 
+/** What a start of this machine now would do, when Nebius reports no
+ * capacity: CoCalc refuses it (fresh advice of none, or a reached limit;
+ * as the server does before creating anything), or it will likely fail. */
+export function nebiusNoCapacityWarning(info: {
+  available?: number;
+  availabilityLevel: string;
+  dataState: string;
+  reported: boolean;
+  supported: boolean;
+}): string | undefined {
+  if (!info.supported) return undefined;
+  if (
+    info.availabilityLevel === "limit_reached" ||
+    (info.reported && info.available === 0 && info.dataState === "fresh")
+  ) {
+    return "No capacity now: a start of this machine here is refused until Nebius reports some. Choose another machine or region.";
+  }
+  if (info.reported && info.available === 0) {
+    return "No capacity reported: a start of this machine here will likely fail. Choose another machine or region.";
+  }
+  return undefined;
+}
+
 export function NebiusCapacityNotice({
   catalog,
   selection,
@@ -54,6 +77,7 @@ export function NebiusCapacityNotice({
       ? `measured ${new Date(info.effectiveAt).toLocaleString()}`
       : undefined,
   ].filter(Boolean);
+  const warning = nebiusNoCapacityWarning(info);
 
   return (
     <Alert
@@ -68,6 +92,7 @@ export function NebiusCapacityNotice({
       title={info.summary}
       description={
         <Space direction="vertical" size={2}>
+          {warning && <Text strong>{warning}</Text>}
           {details.length > 0 && (
             <Text type="secondary">{details.join(" · ")}</Text>
           )}

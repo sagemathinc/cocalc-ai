@@ -60,6 +60,12 @@ describe("a VM with a temporary /home (no volume, erased at every stop)", () => 
     expect(managedVmHostIdentityIsEphemeral(vm({ provider: "nebius" }))).toBe(
       false,
     );
+    // ...except a cloud /home VM's: its stop deletes the boot disk too
+    expect(
+      managedVmHostIdentityIsEphemeral(
+        vm({ provider: "nebius", metadata: { cloud_home: true } }),
+      ),
+    ).toBe(true);
   });
 
   it("is a RunPod pod with no network volume, marked explicitly", () => {

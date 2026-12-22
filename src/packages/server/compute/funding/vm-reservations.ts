@@ -6,8 +6,10 @@
 import {
   MANAGED_COMPUTE_PROVIDER_IDS,
   getManagedComputeProviderCapabilities,
+  vmHasCloudHome,
 } from "@cocalc/util/compute-vm-providers";
 import { createHash, randomUUID } from "node:crypto";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
   assertFundingExposureAvailable,
   loadFundingExposureBudget,
@@ -82,16 +84,25 @@ export function fundingConflict(message: string): never {
   throw new ComputeFundingError("funding_unavailable", message);
 }
 
+const NOT_CLOUD_HOME = "Only a cloud /home VM has no stopped storage.";
+
+/** A sponsored VM's quote: its run, and its stopped storage (the stopped
+ * rate) protected for 72 hours after it. A VM without stopped storage
+ * (`no_stopped_storage`: a cloud /home VM, verified by the caller) has a zero
+ * stopped rate and nothing protected; any other VM needs a positive one. */
 export function quoteVmFunding(opts: {
   hourly_cost_usd: string;
   storage_hourly_cost_usd: string;
   now: Date;
   until: Date;
+  no_stopped_storage?: boolean;
 }) {
   const runRate = fundingAmount(opts.hourly_cost_usd, { positive: true });
   const storageRate = fundingAmount(opts.storage_hourly_cost_usd, {
-    positive: true,
+    positive: !opts.no_stopped_storage,
   });
+  if (opts.no_stopped_storage && !toDecimal(storageRate).isZero())
+    fundingConflict(NOT_CLOUD_HOME);
   const duration = opts.until.valueOf() - opts.now.valueOf();
   if (
     !Number.isFinite(duration) ||
@@ -156,9 +167,15 @@ export function quoteVmFundingAdmission(
     | "requested_delete_at"
   >,
   now: Date,
+  { no_stopped_storage = false }: { no_stopped_storage?: boolean } = {},
 ) {
   const budgetUntil = new Date(fundingDate(request.requested_until));
-  const quote = quoteVmFunding({ ...request, now, until: budgetUntil });
+  const quote = quoteVmFunding({
+    ...request,
+    now,
+    until: budgetUntil,
+    no_stopped_storage,
+  });
   const stop =
     request.requested_stop_at == null
       ? Infinity
@@ -228,6 +245,51 @@ export async function fundingEvent(
   );
 }
 
+/** Whether the request quotes no stopped storage (a zero stopped rate). Only
+ * a cloud /home VM has none: its stop saves /home, then deletes the server
+ * and its boot disk, so a stopped one costs nothing as a VM. The zero is
+ * never taken from the request alone: it must be a VM's, on this bay (the
+ * VM's owning bay, whose row is authoritative), and the reservation's
+ * transaction then checks that row (assertCloudHomeVm). */
+function requestsNoStoppedStorage(
+  request: ReserveComputeVmFundingRequest,
+): boolean {
+  // (a rate that isn't a decimal string is refused here)
+  if (!toDecimal(fundingAmount(request.storage_hourly_cost_usd)).isZero())
+    return false;
+  if ((request.resource_kind ?? "compute-vm") !== "compute-vm")
+    fundingConflict(NOT_CLOUD_HOME);
+  if (request.owning_bay_id !== getConfiguredBayId())
+    fundingConflict(
+      "A VM without stopped storage is verified only on its owning bay.",
+    );
+  return true;
+}
+
+/** The VM's row says it is the request's VM and its /home is a cloud /home
+ * (not a provider disk), so its effective capabilities keep no boot disk when
+ * stopped (applyVmCapabilityOverrides). */
+async function assertCloudHomeVm(
+  client: PoolClient,
+  request: ReserveComputeVmFundingRequest,
+): Promise<void> {
+  const {
+    rows: [vm],
+  } = await client.query(
+    `SELECT provider,owner_account_id,owning_bay_id,home_volume_id,metadata
+       FROM compute_vms WHERE id=$1 AND deleted_at IS NULL`,
+    [request.resource_id],
+  );
+  if (
+    !vm ||
+    vm.owning_bay_id !== request.owning_bay_id ||
+    vm.owner_account_id !== request.owner_account_id ||
+    vm.provider !== request.provider ||
+    !vmHasCloudHome(vm)
+  )
+    fundingConflict(NOT_CLOUD_HOME);
+}
+
 /** Internal authenticated owning-bay caller only; account_id routes, never
  * establishes pool ownership. No provider operation occurs in this transaction.
  */
@@ -261,6 +323,7 @@ export async function reserveComputeVmFundingLocal(
     !["compute-vm", "compute-volume"].includes(request.resource_kind)
   )
     fundingConflict("Unsupported resource kind.");
+  const noStoppedStorage = requestsNoStoppedStorage(request);
   const requestHash = createHash("sha256")
     .update(JSON.stringify(request))
     .digest("hex");
@@ -323,6 +386,7 @@ export async function reserveComputeVmFundingLocal(
       fundingConflict(
         "A sponsored VM authorization must use a bounded service horizon.",
       );
+    if (noStoppedStorage) await assertCloudHomeVm(client, request);
     const policy = await getComputeFundingPolicyInTransaction(client, {
       payer_account_id: payer,
       lane: pool.lane,
@@ -350,6 +414,7 @@ export async function reserveComputeVmFundingLocal(
         ).toISOString(),
       },
       now,
+      { no_stopped_storage: noStoppedStorage },
     );
     const until = new Date(baseQuote.authorized_until);
     requireSourceService(pool, grant, request.owner_account_id, now, until);

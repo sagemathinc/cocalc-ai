@@ -36,6 +36,9 @@ export interface VmCreateCliValues {
   temporary_home?: boolean;
   /** the create form's confirmation that a temporary /home is erased */
   accept_temporary_home?: boolean;
+  /** no /home volume: /home is kept in the site's cloud storage (restored
+   * at start, saved every 15 minutes and before every stop) */
+  cloud_home?: boolean;
   new_home_volume_name?: string;
   new_home_volume_size_gb?: number;
   ssh_public_key?: string;
@@ -125,6 +128,7 @@ export function vmCreateCli(opts: {
     args.push("--allow-standard-fallback");
   }
   if (volumeName) args.push("--home-volume", shellQuote(volumeName));
+  else if (values.cloud_home) args.push("--cloud-home");
   else if (values.temporary_home) args.push("--temporary-home");
   if (values.expected_home_volume_funding_version && !values.create_home_volume)
     args.push(

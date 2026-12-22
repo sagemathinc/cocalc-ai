@@ -40,7 +40,8 @@ export const nebiusComputeVmUi: ComputeVmProviderUi = {
   CapacityNotice: NebiusCapacityNotice,
   architectures: ["x86_64"],
   egressUsdPerGb: 0,
-  expectedStartMs: 2 * 60_000,
+  // a stock-Ubuntu VM like Hyperstack's: 3-5 min to SSH-ready
+  expectedStartMs: 5 * 60_000,
   persistentVolumeLabel: "Persistent SSD",
 
   regionOptions: (hostCatalog, selection) =>
@@ -58,10 +59,29 @@ export const nebiusComputeVmUi: ComputeVmProviderUi = {
       getProviderOptions("nebius", hostCatalog, selection).machine_type ?? [],
     ),
 
+  // meta.machine, as for the other providers' options: the machine dialog
+  // lists GPU and CPU machines by its gpu_count (without it every Nebius
+  // machine counted as CPU-only, and none was listed under GPU)
   machineChangeOptions: (hostCatalog, selection) =>
     compatibleOptions(
       getProviderOptions("nebius", hostCatalog, selection).machine_type ?? [],
-    ),
+    ).map((option) => {
+      const entry = (option.meta ?? {}) as {
+        gpus?: number;
+        gpu_label?: string;
+      };
+      const gpuCount = Number(entry.gpus ?? 0);
+      return {
+        ...option,
+        meta: {
+          ...entry,
+          machine: {
+            gpu_count: gpuCount,
+            gpu_type: gpuCount > 0 ? (entry.gpu_label ?? null) : null,
+          },
+        },
+      };
+    }),
 
   listPlacements: (hostCatalog, selection) =>
     (["gpu", "cpu"] as const)

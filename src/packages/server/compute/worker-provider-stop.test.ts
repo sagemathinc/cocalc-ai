@@ -50,8 +50,27 @@ jest.mock("@cocalc/util/compute-vm-providers", () => {
     }),
   };
 });
+// the stop's intent check reads the VM as the lock would (here: the mocked db)
+jest.mock("./scheduled-stop", () => {
+  const actual = jest.requireActual("./scheduled-stop");
+  return {
+    ...actual,
+    lockedStopIntent: async (id: string, expected: any, opts: any) => {
+      const row = await require("./db").getComputeVmById(id);
+      return actual.stopIntentHolds(row, expected, opts) ? row : undefined;
+    },
+  };
+});
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  // (updateComputeVmIf: the check and the write, against this mock)
+  updateComputeVmIf: async (id: string, patch: any, holds: any) => {
+    const m = jest.requireMock("./db") as any;
+    const current = await m.getComputeVmById(id);
+    return current && holds(current)
+      ? { vm: await m.updateComputeVm(id, patch) }
+      : { vm: current, skipped: true };
+  },
   getComputeVmById: async () => vmRow,
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
   updateComputeVmProviderObservation: (...a: any[]) =>
@@ -160,6 +179,27 @@ describe("stopBeforeDelete", () => {
     expect(updateComputeVm.mock.calls[0][1]).toEqual(
       expect.objectContaining({ state: "deleting" }),
     );
+  });
+});
+
+describe("a stopped VM whose server failed (e.g. Hyperstack ERROR)", () => {
+  const failed = {
+    status: "error",
+    instance: { instance_id: "1217933", status: "ERROR", metadata: {} },
+  };
+
+  it("is deleted by a stop when the VM's stops delete the server", async () => {
+    vmRow = gcpVm({ provider: "hyperstack", zone: null });
+    inspectProviderComputeVm.mockResolvedValue(failed);
+    await expect(work("reconcile")).rejects.toThrow(STOP_REACHED);
+    expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+  });
+
+  it("(control) is left to the provider whose stops keep the server", async () => {
+    vmRow = gcpVm();
+    inspectProviderComputeVm.mockResolvedValue(failed);
+    await expect(work("reconcile")).rejects.toThrow(ACCESS_SYNC_REACHED);
+    expect(stopProviderComputeVm).not.toHaveBeenCalled();
   });
 });
 

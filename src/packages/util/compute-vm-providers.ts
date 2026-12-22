@@ -107,11 +107,14 @@ export interface ManagedComputeProviderCapabilities {
   volumeResize: "online" | "offline" | "unsupported";
   /** Machine changes on a stopped VM: "same-gpu" keeps the GPU type and
    * count; "any-machine-in-region" allows any machine in the VM's region (a
-   * stopped VM has no instance, and its /home volume is regional). */
+   * stopped VM has no instance, and its /home volume is regional). Per VM,
+   * read it through effectiveVmCapabilities: a cloud /home VM may take any
+   * machine. */
   stoppedMachineChange: "same-gpu" | "any-machine-in-region";
   /** A stopped VM still has (and bills) its boot disk. False when a stop
    * deletes the boot disk with the instance: a stopped VM then costs only
-   * its /home volume, billed as a volume. */
+   * its /home volume, billed as a volume. Per VM, read it through
+   * effectiveVmCapabilities: a cloud /home VM never keeps one. */
   stoppedVmKeepsBootDisk: boolean;
   /** Longest provider resource name (VMs, volumes, ...) the provider
    * accepts; undefined when names of any length the namer makes fit. */
@@ -281,6 +284,71 @@ export function findManagedComputeProviderCapabilities(
 ): Readonly<ManagedComputeProviderCapabilities> | undefined {
   return isManagedComputeProviderId(value)
     ? MANAGED_COMPUTE_PROVIDER_CAPABILITIES[value]
+    : undefined;
+}
+
+/** The default boot disk of a cloud /home VM where its size is a choice
+ * (not fixed by the machine): /home is restored onto it at every start, and
+ * a disk is billed only while the VM runs, so it is generous. The machine's
+ * minimum wins if larger. */
+export const CLOUD_HOME_DEFAULT_BOOT_DISK_GB = 100;
+
+/** A VM whose /home lives in the site's cloud storage (it has no /home
+ * volume): restored at every start, saved periodically and before every
+ * stop. */
+export function vmHasCloudHome(vm: {
+  home_volume_id?: string | null;
+  metadata?: Record<string, any> | null;
+}): boolean {
+  return !vm.home_volume_id && vm.metadata?.cloud_home === true;
+}
+
+type VmCapabilityInput = {
+  provider: unknown;
+  home_volume_id?: string | null;
+  metadata?: Record<string, any> | null;
+};
+
+/** A provider's capabilities as they hold for one VM (see
+ * effectiveVmCapabilities). */
+export function applyVmCapabilityOverrides(
+  capabilities: Readonly<ManagedComputeProviderCapabilities>,
+  vm: VmCapabilityInput,
+): Readonly<ManagedComputeProviderCapabilities> {
+  if (!vmHasCloudHome(vm)) return capabilities;
+  // A cloud /home VM keeps nothing when it stops, on every provider (owner
+  // decision, Dec 16 2026): its stop saves /home, then deletes the instance
+  // AND its boot disk. A stopped one has no boot disk (it costs nothing as a
+  // VM) and nothing ties it to a machine.
+  return {
+    ...capabilities,
+    stoppedVmKeepsBootDisk: false,
+    stoppedMachineChange: "any-machine-in-region",
+  };
+}
+
+/** The capabilities that hold for one VM: its provider's, except where the
+ * VM's own storage changes them (a cloud /home VM keeps no boot disk when
+ * stopped, whatever its provider does for other VMs). Code reading a
+ * capability for a specific VM uses this, not the provider's. Throws for
+ * an unknown provider. */
+export function effectiveVmCapabilities(
+  vm: VmCapabilityInput & { provider: ManagedComputeProviderId },
+): Readonly<ManagedComputeProviderCapabilities> {
+  return applyVmCapabilityOverrides(
+    getManagedComputeProviderCapabilities(vm.provider),
+    vm,
+  );
+}
+
+/** effectiveVmCapabilities for an untrusted provider value: undefined if it
+ * is not a managed compute provider id. */
+export function findEffectiveVmCapabilities(
+  vm: VmCapabilityInput,
+): Readonly<ManagedComputeProviderCapabilities> | undefined {
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  return capabilities
+    ? applyVmCapabilityOverrides(capabilities, vm)
     : undefined;
 }
 
