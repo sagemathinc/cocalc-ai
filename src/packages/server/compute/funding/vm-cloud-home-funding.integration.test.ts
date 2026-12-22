@@ -121,7 +121,7 @@ async function courseVm({
   const rate = { hourly_cost_usd: run_rate, pricing_snapshot: { provider } };
   await getPool().query(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,state,desired_state,stop_generation,provider,instance_generation,home_volume_id,metadata,effective_pricing_model,desired_pricing_model,created_at)
-    VALUES ($1,$2,$3,'cloud-home-course',$1::uuid::text || '.example',2,'account-prepaid','requested','running',1,$4,1,$5,$6,'spot','spot',NOW())`,
+    VALUES ($1,$2,$3,'cloud-home-course',$1::uuid::text || '.example',2,'account-prepaid','requested','running',1,$4,1,$5,$6,'on_demand','on_demand',NOW())`,
     [
       vmId,
       student,
@@ -132,7 +132,8 @@ async function courseVm({
         ...(cloud_home == null ? {} : { cloud_home, temporary_home: true }),
         billing: {
           course_funding: { source, funding_epoch: epoch },
-          running_rates: { spot: rate, on_demand: rate },
+          // (a cloud /home VM is created on demand: create refuses Spot)
+          running_rates: { on_demand: rate },
           ...(stopped_rate == null
             ? {}
             : { stopped_rate: { hourly_cost_usd: stopped_rate } }),
@@ -303,13 +304,30 @@ describe("a zero stopped rate is refused unless verified on the VM's row", () =>
     expect(await reservations(f.vm.id)).toBe(0);
   });
 
-  it("refuses a stopped rate of the wrong type", async () => {
+  it("refuses a stopped rate of the wrong type, from this bay or another", async () => {
     const f = await courseVm();
+    for (const owning_bay_id of [getConfiguredBayId(), "another-bay"]) {
+      await expect(
+        reserveComputeVmFundingLocal(
+          launchRequest(f, {
+            storage_hourly_cost_usd: 0 as any,
+            owning_bay_id,
+          }),
+        ),
+      ).rejects.toThrow(/decimal strings/);
+    }
+    expect(await reservations(f.vm.id)).toBe(0);
+  });
+
+  it("refuses a zero for a VM deleted before its first reservation", async () => {
+    const f = await courseVm();
+    await getPool().query(
+      "UPDATE compute_vms SET deleted_at=NOW(),state='deleted',desired_state='deleted' WHERE id=$1",
+      [f.vm.id],
+    );
     await expect(
-      reserveComputeVmFundingLocal(
-        launchRequest(f, { storage_hourly_cost_usd: 0 as any }),
-      ),
-    ).rejects.toThrow(/decimal strings/);
+      reserveComputeVmFundingLocal(launchRequest(f)),
+    ).rejects.toThrow(NOT_CLOUD_HOME);
     expect(await reservations(f.vm.id)).toBe(0);
   });
 
