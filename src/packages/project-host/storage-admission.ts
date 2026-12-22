@@ -420,8 +420,9 @@ type PoolDiskSample = {
 };
 
 // io.stat lines: "<major:minor> rbytes=<n> wbytes=<n> rios=<n> wios=<n> ...".
-// A device line without all four counters makes the whole read undefined: a
-// partial sample would hide a device the pool uses (and its busy disk).
+// A device line without all four counters, with an empty or non-decimal value
+// for one of them, or with one of them twice, makes the whole read undefined:
+// a partial sample would hide a device the pool uses (and its busy disk).
 function parseIoStatCounters(
   text: string,
 ): Map<string, IoCounters> | undefined {
@@ -430,13 +431,24 @@ function parseIoStatCounters(
     const [device, ...fields] = line.trim().split(/\s+/);
     if (!device) continue;
     if (!/^\d+:\d+$/.test(device)) return undefined;
+    // Exactly one non-empty decimal value for each of the four counters: a
+    // truncated "wios=" (Number("") is 0) or a duplicate is malformed. Other
+    // kernel fields (dbytes, dios, cost.*, ...) are left alone.
     const values: Record<string, number> = {};
     for (const field of fields) {
-      const [key, value] = field.split("=");
-      const n = Number(value);
-      if (key && value != null && Number.isFinite(n) && n >= 0) {
-        values[key] = n;
+      const eq = field.indexOf("=");
+      const key = eq < 0 ? field : field.slice(0, eq);
+      if (
+        key !== "rbytes" &&
+        key !== "wbytes" &&
+        key !== "rios" &&
+        key !== "wios"
+      ) {
+        continue;
       }
+      const value = eq < 0 ? "" : field.slice(eq + 1);
+      if (!/^\d+$/.test(value) || values[key] != null) return undefined;
+      values[key] = Number(value);
     }
     const { rios, wios, rbytes, wbytes } = values;
     if (![rios, wios, rbytes, wbytes].every((n) => n != null)) return undefined;

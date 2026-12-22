@@ -1365,6 +1365,59 @@ describe("storage admission controller", () => {
       }
     });
 
+    it("rejects an io.stat counter with an empty or repeated value", () => {
+      // Review on #1842: "wios=" was read as 0 (Number("")), so a busy B
+      // with a truncated last field looked like a device without writes.
+      const good = "8:32 rbytes=1 wbytes=2 rios=3 wios=4 dbytes=0 dios=0\n";
+      expect(parseIoStatCounters(good)?.get("8:32")).toEqual({
+        rbytes: 1,
+        wbytes: 2,
+        rios: 3,
+        wios: 4,
+      });
+      // unrelated kernel fields are fine, even odd ones
+      expect(
+        parseIoStatCounters(
+          "8:32 rbytes=1 wbytes=2 rios=3 wios=4 cost.wait=x\n",
+        ),
+      ).toBeDefined();
+      for (const bad of [
+        "8:48 rbytes=0 wbytes=20480 rios=0 wios=\n",
+        "8:48 rbytes=0 wbytes=20480 rios=0 wios\n",
+        "8:48 rbytes=0 wbytes=1 rios=0 wios=1 wios=2\n",
+        "8:48 rbytes=0 wbytes=1=2 rios=0 wios=1\n",
+        "8:48 rbytes=0 wbytes=-1 rios=0 wios=1\n",
+        "8:48 rbytes=0 wbytes=1.5 rios=0 wios=1\n",
+      ]) {
+        expect(parseIoStatCounters(good + bad)).toBeUndefined();
+      }
+    });
+
+    it("never discounts when B's io.stat tail is truncated", () => {
+      // A 30% busy with 1000 reads/s, B 90% busy, both capped, no budget;
+      // from 150 s B's io.stat line ends in "wios=" with wbytes rising.
+      let state = emptyPoolSamplerState();
+      const out: boolean[] = [];
+      for (let t = 0; t <= 360_000; t += 5_000) {
+        const bLine =
+          t < 150_000
+            ? "8:48 rbytes=0 wbytes=0 rios=0 wios=0\n"
+            : `8:48 rbytes=0 wbytes=${((t - 145_000) / 5_000) * 20480} rios=0 wios=\n`;
+        const step = poolSamplerStep(state, {
+          at_ms: t,
+          diskstats:
+            diskstatsLine("8:32", t * 0.3) + diskstatsLine("8:48", t * 0.9),
+          iostat: iostatLine("8:32", t) + bLine,
+          iomax: capsLine(7500, "8:32") + capsLine(7500, "8:48"),
+          maxUtilization: 0.5,
+          inventory: new Set(["8:32", "8:48"]),
+        });
+        state = step.state;
+        if (t >= 150_000) out.push(step.idle);
+      }
+      expect(out).not.toContain(true);
+    });
+
     it("treats truncated io.max rows as uncertain", () => {
       // Review on #1842: no budget, 14400 reads/s against the 15000 cap at
       // 30% busy; one sample with A's row truncated to its rbps must not
