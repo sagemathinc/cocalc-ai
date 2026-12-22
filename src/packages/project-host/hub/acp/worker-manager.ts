@@ -41,6 +41,7 @@ import {
 } from "@cocalc/lite/hub/sqlite/acp-turns";
 import { clearAcpPayloadsForProject } from "@cocalc/lite/hub/sqlite/acp-queue";
 import { getSoftwareVersions } from "../../software";
+import type { Client } from "@cocalc/conat/core/client";
 import { getProjectHostConatClient } from "../../runtime-client";
 import { getProjectHostProcessTitle } from "../../process-role";
 import {
@@ -57,60 +58,97 @@ const ACP_WORKER_LOG_FILE = path.join(data, "logs", "acp-worker.log");
 const ACP_WORKER_LOG_HISTORY_DIR = path.join(data, "log-history");
 const ACP_WORKER_LOG_CAP_MS = 60_000;
 const ACP_WORKER_SUPERVISOR_MS = 2000;
-const ACP_WORKER_SPAWN_BACKOFF_INITIAL_MS = Math.max(
+// Reads a millisecond setting from the environment. An unset, empty or
+// non-numeric value falls back to the default (Number("abc") is NaN, and
+// Math.max(min, NaN) is NaN, which would silently disable a bound).
+function envMs(name: string, fallback: number, min: number): number {
+  const raw = `${process.env[name] ?? ""}`.trim();
+  const value = raw === "" ? fallback : Number(raw);
+  return Math.max(min, Number.isFinite(value) ? value : fallback);
+}
+const ACP_WORKER_SPAWN_BACKOFF_INITIAL_MS = envMs(
+  "COCALC_ACP_WORKER_SPAWN_BACKOFF_INITIAL_MS",
+  5000,
   ACP_WORKER_SUPERVISOR_MS,
-  Number(process.env.COCALC_ACP_WORKER_SPAWN_BACKOFF_INITIAL_MS ?? 5000),
 );
-const ACP_WORKER_SPAWN_BACKOFF_MAX_MS = Math.max(
+const ACP_WORKER_SPAWN_BACKOFF_MAX_MS = envMs(
+  "COCALC_ACP_WORKER_SPAWN_BACKOFF_MAX_MS",
+  120000,
   ACP_WORKER_SPAWN_BACKOFF_INITIAL_MS,
-  Number(process.env.COCALC_ACP_WORKER_SPAWN_BACKOFF_MAX_MS ?? 120000),
 );
 const ACP_WORKER_ROLLING_CAPABILITY = "rolling-v1";
-const ACP_WORKER_CONTROL_TIMEOUT_MS = Math.max(
+const ACP_WORKER_CONTROL_TIMEOUT_MS = envMs(
+  "COCALC_ACP_WORKER_CONTROL_TIMEOUT_MS",
+  1500,
   250,
-  Number(process.env.COCALC_ACP_WORKER_CONTROL_TIMEOUT_MS ?? 1500),
 );
-const ACP_WORKER_CONTROL_STARTUP_GRACE_MS = Math.max(
+const ACP_WORKER_CONTROL_STARTUP_GRACE_MS = envMs(
+  "COCALC_ACP_WORKER_CONTROL_STARTUP_GRACE_MS",
+  30_000,
   5_000,
-  Number(process.env.COCALC_ACP_WORKER_CONTROL_STARTUP_GRACE_MS ?? 30_000),
 );
-const ACP_WORKER_DB_HEARTBEAT_STALE_MS = Math.max(
+const ACP_WORKER_DB_HEARTBEAT_STALE_MS = envMs(
+  "COCALC_ACP_WORKER_DB_HEARTBEAT_STALE_MS",
+  15_000,
   5_000,
-  Number(process.env.COCALC_ACP_WORKER_DB_HEARTBEAT_STALE_MS ?? 15_000),
 );
 // An unresponsive worker is killed only after its control channel has failed
 // for this long and its database heartbeat is this stale. Busy hosts stall
 // (btrfs commits of tens of seconds), and both the worker and this supervisor
 // stand still with them: a single missed probe is not a dead worker.
-const ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS = Math.max(
-  0,
-  Number(process.env.COCALC_ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS ?? 30_000),
-);
-const ACP_WORKER_UNRESPONSIVE_HEARTBEAT_STALE_MS = Math.max(
-  ACP_WORKER_DB_HEARTBEAT_STALE_MS,
-  Number(
-    process.env.COCALC_ACP_WORKER_UNRESPONSIVE_HEARTBEAT_STALE_MS ?? 60_000,
-  ),
-);
-const ACP_WORKER_DRAIN_TERMINATE_MS = Math.max(
+const ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS = envMs(
+  "COCALC_ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS",
   30_000,
-  Number(process.env.COCALC_ACP_WORKER_DRAIN_TERMINATE_MS ?? 120_000),
+  0,
 );
-const ACP_WORKER_QUEUE_STALL_MS = Math.max(
+const ACP_WORKER_UNRESPONSIVE_HEARTBEAT_STALE_MS = envMs(
+  "COCALC_ACP_WORKER_UNRESPONSIVE_HEARTBEAT_STALE_MS",
   60_000,
-  Number(process.env.COCALC_ACP_WORKER_QUEUE_STALL_MS ?? 120_000),
+  ACP_WORKER_DB_HEARTBEAT_STALE_MS,
 );
-const ACP_WORKER_QUEUE_STALL_CONFIRM_MS = Math.max(
+// The database state (a running turn lease, a fresh heartbeat, a backlog in
+// grace) protects a worker that does not answer its control probe, but only
+// for this long. A worker whose timers still write heartbeats to SQLite while
+// its control service no longer answers (a lost Conat subscription, a wedged
+// handler, long event-loop stalls) is otherwise never replaced, and every new
+// turn on the host fails until someone kills it by hand.
+const ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS = envMs(
+  "COCALC_ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS",
+  5 * 60_000,
+  // A literal floor: lowering the probe-failure threshold must not let the
+  // first missed probe kill a worker that holds a turn lease.
+  Math.max(30_000, ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS),
+);
+// Failed probes form one continuous failure only while they come at the
+// supervisor's cadence (a pass every 2 s, a few seconds more when a pass
+// confirms a stall or terminates a worker). Two misses further apart than
+// this, for example around a long pause of the supervisor itself, start a new
+// interval instead of proving minutes of failure.
+const ACP_WORKER_CONTROL_MAX_PROBE_GAP_MS = 20_000;
+const ACP_WORKER_DRAIN_TERMINATE_MS = envMs(
+  "COCALC_ACP_WORKER_DRAIN_TERMINATE_MS",
+  120_000,
+  30_000,
+);
+const ACP_WORKER_QUEUE_STALL_MS = envMs(
+  "COCALC_ACP_WORKER_QUEUE_STALL_MS",
+  120_000,
+  60_000,
+);
+const ACP_WORKER_QUEUE_STALL_CONFIRM_MS = envMs(
+  "COCALC_ACP_WORKER_QUEUE_STALL_CONFIRM_MS",
+  1_000,
   250,
-  Number(process.env.COCALC_ACP_WORKER_QUEUE_STALL_CONFIRM_MS ?? 1_000),
 );
-const ACP_WORKER_AFFINITY_STALE_MS = Math.max(
+const ACP_WORKER_AFFINITY_STALE_MS = envMs(
+  "COCALC_ACP_WORKER_STALE_MS",
+  15_000,
   5_000,
-  Number(process.env.COCALC_ACP_WORKER_STALE_MS ?? 15_000),
 );
-const ACP_WORKER_AFFINITY_PID_GRACE_MS = Math.max(
+const ACP_WORKER_AFFINITY_PID_GRACE_MS = envMs(
+  "COCALC_ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS",
+  2 * 60_000,
   ACP_WORKER_AFFINITY_STALE_MS,
-  Number(process.env.COCALC_ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS ?? 2 * 60_000),
 );
 
 let supervisorStarted = false;
@@ -124,7 +162,12 @@ let ensureWorkerPromise:
 let workerSpawnAttemptCount = 0;
 // worker process identity -> when its control probe started failing
 // (deleted once it answers)
-const workerControlFailingSince = new Map<string, number>();
+// Per worker process: when its current run of failed control probes began,
+// and when the latest of them happened.
+const workerControlFailures = new Map<
+  string,
+  { since: number; lastFailureAt: number }
+>();
 let nextWorkerSpawnAllowedAt = 0;
 
 type WorkerLaunch = {
@@ -420,27 +463,123 @@ function workerProcessKey(worker: WorkerProcessInfo): string {
   ].join(":");
 }
 
-// Record the outcome of this pass's control probe. Returns how long the
-// worker has been failing it (0 while it answers).
+type WorkerControlProbeOutcome = "answered" | "failed" | "inconclusive";
+
+// Record the outcome of a control probe of the worker: every health call,
+// whether from the supervisor's pass, a stall confirmation or the rollout,
+// and every successful drain request. Returns how long the worker's current
+// run of failed probes has lasted (0 while it answers).
+// - "answered" ends the run.
+// - "inconclusive" (the supervisor could not probe: its client is missing,
+//   disconnected or not signed in, or the worker has no address) also ends
+//   it, so the bound needs fresh failures from a connected supervisor.
+//   Otherwise a supervisor that cannot reach its router would kill every
+//   healthy worker on the host.
+// - "failed" extends the run if the previous failure was recent, and starts
+//   a new one otherwise.
 function noteWorkerControlProbe(
   worker: WorkerProcessInfo,
-  answered: boolean,
+  outcome: WorkerControlProbeOutcome | boolean,
   now = Date.now(),
 ): number {
   const key = workerProcessKey(worker);
-  if (answered) {
-    workerControlFailingSince.delete(key);
+  if (
+    outcome === true ||
+    outcome === "answered" ||
+    outcome === "inconclusive"
+  ) {
+    workerControlFailures.delete(key);
     return 0;
   }
-  const since = workerControlFailingSince.get(key) ?? now;
-  workerControlFailingSince.set(key, since);
-  return now - since;
+  const previous = workerControlFailures.get(key);
+  if (
+    previous == null ||
+    now - previous.lastFailureAt > ACP_WORKER_CONTROL_MAX_PROBE_GAP_MS
+  ) {
+    workerControlFailures.set(key, { since: now, lastFailureAt: now });
+    return 0;
+  }
+  previous.lastFailureAt = Math.max(previous.lastFailureAt, now);
+  return previous.lastFailureAt - previous.since;
+}
+
+// How long the worker's current run of failed probes has lasted, as of now
+// (0 right after a first genuine miss). Undefined if there is no current
+// run: it answered or could not be probed since, or its latest failure is too
+// old to be part of a continuous run. Only a current run can get a worker
+// killed, so a zero threshold still needs one real failed probe.
+function workerControlFailingForMs(
+  worker: WorkerProcessInfo,
+  now = Date.now(),
+): number | undefined {
+  const failures = workerControlFailures.get(workerProcessKey(worker));
+  if (
+    failures == null ||
+    now - failures.lastFailureAt > ACP_WORKER_CONTROL_MAX_PROBE_GAP_MS
+  ) {
+    return;
+  }
+  return failures.lastFailureAt - failures.since;
+}
+
+// The supervisor's own client, if it can send a probe now: connected and
+// signed in (the same readiness Conat requires before it sends a request).
+function probeClientReady(client: Client | undefined): client is Client {
+  return (
+    client != null &&
+    client.isConnected?.() === true &&
+    client.info != null &&
+    !client.info.user?.error
+  );
+}
+
+function readyProbeClient(): Client | undefined {
+  let client: Client | undefined;
+  try {
+    client = getProjectHostConatClient();
+  } catch {
+    return;
+  }
+  return probeClientReady(client) ? client : undefined;
+}
+
+function probeConnectionId(client: Client): string | undefined {
+  const id = (client as any).conn?.id;
+  return id == null ? undefined : `${id}`;
+}
+
+// Watches the probed client for the length of one call. A negative answer
+// (a timeout, an error, or no status) says something about the worker only
+// if the same client stayed on the same connection throughout: a client can
+// drop, reconnect and look ready again by the time a request times out.
+function watchProbeConnection(client: Client): {
+  continuous: () => boolean;
+  stop: () => void;
+} {
+  const connectionId = probeConnectionId(client);
+  let interrupted = false;
+  const onDrop = () => {
+    interrupted = true;
+  };
+  const emitter = client as any;
+  emitter.on?.("disconnected", onDrop);
+  emitter.on?.("closed", onDrop);
+  return {
+    continuous: () =>
+      !interrupted &&
+      probeClientReady(client) &&
+      probeConnectionId(client) === connectionId,
+    stop: () => {
+      emitter.removeListener?.("disconnected", onDrop);
+      emitter.removeListener?.("closed", onDrop);
+    },
+  };
 }
 
 function forgetWorkerControlProbes(observed: WorkerProcessInfo[]): void {
   const keys = new Set(observed.map(workerProcessKey));
-  for (const key of workerControlFailingSince.keys()) {
-    if (!keys.has(key)) workerControlFailingSince.delete(key);
+  for (const key of workerControlFailures.keys()) {
+    if (!keys.has(key)) workerControlFailures.delete(key);
   }
 }
 
@@ -466,7 +605,9 @@ function workerBlockedOnIo(
  * Whether a worker that does not answer its control probe should be killed:
  * past its startup grace, failing the probe for a while, not protected by its
  * database state (running turns, fresh heartbeat, a backlog still in grace),
- * and not blocked on I/O.
+ * and not blocked on I/O. The database protection is bounded: after
+ * ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS of failed probes the worker is
+ * replaced even if its database state still looks live.
  */
 function shouldTerminateUnresponsiveWorker({
   worker,
@@ -481,7 +622,18 @@ function shouldTerminateUnresponsiveWorker({
 }): boolean {
   if (!workerControlStartupGraceExpired(worker, now)) return false;
   if (failingForMs < ACP_WORKER_UNRESPONSIVE_PROBE_FAILURE_MS) return false;
-  if (workerDatabaseStateProtectsUnresponsiveWorker(worker, now)) return false;
+  if (workerDatabaseStateProtectsUnresponsiveWorker(worker, now)) {
+    if (failingForMs < ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS) return false;
+    logger.warn(
+      "ACP worker control is unresponsive past the protection bound; replacing it despite its database state",
+      {
+        pid: worker.pid,
+        worker_id: workerIdOf(worker) || null,
+        control_failing_for_ms: failingForMs,
+        max_protected_ms: ACP_WORKER_UNRESPONSIVE_MAX_PROTECTED_MS,
+      },
+    );
+  }
   return !workerBlockedOnIo(worker, "unresponsive_worker", processState);
 }
 
@@ -687,25 +839,44 @@ async function getWorkerStatus(
 ): Promise<AcpDaemonStatus | undefined> {
   const worker_id = workerIdOf(worker);
   const host_id = `${worker.env.PROJECT_HOST_ID ?? ""}`.trim();
-  if (!worker_id || !host_id) {
+  const client = readyProbeClient();
+  if (!worker_id || !host_id || client == null) {
+    noteWorkerControlProbe(worker, "inconclusive");
     return;
   }
+  const connection = watchProbeConnection(client);
   try {
-    return await acpDaemonControlClient({
-      client: getProjectHostConatClient(),
+    const status = await acpDaemonControlClient({
+      client,
       host_id,
       worker_id,
       timeout: ACP_WORKER_CONTROL_TIMEOUT_MS,
       waitForInterest: false,
     }).health();
+    noteWorkerControlProbe(
+      worker,
+      status != null
+        ? "answered"
+        : connection.continuous()
+          ? "failed"
+          : "inconclusive",
+    );
+    return status;
   } catch (err) {
+    // A supervisor that lost its connection during the call learned
+    // nothing about the worker.
+    const outcome = connection.continuous() ? "failed" : "inconclusive";
+    noteWorkerControlProbe(worker, outcome);
     logger.debug("failed reading ACP worker control status", {
       pid: worker.pid,
       worker_id,
       host_id,
+      outcome,
       err: `${err}`,
     });
     return;
+  } finally {
+    connection.stop();
   }
 }
 
@@ -718,13 +889,15 @@ async function requestWorkerDrain(
     return;
   }
   try {
-    return await acpDaemonControlClient({
+    const status = await acpDaemonControlClient({
       client: getProjectHostConatClient(),
       host_id,
       worker_id,
       timeout: ACP_WORKER_CONTROL_TIMEOUT_MS,
       waitForInterest: true,
     }).requestDrain({ reason: "rolling_restart" });
+    if (status != null) noteWorkerControlProbe(worker, "answered");
+    return status;
   } catch (err) {
     logger.warn("failed requesting ACP worker drain", {
       pid: worker.pid,
@@ -1218,7 +1391,6 @@ async function reconcileProjectHostAcpWorkers({
     const status = workerStatuses.find(
       (entry) => entry.worker.pid === worker.pid,
     )?.status;
-    const controlFailingForMs = noteWorkerControlProbe(worker, status != null);
     const row = getAcpWorker(workerIdOf(worker));
     if (
       shouldTerminateOverdueDrainingWorker({ worker, status, row }) &&
@@ -1292,8 +1464,11 @@ async function reconcileProjectHostAcpWorkers({
       await terminateWorker(worker, "queue_stalled_worker");
       continue;
     }
+    // Read after any stall confirmation above: its answer ends the run.
+    const controlFailingForMs = workerControlFailingForMs(worker);
     if (
       status == null &&
+      controlFailingForMs != null &&
       isExpectedWorkerProcess(worker, launch) &&
       shouldTerminateUnresponsiveWorker({
         worker,
@@ -1677,6 +1852,10 @@ export const __test__ = {
   shouldTerminateUnresponsiveWorker,
   noteWorkerControlProbe,
   forgetWorkerControlProbes,
+  workerControlFailingForMs,
+  readyProbeClient,
+  getWorkerStatus,
+  envMs,
   readProcessState,
   workerBlockedOnIo,
   staleAcpWorkerRowsToStop,
