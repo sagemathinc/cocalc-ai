@@ -1160,6 +1160,9 @@ export function registerAdminCommand(
   const adminMembershipAssignment = admin
     .command("membership-assignment")
     .description("admin-assigned membership operations");
+  const adminLegacyAccount = admin
+    .command("legacy-account")
+    .description("legacy cocalc.com account operations");
   const adminPurchase = admin
     .command("purchase")
     .description("audited admin-assisted purchase operations");
@@ -3381,6 +3384,37 @@ Merge comments are private unless their corresponding --*-comment-public flag is
       },
     );
   });
+
+  adminLegacyAccount
+    .command("erase <legacy-account-id>")
+    .description(
+      "preview or erase a legacy cocalc.com account's personal data (fresh admin auth); refuses if it owns or shares legacy projects, or is linked to a cocalc.ai account unless --force-linked",
+    )
+    .requiredOption("--reason <text>", "human-readable audit reason")
+    .option(
+      "--support-reference <ref>",
+      "support ticket or request reference stored with the erasure",
+    )
+    .option(
+      "--force-linked",
+      "erase even though the account is linked to cocalc.ai accounts",
+      false,
+    )
+    .option("--commit", "erase now (otherwise only preview)", false)
+    .action(async (legacyAccountId: string, opts: any, command: Command) => {
+      await withContext(
+        command,
+        "admin legacy-account erase",
+        async (ctx) =>
+          await ctx.hub.legacyMigration.adminEraseLegacyAccount({
+            legacy_account_id: legacyAccountId,
+            reason: opts.reason,
+            support_reference: opts.supportReference,
+            force_linked: opts.forceLinked === true,
+            commit: opts.commit === true,
+          }),
+      );
+    });
 
   adminDb
     .command("repair-scheduled-collection-expiry")

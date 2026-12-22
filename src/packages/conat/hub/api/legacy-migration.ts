@@ -486,6 +486,32 @@ export interface LegacyMigrationAdminUnlinkLegacyAccountResponse {
   removed: boolean;
 }
 
+// Erase a legacy account's personal data (fresh admin auth). Without commit
+// it only reports what would be erased, or why it is refused.
+export interface LegacyMigrationAdminEraseLegacyAccountOptions {
+  account_id?: string;
+  legacy_account_id: string;
+  reason: string;
+  support_reference?: string;
+  // erase even though the legacy account is linked to cocalc.ai accounts
+  force_linked?: boolean;
+  commit?: boolean;
+  browser_id?: string | null;
+  session_hash?: string | null;
+}
+
+export interface LegacyMigrationAdminEraseLegacyAccountResponse {
+  legacy_account_id: string;
+  status: "erasable" | "refused" | "erased" | "already-erased";
+  erased_at: string | null;
+  committed: boolean;
+  // why erasure is refused (empty when it can proceed)
+  refusals: string[];
+  linked_accounts: number;
+  // raw dump records erased (or that would be), by source
+  raw_records: Record<string, number>;
+}
+
 export interface LegacyMigrationAdminLinkedProjectsOptions {
   account_id?: string;
   target_account_id: string;
@@ -607,6 +633,9 @@ export interface LegacyMigration {
   adminListLinkedLegacyProjects: (
     opts: LegacyMigrationAdminLinkedProjectsOptions,
   ) => Promise<LegacyMigrationAdminLinkedProjectsResponse>;
+  adminEraseLegacyAccount: (
+    opts: LegacyMigrationAdminEraseLegacyAccountOptions,
+  ) => Promise<LegacyMigrationAdminEraseLegacyAccountResponse>;
   adminReplayPublicPaths: (
     opts: LegacyMigrationAdminReplayPublicPathsOptions,
   ) => Promise<LegacyMigrationAdminReplayPublicPathsResponse>;
@@ -635,6 +664,7 @@ export const legacyMigration = {
   adminLinkLegacyAccount: authFirstRequireAccount,
   adminUnlinkLegacyAccount: authFirstRequireAccount,
   adminListLinkedLegacyProjects: authFirstRequireAccount,
+  adminEraseLegacyAccount: authFirstRequireAccount,
   adminReplayPublicPaths: authFirstRequireAccount,
   adminReplayRestoredPublicPaths: authFirstRequireAccount,
 } as const;

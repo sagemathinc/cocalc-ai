@@ -20,6 +20,10 @@ import {
 } from "@cocalc/server/legacy-migration/public-path-slugs";
 import { is_valid_uuid_string as isValidUUID } from "@cocalc/util/misc";
 import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/legacy-migration";
+import {
+  isErasedLegacyAccountSql,
+  notErasedRawRecordSql,
+} from "./erase-account";
 
 type ImportTarget =
   | "accounts"
@@ -575,6 +579,8 @@ async function upsertAccounts(rows: Record<string, any>[]): Promise<void> {
       last_active=EXCLUDED.last_active,
       metadata=EXCLUDED.metadata,
       updated=NOW()
+    -- an erased account stays erased when the dump is imported again
+    WHERE NOT ${isErasedLegacyAccountSql("legacy_migration_accounts")}
     `,
     [JSON.stringify(rows)],
   );
@@ -910,6 +916,8 @@ async function upsertRawRecords(
       FROM input
      WHERE COALESCE(source, '') <> ''
        AND COALESCE(legacy_id, '') <> ''
+       -- records of an erased account are not imported again
+       AND ${notErasedRawRecordSql("input.payload")}
     ON CONFLICT (source, legacy_id) DO UPDATE SET
       payload=EXCLUDED.payload,
       updated=NOW()

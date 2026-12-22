@@ -167,6 +167,8 @@ import type {
   LegacyMigrationAdminReplayRestoredPublicPathsResponse,
   LegacyMigrationAdminUnlinkLegacyAccountOptions,
   LegacyMigrationAdminUnlinkLegacyAccountResponse,
+  LegacyMigrationAdminEraseLegacyAccountOptions,
+  LegacyMigrationAdminEraseLegacyAccountResponse,
   LegacyMigrationConfigureFinancialRenewalHomeBayOptions,
   LegacyMigrationConfigureFinancialRenewalResponse,
   LegacyMigrationFinancialMembershipGrantHomeBayOptions,
@@ -2892,6 +2894,7 @@ export type AccountLocalMethod =
   | "legacy-migration-admin-list-legacy-account-links"
   | "legacy-migration-admin-link-legacy-account"
   | "legacy-migration-admin-unlink-legacy-account"
+  | "legacy-migration-admin-erase-legacy-account"
   | "legacy-migration-admin-list-linked-legacy-projects"
   | "legacy-migration-admin-replay-public-paths"
   | "legacy-migration-admin-replay-restored-public-paths"
@@ -4509,6 +4512,9 @@ export interface InterBayAccountLocalApi
   legacyMigrationAdminUnlinkLegacyAccount: (
     opts: LegacyMigrationAdminUnlinkLegacyAccountOptions,
   ) => Promise<LegacyMigrationAdminUnlinkLegacyAccountResponse>;
+  legacyMigrationAdminEraseLegacyAccount: (
+    opts: LegacyMigrationAdminEraseLegacyAccountOptions,
+  ) => Promise<LegacyMigrationAdminEraseLegacyAccountResponse>;
   legacyMigrationAdminListLinkedLegacyProjects: (
     opts: LegacyMigrationAdminLinkedProjectsOptions,
   ) => Promise<LegacyMigrationAdminLinkedProjectsResponse>;
@@ -7908,6 +7914,15 @@ export function createInterBayAccountLocalClient({
       method: "legacy-migration-admin-unlink-legacy-account",
     }),
   });
+  const legacyMigrationAdminEraseLegacyAccountClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "legacyMigrationAdminEraseLegacyAccount">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "legacy-migration-admin-erase-legacy-account",
+    }),
+  });
   const legacyMigrationAdminListLinkedLegacyProjectsClient =
     createServiceClient<
       Pick<
@@ -8561,6 +8576,10 @@ export function createInterBayAccountLocalClient({
       ),
     legacyMigrationAdminUnlinkLegacyAccount: async (opts) =>
       await legacyMigrationAdminUnlinkLegacyAccountClient.legacyMigrationAdminUnlinkLegacyAccount(
+        opts,
+      ),
+    legacyMigrationAdminEraseLegacyAccount: async (opts) =>
+      await legacyMigrationAdminEraseLegacyAccountClient.legacyMigrationAdminEraseLegacyAccount(
         opts,
       ),
     legacyMigrationAdminListLinkedLegacyProjects: async (opts) =>
@@ -10644,6 +10663,20 @@ export function createInterBayAccountLocalHandler({
       impl: {
         legacyMigrationAdminUnlinkLegacyAccount: async (opts) =>
           await impl.legacyMigrationAdminUnlinkLegacyAccount(opts),
+      },
+    }),
+    createServiceHandler<
+      Pick<InterBayAccountLocalApi, "legacyMigrationAdminEraseLegacyAccount">
+    >({
+      ...options,
+      service: "inter-bay-account-local",
+      subject: accountLocalSubject({
+        dest_bay: bay_id,
+        method: "legacy-migration-admin-erase-legacy-account",
+      }),
+      impl: {
+        legacyMigrationAdminEraseLegacyAccount: async (opts) =>
+          await impl.legacyMigrationAdminEraseLegacyAccount(opts),
       },
     }),
     createServiceHandler<

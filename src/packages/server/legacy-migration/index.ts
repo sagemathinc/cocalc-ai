@@ -151,6 +151,8 @@ const LEGACY_MIGRATION_MEMBERSHIP_GRANT_DAYS = 30;
 
 const logger = getLogger("server:legacy-migration");
 
+export { adminEraseLegacyAccount } from "./erase-account";
+
 const ACCOUNT_VERIFIED_EMAILS_JSON =
   "CASE WHEN jsonb_typeof(email_address_verified)='object' THEN email_address_verified ELSE '{}'::jsonb END";
 
