@@ -1066,9 +1066,10 @@ export async function findProviderComputeInstanceIdByName(
   // A "not found" in another account than the create's (the configured
   // project changed since) says nothing about the instance: a failure.
   const account = adapter.scopeAccount(creds);
-  if (scope.account && account !== scope.account) {
+  // (an unknown recorded account: nothing can be looked up, as for a check)
+  if (!scope.account || account !== scope.account) {
     throw new Error(
-      `the create was sent in provider account '${scope.account}', and the lookup would be in '${account ?? "none"}'`,
+      `the create was sent in provider account '${scope.account ?? "unknown"}', and the lookup would be in '${account ?? "none"}'`,
     );
   }
   return await adapter.findInstanceIdByName(

@@ -102,7 +102,10 @@ describe("Nebius", () => {
       { instance_id: "id-new", name: "cocalc-box" },
     ]);
     await expect(
-      findProviderComputeInstanceIdByName(vm, { region: "us-central1" }),
+      findProviderComputeInstanceIdByName(vm, {
+        region: "us-central1",
+        account: "project-1",
+      }),
     ).resolves.toBe("id-new");
     expect(nebiusListInstances).toHaveBeenCalledWith(
       { region: "us-central1", parentId: "project-1" },
@@ -110,13 +113,23 @@ describe("Nebius", () => {
     );
   });
 
+  it("a create whose account was not recorded: a failure (alert and retry), never looked up", async () => {
+    await expect(
+      findProviderComputeInstanceIdByName(vm, { region: "eu-north1" }),
+    ).rejects.toThrow("sent in provider account 'unknown'");
+    expect(nebiusListInstances).not.toHaveBeenCalled();
+  });
+
   it("a listing that fails: the error propagates", async () => {
     nebiusListInstances.mockRejectedValue(
       new Error("nebius parentId is required to list instances"),
     );
-    await expect(findProviderComputeInstanceIdByName(vm)).rejects.toThrow(
-      "parentId is required",
-    );
+    await expect(
+      findProviderComputeInstanceIdByName(vm, {
+        region: "eu-north1",
+        account: "project-1",
+      }),
+    ).rejects.toThrow("parentId is required");
   });
 });
 

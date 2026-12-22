@@ -43,6 +43,10 @@ let loseLeaseDuringCreate = false;
 // after it made the instance
 let beforeCreateSends: (() => void) | undefined;
 let afterNextRead: (() => void) | undefined;
+// runs while the VM's public address is allocated (before the create)
+let duringAddress: (() => void) | undefined;
+// the provider account of the credentials a create is sent with
+let sendAccount = "project-1";
 let afterCreateMade: (() => void) | undefined;
 let lookupError: Error | undefined;
 // runs while a lookup is under way
@@ -271,10 +275,10 @@ jest.mock("./provider", () => {
       const instance = instanceOf(vm);
       if (instance) instance.status = "running";
     },
-    ensureProviderComputePublicAddress: async () => ({
-      id: "addr-1",
-      ip: "1.2.3.4",
-    }),
+    ensureProviderComputePublicAddress: async () => {
+      duringAddress?.();
+      return { id: "addr-1", ip: "1.2.3.4" };
+    },
     releaseProviderComputePublicAddress: async () => undefined,
     ensureProviderComputeSshAccess: async () => undefined,
     // As Nebius: an instance of the VM's name is adopted, else one is made
@@ -294,7 +298,7 @@ jest.mock("./provider", () => {
           jest.requireActual("./providers/types");
         throw new ComputeCapacityError(vm.machine_type, vm.region);
       }
-      await opts?.beforeSend?.({ account: "project-1" });
+      await opts?.beforeSend?.({ account: sendAccount });
       log.push("provider:create");
       if (createRefused) {
         createRefused = false;
@@ -469,6 +473,8 @@ beforeEach(() => {
   loseLeaseDuringCreate = false;
   beforeCreateSends = undefined;
   afterNextRead = undefined;
+  duringAddress = undefined;
+  sendAccount = "project-1";
   afterCreateMade = undefined;
   lookupError = undefined;
   duringLookup = undefined;
@@ -1077,11 +1083,21 @@ describe("admin alert delivery", () => {
     await expect(work("stop", spaced(1))).rejects.toThrow("unavailable");
     expect(alertAttempts).toBe(1);
     expect(alerts).toEqual([]);
-    await expect(work("stop", spaced(2))).rejects.toThrow("unavailable");
+    // not again before its backoff
+    await expect(work("stop", spaced(1) + 5_000)).rejects.toThrow(
+      "unavailable",
+    );
+    expect(alertAttempts).toBe(1);
+    // then a later pass sends it
+    await expect(work("stop", spaced(1) + 20_000)).rejects.toThrow(
+      "unavailable",
+    );
     expect(alertAttempts).toBe(2);
     expect(alerts).toHaveLength(1);
     // recorded once sent: no more attempts
-    await expect(work("stop", spaced(3))).rejects.toThrow("unavailable");
+    await expect(work("stop", spaced(1) + 60_000)).rejects.toThrow(
+      "unavailable",
+    );
     expect(alertAttempts).toBe(2);
   });
 });
@@ -1359,6 +1375,14 @@ describe("a late first answer and a newer create", () => {
   );
 
   it("a second conflicting instance with the same id in another zone does not replace the first; the same one is recorded once", async () => {
+    // (recorded in this VM's region and account: only the zone differs)
+    const same = (instance_id: string, zone: string | null) => ({
+      instance_id,
+      generation: 1,
+      region: "eu-north1",
+      account: "project-1",
+      zone,
+    });
     // (a GCP id is the name, so it is the same in every zone)
     vmRow = replacement();
     afterCreateMade = () => {
@@ -1367,10 +1391,7 @@ describe("a late first answer and a newer create", () => {
         metadata: {
           ...vmRow.metadata,
           provider_create: bPending(),
-          conflicting_instances: [
-            { instance_id: NEW_ID, generation: 1, zone: "zone-a" },
-            { instance_id: NEW_ID, generation: 1, zone: null },
-          ],
+          conflicting_instances: [same(NEW_ID, "zone-a"), same(NEW_ID, null)],
         },
       };
     };
@@ -1378,7 +1399,7 @@ describe("a late first answer and a newer create", () => {
       "a conflicting instance",
     );
     expect(vmRow.metadata.conflicting_instances).toEqual([
-      { instance_id: NEW_ID, generation: 1, zone: "zone-a" },
+      same(NEW_ID, "zone-a"),
       expect.objectContaining({
         instance_id: NEW_ID,
         generation: 2,
@@ -1461,7 +1482,9 @@ describe("a queued admin alert", () => {
     expect(alertAttempts).toBe(1);
     expect(alerts).toEqual([]);
     expect(vmRow.metadata.pending_alerts).toHaveLength(1);
-    // the maintenance pass, later: the deleted row's alert is delivered once
+    // the maintenance pass, after the backoff: the deleted row's alert is
+    // delivered once
+    jest.setSystemTime(spaced(0) + PROVIDER_CREATE_SETTLE_MS + 120_000);
     expect(await deliverQueuedComputeAlerts()).toBe(1);
     expect(alerts).toHaveLength(1);
     expect(alerts[0].subject).toContain("was never listed");
@@ -1545,5 +1568,80 @@ describe("an intent that changes before the create is sent", () => {
     expect(log).toContain(`provider:stop:${NEW_ID}`);
     expect(instances).toEqual([]);
     expect(vmRow).toMatchObject({ state: "stopped", desired_state: "stopped" });
+  });
+});
+
+describe("the start an attempt was begun for", () => {
+  it("GCP: the owner stops and starts again while the address is allocated: nothing is sent, no mark, and reconcile follows", async () => {
+    vmRow = nebiusVm({
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      stop_generation: 0,
+      ready_at: new Date(T0 - 3_600_000),
+      metadata: { provider_generation_provisioning: false },
+    });
+    duringAddress = () => {
+      // (each owner request moves the start epoch)
+      vmRow = { ...vmRow, stop_generation: 2, desired_state: "running" };
+    };
+    const refused = work("provision", spaced(0));
+    await expect(refused).rejects.toThrow("no longer wants this create");
+    await expect(refused).rejects.toMatchObject({ retryAction: "reconcile" });
+    expect(log).not.toContain("provider:create");
+    expect(instances).toEqual([]);
+    expect(vmRow.metadata.provider_create).toBeUndefined();
+  });
+});
+
+describe("instance identity includes the provider account", () => {
+  it("GCP: the same name and zone in two projects are two instances; a late answer from the old project is a conflict", async () => {
+    // create A (project-A) was taken as absent, the configured project
+    // changed, and create B (project-B) made the VM's instance, with the
+    // same name in the same zone
+    vmRow = nebiusVm({
+      provider: "gcp",
+      region: "us-west1",
+      zone: "us-west1-a",
+      ready_at: new Date(T0 - 3_600_000),
+      provider_instance_id: "box-instance",
+      metadata: { provider_generation_provisioning: false },
+    });
+    sendAccount = "project-A";
+    afterCreateMade = () => {
+      vmRow = {
+        ...vmRow,
+        provider_instance_id: "box-instance",
+        metadata: {
+          ...vmRow.metadata,
+          provider_create: {
+            generation: 2,
+            provider: "gcp",
+            name: "box-instance",
+            state: "confirmed",
+            instance_id: "box-instance",
+            requested_at: new Date(spaced(0) + 1_000).toISOString(),
+            region: "us-west1",
+            zone: "us-west1-a",
+            account: "project-B",
+            prior_instance_id: "box-instance",
+          },
+        },
+      };
+    };
+    // A's answer arrives late
+    await expect(work("provision", spaced(0))).rejects.toThrow(
+      "a conflicting instance",
+    );
+    expect(vmRow.metadata.conflicting_instances).toEqual([
+      expect.objectContaining({
+        instance_id: "box-instance",
+        zone: "us-west1-a",
+        account: "project-A",
+      }),
+    ]);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].body).toContain("account 'project-A'");
+    expect(alerts[0].subject).toContain("project-A");
   });
 });

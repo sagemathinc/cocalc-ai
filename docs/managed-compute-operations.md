@@ -61,3 +61,9 @@ Before deleting it by hand, check at the provider, against the alert:
 The worker drops its record of the instance once the provider no longer lists
 it (an instance the worker could not check is kept), and the daily reminder
 stops.
+
+The protection lasts as long as the VM's row: the provider inventory protects
+an instance named like a VM only while that VM is not deleted. Once the VM row
+is deleted (as for any deleted VM), a leftover instance with its name is an
+orphan: the inventory stops it at once and deletes it after the orphan grace
+period (24 hours), and the reminders end with the row.

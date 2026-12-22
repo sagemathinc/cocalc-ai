@@ -257,6 +257,42 @@ describe("Nebius client lifecycle", () => {
     expect(clientDisposeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("a strict listing keeps a row without an id (for the caller to refuse), where a plain one drops it", async () => {
+    instancesListMock.mockResolvedValue({
+      items: [{ metadata: { name: "cocalc-box" } }],
+    });
+    const provider = new NebiusProvider();
+    await expect(
+      provider.listInstances(creds, { namePrefix: "cocalc-box", strict: true }),
+    ).resolves.toEqual([
+      expect.objectContaining({ instance_id: "", name: "cocalc-box" }),
+    ]);
+    await expect(
+      provider.listInstances(creds, { namePrefix: "cocalc-box" }),
+    ).resolves.toEqual([]);
+    instancesListMock.mockReset();
+  });
+
+  it("a strict instance read takes only the typed NOT_FOUND status as missing", async () => {
+    const provider = new NebiusProvider();
+    const unrelated = Object.assign(new Error("upstream route not found"), {
+      code: 14,
+    });
+    instancesGetMock.mockRejectedValueOnce(unrelated);
+    await expect(
+      provider.getInstance(runtime, creds, { strict: true }),
+    ).rejects.toThrow("upstream route not found");
+    // (the plain read keeps its permissive reading of the text)
+    instancesGetMock.mockRejectedValueOnce(unrelated);
+    await expect(provider.getInstance(runtime, creds)).resolves.toBeUndefined();
+    instancesGetMock.mockRejectedValueOnce(
+      Object.assign(new Error("gone"), { code: 5 }),
+    );
+    await expect(
+      provider.getInstance(runtime, creds, { strict: true }),
+    ).resolves.toBeUndefined();
+  });
+
   it("a strict listing without a parent fails instead of listing nothing", async () => {
     await expect(
       new NebiusProvider().listInstances(

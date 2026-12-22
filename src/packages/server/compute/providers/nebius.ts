@@ -403,7 +403,7 @@ fi
   },
   scopeAccount: (creds) => creds?.parentId || undefined,
   instanceNamesUniquePer: "account",
-  // (a missing instance is undefined; any other failure throws)
+  // (strictly: only a typed not-found is "gone"; any other failure throws)
   instanceExists: async (instanceId, scope, creds) =>
     !!(await nebiusProvider.getInstance(
       {
@@ -414,6 +414,7 @@ fi
         metadata: {},
       },
       creds,
+      { strict: true },
     )),
   // the region's project (its creds), every page; no project is a failure
   findInstanceIdByName: async (name, _scope, creds, exclude = []) =>

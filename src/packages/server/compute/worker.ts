@@ -2704,6 +2704,9 @@ interface QueuedComputeAlert {
   subject: string;
   body: string;
   queued_at: string;
+  /** failed sends so far, and when the next one is due (backoff) */
+  attempts?: number;
+  next_attempt_at?: string;
 }
 
 const DELIVERED_ALERTS_KEPT = 50;
@@ -2770,66 +2773,122 @@ async function alertOncePerGeneration(
 }
 
 export const QUEUED_ALERT_DELIVERY_BATCH = 100;
+export const QUEUED_ALERT_SEND_TIMEOUT_MS = 30_000;
+// (about one maintenance tick, then doubling)
+const QUEUED_ALERT_BACKOFF_MS = 15_000;
+const QUEUED_ALERT_BACKOFF_MAX_MS = 60 * 60_000;
+// sends that may still be running (a send past its time limit keeps its
+// place here until it settles, and is not sent again meanwhile)
+const alertSendsInFlight = new Set<string>();
 
 /** The maintenance pass's delivery of queued VM alerts: deleted and expired
- * VMs included (an alert queued by a delete is still sent). Each alert is
- * sent on its own (one that fails stays queued for the next pass, and does
- * not hold up the others); a delivered one is removed from the queue and
- * recorded by its key. */
+ * VMs included (an alert queued by a delete is still sent), the ones due
+ * first. Each send has a time limit, and one that fails or hangs does not
+ * hold up the others: a failed alert is tried again after a backoff (so
+ * failing ones do not fill every batch), and one past its time limit is not
+ * sent again until it settles (then it records its own outcome). A
+ * delivered alert leaves the queue, recorded by its key. */
 export async function deliverQueuedComputeAlerts(
   limit = QUEUED_ALERT_DELIVERY_BATCH,
+  sendTimeoutMs = QUEUED_ALERT_SEND_TIMEOUT_MS,
 ): Promise<number> {
   let delivered = 0;
   for (const vm of await listComputeVmsWithQueuedAlerts(limit)) {
     for (const alert of queuedAlerts(vm)) {
-      try {
-        await adminAlert({
-          subject: alert.subject,
-          body: alert.body,
-          dedupMinutes: 24 * 60,
-          dedupBySubject: true,
-          errorOnFail: true,
-        });
-      } catch (err) {
-        logger.warn("managed compute admin alert failed; it stays queued", {
-          vm: vm.id.slice(0, 8),
-          subject: alert.subject,
-          err: `${err}`.slice(0, 300),
-        });
-        continue;
-      }
-      delivered += 1;
-      try {
-        await updateComputeVmIf(
-          vm.id,
-          (row) => queuedAlerts(row).some((a) => a.key === alert.key),
-          (row) => {
-            const { pending_alerts: _queue, ...metadata } = row.metadata ?? {};
-            const remaining = queuedAlerts(row).filter(
-              (a) => a.key !== alert.key,
-            );
-            return {
-              metadata: {
-                ...metadata,
-                ...(remaining.length ? { pending_alerts: remaining } : {}),
-                delivered_alerts: [
-                  ...(row.metadata?.delivered_alerts ?? []),
-                  alert.key,
-                ].slice(-DELIVERED_ALERTS_KEPT),
-              },
-            };
+      const due = Date.parse(alert.next_attempt_at ?? "");
+      if (Number.isFinite(due) && due > Date.now()) continue;
+      const inFlight = `${vm.id}:${alert.key}`;
+      if (alertSendsInFlight.has(inFlight)) continue;
+      alertSendsInFlight.add(inFlight);
+      const sending = adminAlert({
+        subject: alert.subject,
+        body: alert.body,
+        dedupMinutes: 24 * 60,
+        dedupBySubject: true,
+        errorOnFail: true,
+      })
+        .then(
+          async () => {
+            await recordQueuedAlert(vm.id, alert, true);
+            return true;
           },
-        );
-      } catch (err) {
-        // still queued: sent again next pass, dropped by the subject dedup
-        logger.warn("could not record a delivered admin alert", {
-          vm: vm.id.slice(0, 8),
-          err: `${err}`.slice(0, 300),
-        });
-      }
+          async (err) => {
+            logger.warn("managed compute admin alert failed; retried later", {
+              vm: vm.id.slice(0, 8),
+              subject: alert.subject,
+              err: `${err}`.slice(0, 300),
+            });
+            await recordQueuedAlert(vm.id, alert, false);
+            return false;
+          },
+        )
+        .finally(() => alertSendsInFlight.delete(inFlight));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const sent = await Promise.race([
+        sending,
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), sendTimeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (sent) delivered += 1;
     }
   }
   return delivered;
+}
+
+// A delivered alert leaves the queue (recorded by its key); a failed one
+// gets its next attempt, later each time. (A record that cannot be written
+// leaves it queued: a later send is dropped by the subject dedup.)
+async function recordQueuedAlert(
+  vmId: string,
+  alert: QueuedComputeAlert,
+  delivered: boolean,
+) {
+  try {
+    await updateComputeVmIf(
+      vmId,
+      (row) => queuedAlerts(row).some((a) => a.key === alert.key),
+      (row) => {
+        const { pending_alerts: _queue, ...metadata } = row.metadata ?? {};
+        const queue = queuedAlerts(row).flatMap((a) => {
+          if (a.key !== alert.key) return [a];
+          if (delivered) return [];
+          const attempts = (a.attempts ?? 0) + 1;
+          const backoff = Math.min(
+            QUEUED_ALERT_BACKOFF_MAX_MS,
+            QUEUED_ALERT_BACKOFF_MS * 2 ** (attempts - 1),
+          );
+          return [
+            {
+              ...a,
+              attempts,
+              next_attempt_at: new Date(Date.now() + backoff).toISOString(),
+            },
+          ];
+        });
+        return {
+          metadata: {
+            ...metadata,
+            ...(queue.length ? { pending_alerts: queue } : {}),
+            ...(delivered
+              ? {
+                  delivered_alerts: [
+                    ...(row.metadata?.delivered_alerts ?? []),
+                    alert.key,
+                  ].slice(-DELIVERED_ALERTS_KEPT),
+                }
+              : {}),
+          },
+        };
+      },
+    );
+  } catch (err) {
+    logger.warn("could not record a queued admin alert's outcome", {
+      vm: vmId.slice(0, 8),
+      err: `${err}`.slice(0, 300),
+    });
+  }
 }
 
 // Once per generation, until the VM is ready again (readyVmMetadata); each
@@ -2871,8 +2930,8 @@ async function alertGiveUpStillPending(
   if (!Number.isFinite(since) || Date.now() - since < GIVE_UP_PENDING_ALERT_MS)
     return false;
   // Once per give-up: the mark is on the give-up's own marker (gone with it,
-  // and with a new start's reset). It records a delivery, so it is written
-  // only after the send (see alertOncePerGeneration).
+  // and with a new start's reset), set before sending and cleared if the
+  // send fails.
   const thisGiveUp = (row: ComputeVmRow) =>
     row.metadata?.provision_failures?.stop_requested === true &&
     `${row.metadata.provision_failures.last_at ?? ""}` === `${failedAt}`;
@@ -2888,10 +2947,21 @@ async function alertGiveUpStillPending(
       },
     };
   };
-  if (
-    !thisGiveUp(vm) ||
-    vm.metadata!.provision_failures.alerted_unfinished === true
-  ) {
+  try {
+    const { applied } = await updateVmIf(
+      vm.id,
+      (row) =>
+        thisGiveUp(row) &&
+        row.metadata!.provision_failures.alerted_unfinished !== true,
+      (row) => withMark(row, true),
+    );
+    if (!applied) return false;
+  } catch (markErr) {
+    rethrowLeaseLoss(markErr);
+    logger.warn("could not mark an unfinished give-up's alert", {
+      vm: vm.id.slice(0, 8),
+      err: `${markErr}`.slice(0, 300),
+    });
     return false;
   }
   const givenUpAt = new Date(since).toISOString();
@@ -2903,29 +2973,29 @@ async function alertGiveUpStillPending(
       dedupBySubject: true,
       errorOnFail: true,
     });
+    return true;
   } catch (alertErr) {
     logger.warn("could not alert about an unfinished give-up", {
       vm: vm.id.slice(0, 8),
       err: `${alertErr}`.slice(0, 300),
     });
+    try {
+      await updateVmIf(
+        vm.id,
+        (row) =>
+          thisGiveUp(row) &&
+          row.metadata!.provision_failures.alerted_unfinished === true,
+        (row) => withMark(row, false),
+      );
+    } catch (clearErr) {
+      rethrowLeaseLoss(clearErr);
+      logger.warn("could not clear an unfinished give-up's alert mark", {
+        vm: vm.id.slice(0, 8),
+        err: `${clearErr}`.slice(0, 300),
+      });
+    }
     return false;
   }
-  try {
-    await updateVmIf(
-      vm.id,
-      (row) =>
-        thisGiveUp(row) &&
-        row.metadata!.provision_failures.alerted_unfinished !== true,
-      (row) => withMark(row, true),
-    );
-  } catch (markErr) {
-    rethrowLeaseLoss(markErr);
-    logger.warn("could not record an unfinished give-up's alert", {
-      vm: vm.id.slice(0, 8),
-      err: `${markErr}`.slice(0, 300),
-    });
-  }
-  return true;
 }
 
 /** Maintenance sweep, independent of reconcile (which may never get as far
@@ -3059,9 +3129,11 @@ function stillWantsCreate(
 async function markProviderCreatePending(
   vm: ComputeVmRow,
   account: string | undefined,
+  // the start and generation this attempt began (not of a row read since)
+  attempt: Pick<ComputeVmRow, "instance_generation" | "stop_generation">,
 ): Promise<ProviderCreateMarker> {
   const marker: ProviderCreateMarker = {
-    generation: vm.instance_generation,
+    generation: attempt.instance_generation,
     provider: vm.provider,
     name: providerComputeInstanceName(vm),
     state: "pending",
@@ -3073,7 +3145,7 @@ async function markProviderCreatePending(
   };
   const { vm: marked, applied } = await updateVmIf(
     vm.id,
-    (row) => stillWantsCreate(row, vm) && !unresolvedProviderCreate(row),
+    (row) => stillWantsCreate(row, attempt) && !unresolvedProviderCreate(row),
     (row) => ({ metadata: withProviderCreate(row, marker) }),
   );
   if (!applied || !marked) {
@@ -3175,11 +3247,17 @@ async function recordAcceptedCreate(
     | "conflict"
     | "unrecorded"
     | "none";
-  // the zone this attempt's create was sent to (where its instance is), and
-  // the provider account of the credentials the create used
-  const attemptZone = (row: ComputeVmRow) =>
-    sent ? (sent.zone ?? null) : (row.zone ?? null);
+  // this attempt's instance: where its create was sent (or, adopted with
+  // no create sent, the VM's placement), in the account of the credentials
+  // the create used
   const account = sent?.account ?? runtime.scope_account ?? null;
+  const attemptInstance = (row: ComputeVmRow) =>
+    instanceIdentity({
+      instance_id: assigned ?? "",
+      account,
+      region: sent?.region ?? row.region,
+      zone: sent ? sent.zone : row.zone,
+    });
   let result: Awaited<ReturnType<typeof updateComputeVmIf>> | undefined;
   for (let attempt = 1; !result; attempt += 1) {
     try {
@@ -3206,7 +3284,7 @@ async function recordAcceptedCreate(
               // (an instance recorded as conflicting that becomes the VM's,
               // e.g. adopted by the provider's create, is no longer one)
               const own = assigned
-                ? withoutConflictingInstance(row, assigned, attemptZone(row))
+                ? withoutConflictingInstance(row, attemptInstance(row))
                 : row;
               return {
                 ...(assigned ? { provider_instance_id: assigned } : {}),
@@ -3219,6 +3297,7 @@ async function recordAcceptedCreate(
                     requested_at: acceptedAt,
                     region: row.region,
                     zone: row.zone ?? null,
+                    account,
                     prior_instance_id: priorInstanceId,
                   }),
                   accepted_at: acceptedAt,
@@ -3238,30 +3317,18 @@ async function recordAcceptedCreate(
               outcome = "none";
               return {};
             }
-            // (a GCP id is its name: the same id in another zone is another
-            // instance)
-            if (
-              row.provider_instance_id === assigned &&
-              (!sent || (sent.zone ?? null) === (row.zone ?? null))
-            ) {
+            // (a GCP id is its name: the same id in another zone, or in
+            // another project, is another instance)
+            const conflict = attemptInstance(row);
+            if (isVmOwnInstance(row, conflict)) {
               outcome = "already";
-              const own = withoutConflictingInstance(
-                row,
-                assigned,
-                attemptZone(row),
-              );
+              const own = withoutConflictingInstance(row, conflict);
               return own === row ? {} : { metadata: own.metadata };
             }
-            const zone = attemptZone(row);
+            const zone = conflict.zone;
             // An instance whose name is unique only per zone, without a
             // zone, cannot be told apart from the VM's own: not recorded
             // (only alerted).
-            const conflict = {
-              instance_id: assigned,
-              region: sent?.region ?? row.region,
-              zone,
-              account,
-            };
             // (the alert is queued in the same write)
             if (zone == null && instanceNamesUniquePerZone(row)) {
               outcome = "unrecorded";
@@ -3278,7 +3345,7 @@ async function recordAcceptedCreate(
             outcome = "conflict";
             // (recorded again, not twice; the same id in another zone is
             // another instance, and stays recorded)
-            const without = withoutConflictingInstance(row, assigned, zone);
+            const without = withoutConflictingInstance(row, conflict);
             return {
               metadata: withQueuedAlert(
                 {
@@ -3381,15 +3448,66 @@ function conflictingInstances(
   return vm.metadata?.conflicting_instances ?? [];
 }
 
-// The same instance: the same id, and the same zone (a GCP id is its name).
-function sameConflictingInstance(
-  conflict: ConflictingInstance,
-  instanceId: string,
-  zone: string | null | undefined,
-) {
+// An instance's identity at the provider: its id (a GCP id is its name, so
+// the id alone is not enough) in a provider account, region and zone. Built
+// and compared only by these two functions.
+export interface InstanceIdentity {
+  instance_id: string;
+  account: string | null;
+  region: string;
+  zone: string | null;
+}
+
+export function instanceIdentity(instance: {
+  instance_id: string;
+  account?: string | null;
+  region: string;
+  zone?: string | null;
+}): InstanceIdentity {
+  return {
+    instance_id: instance.instance_id,
+    account: instance.account ?? null,
+    region: instance.region,
+    zone: instance.zone ?? null,
+  };
+}
+
+export function sameInstance(
+  a: Parameters<typeof instanceIdentity>[0],
+  b: Parameters<typeof instanceIdentity>[0],
+): boolean {
+  const x = instanceIdentity(a);
+  const y = instanceIdentity(b);
   return (
-    conflict.instance_id === instanceId &&
-    (conflict.zone ?? null) === (zone ?? null)
+    x.instance_id === y.instance_id &&
+    x.account === y.account &&
+    x.region === y.region &&
+    x.zone === y.zone
+  );
+}
+
+// Whether this is the VM's own instance: its id, where the VM is, in the
+// account its confirmed create recorded. (A VM's instance from before
+// accounts were recorded has none: it is compared without one.)
+function isVmOwnInstance(
+  vm: ComputeVmRow,
+  instance: InstanceIdentity,
+): boolean {
+  const marker = vm.metadata?.provider_create as
+    | ProviderCreateMarker
+    | undefined;
+  const confirmed =
+    marker?.state === "confirmed" &&
+    marker.instance_id === vm.provider_instance_id;
+  const account = confirmed ? (marker.account ?? null) : null;
+  return sameInstance(
+    {
+      instance_id: vm.provider_instance_id,
+      account: account ?? instance.account,
+      region: confirmed ? marker.region : vm.region,
+      zone: confirmed ? marker.zone : vm.zone,
+    },
+    instance,
   );
 }
 
@@ -3397,13 +3515,10 @@ function sameConflictingInstance(
 // it was not one).
 function withoutConflictingInstance(
   row: ComputeVmRow,
-  instanceId: string,
-  zone: string | null | undefined,
+  instance: InstanceIdentity,
 ): ComputeVmRow {
   const conflicts = conflictingInstances(row);
-  const kept = conflicts.filter(
-    (c) => !sameConflictingInstance(c, instanceId, zone),
-  );
+  const kept = conflicts.filter((c) => !sameInstance(c, instance));
   if (kept.length === conflicts.length) return row;
   return {
     ...row,
@@ -3415,6 +3530,12 @@ function instanceNamesUniquePerZone(vm: Pick<ComputeVmRow, "provider">) {
   return (
     getComputeProviderAdapter(vm.provider).instanceNamesUniquePer === "zone"
   );
+}
+
+// (an alert's occurrence for an instance: its whole identity)
+function instanceOccurrence(instance: Parameters<typeof instanceIdentity>[0]) {
+  const { instance_id, account, region, zone } = instanceIdentity(instance);
+  return `instance ${instance_id} in ${account ?? "unknown account"}/${zone ?? region}`;
 }
 
 function conflictingInstanceAlertBody(
@@ -3452,7 +3573,7 @@ function conflictingInstanceAlert(
           : " Its zone is unknown, so it could not be told apart from the VM's own instance and is NOT recorded: no daily reminder will follow."
       }`,
     },
-    `instance ${conflict.instance_id}${conflict.zone ? ` in ${conflict.zone}` : ""}`,
+    instanceOccurrence(conflict),
   );
 }
 
@@ -3476,8 +3597,9 @@ async function remindConflictingInstances(vms: ComputeVmRow[]) {
         });
         continue;
       }
+      // (after the awaited check, only this recorded occurrence changes)
       const same = (c: ConflictingInstance) =>
-        sameConflictingInstance(c, conflict.instance_id, conflict.zone);
+        sameInstance(c, conflict) && c.recorded_at === conflict.recorded_at;
       if (!exists) {
         await updateComputeVmIf(
           vm.id,
@@ -3500,32 +3622,33 @@ async function remindConflictingInstances(vms: ComputeVmRow[]) {
       ) {
         continue;
       }
+      // queued, with the reminder's time, in one write (delivered by the
+      // maintenance pass)
       const remindedAt = new Date().toISOString();
-      try {
-        await adminAlert({
-          subject: `Managed compute VM still has a second provider instance: ${vm.id} (${conflict.instance_id}, ${conflict.zone ?? conflict.region}, ${remindedAt.slice(0, 10)})`,
+      const reminder = computeAlert(
+        vm,
+        "conflicting-instance-reminder",
+        {
+          subject: `Managed compute VM still has a second provider instance: ${vm.id}`,
           body: conflictingInstanceAlertBody(vm, conflict),
-          dedupMinutes: 24 * 60,
-          dedupBySubject: true,
-          errorOnFail: true,
-        });
-      } catch (err) {
-        logger.warn("conflicting instance reminder failed; tried next pass", {
-          vm: vm.id.slice(0, 8),
-          err: `${err}`.slice(0, 300),
-        });
-        continue;
-      }
+        },
+        `${instanceOccurrence(conflict)}, reminded at ${remindedAt}`,
+      );
       await updateComputeVmIf(
         vm.id,
         (row) => conflictingInstances(row).some(same),
         (row) => ({
-          metadata: {
-            ...(row.metadata ?? {}),
-            conflicting_instances: conflictingInstances(row).map((c) =>
-              same(c) ? { ...c, reminded_at: remindedAt } : c,
-            ),
-          },
+          metadata: withQueuedAlert(
+            {
+              metadata: {
+                ...(row.metadata ?? {}),
+                conflicting_instances: conflictingInstances(row).map((c) =>
+                  same(c) ? { ...c, reminded_at: remindedAt } : c,
+                ),
+              },
+            },
+            reminder,
+          ),
         }),
       );
     }
@@ -3543,7 +3666,7 @@ async function alertUnresolvedProviderCreate(
     "unresolved-create",
     {
       subject: `Managed compute VM create has no confirmed provider instance: ${vm.id}`,
-      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${marker.region}${marker.zone ? `/${marker.zone}` : ""}): a create of generation ${vm.instance_generation} was sent to the provider at ${marker.requested_at}, and the id of the instance it made was never confirmed. Looking the instance up by its name '${marker.name}' failed: ${`${err}`.slice(0, 500)}. The VM is not marked stopped, no other create is sent, and the lookup is retried. An instance named '${marker.name}' may be running, unbilled; check the provider console. See docs/managed-compute-operations.md for clearing a create that stays unresolved.`,
+      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} account '${marker.account ?? "unknown"}', ${marker.region}${marker.zone ? `/${marker.zone}` : ""}): a create of generation ${marker.generation} was sent to the provider at ${marker.requested_at}, and the id of the instance it made was never confirmed. Looking the instance up by its name '${marker.name}' failed: ${`${err}`.slice(0, 500)}. The VM is not marked stopped, no other create is sent, and the lookup is retried. An instance named '${marker.name}' may be running, unbilled; check the provider console. See docs/managed-compute-operations.md for clearing a create that stays unresolved.`,
     },
     `create sent at ${marker.requested_at}`,
   );
@@ -3614,7 +3737,9 @@ async function resolveProviderCreate(vm: ComputeVmRow): Promise<ComputeVmRow> {
       marker.zone == null && instanceNamesUniquePerZone(vm)
         ? []
         : conflictingInstances(vm)
-            .filter((c) => (c.zone ?? null) === (marker.zone ?? null))
+            .filter((c) =>
+              sameInstance(c, { ...marker, instance_id: c.instance_id }),
+            )
             .map((c) => c.instance_id),
     );
   } catch (err) {
@@ -3664,7 +3789,10 @@ async function resolveProviderCreate(vm: ComputeVmRow): Promise<ComputeVmRow> {
         // late answer that raced this lookup, is now the VM's own)
         metadata: withProviderCreate(
           instanceId
-            ? withoutConflictingInstance(row, instanceId, marker.zone)
+            ? withoutConflictingInstance(
+                row,
+                instanceIdentity({ ...marker, instance_id: instanceId }),
+              )
             : {
                 ...row,
                 metadata: withQueuedAlert(
@@ -3886,6 +4014,11 @@ async function provisionOnce(
     );
   }
   let provisioning = started.vm;
+  // what the VM must still be at the send, whatever is read in between
+  const attempt = {
+    instance_generation: started.vm.instance_generation,
+    stop_generation: started.vm.stop_generation,
+  };
   // This timestamp is the user-visible beginning of provider provisioning,
   // not the later point when the provider creation call returns.
   await insertComputeInstance(provisioning);
@@ -3934,7 +4067,11 @@ async function provisionOnce(
           // answer, or the write of its id, is lost, the instance is found
           // by name.
           beforeSend: async ({ account }) => {
-            sent = await markProviderCreatePending(provisioning, account);
+            sent = await markProviderCreatePending(
+              provisioning,
+              account,
+              attempt,
+            );
           },
         });
         // the provider's id goes on the VM before anything else after its

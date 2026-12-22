@@ -669,10 +669,11 @@ describe("a session that was ready", () => {
       ready_at: new Date(spaced(1)),
       metadata: { ...vmRow.metadata, runtime: { private_ip: "10.0.0.1" } },
     };
+    jest.setSystemTime(spaced(2));
     await deliverQueuedComputeAlerts();
     expect(alerts).toHaveLength(1);
     // the second session's loss is still alerted
-    await expect(work("reconcile", spaced(2))).rejects.toThrow(READINESS_ERROR);
+    await expect(work("reconcile", spaced(3))).rejects.toThrow(READINESS_ERROR);
     expect(alerts).toHaveLength(2);
     expect(alerts[0].subject).not.toBe(alerts[1].subject);
   });

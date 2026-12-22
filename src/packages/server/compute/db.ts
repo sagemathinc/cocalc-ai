@@ -1013,15 +1013,20 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
 
 /** VMs with a stop after provision failures still unfinished (marked):
  * meant to stay stopped, not deleted. */
-/** VMs with queued admin alerts, deleted and expired ones included. (A
- * sequential scan of compute_vms, one row per VM; a partial index
- * `WHERE metadata ? 'pending_alerts'` would make it proportional to the
- * queue if the table grows large.) */
+/** VMs with a queued admin alert that is due, deleted and expired ones
+ * included, the earliest due first (an alert that keeps failing is tried
+ * again after a backoff, so it does not take every batch). The partial
+ * index compute_vms_queued_alerts keeps this proportional to the queue. */
 export async function listComputeVmsWithQueuedAlerts(limit = 100) {
   const { rows } = await pool().query<ComputeVmRow>(
-    `SELECT * FROM compute_vms
-      WHERE metadata ? 'pending_alerts'
-      ORDER BY updated_at ASC LIMIT $1`,
+    `SELECT vm.* FROM compute_vms vm
+       CROSS JOIN LATERAL (
+         SELECT MIN(COALESCE((alert->>'next_attempt_at')::timestamptz,
+                             '-infinity'::timestamptz)) AS due
+           FROM jsonb_array_elements(vm.metadata->'pending_alerts') AS alert
+       ) queued
+      WHERE vm.metadata ? 'pending_alerts' AND queued.due <= NOW()
+      ORDER BY queued.due ASC, vm.id LIMIT $1`,
     [limit],
   );
   return rows;

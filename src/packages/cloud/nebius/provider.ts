@@ -1903,9 +1903,12 @@ export class NebiusProvider implements CloudProvider {
     await deleteDiskWithRetry(client, diskId, runtime.instance_id);
   }
 
+  /** `strict`: only the API's typed not-found status (gRPC NOT_FOUND) means
+   * no instance; any other error, whatever its text, propagates. */
   async getInstance(
     runtime: HostRuntime,
     creds: NebiusProviderCreds,
+    opts?: { strict?: boolean },
   ): Promise<RemoteInstance | undefined> {
     if (hasProvisionalInstanceId(runtime)) return undefined;
     await using client = new NebiusClient(creds);
@@ -1915,7 +1918,10 @@ export class NebiusProvider implements CloudProvider {
         GetInstanceRequest.create({ id: runtime.instance_id }),
       );
     } catch (err) {
-      if (isNotFoundError(err)) {
+      const code = (err as any)?.code;
+      if (
+        opts?.strict ? code === 5 || code === "NOT_FOUND" : isNotFoundError(err)
+      ) {
         logger.info("nebius: instance not found", {
           instance_id: runtime.instance_id,
         });
@@ -2006,19 +2012,23 @@ export class NebiusProvider implements CloudProvider {
       items.push(...(res.items ?? []));
       pageToken = res.nextPageToken ?? "";
     } while (pageToken);
-    return items
-      .filter((item) => {
-        const name = item.metadata?.name ?? "";
-        return opts?.namePrefix ? name.startsWith(opts.namePrefix) : true;
-      })
-      .map((item) => ({
-        instance_id: item.metadata?.id ?? "",
-        name: item.metadata?.name ?? "",
-        status: item.status?.state?.name,
-        public_ip: normalizeIp(
-          item.status?.networkInterfaces?.[0]?.publicIpAddress?.address,
-        ),
-      }))
-      .filter((item) => !!item.instance_id);
+    return (
+      items
+        .filter((item) => {
+          const name = item.metadata?.name ?? "";
+          return opts?.namePrefix ? name.startsWith(opts.namePrefix) : true;
+        })
+        .map((item) => ({
+          instance_id: item.metadata?.id ?? "",
+          name: item.metadata?.name ?? "",
+          status: item.status?.state?.name,
+          public_ip: normalizeIp(
+            item.status?.networkInterfaces?.[0]?.publicIpAddress?.address,
+          ),
+        }))
+        // (strict: a row without an id is kept, so a caller looking for one
+        // name sees it, and can refuse it, instead of taking it as absent)
+        .filter((item) => opts?.strict || !!item.instance_id)
+    );
   }
 }

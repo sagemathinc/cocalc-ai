@@ -28,6 +28,7 @@ type FakeInstance = { id: string; zone?: string | null };
 let instances: FakeInstance[] = [];
 let existsFails: Error | undefined;
 let duringLookup: ((vm: ComputeVmRow) => Promise<void>) | undefined;
+let duringCheck: ((c: any) => Promise<void>) | undefined;
 const orphanStops: string[] = [];
 const orphanDeletes: string[] = [];
 const alerts: any[] = [];
@@ -82,6 +83,7 @@ jest.mock("./provider", () => ({
     orphanDeletes.push(r.resource_id);
   }),
   providerComputeInstanceExists: jest.fn(async (_vm: any, c: any) => {
+    await duringCheck?.(c);
     if (existsFails) throw existsFails;
     return instances.some(
       (i) => i.id === c.instance_id && (i.zone ?? null) === (c.zone ?? null),
@@ -122,6 +124,7 @@ jest.mock("./provider", () => ({
 
 import {
   CONFLICTING_INSTANCE_REMINDER_MS,
+  deliverQueuedComputeAlerts,
   handleComputeWork,
   reconcileComputeProviderInventory,
 } from "./worker";
@@ -140,6 +143,7 @@ beforeEach(async () => {
   listedProvider = "nebius";
   existsFails = undefined;
   duringLookup = undefined;
+  duringCheck = undefined;
   orphanStops.length = 0;
   orphanDeletes.length = 0;
   alerts.length = 0;
@@ -189,6 +193,12 @@ async function vm(opts: {
     ],
   );
   return rows[0];
+}
+
+// An inventory pass, then the maintenance pass that delivers what it queued.
+async function inventoryAndDelivery() {
+  await reconcileComputeProviderInventory();
+  await deliverQueuedComputeAlerts();
 }
 
 // Inventory passes, with the orphan grace (24 h) taken as over in between.
@@ -329,12 +339,12 @@ it("reminds daily while the instance exists, keeps the record when the check fai
   instances = [{ id: "id-A" }, { id: "id-B" }];
   const reminders = () =>
     alerts.filter((a) => a.subject.includes("still has a second"));
-  await reconcileComputeProviderInventory();
+  await inventoryAndDelivery();
   expect(reminders()).toHaveLength(1);
   expect(reminders()[0].body).toContain("NOT stopped or deleted");
   expect(reminders()[0].body).toContain("'id-B'");
   // not again the same day
-  await reconcileComputeProviderInventory();
+  await inventoryAndDelivery();
   expect(reminders()).toHaveLength(1);
   // a day later, again
   await getPool().query(
@@ -346,19 +356,41 @@ it("reminds daily while the instance exists, keeps the record when the check fai
       ).toISOString(),
     ],
   );
-  await reconcileComputeProviderInventory();
+  await inventoryAndDelivery();
   expect(reminders()).toHaveLength(2);
   // the check fails (the provider cannot be asked): kept
   instances = [{ id: "id-B" }];
   existsFails = new Error("provider API unavailable");
-  await reconcileComputeProviderInventory();
+  await inventoryAndDelivery();
   expect(
     (await getComputeVmById(row.id))!.metadata.conflicting_instances,
   ).toHaveLength(1);
   // the provider no longer has it: dropped
   existsFails = undefined;
-  await reconcileComputeProviderInventory();
+  await inventoryAndDelivery();
   expect(
     (await getComputeVmById(row.id))!.metadata.conflicting_instances,
   ).toEqual([]);
+});
+
+it("after an awaited check, only that recorded occurrence changes: one recorded again meanwhile stays", async () => {
+  const row = await vm({
+    instanceId: "id-B",
+    metadata: { conflicting_instances: [conflict("id-A")] },
+  });
+  // the check finds A gone; meanwhile A (the same instance) was recorded
+  // again by a newer late answer
+  const again = conflict("id-A", { recorded_at: new Date().toISOString() });
+  duringCheck = async () => {
+    duringCheck = undefined;
+    await getPool().query(
+      `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{conflicting_instances}',$2::jsonb) WHERE id=$1`,
+      [row.id, JSON.stringify([again])],
+    );
+  };
+  instances = [];
+  await reconcileComputeProviderInventory();
+  expect(
+    (await getComputeVmById(row.id))!.metadata.conflicting_instances,
+  ).toEqual([again]);
 });

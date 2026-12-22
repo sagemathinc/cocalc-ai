@@ -22,6 +22,13 @@ Table({
       "dns_record_id",
       "funding_mode",
     ],
+    pg_custom_indexes: [
+      // the maintenance pass's queued admin alerts
+      {
+        name: "compute_vms_queued_alerts",
+        query: "(id) WHERE metadata ? 'pending_alerts'",
+      },
+    ],
   },
   fields: {
     id: { type: "uuid", desc: "Stable logical compute VM identifier." },
