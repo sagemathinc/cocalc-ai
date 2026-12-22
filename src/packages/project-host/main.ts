@@ -208,6 +208,10 @@ import {
   getProjectHostEventLoopStallStatus,
   startProjectHostEventLoopStallMonitor,
 } from "./event-loop-stalls";
+import {
+  getProcessResourceStatus,
+  startProcessResourceLogger,
+} from "./process-resources";
 import { runnerConfigFromQuota } from "./run-quota";
 import { getProjectHostActivitySnapshot } from "./health-progress";
 import {
@@ -356,7 +360,8 @@ async function startHttpListener(
   tls: TlsConfig,
 ) {
   let httpServer:
-    ReturnType<typeof createHttpServer> | ReturnType<typeof createHttpsServer>;
+    | ReturnType<typeof createHttpServer>
+    | ReturnType<typeof createHttpsServer>;
   if (tls.enabled) {
     const { key, cert, keyPath, certPath } = getOrCreateSelfSigned(
       tls.hostname,
@@ -430,6 +435,7 @@ export async function main(
   logger.info("Local sqlite + changefeeds for UI data");
   initSqlite();
   const stopEventLoopStallMonitor = startProjectHostEventLoopStallMonitor();
+  const stopProcessResourceLogger = startProcessResourceLogger();
   const hostId = resolveProjectHostId(_config.hostId);
   const healthState = { ready: false };
   let resolveStartupReady!: () => void;
@@ -494,6 +500,7 @@ export async function main(
       pid: process.pid,
       activity: getProjectHostActivitySnapshot(),
       event_loop: getProjectHostEventLoopStallStatus(),
+      process: getProcessResourceStatus(),
     }),
   );
   const conatRouterUrl = resolveProjectHostConatRouterUrl();
@@ -1784,6 +1791,7 @@ export async function main(
     stopBrowserIdleStopMaintenance();
     agentTurnActivity.stop();
     stopEventLoopStallMonitor?.();
+    stopProcessResourceLogger?.();
     stopGcpPreemptionWatcher();
     stopConatRevocationKickLoop?.();
     stopCodexSubscriptionCacheGc?.();
@@ -1831,7 +1839,10 @@ export async function main(
 }
 
 // Allow running directly via `node dist/main.js`.
-if (require.main === module && process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND) {
+if (
+  require.main === module &&
+  process.argv[2] === PERSIST_RECORDS_RECOVER_COMMAND
+) {
   // an operator command (028 ALT-D2): nothing else starts; the process ends
   // once its report is written
   mainPersistRecordsRecover(process.argv.slice(3));
