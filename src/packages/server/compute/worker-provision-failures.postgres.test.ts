@@ -26,7 +26,10 @@ import {
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
 } from "./worker";
-import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
+import {
+  closeDedicatedHostPurchaseSessionForAccount,
+  reconcileDedicatedHostPurchaseSessionForAccount,
+} from "@cocalc/server/project-host/spend";
 import { inspectProviderComputeVm, stopProviderComputeVm } from "./provider";
 
 // runs once, just before the attempt's failure is recorded
@@ -133,6 +136,7 @@ jest.mock("@cocalc/server/project-host/spend-enforcement", () => ({
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
+  closeDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
 }));
 
 const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
@@ -340,10 +344,11 @@ postgresIt(
   async () => {
     const vm = await failingVm();
     // while enforcement reads the snapshot (from the count-2 row), the last
-    // attempt fails and gives up, and its stopped billing fails once
+    // attempt fails and gives up, and its stopped billing (no create was
+    // accepted: closing what is open) fails once
     duringFundingSnapshot = async () => {
       jest
-        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
+        .mocked(closeDedicatedHostPurchaseSessionForAccount)
         .mockRejectedValueOnce(new Error("purchases unavailable"));
       await expect(work(vm, "provision")).rejects.toThrow(
         "purchases unavailable",
@@ -357,7 +362,9 @@ postgresIt(
       stop_requested: true,
     });
     expect(marked.desired_state).toBe("stopped");
-    // so the next reconcile finishes the give-up and bills it as stopped
+    // so the next reconcile finishes the give-up: its billing closes what
+    // is open, and opens nothing (no boot storage)
+    jest.mocked(closeDedicatedHostPurchaseSessionForAccount).mockClear();
     jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount).mockClear();
     await work(marked, "reconcile");
     const after = (await getComputeVmById(vm.id))!;
@@ -367,9 +374,10 @@ postgresIt(
     });
     expect(after.metadata?.provision_failures).toBeUndefined();
     expect(
-      jest
-        .mocked(reconcileDedicatedHostPurchaseSessionForAccount)
-        .mock.calls.map(([opts]: any) => opts.billing_state),
-    ).toEqual(["stopped"]);
+      jest.mocked(closeDedicatedHostPurchaseSessionForAccount),
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      jest.mocked(reconcileDedicatedHostPurchaseSessionForAccount),
+    ).not.toHaveBeenCalled();
   },
 );

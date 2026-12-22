@@ -34,10 +34,14 @@ import {
 } from "./worker";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
-import { inspectProviderComputeVm, stopProviderComputeVm } from "./provider";
+import {
+  createProviderComputeVm,
+  inspectProviderComputeVm,
+  stopProviderComputeVm,
+} from "./provider";
 
 // the provider's instance: running until a stop
-let instance: "running" | "stopped" = "running";
+let instance: "running" | "stopped" | "missing" = "running";
 // purchases on the postpaid (credit) lane fail while this is set
 let creditLaneUnavailable = false;
 // the next purchase call fails
@@ -85,10 +89,21 @@ jest.mock("./project-access", () => ({
 }));
 jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
-  inspectProviderComputeVm: jest.fn(async () => ({
-    status: instance,
-    instance: { instance_id: "give-up-instance", status: instance },
-  })),
+  inspectProviderComputeVm: jest.fn(async () =>
+    instance === "missing"
+      ? { status: "missing", instance: undefined }
+      : {
+          status: instance,
+          instance: { instance_id: "give-up-instance", status: instance },
+        },
+  ),
+  // (a create is never reached, or never accepted, here)
+  ensureProviderComputePublicAddress: jest.fn(async () => {
+    throw new Error("address unavailable");
+  }),
+  createProviderComputeVm: jest.fn(async () => {
+    throw new Error("provider exploded");
+  }),
   listProviderComputeInventory: jest.fn(async () => []),
   stopProviderComputeVm: jest.fn(async () => {
     instance = "stopped";
@@ -209,6 +224,7 @@ async function failingVm(
   openedAt: Date,
   fundingMode = "account-prepaid",
   provider: "gcp" | "nebius" = "gcp",
+  openRunningPurchase = true,
 ): Promise<ComputeVmRow> {
   const owner = randomUUID();
   await getPool().query("INSERT INTO accounts (account_id) VALUES ($1)", [
@@ -249,6 +265,7 @@ async function failingVm(
     );
     return vm;
   }
+  if (!openRunningPurchase) return vm;
   await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
@@ -922,3 +939,161 @@ describe("a give-up still unfinished after an hour, by the maintenance sweep", (
     60_000,
   );
 });
+
+// Stopped billing opens only for boot storage that exists: a generation
+// whose create was never accepted (and whose instance was never found) has
+// none, so its stop closes what is open and opens nothing.
+describe("a give-up of a generation with no boot storage", () => {
+  const MINUTE = 60_000;
+  // a GCP prepaid first boot whose every attempt fails before any create
+  async function noCreateGiveUp(opts: {
+    firstBillingFails: boolean;
+    openRunningPurchase?: boolean;
+  }) {
+    const base = Date.now() - HOUR;
+    fakeClock(base);
+    instance = "missing";
+    const vm = await failingVm(
+      new Date(base),
+      "account-prepaid",
+      "gcp",
+      !!opts.openRunningPurchase,
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET metadata = metadata - 'provision_failures' WHERE id=$1",
+      [vm.id],
+    );
+    for (let i = 1; i < PROVISION_FAILURE_LIMIT; i += 1) {
+      jest.setSystemTime(base + i * MINUTE);
+      expect(await runQueued(vm, "reconcile")).toMatchObject({
+        state: "failed",
+        error: expect.stringContaining("address unavailable"),
+      });
+    }
+    const givenUpAt = base + PROVISION_FAILURE_LIMIT * MINUTE;
+    jest.setSystemTime(givenUpAt);
+    nextCloseFails = opts.firstBillingFails;
+    const giveUp = await runQueued(vm, "reconcile");
+    expect(createProviderComputeVm).not.toHaveBeenCalled();
+    const marked = (await getComputeVmById(vm.id))!;
+    expect(marked.desired_state).toBe("stopped");
+    if (opts.firstBillingFails) {
+      expect(giveUp).toMatchObject({
+        state: "failed",
+        error: expect.stringContaining("purchases unavailable"),
+      });
+      expect(marked.metadata?.provision_failures?.stop_requested).toBe(true);
+      const retriedAt = givenUpAt + HOUR / 2;
+      jest.setSystemTime(retriedAt);
+      expect(await runQueued(vm, "reconcile")).toMatchObject({
+        state: "done",
+      });
+      return { vm, billedAt: retriedAt };
+    }
+    expect(giveUp).toMatchObject({ state: "done" });
+    return { vm, billedAt: givenUpAt };
+  }
+
+  for (const firstBillingFails of [true, false]) {
+    postgresIt(
+      `opens nothing (the first billing call ${firstBillingFails ? "fails and is retried" : "succeeds"})`,
+      async () => {
+        const { vm } = await noCreateGiveUp({ firstBillingFails });
+        const after = (await getComputeVmById(vm.id))!;
+        expect(after).toMatchObject({
+          state: "stopped",
+          billing_state: "stopped",
+        });
+        expect(after.metadata?.provision_failures).toBeUndefined();
+        expect(await ledger(vm)).toEqual([]);
+      },
+      60_000,
+    );
+  }
+
+  postgresIt(
+    "closes a running charge already open (e.g. a switch while meant to run), and opens nothing",
+    async () => {
+      const { vm, billedAt } = await noCreateGiveUp({
+        firstBillingFails: true,
+        openRunningPurchase: true,
+      });
+      const base = (await ledger(vm))[0].from;
+      expect(await ledger(vm)).toEqual([
+        { state: "running", lane: "prepaid", from: base, to: billedAt },
+      ]);
+    },
+    60_000,
+  );
+});
+
+// A replacement generation (its instance gone, its create never accepted):
+// billed as stopped only where the provider keeps the boot disk.
+describe.each([
+  ["nebius", true],
+  ["gcp", false],
+] as const)(
+  "%s: a replacement generation given up with its instance gone",
+  (provider, bootDiskKept) => {
+    postgresIt(
+      `${bootDiskKept ? "bills the kept boot disk as stopped" : "opens nothing"}, after closing the running charge`,
+      async () => {
+        const MINUTE = 60_000;
+        const base = Date.now() - HOUR;
+        fakeClock(base);
+        instance = "missing";
+        // ready before (generation 1); generation 2 being provisioned, one
+        // failure short of the limit; billed as running from `base`
+        const vm = await failingVm(new Date(base), "account-prepaid", provider);
+        await getPool().query(
+          `UPDATE compute_vms SET instance_generation=2, ready_at=$2,
+             metadata=jsonb_set(metadata,'{provider_generation_provisioning}','true'::jsonb)
+           WHERE id=$1`,
+          [vm.id, new Date(base - HOUR)],
+        );
+        const givenUpAt = base + MINUTE;
+        jest.setSystemTime(givenUpAt);
+        nextCloseFails = !bootDiskKept;
+        nextPurchaseFails = bootDiskKept;
+        expect(await runQueued(vm, "reconcile")).toMatchObject({
+          state: "failed",
+          error: expect.stringContaining("purchases unavailable"),
+        });
+        const retriedAt = givenUpAt + HOUR / 2;
+        jest.setSystemTime(retriedAt);
+        expect(await runQueued(vm, "reconcile")).toMatchObject({
+          state: "done",
+        });
+        expect(
+          (await getComputeVmById(vm.id))!.metadata?.provision_failures,
+        ).toBeUndefined();
+        expect(await ledger(vm)).toEqual(
+          bootDiskKept
+            ? [
+                {
+                  state: "running",
+                  lane: "prepaid",
+                  from: base,
+                  to: retriedAt,
+                },
+                {
+                  state: "stopped",
+                  lane: "prepaid",
+                  from: retriedAt,
+                  to: null,
+                },
+              ]
+            : [
+                {
+                  state: "running",
+                  lane: "prepaid",
+                  from: base,
+                  to: retriedAt,
+                },
+              ],
+        );
+      },
+      60_000,
+    );
+  },
+);

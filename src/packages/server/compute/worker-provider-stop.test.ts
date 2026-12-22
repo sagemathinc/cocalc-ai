@@ -60,6 +60,16 @@ jest.mock("./db", () => ({
   updateComputeVm: (...a: any[]) => (updateComputeVm as any)(...a),
   updateComputeVmProviderObservation: (...a: any[]) =>
     (updateComputeVmProviderObservation as any)(...a),
+  // (the locked writes, e.g. recording that an instance exists)
+  updateComputeVmIf: async (
+    _id: string,
+    applies: (vm: any) => boolean,
+    updates: (vm: any) => any,
+  ) => {
+    if (!applies(vmRow)) return { vm: vmRow, applied: false };
+    vmRow = { ...vmRow, ...updates(vmRow) };
+    return { vm: vmRow, applied: true };
+  },
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));

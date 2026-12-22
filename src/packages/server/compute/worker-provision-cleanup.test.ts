@@ -34,6 +34,8 @@ let readinessOk = false;
 let duringReadinessCheck: (() => void) | undefined;
 // the next call that bills the VM as stopped fails with this
 let stoppedBillingError: Error | undefined;
+// the next call closing the VM's purchases fails with this
+let closeBillingError: Error | undefined;
 let inspectError: Error | undefined;
 let vmRow: any;
 // one ordered log of provider calls and the writes that follow a stop
@@ -193,6 +195,11 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
     });
   },
   closeDedicatedHostPurchaseSessionForAccount: async () => {
+    if (closeBillingError) {
+      const err = closeBillingError;
+      closeBillingError = undefined;
+      throw err;
+    }
     log.push("billing:closed");
   },
 }));
@@ -408,6 +415,7 @@ beforeEach(() => {
   readinessOk = false;
   duringReadinessCheck = undefined;
   stoppedBillingError = undefined;
+  closeBillingError = undefined;
   inspectError = undefined;
   beforeFailureIsRecorded = undefined;
   onGiveUpInspect = undefined;
@@ -941,15 +949,32 @@ describe("admin alerts", () => {
   });
 });
 
+it("an accepted create whose instance is gone by the give-up still bills its boot disk as stopped", async () => {
+  vmRow = vm("gcp");
+  // the first create is accepted (readiness never comes); its instance is
+  // gone before any inspection, and later creates fail
+  await expect(work("provision", spaced(0))).rejects.toThrow(READINESS_ERROR);
+  instances = [];
+  createFailures = 100;
+  await expect(work("reconcile", spaced(1))).rejects.toThrow();
+  await work("reconcile", spaced(2));
+  expect(vmRow).toMatchObject({ desired_state: "stopped", state: "stopped" });
+  expect(billingCalls.filter((c) => c.billing_state === "stopped")).toEqual([
+    { billing_state: "stopped", started_at: new Date(spaced(2)) },
+  ]);
+});
+
 describe("a give-up whose stopped billing fails", () => {
+  // (no create was ever accepted: no boot storage, so its billing only
+  // closes, and opens nothing)
   it.each(["gcp", "nebius"] as const)(
-    "%s: is finished by later reconciles, billed stopped, recorded once",
+    "%s: before any create, is finished by later reconciles, opens nothing, recorded once",
     async (provider) => {
       vmRow = vm(provider);
       createFailures = PROVISION_FAILURE_LIMIT;
       await expect(work("provision", spaced(0))).rejects.toThrow();
       await expect(work("reconcile", spaced(1))).rejects.toThrow();
-      stoppedBillingError = new Error("purchases unavailable");
+      closeBillingError = new Error("purchases unavailable");
       await expect(work("reconcile", spaced(2))).rejects.toThrow(
         "purchases unavailable",
       );
@@ -971,6 +996,27 @@ describe("a give-up whose stopped billing fails", () => {
         events.filter((e) => e.action === "provision_failed"),
       ).toHaveLength(1);
       expect(providerStops()).toBe(0);
+      expect(billingCalls).toEqual([]);
+      expect(log).toContain("billing:closed");
+    },
+  );
+
+  it.each(["gcp", "nebius"] as const)(
+    "%s: before any create, whose billing succeeds at once, opens nothing",
+    async (provider) => {
+      vmRow = vm(provider);
+      createFailures = PROVISION_FAILURE_LIMIT;
+      await expect(work("provision", spaced(0))).rejects.toThrow();
+      await expect(work("reconcile", spaced(1))).rejects.toThrow();
+      await work("reconcile", spaced(2));
+      expect(vmRow).toMatchObject({
+        state: "stopped",
+        desired_state: "stopped",
+        billing_state: "stopped",
+      });
+      expect(vmRow.metadata.provision_failures).toBeUndefined();
+      expect(billingCalls).toEqual([]);
+      expect(log).toContain("billing:closed");
     },
   );
 
@@ -1282,8 +1328,8 @@ describe("a stopped purchase starts at its billing call", () => {
     ]);
   });
 
-  it("a give-up with no instance, its billing retried an hour later", async () => {
-    vmRow = vm("gcp");
+  it("a give-up with no instance (an accepted create's, now gone), its billing retried an hour later", async () => {
+    vmRow = vm("gcp", { metadata: { boot_storage_generation: 1 } });
     createFailures = 100;
     await expect(work("provision", spaced(0))).rejects.toThrow();
     await expect(work("reconcile", spaced(1))).rejects.toThrow();

@@ -349,6 +349,62 @@ async function recordSiteFundedVmInterval(
   return endedAt;
 }
 
+// metadata key: the instance generation for which the provider is known to
+// have created boot storage (an accepted create, or an inspection that found
+// the instance).
+const BOOT_STORAGE_GENERATION = "boot_storage_generation";
+
+/** Evidence that the VM has boot storage that is billable while it is
+ * stopped. A generation's instance-tracking row and its provider name are
+ * written before the create, so they are not evidence; nor is a /home
+ * volume, which is billed as a volume. */
+export function vmHasBootStorage(
+  vm: Pick<
+    ComputeVmRow,
+    "provider" | "instance_generation" | "ready_at" | "metadata"
+  >,
+): boolean {
+  const recorded = vm.metadata?.[BOOT_STORAGE_GENERATION];
+  // this generation's create was accepted, or its instance was found
+  if (recorded === vm.instance_generation) return true;
+  // this generation became ready (recorded before this key existed)
+  if (vm.ready_at && vm.metadata?.provider_generation_provisioning !== true)
+    return true;
+  // an earlier generation's boot disk, which the provider keeps when the
+  // instance is deleted (a stop or a replacement of the instance)
+  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
+  return (
+    !capabilities.stopKeepsInstance &&
+    capabilities.stoppedVmKeepsBootDisk &&
+    (typeof recorded === "number" || !!vm.ready_at)
+  );
+}
+
+// Records that the provider has boot storage for `vm`'s generation, on the
+// locked row while that generation is still current.
+async function recordBootStorage(vm: ComputeVmRow): Promise<void> {
+  if (vm.metadata?.[BOOT_STORAGE_GENERATION] === vm.instance_generation) return;
+  const { vm: row } = await updateComputeVmIf(
+    vm.id,
+    (row) =>
+      row.instance_generation === vm.instance_generation &&
+      row.metadata?.[BOOT_STORAGE_GENERATION] !== vm.instance_generation,
+    (row) => ({
+      metadata: {
+        ...(row.metadata ?? {}),
+        [BOOT_STORAGE_GENERATION]: vm.instance_generation,
+      },
+    }),
+  );
+  if (row?.instance_generation === vm.instance_generation) {
+    vm.metadata = row.metadata;
+  }
+}
+
+// an inspection result that means the instance exists
+const instanceExists = (status: string | undefined) =>
+  status !== undefined && status !== "missing";
+
 async function reconcileVmBilling(
   vm: ComputeVmRow,
   billingState: "running" | "stopped",
@@ -367,6 +423,20 @@ async function reconcileVmBilling(
     await updateComputeVm(vm.id, {
       billing_state: `site-funded-${billingState}`,
       billing_updated_at: endedAt,
+    });
+    return;
+  }
+  if (billingState === "stopped" && !vmHasBootStorage(vm)) {
+    // Nothing billable while stopped (no boot storage was ever created for
+    // this generation): close what is open (e.g. a running purchase), and
+    // open nothing.
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: vm.owner_account_id,
+      host_id: vm.id,
+    });
+    await updateComputeVm(vm.id, {
+      billing_state: "stopped",
+      billing_updated_at: new Date(),
     });
     return;
   }
@@ -1660,6 +1730,7 @@ async function inspectAndRecordProviderComputeVm(vm: ComputeVmRow) {
       disk_attachments: observed.instance?.metadata?.disk_attachments ?? null,
     });
     if (updated) vm.metadata = updated.metadata;
+    if (instanceExists(observed.status)) await recordBootStorage(vm);
     return observed;
   } catch (err) {
     const updated = await updateComputeVmProviderObservation(vm.id, {
@@ -2774,8 +2845,9 @@ async function finishStopAfterProvisionFailures(
   const stillCurrent = giveUpStillCurrent(vm.instance_generation);
   let instanceMayExist = true;
   try {
-    instanceMayExist =
-      (await inspectProviderComputeVm(vm)).status !== "missing";
+    const { status } = await inspectProviderComputeVm(vm);
+    instanceMayExist = status !== "missing";
+    if (instanceExists(status)) await recordBootStorage(vm);
   } catch (err) {
     logger.warn("managed compute VM inspection failed; stopping it anyway", {
       vm: vm.id.slice(0, 8),
@@ -2923,6 +2995,8 @@ async function provisionOnce(
     }
     throw err;
   }
+  // the provider accepted the create: it has boot storage for this generation
+  await recordBootStorage(provisioning);
   const latest = await getComputeVmById(provisioning.id);
   if (!latest) return;
   provisioning = latest;
