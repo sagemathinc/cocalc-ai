@@ -23,6 +23,7 @@ import { OTHER_SETTINGS_LEGACY_MIGRATION_PROJECTS_BUTTON } from "@cocalc/util/le
 import {
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
+  legacyErasureEmailKeys,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
   withoutErasedLegacyUsersSql,
@@ -901,6 +902,13 @@ async function upsertRawRecords(
         (source !== "public_paths" || !row.payload.__skip_public_path),
     );
   if (payload.length === 0) return;
+  // keyed email addresses, checked against erased accounts (never stored)
+  const input = await Promise.all(
+    payload.map(async (row) => ({
+      ...row,
+      email_keys: await legacyErasureEmailKeys(row.payload?.customer_email),
+    })),
+  );
   await withLegacyMigrationWriterLock(async (client) => {
     await client.query(
       `
@@ -909,7 +917,8 @@ async function upsertRawRecords(
         FROM jsonb_to_recordset($1::jsonb) AS x(
           source TEXT,
           legacy_id TEXT,
-          payload JSONB
+          payload JSONB,
+          email_keys TEXT[]
         )
     )
     INSERT INTO legacy_migration_raw_records (
@@ -932,12 +941,13 @@ async function upsertRawRecords(
          source: "input.source",
          legacyId: "input.legacy_id",
          payload: "input.payload",
+         emailKeys: "input.email_keys",
        })}
     ON CONFLICT (source, legacy_id) DO UPDATE SET
       payload=EXCLUDED.payload,
       updated=NOW()
     `,
-      [JSON.stringify(payload)],
+      [JSON.stringify(input)],
     );
   });
 }

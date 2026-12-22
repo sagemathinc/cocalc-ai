@@ -47,6 +47,9 @@ export type SiteMasterKeyPurpose =
   | "project-secrets:v1"
   // Keyed hashes of session ids in the federated connector access audit.
   | "federated-audit-session:v1"
+  // Keyed hashes of an erased legacy account's email address, so importers
+  // can quarantine records naming only that address.
+  | "legacy-erasure-email:v1"
   // Sealed bay configuration in R2; derived identically by
   // src/scripts/bay-systemd/libexec/bay-config-escrow.mjs, which must run with
   // no dependencies on a fresh machine during a restore.

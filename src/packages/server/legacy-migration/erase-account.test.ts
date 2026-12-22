@@ -6,9 +6,13 @@
 import getPool, { getTransactionClient } from "@cocalc/database/pool";
 import { after, before } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
+import { randomBytes } from "node:crypto";
 import {
   adminEraseLegacyAccount,
-  emailSuppressionKey,
+  canonicalEmail,
+  canonicalEmailSql,
+  legacyErasureEmailKeys,
+  setLegacyErasureEmailKeysForTesting,
   isErasedLegacyAccountIdSql,
   isErasedLegacyAccountSql,
   LEGACY_MIGRATION_WRITER_LOCK,
@@ -24,7 +28,11 @@ import { resetServerSettingsCache } from "@cocalc/database/settings/server-setti
 
 const ADMIN = uuid();
 
+const KEY_1 = randomBytes(32);
+const KEY_2 = randomBytes(32);
+
 beforeAll(async () => {
+  setLegacyErasureEmailKeysForTesting([KEY_1]);
   await before({ noConat: true });
   await getPool().query(`
     CREATE TABLE IF NOT EXISTS legacy_migration_raw_records (
@@ -576,12 +584,12 @@ describe("adminEraseLegacyAccount", () => {
       await getPool().query(
         `INSERT INTO legacy_migration_accounts
            (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
-         VALUES ('g1', 'first.last@gmail.com', 'cus_g1', '{}'::jsonb, NOW(), NOW())`,
+         VALUES ('g1', 'legacy.erase.fixture.g1@gmail.com', 'cus_g1', '{}'::jsonb, NOW(), NOW())`,
       );
       await raw("stripe_subscriptions", "ss-gmail", {
         subscription_id: "ss-gmail",
         stripe_customer_id: "cus_unknown",
-        customer_email: "firstlast+cocalc@googlemail.com",
+        customer_email: "legacyerasefixtureg1+tag@googlemail.com",
       });
       const result = await erase("g1", { commit: true });
       expect(result.status).toBe("refused");
@@ -603,33 +611,71 @@ describe("adminEraseLegacyAccount", () => {
     });
   });
 
-  it("quarantines later email-only records for an erased address", async () => {
+  it("quarantines later email-only records for an erased address, by a keyed hash", async () => {
     await getPool().query(
       `INSERT INTO legacy_migration_accounts
          (legacy_account_id, email_address, stripe_customer_id, metadata, created, updated)
-       VALUES ('g1', 'first.last@gmail.com', NULL, '{}'::jsonb, NOW(), NOW())`,
+       VALUES ('g1', 'legacy.erase.fixture.g1@gmail.com', NULL, '{}'::jsonb, NOW(), NOW())`,
     );
+    await legacyAccount("live");
     await erase("g1", { commit: true });
     const row = await accountRow("g1");
-    expect(row.metadata.erased.email_suppression_key).toBe(
-      emailSuppressionKey("firstlast@gmail.com"),
+    expect(row.metadata.erased.email_key).toBe(
+      (await legacyErasureEmailKeys("legacyerasefixtureg1@gmail.com"))[0],
     );
-    expect(JSON.stringify(row.metadata)).not.toMatch(/@|first/);
-    const guard = async (payload: object) =>
+    expect(row.metadata.erased.email_key_id).toBe("test-0");
+    expect(JSON.stringify(row.metadata)).not.toMatch(/@|fixture/);
+    const guard = async (payload: Record<string, unknown>) =>
       (
         await getPool().query(
           `SELECT ${notErasedRawRecordSql({
             source: "'stripe_subscriptions'",
             legacyId: "'brand-new'",
             payload: "$1::jsonb",
+            emailKeys: "$2::text[]",
           })} AS ok`,
-          [JSON.stringify(payload)],
+          [
+            JSON.stringify(payload),
+            await legacyErasureEmailKeys(payload.customer_email),
+          ],
         )
       ).rows[0].ok;
-    expect(await guard({ customer_email: "First.Last+x@googlemail.com" })).toBe(
-      false,
-    );
+    const variant = "Legacy.Erase.Fixture.G1+x@googlemail.com";
+    expect(await guard({ customer_email: variant })).toBe(false);
     expect(await guard({ customer_email: "someone@example.com" })).toBe(true);
+    // attributed to a live account: that account's record, imported
+    expect(
+      await guard({ customer_email: variant, stripe_customer_id: "cus_live" }),
+    ).toBe(true);
+    expect(
+      await guard({ customer_email: variant, account_id_metadata: "live" }),
+    ).toBe(true);
+    // a rotated master key still quarantines while the old key is kept
+    setLegacyErasureEmailKeysForTesting([KEY_2, KEY_1]);
+    try {
+      expect(await guard({ customer_email: variant })).toBe(false);
+      // dropping the old key ends the quarantine
+      setLegacyErasureEmailKeysForTesting([KEY_2]);
+      expect(await guard({ customer_email: variant })).toBe(true);
+    } finally {
+      setLegacyErasureEmailKeysForTesting([KEY_1]);
+    }
+  });
+
+  it("canonicalizes an address with exactly one @, in JavaScript and SQL alike", async () => {
+    for (const email of [
+      "Legacy.Erase.Fixture.G1+x@GoogleMail.com",
+      "someone@Example.com",
+      "a@b@gmail.com",
+      "no-at-sign",
+    ]) {
+      const { rows } = await getPool().query(
+        `SELECT ${canonicalEmailSql("$1::text")} AS c`,
+        [email],
+      );
+      expect(rows[0].c).toBe(canonicalEmail(email));
+    }
+    expect(canonicalEmail("a@b@gmail.com")).toBeNull();
   });
 
   it("an unlink's audit text on an erased account may not contain an email address", async () => {

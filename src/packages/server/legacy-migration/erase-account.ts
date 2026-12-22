@@ -34,12 +34,14 @@ listed. A record an earlier erasure deleted is only a candidate when it
 reappears: it is deleted again only if it passes the same test.
 
 The tombstone keeps, besides the payment record, the deleted (source,
-legacy_id) pairs and a SHA-256 key of the canonical email address, so the
-importers quarantine (skip) those records and any later record naming only
-that address.
-
-Erasure is also refused when the account owns or shares legacy projects,
-and, unless force_linked, when it is linked to a cocalc.ai account.
+legacy_id) pairs, so no importer restores them. It also keeps an HMAC-SHA256
+of the canonical email address (email_key, with the id of the master key it
+was computed with). This is retained pseudonymous data, kept only so the
+importers can quarantine later records that name that address and are
+attributed to no live account. Its key is derived from the site master key
+(purpose legacy-erasure-email:v1), which is held outside the database;
+retiring and then dropping the master key it was computed with ends the
+quarantine of that address.
 
 Concurrency. Every writer of legacy rows tied to an account (both importers'
 account, project and raw-record upserts, email links including the bulk
@@ -72,7 +74,12 @@ Copies outside this database (the original dump files, database backups)
 are not touched; operators handle those.
 */
 
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
+import { secrets } from "@cocalc/backend/data";
+import {
+  deriveSiteMasterKeyring,
+  getSiteMasterKeyring,
+} from "@cocalc/util/master-key-lifecycle";
 import getLogger from "@cocalc/backend/logger";
 import { getTransactionClient, type PoolClient } from "@cocalc/database/pool";
 import type {
@@ -190,10 +197,13 @@ export function notErasedRawRecordSql({
   source,
   legacyId,
   payload,
+  emailKeys,
 }: {
   source: string;
   legacyId: string;
   payload: string;
+  // text[] SQL expression: the record's email keys (legacyErasureEmailKeys)
+  emailKeys?: string;
 }): string {
   return `NOT EXISTS (
     SELECT 1 FROM legacy_migration_accounts erased
@@ -207,9 +217,18 @@ export function notErasedRawRecordSql({
               ${payload}#>>'{info,purchased,account_id}')
          OR erased.stripe_customer_id = ${payload}->>'stripe_customer_id'
          OR COALESCE(${payload}->'managers', '[]'::jsonb) ? erased.legacy_account_id
-         OR (COALESCE(${payload}->>'customer_email', '') <> ''
-             AND erased.metadata->'${ERASED_METADATA_KEY}'->>'email_suppression_key'
-                 = ${emailSuppressionKeySql(`${payload}->>'customer_email'`)})
+         ${
+           emailKeys == null
+             ? ""
+             : `OR (erased.metadata->'${ERASED_METADATA_KEY}'->>'email_key' = ANY(${emailKeys})
+             -- only a record attributed to no live account: one with another
+             -- account's metadata or customer id is that account's
+             AND COALESCE(${payload}->>'account_id_metadata', '') = ''
+             AND NOT EXISTS (
+               SELECT 1 FROM legacy_migration_accounts live
+                WHERE live.stripe_customer_id = ${payload}->>'stripe_customer_id'
+                  AND NOT ${isErasedLegacyAccountSql("live")}))`
+         }
        )
   )`;
 }
@@ -296,8 +315,7 @@ const rawCandidatesSql = () => `
                OR ($3::text IS NOT NULL
                    AND ${canonicalEmailSql("payload->>'customer_email'")}
                        = ${canonicalEmailSql("$3")})
-               OR ($4::text IS NOT NULL
-                   AND ${emailSuppressionKeySql("payload->>'customer_email'")} = $4)))
+))
       OR (source = 'site_licenses'
           AND (payload#>>'{info,purchased,account_id}' = $1
                OR COALESCE(payload->'managers', '[]'::jsonb) ? $1))
@@ -312,36 +330,85 @@ function blank(value: unknown): boolean {
 // Gmail/Googlemail addresses without dots or a +suffix.
 export function canonicalEmail(value: unknown): string | null {
   const email = `${value ?? ""}`.trim().toLowerCase();
-  if (!email.includes("@")) return null;
-  const [local, domain] = [
-    email.slice(0, email.lastIndexOf("@")),
-    email.slice(email.lastIndexOf("@") + 1),
-  ];
+  // exactly one @, as canonicalEmailSql requires
+  const parts = email.split("@");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const [local, domain] = parts;
   if (domain === "gmail.com" || domain === "googlemail.com") {
     return `${local.split("+")[0].replace(/\./g, "")}@gmail.com`;
   }
   return email;
 }
 
-// The suppression key (see emailSuppressionKeySql) computed in JavaScript.
-export function emailSuppressionKey(email: unknown): string | null {
+let emailKeysForTesting: Buffer[] | undefined;
+
+// HMAC keys for erased email addresses: one per site master key in the
+// keyring (active first), derived for this purpose. The keys never touch the
+// database; rotating the master key away (retiring and then dropping the
+// old key) ends the quarantine of addresses keyed with it.
+async function emailHmacKeys(): Promise<{ id: string; key: Buffer }[]> {
+  if (emailKeysForTesting != null) {
+    return emailKeysForTesting.map((key, i) => ({ id: `test-${i}`, key }));
+  }
+  const keyring = deriveSiteMasterKeyring(
+    await getSiteMasterKeyring({ secretsDir: secrets }),
+    "legacy-erasure-email:v1",
+  );
+  const ordered = [
+    ...keyring.filter(({ role }) => role === "active"),
+    ...keyring.filter(({ role }) => role !== "active"),
+  ];
+  if (ordered.length === 0) throw Error("no site master key");
+  return ordered.map(({ id, key }) => ({ id, key }));
+}
+
+export function setLegacyErasureEmailKeysForTesting(keys?: Buffer[]): void {
+  emailKeysForTesting = keys;
+}
+
+function emailHmac(key: Buffer, canonical: string): string {
+  return createHmac("sha256", key)
+    .update(`legacy-erasure-email:${canonical}`)
+    .digest("hex");
+}
+
+// The keys an importer checks a record's email address against (one per
+// master key), for notErasedRawRecordSql's emailKeys.
+export async function legacyErasureEmailKeys(
+  email: unknown,
+): Promise<string[]> {
   const canonical = canonicalEmail(email);
-  return canonical == null
-    ? null
-    : createHash("sha256").update(canonical, "utf8").digest("hex");
+  if (canonical == null) return [];
+  return (await emailHmacKeys()).map(({ key }) => emailHmac(key, canonical));
+}
+
+// The key kept in an erased account's tombstone (active master key).
+async function erasedEmailKey(
+  email: unknown,
+): Promise<{ email_key: string; email_key_id: string } | null> {
+  const canonical = canonicalEmail(email);
+  if (canonical == null) return null;
+  try {
+    const [active] = await emailHmacKeys();
+    return {
+      email_key: emailHmac(active.key, canonical),
+      email_key_id: active.id,
+    };
+  } catch (err) {
+    // erase anyway; only the quarantine of later email-only records is lost
+    logger.warn("no site master key for the erased email key", {
+      err: `${err}`,
+    });
+    return null;
+  }
 }
 
 // The same in SQL, for an email SQL expression.
 export function canonicalEmailSql(email: string): string {
-  return `(CASE WHEN split_part(lower(${email}), '@', 2) IN ('gmail.com', 'googlemail.com')
+  return `(CASE WHEN ${email} IS NULL OR ${email} !~ '^[^@]+@[^@]+$' THEN NULL
+    WHEN split_part(lower(${email}), '@', 2) IN ('gmail.com', 'googlemail.com')
     THEN replace(split_part(split_part(lower(${email}), '@', 1), '+', 1), '.', '') || '@gmail.com'
     ELSE lower(${email}) END)`;
-}
-
-// A key for an erased account's email address, kept in its tombstone only so
-// an import can quarantine records that name the address and nothing else.
-export function emailSuppressionKeySql(email: string): string {
-  return `encode(sha256(convert_to(${canonicalEmailSql(email)}, 'UTF8')), 'hex')`;
 }
 
 interface Owner {
@@ -482,7 +549,6 @@ export async function adminEraseLegacyAccount({
             legacyAccountId,
             account.stripe_customer_id,
             account.email_address,
-            previous?.email_suppression_key ?? null,
           ])
         ).rows,
       );
@@ -607,9 +673,9 @@ export async function adminEraseLegacyAccount({
           }
         : {}),
       deleted_raw_records: deleted,
-      email_suppression_key:
-        previous?.email_suppression_key ??
-        emailSuppressionKey(account.email_address),
+      ...(previous?.email_key != null
+        ? { email_key: previous.email_key, email_key_id: previous.email_key_id }
+        : ((await erasedEmailKey(account.email_address)) ?? {})),
       linked_accounts: links.rows.length,
       forced_linked: links.rows.length > 0,
       payment_record: {

@@ -7,6 +7,7 @@ import { readFile } from "fs/promises";
 
 import getPool from "@cocalc/database/pool";
 import {
+  legacyErasureEmailKeys,
   notErasedRawRecordSql,
   withLegacyMigrationWriterLock,
 } from "./erase-account";
@@ -186,6 +187,15 @@ async function ensureRawRecordsSchema(): Promise<void> {
 
 async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
   await ensureRawRecordsSchema();
+  // keyed email addresses, checked against erased accounts (never stored)
+  const input = await Promise.all(
+    rows.map(async (row) => ({
+      source: SOURCE,
+      legacy_id: row.subscription_id,
+      payload: row,
+      email_keys: await legacyErasureEmailKeys(row.customer_email),
+    })),
+  );
   await withLegacyMigrationWriterLock(async (client) => {
     await client.query(
       `
@@ -194,7 +204,8 @@ async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
         FROM jsonb_to_recordset($1::jsonb) AS x(
           source TEXT,
           legacy_id TEXT,
-          payload JSONB
+          payload JSONB,
+          email_keys TEXT[]
         )
     )
     INSERT INTO legacy_migration_raw_records (
@@ -209,20 +220,13 @@ async function upsertRows(rows: StripeSubscriptionCsvRow[]): Promise<void> {
          source: "input.source",
          legacyId: "input.legacy_id",
          payload: "input.payload",
+         emailKeys: "input.email_keys",
        })}
     ON CONFLICT (source, legacy_id) DO UPDATE SET
       payload=EXCLUDED.payload,
       updated=NOW()
     `,
-      [
-        JSON.stringify(
-          rows.map((row) => ({
-            source: SOURCE,
-            legacy_id: row.subscription_id,
-            payload: row,
-          })),
-        ),
-      ],
+      [JSON.stringify(input)],
     );
   });
 }
