@@ -53,6 +53,7 @@ export function registerProjectChatCommands(
     buildCodexSessionConfig,
     projectChatThreadCreateData,
     projectChatThreadStatusData,
+    projectChatThreadSetModelData,
     projectChatActivityData,
     projectChatSendData,
     readAllStdin,
@@ -605,6 +606,165 @@ Two kinds of send share this command:
               path: normalizePath(opts.path),
               threadId: opts.threadId,
             });
+          },
+        );
+      },
+    );
+
+  thread
+    .command("set-model")
+    .description(
+      "change the model of existing agent threads without opening them (a preview unless --commit)",
+    )
+    .addHelpText(
+      "after",
+      `
+One thread:   --path P --thread-id T --to MODEL
+In bulk:      --path P [--path P2 ...] --from MODEL --to MODEL
+Your agents:  --agents --from MODEL --to MODEL   (every named agent, in any project)
+
+--from matches a thread's saved model, or the model (or its display name,
+e.g. "Opus 5.5") its runtime reported on its last turn. --to must be a model
+the thread's host offers (Claude Code: the values its harness reported, e.g.
+opus, sonnet, haiku; Codex: a current Codex model).
+
+Claude Code saves aliases such as "opus": an alias follows the harness, so a
+thread saved as "opus" runs the newest Opus its host has on its next turn,
+and the name it shows ("Opus 5.5") is from its last turn until then. Those
+threads are reported as "unchanged".
+
+Threads with a running or queued turn are skipped and listed; run the
+command again later. In bulk and with --agents, archived threads are
+skipped; a thread you name with --thread-id is changed even if archived.
+Nothing is written without --commit.`,
+    )
+    .option(
+      "--path <path>",
+      "chat document path inside the project (repeatable)",
+      (value: string, paths: string[]) => [...paths, value],
+      [],
+    )
+    .option("-w, --project <project>", "project id or name")
+    .option(
+      "--thread-id <id>",
+      "only this thread (repeatable; needs exactly one --path)",
+      (value: string, ids: string[]) => [...ids, value],
+      [],
+    )
+    .option("--agents", "every agent you have named, in any project")
+    .option("--from <model>", "only threads on this model (required in bulk)")
+    .requiredOption("--to <model>", "the new model")
+    .option("--commit", "write the change (default: preview only)")
+    .action(
+      async (
+        opts: {
+          path: string[];
+          project?: string;
+          threadId: string[];
+          agents?: boolean;
+          from?: string;
+          to: string;
+          commit?: boolean;
+        },
+        command: Command,
+      ) => {
+        if (!!opts.agents === !!opts.path.length)
+          throw new Error("use either --path (one or more) or --agents");
+        if (opts.threadId.length && opts.path.length !== 1)
+          throw new Error("--thread-id needs exactly one --path");
+        if (opts.agents && opts.project)
+          throw new Error("--agents covers every project; drop -w/--project");
+        if (!opts.threadId.length && !opts.from?.trim())
+          throw new Error(
+            "--from is required unless you name threads with --thread-id",
+          );
+        await withContext(
+          command,
+          "project chat thread set-model",
+          async (ctx) => {
+            const targets: {
+              projectIdentifier?: string;
+              path: string;
+              threadIds?: string[];
+              explicit?: boolean;
+              busyThreadIds?: string[];
+            }[] = [];
+            const rows: Record<string, unknown>[] = [];
+            if (opts.agents) {
+              const directory = await ctx.hub.agent.listNamedAgents({});
+              const byFile = new Map<string, (typeof targets)[number]>();
+              for (const agent of directory?.agents ?? []) {
+                const project_id = agent?.endpoint?.project_id;
+                if (!project_id || !agent.path || !agent.thread_id) continue;
+                if (agent.available === false) {
+                  rows.push({
+                    project_id,
+                    path: agent.path,
+                    thread_id: agent.thread_id,
+                    action: "skip",
+                    reason: "the agent is not available",
+                  });
+                  continue;
+                }
+                const key = `${project_id}\u0000${agent.path}`;
+                const entry = byFile.get(key) ?? {
+                  projectIdentifier: project_id,
+                  path: agent.path,
+                  threadIds: [] as string[],
+                  busyThreadIds: [] as string[],
+                };
+                entry.threadIds!.push(agent.thread_id);
+                if (
+                  (agent.status?.running ?? 0) > 0 ||
+                  (agent.status?.queued ?? 0) > 0
+                )
+                  entry.busyThreadIds!.push(agent.thread_id);
+                byFile.set(key, entry);
+              }
+              targets.push(...byFile.values());
+            } else {
+              for (const path of opts.path)
+                targets.push({
+                  projectIdentifier: opts.project,
+                  path: normalizePath(path),
+                  ...(opts.threadId.length
+                    ? {
+                        threadIds: opts.threadId.map(normalizeThreadId),
+                        explicit: true,
+                      }
+                    : {}),
+                });
+            }
+            for (const target of targets) {
+              let result: Record<string, unknown>;
+              try {
+                result = await projectChatThreadSetModelData({
+                  ctx,
+                  ...target,
+                  from: opts.from,
+                  to: opts.to,
+                  commit: !!opts.commit,
+                });
+              } catch (err) {
+                // One unreachable document does not stop the others.
+                rows.push({
+                  project_id: target.projectIdentifier ?? null,
+                  path: target.path,
+                  thread_id: target.threadIds?.join(",") ?? null,
+                  action: "skip",
+                  reason: `${(err as Error)?.message ?? err}`,
+                });
+                continue;
+              }
+              if (result.error) process.exitCode = 1;
+              for (const thread of result.threads as Record<string, unknown>[])
+                rows.push({
+                  project_id: result.project_id,
+                  path: result.path,
+                  ...thread,
+                });
+            }
+            return rows;
           },
         );
       },
