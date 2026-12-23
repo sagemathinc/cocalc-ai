@@ -72,7 +72,6 @@ import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import getPool from "@cocalc/database/pool";
 import { assertComputeProjectAssignedToHost } from "@cocalc/server/compute/host-authorization";
 import { requireDangerousSessionAuth } from "./dangerous-session-auth";
-import { requestComputeDeletion } from "@cocalc/server/compute/request-deletion";
 import { resolveProjectReferenceAllowRemote } from "@cocalc/server/conat/project-remote-access";
 import {
   addComputeVmSshPublicKey,
@@ -1998,12 +1997,26 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = await requestComputeDeletion({
-    kind: "volume",
-    resource: volume,
+  const next = (await updateComputeVolume(volume.id, {
+    desired_state: "deleted",
+    state: "deleting",
+    error: null,
+  }))!;
+  await appendComputeVolumeEvent({
+    volume: next,
     actor_account_id: accountId,
     actor_kind: actorKind,
+    action: "delete",
     idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+    old_state: volume.state,
+    new_state: "deleting",
+    status: "requested",
+  });
+  await enqueueComputeWork({
+    resource_kind: "volume",
+    resource_id: volume.id,
+    action: "delete_volume",
+    idempotency_key: opts.idempotency_key,
   });
   return publicVolume(next);
 }
@@ -3497,12 +3510,24 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = await requestComputeDeletion({
-    kind: "vm",
-    resource: vm,
+  const next = (await updateComputeVm(vm.id, {
+    desired_state: "deleted",
+    state: "deleting",
+  }))!;
+  await appendComputeEvent({
+    vm: next,
     actor_account_id: accountId,
     actor_kind: actorKind,
+    action: "delete",
     idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+    old_state: vm.state,
+    new_state: "deleting",
+    status: "requested",
+  });
+  await enqueueComputeWork({
+    resource_id: vm.id,
+    action: "delete",
+    idempotency_key: opts.idempotency_key,
   });
   return publicVm(next);
 }

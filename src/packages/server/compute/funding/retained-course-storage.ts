@@ -17,7 +17,6 @@ import adminAlert from "@cocalc/server/messages/admin-alert";
 import { toDecimal } from "@cocalc/util/money";
 import { vmHasBootStorage } from "../boot-storage";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
-import { DELETION_HELD_AT } from "./old-funding-deletion";
 import { effectiveComputeVolumeSizeGb } from "../volume-size";
 
 const logger = getLogger("compute:funding:retained-course-storage");
@@ -28,10 +27,14 @@ const OVERDUE_MS = 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const HOURS_PER_MONTH = 730;
 
-const hourlyCost = (rate?: {
+function hourlyCost(rate?: {
   hourly_cost_usd?: string | number;
   provider_hourly_cost_usd?: string | number;
-}) => toDecimal(rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd ?? 0);
+}) {
+  const usd = rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd;
+  if (usd == null) throw new Error("it has no rate");
+  return toDecimal(usd);
+}
 
 export interface RetainedCourseResource {
   kind: "VM" | "Volume";
@@ -137,11 +140,7 @@ function retained(
     )
       problems.push("HOLD STILL OPEN");
   }
-  if (funding[DELETION_HELD_AT])
-    problems.push(
-      "DELETION HELD, an old worker may have begun it when the funding ended",
-    );
-  else if (row.desired_state === "deleted" && storage)
+  if (row.desired_state === "deleted" && storage)
     problems.push("DELETION NOT CONFIRMED");
   if (!storage && !problems.length) return;
   const last = Math.max(...paid);
@@ -227,7 +226,7 @@ export async function alertRetainedCourseStorage(): Promise<void> {
   await adminAlert({
     subject: `Course VMs and volumes without funding (bay ${getConfiguredBayId()})`,
     body: [
-      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. They are not deleted automatically, and nobody else is charged. These are estimates; the cost is not booked anywhere.`,
+      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. They are not deleted automatically, and nobody else is charged. The cost is not booked anywhere. "So far" is today's full monthly cost for all the time since the first hold ended, so it is too high for a volume that grew or was partly paid by the course. A cost that is unknown counts as 0.`,
       ...(problems
         ? [
             "",

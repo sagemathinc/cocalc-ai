@@ -128,7 +128,6 @@ import {
   enqueueCourseVolumeDeadlines,
   requireCourseVolumeService,
 } from "./funding/volume-funding";
-import { oldFundingDeletionVerdict } from "./funding/old-funding-deletion";
 import { alertRetainedCourseStorage } from "./funding/retained-course-storage";
 import { BOOT_STORAGE_GENERATION, vmHasBootStorage } from "./boot-storage";
 import { recordCourseVolumeGrowth } from "./funding/volume-growth";
@@ -3477,9 +3476,6 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
 }
 
 async function remove(vm: ComputeVmRow) {
-  // A user's deletion is queued after one in progress because funding ended.
-  if (vm.deleted_at && hasCourseVmFunding(vm)) return;
-  if ((await oldFundingDeletionVerdict("vm", vm)) !== "delete") return;
   await updateComputeVm(vm.id, {
     state: "deleting",
     desired_state: "deleted",
@@ -3637,7 +3633,6 @@ async function resizeVolume(volume: ComputeVolumeRow) {
 async function deleteVolume(volume: ComputeVolumeRow) {
   if (volume.deleted_at)
     return await closeVolumeBilling(await recoverCourseVolumeFunding(volume));
-  if ((await oldFundingDeletionVerdict("volume", volume)) !== "delete") return;
   if (hasCourseVolumeFunding(volume)) {
     volume = await recoverCourseVolumeFunding(volume);
     if (volume.attached_vm_id) {

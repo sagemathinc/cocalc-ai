@@ -223,6 +223,8 @@ and so far, and the total. If there are more than 200, the message has the first
 the confirmed size of a volume, never a growth that was only requested. A grown
 volume has a hold for each growth: it is listed when the first of them ends, at
 its whole cost, marked `THE COURSE STILL PAYS FOR A PART` until the last one ends.
+"So far" is today's full cost for all the time since then, so it is too high for a
+volume that grew or was partly paid by the course. An unknown cost counts as 0.
 The provider's invoice has the exact amounts.
 
 A resource is listed until the provider confirms its deletion, whether or not
@@ -235,7 +237,6 @@ its settlement works. These problems are marked and listed first:
 - `CREATION NOT CONFIRMED`: a VM's create was interrupted, or nothing says what
   became of it, so there may be a disk; or a volume was never seen ready. This
   includes volumes that the provider never got a request for.
-- `DELETION HELD`: see below.
 - `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`, `FUNDING CAN'T BE READ`.
 
 If no admin can be told, the worker logs an error and tries again after ten
@@ -249,20 +250,38 @@ reservation's `pricing_snapshot.meter.release_short`. Any other failure, such as
 missing backing, stays marked until its cause is corrected.
 
 **Upgrading.** A worker from before this rule may have queued deletions because
-funding ended, and can still run them until it is replaced. So stop the old
-workers of a bay before starting the new ones. The new ones never send such a
-deletion to the provider. When they handle the resource:
+funding ended, and new workers do what is queued. So before the first upgrade to a
+version with this rule, and again if an older version ran since:
 
-- If anything else asked for the deletion (its user, an expiry, other queued
-  work), it goes ahead.
-- If no work of the resource was begun since, the deletion is taken back: the
-  resource is stopped or ready again.
-- Otherwise a worker may have begun it. It is neither finished nor taken back,
-  and listed as `DELETION HELD`. Look at the provider's console. If the disk is
-  there, its user can delete it, or ask for it to be kept.
+1. Stop every hub and worker of the bay. List the active units
+   (`systemctl list-units 'hub@*'`) instead of trusting the configured number:
+   a unit left over from an earlier deployment runs old code too.
+2. Wait for deletions that the provider is still doing.
+3. Run this query on the bay's database. It shows a course's resources that are to
+   be deleted, or have deletion work in any unfinished state, claimed or not, or
+   work that failed.
 
-Both are recorded in `compute_resource_events` with the action `funding_delete`,
-the status `kept` or `held`, and the reason.
+```sql
+WITH course AS (
+  SELECT 'vm' AS kind, id, state, desired_state FROM compute_vms
+   WHERE deleted_at IS NULL
+     AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+  UNION ALL
+  SELECT 'volume', id, state, desired_state FROM compute_volumes
+   WHERE deleted_at IS NULL
+     AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+)
+SELECT * FROM course
+ WHERE desired_state='deleted'
+    OR EXISTS (SELECT 1 FROM compute_resource_work AS work
+                WHERE work.resource_id=course.id
+                  AND work.state <> 'done'
+                  AND work.action IN ('delete','delete_volume'));
+```
+
+4. Any row or error stops the upgrade. If a user asked for the deletion, start the
+   old version again and let it finish. For anything else, ask the developers.
+5. Do this on every bay, and record who ran it, when, and that there were 0 rows.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.

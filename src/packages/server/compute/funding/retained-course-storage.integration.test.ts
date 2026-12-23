@@ -13,24 +13,13 @@ import { before, after } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
-import {
-  claimComputeWork,
-  enqueueComputeReconciliation,
-  enqueueComputeWork,
-  enqueueExpiredComputeVms,
-  finishComputeWork,
-  getComputeVmById,
-} from "../db";
+import { enqueueExpiredComputeVms, getComputeVmById } from "../db";
 import {
   deleteProviderComputeVm,
   deleteProviderComputeVolume,
 } from "../provider";
 import { requestScheduledVmState } from "../scheduled-stop";
-import {
-  enqueueComputeVolumeReconciliation,
-  getComputeVolumeById,
-} from "../volume-db";
-import { runWithComputeWorkLease } from "../work-lease";
+import { getComputeVolumeById } from "../volume-db";
 import { withFundingAccountTransaction } from "./backing";
 import { finalizeClosingCourseFundingPoolInTransaction } from "./pool-lifecycle";
 import { createCourseFundingPoolInTransaction } from "./pools";
@@ -40,9 +29,6 @@ import {
   listRetainedCourseStorage,
 } from "./retained-course-storage";
 import { settleComputeVmFundingLocal } from "./vm-settlement";
-import { handleComputeWork } from "../worker";
-import { requestComputeDeletion } from "../request-deletion";
-import { deleteVm, deleteVolume } from "@cocalc/server/conat/api/compute";
 import { resetTestMessages, testMessages } from "@cocalc/server/messages/send";
 import {
   courseVmBinding,
@@ -94,6 +80,7 @@ jest.mock("../provider", () => ({
   deleteProviderComputeVolume: jest.fn(),
   inspectProviderComputeVm: async () => ({ status: "deleted" }),
   inspectProviderComputeVolume: async () => ({ size_gb: 1000, users: [] }),
+  detachNebiusComputeVmForIntentionalStop: async () => {},
   releaseProviderComputePublicAddress: async () => {},
   stopProviderComputeVm: async () => {},
 }));
@@ -922,6 +909,15 @@ it("takes the cost of a kept volume from its confirmed size, from the end of its
     [f.id, JSON.stringify({ size_gb: 2 * size })],
   );
   expect((await retained(f))?.hourly).toBeCloseTo(2 * PROVIDER, 9);
+  // no rate isn't a rate of 0
+  await getPool().query(
+    "UPDATE compute_volumes SET metadata=metadata #- '{billing,rate}' WHERE id=$1",
+    [f.id],
+  );
+  expect(await retained(f)).toMatchObject({
+    hourly: 0,
+    problems: [expect.stringContaining("COST UNKNOWN")],
+  });
 });
 
 it("shows a row it can't price, and still the others", async () => {
@@ -954,13 +950,15 @@ it("shows a row it can't price, and still the others", async () => {
       "UPDATE compute_volumes SET billing_updated_at=NOW() WHERE id=$1",
       [f.id],
     );
-    expect((await listRetainedCourseStorage()).length).toBe(2);
+    expect((await retained(f))?.problems).not.toContainEqual(
+      expect.stringContaining("FUNDING CAN'T BE READ"),
+    );
     await course(bad);
     const list = await listRetainedCourseStorage();
     expect(list.find(({ id }) => id === f.id)?.problems).toEqual([
       expect.stringContaining("FUNDING CAN'T BE READ"),
     ]);
-    expect(list.length).toBe(2);
+    expect(list.find(({ id }) => id === other.id)).toBeDefined();
     await alertRetainedCourseStorage();
     expect((adminAlert as jest.Mock).mock.calls.at(-1)[0].body).toContain(
       "since unknown",
@@ -1008,363 +1006,6 @@ it("really delivers the alert, once a day, and fails if it can't", async () => {
   } finally {
     (adminAlert as jest.Mock).mockReset();
   }
-});
-
-describe("a deletion that an older worker queued because the funding ended", () => {
-  beforeEach(async () => {
-    for (const [provider] of [
-      [deleteProviderComputeVm],
-      [deleteProviderComputeVolume],
-    ])
-      (provider as jest.Mock).mockRejectedValue(new Error("refused"));
-    await getPool().query("DELETE FROM compute_resource_work");
-  });
-
-  /** As the older worker left it. */
-  async function queued(kind: string) {
-    const f = await nearEndOfHold(kind);
-    await elapse([f.payer, f.student], 3 * HOUR);
-    await settle(f);
-    await getPool().query("DELETE FROM compute_resource_work");
-    const { funding_epoch } = (await f.read()).metadata.billing.course_funding;
-    const vm = kind === "vm";
-    await getPool().query(
-      `UPDATE ${vm ? "compute_vms" : "compute_volumes"} SET desired_state='deleted',state='deleting' WHERE id=$1`,
-      [f.id],
-    );
-    await enqueueComputeWork({
-      resource_kind: vm ? "vm" : "volume",
-      resource_id: f.id,
-      action: vm ? "delete" : "delete_volume",
-      idempotency_key: `${vm ? "course-delete" : "course-volume-delete"}:${f.id}:${funding_epoch}`,
-      payload: { funding_epoch },
-    });
-    const update = (set: string) =>
-      getPool().query(
-        `UPDATE compute_resource_work SET ${set} WHERE resource_id=$1`,
-        [f.id],
-      );
-    return { ...f, update };
-  }
-
-  const reconciliation = async () => {
-    await enqueueComputeReconciliation();
-    await enqueueComputeVolumeReconciliation();
-  };
-
-  // (on Postgres, other test files leave resources in the same database)
-  const asked = () =>
-    [deleteProviderComputeVm, deleteProviderComputeVolume].flatMap((f) =>
-      (f as jest.Mock).mock.calls.filter(([{ owner_account_id }]) =>
-        owners.includes(owner_account_id),
-      ),
-    ).length;
-  /** A worker handles what is queued, one item for each resource. Returns how
-   * many deletions the provider was asked for. */
-  async function run(): Promise<number> {
-    const before = asked();
-    const worker_id = "worker";
-    for (const row of await claimComputeWork({ worker_id, limit: 100 })) {
-      const { id, attempt } = row;
-      let error: string | undefined;
-      await runWithComputeWorkLease({ id, worker_id, attempt }, async () => {
-        try {
-          await handleComputeWork(row);
-        } catch (err) {
-          error = `${err}`;
-        }
-      });
-      await finishComputeWork({
-        id,
-        worker_id,
-        attempt,
-        state: error ? "failed" : "done",
-        error,
-      });
-    }
-    return asked() - before;
-  }
-
-  const userDeletes = async (f: Awaited<ReturnType<typeof queued>>) => {
-    const { name } = await f.read();
-    const opts = {
-      account_id: f.student,
-      id_or_name: f.id,
-      confirm_name: name,
-      idempotency_key: randomUUID(),
-    };
-    if (f.kind === "vm") await deleteVm(opts);
-    else await deleteVolume(opts);
-  };
-
-  const verdicts = async (f: { id: string }) =>
-    await query(
-      "SELECT status,actor_kind,idempotency_key FROM compute_resource_events WHERE resource_id=$1 AND action='funding_delete' ORDER BY created_at",
-      [f.id],
-    );
-
-  const HELD =
-    "DELETION HELD, an old worker may have begun it when the funding ended";
-
-  describe.each(["vm", "volume"])("%s", (kind) => {
-    const kept = {
-      state: kind === "vm" ? "stopped" : "ready",
-      desired_state: kind === "vm" ? "stopped" : "ready",
-      deleted_at: null,
-    };
-    const deletion = kind === "vm" ? "delete" : "delete_volume";
-
-    it("is taken back, for good", async () => {
-      const f = await queued(kind);
-      expect((await retained(f))?.problems).toEqual(["DELETION NOT CONFIRMED"]);
-      expect(await run()).toBe(0);
-      expect(await f.read()).toMatchObject(kept);
-      expect((await retained(f))?.problems).toEqual([]);
-      const events = await verdicts(f);
-      expect(events).toEqual([
-        {
-          status: "kept",
-          actor_kind: "worker",
-          idempotency_key: expect.stringContaining(`-delete:${f.id}:`),
-        },
-      ]);
-      // the same work again, and other work
-      await f.update("state='queued'");
-      expect(await run()).toBe(0);
-      await reconciliation();
-      expect(await run()).toBe(0);
-      expect(await f.read()).toMatchObject(kept);
-      expect(await verdicts(f)).toEqual(events);
-      // until its user deletes it
-      await userDeletes(f);
-      expect(await run()).toBe(1);
-    });
-
-    it("is taken back by other work that comes first", async () => {
-      const f = await queued(kind);
-      await reconciliation();
-      await f.update(
-        `not_before=CASE WHEN action='${deletion}' THEN NOW()+interval '1 minute' END`,
-      );
-      expect(await run()).toBe(0);
-      expect(await f.read()).toMatchObject(kept);
-      expect(
-        await query(
-          "SELECT state FROM compute_resource_work WHERE resource_id=$1 AND action=$2",
-          [f.id, deletion],
-        ),
-      ).toEqual([{ state: "done" }]);
-    });
-
-    it("goes ahead once if its user asks for it too", async () => {
-      const f = await queued(kind);
-      await userDeletes(f);
-      expect(
-        await query(
-          "SELECT action,payload FROM compute_resource_work WHERE resource_id=$1",
-          [f.id],
-        ),
-      ).toEqual([{ action: deletion, payload: {} }]);
-      expect(await run()).toBe(1);
-      expect(await work(f.id)).toEqual([deletion]);
-      // and again after a failure
-      await reconciliation();
-      expect(await run()).toBe(1);
-      expect((await f.read()).desired_state).toBe("deleted");
-    });
-
-    // The API writes in one transaction, so a worker decides before it or after
-    // it. Here at each step of the worker.
-    it.each(["is claimed", "is being taken back", "was taken back"])(
-      "goes ahead if its user asks when it %s",
-      async (step) => {
-        const f = await queued(kind);
-        const [row] = await claimComputeWork({ worker_id: "a", limit: 100 });
-        const lease = { id: row.id, worker_id: "a", attempt: row.attempt };
-        const handle = () =>
-          runWithComputeWorkLease(lease, () => handleComputeWork(row));
-        if (step === "is claimed") {
-          await userDeletes(f);
-          await expect(handle()).rejects.toThrow("refused");
-          expect(asked()).toBe(1);
-          expect(await verdicts(f)).toEqual([]);
-        } else if (step === "was taken back") {
-          await handle();
-          expect(await f.read()).toMatchObject(kept);
-          await userDeletes(f);
-        } else {
-          // Both want the row, in either order.
-          await Promise.allSettled([handle(), userDeletes(f)]);
-        }
-        expect((await f.read()).desired_state).toBe("deleted");
-        await finishComputeWork({ ...lease, state: "done" });
-        // the user's own work, which nothing took back
-        expect(await run()).toBe(1);
-      },
-    );
-
-    it("is decided only by the worker that has the work", async () => {
-      const f = await queued(kind);
-      const [row] = await claimComputeWork({ worker_id: "a", limit: 100 });
-      // It stalled, and the work was given to another one.
-      await f.update("attempt=1,locked_by='b'");
-      await expect(
-        runWithComputeWorkLease(
-          { id: row.id, worker_id: "a", attempt: row.attempt },
-          () => handleComputeWork(row),
-        ),
-      ).rejects.toThrow("lease was lost");
-      expect(await f.read()).toMatchObject({ state: "deleting" });
-      expect(await verdicts(f)).toEqual([]);
-      // Other work isn't handled meanwhile. If it were, it takes nothing back:
-      // the deletion may be under way.
-      await enqueueComputeWork({
-        resource_kind: kind as "vm" | "volume",
-        resource_id: f.id,
-        action: kind === "vm" ? "reconcile" : "reconcile_volume",
-        idempotency_key: "other",
-      });
-      expect(await run()).toBe(0);
-      expect(await verdicts(f)).toEqual([]);
-      const [other] = await query(
-        "UPDATE compute_resource_work SET state='in_progress',locked_by='c' WHERE resource_id=$1 AND idempotency_key='other' RETURNING *",
-        [f.id],
-      );
-      await runWithComputeWorkLease(
-        { id: other.id, worker_id: "c", attempt: other.attempt },
-        () => handleComputeWork(other),
-      );
-      expect((await verdicts(f)).map(({ status }) => status)).toEqual(["held"]);
-      expect(asked()).toBe(0);
-    });
-
-    it.each([
-      ["was begun and given back", "attempt=1", false],
-      ["failed", "state='failed'", true],
-      ["was done", "state='done'", true],
-      [
-        "came after other work that was done",
-        `state=CASE WHEN action='${deletion}' THEN 'queued' ELSE 'done' END`,
-        true,
-      ],
-    ])(
-      "is neither finished nor taken back if it %s",
-      async (_, set, reconcile) => {
-        const f = await queued(kind);
-        if (reconcile) await reconciliation();
-        await f.update(
-          set.includes("CASE")
-            ? set
-            : `${set.replace(/=(.*)/, `=CASE WHEN action='${deletion}' THEN $1 ELSE ${set.split("=")[0]} END`)}`,
-        );
-        for (let i = 0; i < 3; i++) {
-          expect(await run()).toBe(0);
-          expect(await f.read()).toMatchObject({
-            desired_state: "deleted",
-            deleted_at: null,
-          });
-          expect((await retained(f))?.problems).toEqual([HELD]);
-          await reconciliation();
-        }
-        expect((await verdicts(f)).map(({ status }) => status)).toEqual([
-          "held",
-        ]);
-        await userDeletes(f);
-        expect(await run()).toBe(1);
-      },
-    );
-
-    it("goes ahead if something else wants it too, or it isn't the deadline's", async () => {
-      const f = await queued(kind);
-      await getPool().query(
-        `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
-         VALUES ($1,$2,$3,$4,'other','{}','queued',0,NOW(),NOW())`,
-        [randomUUID(), kind, f.id, deletion],
-      );
-      expect(await run()).toBe(1);
-      const g = await queued(kind);
-      await g.update("idempotency_key='other'");
-      expect(await run()).toBe(1);
-      // An older hub queued nothing for its user's request, but recorded it.
-      const h = await queued(kind);
-      await getPool().query(
-        `INSERT INTO compute_resource_events (id,resource_kind,resource_id,owner_account_id,actor_kind,action,idempotency_key,status,created_at)
-         VALUES ($1,$2,$3,$4,'human','delete','other','requested',NOW())`,
-        [randomUUID(), kind, h.id, h.student],
-      );
-      expect(await run()).toBe(1);
-    });
-
-    it("is not repeated for a user who asked while it was done", async () => {
-      const f = await queued(kind);
-      const [row] = await claimComputeWork({ worker_id: "old", limit: 100 });
-      await userDeletes(f);
-      const table = kind === "vm" ? "compute_vms" : "compute_volumes";
-      await getPool().query(
-        `UPDATE ${table} SET state='deleted',deleted_at=NOW() WHERE id=$1`,
-        [f.id],
-      );
-      const { deleted_at } = await f.read();
-      await finishComputeWork({
-        id: row.id,
-        worker_id: "old",
-        attempt: row.attempt,
-        state: "done",
-      });
-      expect(await work(f.id)).toEqual([deletion, deletion]);
-      expect(await run()).toBe(0);
-      expect(await f.read()).toMatchObject({ state: "deleted", deleted_at });
-    });
-
-    it("can't be requested for what was deleted or attached meanwhile", async () => {
-      const f = await queued(kind);
-      const resource = (await f.read()) as any;
-      const request = () =>
-        requestComputeDeletion({
-          kind: kind as "vm" | "volume",
-          resource,
-          actor_account_id: f.student,
-          actor_kind: "human",
-          idempotency_key: "x",
-        });
-      if (kind === "volume") {
-        await getPool().query(
-          "UPDATE compute_volumes SET attachment_state='reserved' WHERE id=$1",
-          [f.id],
-        );
-        await expect(request()).rejects.toThrow("attached");
-      }
-      await getPool().query(
-        `UPDATE ${kind === "vm" ? "compute_vms" : "compute_volumes"} SET deleted_at=NOW() WHERE id=$1`,
-        [f.id],
-      );
-      await expect(request()).rejects.toThrow("already deleted");
-      expect(
-        await query(
-          "SELECT id FROM compute_resource_events WHERE resource_id=$1 AND action='delete'",
-          [f.id],
-        ),
-      ).toEqual([]);
-    });
-
-    it("goes ahead if it was paid for personally", async () => {
-      const f = await queued(kind);
-      await getPool().query(
-        `UPDATE ${kind === "vm" ? "compute_vms" : "compute_volumes"} SET metadata=jsonb_set(metadata,'{billing,course_funding,binding,source,kind}','"personal"') WHERE id=$1`,
-        [f.id],
-      );
-      expect(await run()).toBe(1);
-    });
-  });
-
-  it("goes ahead for a VM at the deadline its user set", async () => {
-    const f = await queued("vm");
-    await getPool().query(
-      "UPDATE compute_vms SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
-      [f.id],
-    );
-    expect(await run()).toBe(1);
-  });
 });
 
 it("never reverses a posted charge by rounding", async () => {
