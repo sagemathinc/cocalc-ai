@@ -20,6 +20,7 @@ Table({
       "state",
       "detached_from_vm_id",
       "retention_next_at",
+      "measure_next_at",
     ],
     // one volume per role per VM (NULL vm_id rows are detached volumes)
     pg_unique_indexes: ["vm_id, role"],
@@ -209,11 +210,23 @@ Table({
     stored_bytes: {
       type: "integer",
       pg_type: "BIGINT",
-      desc: "The repository's size in R2 (sb-cloud's repository_bytes after the hub's last retention run): for the storage display and billing.",
+      desc: "The size of all its objects in R2 when the storage meter last measured it (cloud-home/storage-meter.ts). Null: never. A measurement that failed doesn't change it.",
     },
     stored_bytes_at: {
       type: "timestamp",
       desc: "When stored_bytes was measured.",
+    },
+    measure_next_at: {
+      type: "timestamp",
+      desc: "When the storage meter may measure it next; an hour after the last try, if that failed. Null: at once.",
+    },
+    measure_error: {
+      type: "string",
+      desc: "Why the last measurement failed (sanitized). Null after a good one.",
+    },
+    charge_from: {
+      type: "timestamp",
+      desc: "The storage isn't billed for any time before this; null: at all. Set it only once, to the time at which it is set or later. Nothing sets it yet.",
     },
     pushed_bytes_since_measured: {
       type: "integer",
