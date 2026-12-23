@@ -73,6 +73,7 @@ import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-work
 import { deliverComputeResourceNotices } from "./funding/resource-notices";
 import {
   hasCourseVmFunding,
+  hasPersonalVmFunding,
   denyCourseVmMutation,
   meterCourseVm,
   meterCourseVmEgress,
@@ -770,7 +771,7 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
       "stop_unconfirmed",
       {
         subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
-        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? `It is ${hasPersonalVmFunding(vm) ? "funded by its owner, who continued a course's VM on their own money" : "course-funded"}: charged only until it was last seen running, but its reservation is held` : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
       },
       `not confirmed since at least ${noted.since}`,
     ),
@@ -1873,11 +1874,12 @@ export async function meterComputeVmPublicEgress() {
     const resourceEnd =
       deletedAt && deletedAt < watermark ? deletedAt : watermark;
     const periodEnd = nextCalendarMonthStartAfter(start);
-    const end = resourceEnd < periodEnd ? resourceEnd : periodEnd;
+    const last = resourceEnd < periodEnd ? resourceEnd : periodEnd;
+    // (metered past the deletion already, if its time was stored late: only the
+    // end is left to record)
+    const end = deletedAt && start > deletedAt ? start : last;
     const finalize =
-      !!vm.deleted_at &&
-      vm.deleted_at <= watermark &&
-      end.valueOf() === vm.deleted_at.valueOf();
+      !!vm.deleted_at && vm.deleted_at <= watermark && end >= vm.deleted_at;
     if (
       !Number.isFinite(start.getTime()) ||
       start > end ||

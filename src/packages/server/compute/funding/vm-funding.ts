@@ -173,6 +173,13 @@ export function hasCourseVmFunding(
   return vm.metadata?.billing?.course_funding != null;
 }
 
+/** ... and its owner continued it on their own money: the owner pays. */
+export function hasPersonalVmFunding(
+  vm: Pick<ComputeVmRow, "metadata">,
+): boolean {
+  return vm.metadata?.billing?.course_funding?.source?.kind === "personal";
+}
+
 export function publicVmFundingStatus(
   vm: ComputeVmRow,
 ): ComputeVmFundingStatus | undefined {
@@ -195,7 +202,8 @@ export function publicVmFundingStatus(
     funding_version: course.funding_epoch,
     state: !binding
       ? "pending"
-      : vm.deleted_at
+      : // (nothing is used any more, also while its cleanup isn't done)
+        vmDeletedAt(vm)
         ? committed != null && toDecimal(committed).eq(0)
           ? "closed"
           : "settling"

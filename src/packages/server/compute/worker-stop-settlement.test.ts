@@ -35,7 +35,11 @@ import {
   checkComputeVmFundingLocal,
   reserveComputeVmFundingLocal,
 } from "./funding/vm-reservations";
-import { elapse } from "./funding/__tests__/elapse";
+import {
+  processVmPersonalFundingHandoffs,
+  switchVmPersonalFunding,
+} from "./funding/vm-personal";
+import { elapse, observeRunning } from "./funding/__tests__/elapse";
 import { fundingResourceFixtures } from "./funding/__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "./funding/__tests__/rollout-fixture";
 import { ComputeCapacityError } from "./providers/types";
@@ -3773,6 +3777,44 @@ describe("a deleted VM whose billing was not closed", () => {
     },
   );
 
+  it.each(["account-prepaid", "site-funded"] as const)(
+    "%s: egress metered past the deletion before that was stored is finalized all the same",
+    async (funding_mode) => {
+      const vm = await runningVm("gcp", {
+        funding_mode,
+        state: "ready",
+        desired_state: "running",
+        created_at: new Date(opened),
+        ...(funding_mode === "site-funded"
+          ? { billing_state: "site-funded-running" }
+          : {}),
+      });
+      beforeLockedWrite = async () => {
+        if (!deletesSent) return false;
+        setTime(deletedAt + 10 * MINUTE);
+        await meterComputeVmPublicEgress();
+        return true;
+      };
+      await remove(vm);
+      const egress = async () =>
+        (await getComputeVmById(vm.id))!.metadata.billing.egress;
+      const through = new Date(deletedAt + 5 * MINUTE).toISOString();
+      expect(await egress()).toMatchObject({
+        metered_through_at: through,
+        finalized: false,
+      });
+      for (const at of [HOUR, 2 * HOUR]) {
+        setTime(deletedAt + at);
+        await meterComputeVmPublicEgress();
+        expect(await egress()).toMatchObject({
+          metered_through_at: through,
+          finalized: true,
+          error: null,
+        });
+      }
+    },
+  );
+
   it("deleted at the provider: its billing is closed before its projects are told, and before a pending create is looked up", async () => {
     const vm = await runningVm("gcp", { state: "ready" });
     const gone = deletedAt + 10 * MINUTE;
@@ -4087,8 +4129,8 @@ describe("a deleted VM whose billing was not closed", () => {
 describe("course-funded", () => {
   // dispatched, running since `opened` (90 s before its stop), last observed
   // running a minute in; $6 an hour
-  async function courseVm(provider: Provider) {
-    opened = Date.now() - 120_000;
+  async function courseVm(provider: Provider, age = 120_000) {
+    opened = Date.now() - age;
     stoppedAt = opened + 90_000;
     const payer = randomUUID();
     const student = randomUUID();
@@ -4336,9 +4378,17 @@ describe("course-funded", () => {
       await expect(work(vm, "delete", stoppedAt)).rejects.toThrow(
         "no address service",
       );
+      const funding = async () =>
+        (await getVm({ account_id: vm.owner_account_id, id_or_name: vm.id }))
+          .funding_status!;
+      // (not metered since: neither running nor stopped, with its disk still charged)
+      expect((await funding()).state).toBe("settling");
       // (at $0.01 an hour, each hour more would be seen)
       for (const minutes of [3 * 60, 5 * 60]) {
         await later(minutes);
+        const { state: seen, committed_usd } = await funding();
+        expect(seen).toBe(provider === "gcp" ? "settling" : "closed");
+        expect(Number(committed_usd) > 0).toBe(provider === "gcp");
         const { state, spent, after_deletion } = await hold();
         expect(spent).toBe(0.15);
         if (early) expect(after_deletion).toBeGreaterThan(1);
@@ -4365,6 +4415,256 @@ describe("course-funded", () => {
       expect([stopsSent, deletesSent]).toEqual([1, 1]);
     },
   );
+
+  // The time of the deletion is stored late, and the egress was metered past it
+  // meanwhile: there is nothing left to meter, but its end is still recorded.
+  it.each(["gcp", "nebius"] as const)(
+    "%s: its egress was metered past the deletion before that was stored: it is finalized all the same, and the hold is closed",
+    async (provider) => {
+      setTime(Date.now());
+      const { vm } = await courseVm(provider, 20 * MINUTE);
+      duringDelete = () => setTime(stoppedAt + 10_000);
+      beforeLockedWrite = async () => {
+        if (!deletesSent) return false;
+        jest.useRealTimers();
+        await meterComputeVmPublicEgress();
+        setTime(stoppedAt + 10_000);
+        return true;
+      };
+      await work(vm, "delete", stoppedAt);
+      const deleted = (await getComputeVmById(vm.id))!;
+      const through = deleted.metadata.billing.egress.metered_through_at;
+      expect(Date.parse(through)).toBeGreaterThan(
+        deleted.deleted_at!.valueOf(),
+      );
+      jest.useRealTimers();
+      for (let i = 0; i < 2; i += 1) {
+        await meterComputeVmPublicEgress();
+        const { metadata } = (await getComputeVmById(vm.id))!;
+        expect(metadata.billing.egress).toMatchObject({
+          finalized: true,
+          metered_through_at: through,
+          error: null,
+        });
+        expect(Number(metadata.billing.course_funding.committed_usd)).toBe(0);
+      }
+      const { rows } = await getPool().query(
+        "SELECT state FROM compute_funding_reservations WHERE resource_id=$1",
+        [vm.id],
+      );
+      expect(rows).toEqual([{ state: "settled" }]);
+    },
+  );
+
+  describe("continued by its owner on their own money", () => {
+    /** Runs since a minute ago, on a limit that its owner approved. */
+    async function personalVm(provider: Provider) {
+      const { vm } = await courseVm(provider);
+      const owner = vm.owner_account_id;
+      const consent = randomUUID();
+      const { funding_epoch } = vm.metadata.billing.course_funding;
+      await getPool().query(
+        "INSERT INTO purchases (account_id,cost,service,time) VALUES ($1,-10,'credit',NOW())",
+        [owner],
+      );
+      await getPool().query(
+        `UPDATE compute_vms SET state='ready', desired_state='running', boot_disk_id='a-disk',
+           metadata=jsonb_set(metadata,'{billing}',(metadata->'billing') || $2::jsonb) WHERE id=$1`,
+        [
+          vm.id,
+          {
+            running_rates: { on_demand: rate("6") },
+            stopped_rate: rate("0.01"),
+          },
+        ],
+      );
+      await getPool().query(
+        `INSERT INTO compute_vm_personal_consents (id,payer_account_id,vm_id,operation_id,terms,review,state,version,approval_url,approval_expires_at)
+         VALUES ($1,$2,$3,$4,$5,'{}','approved',2,'https://approval.example/a',NOW()+interval '15 minutes')`,
+        [
+          consent,
+          owner,
+          vm.id,
+          randomUUID(),
+          {
+            vm_id: vm.id,
+            expected_funding_version: funding_epoch,
+            home_volume_ids: [],
+            lane: "prepaid",
+            cap_usd: "10",
+            ends_at: new Date(Date.now() + HOUR).toISOString(),
+            activation: "immediate",
+            fallback_reasons: [],
+          },
+        ],
+      );
+      await switchVmPersonalFunding({
+        account_id: owner,
+        vm_id: vm.id,
+        consent_id: consent,
+        expected_version: 2,
+        expected_funding_version: funding_epoch,
+        operation_id: randomUUID(),
+      });
+      await getPool().query(
+        `UPDATE compute_vms SET state='stopped', stopped_at=NOW(), metadata=jsonb_set(metadata,'{billing,egress}',
+           jsonb_build_object('metered_through_at',clock_timestamp(),'total_bytes',0)) WHERE id=$1`,
+        [vm.id],
+      );
+      await processVmPersonalFundingHandoffs();
+      const row = (await getComputeVmById(vm.id))!;
+      const { binding } = row.metadata.billing.course_funding;
+      expect(binding.source).toEqual({ kind: "personal", consent_id: consent });
+      const { payer_account_id } = vm.metadata.billing.course_funding.binding;
+      return {
+        row,
+        later: (minutes: number) => elapse([payer_account_id, owner], minutes),
+      };
+    }
+    async function runs({
+      row,
+      later,
+    }: Awaited<ReturnType<typeof personalVm>>) {
+      await checkComputeVmFundingLocal({
+        account_id: row.owner_account_id,
+        binding: row.metadata.billing.course_funding.binding,
+        dispatch: true,
+      });
+      await updateComputeInstance(row, { running: true, ready: true });
+      await getPool().query(
+        "UPDATE compute_vms SET state='ready' WHERE id=$1",
+        [row.id],
+      );
+      await later(1);
+      await observeRunning(row.id);
+    }
+    const seen = async (vm: ComputeVmRow) => {
+      const { error, delete_needs_support, funding_status } = await getVm({
+        account_id: vm.owner_account_id,
+        id_or_name: vm.id,
+      });
+      return { error, delete_needs_support, funding_status };
+    };
+    const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+    const NOT_DELETED =
+      "The cloud provider has not deleted this VM yet. CoCalc keeps trying.";
+    const ASK =
+      " If it is your VM, please make a support request, so that a person can look into it";
+    // (its times move with elapse)
+    const until = async (vm: ComputeVmRow, key: string) =>
+      utc(
+        (await getComputeVmById(vm.id))!.metadata.billing.course_funding
+          .binding[key],
+      );
+    const refuse = (vm: ComputeVmRow) =>
+      expect(work(vm, "delete", realNow()))
+        .rejects.toThrow("the disk is locked")
+        .then(() => jest.useRealTimers());
+    const spent = async (vm: ComputeVmRow) =>
+      Number((await meterCourseVm(vm))!.charged_usd);
+    beforeEach(() => {
+      duringDelete = () => {
+        throw new Error("the disk is locked");
+      };
+    });
+
+    it.each(["gcp", "nebius"] as const)(
+      "%s: not deleted: its owner reads that they pay for the disk within that limit, and until when; support is asked for after 15 minutes",
+      async (provider) => {
+        const vm = await personalVm(provider);
+        await runs(vm);
+        const { row, later } = vm;
+        await refuse(row);
+        const pays = async () =>
+          `${NOT_DELETED} Its owner is charged for its disk until it is gone, at most until ${await until(row, "storage_delete_at")}, and never more than the limit that they approved.`;
+        const first = await spent(row);
+        expect(first).toBeGreaterThan(0);
+        for (const [minutes, support] of [
+          [0, false],
+          [14, false],
+          [1, true],
+        ] as const) {
+          await later(minutes);
+          const { error, delete_needs_support } = await seen(row);
+          expect(error).toBe(
+            `${await pays()}${support ? `${ASK} and refund it.` : ""}`,
+          );
+          expect(!!delete_needs_support).toBe(support);
+        }
+        // (it is really charged)
+        await later(24 * 60);
+        const next = await spent(row);
+        expect(next - first).toBeCloseTo(0.24, 1);
+        expect((await seen(row)).error).toContain("charged for its disk");
+        // the approved time is over: no more, but the time before can be refunded
+        await later(3 * 24 * 60);
+        const over = `${NOT_DELETED} Its owner is not charged for running it or for its disk after ${await until(row, "storage_delete_at")}, when the funding that they approved ended.`;
+        expect((await seen(row)).error).toBe(`${over}${ASK} and refund it.`);
+        const last = await spent(row);
+        await later(24 * 60);
+        expect(await spent(row)).toBe(last);
+      },
+    );
+
+    it("first refused only after the approved time: nothing to refund", async () => {
+      const vm = await personalVm("nebius");
+      await runs(vm);
+      const { row, later } = vm;
+      await updateComputeInstance(row, { stopped: true });
+      await getPool().query(
+        "UPDATE compute_vms SET state='stopped', desired_state='stopped', stopped_at=NOW() WHERE id=$1",
+        [row.id],
+      );
+      await later(4 * 24 * 60);
+      await refuse(row);
+      const over = `${NOT_DELETED} Its owner is not charged for running it or for its disk after ${await until(row, "storage_delete_at")}, when the funding that they approved ended.`;
+      expect((await seen(row)).error).toBe(over);
+      await later(15);
+      expect((await seen(row)).error).toBe(
+        `${over.replace(/after .* UTC/, `after ${await until(row, "storage_delete_at")}`)}${ASK}.`,
+      );
+    });
+
+    it("its stop is refused too: that its run is charged, and until when", async () => {
+      const vm = await personalVm("gcp");
+      await runs(vm);
+      stopFails = "no answer";
+      await expect(work(vm.row, "delete", realNow())).rejects.toThrow(
+        "no answer",
+      );
+      jest.useRealTimers();
+      expect((await seen(vm.row)).error).toBe(
+        `${NOT_DELETED} Its owner is charged for it as running until it stops, at most until ${await until(vm.row, "authorized_until")}, and from then on only for its disk until it is gone, at most until ${await until(vm.row, "storage_delete_at")}, and never more than the limit that they approved.`,
+      );
+    });
+
+    it("it never ran on that money: nothing about charges or a refund", async () => {
+      const { row, later } = await personalVm("nebius");
+      await refuse(row);
+      await later(15);
+      expect((await seen(row)).error).toBe(`${NOT_DELETED}${ASK}.`);
+      expect(await spent(row)).toBe(0);
+    });
+
+    it("the alert for a stop that isn't confirmed says that its owner funds it", async () => {
+      const vm = await personalVm("gcp");
+      await runs(vm);
+      await getPool().query(
+        `UPDATE compute_vms SET desired_state='stopped', state='stopping' WHERE id=$1`,
+        [vm.row.id],
+      );
+      inspected = "error";
+      stopFails = "no answer";
+      for (const at of [0, HOUR]) {
+        await work(vm.row, "reconcile", realNow() + at).catch(() => {});
+        await alertUnconfirmedComputeStops();
+      }
+      const [{ body }] = (await getComputeVmById(vm.row.id))!.metadata
+        .pending_alerts;
+      expect(body).toContain("It is funded by its owner");
+      expect(body).not.toContain("course-funded");
+    });
+  });
 
   it("deleted while its stop is owed, and settled by the funding recovery first: charged until the stop", async () => {
     const { vm } = await courseVm("nebius");

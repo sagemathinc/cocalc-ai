@@ -8,12 +8,59 @@
 // VM's metadata, or in vm.error, and in the log).
 
 import { vmHasBootStorage } from "./boot-storage";
-import { deleteWaitsForStop, unconfirmedDelete, vmDeletedAt } from "./contract";
-import { hasCourseVmFunding } from "./funding/vm-funding";
+import {
+  deleteWaitsForStop,
+  owedStop,
+  unconfirmedDelete,
+  vmDeletedAt,
+} from "./contract";
+import { hasCourseVmFunding, hasPersonalVmFunding } from "./funding/vm-funding";
 import type { ComputeVmRow } from "./types";
 
+// when the VM's current generation first ran
+type RanAt = Date | null | undefined;
+
+interface Charge {
+  text: string;
+  // something was charged since the provider first refused to delete the VM
+  refund: boolean;
+}
+
+const utc = (at: Date) =>
+  `${at.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+/** A VM that was course-funded, and that its owner continued on their own money: the
+ * same meter as for a course, but the owner pays, within the limit that they approved
+ * (vm-settlement.ts): the run until authorized_until, the disk (always priced) until
+ * storage_delete_at, and nothing if the VM never ran on that money. */
+function personalCharge(vm: ComputeVmRow, ranAt: RanAt): Charge | undefined {
+  const { binding } = vm.metadata.billing.course_funding;
+  if (!binding || !ranAt) return;
+  const end = new Date(binding.storage_delete_at);
+  if (Date.now() >= end.valueOf()) {
+    return {
+      text: `Its owner is not charged for running it or for its disk after ${utc(end)}, when the funding that they approved ended.`,
+      refund: Date.parse(unconfirmedDelete(vm)?.since ?? "") < end.valueOf(),
+    };
+  }
+  const run =
+    vm.stopped_at || owedStop(vm)
+      ? ""
+      : `for it as running until it stops, at most until ${utc(new Date(binding.authorized_until))}, and from then on only `;
+  return {
+    text: `Its owner is charged ${run}for its disk until it is gone, at most until ${utc(end)}, and never more than the limit that they approved.`,
+    refund: true,
+  };
+}
+
 /** To its owner's account, while the VM isn't deleted; undefined if nothing is. */
-function whatIsCharged(vm: ComputeVmRow): string | undefined {
+function whatIsCharged(vm: ComputeVmRow, ranAt: RanAt): Charge | undefined {
+  if (hasPersonalVmFunding(vm)) return personalCharge(vm, ranAt);
+  const text = ordinaryCharge(vm);
+  return text ? { text, refund: true } : undefined;
+}
+
+function ordinaryCharge(vm: ComputeVmRow): string | undefined {
   if (
     hasCourseVmFunding(vm) ||
     vm.funding_mode === "site-funded" ||
@@ -43,14 +90,17 @@ export function deleteNeedsSupport(vm: ComputeVmRow): boolean {
   );
 }
 
-const askSupport = (vm: ComputeVmRow, charge: string | undefined) =>
+const askSupport = (vm: ComputeVmRow, charge: Charge | undefined) =>
   deleteNeedsSupport(vm)
-    ? `If it is your VM, please make a support request, so that a person can look into it${charge ? " and refund it" : ""}.`
+    ? `If it is your VM, please make a support request, so that a person can look into it${charge?.refund ? " and refund it" : ""}.`
     : undefined;
 
 /** As long as the provider refuses to delete the VM, or doesn't confirm that it did.
  * Undefined if that isn't so. */
-export function deleteFailedText(vm: ComputeVmRow): string | undefined {
+export function deleteFailedText(
+  vm: ComputeVmRow,
+  ranAt: RanAt,
+): string | undefined {
   if (
     !unconfirmedDelete(vm) ||
     vm.desired_state !== "deleted" ||
@@ -58,10 +108,10 @@ export function deleteFailedText(vm: ComputeVmRow): string | undefined {
     deleteWaitsForStop(vm)
   )
     return;
-  const charge = whatIsCharged(vm);
+  const charge = whatIsCharged(vm, ranAt);
   return [
     "The cloud provider has not deleted this VM yet. CoCalc keeps trying.",
-    charge,
+    charge?.text,
     askSupport(vm, charge),
   ]
     .filter(Boolean)
@@ -69,12 +119,15 @@ export function deleteFailedText(vm: ComputeVmRow): string | undefined {
 }
 
 /** While an automatic delete waits for the VM's stop. */
-export function deleteWaitsText(vm: ComputeVmRow): string | undefined {
+export function deleteWaitsText(
+  vm: ComputeVmRow,
+  ranAt: RanAt,
+): string | undefined {
   if (!deleteWaitsForStop(vm)) return;
-  const charge = whatIsCharged(vm);
+  const charge = whatIsCharged(vm, ranAt);
   return [
     "This VM is to be deleted automatically, but the cloud provider has not confirmed that it stopped.",
-    charge,
+    charge?.text,
     "If its owner deletes it, that is not waited for much longer, and what it has not written to its home volume yet can be lost.",
     askSupport(vm, charge),
   ]

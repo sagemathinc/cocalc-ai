@@ -112,8 +112,8 @@ answers with an error for an hour.
 The VM is charged as running until the provider confirms the stop: the charge is
 not ended automatically without that. (If the provider's stop returned without an
 error, the charge ended then: the alert says how the VM is billed.) A
-course-funded VM is charged only until it was last seen running, but its
-reservation is held.
+course-funded VM, also one that its owner continued on their own money, is charged
+only until it was last seen running, but its reservation is held.
 
 Check the instance at the provider. If it runs, stop it there: the worker finds
 that, and ends the charge. If it stopped earlier, refund the time since, from the
@@ -142,7 +142,10 @@ If the provider refuses the delete, the worker keeps trying, and the charge goes
 There is no alert for admins yet. The VM's owner reads that on the VM page, with what
 is charged, and after about 15 minutes is asked to make a support request. For such a request, look why the
 provider refuses, delete the instance there, and refund what was charged since the
-delete was first refused. The notice doesn't have the provider's error. These VMs, with
+delete was first refused. (A course's VM that its owner continued on their own money is
+charged to them too, but only within the limit that they approved, and for nothing
+after the end of that funding, `storage_delete_at` in its binding. The notice gives
+that time.) The notice doesn't have the provider's error. These VMs, with
 that time and the last error, are:
 
 ```sql

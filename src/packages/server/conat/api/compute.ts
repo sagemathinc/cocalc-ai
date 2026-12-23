@@ -507,8 +507,9 @@ async function publicVmWithTiming(
   ].includes(providerObservation.state)
     ? providerObservation.state
     : undefined;
-  const deleteFailed = deleteFailedText(vm);
-  const deleteWaits = deleteWaitsText(vm);
+  const ranAt = currentInstanceTiming?.running_at;
+  const deleteFailed = deleteFailedText(vm, ranAt);
+  const deleteWaits = deleteWaitsText(vm, ranAt);
   return {
     ...result,
     ...(vm.desired_state === "stopped" && unconfirmedStop(vm)?.overdue
