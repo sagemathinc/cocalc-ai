@@ -418,7 +418,8 @@ async function seedAgrees({ switched_on }: Retention): Promise<boolean> {
 
 /** What an owner's deletion does, all in one transaction. `asked` is what the
  * course couldn't pay for, and `asked_at` when that was asked. If that is too long
- * ago once everything is locked, the next sweep asks again. */
+ * ago once everything is locked, or once everything is written (each write can wait
+ * too), nothing is deleted, and the next sweep asks again. */
 async function deleteIfDue(
   kind: Kind,
   id: string,
@@ -426,6 +427,16 @@ async function deleteIfDue(
   asked_at: number,
 ) {
   const client = await getPool().connect();
+  const rolledBackAsTooOld = async () => {
+    const age_ms = performance.now() - asked_at;
+    if (age_ms <= MAX_CREDIT_AGE_MS) return false;
+    await client.query("ROLLBACK");
+    logger.warn(
+      "course disk not deleted: its credit was asked for too long ago",
+      { kind, id, age_ms },
+    );
+    return true;
+  };
   try {
     await client.query("BEGIN");
     const retention = await readOpen(client, id, true);
@@ -441,19 +452,7 @@ async function deleteIfDue(
       await client.query("ROLLBACK");
       return;
     }
-    const age_ms = performance.now() - asked_at;
-    if (age_ms > MAX_CREDIT_AGE_MS) {
-      await client.query("ROLLBACK");
-      logger.warn(
-        "course disk not deleted: its credit was asked for too long ago",
-        {
-          kind,
-          id,
-          age_ms,
-        },
-      );
-      return;
-    }
+    if (await rolledBackAsTooOld()) return;
     await client.query(
       `UPDATE ${TABLES[kind]} SET desired_state='deleted',state='deleting',error=NULL,updated_at=NOW() WHERE id=$1`,
       [id],
@@ -484,6 +483,7 @@ async function deleteIfDue(
       "UPDATE compute_course_retentions SET state='deleted',ended_at=clock_timestamp(),reason='retention-expired' WHERE id=$1",
       [retention.id],
     );
+    if (await rolledBackAsTooOld()) return;
     await client.query("COMMIT");
     logger.info("deleting a course's disk that it can't pay for", {
       kind,

@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import getPool from "@cocalc/database/pool";
+import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { before, after } from "@cocalc/server/test";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { getCourseRetentionSettings } from "../config";
@@ -1164,22 +1164,29 @@ postgresIt("can't be turned off while it deletes", async () => {
   await deleted(f);
 });
 
-postgresIt(
-  "asks for the course's credit again if it waited for a lock since",
-  async () => {
+describe("asks for the course's credit again if it waited for a lock since", () => {
+  // The course can pay again while the deletion waits.
+  async function paidWhileItWaits(
+    lock: (client: PoolClient, id: string) => Promise<unknown>,
+    waitsFor: string,
+  ) {
     const f = await ended();
     await sweep();
     await days(f, 29.5, 0.5);
     await pass(f, 2 * DAY);
+    const before_ = await f.read();
     const other = await getPool().connect();
     let swept: Promise<void> | undefined;
     try {
       await other.query("BEGIN");
-      await other.query("SELECT 1 FROM compute_vms WHERE id=$1 FOR UPDATE", [
-        f.id,
-      ]);
+      await lock(other, f.id);
       swept = sweep();
-      await new Promise((resolve) => setTimeout(resolve, 5500));
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      const { rows } = await other.query(
+        "SELECT query FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",
+      );
+      expect(rows).toEqual([{ query: expect.stringContaining(waitsFor) }]);
+      await new Promise((resolve) => setTimeout(resolve, 3000));
       // (all in this connection: the tests' pool has no other one)
       for (const table of ["compute_funding_pools", "compute_funding_grants"])
         await other.query(
@@ -1192,12 +1199,31 @@ postgresIt(
     }
     await swept;
     await kept(f);
+    expect(await f.read()).toEqual(before_);
     expect((await last(f)).state).toBe("active");
     await sweep();
     await kept(f);
     expect(await last(f)).toMatchObject({ reason: "course-funded" });
-  },
-);
+  }
+
+  postgresIt("before it has locked everything", async () => {
+    await paidWhileItWaits(
+      async (client, id) =>
+        await client.query("SELECT 1 FROM compute_vms WHERE id=$1 FOR UPDATE", [
+          id,
+        ]),
+      "FROM compute_vms",
+    );
+  });
+
+  postgresIt("while it writes", async () => {
+    await paidWhileItWaits(
+      async (client) =>
+        await client.query("LOCK TABLE compute_resource_events IN SHARE MODE"),
+      "INSERT INTO compute_resource_events",
+    );
+  });
+});
 
 postgresIt(
   "doesn't let the VM of a volume start while it deletes the volume",
