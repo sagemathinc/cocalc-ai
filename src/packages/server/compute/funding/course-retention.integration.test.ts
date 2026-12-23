@@ -340,6 +340,23 @@ it.each(["vm", "volume"])(
   },
 );
 
+it("starts no clock while the course still pays for a growth of the volume", async () => {
+  const f = await ended("volume");
+  const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const growth = [
+    { binding: { storage_delete_at: at(86400_000) }, started_at: at(0) },
+  ];
+  await query(
+    "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,growth}',$2) WHERE id=$1",
+    [f.id, JSON.stringify(growth)],
+  );
+  await sweep();
+  expect(await rows(f)).toEqual([]);
+  await pass(f, 1.1 * DAY);
+  await sweep();
+  expect(await rows(f)).toHaveLength(1);
+});
+
 it("starts no clock while the course's credit covers the whole period", async () => {
   const f = await ended();
   await credit(f, PERIOD + 0.01);

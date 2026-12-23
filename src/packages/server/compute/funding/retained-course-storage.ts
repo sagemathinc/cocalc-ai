@@ -49,9 +49,9 @@ export interface RetainedCourseResource {
    * Undefined if its funding can't be read. */
   since?: Date;
   hourly: ReturnType<typeof toDecimal>;
-  /** Set if no hold pays for any of it (anymore): the funding that ended, or
-   * that never began. */
-  ended_epoch?: string;
+  /** the funding that ended, at least in part, or that never began; undefined if
+   * it can't be read */
+  funding_epoch?: string;
   /** how long it is kept (course-retention) */
   retention?: { id: string; state: string; delete_at: Date; reason?: string };
   /** what an admin has to look at */
@@ -142,7 +142,7 @@ function retained(
 ):
   | Pick<
       RetainedCourseResource,
-      "since" | "hourly" | "problems" | "ended_epoch"
+      "since" | "hourly" | "problems" | "funding_epoch"
     >
   | undefined {
   const funding = row.metadata.billing.course_funding;
@@ -195,7 +195,7 @@ function retained(
   return {
     since: new Date(since),
     hourly,
-    ended_epoch: now >= last ? (funding.funding_epoch ?? row.id) : undefined,
+    funding_epoch: funding.funding_epoch ?? row.id,
     problems: [...problems, ...(storage?.problems ?? [])],
   };
 }

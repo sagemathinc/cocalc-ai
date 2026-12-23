@@ -139,7 +139,8 @@ function endReason(
     return "other-funding";
   if ((funding.funding_epoch ?? resource.id) !== epoch) return "restarted";
   if (resource.in_use) return "in-use";
-  // (the binding of a lost reservation was found, and its hold is still open)
+  // A growth has its own hold, and a lost reservation can be found while its hold
+  // is still open.
   if (funding.binding && Date.now() < Math.max(...reserveEnds(funding)))
     return "course-funded";
 }
@@ -363,11 +364,11 @@ async function deleteIfDue(kind: Kind, id: string) {
 async function sweepResource(
   kind: Kind,
   id: string,
-  ended_epoch: string | undefined,
+  funding_epoch: string | undefined,
   days: number,
 ) {
   let retention = await readOpen(getPool(), id);
-  const epoch = retention?.funding_epoch ?? ended_epoch;
+  const epoch = retention?.funding_epoch ?? funding_epoch;
   if (!epoch) return;
   let resource = await readResource(getPool(), kind, id);
   let ended = endReason(resource, epoch);
@@ -415,7 +416,7 @@ async function sweepResource(
  * not in it. */
 export async function sweepCourseRetentions(): Promise<void> {
   const { days } = await getCourseRetentionSettings();
-  const found = new Map<string, { kind: Kind; ended_epoch?: string }>();
+  const found = new Map<string, { kind: Kind; funding_epoch?: string }>();
   const { rows } = await getPool().query(
     `SELECT resource_id,resource_kind FROM compute_course_retentions
      WHERE owning_bay_id=$1 AND state IN ('active','held')`,
@@ -423,15 +424,15 @@ export async function sweepCourseRetentions(): Promise<void> {
   );
   for (const { resource_id, resource_kind } of rows)
     found.set(resource_id, { kind: resource_kind });
-  for (const { kind, id, ended_epoch } of await listRetainedCourseStorage())
-    if (ended_epoch)
-      found.set(id, { kind: kind === "VM" ? "vm" : "volume", ended_epoch });
-  for (const [id, { kind, ended_epoch }] of found) {
+  for (const { kind, id, funding_epoch } of await listRetainedCourseStorage())
+    if (funding_epoch)
+      found.set(id, { kind: kind === "VM" ? "vm" : "volume", funding_epoch });
+  for (const [id, { kind, funding_epoch }] of found) {
     try {
       await withFundingResourceMeterLock(
         kind,
         id,
-        () => sweepResource(kind, id, ended_epoch, days),
+        () => sweepResource(kind, id, funding_epoch, days),
         { retryContention: true },
       );
     } catch (err) {
