@@ -44,13 +44,14 @@ def read(name, default=None):
 def write(name, value):
     with open(path(name), "w") as f: json.dump(value, f)
 def end(code, **result):
-    print(json.dumps(result)); sys.exit(code)
+    print(json.dumps({"key_file": "c" * 64, **result})); sys.exit(code)
 creds = dict(l.strip().split("=", 1) for l in open(os.environ["SBCLOUD_CREDS"]) if "=" in l)
 password = open(os.environ["SBCLOUD_PASSWORD_FILE"]).read()
 op, args = sys.argv[1], sys.argv[2:]
 with open(path("runs"), "a") as f:
     f.write(json.dumps({"op": op, "args": args, "token": creds["session_token"],
-                        "password": len(password), "cache": os.environ.get("XDG_CACHE_HOME")}) + "\n")
+                        "password": len(password), "cache": os.environ.get("XDG_CACHE_HOME"),
+                        "key_file": os.environ.get("SBCLOUD_KEY_FILE")}) + "\n")
 said = read("says", {}).get(op)
 if said:
     if said.get("sleep"): time.sleep(said["sleep"])
@@ -121,6 +122,8 @@ export interface Run {
   token: string;
   password: number;
   cache: string;
+  /** the hint which of the volume's key files the password opens */
+  key_file: string | null;
 }
 
 /** What R2 has of one volume, and what the stand-in says next. */
