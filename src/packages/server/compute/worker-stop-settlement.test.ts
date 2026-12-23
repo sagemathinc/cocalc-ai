@@ -4698,6 +4698,11 @@ describe("course-funded", () => {
       expect((await seen(vm.row)).error).toBe(
         `${NOT_DELETED} Its owner is charged for it as running until it stops, at most until ${await until(vm.row, "authorized_until")}, and from then on only for its disk until it is gone, at most until ${await until(vm.row, "storage_delete_at")}, and never more than the limit that they approved.`,
       );
+      // the approved time to run is over, and the stop still isn't confirmed
+      await vm.later(30);
+      expect((await seen(vm.row)).error).toBe(
+        `${NOT_DELETED} Its owner is charged nothing more for running it, and once it has stopped only for its disk until it is gone, at most until ${await until(vm.row, "storage_delete_at")}, and never more than the limit that they approved.${ASK} and refund it.`,
+      );
     });
 
     it("it never ran on that money: nothing about charges or a refund", async () => {
