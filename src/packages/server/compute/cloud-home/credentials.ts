@@ -78,7 +78,10 @@ export interface CloudHomeCredentialAudit {
   permission: TemporaryR2Permission;
   prefixes: string[];
   reason: CloudHomeCredentialReason;
+  /** when to have replaced it: it may be valid for a bit longer, see ended_by */
   expires_at?: string;
+  /** it has expired by then for certain */
+  ended_by?: string;
   error?: string;
 }
 
@@ -117,6 +120,7 @@ export const defaultDurableAudit: DurableAudit = async (record) => {
       permission: record.permission,
       credential_id: record.credential_id ?? null,
       expires_at: record.expires_at ?? null,
+      ended_by: record.ended_by ?? null,
     },
   });
 };
@@ -146,6 +150,12 @@ export function cloudCredentialId(session_token: string): string {
   return createHash("sha256").update(session_token).digest("hex").slice(0, 16);
 }
 
+/** The hub's, the database's and Cloudflare's clocks differ by less. */
+const CLOCK_MARGIN_MS = 5 * 60_000;
+
+/** Nobody gets a credential before its row is written. So one without a row, because
+ * its request failed, was never answered or its hub died, may exist at Cloudflare, but
+ * nobody has it: it was only ever in that answer, or in that hub's memory. */
 export async function mintCloudVolumeCredentials({
   r2,
   bucket,
@@ -215,7 +225,12 @@ export async function mintCloudVolumeCredentials({
     );
     throw err;
   }
+  // Its lifetime began somewhere between the request and the answer, and nothing
+  // limits the time between them.
   const expires_at = new Date(issued.getTime() + ttl_seconds * 1000);
+  const ended_by = new Date(
+    now().getTime() + ttl_seconds * 1000 + CLOCK_MARGIN_MS,
+  );
   const credential_id = cloudCredentialId(creds.session_token);
   const record: CloudHomeCredentialAudit = {
     event: "mint",
@@ -223,6 +238,7 @@ export async function mintCloudVolumeCredentials({
     credential_id,
     ...fields,
     expires_at: expires_at.toISOString(),
+    ended_by: ended_by.toISOString(),
   };
   log("cloud-home: R2 credential minted", record);
   try {

@@ -3,7 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { updateManagedVmSshConfig } from "./system";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { syncManagedVmSshConfig, updateManagedVmSshConfig } from "./system";
 
 const vmId = "12345678-aaaa-bbbb-cccc-0123456789ab";
 
@@ -28,6 +31,30 @@ describe("managed VM SSH config", () => {
     expect(result.content).toContain("  User user");
     expect(result.content).toContain("  BatchMode yes");
     expect(result.content).toContain("# <<< cocalc managed vm 12345678 <<<");
+  });
+
+  it("makes ssh to a stopped VM report the stop, not use its old address", () => {
+    const stopped = updateManagedVmSshConfig({
+      content: "",
+      vm_id: vmId,
+      vm_name: "build",
+      hostname: "vm-0123.example.com",
+      enabled: true,
+      stopped: true,
+    });
+    expect(stopped.content).toContain(
+      "  ProxyCommand sh -c 'echo \"cocalc: this VM is not running (stopped, or still starting); start it in CoCalc and wait until it is running, then try again.\" >&2; exit 255'",
+    );
+    // started again: no ProxyCommand
+    const started = updateManagedVmSshConfig({
+      content: stopped.content,
+      vm_id: vmId,
+      vm_name: "build",
+      hostname: "vm-0123.example.com",
+      enabled: true,
+    });
+    expect(started.content).not.toContain("ProxyCommand");
+    expect(started.content).toContain("  HostName vm-0123.example.com");
   });
 
   it("updates one managed block idempotently and preserves other blocks", () => {
@@ -111,5 +138,52 @@ Host vm-build-12345678
         enabled: true,
       }),
     ).toThrow("SSH config already defines Host 'build'");
+  });
+});
+
+describe("writing a managed VM's entry", () => {
+  // (the project runs in its home directory)
+  const cwd = process.cwd();
+  let home: string;
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "vm-ssh-config-"));
+    process.chdir(home);
+  });
+  afterEach(async () => {
+    process.chdir(cwd);
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it("answers whether the entry says that the VM is stopped", async () => {
+    const sync = async (opts: { enabled: boolean; stopped?: boolean }) =>
+      await syncManagedVmSshConfig({
+        vm_id: vmId,
+        vm_name: "build",
+        hostname: "vm.example.com",
+        ...opts,
+      });
+    const config = async () =>
+      await readFile(join(home, ".ssh", "config"), "utf8");
+    const alias = "build";
+    expect(await sync({ enabled: true })).toEqual({
+      alias,
+      changed: true,
+      stopped: false,
+    });
+    for (const changed of [true, false]) {
+      expect(await sync({ enabled: true, stopped: true })).toEqual({
+        alias,
+        changed,
+        stopped: true,
+      });
+      expect(await config()).toContain("this VM is not running");
+    }
+    // removed: there is no entry to say so
+    expect(await sync({ enabled: false, stopped: true })).toEqual({
+      alias,
+      changed: true,
+      stopped: false,
+    });
+    expect(await config()).not.toContain("build");
   });
 });

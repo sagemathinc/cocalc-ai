@@ -150,17 +150,23 @@ export async function updateComputeVmProjectAccessState(opts: {
   /** Count a failed project sync (metadata.sync_failures, for backoff);
    * any other update resets the count. */
   sync_failed?: boolean;
+  /** What the project's SSH config now says about the VM: "running",
+   * "stopped", "none" (no entry), or "unknown" after a failed write. */
+  ssh_config?: "running" | "stopped" | "none" | "unknown";
 }): Promise<ComputeVmProjectAccessRow | undefined> {
   const { rows } = await pool().query<ComputeVmProjectAccessRow>(
     `UPDATE compute_vm_project_access
         SET state=$3, error=$4, updated_at=NOW(),
-            metadata=CASE
+            metadata=(CASE
               WHEN $5::boolean THEN jsonb_set(
                 COALESCE(metadata, '{}'::jsonb),
                 '{sync_failures}',
                 to_jsonb(COALESCE((metadata->>'sync_failures')::int, 0) + 1)
               )
               ELSE COALESCE(metadata, '{}'::jsonb) - 'sync_failures'
+            END) || CASE
+              WHEN $6::text IS NULL THEN '{}'::jsonb
+              ELSE jsonb_build_object('ssh_config', $6::text)
             END
       WHERE vm_id=$1 AND project_id=$2
       RETURNING *`,
@@ -170,6 +176,7 @@ export async function updateComputeVmProjectAccessState(opts: {
       opts.state,
       opts.error ?? null,
       opts.sync_failed === true,
+      opts.ssh_config ?? null,
     ],
   );
   return rows[0];

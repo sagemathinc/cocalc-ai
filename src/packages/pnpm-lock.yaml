@@ -2275,6 +2275,9 @@ importers:
       safe-json-stringify:
         specifier: ^1.2.0
         version: 1.2.0
+      saxes:
+        specifier: 6.0.0
+        version: 6.0.0
       stripe:
         specifier: ^22.1.1
         version: 22.1.1(@types/node@22.20.1)

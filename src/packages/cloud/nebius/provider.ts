@@ -5,6 +5,7 @@ import type {
   HostSpec,
   RemoteInstance,
 } from "../types";
+import { hasNotFoundCode } from "../provider-errors";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_OFFERED,
@@ -1595,19 +1596,20 @@ export class NebiusProvider implements CloudProvider {
   async stopHost(runtime: HostRuntime, creds: NebiusProviderCreds) {
     if (hasProvisionalInstanceId(runtime)) return;
     await using client = new NebiusClient(creds);
+    let op;
     try {
-      const op = await client.instances.stop(
+      op = await client.instances.stop(
         StopInstanceRequest.create({ id: runtime.instance_id }),
       );
-      await op.wait();
     } catch (err) {
-      if (!isNotFoundError(err)) {
-        throw err;
-      }
+      if (!hasNotFoundCode(err)) throw err;
       logger.info("nebius: stop ignored; instance missing", {
         instance_id: runtime.instance_id,
       });
+      return;
     }
+    // (what isn't found while waiting can be the operation)
+    await op.wait();
   }
 
   async setPricingModel(
@@ -1918,10 +1920,7 @@ export class NebiusProvider implements CloudProvider {
         GetInstanceRequest.create({ id: runtime.instance_id }),
       );
     } catch (err) {
-      const code = (err as any)?.code;
-      if (
-        opts?.strict ? code === 5 || code === "NOT_FOUND" : isNotFoundError(err)
-      ) {
+      if (opts?.strict ? hasNotFoundCode(err) : isNotFoundError(err)) {
         logger.info("nebius: instance not found", {
           instance_id: runtime.instance_id,
         });
@@ -1975,7 +1974,7 @@ export class NebiusProvider implements CloudProvider {
     runtime: HostRuntime,
     creds: NebiusProviderCreds,
   ): Promise<"starting" | "running" | "stopped" | "error"> {
-    const instance = await this.getInstance(runtime, creds);
+    const instance = await this.getInstance(runtime, creds, { strict: true });
     if (!instance) {
       return "stopped";
     }

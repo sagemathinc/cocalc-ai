@@ -182,7 +182,7 @@ class TestReportsTest(unittest.TestCase):
                     patch.object(workspaces, 'is_github_ci', return_value=False), \
                     patch.object(workspaces, 'write_github_summary'), \
                     patch.dict(os.environ, {'COCALC_TEST_REPORT_DIR': str(reports)}), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    contextlib.redirect_stdout(io.StringIO()) as log:
                 cwd = os.getcwd()
                 try:
                     os.chdir(root)
@@ -190,6 +190,12 @@ class TestReportsTest(unittest.TestCase):
                 finally:
                     os.chdir(cwd)
             self.assertEqual(len(commands), 2)
+            self.assertNotIn('--forceExit', commands[0])
+            self.assertEqual('--forceExit' in commands[1], write_report)
+            self.assertIn(
+                'PASSED ONLY AFTER A RETRY: packages/example: ' +
+                (str(package / 'example.test.ts')
+                 if write_report else 'all of its tests'), log.getvalue())
             if shard:
                 self.assertIn('--shard=' + shard, commands[0])
             if write_report:

@@ -6,6 +6,8 @@ import {
   buildHostReportMetadata,
 } from "./host-report-payload";
 import { getProjectContentDomain } from "./content-origin";
+import { noteAbandonedRestart } from "./runtime-lifecycle";
+import { answerStopRequest } from "./stop-request";
 import { randomUUID } from "crypto";
 import { readFileSync } from "node:fs";
 import { promises as fsPromises } from "node:fs";
@@ -1674,18 +1676,29 @@ export async function startMasterRegistration({
       project_id,
       runtime_lifecycle_revision,
       resume_agent_turns,
+      caller_timeout_ms,
     }) {
-      await awaitRuntimeReadyForControl("stopProject");
-      if (!hubApi.projects?.stop) {
-        throw Error("stop not available");
-      }
-      const status = await hubApi.projects.stop({
-        account_id,
+      const status = await answerStopRequest({
         project_id,
-        runtime_lifecycle_revision,
-        require_runtime_lifecycle_revision: true,
-        resume_agent_turns: resume_agent_turns === true,
-      } as any);
+        caller_timeout_ms,
+        part_of_restart: resume_agent_turns === true,
+        abandon: () =>
+          noteAbandonedRestart(project_id, runtime_lifecycle_revision),
+        ready: async () => await awaitRuntimeReadyForControl("stopProject"),
+        stop: async ({ max_wait_ms }) => {
+          if (!hubApi.projects?.stop) {
+            throw Error("stop not available");
+          }
+          return await hubApi.projects.stop({
+            account_id,
+            project_id,
+            runtime_lifecycle_revision,
+            require_runtime_lifecycle_revision: true,
+            resume_agent_turns: resume_agent_turns === true,
+            max_wait_ms,
+          } as any);
+        },
+      });
       return { project_id, state: (status as any)?.state };
     },
     async getProjectStatus({ project_id }) {

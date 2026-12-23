@@ -24,6 +24,8 @@ export interface R2ObjectStoreAuth {
   secretKey: string;
   bucket: string;
   region?: string;
+  /** of a temporary credential */
+  sessionToken?: string;
 }
 
 export type R2RequestMethod = "GET" | "HEAD" | "PUT" | "POST" | "DELETE";
@@ -198,6 +200,7 @@ export function signR2Request({
     "x-amz-content-sha256": payloadSha256,
     "x-amz-date": amzDate,
   };
+  if (auth.sessionToken) headers["x-amz-security-token"] = auth.sessionToken;
   for (const [name, value] of Object.entries(extraHeaders)) {
     if (value == null) continue;
     headers[name.toLowerCase()] = `${value}`;

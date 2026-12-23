@@ -4,9 +4,9 @@
  */
 
 import getLogger from "@cocalc/backend/logger";
-import { conat } from "@cocalc/backend/conat";
 import type { LroEvent } from "@cocalc/conat/hub/api/lro";
 import { get as getLroStream } from "@cocalc/conat/lro/client";
+import { getLroClient } from "@cocalc/server/lro/route";
 import { publishLroSummary } from "@cocalc/server/lro/stream";
 import type { DStream } from "@cocalc/conat/sync/dstream";
 import { updateLro } from "@cocalc/server/lro/lro-db";
@@ -47,15 +47,27 @@ export async function mirrorStartLroProgress({
   }
 
   let stream: DStream<LroEvent> | undefined;
-  const opening = getLroStream({
-    op_id,
-    scope_type: "project",
-    scope_id: project_id,
-    client: conat(),
-    // Progress mirroring is optional. An unavailable project-local persist
-    // route must not leave an abandoned infinite bootstrap retry in the hub.
-    bootstrapRetry: false,
-  });
+  let abandoned = false;
+  const open = async (): Promise<DStream<LroEvent>> => {
+    const client = await getLroClient({
+      scope_type: "project",
+      scope_id: project_id,
+    });
+    if (abandoned) {
+      throw new Error("timeout looking up the project route");
+    }
+    return await getLroStream({
+      op_id,
+      scope_type: "project",
+      scope_id: project_id,
+      client,
+      // Progress mirroring is optional. An unavailable project-local persist
+      // route must not leave an abandoned infinite bootstrap retry in the hub.
+      bootstrapRetry: false,
+    });
+  };
+  // The timeout covers looking up the route as well as opening the stream.
+  const opening = open();
   try {
     stream = await withTimeout(
       opening,
@@ -65,6 +77,7 @@ export async function mirrorStartLroProgress({
   } catch (err) {
     // Promise.race does not cancel the losing operation. Close a stream that
     // finishes opening after our timeout so it cannot outlive this mirror.
+    abandoned = true;
     void opening.then((lateStream) => lateStream.close()).catch(() => {});
     log.warn("unable to open project-start lro stream", {
       project_id,
