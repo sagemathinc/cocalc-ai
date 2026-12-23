@@ -74,6 +74,8 @@ export interface CloudVolume extends HubHeadVolume {
   /** the last save the hub confirmed */
   head_snapshot: string | null;
   head_generation: number | null;
+  /** when the first one was confirmed */
+  first_saved_at: Date | null;
   /** the server that may save it now */
   restored_instance: string | null;
   last_restored_instance: string | null;
@@ -99,7 +101,8 @@ export interface CloudVolume extends HubHeadVolume {
 }
 
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
-  region, key_file, state, head_snapshot, head_generation, restored_instance,
+  region, key_file, state, head_snapshot, head_generation, first_saved_at,
+  restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, restore_failed_instance,
   restore_failed_at, restore_failures, last_push_at, last_push_bytes,
@@ -223,6 +226,10 @@ type Updates = Partial<
     string | number | null | typeof NOW
   >
 >;
+
+/** Kept as it is, once it is known. */
+const firstSavedAt = (volume: CloudVolume): Updates =>
+  volume.first_saved_at == null ? { first_saved_at: NOW } : {};
 
 interface VmNow {
   /** the VM exists and `instance` is its current server */
@@ -654,7 +661,8 @@ async function recordServerStart(
   const { volume, vm, applied } = await updateCloudVolumeIf(
     { id, instance },
     (v, now) => check(v, now).kind === "recorded",
-    () => ({
+    (v) => ({
+      ...(r2.kind === "head" ? firstSavedAt(v) : {}),
       restored_instance: instance,
       last_restored_instance: instance,
       released_instance: null,
@@ -812,6 +820,7 @@ export async function confirmCloudVolumeSave(
       v.head_generation === push.head_generation &&
       v.head_snapshot === push.head_snapshot,
     (v) => ({
+      ...firstSavedAt(v),
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,

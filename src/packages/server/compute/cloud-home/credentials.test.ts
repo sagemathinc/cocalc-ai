@@ -390,3 +390,23 @@ describe("cloud /home configuration", () => {
     ).toThrow("its own R2 access key");
   });
 });
+
+test("a credential to measure a volume can't be one that writes", async () => {
+  const fetch_impl = okFetch();
+  const opts = {
+    ...base,
+    role: "home" as const,
+    reason: "measure" as const,
+    fetch_impl: fetch_impl as any,
+  };
+  await expect(
+    mintCloudVolumeCredentials({ ...opts, permission: "object-read-write" }),
+  ).rejects.toThrow("must be read-only");
+  expect(fetch_impl).not.toHaveBeenCalled();
+  expect((await mintCloudVolumeCredentials(opts)).permission).toBe(
+    "object-read-only",
+  );
+  expect(JSON.parse(fetch_impl.mock.calls[0][1].body).permission).toBe(
+    "object-read-only",
+  );
+});
