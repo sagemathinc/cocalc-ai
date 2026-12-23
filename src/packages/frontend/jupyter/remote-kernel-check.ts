@@ -4,16 +4,21 @@
  */
 
 // Whether code may be sent to a remote (reflect) kernel whose host is a managed
-// VM: the lookup of the VM, and the decision, kernelVmReady. The notebook
-// (remote-kernel-vm.tsx) keeps looking and holds runs until the VM is ready.
+// VM. The notebook (remote-kernel-vm.tsx) keeps looking and holds runs until the
+// VM is ready; what has no notebook (run buttons in Markdown and chat, running a
+// whole notebook to grade it) looks once, right before it sends the code. Both
+// go by the same look at the VM and the same decision, kernelVmReady.
 
 import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
+import { withTimeout } from "@cocalc/util/async-utils";
 import {
+  checkVmSsh,
   kernelVmAlias,
   kernelVmProblem,
   listKernelVmAliases,
   listKernelVms,
   listRemoteKernelTargets,
+  vmHostKeyChangedMessage,
 } from "./remote-kernel-service";
 
 // how old a successful lookup of the VM may be for code to be sent on the
@@ -123,4 +128,81 @@ export function kernelVmReady(
     remoteKernelVmState(look.vm) === "running" &&
     answered === vmStart(look.vm)
   );
+}
+
+const NOT_RUN = "so the code did not run. Run it again.";
+
+/**
+ * Why code must not be sent to this kernel now, if so: for code that is run
+ * without a notebook. Send the code right after this, with nothing awaited in
+ * between.
+ *
+ * Asks nothing for a kernel that isn't remote. A remote one on a host that isn't
+ * a managed VM may run; if that can't be told, the code isn't run.
+ */
+export async function whyNotRunOnKernel(
+  project_id: string,
+  kernel: string | null | undefined,
+): Promise<string | undefined> {
+  if (!kernel?.startsWith("reflect-")) return;
+  const lookNow = async (side?: ProjectSide) =>
+    await withTimeout(
+      lookAtKernelVm(project_id, kernel, side),
+      LOOKUP_VALID_MS,
+    );
+  const notLookedUp = (err: unknown) =>
+    `The VM of this kernel could not be looked up, ${NOT_RUN} (${err instanceof Error ? err.message : err})`;
+  const side = {
+    targets: listRemoteKernelTargets(project_id),
+    aliases: listKernelVmAliases(project_id),
+  };
+  let look: KernelVmLook;
+  try {
+    look = await lookNow(side);
+  } catch (err) {
+    return (await isOnOtherHost(kernel, side)) ? undefined : notLookedUp(err);
+  }
+  const { vm, problem } = look;
+  if (problem) return `${problem} So the code did not run.`;
+  if (!vm) return;
+  const state = remoteKernelVmState(vm);
+  if (state !== "running") {
+    return `${vm.name}, the VM of this kernel, is not running (${state}), so the code did not run. Run it again once the VM is up.`;
+  }
+  const ssh = await checkVmSsh(project_id, kernelVmAlias(vm));
+  if (ssh === "host-key-changed") {
+    return `${vmHostKeyChangedMessage(vm)} The code did not run.`;
+  }
+  if (ssh !== "ok") {
+    return `${vm.name}, the VM of this kernel, did not answer SSH from this project, ${NOT_RUN}`;
+  }
+  // The answer is this VM's only if the name still means this VM, and this
+  // start of it.
+  try {
+    look = await lookNow();
+  } catch (err) {
+    return notLookedUp(err);
+  }
+  if (!kernelVmReady(look, vmStart(vm))) {
+    return `It could not be confirmed that the VM of this kernel is ready, ${NOT_RUN}`;
+  }
+}
+
+/** Whether the project alone says that a kernel isn't on a managed VM, e.g. when
+ * the VMs can't be listed: its SSH config has no such host. */
+async function isOnOtherHost(
+  kernel: string,
+  { targets, aliases }: Required<ProjectSide>,
+): Promise<boolean> {
+  const answer = async () => {
+    const known = await aliases;
+    if (known.size === 0) return true;
+    const host = remoteKernelHost(kernel, await targets);
+    return host != null && !known.has(host.toLowerCase());
+  };
+  try {
+    return await withTimeout(answer(), 1_000); // (they had their time)
+  } catch {
+    return false;
+  }
 }
