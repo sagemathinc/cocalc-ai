@@ -678,7 +678,7 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
       "stop_unconfirmed",
       {
         subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
-        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was asked to stop at ${noted.since}, and the provider has not confirmed it. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : "It is still charged as before the stop, and that is not ended automatically"}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was asked to stop at ${noted.since}, and the provider has not confirmed it. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
       },
       `asked to stop at ${noted.since}`,
     ),

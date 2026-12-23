@@ -2007,6 +2007,7 @@ describe("a stop that the provider does not confirm", () => {
           ? "last error: Error: the provider can't be asked"
           : `last answer: ${inspected} (`,
       );
+      expect(alerts[0].body).toContain('It is billed as "running"');
       for (const hours of [2, 3, 30]) await look(vm, stoppedAt + hours * HOUR);
       expect(await alertsQueued(vm)).toEqual(alerts);
       expect(await ledger(vm)).toEqual(open);
@@ -2019,6 +2020,26 @@ describe("a stop that the provider does not confirm", () => {
       expect(await alertsQueued(vm)).toEqual(alerts);
     },
   );
+
+  // (its stop returned, so its run is settled; its instance still costs the site)
+  it("a VM already marked stopped whose instance turns out not to have completed the stop: alerted too", async () => {
+    const vm = await runningVm("gcp");
+    await work(vm, "stop", stoppedAt);
+    await expectSettled(vm, stoppedAt);
+    answer("an incomplete stop");
+    for (const at of [MINUTE, HOUR, HOUR + MINUTE, 3 * HOUR]) {
+      await look(vm, stoppedAt + at);
+      // (a repeated stop that fails leaves it "stopping")
+      await getPool().query(
+        "UPDATE compute_vms SET state='stopped' WHERE id=$1",
+        [vm.id],
+      );
+    }
+    const alerts = await alertsQueued(vm);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].body).toContain('It is billed as "stopped"');
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
+  });
 
   it("confirmed before the hour: no alert, also if its billing then fails for longer", async () => {
     const vm = await runningVm("gcp");
