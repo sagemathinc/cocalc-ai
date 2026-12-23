@@ -369,9 +369,10 @@ describe("durable scheduled stops", () => {
       actor_kind: "human",
       idempotency_key: randomUUID(),
     });
-    // An already-ready provider makes reconciliation a no-op, as in normal use.
+    // An already-ready (and billed) provider makes reconciliation a no-op,
+    // as in normal use.
     await getPool().query(
-      "UPDATE compute_vms SET state='ready', ready_at=NOW(), public_ip='192.0.2.1', dns_state='ready', metadata=$2 WHERE id=$1",
+      "UPDATE compute_vms SET state='ready', ready_at=NOW(), public_ip='192.0.2.1', dns_state='ready', billing_state='running', metadata=$2 WHERE id=$1",
       [due.id, { runtime: { public_ip: "192.0.2.1" } }],
     );
     const work = (

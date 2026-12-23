@@ -80,6 +80,8 @@ export interface AcpJobRow {
   recovery_parent_op_id?: string | null;
   recovery_reason?: string | null;
   recovery_count?: number | null;
+  /** How often recovery put this running job back in the queue. */
+  requeue_count?: number | null;
   recovery_code?: string | null;
   recovery_detail?: string | null;
   /** How the turn ended (conat/ai/acp/turn-outcome.ts), as JSON. */
@@ -212,6 +214,7 @@ function init(): void {
       recovery_parent_op_id TEXT,
       recovery_reason TEXT,
       recovery_count INTEGER,
+      requeue_count INTEGER,
       recovery_code TEXT,
       recovery_detail TEXT,
       outcome_json TEXT,
@@ -252,6 +255,9 @@ function init(): void {
   }
   if (!hasColumn("recovery_count")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN recovery_count INTEGER`);
+  }
+  if (!hasColumn("requeue_count")) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN requeue_count INTEGER`);
   }
   if (!hasColumn("available_at")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN available_at INTEGER`);
@@ -1480,11 +1486,15 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
        WHERE state = 'error'
          AND recovery_code IS NOT NULL
          AND substr(recovery_code, 1, ${ACP_FENCE_INTENT_PREFIX.length}) != ?
+         AND recovery_code != ?
        ORDER BY finished_at ASC, created_at ASC
        LIMIT ?`,
     )
     .all(
       ACP_FENCE_INTENT_PREFIX,
+      // A job ended at the requeue cap carries a final marker, not an
+      // intent: recovery must neither act on it nor clear it.
+      ACP_REQUEUE_CAP_RECOVERY_CODE,
       Math.max(1, Math.floor(limit)),
     ) as AcpJobRow[];
 }
@@ -1850,53 +1860,131 @@ export function clearAcpJobRecoveryIntent(op_id: string): void {
     .run(Date.now(), op_id);
 }
 
+// How often orphan recovery may put one running job back in the queue. A job
+// whose turn keeps getting its worker killed (for example a chat whose
+// SyncDB never opens) would otherwise be requeued, claimed and lost forever,
+// taking a worker down each time.
+export const ACP_ORPHAN_REQUEUE_MAX = (() => {
+  const raw = `${process.env.COCALC_ACP_ORPHAN_REQUEUE_MAX ?? ""}`.trim();
+  const value = raw === "" ? NaN : Number(raw);
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 3;
+})();
+
+export type RequeueRunningAcpJobResult =
+  | "requeued"
+  | "terminalized"
+  | "unchanged";
+
+// The recovery code of a job that orphan recovery ended at the requeue cap.
+// It never ran to an end of its own, so its message may be shown as not sent
+// and offered for a resend. A resend clears it, with the requeue count.
+export const ACP_REQUEUE_CAP_RECOVERY_CODE = "requeue_cap";
+
+export function endedAtRequeueCap(
+  row: Pick<AcpJobRow, "state" | "recovery_code"> | null | undefined,
+): boolean {
+  return (
+    row?.state === "error" &&
+    row.recovery_code === ACP_REQUEUE_CAP_RECOVERY_CODE
+  );
+}
+
+// Puts a running job back in the queue, at most maxRequeues times. After
+// that the job ends in state "error" with a message that says why.
+//
+// Both updates apply only to the exact claim the caller observed: the same
+// worker (NULL-safe: a NULL owner matches only NULL), the same requeue count
+// and the same start time. A recovery pass that read the row earlier must not
+// requeue or end a newer claim of the same job, by another worker or by the
+// same one.
 export function requeueRunningAcpJob({
   op_id,
   error,
-  worker_id,
+  observed,
+  maxRequeues = ACP_ORPHAN_REQUEUE_MAX,
 }: {
   op_id: string;
   error?: string;
-  worker_id?: string;
-}): void {
+  observed: Pick<AcpJobRow, "worker_id" | "requeue_count" | "started_at">;
+  maxRequeues?: number;
+}): RequeueRunningAcpJobResult {
   ensureInit();
   const db = getAcpDatabase();
   const now = Date.now();
-  if (`${worker_id ?? ""}`.trim()) {
-    db.prepare(
-      `UPDATE ${TABLE}
-        SET state = 'queued',
-            available_at = NULL,
-            error = COALESCE(?, error),
-            updated_at = ?,
-            started_at = NULL,
-            finished_at = NULL,
-            worker_id = NULL,
-            worker_bundle_version = NULL
-        WHERE op_id = ?
+  const observedWorker = `${observed.worker_id ?? ""}`.trim() || null;
+  const observedCount = Math.max(0, Number(observed.requeue_count ?? 0) || 0);
+  const observedStartedAt = observed.started_at ?? null;
+  const claim = `op_id = ?
           AND state = 'running'
-          AND (
-            worker_id IS NULL
-            OR worker_id = ?
-          )`,
-    ).run(error ?? null, now, op_id, worker_id);
+          AND worker_id IS ?
+          AND COALESCE(requeue_count, 0) = ?
+          AND started_at IS ?`;
+  const claimParams = [op_id, observedWorker, observedCount, observedStartedAt];
+  if (observedCount < maxRequeues) {
+    const requeued = db
+      .prepare(
+        `UPDATE ${TABLE}
+          SET state = 'queued',
+              available_at = NULL,
+              error = COALESCE(?, error),
+              requeue_count = COALESCE(requeue_count, 0) + 1,
+              updated_at = ?,
+              started_at = NULL,
+              finished_at = NULL,
+              worker_id = NULL,
+              worker_bundle_version = NULL
+          WHERE ${claim}`,
+      )
+      .run(error ?? null, now, ...claimParams);
+    if (requeued.changes === 0) return "unchanged";
     mirrorAcpJobSession(getAcpJobByOpId(op_id));
-    return;
+    return "requeued";
   }
-  db.prepare(
-    `UPDATE ${TABLE}
-      SET state = 'queued',
-          available_at = NULL,
-          error = COALESCE(?, error),
-          updated_at = ?,
-          started_at = NULL,
-          finished_at = NULL,
-          worker_id = NULL,
-          worker_bundle_version = NULL
-      WHERE op_id = ?
-        AND state = 'running'`,
-  ).run(error ?? null, now, op_id);
+  const reason = `${error ?? ""}`.trim() || "the ACP worker stopped";
+  const ended = db
+    .prepare(
+      `UPDATE ${TABLE}
+        SET state = 'error',
+            error = ?,
+            recovery_code = ?,
+            recovery_detail = NULL,
+            updated_at = ?,
+            finished_at = ?
+        WHERE ${claim}
+          -- An intent another part owns (a fence) is left to it.
+          AND recovery_code IS NULL`,
+    )
+    .run(
+      `${reason}; this turn was already restarted ${observedCount} time${observedCount === 1 ? "" : "s"} after losing its worker and is not restarted again`,
+      ACP_REQUEUE_CAP_RECOVERY_CODE,
+      now,
+      now,
+      ...claimParams,
+    );
+  if (ended.changes === 0) {
+    const current = getAcpJobByOpId(op_id);
+    if (
+      current?.state === "running" &&
+      current.recovery_code != null &&
+      (current.worker_id ?? null) === observedWorker &&
+      Number(current.requeue_count ?? 0) === observedCount &&
+      (current.started_at ?? null) === observedStartedAt
+    ) {
+      // The claim matched, but the job carries an intent another part
+      // owns (a fence): it is left to that part, and stays running here.
+      logger.warn(
+        "orphaned ACP job reached its requeue cap but carries a recovery intent; not ending it",
+        {
+          op_id,
+          recovery_code: current.recovery_code,
+          requeue_count: observedCount,
+        },
+      );
+    }
+    return "unchanged";
+  }
   mirrorAcpJobSession(getAcpJobByOpId(op_id));
+  return "terminalized";
 }
 
 export function clearQueuedAcpJobWorkerAffinity({
@@ -2252,6 +2340,7 @@ export function resendCanceledAcpJob({
   thread_id,
   modelRecovery,
   fundingRecovery,
+  onlyCanceledOpId,
 }: {
   project_id: string;
   path: string;
@@ -2271,6 +2360,12 @@ export function resendCanceledAcpJob({
     payment_source: CodexPaymentSourcePreference;
     credential_id?: string;
   };
+  /**
+   * Restore only this job, and only while it is still canceled: a control
+   * that took it out of the queue puts it back, but never requeues a job
+   * that has meanwhile run and ended (an error, the requeue cap).
+   */
+  onlyCanceledOpId?: string;
 }): AcpJobRow | undefined {
   if (modelRecovery && fundingRecovery) return undefined;
   ensureInit();
@@ -2344,7 +2439,8 @@ export function resendCanceledAcpJob({
           worker_id = NULL,
           worker_bundle_version = NULL,
           recovery_code = NULL,
-          recovery_detail = NULL
+          recovery_detail = NULL,
+          requeue_count = NULL
       WHERE project_id = ?
         AND path = ?
         AND user_message_id = ?
@@ -2353,7 +2449,8 @@ export function resendCanceledAcpJob({
         AND state IN ('canceled', 'error')
         AND (recovery_code IS NULL
           OR recovery_code NOT IN (${LIVE_RESUME_PLACEHOLDERS}))
-        AND (? IS NULL OR (state = 'error' AND request_json = ?))`,
+        AND (? IS NULL OR (state = 'error' AND request_json = ?))
+        AND (? IS NULL OR (state = 'canceled' AND op_id = ?))`,
     )
     .run(
       replacement,
@@ -2366,8 +2463,13 @@ export function resendCanceledAcpJob({
       ...ACP_FENCE_LIVE_RESUME_INTENTS,
       expectedRequest,
       expectedRequest,
+      onlyCanceledOpId ?? null,
+      onlyCanceledOpId ?? null,
     );
-  if ((modelRecovery || fundingRecovery) && updated.changes !== 1)
+  if (
+    (modelRecovery || fundingRecovery || onlyCanceledOpId) &&
+    updated.changes !== 1
+  )
     return undefined;
   const job = getOwnedAcpJob({
     project_id,
