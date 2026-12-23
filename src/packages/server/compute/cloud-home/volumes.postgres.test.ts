@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { lockAccountRehomeFence } from "@cocalc/server/accounts/rehome-fence";
 import { after, before, getPool } from "@cocalc/server/test";
 import {
   ComputeWorkLeaseLostError,
@@ -283,40 +284,60 @@ describe("creating a VM's volume", () => {
     expect(await getVmCloudVolume(other.id)).toBeUndefined();
   });
 
+  test("refused if the account's home is on another bay: this one can't tell if it is deleted", async () => {
+    const { id: vm, owner } = await makeVm();
+    await getPool().query(
+      "UPDATE accounts SET home_bay_id='bay-9' WHERE account_id=$1",
+      [owner],
+    );
+    await expect(ensure(vm)).rejects.toThrow(/homed on bay-9/);
+    expect(await getVmCloudVolume(vm)).toBeUndefined();
+  });
+
   // (PGlite has only one session)
-  (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test)(
-    "refused for an account whose deletion it waited for",
-    async () => {
+  (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test).each([
+    [
+      "is being deleted",
+      "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
+      /account is deleted/,
+    ],
+    [
+      "loses the VM",
+      "UPDATE compute_vms SET owner_account_id=gen_random_uuid() WHERE owner_account_id=$1",
+      /another owner/,
+    ],
+  ])(
+    "waits for a change of its account, and is refused if the account %s",
+    async (_, change, reason) => {
       const { id: vm, owner } = await makeVm();
-      const deletion = await getPool().connect();
+      const other = await getPool().connect();
       try {
-        // as an account's deletion does: its VMs' rows first, then the account
-        await deletion.query("BEGIN");
-        await deletion.query(
-          "SELECT id FROM compute_vms WHERE owner_account_id=$1 FOR SHARE",
-          [owner],
-        );
+        await other.query("BEGIN");
+        // as every such change begins, an account's deletion too
+        await lockAccountRehomeFence({ db: other, account_id: owner });
         const creating = ensure(vm).then(
           () => "created",
           (err) => `${err}`,
         );
-        await waitsFor(deletion);
-        await deletion.query(
-          "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
-          [owner],
+        await waitsFor(other);
+        // it holds no lock on the VM meanwhile: one order of locks everywhere
+        await other.query(
+          "SELECT id FROM compute_vms WHERE id=$1 FOR UPDATE NOWAIT",
+          [vm],
         );
-        await deletion.query("COMMIT");
-        expect(await creating).toMatch(/account is deleted/);
+        await other.query(change, [owner]);
+        await other.query("COMMIT");
+        expect(await creating).toMatch(reason);
         expect(await getVmCloudVolume(vm)).toBeUndefined();
       } finally {
-        await deletion.query("ROLLBACK");
-        deletion.release();
+        await other.query("ROLLBACK");
+        other.release();
       }
     },
   );
 
   (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test)(
-    "it doesn't wait for the account's own row: no new order of locks",
+    "it doesn't wait for the account's own row",
     async () => {
       const { id: vm, owner } = await makeVm();
       const other = await getPool().connect();

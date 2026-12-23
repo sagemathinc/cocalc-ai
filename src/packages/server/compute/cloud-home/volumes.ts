@@ -32,6 +32,10 @@
 
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
+import {
+  assertAccountNotRehoming,
+  assertAccountWriteOnHomeBay,
+} from "@cocalc/server/accounts/rehome-fence";
 import { scheduledStopLockKey } from "../scheduled-stop";
 import {
   computeWorkLeaseSql,
@@ -295,9 +299,11 @@ export class CloudVolumeRefusedError extends Error {
 }
 
 /** The VM's volume, created with a new random password if it
- * doesn't exist yet. Serialized with the VM's starts, stops and deletion, and
- * created only while the VM is meant to run `instance` and its account isn't
- * deleted. */
+ * doesn't exist yet. Serialized with the deletion of the VM's account and with the
+ * VM's starts, stops and deletion, and created only while the VM is meant to run
+ * `instance` and its account isn't deleted.
+ * Only on the account's home bay: elsewhere this bay's database doesn't say
+ * whether the account is deleted. */
 export async function ensureCloudVolume({
   instance,
   placement,
@@ -323,6 +329,32 @@ export async function ensureCloudVolume({
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+    // The account's fence comes before any lock on a VM or a volume, as in all that
+    // changes an account. Its deletion holds it until it is committed, so either
+    // the deletion sees this volume, or this sees the deletion.
+    const { rows: owners } = await client.query(
+      "SELECT owner_account_id FROM compute_vms WHERE id=$1",
+      [vm_id],
+    );
+    const owner = owners[0]?.owner_account_id;
+    if (!owner) throw new CloudVolumeRefusedError("the VM is deleted");
+    const fenced = {
+      db: client,
+      account_id: owner,
+      action: "create a cloud /home",
+    };
+    await assertAccountNotRehoming(fenced);
+    const { rows: accounts } = await client.query(
+      "SELECT deleted FROM accounts WHERE account_id=$1",
+      [owner],
+    );
+    if (!accounts[0]) {
+      throw new CloudVolumeRefusedError("the VM's account isn't known here");
+    }
+    if (accounts[0].deleted) {
+      throw new CloudVolumeRefusedError("the VM's account is deleted");
+    }
+    await assertAccountWriteOnHomeBay(fenced);
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
       scheduledStopLockKey(vm_id),
     ]);
@@ -336,19 +368,8 @@ export async function ensureCloudVolume({
     if (!vm || vm.deleted_at || vm.desired_state === "deleted") {
       throw new CloudVolumeRefusedError("the VM is deleted");
     }
-    // Only now, in a statement of its own: the one above would show the account
-    // as it was before it waited for the VM's row, which an account's deletion
-    // must hold when it deletes the account's volumes. Without a lock on the
-    // account, so that no worker waits for one while it holds a VM's row.
-    const { rows: accounts } = await client.query(
-      "SELECT deleted FROM accounts WHERE account_id=$1",
-      [vm.owner_account_id],
-    );
-    if (!accounts[0]) {
-      throw new CloudVolumeRefusedError("the VM's account isn't known here");
-    }
-    if (accounts[0].deleted) {
-      throw new CloudVolumeRefusedError("the VM's account is deleted");
+    if (vm.owner_account_id !== owner) {
+      throw new CloudVolumeRefusedError("the VM has another owner now");
     }
     if (
       vm.desired_state !== "running" ||
