@@ -272,6 +272,12 @@ export const PROJECT_SECRETS_HOST_ROOT = join(
 
 const projectLifecycleTails = new Map<string, Promise<void>>();
 
+/** Whether a start, stop or other step of this project's container is running
+ * or waiting in this process. */
+export function projectLifecycleBusy(project_id: string): boolean {
+  return projectLifecycleTails.has(project_id);
+}
+
 async function withProjectLifecycleLock<T>(
   project_id: string,
   fn: () => Promise<T>,

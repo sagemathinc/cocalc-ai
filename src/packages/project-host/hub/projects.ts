@@ -128,7 +128,10 @@ import {
   releaseCodexDeviceAuthLease,
 } from "../codex/codex-auth-registry";
 import { clearProjectHostConatAuthCaches } from "../conat-auth";
-import { getImage } from "@cocalc/project-runner/run/podman";
+import {
+  getImage,
+  projectLifecycleBusy,
+} from "@cocalc/project-runner/run/podman";
 import {
   imageCachePath,
   inspectFilePath,
@@ -191,6 +194,7 @@ import {
 import { getRecordedProjectVolumeIdentity } from "../sqlite/project-volumes";
 import { assertHomeSnapshotRestoreAllowed } from "../persist-volume";
 import { effectiveProjectVolumeQuotaBytes } from "../sqlite/volume-quota-overrides";
+import { stopContainerAndSettle } from "../container-stop";
 
 const logger = getLogger("project-host:hub:projects");
 
@@ -2709,7 +2713,11 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
       // ACP sidecars share the project network namespace. Release their live
       // runtimes before Podman removes the primary container they depend on.
       await fenceProjectHostAcpWork({ project_id, resume });
-      const status = await runnerApi.stop({ project_id, force });
+      const status = await stopContainerAndSettle({
+        project_id,
+        stop: async () => await runnerApi.stop({ project_id, force }),
+        isBusy: () => projectLifecycleBusy(project_id),
+      });
       noteProjectHostActivityProgress(activity_id);
       let finalState = status?.state ?? "opened";
       for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -3792,6 +3800,7 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
   hubApi.projects.start = async (opts: any) =>
     await withProjectRuntimeLifecycle({
       project_id: opts.project_id,
+      operation: "a start",
       revision: opts.runtime_lifecycle_revision,
       fn: async () => await start(opts),
     });
@@ -3801,6 +3810,8 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
       revision: opts.runtime_lifecycle_revision,
       require_revision: opts.require_runtime_lifecycle_revision === true,
       allow_unversioned: opts.require_runtime_lifecycle_revision !== true,
+      operation: "a stop",
+      max_wait_ms: opts.max_wait_ms,
       fn: async () => await stop(opts),
     });
   hubApi.projects.status = status;

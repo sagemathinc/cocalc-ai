@@ -222,6 +222,7 @@ import {
   redactConfigurationForLog,
   start,
   state,
+  projectLifecycleBusy,
   stop,
   verifyProjectContainerInPool,
   writeProjectSecretsHostPath,
@@ -627,6 +628,35 @@ describe("project-runner podman orphan fallback", () => {
     expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
       immediate: false,
     });
+  });
+
+  it("a start waits for the stop before it, and the project counts as busy until then", async () => {
+    let answer!: (value: unknown) => void;
+    mockPodman.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    expect(projectLifecycleBusy(project1)).toBe(false);
+    const stopping = stop({ project_id: project1 }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const podmanCalls = mockPodman.mock.calls.length;
+    const executeCalls = mockExecuteCode.mock.calls.length;
+    expect(podmanCalls).toBeGreaterThan(0);
+
+    const starting = start({ project_id: project1, config: {} as any }).catch(
+      () => undefined,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // the start has done nothing at all yet
+    expect(mockPodman.mock.calls.length).toBe(podmanCalls);
+    expect(mockExecuteCode.mock.calls.length).toBe(executeCalls);
+    expect(projectLifecycleBusy(project1)).toBe(true);
+
+    mockPodman.mockReset();
+    mockPodman.mockResolvedValue({ stdout: "" });
+    answer({ stdout: "" });
+    await Promise.all([stopping, starting]);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(projectLifecycleBusy(project1)).toBe(false);
   });
 
   it("force-kills a live project when podman rm reports success but conmon is still alive", async () => {
@@ -2631,9 +2661,10 @@ describe("project-runner podman orphan fallback", () => {
         });
 
         it("a pre-switch keep-id browser (the project user is the runtime user) is not separate", async () => {
-          expect(await prove({ readIdMap: async () => KEEP_ID_MAP })).toEqual(
-            { proven: false, reason: "uid_map:project-user" },
-          );
+          expect(await prove({ readIdMap: async () => KEEP_ID_MAP })).toEqual({
+            proven: false,
+            reason: "uid_map:project-user",
+          });
         });
 
         it("a map that also reaches the runtime user is not separate", async () => {
@@ -2785,7 +2816,14 @@ describe("project-runner podman orphan fallback", () => {
           expect(err.reason).toBe("inspect-running:false");
           expect(err.message).toMatch("it was removed");
           expect(mockPodman).toHaveBeenCalledWith(
-            ["ps", "-a", "--filter", `name=^${NAME}$`, "--format", "{{.Names}}"],
+            [
+              "ps",
+              "-a",
+              "--filter",
+              `name=^${NAME}$`,
+              "--format",
+              "{{.Names}}",
+            ],
             { timeout: 30 },
           );
           expect(listed).toEqual([]);

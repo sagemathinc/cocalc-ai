@@ -61,17 +61,50 @@ function admitRevision({
   }
 }
 
+// How long an operation waits for the ones before it. Waiting without a limit
+// made every later restart of a project hang behind one stop that hung.
+export const DEFAULT_LIFECYCLE_MAX_WAIT_MS = 5 * 60_000;
+
+// What each project is doing now, for the error an operation gets that gave up
+// waiting for it.
+const lifecycleRunning = new Map<
+  string,
+  { operation: string; since: number }
+>();
+
+function busyError(project_id: string): Error {
+  const running = lifecycleRunning.get(project_id);
+  const what = running
+    ? `${running.operation} of this project has been running for ${Math.round(
+        (Date.now() - running.since) / 1000,
+      )} seconds`
+    : "another operation on this project is still running";
+  return Object.assign(
+    new Error(`${what} and has not finished; try again in a few minutes`),
+    { code: 503 },
+  );
+}
+
+// Runs fn once every earlier operation on the project has ended: at most one
+// runs at a time, in the order they came. One that waits longer than
+// max_wait_ms fails and never runs. The running one is not disturbed and keeps
+// its place, so nothing ever runs beside it, however long it takes.
 export async function withProjectRuntimeLifecycle<T>({
   project_id,
+  operation = "another operation",
   revision,
   require_revision,
   allow_unversioned,
+  max_wait_ms = DEFAULT_LIFECYCLE_MAX_WAIT_MS,
   fn,
 }: {
   project_id: string;
+  /** For the error of those that wait: "a stop", "a start". */
+  operation?: string;
   revision?: number;
   require_revision?: boolean;
   allow_unversioned?: boolean;
+  max_wait_ms?: number;
   fn: () => Promise<T>;
 }): Promise<T> {
   const queued = lifecycleQueued.get(project_id) ?? 0;
@@ -86,28 +119,75 @@ export async function withProjectRuntimeLifecycle<T>({
   lifecycleQueued.set(project_id, queued + 1);
   const previous = lifecycleTails.get(project_id);
   let release!: () => void;
-  const tail = new Promise<void>((resolve) => {
+  const own = new Promise<void>((resolve) => {
     release = resolve;
   });
+  // Ends when this one AND all before it have ended: those behind an operation
+  // that gave up still wait for the one it was waiting for.
+  const tail = previous ? previous.then(() => own) : own;
   lifecycleTails.set(project_id, tail);
+  void tail.then(() => {
+    if (lifecycleTails.get(project_id) === tail) {
+      lifecycleTails.delete(project_id);
+    }
+  });
   try {
-    if (previous) await previous;
+    if (previous && !(await endsWithin(previous, max_wait_ms))) {
+      throw busyError(project_id);
+    }
     admitRevision({
       project_id,
       revision,
       require_revision,
       allow_unversioned,
     });
-    return await fn();
+    lifecycleRunning.set(project_id, { operation, since: Date.now() });
+    try {
+      return await fn();
+    } finally {
+      lifecycleRunning.delete(project_id);
+    }
   } finally {
     const left = (lifecycleQueued.get(project_id) ?? 1) - 1;
     if (left > 0) lifecycleQueued.set(project_id, left);
     else lifecycleQueued.delete(project_id);
     release();
-    if (lifecycleTails.get(project_id) === tail) {
-      lifecycleTails.delete(project_id);
-    }
   }
+}
+
+export async function endsWithin(
+  promise: Promise<unknown>,
+  ms: number,
+): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The result of an operation for a caller that can't wait for all of it: after
+// ms the caller gets the error, while the operation goes on and keeps its place.
+export async function replyWithin<T>(
+  operation: Promise<T>,
+  ms: number,
+  message: string,
+): Promise<T> {
+  if (
+    await endsWithin(
+      operation.catch(() => undefined),
+      ms,
+    )
+  ) {
+    return await operation;
+  }
+  throw Object.assign(new Error(message), { code: 503 });
 }
 
 // For authority updates that are safe without the queue (the collaborator map,
@@ -132,4 +212,5 @@ export function resetProjectRuntimeLifecycleForTesting(): void {
   lifecycleTails.clear();
   lifecycleRevisions.clear();
   lifecycleQueued.clear();
+  lifecycleRunning.clear();
 }

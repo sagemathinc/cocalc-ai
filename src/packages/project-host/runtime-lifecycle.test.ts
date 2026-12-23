@@ -3,6 +3,7 @@ import { getProject, upsertProject } from "./sqlite/projects";
 import {
   applyProjectRuntimeAuthorityUpdate,
   MAX_QUEUED_LIFECYCLE_OPERATIONS_PER_PROJECT,
+  replyWithin,
   resetProjectRuntimeLifecycleForTesting,
   withProjectRuntimeLifecycle,
 } from "./runtime-lifecycle";
@@ -202,5 +203,111 @@ describe("project runtime lifecycle", () => {
     await expect(
       withProjectRuntimeLifecycle({ project_id, fn: async () => "after" }),
     ).resolves.toBe("after");
+  });
+
+  describe("a stop that hangs", () => {
+    function hang() {
+      let finish!: () => void;
+      const events: string[] = [];
+      const running = withProjectRuntimeLifecycle({
+        project_id,
+        operation: "a stop",
+        fn: async () => {
+          events.push("stop-begin");
+          await new Promise<void>((resolve) => (finish = resolve));
+          events.push("stop-end");
+        },
+      });
+      return { events, running, finish: () => finish() };
+    }
+
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    test("fails a later restart clearly, and never runs it afterwards", async () => {
+      const { events, running, finish } = hang();
+      await expect(
+        withProjectRuntimeLifecycle({
+          project_id,
+          max_wait_ms: 20,
+          fn: async () => {
+            events.push("restart");
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: 503,
+        message: expect.stringMatching(
+          /^a stop of this project has been running for \d+ seconds and has not finished/,
+        ),
+      });
+      finish();
+      await running;
+      await wait(20);
+      expect(events).toEqual(["stop-begin", "stop-end"]);
+    });
+
+    test("keeps those behind one that gave up waiting for the hung one", async () => {
+      const { events, running, finish } = hang();
+      const gaveUp = withProjectRuntimeLifecycle({
+        project_id,
+        max_wait_ms: 10,
+        fn: async () => {
+          events.push("gave-up");
+        },
+      });
+      const start = withProjectRuntimeLifecycle({
+        project_id,
+        fn: async () => {
+          events.push("start");
+        },
+      });
+      await expect(gaveUp).rejects.toThrow("has not finished");
+      await wait(30);
+      // nothing runs beside the hung stop, not even after the one between
+      // them has left
+      expect(events).toEqual(["stop-begin"]);
+      finish();
+      await Promise.all([running, start]);
+      expect(events).toEqual(["stop-begin", "stop-end", "start"]);
+    });
+
+    test("gives its place back, so the project is not refused for good", async () => {
+      const { running, finish } = hang();
+      for (
+        let i = 0;
+        i < 2 * MAX_QUEUED_LIFECYCLE_OPERATIONS_PER_PROJECT;
+        i++
+      ) {
+        await expect(
+          withProjectRuntimeLifecycle({
+            project_id,
+            max_wait_ms: 1,
+            fn: async () => undefined,
+          }),
+        ).rejects.toThrow("has not finished");
+      }
+      finish();
+      await running;
+      await expect(
+        withProjectRuntimeLifecycle({ project_id, fn: async () => "ok" }),
+      ).resolves.toBe("ok");
+    });
+
+    test("answers its own caller while it goes on and keeps its place", async () => {
+      const { events, running, finish } = hang();
+      await expect(
+        replyWithin(running, 10, "still stopping"),
+      ).rejects.toMatchObject({ code: 503, message: "still stopping" });
+      const start = withProjectRuntimeLifecycle({
+        project_id,
+        fn: async () => {
+          events.push("start");
+        },
+      });
+      await wait(20);
+      expect(events).toEqual(["stop-begin"]);
+      finish();
+      await start;
+      expect(events).toEqual(["stop-begin", "stop-end", "start"]);
+    });
   });
 });
