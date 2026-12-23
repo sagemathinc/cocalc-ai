@@ -3035,9 +3035,14 @@ describe("a funding switch interrupted, 4 h at 0.36/h: every hour is still paid 
     });
   });
 
-  it.each(Object.keys(continuations).slice(0, 3))(
-    "from postpaid, over the end of a month; then %s",
-    async (then) => {
+  it.each(
+    (["account-prepaid", "site-funded"] as const).flatMap((to) =>
+      Object.keys(continuations).map((then) => [to, then] as const),
+    ),
+  )(
+    "from postpaid to %s, over the end of a month; then %s",
+    async (to, then) => {
+      const { run, payer } = continuations[then];
       const now = new Date();
       const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
       const hours = Math.ceil((now.valueOf() - monthStart + 60_000) / HOUR);
@@ -3045,27 +3050,28 @@ describe("a funding switch interrupted, 4 h at 0.36/h: every hour is still paid 
         "the reply to a committed close lost",
         "the close never arrived",
       ]) {
-        const { id, owner } = await volume("account-postpaid", new Date());
+        const { id } = await volume("account-postpaid", new Date());
         await reconcile(id, "account-postpaid");
         await pass(id, 4);
-        await beginComputeVolumeFundingTransition(id, "account-prepaid");
+        await beginComputeVolumeFundingTransition(id, to);
         interruptions[interrupted]();
-        await work(id, "funding_transition", {
-          funding_mode: "account-prepaid",
-        }).catch(() => {});
+        await expect(
+          work(id, "funding_transition", { funding_mode: to }),
+        ).rejects.toThrow();
         // (the switch's time is now in the last month)
         await pass(id, hours);
-        await realSpend().rotateDedicatedHostPostpaidSegmentForCalendarMonthLocal(
-          { account_id: owner, host_id: id },
-        );
-        await continuations[then].run(id, "account-prepaid");
+        await run(id, to);
         if (then !== "deleted") await remove(id);
         const total = await paid(id);
-        expect(
-          total["account-prepaid"] + total["account-postpaid"],
-        ).toBeCloseTo(0.36 * (hours + 4), 1);
-        if (then !== "retried") expect(total["account-prepaid"]).toBe(0);
-        else expect(total["account-postpaid"]).toBeLessThan(1.44 + 0.37);
+        const expected = {
+          "account-prepaid": 0,
+          "account-postpaid": 1.44,
+          "site-funded": 0,
+        };
+        expected[payer("account-postpaid", to)] += 0.36 * hours;
+        // (each month's part is rounded to a cent)
+        for (const mode of Object.keys(expected))
+          expect(Math.abs(total[mode] - expected[mode])).toBeLessThan(0.03);
         await expectLateCallsIgnored(id);
       }
     },
