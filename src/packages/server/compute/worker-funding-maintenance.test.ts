@@ -349,7 +349,7 @@ it.each([true, false])(
   },
 );
 
-it("leaves a site-funded VM's usage to the stop that began since the pass listed it", async () => {
+it("leaves a site-funded VM's usage to what began since the pass listed it", async () => {
   const listed = {
     ...pendingVm(),
     funding_mode: "site-funded",
@@ -362,11 +362,13 @@ it("leaves a site-funded VM's usage to the stop that began since the pass listed
   for (const now of [
     { state: "stopping", desired_state: "stopped" },
     { state: "deleting", desired_state: "deleted" },
+    // (or to the change of its funding, which ends the site's part)
+    { funding_mode: "account-prepaid" },
   ]) {
     jest.mocked(db.getComputeVmById).mockResolvedValue({ ...listed, ...now });
     await enforceComputeVmFunding();
   }
-  expect(db.getComputeVmById).toHaveBeenCalledTimes(2);
+  expect(db.getComputeVmById).toHaveBeenCalledTimes(3);
   expect(getPool).not.toHaveBeenCalled();
   expect(db.updateComputeVm).not.toHaveBeenCalled();
 });

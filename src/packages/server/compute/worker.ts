@@ -781,6 +781,7 @@ export async function enforceComputeVmFunding() {
         const current = await getComputeVmById(vm.id);
         if (
           !current ||
+          current.funding_mode !== "site-funded" ||
           current.desired_state === "deleted" ||
           current.state === "stopping"
         )
@@ -4033,8 +4034,9 @@ async function reconcile(vm: ComputeVmRow) {
       vm.error ?? failures.last_error,
     );
   }
-  const observed = await inspectAndRecordProviderComputeVm(vm);
+  // (as recorded with the observation, not after its writes)
   const observedAt = new Date();
+  const observed = await inspectAndRecordProviderComputeVm(vm);
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
     if (giveUpUnfinished) {
@@ -4422,8 +4424,9 @@ export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
 /** Deleted VMs' entries in the SSH config of projects that could not be
  * reached, or were not asked, when the VM was deleted: tried again, with the
- * usual backoff, for a week. An entry left behind reaches nothing (its host name is gone), but
- * keeps another VM of that name from being connected to the project. */
+ * usual backoff, for a week. An entry left behind reaches nothing (its host
+ * name is gone), but keeps another VM of that name from being connected to the
+ * project. */
 export async function removeSshConfigOfDeletedVms(): Promise<void> {
   for (const vm of await listDeletedVmsWithProjectSshConfig()) {
     try {

@@ -52,7 +52,10 @@ jest.mock("./db", () => ({
     vmRow = { ...vmRow, ...patch };
     return vmRow;
   },
-  updateComputeVmProviderObservation: async () => vmRow,
+  updateComputeVmProviderObservation: async () => {
+    advance(leaseRenewalMs);
+    return vmRow;
+  },
   updateComputeVmIf: async (
     _id: string,
     applies: (vm: any) => boolean,
@@ -146,7 +149,8 @@ function advance(ms: number) {
 let fakeClock = false;
 // how long each project takes to answer, and whether it is an old one
 let projectDelayMs = 0;
-// how long the database takes to renew the work's lease, after each phase
+// how long the database takes to renew the work's lease, after each phase, and
+// to record what the provider said
 let leaseRenewalMs = 0;
 let providerDeletedAt: Date | undefined;
 let oldProjects = false;
@@ -457,6 +461,17 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       expect(charges).toEqual([
         expect.objectContaining({ billing_state: "stopped", started_at: end }),
       ]);
+    });
+
+    it("a server found gone has stopped by when the provider was asked, not when that was recorded", async () => {
+      mockGrants = [grant()];
+      vmRow = stoppable();
+      observed = { status: "missing" };
+      const asked = new Date();
+      await work("reconcile");
+      expect(calls).toEqual(["config stopped", "release address"]);
+      expect(Date.now()).toBeGreaterThan(asked.valueOf() + 30_000);
+      expect(vmRow).toMatchObject({ state: "stopped", stopped_at: asked });
     });
 
     it("a delete ends the running charge when the provider stopped, and removes the projects' entries", async () => {
