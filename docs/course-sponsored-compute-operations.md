@@ -237,6 +237,8 @@ its settlement works. These problems are marked and listed first:
 - `CREATION NOT CONFIRMED`: a VM's create was interrupted, or nothing says what
   became of it, so there may be a disk; or a volume was never seen ready. This
   includes volumes that the provider never got a request for.
+- `NO RESERVATION`: a VM or volume exists whose course reservation failed or whose
+  answer was lost, so nothing meters it. Its cost is counted from its creation.
 - `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`, `FUNDING CAN'T BE READ`.
 - `COST MORE THAN $25`: so far, for one disk. The admin setting _Course Disk
   Cost Alert USD_ changes the amount.
@@ -254,6 +256,12 @@ credit for this disk, at its current rate, for the whole retention period.
 Once the course can't pay, one row in `compute_course_retentions`, on the bay of
 the resource, records the time that is left:
 
+- A disk with `NO RESERVATION` gets such a row too, from the first time that the
+  worker sees it, but not in the first hour after its creation. The worker asks the
+  payer's bay first if there is a reservation. If one is found later, the row goes
+  on, or its clock stops while that reservation pays. Without one the user can only
+  ask support for the data: a restart and personal funding need a reservation. The
+  first statement below gives support more time.
 - The disk is deleted 30 days after the row starts. The admin setting _Course Disk
   Retention Days_ (7 to 365) changes this for rows that start later. Any other
   value means 30.
@@ -272,7 +280,8 @@ the resource, records the time that is left:
 - If the resource or the course's credit can't be read, nothing changes. The
   worker tries every hour and logs `course retention unchanged`.
 
-If a notice can't be delivered for 3 days, the row becomes `held`: the disk is not
+If a notice can't be delivered for 3 days, or the instructor of a disk without a
+reservation isn't known, the row is `held`: the disk is not
 deleted before an admin decides, and the daily alert lists it first with the id of
 the row and the error. Decide on the database of that bay, and fill in your own
 account id. To keep the disk for more days (all three notices are sent again):
@@ -282,7 +291,7 @@ account id. To keep the disk for more days (all three notices are sent again):
 UPDATE compute_course_retentions
    SET state='active', delete_at=NOW() + interval '30 days', notices='{}',
        reason='admin-keep', actor_account_id='YOUR_ACCOUNT_ID'
- WHERE id='RETENTION_ID' AND state='held';
+ WHERE id='RETENTION_ID' AND state IN ('active','held');
 ```
 
 To delete it at the next sweep, within an hour, without the missing notices:
@@ -367,8 +376,21 @@ A closed pool cannot be reopened. The owner can also switch a kept resource to
 personal funding, or delete it. A user's deletion, an explicit VM deletion
 deadline and personal funding deadlines still delete.
 
-The site's terms must say that a disk is deleted after these notices before
-courses use this.
+**Turning course funding on.** _Course Compute: New Sponsorship_
+(`compute_sponsorship_enabled`) and _Managed Compute VMs: Course Funding_
+(`compute_vm_course_funding_enabled`) stay off until
+
+1. every hub and worker of every bay runs a version with this retention rule, and
+   the check above had 0 rows on every bay;
+2. no bay can go back to an older version: remove older releases from the
+   candidates for a rollback. An older version either deletes at once when funding
+   ends, or never deletes, and doesn't know the notices;
+3. the site's terms say that a disk is deleted after these notices.
+
+Then turn both on. If a bay has to go back to an older version, turn both off
+again first. This refuses new allowances, VMs and volumes, and running course VMs
+stop when what is already reserved for them ends. It doesn't stop the retention of
+what exists.
 
 ## Safe Disablement And Rollback
 

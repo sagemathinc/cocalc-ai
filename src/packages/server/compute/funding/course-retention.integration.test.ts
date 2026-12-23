@@ -571,7 +571,6 @@ it("holds a disk whose last notice can't be delivered, and keeps or deletes it a
 
   const admin = randomUUID();
   expect(await decide("keep", id, admin)).toBe(1);
-  expect(await decide("keep", id, admin)).toBe(0);
   await sweep();
   expect(await last(f)).toMatchObject({
     id,
@@ -586,6 +585,8 @@ it("holds a disk whose last notice can't be delivered, and keeps or deletes it a
   await kept(f);
   await days(f, 1.5, 0.5);
   expect((await deleted(f)).actor_kind).toBe("system");
+  expect(await decide("keep", id, admin)).toBe(0);
+  expect(await decide("delete", id, admin)).toBe(0);
 });
 
 it("deletes a held disk at an admin's decision, unless the course can pay", async () => {
