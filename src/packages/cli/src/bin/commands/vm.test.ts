@@ -927,6 +927,38 @@ describe("vm list", () => {
   });
 });
 
+describe("when a VM or volume that can't be paid is deleted", () => {
+  const unfunded = (delivered_at?: string) => ({
+    metadata: {
+      billing: {
+        enforcement: {
+          deletion: {
+            delete_at: "2026-08-10T00:00:00.000Z",
+            notices: { start: { delivered_at } },
+          },
+        },
+      },
+    },
+  });
+  const told = unfunded("2026-08-07T00:00:00.000Z");
+  for (const [name, expires] of [
+    ["vm list", (row: any) => vmListSummary([row])[0].expires],
+    ["vm start", (row: any) => vmLifecycleSummary(row).expires],
+    ["vm volume list", (row: any) => volumeListSummary([row])[0].expires],
+  ] as const)
+    it(`${name}: its own deadline or this date, whichever is first`, () => {
+      assert.equal(expires({}), "never");
+      // (its owner doesn't know yet)
+      assert.equal(expires(unfunded()), "never");
+      assert.equal(expires(told), "2026-08-10T00:00:00.000Z");
+      for (const [expires_at, first] of [
+        ["2026-08-08T00:00:00.000Z", "2026-08-08T00:00:00.000Z"],
+        [new Date("2026-08-12"), "2026-08-10T00:00:00.000Z"],
+      ])
+        assert.equal(expires({ ...told, expires_at }), first);
+    });
+});
+
 describe("vm wait", () => {
   it("retries transient hub socket failures but not provider failures", () => {
     assert.equal(
@@ -979,6 +1011,7 @@ describe("vm volume list", () => {
           zone: "us-central1-a",
           attachment: "detached",
           vm: "",
+          expires: "never",
           monthly_usd: 5,
         },
       ],

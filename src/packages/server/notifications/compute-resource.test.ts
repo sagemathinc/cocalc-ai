@@ -17,6 +17,7 @@ jest.mock("@cocalc/server/bay-config", () => ({
   getConfiguredBayId: () => "bay-0",
 }));
 
+import type { NoFundingReason } from "@cocalc/util/compute-unfunded-deletion";
 import { receiveComputeResourceNotice } from "./compute-resource";
 
 const notice = {
@@ -61,6 +62,60 @@ describe("compute resource notices", () => {
         action: "delete",
         reason: "spot_price_above_max",
       },
+    ]) {
+      await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
+        "Invalid resource notice",
+      );
+    }
+    expect(createGraph).not.toHaveBeenCalled();
+  });
+
+  const scheduled = {
+    ...notice,
+    action: "delete" as const,
+    phase: "scheduled" as const,
+    delete_at: "2026-11-08T12:00:00.000Z",
+    no_funding: ["membership", "balance"] as NoFundingReason[],
+  };
+  const payload = () =>
+    (createGraph.mock.calls[0] as any)[0].input.payload_json;
+
+  it("says when a VM is deleted, and everything its owner has to do to keep it", async () => {
+    await receiveComputeResourceNotice(scheduled);
+    expect(payload()).toMatchObject({
+      title: "VM will be deleted: gpu-box",
+      lifecycle_action: "delete",
+      lifecycle_phase: "scheduled",
+    });
+    const { body_markdown: body } = payload();
+    expect(body).toContain("until 2026-11-08 12:00 UTC and then deletes it");
+    expect(body).toMatch(/renew or upgrade your membership.*, and add credit/);
+    expect(body).toContain("A separate home volume isn't deleted");
+  });
+
+  it("says when a home volume is deleted", async () => {
+    await receiveComputeResourceNotice({
+      ...scheduled,
+      resource_kind: "volume",
+      no_funding: ["limit"],
+    });
+    const { title, body_markdown: body } = payload();
+    expect(title).toBe("Home volume will be deleted: gpu-box");
+    expect(body).toContain("your membership's spending limit for VMs");
+    expect(body).not.toContain("separate home volume");
+  });
+
+  it("rejects a scheduled deletion without a date or a reason, and these on others", async () => {
+    for (const bad of [
+      { ...scheduled, action: "stop" },
+      { ...scheduled, delete_at: undefined },
+      { ...scheduled, delete_at: "soon" },
+      { ...scheduled, no_funding: undefined },
+      { ...scheduled, no_funding: [] },
+      { ...scheduled, no_funding: ["other"] },
+      { ...scheduled, reason: "no_funding" },
+      { ...notice, delete_at: scheduled.delete_at },
+      { ...notice, no_funding: scheduled.no_funding },
     ]) {
       await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
         "Invalid resource notice",

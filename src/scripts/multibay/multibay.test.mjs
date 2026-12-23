@@ -5450,6 +5450,117 @@ describe("outgoing support tickets across bays", () => {
   });
 });
 
+describe("a VM that can't be paid, on another bay than its owner", () => {
+  const id = randomUUID();
+  const sql = async (text, params = []) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       return (await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)})).rows;`,
+    );
+  // (in a process of its own, as nothing is cached there)
+  const sweep = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `await server("compute/worker.js").enforceComputeVmFunding();`,
+      { fresh: true, timeoutMs: 180_000 },
+    );
+  const hours = (n) => new Date(Date.now() + n * 3600_000).toISOString();
+  let owner;
+  /** What its owner sees in their own notification list. */
+  const told = async () =>
+    (await owner.client.call("notifications.list", { limit: 200 })).filter(
+      ({ summary }) =>
+        summary?.resource_id === id && summary?.lifecycle_phase === "scheduled",
+    );
+  const deletion = async () =>
+    (
+      await sql(
+        "SELECT metadata#>'{billing,enforcement,deletion}' AS d FROM compute_vms WHERE id=$1",
+        [id],
+      )
+    )[0].d;
+  const deletes = async () =>
+    await sql(
+      "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete'",
+      [id],
+    );
+  /** The next sweep comes so many hours later. */
+  const pass = async (n) => {
+    const d = await deletion();
+    const back = (time) =>
+      new Date(Date.parse(time) - n * 3600_000).toISOString();
+    d.delete_at = back(d.delete_at);
+    for (const notice of Object.values(d.notices))
+      notice.delivered_at = back(notice.delivered_at);
+    await sql(
+      "UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,enforcement,deletion}',$2::jsonb) WHERE id=$1",
+      [id, JSON.stringify(d)],
+    );
+  };
+
+  before(async () => {
+    owner = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "unfunded-owner",
+    });
+    const rate = { hourly_cost_usd: "0.01", pricing_snapshot: {} };
+    await sql(
+      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,funding_mode,instance_generation,stop_generation,
+         state,desired_state,metadata,effective_pricing_model,desired_pricing_model,created_at,ready_at,stopped_at,billing_updated_at)
+       VALUES ($1,$2,$3,'unpaid-vm',$4,2,'gcp','region','account-prepaid',1,1,'stopped','stopped',$5,'on_demand','on_demand',NOW(),NOW(),NOW(),NOW())`,
+      [
+        id,
+        owner.account_id,
+        SEED,
+        `${id}.example`,
+        {
+          billing: {
+            stopped_rate: rate,
+            running_rates: { on_demand: rate },
+            enforcement: {
+              state: "stopped_billing_blocked",
+              first_detected_at: hours(-7),
+              blocked_at: hours(-7),
+            },
+          },
+        },
+      ],
+    );
+  });
+  after(async () => {
+    await sql("DELETE FROM compute_resource_work WHERE resource_id=$1", [id]);
+    await sql("DELETE FROM compute_vms WHERE id=$1", [id]);
+  });
+
+  it("is deleted only after its owner was told twice, on their own bay", async () => {
+    await sweep();
+    await eventually(async () => (await told()).length === 1, {
+      what: "the first notice",
+    });
+    const { delete_at } = await deletion();
+    assert.ok(
+      (await told())[0].summary.body_markdown.includes(
+        `${delete_at.slice(0, 16).replace("T", " ")} UTC`,
+      ),
+    );
+    await sweep();
+    assert.equal((await told()).length, 1);
+    await pass(49);
+    await sweep();
+    await eventually(async () => (await told()).length === 2, {
+      what: "the last notice",
+    });
+    assert.equal((await deletes()).length, 0);
+    await pass(25);
+    await sweep();
+    assert.equal((await deletes()).length, 1);
+    assert.equal((await told()).length, 2);
+  });
+});
+
 describe("billing exposure in admin health across bays", () => {
   // With central billing, purchases are authoritative only on the seed, and
   // each bay reports only the hosts it is responsible for (a rehomed host's

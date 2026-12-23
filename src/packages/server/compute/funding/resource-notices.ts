@@ -11,6 +11,30 @@ import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
 const logger = getLogger("compute:funding:resource-notices");
 let cursor = "00000000-0000-0000-0000-000000000000";
 
+/** To the owner's home bay, where a notice with the same id is stored once. */
+export async function sendComputeResourceNotice(
+  notice: ComputeResourceNotice,
+): Promise<void> {
+  const { home_bay_id: home } = await resolveAccountHomeBay({
+    account_id: notice.account_id,
+  });
+  if (home === getConfiguredBayId()) await receiveComputeResourceNotice(notice);
+  else
+    await createInterBayAccountLocalClient({
+      client: getInterBayFabricClient(),
+      dest_bay: home,
+      timeout: 5000,
+    }).computeFundingReceiveResourceNotice(notice);
+}
+
+/** Work with this payload stops or deletes what its owner's account can't pay
+ * for: they are told once it is done (not that it was requested). Earlier such work
+ * doesn't have it, so nothing is told about that. */
+export const NO_FUNDING_WORK = {
+  no_funding: true,
+  funding_notice_requested: true,
+};
+
 /** Work is durable before notification delivery starts. Never GC undelivered
  * funded work if work-queue retention is introduced. No provider action waits
  * for email or an account bay; lost replies retry the same account-home event.
@@ -25,11 +49,13 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     action: string;
     state: string;
     idempotency_key: string;
+    no_funding: boolean;
     created_at: Date;
     updated_at: Date;
     completed_at: Date | null;
   }>(
-    `SELECT w.id,w.resource_id,w.resource_kind,w.action,w.state,w.idempotency_key,w.created_at,w.updated_at,
+    `SELECT w.id,w.resource_id,w.resource_kind,w.action,w.state,w.idempotency_key,
+    (w.payload->>'no_funding' IS NOT DISTINCT FROM 'true') AS no_funding,w.created_at,w.updated_at,
     COALESCE(v.owner_account_id,d.owner_account_id) AS account_id,
     COALESCE(v.name,d.name,'') AS resource_name,
     CASE WHEN w.action='stop' THEN v.stopped_at ELSE COALESCE(v.deleted_at,d.deleted_at) END AS completed_at
@@ -40,6 +66,7 @@ export async function deliverComputeResourceNotices(): Promise<void> {
       AND w.action IN ('stop','delete','delete_volume')
       AND (w.idempotency_key LIKE 'course-%' OR w.idempotency_key LIKE 'volume-funding-stop:%'
         OR (w.action='stop' AND w.idempotency_key LIKE 'spot-price-stop:%')
+        OR w.payload->>'no_funding'='true'
         OR COALESCE(v.metadata#>'{billing,course_funding}',d.metadata#>'{billing,course_funding}') IS NOT NULL)
       AND CASE WHEN w.state='done' THEN w.payload->>'funding_notice_completed' IS DISTINCT FROM 'true'
         ELSE w.payload->>'funding_notice_requested' IS DISTINCT FROM 'true' END
@@ -65,9 +92,6 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         continue;
       }
       const phase = row.state === "done" ? "completed" : "requested";
-      const { home_bay_id: home } = await resolveAccountHomeBay({
-        account_id: row.account_id,
-      });
       // Multiple intents (timer, funding sweep, manual stop) can converge on
       // the same provider-confirmed edge. Emit its completion only once.
       const edge =
@@ -88,20 +112,15 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         ...(row.action === "stop" &&
         row.idempotency_key.startsWith("spot-price-stop:")
           ? { reason: "spot_price_above_max" as const }
-          : {}),
+          : row.no_funding
+            ? { reason: "no_funding" as const }
+            : {}),
         observed_at: (phase === "completed"
           ? row.completed_at!
           : row.created_at
         ).toISOString(),
       };
-      if (home === getConfiguredBayId())
-        await receiveComputeResourceNotice(notice);
-      else
-        await createInterBayAccountLocalClient({
-          client: getInterBayFabricClient(),
-          dest_bay: home,
-          timeout: 5000,
-        }).computeFundingReceiveResourceNotice(notice);
+      await sendComputeResourceNotice(notice);
       await getPool().query(
         `UPDATE compute_resource_work SET payload=COALESCE(payload,'{}') || $2::jsonb WHERE id=$1`,
         [row.id, JSON.stringify({ [`funding_notice_${phase}`]: true })],

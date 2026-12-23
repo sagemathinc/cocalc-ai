@@ -1,3 +1,5 @@
+import type { NoFundingReason } from "./compute-unfunded-deletion";
+
 export const LOW_CREDIT_NOTIFICATIONS = "low_credit_notifications";
 export const LOW_CREDIT_THRESHOLD_USD = "low_credit_threshold_usd";
 export const LOW_COURSE_CREDIT_NOTIFICATIONS =
@@ -18,10 +20,14 @@ export interface ComputeResourceNotice {
   resource_kind: "vm" | "volume";
   resource_name: string;
   action: "stop" | "delete";
-  phase: "requested" | "completed";
+  /** scheduled: it is deleted at delete_at, as its owner's account can't pay for
+   * it, for these reasons (only this has the two fields after it) */
+  phase: "requested" | "completed" | "scheduled";
+  delete_at?: string;
+  no_funding?: NoFundingReason[];
   observed_at: string;
-  /** Why CoCalc stopped it, when not the user or a schedule. */
-  reason?: "spot_price_above_max";
+  /** Why CoCalc stopped or deleted it, when not the user or a schedule. */
+  reason?: "spot_price_above_max" | "no_funding";
 }
 
 export function lowCreditThreshold(

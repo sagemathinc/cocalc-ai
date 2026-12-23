@@ -52,6 +52,7 @@ import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { mapCountryRegionToR2Region } from "@cocalc/util/consts";
 import { COCALC_CLI_DOWNLOAD_URL } from "@cocalc/util/consts/ui";
 import { siteCliInstallCommand } from "@cocalc/frontend/components/install-cocalc-cli";
+import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
 import { uuid } from "@cocalc/util/misc";
 import {
   HostOptionsSelect,
@@ -179,6 +180,9 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import UnfundedDeletionDate, {
+  UNFUNDED_DELETION_RULE,
+} from "./compute-unfunded-deletion";
 import VmDeleteFailed from "./compute-vm-delete-failed";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
@@ -2136,7 +2140,8 @@ export function VolumeCreateModal({
             <span>
               The volume and VM must use the same provider and location. Volumes
               are retained when VMs are deleted. They can grow online but cannot
-              shrink. The estimate includes the site surcharge.
+              shrink. The estimate includes the site surcharge.{" "}
+              {UNFUNDED_DELETION_RULE}
             </span>
             {volumeIncrementNote(provider) && (
               <Text strong>{volumeIncrementNote(provider)}</Text>
@@ -2294,6 +2299,7 @@ function VmTtlModal({
     setDraft(initial);
   }, [form, vm]);
 
+  const unfundedAt = unfundedDeleteAt(vm);
   const duration =
     draft.minutes % 60 === 0 ? `${draft.minutes / 60}h` : `${draft.minutes}m`;
   const command = vm
@@ -2324,16 +2330,30 @@ function VmTtlModal({
               .
             </>
           ) : (
-            "This VM has no automatic deletion deadline."
+            "You haven't set a deletion deadline."
           )
         }
         description={
           vm?.expires_at
             ? "A separate persistent home volume is retained."
-            : "It runs until you stop or delete it, or membership funding becomes unavailable."
+            : `It runs until you stop or delete it, or membership funding becomes unavailable. ${UNFUNDED_DELETION_RULE}`
         }
         style={{ marginBottom: 16 }}
       />
+      {unfundedAt && (
+        <Alert
+          showIcon
+          type="error"
+          title={
+            <>
+              Your account can't pay for this VM. It and its boot disk will be
+              deleted <TimeAgo date={unfundedAt} click_to_toggle={false} />,
+              whatever deadline you set.
+            </>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
       <Form<TtlDraft>
         form={form}
         layout="vertical"
@@ -4024,6 +4044,7 @@ export function ProjectComputeVms({
                 Deletes <TimeAgo date={new Date(vm.expires_at)} />
               </Text>
             )}
+            <UnfundedDeletionDate resource={vm} accountId={accountId} />
             {recoverySummary && <Text type="secondary">{recoverySummary}</Text>}
             {startupExpectation && (
               <Text
@@ -4559,7 +4580,12 @@ export function ProjectComputeVms({
     {
       title: "State",
       dataIndex: "state",
-      render: (state: string) => <Tag>{state}</Tag>,
+      render: (state: string, volume) => (
+        <>
+          <Tag>{state}</Tag>
+          <UnfundedDeletionDate resource={volume} accountId={accountId} />
+        </>
+      ),
     },
     {
       title: "Size",
@@ -4903,7 +4929,8 @@ export function ProjectComputeVms({
                       only be attached at <Text code>/home/user</Text> to a VM
                       from the same provider and location. Select an existing
                       volume or create a new one when creating the VM; changing
-                      attachments later is not yet supported.
+                      attachments later is not yet supported.{" "}
+                      {UNFUNDED_DELETION_RULE}
                     </Paragraph>
                   }
                 >

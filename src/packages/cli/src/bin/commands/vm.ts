@@ -10,6 +10,7 @@ import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Command } from "commander";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
+import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
 import {
   requireSponsoredHomeVolumes,
   requireVolumeFundingVersion,
@@ -412,6 +413,15 @@ export function vmRsyncArgs(
   return ["-e", ssh.map(shellQuote).join(" "), ...next];
 }
 
+/** When it is deleted: at its deadline, or before, as its owner's account can't pay
+ * for it. */
+function deletesAt(row: any): string {
+  const dates = [row.expires_at, unfundedDeleteAt(row)]
+    .filter((date) => date != null)
+    .map((date) => new Date(date).toISOString());
+  return dates.sort()[0] ?? "never";
+}
+
 export function vmListSummary(rows: any[]) {
   return rows.map((row) => ({
     name: row.name,
@@ -424,7 +434,7 @@ export function vmListSummary(rows: any[]) {
     pricing: row.effective_pricing_model === "spot" ? "Spot" : "Standard",
     zone: row.zone,
     ip: row.public_ip ?? "",
-    expires: row.expires_at ?? "never",
+    expires: deletesAt(row),
     stops: row.stop_at ?? "never",
     project: row.project_id,
   }));
@@ -447,7 +457,7 @@ export function vmLifecycleSummary(row: any) {
     hostname: row.public_hostname ?? "",
     ip: row.public_ip ?? "",
     ssh_alias: row.ssh_alias ?? "",
-    expires: row.expires_at ?? "never",
+    expires: deletesAt(row),
     stops: row.stop_at ?? "never",
     stop_after_minutes: row.stop_after_minutes ?? null,
     ...(row.error ? { error: row.error } : {}),
@@ -462,6 +472,7 @@ export function volumeListSummary(rows: any[]) {
     zone: row.zone,
     attachment: row.attachment_state,
     vm: row.attached_vm_id ?? "",
+    expires: deletesAt(row),
     monthly_usd: Number(row.size_gb) * Number(row.monthly_price_per_gb),
   }));
 }
