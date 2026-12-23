@@ -29,6 +29,13 @@ export type ManagedComputeCloud = CloudProvider & {
   listInstances: NonNullable<CloudProvider["listInstances"]>;
 };
 
+export type ManagedComputeInstanceStatus =
+  | "starting"
+  | "running"
+  | "stopping"
+  | "stopped"
+  | "error";
+
 export interface ManagedComputeProviderContext {
   config: ComputeVmConfig;
   creds: any;
@@ -170,6 +177,12 @@ export interface ManagedComputeProviderAdapter {
   ): string;
 
   // ---- instance lifecycle ----
+  /** What the instance's own state means, or undefined if the state is empty or not
+   * one that is known: then nothing is done, and it is an error. "stopped" ends the
+   * charge for a running VM. */
+  instanceStatus(
+    instance: RemoteInstance,
+  ): ManagedComputeInstanceStatus | undefined;
   /** Network the instance is placed in, if the provider needs one. */
   resolveSubnetwork(vm: ComputeVmRow): Promise<string | undefined>;
   /** Verify the provider network lockdown before creating an instance. */
