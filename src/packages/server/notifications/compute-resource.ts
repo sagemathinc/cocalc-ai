@@ -4,6 +4,24 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
 import { fundingId } from "@cocalc/util/compute-funding";
 
+/** A course can't pay for a disk, and CoCalc keeps it until delete_at. */
+function scheduledDeletion(notice: ComputeResourceNotice, kind: string) {
+  const date = `${new Date(notice.delete_at!).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const add =
+    "add credit to the course allowance that paid for it, if that allowance is still open. It has to cover the disk for the whole time that CoCalc keeps disks (normally 30 days)";
+  return notice.recipient === "instructor"
+    ? {
+        title: `${kind} of a student will be deleted: ${notice.resource_name}`,
+        body_markdown: `Your course can no longer pay for the disk of a student's ${kind}, "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it. You are not charged for this time. To keep it, you can ${add}. The student got this notice too, and can move it to personal funding or copy the data out.`,
+      }
+    : {
+        title: `${kind} will be deleted: ${notice.resource_name}`,
+        body_markdown: `Your course can no longer pay for the disk of your ${kind} "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it with everything on it. You are not charged for this time. There is no automatic backup. To keep your data, do one of these before then: move it to your own funding (only you can do that; nothing is charged to you otherwise), copy the data out while it has funding, or ask your instructor to ${add}. Files in your CoCalc project are not deleted.`,
+        action_label: "View compute",
+        action_link: "/hosts?tab=vms",
+      };
+}
+
 /** Internal bay-service endpoint. Delivery follows account authority, while the
  * work record and all resource operations remain at the owning bay.
  */
@@ -15,7 +33,12 @@ export async function receiveComputeResourceNotice(
   if (
     !["vm", "volume"].includes(notice.resource_kind) ||
     !["stop", "delete"].includes(notice.action) ||
-    !["requested", "completed"].includes(notice.phase) ||
+    !["requested", "completed", "scheduled"].includes(notice.phase) ||
+    (notice.phase === "scheduled"
+      ? notice.action !== "delete" ||
+        !Number.isFinite(Date.parse(notice.delete_at ?? "")) ||
+        !["student", "instructor"].includes(notice.recipient ?? "")
+      : notice.delete_at != null || notice.recipient != null) ||
     typeof notice.resource_name !== "string" ||
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
@@ -64,12 +87,16 @@ export async function receiveComputeResourceNotice(
             : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
       const summary = {
         notice_type: "billing_compute_resource_lifecycle",
-        title: `${kind} ${action}: ${notice.resource_name}`,
         severity: "warning",
         origin_label: "Compute billing",
-        body_markdown: `${kind} ${action}. ${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
-        action_label: "View compute",
-        action_link: "/hosts?tab=vms",
+        ...(notice.phase === "scheduled"
+          ? scheduledDeletion(notice, kind)
+          : {
+              title: `${kind} ${action}: ${notice.resource_name}`,
+              body_markdown: `${kind} ${action}. ${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
+              action_label: "View compute",
+              action_link: "/hosts?tab=vms",
+            }),
         resource_id: notice.resource_id,
         resource_kind: notice.resource_kind,
         lifecycle_action: notice.action,

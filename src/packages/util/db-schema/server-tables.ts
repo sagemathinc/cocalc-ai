@@ -44,6 +44,7 @@ import "./compute-resource-work";
 import "./compute-revenue-analytics-state";
 import "./admin-alert-state";
 import "./compute-revenue-daily";
+import "./compute-course-retentions";
 import "./compute-site-funded-usage";
 import "./compute-usage-daily";
 import "./compute-vm-funding";

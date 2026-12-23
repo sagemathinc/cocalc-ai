@@ -168,6 +168,21 @@ export function resolveComputeVmConfig(settings: Settings): ComputeVmConfig {
   };
 }
 
+/** How long the site keeps a course's disk that the course can't pay for, and
+ * the cost after which admins are told about it. Nothing that is set means
+ * "delete now": what isn't valid is the default. */
+export async function getCourseRetentionSettings() {
+  const settings: Settings = await getServerSettings();
+  const days = Number(settings.compute_vm_course_retention_days);
+  return {
+    days: Number.isInteger(days) && days >= 7 && days <= 365 ? days : 30,
+    alert_usd: positiveNumber(
+      settings.compute_vm_course_retention_alert_usd,
+      25,
+    ),
+  };
+}
+
 export function computeVmUiEnabled(settings: Settings): boolean {
   try {
     const environment = environmentFromSettings(settings);

@@ -4,7 +4,7 @@
  */
 import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import type {
-  CheckComputeVmFundingRequest,
+  ReadComputeVmFundingRequest,
   ComputeVmFallbackDecision,
 } from "@cocalc/util/compute-vm-funding";
 import { fundingBudgetSummary } from "@cocalc/util/compute-funding";
@@ -25,7 +25,7 @@ import {
  * Security/policy failures and uncertain meters throw, rather than imply consent.
  */
 export async function getComputeVmFallbackDecisionLocal(
-  opts: Pick<CheckComputeVmFundingRequest, "account_id" | "binding">,
+  opts: ReadComputeVmFundingRequest,
 ): Promise<ComputeVmFallbackDecision> {
   return await withFundingAccountTransaction(opts.account_id, async (db) => {
     const { pool, grant, reservation, binding } =
@@ -40,6 +40,17 @@ export async function getComputeVmFallbackDecisionLocal(
       resource_generation: binding.resource_generation,
       as_of: now.toISOString(),
     };
+    const { storage_usd } = opts;
+    if (storage_usd != null) {
+      decision.storage_covered = [pool, grant].every(
+        (b) =>
+          ["active", "scheduled"].includes(b.state) &&
+          b.starts_at <= now &&
+          b.ends_at > now &&
+          toDecimal(fundingBudgetSummary(b).available_usd).gte(storage_usd),
+      );
+      return decision;
+    }
     const request = reservation.pricing_snapshot.request;
     // A changed security authorization is never an exhaustion/expiry fallback.
     if (

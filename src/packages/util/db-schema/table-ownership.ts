@@ -1084,6 +1084,16 @@ export const TABLE_OWNERSHIP = {
     notes:
       "Site-funded provider usage evidence remains with the resource's worker bay, independently of its beneficiary's account home.",
   }),
+  ...entries(["compute_course_retentions"], {
+    ownership: "stable-bay",
+    authority: "owning_bay_id",
+    portability: "stable",
+    secondary_reference_fields: {
+      owner_account_id: "The student, who gets the notices at their home bay.",
+    },
+    notes:
+      "Also names the instructor (payer_account_id), who gets the notices at their home bay, where it is asked if the course can pay. How long the site keeps a course's disk after its funding ended. Stays with the VM or volume at its owning bay; account rehome doesn't move it.",
+  }),
   ...entries(["compute_vm_turn_grants"], {
     ownership: "account-home",
     authority: "owner_account_id",

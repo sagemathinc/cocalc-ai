@@ -22,6 +22,7 @@ import type {
   LookupComputeVmFundingRequest,
   ComputeVmFallbackDecision,
   CheckComputeVmFundingRequest,
+  ReadComputeVmFundingRequest,
   SettleComputeVmFundingRequest,
   ComputeVmFundingBinding,
   ComputeVmFundingSettlement,
@@ -4032,7 +4033,7 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
     opts: LookupComputeVmFundingRequest,
   ) => Promise<ComputeVmFundingBinding | null>;
   getComputeVmFallbackDecision: (
-    opts: Pick<CheckComputeVmFundingRequest, "account_id" | "binding">,
+    opts: ReadComputeVmFundingRequest,
   ) => Promise<ComputeVmFallbackDecision>;
   checkComputeVmFunding: (
     opts: CheckComputeVmFundingRequest,

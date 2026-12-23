@@ -3,11 +3,11 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
-// Nothing that belongs to a course is deleted because its funding ended. When
-// the hold for its stopped storage ends, the hold is released (vm-settlement)
-// and the disk is kept. From then on the site pays. That cost is not booked
-// anywhere: it is estimated from the resources themselves, and admins are told
-// about it once a day.
+// When the hold for a course's stopped storage ends, the hold is released
+// (vm-settlement) and the disk is kept. From then on the site pays, for a
+// limited time (course-retention). That cost is not booked anywhere: it is
+// estimated from the resources themselves, and admins are told about it once a
+// day.
 
 import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
@@ -16,6 +16,7 @@ import getAdmins from "@cocalc/server/accounts/admins";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { toDecimal } from "@cocalc/util/money";
 import { vmHasBootStorage } from "../boot-storage";
+import { getCourseRetentionSettings } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { effectiveComputeVolumeSizeGb } from "../volume-size";
 
@@ -45,13 +46,12 @@ export interface RetainedCourseResource {
    * Undefined if its funding can't be read. */
   since?: Date;
   hourly: ReturnType<typeof toDecimal>;
+  /** Set if no hold pays for any of it anymore: the funding that ended. */
+  ended_epoch?: string;
+  /** how long it is kept (course-retention) */
+  retention?: { id: string; state: string; delete_at: Date; reason?: string };
   /** what an admin has to look at */
   problems: string[];
-}
-
-interface Kept {
-  problems: string[];
-  hourly: () => ReturnType<typeof toDecimal>;
 }
 
 type Row = { now: Date; create_attempted: boolean } & (
@@ -59,12 +59,9 @@ type Row = { now: Date; create_attempted: boolean } & (
   | ComputeVolumeRow
 );
 
-/** The storage and what it costs, whatever its funding says. Undefined if there
- * is none. */
-function retainedVm(
-  vm: ComputeVmRow,
-  create_attempted: boolean,
-): Kept | undefined {
+/** The storage and its cost, whatever its funding says. Undefined if there is
+ * none. */
+function retainedVm(vm: ComputeVmRow, create_attempted: boolean) {
   const { billing, provider_create } = vm.metadata;
   const problems: string[] = [];
   if (!vmHasBootStorage(vm)) {
@@ -77,34 +74,30 @@ function retainedVm(
   if (!stopped) problems.push("NOT CONFIRMED AS STOPPED");
   return {
     problems,
-    hourly: () =>
-      hourlyCost(
-        stopped
-          ? billing.stopped_rate
-          : billing.running_rates?.[vm.effective_pricing_model],
-      ),
+    hourly: hourlyCost(
+      (!stopped && billing.running_rates?.[vm.effective_pricing_model]) ||
+        billing.stopped_rate,
+    ),
   };
 }
 
-function retainedVolume(volume: ComputeVolumeRow): Kept {
+function retainedVolume(volume: ComputeVolumeRow) {
   const { billing, provider } = volume.metadata;
   const problems: string[] = [];
   if (!volume.ready_at)
     problems.push("CREATION NOT CONFIRMED, it may not exist");
+  // The rate is that of the wanted size, also if the volume never grew to it.
+  const billed = (size_gb: number) =>
+    effectiveComputeVolumeSizeGb(volume.provider, size_gb);
+  const priced = billed(volume.desired_size_gb);
+  const confirmed = volume.ready_at
+    ? billed(provider?.size_gb ?? volume.effective_size_gb)
+    : priced;
   if (volume.ready_at && volume.state === "failed")
     problems.push(`FAILED: ${volume.error ?? "unknown error"}`);
   return {
     problems,
-    hourly: () => {
-      // The rate is that of the wanted size, also if the volume never grew to it.
-      const billed = (size_gb: number) =>
-        effectiveComputeVolumeSizeGb(volume.provider, size_gb);
-      const priced = billed(volume.desired_size_gb);
-      const confirmed = volume.ready_at
-        ? billed(provider?.size_gb ?? volume.effective_size_gb)
-        : priced;
-      return hourlyCost(billing.rate).mul(confirmed).div(priced);
-    },
+    hourly: hourlyCost(billing.rate).mul(confirmed).div(priced),
   };
 }
 
@@ -112,7 +105,12 @@ function retainedVolume(volume: ComputeVolumeRow): Kept {
 function retained(
   kind: RetainedCourseResource["kind"],
   row: Row,
-): Pick<RetainedCourseResource, "since" | "hourly" | "problems"> | undefined {
+):
+  | Pick<
+      RetainedCourseResource,
+      "since" | "hourly" | "problems" | "ended_epoch"
+    >
+  | undefined {
   const funding = row.metadata.billing.course_funding;
   const now = row.now.valueOf();
   const ends = (slices: any[]) =>
@@ -127,17 +125,15 @@ function retained(
   const since = Math.min(...paid);
   if (now < since) return;
   const allEnded = Math.max(...ends([funding, ...growth]));
-  let hourly = toDecimal(0);
-  let storage: Kept | undefined = { problems: [], hourly: () => hourly };
+  let storage: ReturnType<typeof retainedVm>;
   try {
     storage =
       kind === "VM"
         ? retainedVm(row as ComputeVmRow, row.create_attempted)
         : retainedVolume(row as ComputeVolumeRow);
-    if (storage) hourly = storage.hourly();
   } catch (err) {
-    // (e.g. it has no rate, or its provider was removed)
-    storage!.problems.push(`COST UNKNOWN: ${err}`);
+    // (e.g. a provider that was removed)
+    storage = { hourly: toDecimal(0), problems: [`COST UNKNOWN: ${err}`] };
   }
   const problems: string[] = [];
   if (now - since >= OVERDUE_MS) {
@@ -164,7 +160,8 @@ function retained(
     );
   return {
     since: new Date(since),
-    hourly,
+    hourly: storage?.hourly ?? toDecimal(0),
+    ended_epoch: now >= last ? funding.funding_epoch : undefined,
     problems: [...problems, ...(storage?.problems ?? [])],
   };
 }
@@ -176,6 +173,15 @@ export async function listRetainedCourseStorage(): Promise<
   RetainedCourseResource[]
 > {
   const result: RetainedCourseResource[] = [];
+  const retentions = new Map(
+    (
+      await getPool().query(
+        `SELECT id,resource_id,state,delete_at,reason FROM compute_course_retentions
+         WHERE owning_bay_id=$1 AND state IN ('active','held')`,
+        [getConfiguredBayId()],
+      )
+    ).rows.map((row) => [row.resource_id, row]),
+  );
   for (const [kind, table] of [
     ["VM", "compute_vms"],
     ["Volume", "compute_volumes"],
@@ -204,18 +210,16 @@ export async function listRetainedCourseStorage(): Promise<
           id: row.id,
           name: row.name,
           owner_account_id: row.owner_account_id,
+          retention: retentions.get(row.id),
           ...found,
         });
     }
   }
-  return result.sort(
-    (a, b) =>
-      Number(b.problems.length > 0) - Number(a.problems.length > 0) ||
-      b.hourly.cmp(a.hourly),
-  );
+  return result;
 }
 
-/** At most one alert a day, listing what the site pays for now, problems first.
+/** At most one alert a day, listing what the site pays for now: first what an
+ * admin has to decide, then problems.
  * Throws if it can't be delivered, so that the worker tries again. */
 export async function alertRetainedCourseStorage(): Promise<void> {
   const resources = await listRetainedCourseStorage();
@@ -225,6 +229,7 @@ export async function alertRetainedCourseStorage(): Promise<void> {
     throw new Error(
       `no admin to tell about ${resources.length} course VMs and volumes the site pays for`,
     );
+  const { alert_usd } = await getCourseRetentionSettings();
   const now = Date.now();
   const soFar = (r: RetainedCourseResource) =>
     r.since
@@ -233,6 +238,22 @@ export async function alertRetainedCourseStorage(): Promise<void> {
   const sum = (f: (r: RetainedCourseResource) => typeof r.hourly) =>
     resources.reduce((total, r) => total.plus(f(r)), toDecimal(0)).toFixed(2);
   const monthly = (r: RetainedCourseResource) => r.hourly.mul(HOURS_PER_MONTH);
+  const held = (r: RetainedCourseResource) =>
+    Number(r.retention?.state === "held");
+  for (const r of resources)
+    if (soFar(r).gt(alert_usd)) r.problems.push(`COST MORE THAN $${alert_usd}`);
+  resources.sort(
+    (a, b) =>
+      held(b) - held(a) ||
+      Number(b.problems.length > 0) - Number(a.problems.length > 0) ||
+      b.hourly.cmp(a.hourly),
+  );
+  const kept = ({ retention }: RetainedCourseResource) =>
+    !retention
+      ? "no deletion date (the course can pay, or its time hasn't started)"
+      : retention.state === "held"
+        ? `HELD, YOU HAVE TO DECIDE (retention ${retention.id}): ${retention.reason}`
+        : `to be deleted ${retention.delete_at.toISOString()}`;
   const problems = resources.filter((r) => r.problems.length).length;
   const listed = resources.slice(0, ALERT_MAX_LISTED);
   if (resources.length > listed.length)
@@ -240,7 +261,7 @@ export async function alertRetainedCourseStorage(): Promise<void> {
   await adminAlert({
     subject: `Course VMs and volumes without funding (bay ${getConfiguredBayId()})`,
     body: [
-      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. They are not deleted automatically, and nobody else is charged. The cost is not booked anywhere. "So far" is today's full monthly cost for all the time since the first hold ended, so it is too high for a volume that grew or was partly paid by the course. A cost that is unknown counts as 0.`,
+      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. Nobody else is charged. A disk that its course can't pay for is deleted at the date shown, after three notices to the student and the instructor. One marked HELD, listed first, is not deleted before an admin decides, because a notice could not be delivered: see "Course Resources Kept After Funding Ends" in docs/course-sponsored-compute-operations.md. The cost is not booked anywhere. "So far" is today's full monthly cost for all the time since the first hold ended, so it is too high for a volume that grew or was partly paid by the course. A cost that is unknown counts as 0.`,
       ...(problems
         ? [
             "",
@@ -250,7 +271,7 @@ export async function alertRetainedCourseStorage(): Promise<void> {
       "",
       ...listed.map(
         (r) =>
-          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${monthly(r).toFixed(2)}/month since ${r.since?.toISOString() ?? "unknown"}, $${soFar(r).toFixed(2)} so far${r.problems.map((p) => ` - ${p}`).join("")}`,
+          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${monthly(r).toFixed(2)}/month since ${r.since?.toISOString() ?? "unknown"}, $${soFar(r).toFixed(2)} so far, ${kept(r)}${r.problems.map((p) => ` - ${p}`).join("")}`,
       ),
       ...(resources.length > listed.length
         ? [

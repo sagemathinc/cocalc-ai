@@ -47,6 +47,7 @@ import {
   startStopSchedule,
 } from "@cocalc/server/compute/scheduled-stop";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
+import { addRetentionDates } from "@cocalc/server/compute/funding/course-retention";
 import {
   hasCourseVolumeFunding,
   publicVolumeFundingStatus,
@@ -520,24 +521,36 @@ async function publicVms(vms: ComputeVmRow[]): Promise<ComputeVm[]> {
   const timingsByVmId = new Map(
     timings.map((timing) => [timing.vm_id, timing]),
   );
-  return await Promise.all(
+  const result = await Promise.all(
     vms.map((vm) => publicVmWithTiming(vm, timingsByVmId.get(vm.id))),
   );
+  await addRetentionDates(result);
+  return result;
 }
 
 async function publicVm(vm: ComputeVmRow): Promise<ComputeVm> {
   return (await publicVms([vm]))[0]!;
 }
 
-function publicVolume(volume: ComputeVolumeRow): ComputeVolume {
-  const { idempotency_key: _key, ...result } = volume;
-  const status = publicVolumeFundingStatus(volume);
-  return {
-    ...result,
-    metadata: publicComputeVmMetadata(volume.metadata),
-    funding_source: status?.source,
-    funding_status: status,
-  };
+async function publicVolumes(
+  volumes: ComputeVolumeRow[],
+): Promise<ComputeVolume[]> {
+  const result = volumes.map((volume) => {
+    const { idempotency_key: _key, ...rest } = volume;
+    const status = publicVolumeFundingStatus(volume);
+    return {
+      ...rest,
+      metadata: publicComputeVmMetadata(volume.metadata),
+      funding_source: status?.source,
+      funding_status: status,
+    };
+  });
+  await addRetentionDates(result);
+  return result;
+}
+
+async function publicVolume(volume: ComputeVolumeRow): Promise<ComputeVolume> {
+  return (await publicVolumes([volume]))[0]!;
 }
 
 async function resolveOwned(
@@ -1700,13 +1713,13 @@ export async function listVolumes(opts: {
       account_id: accountId,
       kind: "volume",
     });
-  return (
+  return await publicVolumes(
     await listOwnedComputeVolumes({
       owner_account_id: accountId,
       project_id: opts.project_id,
       include_deleted: opts.include_deleted,
-    })
-  ).map(publicVolume);
+    }),
+  );
 }
 
 export async function getVolume(opts: {
@@ -2282,12 +2295,12 @@ export async function listProjectVolumes(opts: {
       kind: "volume",
       include_deleted: opts.include_deleted,
     });
-  return (
+  return await publicVolumes(
     await listProjectComputeVolumes({
       project_id: projectId,
       include_deleted: opts.include_deleted,
-    })
-  ).map(publicVolume);
+    }),
+  );
 }
 
 export async function getProjectVolume(opts: {

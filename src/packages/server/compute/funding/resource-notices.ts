@@ -11,6 +11,23 @@ import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
 const logger = getLogger("compute:funding:resource-notices");
 let cursor = "00000000-0000-0000-0000-000000000000";
 
+/** Returns when the notice is stored at the account's home bay. Sending it again
+ * with the same id changes nothing. */
+export async function sendComputeResourceNotice(
+  notice: ComputeResourceNotice,
+): Promise<void> {
+  const { home_bay_id: home } = await resolveAccountHomeBay({
+    account_id: notice.account_id,
+  });
+  if (home === getConfiguredBayId()) await receiveComputeResourceNotice(notice);
+  else
+    await createInterBayAccountLocalClient({
+      client: getInterBayFabricClient(),
+      dest_bay: home,
+      timeout: 5000,
+    }).computeFundingReceiveResourceNotice(notice);
+}
+
 /** Work is durable before notification delivery starts. Never GC undelivered
  * funded work if work-queue retention is introduced. No provider action waits
  * for email or an account bay; lost replies retry the same account-home event.
@@ -65,9 +82,6 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         continue;
       }
       const phase = row.state === "done" ? "completed" : "requested";
-      const { home_bay_id: home } = await resolveAccountHomeBay({
-        account_id: row.account_id,
-      });
       // Multiple intents (timer, funding sweep, manual stop) can converge on
       // the same provider-confirmed edge. Emit its completion only once.
       const edge =
@@ -94,14 +108,7 @@ export async function deliverComputeResourceNotices(): Promise<void> {
           : row.created_at
         ).toISOString(),
       };
-      if (home === getConfiguredBayId())
-        await receiveComputeResourceNotice(notice);
-      else
-        await createInterBayAccountLocalClient({
-          client: getInterBayFabricClient(),
-          dest_bay: home,
-          timeout: 5000,
-        }).computeFundingReceiveResourceNotice(notice);
+      await sendComputeResourceNotice(notice);
       await getPool().query(
         `UPDATE compute_resource_work SET payload=COALESCE(payload,'{}') || $2::jsonb WHERE id=$1`,
         [row.id, JSON.stringify({ [`funding_notice_${phase}`]: true })],

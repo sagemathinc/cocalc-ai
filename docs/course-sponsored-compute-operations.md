@@ -209,11 +209,11 @@ the originating operation before attempting a correction.
 
 ## Course Resources Kept After Funding Ends
 
-The end of course funding stops a VM but never queues the deletion of a course
-VM or volume. The storage reserve pays for the stopped disk until the binding's
-`storage_delete_at` (up to 72 hours). Settlement then releases the rest of the
-hold, so the pool can close, and the site pays. Nothing more is charged to the
-instructor or the student.
+The end of course funding stops a VM. The storage reserve pays for the stopped
+disk until the binding's `storage_delete_at` (up to 72 hours). Settlement then
+releases the rest of the hold, so the pool can close, and the site pays, for a
+limited time (next section). Nothing more is charged to the instructor or the
+student.
 
 **The site's cost is shown, not booked.** There are no rows for it in
 `compute_site_funded_usage` or `purchases`. Once a day, admins get an alert with
@@ -239,8 +239,64 @@ its settlement works. These problems are marked and listed first:
   includes volumes that the provider never got a request for.
 - `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`, `FUNDING CAN'T BE READ`.
 
+- `COST MORE THAN $25`: so far, for one disk. The admin setting *Course Disk
+  Cost Alert USD* changes the amount.
+
 If no admin can be told, the worker logs an error and tries again after ten
 minutes.
+
+### How long they are kept
+
+If the course can still pay for the disk, the site keeps it without a time limit
+(it doesn't charge the course for this time yet). "Can pay" means that the pool
+and the grant are active and within their dates, and that each has unreserved
+credit for this disk, at its current rate, for the whole retention period.
+
+Once the course can't pay, one row in `compute_course_retentions`, on the bay of
+the resource, records the time that is left:
+
+- The disk is deleted 30 days after the row starts. The admin setting *Course Disk
+  Retention Days* (7 to 365) changes this for rows that start later. Any other
+  value means 30.
+- The student and the instructor are told at the start, 7 days before and 1 day
+  before. A notice counts when it is stored at the account's home bay. A late one
+  moves the date, so that 7 days or 1 day remain. So after a long outage of the
+  workers nothing is deleted without its notices.
+- The row ends (`state='ended'`, with the `reason`) if the course can pay again,
+  the VM starts, the owner moves the disk to personal funding, or it is deleted.
+  If the course could pay for a while and then can't again, the next row gets only
+  the days that were left, but at least 7. A new full period needs a new hold,
+  such as that of a restart.
+- The deletion is what the owner's own would be. Its event in
+  `compute_resource_events` has the reason `retention-expired`. A volume attached
+  to a stopped VM waits until the VM's own time is over.
+- If the resource or the course's credit can't be read, nothing changes. The
+  worker tries every hour and logs `course retention unchanged`.
+
+If a notice can't be delivered for 3 days, the row becomes `held`: the disk is not
+deleted before an admin decides, and the daily alert lists it first with the id of
+the row and the error. Decide on the database of that bay, and fill in your own
+account id. To keep the disk for more days (all three notices are sent again):
+
+```sql
+-- retention: keep
+UPDATE compute_course_retentions
+   SET state='active', delete_at=NOW() + interval '30 days', notices='{}',
+       reason='admin-keep', actor_account_id='YOUR_ACCOUNT_ID'
+ WHERE id='RETENTION_ID' AND state='held';
+```
+
+To delete it at the next sweep, within an hour, without the missing notices:
+
+```sql
+-- retention: delete
+UPDATE compute_course_retentions
+   SET state='active', reason='admin-delete', actor_account_id='YOUR_ACCOUNT_ID'
+ WHERE id='RETENTION_ID' AND state='held';
+```
+
+Each must report `UPDATE 1`. Even then nothing is deleted if the course can pay
+again, or the VM was started or moved to personal funding.
 
 If the pool or grant has less reserved than its holds (its accounting is wrong),
 settlement still charges all recorded usage, but takes from the reserve only
@@ -253,58 +309,44 @@ missing backing, stays marked until its cause is corrected.
 funding ended, and new workers do what is queued. So before the first upgrade to a
 version with this rule, and again if an older version ran since:
 
-1. Stop every unit of the bay that runs CoCalc server code: all hubs
-   (`systemctl list-units 'hub@*'`) and any separate worker units. List the active
-   units instead of trusting the configured number: a unit left over from an
-   earlier deployment runs old code too.
+1. Stop every hub and worker of the bay. List the active units
+   (`systemctl list-units 'hub@*'`) instead of trusting the configured number:
+   a unit left over from an earlier deployment runs old code too.
 2. Wait for deletions that the provider is still doing.
-3. Run this query on the bay's database. It lists VMs and volumes that aren't
-   deleted yet and
-   - belong to a course and are to be deleted, or have deletion work that isn't
-     done (queued, claimed or failed);
-   - have deletion work from a funding deadline that isn't done, whatever their
-     funding says;
-   - have course funding data without a readable binding, for example because the
-     answer to its reservation was lost.
+3. Run this query on the bay's database. It shows a course's resources that are to
+   be deleted, or have deletion work in any unfinished state, claimed or not, or
+   work that failed.
 
 ```sql
-WITH resource AS (
-  SELECT 'vm' AS kind, id, state, desired_state, deleted_at,
-         metadata#>'{billing,course_funding}' AS funding FROM compute_vms
-  UNION ALL
-  SELECT 'volume', id, state, desired_state, deleted_at,
-         metadata#>'{billing,course_funding}' FROM compute_volumes
-), deletion AS (
-  SELECT resource_id, idempotency_key, state FROM compute_resource_work
-   WHERE state IS DISTINCT FROM 'done' AND action IN ('delete','delete_volume')
-), checked AS (
-  SELECT resource.*, funding#>>'{binding,source,kind}' AS source,
-         deletion.idempotency_key AS work, deletion.state AS work_state
-    FROM resource FULL JOIN deletion ON deletion.resource_id=resource.id
+WITH course AS (
+  SELECT 'vm' AS kind, id, state, desired_state FROM compute_vms
    WHERE deleted_at IS NULL
+     AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+  UNION ALL
+  SELECT 'volume', id, state, desired_state FROM compute_volumes
+   WHERE deleted_at IS NULL
+     AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
 )
-SELECT kind, id, state, desired_state, source, work, work_state FROM checked
- WHERE (source='course' AND (desired_state='deleted' OR work IS NOT NULL))
-    OR work LIKE 'course-delete:%' OR work LIKE 'course-volume-delete:%'
-    OR (jsonb_typeof(funding) <> 'null'
-        AND COALESCE(source,'') NOT IN ('course','personal'));
+SELECT * FROM course
+ WHERE desired_state='deleted'
+    OR EXISTS (SELECT 1 FROM compute_resource_work AS work
+                WHERE work.resource_id=course.id
+                  AND work.state <> 'done'
+                  AND work.action IN ('delete','delete_volume'));
 ```
 
-4. Any row or error stops the upgrade, also if a user asked for the deletion. **Do
-   not start the old version again to finish it:** its sweeps run first, and can
-   queue the deletion of other resources whose funding ended meanwhile. Keep all
-   units stopped, let a developer decide on each row and correct only that one,
-   and run the query again.
+4. Any row or error stops the upgrade. If a user asked for the deletion, start the
+   old version again and let it finish. For anything else, ask the developers.
 5. Do this on every bay, and record who ran it, when, and that there were 0 rows.
-
-**Never go back to a version without this rule** while a course's VM or volume
-exists: its first sweep would delete the ones that are kept.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
 A closed pool cannot be reopened. The owner can also switch a kept resource to
 personal funding, or delete it. A user's deletion, an explicit VM deletion
 deadline and personal funding deadlines still delete.
+
+The site's terms must say that a disk is deleted after these notices before
+courses use this.
 
 ## Safe Disablement And Rollback
 

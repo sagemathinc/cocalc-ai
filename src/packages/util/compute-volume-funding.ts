@@ -31,6 +31,8 @@ export interface ComputeVolumeFundingStatus {
   storage_delete_at?: string;
   /** course funding: the end of the storage reserve; the volume is kept */
   storage_funded_until?: string;
+  /** the course can't pay for the volume: CoCalc keeps it until then */
+  retained_until?: string;
 }
 
 export const SPONSORED_VOLUME_UNSUPPORTED =

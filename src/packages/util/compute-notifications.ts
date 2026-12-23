@@ -18,7 +18,11 @@ export interface ComputeResourceNotice {
   resource_kind: "vm" | "volume";
   resource_name: string;
   action: "stop" | "delete";
-  phase: "requested" | "completed";
+  /** scheduled: a course's disk is deleted at delete_at (only this has the
+   * two fields after it) */
+  phase: "requested" | "completed" | "scheduled";
+  delete_at?: string;
+  recipient?: "student" | "instructor";
   observed_at: string;
   /** Why CoCalc stopped it, when not the user or a schedule. */
   reason?: "spot_price_above_max";

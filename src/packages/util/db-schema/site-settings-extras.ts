@@ -400,6 +400,8 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_max_volume_gb"
   | "compute_vm_unfunded_volume_delete_days"
   | "compute_vm_unfunded_volume_max_exposure_usd"
+  | "compute_vm_course_retention_days"
+  | "compute_vm_course_retention_alert_usd"
   | "hyperstack_spend_alert_hourly_usd"
   | "hyperstack_spend_alert_daily_usd"
   | "hyperstack_spend_alert_balance_usd"
@@ -2160,6 +2162,26 @@ export const EXTRAS: SettingsExtras = {
     name: "Managed Compute VMs: Unfunded Volume Maximum Exposure USD",
     desc: "Delete a detached unfunded persistent home volume early when its estimated retained-storage exposure reaches this amount.",
     default: "100",
+    to_val: toFloat,
+    valid: onlyPosFloat,
+    tags: ["Cloud", "Pay as you Go", "Security"],
+    group: "Compute / Managed VMs",
+    subgroup: "Limits",
+  },
+  compute_vm_course_retention_days: {
+    name: "Managed Compute VMs: Course Disk Retention Days",
+    desc: "The site pays for a course's stopped VM or unused volume for this many days after the course can no longer pay for it, and then deletes it. Student and instructor are told at the start, 7 days before and 1 day before. From 7 to 365; anything else means 30. A change applies to disks whose time starts after it.",
+    default: "30",
+    to_val: to_int,
+    valid: (val) => only_pos_int(val) && to_int(val) >= 7 && to_int(val) <= 365,
+    tags: ["Cloud", "Pay as you Go", "Security"],
+    group: "Compute / Managed VMs",
+    subgroup: "Limits",
+  },
+  compute_vm_course_retention_alert_usd: {
+    name: "Managed Compute VMs: Course Disk Cost Alert USD",
+    desc: "The daily alert to admins about course disks that the site pays for marks a disk that has cost the site more than this. Anything but a positive number means 25.",
+    default: "25",
     to_val: toFloat,
     valid: onlyPosFloat,
     tags: ["Cloud", "Pay as you Go", "Security"],
