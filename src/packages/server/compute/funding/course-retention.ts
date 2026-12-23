@@ -463,11 +463,17 @@ export async function addRetentionDates(
       !(Date.parse(s.storage_funded_until ?? "") > Date.now()),
   );
   if (!ended.length) return;
-  const { rows } = await getPool().query(
-    `SELECT resource_id,funding_epoch,delete_at FROM compute_course_retentions
+  const { rows } = await getPool()
+    .query(
+      `SELECT resource_id,funding_epoch,delete_at FROM compute_course_retentions
      WHERE resource_id=ANY($1::uuid[]) AND state='active'`,
-    [ended.map(({ id }) => id)],
-  );
+      [ended.map(({ id }) => id)],
+    )
+    .catch((err) => {
+      // The table doesn't exist yet: a hub can start before the schema update.
+      if (err?.code === "42P01") return { rows: [] };
+      throw err;
+    });
   for (const { id, funding_status } of ended) {
     const row = rows.find((r) => r.resource_id === id);
     if (row && row.funding_epoch === (funding_status!.funding_version ?? id))

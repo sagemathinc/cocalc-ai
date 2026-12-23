@@ -260,6 +260,36 @@ const status = async (f: Fixture) => {
   return resource.funding_status!.retained_until;
 };
 
+it("lists a course's disk without a date until the schema update made the table", async () => {
+  const list = async () => {
+    const resource = {
+      id: randomUUID(),
+      funding_status: { source: { kind: "course" } },
+    };
+    await addRetentionDates([resource]);
+    return resource;
+  };
+  const pool = getPool();
+  const query = pool.query.bind(pool) as (...args: any[]) => any;
+  const spy = jest.spyOn(pool, "query") as jest.SpyInstance;
+  try {
+    // (the database's own error for a table that isn't there)
+    spy.mockImplementation((sql: string, ...args) =>
+      query(sql.replace("compute_course_retentions", "not_made_yet"), ...args),
+    );
+    expect((await list()).funding_status).toEqual({
+      source: { kind: "course" },
+    });
+    // any other error is one
+    spy.mockImplementation((sql: string, ...args) =>
+      query(sql.replace("funding_epoch", "no_such_column"), ...args),
+    );
+    await expect(list()).rejects.toMatchObject({ code: "42703" });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
 it.each(["vm", "volume"])(
   "keeps a %s for 30 days after its hold, tells both three times, and deletes it",
   async (kind) => {
