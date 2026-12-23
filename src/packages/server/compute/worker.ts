@@ -460,11 +460,8 @@ async function settleStoppedBilling(vm: ComputeVmRow) {
     return await reconcileVmBilling(vm, "stopped");
   }
   // Nothing says when it stopped: owed from now on, however long it then
-  // takes to settle. (Never before the charge that it ends, if this worker's
-  // clock is behind.)
-  const at = new Date(
-    Math.max(Date.now(), vm.billing_updated_at?.valueOf() ?? 0),
-  );
+  // takes to settle.
+  const at = new Date();
   const { vm: row } = await updateComputeVmIf(
     vm.id,
     (row) => !owedStop(row),

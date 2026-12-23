@@ -1734,13 +1734,15 @@ describe("a funding switch interrupted, by the real worker and its selection", (
   );
 
   it.each([
-    ["stopped", false],
-    ["stopped", true],
-    ["running", false],
-    ["running", true],
+    ["stopped", "the switch", false],
+    ["stopped", "the switch", true],
+    ["stopped", "the periodic pass", false],
+    ["running", "the switch", false],
+    ["running", "the switch", true],
+    ["running", "the periodic pass", false],
   ] as const)(
-    "a %s VM (home bay elsewhere: %s), taken over by a worker whose clock is behind: billed on the new lane from where the old one ended",
-    async (state, elsewhere) => {
+    "a %s VM, repaired by %s of a worker whose clock is behind (home bay elsewhere: %s): billed again from where the old lane ended",
+    async (state, by, elsewhere) => {
       const vm =
         state === "stopped" ? await stoppedVm("nebius") : await readyVm();
       remoteHome = elsewhere;
@@ -1755,18 +1757,19 @@ describe("a funding switch interrupted, by the real worker and its selection", (
       lostBefore = 0;
       expect(await open(vm)).toEqual([]);
       setTime(at - 5 * MINUTE);
-      await lostSwitch(vm);
+      const again = by === "the switch";
+      if (again) await lostSwitch(vm);
       await workerLoop(vm);
       expect(await workOf(vm)).toContainEqual(
         expect.objectContaining({
-          action: "funding_transition",
+          action: again ? "funding_transition" : "reconcile",
           state: "done",
         }),
       );
       expect(await open(vm)).toEqual([{ state, from: at, to: null }]);
       const row = (await getComputeVmById(vm.id))!;
       expect(row).toMatchObject({
-        funding_mode: "account-postpaid",
+        funding_mode: again ? "account-postpaid" : "account-prepaid",
         billing_state: state,
       });
       // a later pass has nothing to change
@@ -1778,6 +1781,20 @@ describe("a funding switch interrupted, by the real worker and its selection", (
     },
     60_000,
   );
+
+  it("done by a worker whose clock is behind the open charge: that charge is worth nothing, and the new lane begins with it", async () => {
+    const vm = await stoppedVm("nebius");
+    await switchFunding(vm, stoppedAt - 5 * MINUTE);
+    expect(await ledger(vm)).toEqual([
+      charged(stoppedAt)[0],
+      { state: "stopped", from: stoppedAt, to: stoppedAt },
+      { state: "stopped", from: stoppedAt, to: null },
+    ]);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      funding_mode: "account-postpaid",
+      billing_state: "stopped",
+    });
+  });
 
   it("a stop refused while the billing is interrupted: the VM is not said to be billed, and then is", async () => {
     const vm = await stoppedVm("nebius");
@@ -1845,6 +1862,43 @@ describe("site-funded", () => {
       ]);
       expect(await getComputeVmById(vm.id)).toMatchObject({
         billing_state: "site-funded-stopped",
+      });
+    },
+  );
+
+  // (the pass has read the VMs before: held in this one's purchase call, or
+  // in that of one before it)
+  it.each(["this VM", "another VM"])(
+    "the periodic pass, held at %s while a VM is stopped and switched to the account, leaves its new billing",
+    async (heldAt) => {
+      const site = {
+        owner_account_id: randomUUID(),
+        funding_mode: "site-funded" as const,
+        billing_state: "site-funded-running",
+        state: "ready",
+        desired_state: "running" as const,
+      };
+      if (heldAt === "another VM") await runningVm("gcp", site);
+      const vm = await runningVm("gcp", site);
+      const at = stoppedAt + HOUR;
+      let before: any;
+      beforeLedger = async () => {
+        await getPool().query(
+          "UPDATE compute_vms SET desired_state='stopped' WHERE id=$1",
+          [vm.id],
+        );
+        await work(vm, "stop", stoppedAt);
+        await switchFunding(vm, at, "account-prepaid");
+        before = await ledger(vm);
+        setTime(at + HOUR);
+      };
+      setTime(stoppedAt - MINUTE);
+      await enforceComputeVmFunding();
+      expect(before).toEqual([{ state: "stopped", from: at, to: null }]);
+      expect(await ledger(vm)).toEqual(before);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        billing_state: "stopped",
+        funding_mode: "account-prepaid",
       });
     },
   );
