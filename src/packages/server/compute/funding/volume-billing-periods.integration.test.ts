@@ -2944,6 +2944,7 @@ describe("a funding switch interrupted, 4 h at 0.36/h: every hour is still paid 
     const after = await row(id);
     expect(after.funding_mode).toBe(payer(from, to));
     expect(after.metadata.billing.pending_funding_mode ?? null).toBeNull();
+    expect(after.metadata.billing.switch_at).toBeUndefined();
     if (then !== "deleted") {
       expect(after.billing_state).toBe(
         after.funding_mode === "site-funded"
@@ -2993,6 +2994,7 @@ describe("a funding switch interrupted, 4 h at 0.36/h: every hour is still paid 
     await reconcile(id, "account-prepaid");
     await pass(id, 4);
     await beginComputeVolumeFundingTransition(id, "account-postpaid");
+    const stale = await row(id);
     interruptions["the close never arrived"]();
     await work(id, "funding_transition", {
       funding_mode: "account-postpaid",
@@ -3002,6 +3004,9 @@ describe("a funding switch interrupted, 4 h at 0.36/h: every hour is still paid 
     await reconcile(id, "account-prepaid");
     expect(billingCalls(id)).toHaveLength(calls);
     expect(await row(id)).toEqual(before);
+    // (nor does an older snapshot, written back, lose its time)
+    await updateComputeVolume(id, { metadata: stale.metadata });
+    expect((await row(id)).metadata).toEqual(before.metadata);
   });
 
   it("before the volume was ready: billed from then, and switched at a new time", async () => {
