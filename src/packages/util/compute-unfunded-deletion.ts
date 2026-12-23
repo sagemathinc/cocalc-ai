@@ -17,7 +17,8 @@ export type NoFundingReason = (typeof NO_FUNDING_REASONS)[number];
 export interface UnfundedDeletion {
   /** between the first notice and delete_at, if no notice is late */
   days: number;
-  delete_at: string;
+  /** what its owner was told: not before the first notice is delivered */
+  delete_at?: string;
   notices: {
     [name in "start" | "week" | "day"]?: {
       sent_at: string;
@@ -35,7 +36,5 @@ export function unfundedDeleteAt(
 ): Date | undefined {
   const deletion: UnfundedDeletion | undefined =
     resource?.metadata?.billing?.enforcement?.deletion;
-  return deletion?.notices?.start?.delivered_at
-    ? new Date(deletion.delete_at)
-    : undefined;
+  return deletion?.delete_at ? new Date(deletion.delete_at) : undefined;
 }

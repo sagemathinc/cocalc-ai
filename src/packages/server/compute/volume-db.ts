@@ -276,9 +276,11 @@ export async function updateComputeVolume(
   // yet recorded for the site (past_rates), growth requested and not yet
   // confirmed (requested), a disk seen larger than what is billed
   // (unbilled_size_gb), and a pending funding switch
-  // (pending_funding_mode) with its time (switch_at). Those are written only
-  // by their own writers on the stored row (requestComputeVolumeSize,
-  // confirmComputeVolumeSize, markComputeVolumeTermsApplied, and
+  // (pending_funding_mode) with its time (switch_at), and what was decided and
+  // told as it can't be paid (enforcement: a deletion that a payment has ended
+  // must not come back). Those are written only by their own writers on the
+  // stored row (requestComputeVolumeSize, confirmComputeVolumeSize,
+  // markComputeVolumeTermsApplied, changeComputeVolumeEnforcement, and
   // begin/start/record/drop for a switch); any snapshot write keeps the
   // row's values, exactly (nested nulls included).
   const termKeys = [
@@ -292,6 +294,7 @@ export async function updateComputeVolume(
     "pending_funding_mode",
     "pending_since",
     "switch_at",
+    "enforcement",
   ];
   const storedTerms = termKeys
     .map(
@@ -795,7 +798,7 @@ export async function recordComputeVolumeFundingSwitch(
             billing_updated_at=CASE WHEN old.applies THEN $3::timestamptz ELSE v.billing_updated_at END,
             metadata=CASE WHEN old.applies
               THEN COALESCE(v.metadata,'{}'::jsonb) || jsonb_build_object('billing',
-                (COALESCE(v.metadata->'billing','{}'::jsonb) - 'switch_at') || jsonb_build_object(
+                (COALESCE(v.metadata->'billing','{}'::jsonb) - 'switch_at' - 'enforcement') || jsonb_build_object(
                   'funding_mode',$2::text,
                   'pending_funding_mode',NULL,
                   'pending_since',NULL,
@@ -812,25 +815,35 @@ export async function recordComputeVolumeFundingSwitch(
   return { volume: volume as ComputeVolumeRow, switched: !!switched };
 }
 
-/** A volume's billing enforcement state, patched on the current row: no
- * other metadata is rewritten (the provider's record, a pending state).
- * Only if the row still says that it can't be paid since `since` (undefined: that
- * it can be): false, and nothing is written, if another sweep has changed that. */
-export async function setComputeVolumeBillingEnforcement(
+/** A volume's billing enforcement, changed on the locked row: `change` returns it, or
+ * undefined to leave it as it is. No other metadata is rewritten (the provider's
+ * record, a pending state). Returns what is written. */
+export async function changeComputeVolumeEnforcement(
   id: string,
-  enforcement: Record<string, any>,
-  since: string | undefined,
-): Promise<boolean> {
-  const { rowCount } = await pool().query(
-    `UPDATE compute_volumes
-        SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
-              COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object('enforcement',$2::jsonb)),
-            updated_at=NOW()
-      WHERE id=$1
-        AND metadata#>>'{billing,enforcement,first_detected_at}' IS NOT DISTINCT FROM $3::text`,
-    [id, JSON.stringify(enforcement), since ?? null],
+  change: (volume: ComputeVolumeRow) => Record<string, any> | undefined,
+  { client }: { client?: PoolClient } = {},
+): Promise<Record<string, any> | undefined> {
+  if (!client)
+    return await withLockedComputeVolume(
+      id,
+      async (client) =>
+        await changeComputeVolumeEnforcement(id, change, { client }),
+    );
+  const { rows } = await client.query<ComputeVolumeRow>(
+    "SELECT * FROM compute_volumes WHERE id=$1 FOR UPDATE",
+    [id],
   );
-  return !!rowCount;
+  const enforcement = change(rows[0]);
+  if (enforcement)
+    await client.query(
+      `UPDATE compute_volumes
+          SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+                COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object('enforcement',$2::jsonb)),
+              updated_at=NOW()
+        WHERE id=$1`,
+      [id, JSON.stringify(enforcement)],
+    );
+  return enforcement;
 }
 
 /** Marks a funding switch as pending, only on a live volume: not deleted and

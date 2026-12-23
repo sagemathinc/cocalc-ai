@@ -6,7 +6,10 @@ import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { receiveComputeResourceNotice } from "@cocalc/server/notifications/compute-resource";
-import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
+import type {
+  ComputeResourceNotice,
+  ComputeResourceReceipt,
+} from "@cocalc/util/compute-notifications";
 
 const logger = getLogger("compute:funding:resource-notices");
 let cursor = "00000000-0000-0000-0000-000000000000";
@@ -14,17 +17,17 @@ let cursor = "00000000-0000-0000-0000-000000000000";
 /** To the owner's home bay, where a notice with the same id is stored once. */
 export async function sendComputeResourceNotice(
   notice: ComputeResourceNotice,
-): Promise<void> {
+): Promise<ComputeResourceReceipt | undefined> {
   const { home_bay_id: home } = await resolveAccountHomeBay({
     account_id: notice.account_id,
   });
-  if (home === getConfiguredBayId()) await receiveComputeResourceNotice(notice);
-  else
-    await createInterBayAccountLocalClient({
-      client: getInterBayFabricClient(),
-      dest_bay: home,
-      timeout: 5000,
-    }).computeFundingReceiveResourceNotice(notice);
+  if (home === getConfiguredBayId())
+    return await receiveComputeResourceNotice(notice);
+  return await createInterBayAccountLocalClient({
+    client: getInterBayFabricClient(),
+    dest_bay: home,
+    timeout: 5000,
+  }).computeFundingReceiveResourceNotice(notice);
 }
 
 /** Work with this payload stops or deletes what its owner's account can't pay

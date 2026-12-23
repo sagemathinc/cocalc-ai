@@ -9,6 +9,16 @@
 
 import { randomUUID } from "node:crypto";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import {
+  getProjectVm,
+  getProjectVolume,
+  getVm,
+  getVolume,
+  listProjectVms,
+  listProjectVolumes,
+  listVms,
+  listVolumes,
+} from "@cocalc/server/conat/api/compute";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { after, before, getPool } from "@cocalc/server/test";
 import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
@@ -32,10 +42,22 @@ let duringSnapshot: (() => void) | undefined;
 let afterReads: { reads: number; run: () => Promise<unknown> } | undefined;
 let homeBayError: string | undefined;
 let sends = 0;
+// something that happens while a notice is on its way
+let duringSend: (() => unknown) | undefined;
+// what becomes of the answer of the owner's home bay, once it has stored the notice
+let answer: "lost" | "empty" | undefined;
+const unreadable = new Set<string>();
+let providerDisk: () => Promise<object | undefined>;
+let deleteError: string | undefined;
 
 jest.mock("@cocalc/server/project-host/admission", () => ({
   ...jest.requireActual("@cocalc/server/project-host/admission"),
-  getDedicatedHostPolicySnapshotForAccount: async () => {
+  getDedicatedHostPolicySnapshotForAccount: async ({
+    account_id,
+  }: {
+    account_id: string;
+  }) => {
+    if (unreadable.has(account_id)) throw new Error("the home bay is down");
     const snapshot = {
       funding_mode: "account-prepaid",
       balance,
@@ -57,11 +79,26 @@ jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => {
     sends++;
     if (homeBayError) throw new Error(homeBayError);
+    const inject = duringSend;
+    duringSend = undefined;
+    await inject?.();
     return {
       home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
     };
   },
 }));
+jest.mock("@cocalc/server/notifications/compute-resource", () => {
+  const actual = jest.requireActual(
+    "@cocalc/server/notifications/compute-resource",
+  );
+  return {
+    receiveComputeResourceNotice: async (notice: object) => {
+      const receipt = await actual.receiveComputeResourceNotice(notice);
+      if (answer === "lost") throw new Error("timeout");
+      return answer === "empty" ? undefined : receipt;
+    },
+  };
+});
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: async () => undefined,
@@ -83,8 +120,10 @@ jest.mock("../provider", () => ({
   ...jest.requireActual("../provider"),
   stopProviderComputeVm: async () => undefined,
   deleteProviderComputeVm: async () => undefined,
-  deleteProviderComputeVolume: async () => undefined,
-  inspectProviderComputeVolume: async () => undefined,
+  deleteProviderComputeVolume: async () => {
+    if (deleteError) throw new Error(deleteError);
+  },
+  inspectProviderComputeVolume: async () => await providerDisk(),
   releaseProviderComputePublicAddress: async () => undefined,
 }));
 
@@ -136,6 +175,11 @@ beforeEach(async () => {
   homeBayError = undefined;
   duringSnapshot = undefined;
   afterReads = undefined;
+  duringSend = undefined;
+  answer = undefined;
+  unreadable.clear();
+  providerDisk = async () => undefined;
+  deleteError = undefined;
   await getPool().query(
     "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
     [owner, getConfiguredBayId()],
@@ -223,10 +267,10 @@ async function runQueued(id: string) {
   for (const row of await queued(id)) {
     expect(await told()).toHaveLength(count);
     await handleComputeWork(row);
-    // (its times are the database's)
+    // (its times are the database's, whose clock isn't the one of the test)
     await getPool().query(
       "UPDATE compute_resource_work SET state='done',created_at=$2 WHERE id=$1",
-      [row.id, new Date(START)],
+      [row.id, new Date(0)],
     );
   }
   await deliverComputeResourceNotices();
@@ -400,6 +444,15 @@ describe("a stopped VM", () => {
       "a switch of its funding is under way",
       `metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','"account-postpaid"')`,
     ],
+    [
+      "another hub moved the date",
+      `metadata=jsonb_set(metadata,'{billing,enforcement,deletion,delete_at}','"2031-01-01T00:00:00.000Z"')`,
+    ],
+    [
+      "a notice isn't delivered",
+      `metadata=metadata #- '{billing,enforcement,deletion,notices,day,delivered_at}'`,
+    ],
+    ["it has another owner", `owner_account_id='${randomUUID()}'`],
   ])(
     "is kept if, after the last look at the account, %s",
     async (_name, change) => {
@@ -424,6 +477,7 @@ describe("a stopped VM", () => {
     await vmSweep(0);
     setTime(START + 6 * HOUR);
     await Promise.all([vmSweep(), vmSweep()]);
+    expect(sends).toBe(1);
     await vmSweep(7 * HOUR);
     expect(await told()).toHaveLength(1);
   });
@@ -526,6 +580,15 @@ describe("a home volume", () => {
       "a switch of its funding is under way",
       `metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','"account-postpaid"')`,
     ],
+    [
+      "another hub moved the date",
+      `metadata=jsonb_set(metadata,'{billing,enforcement,deletion,delete_at}','"2031-01-01T00:00:00.000Z"')`,
+    ],
+    [
+      "a notice isn't delivered",
+      `metadata=metadata #- '{billing,enforcement,deletion,notices,day,delivered_at}'`,
+    ],
+    ["it has another owner", `owner_account_id='${randomUUID()}'`],
   ])(
     "is kept if, after the last look at the account, %s",
     async (_name, change) => {
@@ -563,6 +626,469 @@ describe("a home volume", () => {
       (await getComputeVolumeById(id))!.metadata!.billing.enforcement,
     ).toEqual(paid);
   });
+});
+
+/** Both kinds, once their owner was told twice, and must be deleted at `date`. */
+const KINDS = [
+  {
+    kind: "a stopped VM",
+    make: async () => await makeVm(),
+    sweep: vmSweep,
+    get: getComputeVmById,
+    table: "compute_vms",
+    begin: 6 * HOUR,
+    date: 6 * HOUR + 3 * DAY,
+    lastDay: 6 * HOUR + 2 * DAY,
+  },
+  {
+    // ($100 in 100 hours)
+    kind: "a home volume",
+    make: async () => await makeVolume(undefined, "1"),
+    sweep: volumeSweep,
+    get: getComputeVolumeById,
+    table: "compute_volumes",
+    begin: 6 * HOUR,
+    date: 106 * HOUR,
+    lastDay: 82 * HOUR,
+  },
+];
+describe.each(KINDS)(
+  "$kind, with other hubs and failures",
+  ({ kind, make, sweep, get, table, begin, date, lastDay }) => {
+    const enforcement = async (id: string) =>
+      (await get(id))!.metadata!.billing.enforcement;
+    const during = (run: () => Promise<unknown>) => {
+      afterReads = { reads: 1, run };
+    };
+    const until = async (time: number) => {
+      const id = await make();
+      for (const t of [0, begin, lastDay]) if (t <= time) await sweep(t);
+      return id;
+    };
+
+    it("is kept if the look at the account is too old once its row can be had", async () => {
+      const id = await until(lastDay);
+      afterReads = {
+        reads: 2,
+        run: async () => setTime(START + date + 11_000),
+      };
+      await sweep(date);
+      expect(afterReads).toBeUndefined();
+      expect(await queued(id)).toEqual([]);
+      expect((await get(id))!.desired_state).not.toBe("deleted");
+      await sweep(date + 12_000);
+      expect(await queued(id)).toHaveLength(1);
+    });
+
+    it.each([
+      ["work", "compute_resource_work", "action NOT LIKE 'delete%'"],
+      ["state", table, "desired_state <> 'deleted'"],
+    ])(
+      "is deleted by one commit: nothing is left if its %s can't be written",
+      async (_name, broken, check) => {
+        const id = await until(lastDay);
+        await getPool().query(
+          `ALTER TABLE ${broken} ADD CONSTRAINT broken CHECK (${check})`,
+        );
+        try {
+          await sweep(date);
+          expect(await queued(id)).toEqual([]);
+          expect((await get(id))!.desired_state).not.toBe("deleted");
+        } finally {
+          await getPool().query(`ALTER TABLE ${broken} DROP CONSTRAINT broken`);
+        }
+        await sweep(date + 1);
+        expect(await queued(id)).toMatchObject([
+          { payload: { no_funding: true } },
+        ]);
+        expect(await get(id)).toMatchObject({ desired_state: "deleted" });
+      },
+    );
+
+    it.each([
+      ["when it is to be deleted", 0, false],
+      ["when it is to be deleted, and it can't be paid again", 0, true],
+      ["when the last notice is due", 1, false],
+      ["when the last notice is due, and it can't be paid again", 1, true],
+    ])(
+      "a hub that read it before another one saw a payment changes nothing: %s",
+      async (_name, notices, again) => {
+        const time = notices ? lastDay : date;
+        const id = await until(time - 1);
+        const count = (await told()).length;
+        let left: object | undefined;
+        during(async () => {
+          balance = 1e4;
+          await sweep();
+          balance = 0;
+          if (again) {
+            setTime(START + time + 1000);
+            await sweep();
+          }
+          left = await enforcement(id);
+        });
+        await sweep(time);
+        expect(left).not.toHaveProperty("deletion");
+        if (!again) expect(left).toMatchObject({ state: "ok" });
+        expect(await enforcement(id)).toEqual(left);
+        expect(await told()).toHaveLength(count);
+        expect(await queued(id)).toEqual([]);
+      },
+    );
+
+    it("a hub that saw a payment doesn't end a later time without funding", async () => {
+      const id = await until(begin);
+      let left: object | undefined;
+      balance = 1e4;
+      during(async () => {
+        await sweep();
+        balance = 0;
+        setTime(START + begin + 2000);
+        await sweep();
+        left = await enforcement(id);
+      });
+      await sweep(begin + 1000);
+      expect(left).not.toMatchObject({ state: "ok" });
+      expect(await enforcement(id)).toEqual(left);
+    });
+
+    it("a payment while a notice is on its way isn't undone by its answer", async () => {
+      const id = await until(0);
+      duringSend = async () => {
+        balance = 1e4;
+        await sweep();
+      };
+      await sweep(begin);
+      expect(await enforcement(id)).toMatchObject({ state: "ok" });
+      expect(await enforcement(id)).not.toHaveProperty("deletion");
+    });
+
+    it("a hub that read it before another one told its owner doesn't undo that", async () => {
+      const id = await until(begin);
+      let left: any;
+      during(async () => {
+        await sweep();
+        left = (await enforcement(id)).deletion;
+      });
+      const before = sends;
+      await sweep(lastDay);
+      expect(left.notices.day.delivered_at).toBeDefined();
+      expect(sends).toBe(before + 1);
+      expect((await enforcement(id)).deletion).toEqual(left);
+    });
+
+    it("a later date is kept, whoever stored it", async () => {
+      const id = await until(begin);
+      const later = new Date(START + 50 * DAY).toISOString();
+      duringSend = async () =>
+        await getPool().query(
+          `UPDATE ${table} SET metadata=jsonb_set(metadata,'{billing,enforcement,deletion,delete_at}',$2) WHERE id=$1`,
+          [id, JSON.stringify(later)],
+        );
+      await sweep(lastDay);
+      expect((await enforcement(id)).deletion).toMatchObject({
+        delete_at: later,
+        notices: { day: { delivered_at: expect.any(String) } },
+      });
+    });
+
+    it.each([
+      ["first", 0],
+      ["last", 1],
+    ])(
+      "is kept for the full time after the %s notice arrived, however long it took",
+      async (_name, last) => {
+        const id = await until(last ? begin : 0);
+        const sent = last ? lastDay : begin;
+        duringSend = () => setTime(START + sent + 20 * HOUR);
+        await sweep(sent);
+        const arrived = sent + 20 * HOUR + (date - sent);
+        expect((await told())[last].body_markdown).toContain(at(arrived));
+        expect(unfundedDeleteAt((await get(id))!)).toEqual(
+          new Date(START + arrived),
+        );
+        await sweep(arrived - DAY);
+        await sweep(arrived - 1);
+        expect(await queued(id)).toEqual([]);
+        await sweep(arrived);
+        expect(await queued(id)).toHaveLength(1);
+      },
+    );
+
+    it("has the date that its owner was told before, if their bay's clock is behind", async () => {
+      const id = await until(begin);
+      duringSend = () => setTime(START + lastDay - HOUR);
+      await sweep(lastDay);
+      const notices = await told();
+      expect(notices).toHaveLength(2);
+      for (const { body_markdown } of notices)
+        expect(body_markdown).toContain(at(date));
+      expect(unfundedDeleteAt((await get(id))!)).toEqual(
+        new Date(START + date),
+      );
+    });
+
+    it.each(["lost", "empty"] as const)(
+      "has the date that its owner was told, if the answer to that was %s",
+      async (what) => {
+        const id = await until(0);
+        answer = what;
+        await sweep(begin);
+        expect(await told()).toHaveLength(1);
+        expect(unfundedDeleteAt((await get(id))!)).toBeUndefined();
+        answer = undefined;
+        await sweep(begin + 5 * HOUR);
+        expect(await told()).toHaveLength(1);
+        expect((await told())[0].body_markdown).toContain(at(date));
+        expect(unfundedDeleteAt((await get(id))!)).toEqual(
+          new Date(START + date),
+        );
+      },
+    );
+
+    it("begins anew when its funding is switched", async () => {
+      const id = await until(lastDay);
+      await getPool().query(
+        `UPDATE ${table} SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','"site-funded"') WHERE id=$1`,
+        [id],
+      );
+      await handleComputeWork({
+        id: randomUUID(),
+        resource_kind: kind === "a stopped VM" ? "vm" : "volume",
+        resource_id: id,
+        action: "funding_transition",
+        payload: { funding_mode: "site-funded" },
+      } as any);
+      expect((await get(id))!.funding_mode).toBe("site-funded");
+      expect(await enforcement(id)).toBeUndefined();
+    });
+
+    it("whose owner's account can't be read is kept, others are looked at, and an admin is told after 3 days", async () => {
+      const id = await until(begin);
+      const other = owner;
+      owner = randomUUID();
+      await getPool().query(
+        "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
+        [owner, getConfiguredBayId()],
+      );
+      await sweep(begin);
+      const next = await make();
+      await sweep(begin);
+      unreadable.add(other);
+      const alerts = () =>
+        jest
+          .mocked(adminAlert)
+          .mock.calls.filter(([{ subject }]) =>
+            subject.includes("can't be checked"),
+          );
+      await sweep(begin + 6 * HOUR);
+      expect(await told()).toHaveLength(1);
+      expect(unfundedDeleteAt((await get(next))!)).toBeDefined();
+      await sweep(begin + 3 * DAY);
+      expect(alerts()).toEqual([]);
+      await sweep(begin + 3 * DAY + 6 * HOUR);
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0][0].subject).toContain(id);
+      expect(alerts()[0][0].body).toContain("the home bay is down");
+      expect(await queued(id)).toEqual([]);
+      // (its date hasn't changed, but the last notice comes first)
+      unreadable.clear();
+      await sweep(begin + 9 * DAY);
+      expect(await enforcement(id)).not.toHaveProperty("unknown_since");
+      expect(await queued(id)).toEqual([]);
+      await sweep(begin + 10 * DAY);
+      expect(await queued(id)).toHaveLength(1);
+    });
+  },
+);
+
+describe("a VM that is started", () => {
+  const start = async (id: string, state: string) =>
+    await getPool().query(
+      "UPDATE compute_vms SET desired_state='running',state=$2,instance_generation=2 WHERE id=$1",
+      [id, state],
+    );
+  it("during the first look at the account stays started", async () => {
+    const id = await makeVm();
+    for (const time of [0, 6 * HOUR]) await vmSweep(time);
+    afterReads = { reads: 1, run: async () => await start(id, "starting") };
+    await vmSweep(7 * HOUR);
+    expect(afterReads).toBeUndefined();
+    expect(await getComputeVmById(id)).toMatchObject({
+      desired_state: "running",
+      state: "starting",
+      instance_generation: 2,
+    });
+    expect(await queued(id)).toEqual([]);
+  });
+
+  it("and can't be paid again gets the full time and new notices", async () => {
+    const id = await makeVm();
+    const date = 6 * HOUR + 3 * DAY;
+    for (const time of [0, 6 * HOUR, date - DAY]) await vmSweep(time);
+    expect(await told()).toHaveLength(2);
+    // (no sweep has seen the payment)
+    await start(id, "ready");
+    await vmSweep(date);
+    expect(await queued(id)).toMatchObject([{ action: "stop" }]);
+    expect(unfundedDeleteAt((await getComputeVmById(id))!)).toBeUndefined();
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped' WHERE id=$1",
+      [id],
+    );
+    await getPool().query("UPDATE compute_resource_work SET state='done'");
+    await vmSweep(date + HOUR);
+    await vmSweep(date + 6 * HOUR);
+    expect(await queued(id)).toEqual([]);
+    expect(unfundedDeleteAt((await getComputeVmById(id))!)).toEqual(
+      new Date(START + date + 6 * HOUR + 3 * DAY),
+    );
+  });
+});
+
+describe("a home volume", () => {
+  it("that is looked at at the provider while its owner pays doesn't get the old date back", async () => {
+    const id = await makeVolume(undefined, "1");
+    for (const hours of [0, 6]) await volumeSweep(hours * HOUR);
+    providerDisk = async () => {
+      balance = 1e4;
+      await volumeSweep();
+      return { size_gb: 50, users: [] };
+    };
+    await handleComputeWork({
+      id: randomUUID(),
+      resource_kind: "volume",
+      resource_id: id,
+      action: "reconcile_volume",
+    } as any);
+    const { metadata } = (await getComputeVolumeById(id))!;
+    expect(metadata).toMatchObject({ provider: { size_gb: 50 } });
+    expect(metadata!.billing.enforcement).toMatchObject({ state: "ok" });
+    expect(metadata!.billing.enforcement).not.toHaveProperty("deletion");
+  });
+
+  it("whose deletion fails is deleted by a later sweep", async () => {
+    const id = await makeVolume(undefined, "1");
+    for (const hours of [0, 6, 82, 106]) await volumeSweep(hours * HOUR);
+    const [work] = await queued(id);
+    deleteError = "the provider is busy";
+    await expect(handleComputeWork(work)).rejects.toThrow(deleteError);
+    // (as the worker does then)
+    await getPool().query("UPDATE compute_resource_work SET state='failed'");
+    await getPool().query(
+      "UPDATE compute_volumes SET state='failed',updated_at=$2 WHERE id=$1",
+      [id, new Date(START + 107 * HOUR)],
+    );
+    const count = (await told()).length;
+    await volumeSweep(107 * HOUR + 9 * 60_000);
+    expect(await queued(id)).toEqual([]);
+    for (const _ of [1, 2]) await volumeSweep(107 * HOUR + 10 * 60_000);
+    expect(await queued(id)).toMatchObject([
+      { action: "delete_volume", payload: { no_funding: true } },
+    ]);
+    expect(await told()).toHaveLength(count);
+    deleteError = undefined;
+    await runQueued(id);
+    expect((await getComputeVolumeById(id))!.state).toBe("deleted");
+    expect((await told()).pop()).toMatchObject({
+      title: "Home volume deleted: data",
+      body_markdown: expect.stringContaining("couldn't pay for it"),
+    });
+  });
+
+  it("that its owner deleted isn't announced, and is deleted again if that failed", async () => {
+    const id = await makeVolume(undefined, "1");
+    await volumeSweep(0);
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted',state='failed',updated_at=$2 WHERE id=$1",
+      [id, new Date(START)],
+    );
+    for (const hours of [6, 7, 200]) await volumeSweep(hours * HOUR);
+    expect(await told()).toEqual([]);
+    expect(await queued(id)).toMatchObject([
+      { action: "delete_volume", payload: {} },
+    ]);
+    // (not while a VM has it)
+    await getPool().query("DELETE FROM compute_resource_work");
+    await getPool().query(
+      "UPDATE compute_volumes SET attachment_state='attached' WHERE id=$1",
+      [id],
+    );
+    await volumeSweep(201 * HOUR);
+    expect(await queued(id)).toEqual([]);
+  });
+});
+
+it("others than the owner get the date from the API, but not why", async () => {
+  const project_id = randomUUID();
+  const member = randomUUID();
+  await getPool().query(
+    "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
+    [member, getConfiguredBayId()],
+  );
+  await getPool().query(
+    "INSERT INTO projects (project_id,owning_bay_id,users) VALUES ($1,$2,$3)",
+    [
+      project_id,
+      getConfiguredBayId(),
+      { [owner]: { group: "owner" }, [member]: { group: "collaborator" } },
+    ],
+  );
+  const vm = await makeVm();
+  const volume = await makeVolume(undefined, "1");
+  for (const [table, id] of [
+    ["compute_vms", vm],
+    ["compute_volumes", volume],
+  ])
+    await getPool().query(`UPDATE ${table} SET project_id=$2 WHERE id=$1`, [
+      id,
+      project_id,
+    ]);
+  const read = async () => ({
+    vms: [
+      ...(await listVms({ account_id: owner })),
+      await getVm({ account_id: owner, id_or_name: vm }),
+      ...(await listProjectVms({ account_id: member, project_id })),
+      await getProjectVm({ account_id: member, project_id, id_or_name: vm }),
+    ],
+    volumes: [
+      ...(await listVolumes({ account_id: owner })),
+      await getVolume({ account_id: owner, id_or_name: volume }),
+      ...(await listProjectVolumes({ account_id: member, project_id })),
+      await getProjectVolume({
+        account_id: member,
+        project_id,
+        id_or_name: volume,
+      }),
+    ],
+  });
+  for (const [time, vmDate, volumeDate] of [
+    [0, null, null],
+    [6 * HOUR, 6 * HOUR + 3 * DAY, 106 * HOUR],
+  ] as const) {
+    await vmSweep(time);
+    await volumeSweep(time);
+    const { vms, volumes } = await read();
+    expect(vms).toHaveLength(4);
+    expect(volumes).toHaveLength(4);
+    for (const [resources, date] of [
+      [vms, vmDate],
+      [volumes, volumeDate],
+    ] as const)
+      for (const resource of resources) {
+        expect(resource.deletes_at).toBe(
+          date && new Date(START + date).toISOString(),
+        );
+        expect(JSON.stringify(resource)).not.toMatch(
+          /enforcement|blocked|unfunded|notices|no_funding|request_drain/,
+        );
+      }
+  }
+  // its own deadline is the date if it is before
+  const deadline = new Date(START + DAY);
+  await getPool().query("UPDATE compute_vms SET expires_at=$1", [deadline]);
+  for (const { deletes_at } of (await read()).vms)
+    expect(deletes_at).toBe(deadline.toISOString());
 });
 
 it("nothing is told about work from before there were these notices", async () => {

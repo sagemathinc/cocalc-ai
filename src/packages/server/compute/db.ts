@@ -4,7 +4,7 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import getPool from "@cocalc/database/pool";
+import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
@@ -517,7 +517,8 @@ const UPDATABLE_COMPUTE_VM_COLUMNS = new Set([
   "billing_updated_at",
 ]);
 
-async function updateComputeVmWith(
+/** updateComputeVm in the transaction of `db`. */
+export async function updateComputeVmWith(
   db: Pick<ReturnType<typeof pool>, "query">,
   id: string,
   updates: Partial<ComputeVmRow>,
@@ -547,6 +548,29 @@ export async function updateComputeVm(
   return await updateComputeVmWith(pool(), id, updates);
 }
 
+/** `fn` in a transaction, with the VM's row locked, as it is now. */
+export async function withLockedComputeVm<T>(
+  id: string,
+  fn: (client: PoolClient, vm: ComputeVmRow | undefined) => Promise<T>,
+): Promise<T> {
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<ComputeVmRow>(
+      "SELECT * FROM compute_vms WHERE id=$1 FOR UPDATE",
+      [id],
+    );
+    const result = await fn(client, rows[0]);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /** updateComputeVm, applied only if `applies` holds for the row as it is
  * now: the row is locked while `applies` and `updates` read it, so a
  * concurrent intent (e.g. an owner's delete or start) is never overwritten.
@@ -556,27 +580,11 @@ export async function updateComputeVmIf(
   applies: (vm: ComputeVmRow) => boolean,
   updates: (vm: ComputeVmRow) => Partial<ComputeVmRow>,
 ): Promise<{ vm: ComputeVmRow | undefined; applied: boolean }> {
-  const client = await pool().connect();
-  try {
-    await client.query("BEGIN");
-    const { rows } = await client.query<ComputeVmRow>(
-      "SELECT * FROM compute_vms WHERE id=$1 FOR UPDATE",
-      [id],
-    );
-    const current = rows[0];
-    if (!current || !applies(current)) {
-      await client.query("COMMIT");
-      return { vm: current, applied: false };
-    }
+  return await withLockedComputeVm(id, async (client, current) => {
+    if (!current || !applies(current)) return { vm: current, applied: false };
     const vm = await updateComputeVmWith(client, id, updates(current));
-    await client.query("COMMIT");
     return { vm, applied: true };
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 export async function addComputeVmSshPublicKey({
@@ -843,16 +851,20 @@ export async function appendComputeEvent(opts: {
   );
 }
 
-export async function enqueueComputeWork(opts: {
-  resource_kind?: "vm" | "volume";
-  resource_id: string;
-  action: string;
-  idempotency_key: string;
-  payload?: Record<string, any>;
-  not_before?: Date;
-}) {
+/** The id of the new work, or undefined if such work is already queued or runs. */
+export async function enqueueComputeWork(
+  opts: {
+    resource_kind?: "vm" | "volume";
+    resource_id: string;
+    action: string;
+    idempotency_key: string;
+    payload?: Record<string, any>;
+    not_before?: Date;
+  },
+  { client }: { client?: PoolClient } = {},
+) {
   const id = randomUUID();
-  const { rowCount } = await pool().query(
+  const { rowCount } = await (client ?? pool()).query(
     `INSERT INTO compute_resource_work (
        id, resource_kind, resource_id, action, idempotency_key, payload,
        state, attempt, not_before, created_at, updated_at

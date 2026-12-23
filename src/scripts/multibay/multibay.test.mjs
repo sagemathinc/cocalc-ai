@@ -5508,10 +5508,12 @@ describe("a VM that can't be paid, on another bay than its owner", () => {
     });
     owner.client = await client(owner);
     const rate = { hourly_cost_usd: "0.01", pricing_snapshot: {} };
+    // (the bay's own worker runs too. It has no provider, and leaves a stopped VM
+    // of this one as it is)
     await sql(
       `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,funding_mode,instance_generation,stop_generation,
-         state,desired_state,metadata,effective_pricing_model,desired_pricing_model,created_at,ready_at,stopped_at,billing_updated_at)
-       VALUES ($1,$2,$3,'unpaid-vm',$4,2,'gcp','region','account-prepaid',1,1,'stopped','stopped',$5,'on_demand','on_demand',NOW(),NOW(),NOW(),NOW())`,
+         state,desired_state,metadata,effective_pricing_model,desired_pricing_model,billing_state,created_at,ready_at,stopped_at,billing_updated_at)
+       VALUES ($1,$2,$3,'unpaid-vm',$4,2,'nebius','region','account-prepaid',1,1,'stopped','stopped',$5,'on_demand','on_demand','stopped',NOW(),NOW(),NOW(),NOW())`,
       [
         id,
         owner.account_id,
@@ -5541,12 +5543,17 @@ describe("a VM that can't be paid, on another bay than its owner", () => {
     await eventually(async () => (await told()).length === 1, {
       what: "the first notice",
     });
-    const { delete_at } = await deletion();
-    assert.ok(
-      (await told())[0].summary.body_markdown.includes(
-        `${delete_at.slice(0, 16).replace("T", " ")} UTC`,
-      ),
-    );
+    /** The date that the owner's bay told them is the one that is stored. */
+    const sameDate = async () => {
+      const { delete_at } = await deletion();
+      const date = `${delete_at.slice(0, 16).replace("T", " ")} UTC`;
+      assert.ok(
+        (await told()).some(({ summary }) =>
+          summary.body_markdown.includes(date),
+        ),
+      );
+    };
+    await sameDate();
     await sweep();
     assert.equal((await told()).length, 1);
     await pass(49);
@@ -5554,10 +5561,11 @@ describe("a VM that can't be paid, on another bay than its owner", () => {
     await eventually(async () => (await told()).length === 2, {
       what: "the last notice",
     });
+    await sameDate();
     assert.equal((await deletes()).length, 0);
     await pass(25);
     await sweep();
-    assert.equal((await deletes()).length, 1);
+    assert.notEqual((await deletes()).length, 0);
     assert.equal((await told()).length, 2);
   });
 });

@@ -6,43 +6,37 @@
 import { render, screen } from "@testing-library/react";
 import UnfundedDeletionDate from "./compute-unfunded-deletion";
 
-const vm = (delivered_at?: string) => ({
+const hours = (n: number) => new Date(Date.now() + n * 3600_000).toISOString();
+const vm = (deletes_at: string | null, expires_at?: string) => ({
   owner_account_id: "owner",
-  metadata: {
-    billing: {
-      enforcement: {
-        deletion: {
-          days: 3,
-          delete_at: new Date(Date.now() + 49 * 3600_000).toISOString(),
-          notices: { start: { delivered_at } },
-        },
-      },
-    },
-  },
+  deletes_at,
+  expires_at,
 });
-const told = vm(new Date().toISOString());
 
 test("its owner sees when it is deleted and why, others only when", () => {
   const { rerender } = render(
-    <UnfundedDeletionDate resource={told} accountId="owner" />,
+    <UnfundedDeletionDate resource={vm(hours(49))} accountId="owner" />,
   );
   const text = () => screen.getByText(/^Deletes/).textContent;
   expect(text()).toContain("2 days from now");
   expect(text()).toContain("your account can't pay for it");
-  rerender(<UnfundedDeletionDate resource={told} accountId="other" />);
+  rerender(
+    <UnfundedDeletionDate
+      resource={vm(hours(49), hours(100))}
+      accountId="other"
+    />,
+  );
   expect(text()).toContain("2 days from now");
   expect(text()).not.toContain("pay");
 });
 
-test("nothing is shown if none is scheduled, or its owner wasn't told", () => {
+test("nothing is shown if none is scheduled, or only its own deadline", () => {
+  const deadline = hours(49);
   const { container } = render(
     <>
-      <UnfundedDeletionDate resource={vm()} accountId="owner" />
+      <UnfundedDeletionDate resource={vm(null)} accountId="owner" />
       <UnfundedDeletionDate
-        resource={{
-          owner_account_id: "owner",
-          metadata: { billing: { enforcement: { state: "ok" } } },
-        }}
+        resource={vm(deadline, deadline)}
         accountId="owner"
       />
     </>,

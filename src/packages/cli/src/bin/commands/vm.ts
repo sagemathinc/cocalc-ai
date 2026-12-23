@@ -10,7 +10,6 @@ import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Command } from "commander";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
-import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
 import {
   requireSponsoredHomeVolumes,
   requireVolumeFundingVersion,
@@ -414,13 +413,8 @@ export function vmRsyncArgs(
 }
 
 /** When it is deleted: at its deadline, or before, as its owner's account can't pay
- * for it. */
-function deletesAt(row: any): string {
-  const dates = [row.expires_at, unfundedDeleteAt(row)]
-    .filter((date) => date != null)
-    .map((date) => new Date(date).toISOString());
-  return dates.sort()[0] ?? "never";
-}
+ * for it (a site from before there was that date has only the deadline). */
+const deletesAt = (row: any) => row.deletes_at ?? row.expires_at ?? "never";
 
 export function vmListSummary(rows: any[]) {
   return rows.map((row) => ({

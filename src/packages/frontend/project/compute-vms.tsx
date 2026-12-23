@@ -52,7 +52,6 @@ import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { mapCountryRegionToR2Region } from "@cocalc/util/consts";
 import { COCALC_CLI_DOWNLOAD_URL } from "@cocalc/util/consts/ui";
 import { siteCliInstallCommand } from "@cocalc/frontend/components/install-cocalc-cli";
-import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
 import { uuid } from "@cocalc/util/misc";
 import {
   HostOptionsSelect,
@@ -182,6 +181,7 @@ import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
 import UnfundedDeletionDate, {
   UNFUNDED_DELETION_RULE,
+  unfundedDate,
 } from "./compute-unfunded-deletion";
 import VmDeleteFailed from "./compute-vm-delete-failed";
 import VmPowerControls from "./compute-vm-power-controls";
@@ -2299,7 +2299,7 @@ function VmTtlModal({
     setDraft(initial);
   }, [form, vm]);
 
-  const unfundedAt = unfundedDeleteAt(vm);
+  const unfundedAt = unfundedDate(vm);
   const duration =
     draft.minutes % 60 === 0 ? `${draft.minutes / 60}h` : `${draft.minutes}m`;
   const command = vm

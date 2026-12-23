@@ -1,12 +1,17 @@
 import { withAccountRehomeWriteFence } from "@cocalc/database/postgres/account-rehome-fence";
 import { createNotificationEventGraphInTransaction } from "@cocalc/database/postgres/notifications-core";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
+import type {
+  ComputeResourceNotice,
+  ComputeResourceReceipt,
+} from "@cocalc/util/compute-notifications";
 import { fundingId } from "@cocalc/util/compute-funding";
 import {
   NO_FUNDING_REASONS,
   type NoFundingReason,
 } from "@cocalc/util/compute-unfunded-deletion";
+
+const DAY_MS = 24 * 60 * 60_000;
 
 const HOW_TO_PAY: { [reason in NoFundingReason]: string } = {
   membership:
@@ -18,11 +23,11 @@ const HOW_TO_PAY: { [reason in NoFundingReason]: string } = {
 };
 
 /** Its owner's account can't pay for it, and CoCalc keeps it until delete_at. */
-function scheduledDeletion(notice: ComputeResourceNotice) {
+function scheduledDeletion(notice: ComputeResourceNotice, delete_at: string) {
   const { resource_kind, resource_name } = notice;
   const vm = resource_kind === "vm";
   const kind = vm ? "VM" : "home volume";
-  const date = `${new Date(notice.delete_at!).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const date = `${delete_at.slice(0, 16).replace("T", " ")} UTC`;
   const pay = notice.no_funding!.map((reason) => HOW_TO_PAY[reason]);
   return {
     title: `${vm ? "VM" : "Home volume"} will be deleted: ${resource_name}`,
@@ -36,10 +41,14 @@ function scheduledDeletion(notice: ComputeResourceNotice) {
 
 /** Internal bay-service endpoint. Delivery follows account authority, while the
  * work record and all resource operations remain at the owning bay.
+ *
+ * A scheduled deletion gets its date here, where its owner can see it: the time that
+ * it is kept begins when the notice is stored, however long it took to get here. The
+ * same notice again (its reply was lost) has the same answer.
  */
 export async function receiveComputeResourceNotice(
   notice: ComputeResourceNotice,
-): Promise<void> {
+): Promise<ComputeResourceReceipt | undefined> {
   for (const id of [notice.id, notice.account_id, notice.resource_id])
     fundingId(id, "Notice identity");
   if (
@@ -49,11 +58,15 @@ export async function receiveComputeResourceNotice(
     (notice.phase === "scheduled"
       ? notice.action !== "delete" ||
         notice.reason != null ||
-        !Number.isFinite(Date.parse(notice.delete_at ?? "")) ||
+        !(Number.isFinite(notice.keep_days) && notice.keep_days! > 0) ||
+        (notice.delete_at != null &&
+          !Number.isFinite(Date.parse(notice.delete_at))) ||
         !Array.isArray(notice.no_funding) ||
         !notice.no_funding.length ||
         !notice.no_funding.every((x) => NO_FUNDING_REASONS.includes(x))
-      : notice.delete_at != null || notice.no_funding != null) ||
+      : notice.delete_at != null ||
+        notice.keep_days != null ||
+        notice.no_funding != null) ||
     typeof notice.resource_name !== "string" ||
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
@@ -65,12 +78,14 @@ export async function receiveComputeResourceNotice(
         notice.action !== "stop"))
   )
     throw Error("Invalid resource notice");
-  await withAccountRehomeWriteFence({
+  return await withAccountRehomeWriteFence({
     account_id: notice.account_id,
     action: "record compute notification",
     fn: async (db) => {
       const existing = await db.query(
-        "SELECT target_account_id FROM notification_targets WHERE event_id=$1",
+        `SELECT t.target_account_id, e.created_at, e.payload_json->>'delete_at' AS delete_at
+           FROM notification_targets t JOIN notification_events e USING (event_id)
+          WHERE t.event_id=$1`,
         [notice.id],
       );
       if (existing.rows.length) {
@@ -79,8 +94,22 @@ export async function receiveComputeResourceNotice(
           existing.rows[0].target_account_id !== notice.account_id
         )
           throw Error("Conflicting resource notification identity");
-        return;
+        const { created_at, delete_at } = existing.rows[0];
+        return notice.phase === "scheduled"
+          ? { delivered_at: new Date(created_at).toISOString(), delete_at }
+          : undefined;
       }
+      // (after any wait above, right before it is stored)
+      const now = Date.now();
+      const delete_at =
+        notice.phase === "scheduled"
+          ? new Date(
+              Math.max(
+                now + notice.keep_days! * DAY_MS,
+                notice.delete_at ? Date.parse(notice.delete_at) : 0,
+              ),
+            ).toISOString()
+          : undefined;
       const kind = notice.resource_kind === "vm" ? "VM" : "Home volume";
       const completed = notice.phase === "completed";
       const action =
@@ -107,8 +136,8 @@ export async function receiveComputeResourceNotice(
         notice_type: "billing_compute_resource_lifecycle",
         severity: "warning",
         origin_label: "Compute billing",
-        ...(notice.phase === "scheduled"
-          ? scheduledDeletion(notice)
+        ...(delete_at
+          ? { ...scheduledDeletion(notice, delete_at), delete_at }
           : {
               title: `${kind} ${action}: ${notice.resource_name}`,
               body_markdown: `${kind} ${action}. ${reason}${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
@@ -128,6 +157,7 @@ export async function receiveComputeResourceNotice(
           source_bay_id: getConfiguredBayId(),
           origin_kind: "system",
           payload_json: summary,
+          created_at: new Date(now),
           targets: [
             {
               target_account_id: notice.account_id,
@@ -138,6 +168,9 @@ export async function receiveComputeResourceNotice(
           ],
         },
       });
+      return delete_at
+        ? { delivered_at: new Date(now).toISOString(), delete_at }
+        : undefined;
     },
   });
 }

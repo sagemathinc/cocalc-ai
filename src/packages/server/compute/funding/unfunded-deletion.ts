@@ -29,11 +29,44 @@ const NOTICES = [
 // Not before the 5-hour spending window has passed: that frees up by itself.
 const FIRST_NOTICE_AFTER_MS = 6 * 60 * 60_000;
 const RETRY_MS = 60_000;
-const ALERT_AFTER_MS = 3 * DAY_MS;
+/** An admin is told if an owner can't be told, or their account can't be read, for
+ * so long: it is kept, at the site's cost. */
+export const UNTOLD_ALERT_MS = 3 * DAY_MS;
 
-/** Sends the next notice if it is time. `due` if it can be deleted now. The caller
- * stores the deletion as part of the resource's enforcement: nothing is sent that
- * isn't stored before. */
+const nextNotice = ({ days, notices }: UnfundedDeletion) =>
+  NOTICES.find(
+    (notice) => notice.days < days && !notices[notice.name]?.delivered_at,
+  );
+
+/** Each notice was delivered, and the date is there. */
+export function unfundedDeletionIsDue(
+  deletion: UnfundedDeletion | undefined,
+): boolean {
+  return (
+    !!deletion?.delete_at &&
+    !nextNotice(deletion) &&
+    Date.now() >= Date.parse(deletion.delete_at)
+  );
+}
+
+/** The notice that is to be sent now, if any. */
+function noticeToSend(deletion: UnfundedDeletion) {
+  const notice = nextNotice(deletion);
+  if (!notice) return;
+  const now = Date.now();
+  const { delete_at, notices } = deletion;
+  if (
+    delete_at
+      ? Date.parse(delete_at) - now > notice.days * DAY_MS
+      : notice.name !== "start"
+  )
+    return;
+  const before = notices[notice.name];
+  if (before && now - Date.parse(before.tried_at) < RETRY_MS) return;
+  return notice;
+}
+
+/** Sends the next notice if it is time. Returns the deletion as it is stored then. */
 export async function advanceUnfundedDeletion({
   kind,
   resource,
@@ -41,7 +74,7 @@ export async function advanceUnfundedDeletion({
   days,
   reasons,
   deletion,
-  store,
+  change,
 }: {
   kind: "vm" | "volume";
   resource: Pick<
@@ -54,52 +87,40 @@ export async function advanceUnfundedDeletion({
   days: number;
   reasons: NoFundingReason[];
   deletion: UnfundedDeletion | undefined;
-  /** false if the resource has changed: then nothing is sent */
-  store: (deletion: UnfundedDeletion) => Promise<boolean>;
-}): Promise<{ due: boolean; delete_at?: string }> {
+  /** Changes the deletion as it is stored now (on the locked row, so that no hub
+   * undoes what another one has stored). Returns what is stored then: undefined if
+   * that is nothing, or it isn't the same time without funding any more. */
+  change: (
+    next: (
+      current: UnfundedDeletion | undefined,
+    ) => UnfundedDeletion | undefined,
+  ) => Promise<UnfundedDeletion | undefined>;
+}): Promise<UnfundedDeletion | undefined> {
   const now = Date.now();
-  const iso = (time: number) => new Date(time).toISOString();
-  if (!deletion && now - Date.parse(since) < FIRST_NOTICE_AFTER_MS)
-    return { due: false };
-  const required = NOTICES.filter(
-    (notice) => notice.days < (deletion?.days ?? days),
-  );
-  const notice = required.find(
-    ({ name }) => !deletion?.notices[name]?.delivered_at,
-  );
-  if (!notice) {
-    // (each notice left as many days as it has to, see delete_at below)
-    const { delete_at } = deletion!;
-    return { delete_at, due: now >= Date.parse(delete_at) };
-  }
+  if (!deletion && now - Date.parse(since) < FIRST_NOTICE_AFTER_MS) return;
+  const none: UnfundedDeletion = { days, notices: {} };
+  const notice = noticeToSend(deletion ?? none);
+  if (!notice) return deletion;
   const { name } = notice;
-  const before = deletion?.notices[name];
-  if (
-    (name !== "start" &&
-      Date.parse(deletion!.delete_at) - now > notice.days * DAY_MS) ||
-    (before && now - Date.parse(before.tried_at) < RETRY_MS)
-  )
-    return { due: false, delete_at: deletion?.delete_at };
-  const next: UnfundedDeletion = {
-    days: deletion?.days ?? days,
-    delete_at:
-      name === "start"
-        ? iso(now + (deletion?.days ?? days) * DAY_MS)
-        : iso(
-            Math.max(
-              Date.parse(deletion!.delete_at),
-              now + notice.days * DAY_MS,
-            ),
-          ),
-    notices: {
-      ...deletion?.notices,
-      [name]: { sent_at: before?.sent_at ?? iso(now), tried_at: iso(now) },
-    },
-  };
-  const { delete_at } = next;
-  if (!(await store(next))) return { due: false };
+  const tried_at = new Date(now).toISOString();
+  // (stored before it is sent, and only one hub sends it)
+  const stored = await change((current = none) =>
+    noticeToSend(current)?.name === name
+      ? {
+          ...current,
+          notices: {
+            ...current.notices,
+            [name]: {
+              sent_at: current.notices[name]?.sent_at ?? tried_at,
+              tried_at,
+            },
+          },
+        }
+      : undefined,
+  );
+  if (!stored) return;
   try {
-    await sendComputeResourceNotice({
+    const receipt = await sendComputeResourceNotice({
       // the same for each try, so that it is shown once
       id: uuidv5(`unfunded-deletion:${since}:${name}`, resource.id),
       account_id: resource.owner_account_id,
@@ -108,10 +129,30 @@ export async function advanceUnfundedDeletion({
       resource_name: resource.name.slice(0, 200),
       action: "delete",
       phase: "scheduled",
-      delete_at,
       no_funding: reasons,
-      observed_at: iso(now),
+      keep_days: notice.days || stored.days,
+      ...(stored.delete_at ? { delete_at: stored.delete_at } : {}),
+      observed_at: tried_at,
     });
+    const told = Date.parse(receipt?.delete_at ?? "");
+    if (!receipt?.delivered_at || !Number.isFinite(told))
+      throw Error("the owner's home bay didn't say what it told them");
+    return await change(
+      (current) =>
+        current && {
+          ...current,
+          delete_at: new Date(
+            Math.max(told, Date.parse(current.delete_at ?? "") || 0),
+          ).toISOString(),
+          notices: {
+            ...current.notices,
+            [name]: {
+              ...(current.notices[name] ?? stored.notices[name]!),
+              delivered_at: receipt.delivered_at,
+            },
+          },
+        },
+    );
   } catch (err) {
     logger.warn("the owner isn't told yet that an unfunded disk is deleted", {
       kind,
@@ -119,22 +160,14 @@ export async function advanceUnfundedDeletion({
       notice: name,
       err,
     });
-    const { sent_at } = next.notices[name]!;
-    if (now - Date.parse(sent_at) >= ALERT_AFTER_MS)
+    const { sent_at } = stored.notices[name]!;
+    if (now - Date.parse(sent_at) >= UNTOLD_ALERT_MS)
       void adminAlert({
         subject: `An owner can't be told that their ${kind === "vm" ? "VM" : "home volume"} will be deleted: ${resource.id}`,
         body: `Account ${resource.owner_account_id} can't pay for it since ${since}. The "${name}" notice can't be delivered since ${sent_at}: ${err}. It is kept, at the site's risk, until that works.`,
         dedupMinutes: 24 * 60,
         dedupBySubject: true,
       });
-    return { due: false, delete_at };
+    return stored;
   }
-  await store({
-    ...next,
-    notices: {
-      ...next.notices,
-      [name]: { ...next.notices[name]!, delivered_at: iso(Date.now()) },
-    },
-  });
-  return { due: false, delete_at };
 }
