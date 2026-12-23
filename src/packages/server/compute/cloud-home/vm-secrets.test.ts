@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { classifySbCloudResult } from "./sb-cloud";
 import {
   parseVmSecretsResult,
   removeVmSecretsCommand,
@@ -229,5 +230,15 @@ maybe(
     expect(r.status).toBe(VM_SECRETS_FAILED_EXIT);
     expect(r.stdout).not.toContain("RAN");
     expect(parseVmSecretsResult(r.stdout).error).toMatch(/mode 755/);
+    expect(
+      classifySbCloudResult({
+        exit_code: r.status!,
+        stdout: r.stdout,
+        stderr: r.stderr,
+      }),
+    ).toMatchObject({
+      kind: "secrets-not-written",
+      message: expect.stringMatching(/mode 755/),
+    });
   },
 );

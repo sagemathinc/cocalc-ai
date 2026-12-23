@@ -29,6 +29,11 @@ import {
   type FolderRefusal,
   type GuardedFolder,
 } from "./vm-home-guard";
+import {
+  parseVmSecretsResult,
+  SB_CLOUD_RUN_DIR,
+  VM_SECRETS_FAILED_EXIT,
+} from "./vm-secrets";
 
 export type CloudVolumeRole = "home" | "ckpt" | "base";
 
@@ -39,11 +44,8 @@ export const CLOUD_VOLUME_MOUNT: Record<CloudVolumeRole, string> = {
   base: "models/base",
 };
 
-/** Secrets on the VM live on tmpfs, never on a disk or in the synced /home.
- * /dev/shm, not /run: in a container /run may be on the container's own
- * disk, and an unprivileged one can't mount a tmpfs.
- * State has a directory of its own (HOME for sb-cloud). */
-export const SB_CLOUD_RUN_DIR = "/dev/shm/sb-cloud";
+/** sb-cloud's state (its HOME), outside /home and apart from the secrets
+ * (SB_CLOUD_RUN_DIR). */
 export const SB_CLOUD_STATE_HOME = "/var/lib/sb-cloud";
 export const SB_CLOUD_BIN = "/usr/local/bin/sb-cloud";
 
@@ -276,6 +278,9 @@ export type SbCloudOutcome =
   | { kind: "emptied"; head?: { generation?: number; snapshot?: string } }
   /** the folder isn't the restored one: sb-cloud didn't run */
   | { kind: "folder-refused"; reason: FolderRefusal }
+  /** the credentials and password couldn't be put on the VM: sb-cloud didn't
+   * run (withVmSecretsCommand). Says nothing about the volume. */
+  | { kind: "secrets-not-written"; message: string }
   | { kind: "credentials-expired" }
   | { kind: "error"; message: string };
 
@@ -314,6 +319,13 @@ export function classifySbCloudResult(result: {
     return {
       kind: "folder-refused",
       reason: parseFolderRefusal(result.stdout),
+    };
+  }
+  if (result.exit_code === VM_SECRETS_FAILED_EXIT) {
+    const { error } = parseVmSecretsResult(result.stdout);
+    return {
+      kind: "secrets-not-written",
+      message: sanitizeSbCloudText(`${error ?? "unknown error"}`).slice(-1000),
     };
   }
   const json = resultJson(result.stdout);
@@ -375,6 +387,7 @@ export function sbCloudRetryMayHelp(
 ): boolean {
   switch (outcome.kind) {
     case "credentials-expired":
+    case "secrets-not-written":
     case "error":
       return true;
     case "key-problem":

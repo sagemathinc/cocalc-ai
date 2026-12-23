@@ -23,7 +23,11 @@
 // Secrets arrive on stdin (never argv or env) and are never printed.
 
 import type { CloudVolumeRole } from "./sb-cloud";
-import { SB_CLOUD_RUN_DIR } from "./sb-cloud";
+
+/** Secrets on the VM live on tmpfs, never on a disk or in the synced /home.
+ * /dev/shm, not /run: in a container /run may be on the container's own
+ * disk, and an unprivileged one can't mount a tmpfs. */
+export const SB_CLOUD_RUN_DIR = "/dev/shm/sb-cloud";
 
 /** The VM-side program (python3, present on every managed VM image).
  * argv: write|remove <top dir> <role>; stdin for write: JSON

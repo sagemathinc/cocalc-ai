@@ -26,8 +26,10 @@ interface PasswordRow {
 }
 
 /** The AAD binding a password to its row: a ciphertext copied to another
- * row (or bay) doesn't decrypt. Must match the master-key migration scanner
- * in @cocalc/database/settings/master-key-migration. */
+ * row (or bay) doesn't decrypt. So moving a volume to another bay must
+ * decrypt the password with the old owning_bay_id and encrypt it again with
+ * the new one, or the volume can't be opened there. Must match the master-key
+ * migration scanner in @cocalc/database/settings/master-key-migration. */
 export function cloudVolumePasswordAad(v: PasswordRow): string {
   return `sb-cloud-volume:v1:${v.id}:${v.role}:${v.owning_bay_id}`;
 }

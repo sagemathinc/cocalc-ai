@@ -21,6 +21,8 @@ import {
   sbCloudRetryMayHelp,
   type SbCloudOutcome,
 } from "./sb-cloud";
+import { VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
+
 const VM = "227ea2aa-d229-41cb-8830-8f4f35379c5a";
 const KEY_FILE = "0123456789abcdef".repeat(4);
 const vol = {
@@ -280,6 +282,32 @@ describe("failures a retry must not hide", () => {
     expect(pushConfirmed(outcome, 8)).toBe(false);
     // (control)
     expect(pushConfirmed(run(0, { emptied: false, head }), 8)).toBe(true);
+  });
+
+  it("secrets that couldn't be put on the VM are their own outcome, whatever else was printed", () => {
+    const outcome = classifySbCloudResult({
+      exit_code: VM_SECRETS_FAILED_EXIT,
+      stdout:
+        '{"ok": false, "error": "/dev/shm/sb-cloud: mode 755, password=hunter2hunter2"}\n',
+      stderr: "sb-cloud: token expired",
+    });
+    expect(outcome).toEqual({
+      kind: "secrets-not-written",
+      message: "/dev/shm/sb-cloud: mode 755, password=[redacted]",
+    });
+    expect(sbCloudRetryMayHelp(outcome, 100)).toBe(true);
+    expect(pushConfirmed(outcome, 8)).toBe(false);
+    // the writer didn't even start
+    expect(
+      classifySbCloudResult({
+        exit_code: VM_SECRETS_FAILED_EXIT,
+        stdout: "",
+        stderr: "",
+      }),
+    ).toEqual({
+      kind: "secrets-not-written",
+      message: "no result from the secrets writer",
+    });
   });
 
   it("only what may help is tried again, and unfinished key files only a few times", () => {
