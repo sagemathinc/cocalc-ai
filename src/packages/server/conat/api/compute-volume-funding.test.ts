@@ -17,6 +17,9 @@ import { getComputeVmConfig } from "@cocalc/server/compute/config";
 import { getCatalog as getHostCatalog } from "./hosts";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 
+jest.mock("@cocalc/server/compute/funding/course-retention", () => ({
+  addRetentionDates: async () => {},
+}));
 jest.mock("@cocalc/server/compute/config");
 jest.mock("@cocalc/server/compute/provider");
 jest.mock("@cocalc/server/compute/db");
