@@ -4,7 +4,8 @@
  */
 
 // A request that was accepted and stored succeeds even if the status message
-// about it cannot be sent. A request that itself fails is still an error.
+// about it cannot be sent, and does not wait for it. A request that itself
+// fails is still an error.
 
 const ACCOUNT_ID = "11111111-1111-4111-8111-111111111111";
 const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
@@ -107,6 +108,11 @@ import {
 } from "./projects";
 import { COURSE_RECONFIGURE_LRO_KIND } from "@cocalc/server/projects/course-reconfigure-worker";
 
+const TROUBLE: [string, () => Promise<void>][] = [
+  ["lost", () => Promise.reject(new Error("timeout"))],
+  ["never answered", () => new Promise(() => {})],
+];
+
 beforeEach(() => {
   jest.clearAllMocks();
   publishLroSummaryMock.mockRejectedValue(new Error("timeout"));
@@ -133,14 +139,18 @@ describe("canceling a course reconfigure", () => {
     getLroMock.mockResolvedValue(op);
   });
 
-  it("succeeds when only the status message is lost", async () => {
-    updateLroMock.mockResolvedValue({ ...op, status: "canceled" });
-    await expect(cancel()).resolves.toBeUndefined();
-    expect(updateLroMock).toHaveBeenCalledWith(
-      expect.objectContaining({ op_id: "op-1", status: "canceled" }),
-    );
-    expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
-  });
+  it.each(TROUBLE)(
+    "succeeds when only the status message is %s",
+    async (_, send) => {
+      publishLroSummaryMock.mockImplementation(send);
+      updateLroMock.mockResolvedValue({ ...op, status: "canceled" });
+      await expect(cancel()).resolves.toBeUndefined();
+      expect(updateLroMock).toHaveBeenCalledWith(
+        expect.objectContaining({ op_id: "op-1", status: "canceled" }),
+      );
+      expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("fails when the cancel cannot be stored", async () => {
     updateLroMock.mockRejectedValue(new Error("database error"));
@@ -164,14 +174,18 @@ describe("hard deleting a project", () => {
     updateLroMock.mockResolvedValue(undefined);
   });
 
-  it("succeeds when only the status message is lost", async () => {
-    markAcceptedMock.mockResolvedValue(true);
-    await expect(hardDelete()).resolves.toMatchObject({ op_id: "op-2" });
-    expect(clientQueryMock).toHaveBeenCalledWith("COMMIT");
-    expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
-    // the accepted delete is not marked as failed
-    expect(updateLroMock).not.toHaveBeenCalled();
-  });
+  it.each(TROUBLE)(
+    "succeeds when only the status message is %s",
+    async (_, send) => {
+      publishLroSummaryMock.mockImplementation(send);
+      markAcceptedMock.mockResolvedValue(true);
+      await expect(hardDelete()).resolves.toMatchObject({ op_id: "op-2" });
+      expect(clientQueryMock).toHaveBeenCalledWith("COMMIT");
+      expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+      // the accepted delete is not marked as failed
+      expect(updateLroMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("fails when the project cannot be marked for deletion", async () => {
     markAcceptedMock.mockResolvedValue(false);
