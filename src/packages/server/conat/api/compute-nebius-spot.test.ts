@@ -426,6 +426,29 @@ describe("compute API provider change modes", () => {
     expect(updateComputeVm).not.toHaveBeenCalled();
   });
 
+  it("setVmMachineType waits until the VM's last stop is billed, at its old prices", async () => {
+    const change = () =>
+      setVmMachineType({
+        account_id: ACCOUNT,
+        id_or_name: ownedVm.id,
+        machine_type: "1gpu-16vcpu-200gb",
+        idempotency_key: "machine-owed",
+      } as any);
+    const metadata = {
+      pending_stop_settlement: {
+        at: "2026-11-06T00:00:00.000Z",
+        instance_generation: 1,
+      },
+    };
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb", metadata });
+    await expect(change()).rejects.toThrow("last stop is still being billed");
+    // (or owed since it was read)
+    ownedVm = stoppedVm({ machine_type: "1gpu-32vcpu-400gb" });
+    lockedVm = { ...ownedVm, metadata };
+    await expect(change()).rejects.toThrow("last stop is still being billed");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+  });
+
   it("(control) an unchanged machine type is not a change", async () => {
     capabilityOverrides = { machineTypeChange: "unsupported" };
     ownedVm = stoppedVm();

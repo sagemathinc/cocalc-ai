@@ -79,8 +79,17 @@ period (24 hours), and the reminders end with the row.
 Alert: "Managed compute VM was billed as running while stopped".
 
 The VM was stopped by a version of the worker that did not record a stop as
-owed, and its stopped billing failed. The worker billed it as stopped from when
-it found this, and sent the alert once. The running charge from the stop until
-then is not corrected automatically: the alert has both times. Check them
-against the VM's events and the provider's log, then refund that part of the
-purchase.
+owed, and its stopped billing failed. The worker ends the running charge at the
+time it found this (also if that billing takes several tries), and sends the
+alert once. The running charge from the stop until then is not corrected
+automatically: the alert has both times. Check them against the VM's events and
+the provider's log, then refund that part of the purchase.
+
+## A deleted VM whose billing can't be closed
+
+Alert: "Managed compute VM is deleted, but its billing can't be closed".
+
+The provider confirmed the deletion at least a day ago, and closing the VM's
+billing still fails, with the error in the alert. It is charged until this is
+solved, and then only until the deletion: the worker keeps trying. Usually the
+owner's home bay can't be reached, or refuses the owner's billing.

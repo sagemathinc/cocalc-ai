@@ -115,8 +115,8 @@ jest.mock("@cocalc/server/project-host/spend", () => {
       mockStep(name);
       if (billingFails || billingFailsFor.has(args[0].host_id))
         throw new Error("home bay unreachable");
-      const late = beforeLedger;
-      beforeLedger = undefined;
+      const late = remoteHome ? undefined : beforeLedger;
+      if (late) beforeLedger = undefined;
       await late?.();
       return await actual[name](...args);
     };
@@ -205,12 +205,47 @@ jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
   default: async () => {},
 }));
+// the owner's home bay, if it isn't this one: its purchase calls then go
+// through a (faked) remote client to that bay's own ledger functions
+let remoteHome = false;
 jest.mock("@cocalc/server/bay-directory", () => ({
   ...jest.requireActual("@cocalc/server/bay-directory"),
   resolveAccountHomeBay: async () => ({
-    home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
+    home_bay_id: remoteHome
+      ? "bay-remote"
+      : require("@cocalc/server/bay-config").getConfiguredBayId(),
   }),
 }));
+jest.mock("@cocalc/server/inter-bay/fabric", () => ({
+  ...jest.requireActual("@cocalc/server/inter-bay/fabric"),
+  getInterBayFabricClient: () => ({}),
+}));
+jest.mock("@cocalc/conat/inter-bay/api", () => {
+  const actual = jest.requireActual("@cocalc/conat/inter-bay/api");
+  const spend = () =>
+    jest.requireActual("@cocalc/server/project-host/spend") as any;
+  const remote = (name: string) => async (opts: any) => {
+    const arrived = JSON.parse(JSON.stringify(opts));
+    const late = beforeLedger;
+    beforeLedger = undefined;
+    await late?.();
+    return await spend()[name](arrived);
+  };
+  return {
+    ...actual,
+    createInterBayAccountLocalClient: (opts: any) =>
+      opts.dest_bay === "bay-remote"
+        ? {
+            reconcileDedicatedHostPurchaseSession: remote(
+              "reconcileDedicatedHostPurchaseSessionLocal",
+            ),
+            closeDedicatedHostPurchaseSession: remote(
+              "closeDedicatedHostPurchaseSessionLocal",
+            ),
+          }
+        : actual.createInterBayAccountLocalClient(opts),
+  };
+});
 jest.mock("@cocalc/server/project-host/admission", () =>
   require("./funding/__tests__/policy-source").mockPolicySource(),
 );
@@ -256,6 +291,7 @@ beforeEach(async () => {
   afterProviderStop = undefined;
   onStep = undefined;
   beforeLedger = undefined;
+  remoteHome = false;
   beforeInstanceUpdate = undefined;
   duringInspection = undefined;
   inspected = undefined;
@@ -798,6 +834,10 @@ describe("settling that comes late", () => {
     "a purchase call in flight": (then: () => Promise<void>) => {
       beforeLedger = then;
     },
+    "a call in flight to the owner's home bay": (then: () => Promise<void>) => {
+      remoteHome = true;
+      beforeLedger = then;
+    },
     "a copy of the VM read before": (then: () => Promise<void>) => {
       beforeInstanceUpdate = then;
     },
@@ -857,6 +897,66 @@ describe("settling that comes late", () => {
         { state: "running", from: startedAt, to: null },
       ]);
       expect(await ledger(vm)).toEqual(before);
+    },
+  );
+
+  it.each(Object.keys(holds))(
+    "%s: a later stop that is owed by then stays owed",
+    async (hold) => {
+      const vm = await owing();
+      const startedAt = stoppedAt + HOUR;
+      const again = startedAt + HOUR;
+      holds[hold](async () => {
+        setTime(startedAt);
+        await start(vm);
+        await work(vm, "start", startedAt);
+        await getPool().query(
+          "UPDATE compute_vms SET desired_state='stopped' WHERE id=$1",
+          [vm.id],
+        );
+        billingFails = true;
+        await expect(work(vm, "stop", again)).rejects.toThrow();
+        billingFails = false;
+      });
+      await work(vm, "stop", stoppedAt + MINUTE).catch(() => {});
+      const { metadata } = (await getComputeVmById(vm.id))!;
+      expect(metadata.pending_stop_settlement.at).toBe(
+        new Date(again).toISOString(),
+      );
+      await work(vm, "reconcile", again + HOUR);
+      expect(await ledger(vm)).toEqual([
+        charged(stoppedAt)[0],
+        { state: "stopped", from: stoppedAt, to: startedAt },
+        expect.objectContaining({ from: startedAt, to: again }),
+        { state: "stopped", from: again, to: null },
+      ]);
+    },
+  );
+
+  // (e.g. its month was closed after the stop, before the stop was found)
+  it.each([false, true])(
+    "a stop refused although the VM is stopped (home bay elsewhere: %s): the charge ends when that is found, with an alert",
+    async (elsewhere) => {
+      const vm = await owing();
+      remoteHome = elsewhere;
+      const later = stoppedAt + HOUR;
+      await getPool().query(
+        "UPDATE purchases SET period_start=$2 WHERE account_id=$1",
+        [vm.owner_account_id, new Date(later)],
+      );
+      await work(vm, "reconcile", later + HOUR);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        state: "stopped",
+        billing_state: "running",
+      });
+      await work(vm, "reconcile", later + 2 * HOUR);
+      expect(await ledger(vm)).toEqual([
+        expect.objectContaining({ from: later, to: later + 2 * HOUR }),
+        { state: "stopped", from: later + 2 * HOUR, to: null },
+      ]);
+      expect(alertsOf((await getComputeVmById(vm.id))!)).toEqual([
+        expect.stringContaining("was billed as running while stopped"),
+      ]);
     },
   );
 
@@ -1052,6 +1152,50 @@ it.each(["gcp", "nebius"] as const)(
       billing_state: "stopped",
       funding_mode: "account-postpaid",
     });
+  },
+);
+
+it.each(["running", "stopped"] as const)(
+  "a funding switch of a %s VM that closed the old lane, but could not open the new one: the next reconcile does",
+  async (state) => {
+    const running = state === "running";
+    const vm = await runningVm("gcp", {
+      state: running ? "ready" : "stopping",
+      desired_state: state,
+      dns_state: "ready",
+      metadata: { boot_storage_generation: 1 },
+    });
+    if (!running) await work(vm, "stop", stoppedAt);
+    const at = stoppedAt + HOUR;
+    onStep = (name) => {
+      if (name === "reconcileDedicatedHostPurchaseSessionForAccount")
+        billingFails = true;
+    };
+    setTime(at);
+    const transition = {
+      id: randomUUID(),
+      resource_kind: "vm",
+      resource_id: vm.id,
+      action: "funding_transition",
+      idempotency_key: "switch",
+      payload: { funding_mode: "account-postpaid" },
+    } as any;
+    await expect(handleComputeWork(transition)).rejects.toThrow(
+      "home bay unreachable",
+    );
+    onStep = undefined;
+    billingFails = false;
+    expect((await ledger(vm)).filter(({ to }) => to == null)).toEqual([]);
+    await work(vm, "reconcile", at + MINUTE);
+    const rows = await ledger(vm);
+    expect(rows[rows.length - 1]).toEqual({
+      state,
+      from: at + MINUTE,
+      to: null,
+    });
+    const row = (await getComputeVmById(vm.id))!;
+    expect(row.billing_state).toBe(state);
+    expect(alertsOf(row)).toEqual([]);
   },
 );
 
@@ -1440,6 +1584,16 @@ describe("a deleted VM whose billing was not closed", () => {
     await remove(vm);
     expect(await ledger(vm)).toEqual([charged(stoppedAt)[0]]);
     expect((await billed(vm)).state).toBe("closed");
+  });
+
+  it("a charge that began only after the deletion ends too", async () => {
+    const vm = await removedUnclosed();
+    await getPool().query(
+      "UPDATE purchases SET period_start=$2 WHERE account_id=$1",
+      [vm.owner_account_id, new Date(deletedAt + MINUTE)],
+    );
+    await pass(deletedAt + HOUR);
+    expect(await ledger(vm)).toMatchObject([{ cost: 0, to: deletedAt }]);
   });
 
   it("one that can't be closed for a day is alerted, once", async () => {

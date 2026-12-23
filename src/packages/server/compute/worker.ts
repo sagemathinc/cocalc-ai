@@ -558,8 +558,6 @@ async function recordStop(
  * workers at once (the ledger refuses the ones that come too late); a failure
  * propagates and leaves it owed. */
 async function settleStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
-  if (!owedStop(vm)) return vm;
-  vm = (await getComputeVmById(vm.id)) ?? vm;
   const owed = owedStop(vm);
   if (!owed) return vm;
   const at = new Date(owed.at);
