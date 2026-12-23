@@ -146,9 +146,9 @@ A save can fail: a full disk, a file that can't be read, a network problem.
   this time. You see when the last good save was, and choose: fix the problem,
   copy your files elsewhere, or **Stop and discard unsaved changes**, if you don't
   need them.
-- **When the money runs out,** CoCalc tries to save for a limited time and then
-  stops the server, also if the save fails. The drive then has the last good save,
-  and changes after it are lost.
+- **When the money runs out,** CoCalc keeps trying to save for at most 1 hour or
+  $5 of server time, whichever comes first, and then stops the server, also if the
+  save fails. The drive then has the last good save, and changes after it are lost.
 - **If the server itself is lost,** for example because its hardware failed, the
   next start restores the last good save. You usually lose at most about 15
   minutes of work, more if saves were failing or postponed.
