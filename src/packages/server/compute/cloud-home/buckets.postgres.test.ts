@@ -21,6 +21,9 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => mockSettings,
 }));
 
+// (some tests try each of the many unusable answers in each state of a bucket)
+jest.setTimeout(60_000);
+
 beforeAll(async () => {
   await before({ noConat: true });
 }, 60_000);
@@ -141,7 +144,7 @@ test("rules that do no harm, or are disabled, or left out", async () => {
     rules: [
       { type: "Indefinite" },
       { type: "Age", maxAgeSeconds: 60 },
-      { type: "Date", date: "2030-01-01T00:00:00.5+01:00" },
+      { type: "Date", date: "2028-02-29T23:59:59.5+01:00" },
     ].flatMap((condition, i) => [
       { id: `l${i}`, enabled: false, condition },
       { id: `p${i}`, enabled: false, condition, prefix: "vols/" },
@@ -334,6 +337,12 @@ const oddConditions = (age: string) => [
   { type: "Date", date: "2030" },
   { type: "Date", date: "2030-01-01T00:00:00" },
   { type: "Date", date: "2030-13-01T00:00:00Z" },
+  // (Date.parse takes these for March 2, March 1 and the next day)
+  { type: "Date", date: "2030-02-30T00:00:00Z" },
+  { type: "Date", date: "2030-02-29T12:00:00+01:00" },
+  { type: "Date", date: "2030-01-01T24:00:00Z" },
+  { type: "Date", date: "2030-01-01T23:60:00Z" },
+  { type: "Date", date: "2030-01-01T00:00:00+24:00" },
   { type: "Forever" },
 ];
 

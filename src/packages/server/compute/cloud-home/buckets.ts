@@ -148,10 +148,20 @@ const isString: Form = (value) => typeof value === "string";
 const isBoolean: Form = (value) => typeof value === "boolean";
 const isSeconds: Form = (value) =>
   Number.isSafeInteger(value) && (value as number) >= 0;
-const isDateTime: Form = (value) =>
-  typeof value === "string" &&
-  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/.test(value) &&
-  !Number.isNaN(Date.parse(value));
+/** One that exists: Date.parse takes February 30 for March 2, and 24:00 for the
+ * next day. */
+const isDateTime: Form = (value) => {
+  const m =
+    typeof value === "string" &&
+    /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/.exec(
+      value,
+    );
+  if (!m) return false;
+  const time = Date.parse(`${m[1]}Z`);
+  return (
+    !Number.isNaN(time) && new Date(time).toISOString().slice(0, 19) === m[1]
+  );
+};
 
 const AGE = object({ type: exactly("Age"), maxAge: isSeconds });
 const DATE = object({ type: exactly("Date"), date: isDateTime });
@@ -287,7 +297,8 @@ export interface CheckedBucket extends CloudHomeBucket {
  * bad, until that expires. Undefined, and nothing is read, while another check runs
  * on this bay: that one reports. Throws if the list is malformed.
  * So it can end without a result, or hang: whatever runs it every hour must also
- * alert if no check of this bay was completed lately. */
+ * alert if no check of this bay was completed lately. And it must look at the stored
+ * checked_at too: a result that came too late to be stored is still returned. */
 export async function checkCloudHomeBuckets({
   fetch_impl = fetch,
 }: { fetch_impl?: typeof fetch } = {}): Promise<CheckedBucket[] | undefined> {
