@@ -49,9 +49,10 @@ Pull and push:
 - A volume that was ever saved, or may have been: push only after a pull on this
   server finished and was checked (next point). If a pull failed or was stopped,
   pull again; never push.
-- Mark a folder as restored (`markRestoredCommand`) only if the pull ended with
-  exit 0, its result names a well-formed HEAD that is the version to restore, and
-  it has no `stale_total` (files restored at an older version).
+- Mark a folder as restored (`markRestoredCommand`), and record the restore, only
+  if `confirmSbCloudRestore` says so: the pull ended with exit 0, both its `head`
+  and its `restored` are the version that the hub read in R2 before, and no file
+  was restored at an older version (`stale`, `stale_total`, `stale_incomplete`).
 - A volume that was never saved has nothing to pull: see
   [The first save](#the-first-save).
 - Every push has `--fail-on-empty` and `--fail-on-skip`. Never use `--force`,
@@ -68,9 +69,11 @@ Results:
   in its output speaks against it: any failure marker, unreadable files, skipped
   files. That wins over exit 0, and a marker counts by being there, also as
   `null`.
-- Output that was cut is a failure, never a success, also with exit 0. `vm-ssh.ts`
-  keeps 1 MB, and a result lists every index file of the repository. Pass
-  `stdout_cut` on to the parser.
+- Output that was cut is a failure, never a success, and is never retried,
+  whatever the exit code: the next run would print as much. `vm-ssh.ts` keeps the
+  first 1,000,000 characters (JavaScript's, not bytes), `hub-run.ts` 16 times as
+  many, and a result lists every index file of the repository. Every way of running
+  sb-cloud must say in `stdout_cut` whether it cut any.
 - Do not repeat these, but alert: exit 2 (wrong build or arguments), exit 3
   (someone else pushed), exit 5 (a problem with HEAD), a password that opens
   nothing, a refused or emptied folder, skipped files, output that was cut.
@@ -109,7 +112,8 @@ first push was started, the record no longer says "never saved". If a HEAD is
 found then, it is restored with a pull like any other. If none is found on a new
 server, a person must look.
 
-If someone else did save meanwhile, the push exits 3 and changes nothing.
+If someone else did save meanwhile, the push exits 3. It doesn't replace HEAD, but
+it may leave a snapshot behind that it had already uploaded.
 
 ## The hub's record and its own runs
 
@@ -118,7 +122,8 @@ what a VM reports. The volume's row in the database of the VM's owning bay
 (`volumes.ts`) changes only on that basis.
 
 - Every push is recorded before it starts (`startCloudVolumeSave`). That is what
-  "no push was ever started" in the rule for the first save means.
+  "no push was ever started" in the rule for the first save means. A push command
+  can't be built without that record (`sbCloudPushCommand`).
 - What a server starts from is decided in `volume-start.ts` and nowhere else: a
   new repository, an empty folder or the last save. If the record and R2
   disagree, nothing is created or restored, and a person must look.
@@ -129,7 +134,8 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   failed save. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
   of the attempts: 3 in all while the volume is still opening, 5 when the hub
   was busy or for a general failure. Then alert. A password that doesn't open the
-  volume and a broken HEAD (exit 5, `head-problem`) alert at once.
+  volume, a broken HEAD (exit 5, `head-problem`) and output that was cut alert at
+  once.
 
 sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
 in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the

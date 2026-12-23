@@ -98,6 +98,7 @@ test("an unread HEAD decides nothing; a volume being deleted isn't used", () => 
     "busy",
     "key-problem",
     "head-problem",
+    "no-result",
     "failed",
   ] as const) {
     for (const volume of [created, initialized, saved]) {

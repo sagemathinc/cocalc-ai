@@ -422,6 +422,7 @@ export type HubSbCloudResult =
 const KILL_WAIT_MS = 10_000;
 /** After it exited, its output may be held open by what it left behind. */
 const CLOSE_WAIT_MS = 5_000;
+/** in JavaScript characters (UTF-16), not bytes */
 const MAX_STDOUT = 16 * 1024 * 1024;
 
 /** Runs a command on the hub with exactly `env`, under the kind's limits.

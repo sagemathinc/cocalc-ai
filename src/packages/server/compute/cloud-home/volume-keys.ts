@@ -15,7 +15,7 @@ import {
   encryptSecretStorageValue,
 } from "@cocalc/database/settings/secret-settings";
 import { isEncryptedSecretSettingValue } from "@cocalc/util/secret-settings-crypto";
-import { sbCloudKeyFile } from "./sb-cloud";
+import { sbCloudKeyFile, type SbCloudStdout } from "./sb-cloud";
 import { requireCloudVolumeRole } from "./volume-role";
 
 const logger = getLogger("server:compute:cloud-home:volume-keys");
@@ -93,7 +93,7 @@ export async function getCloudVolumePassword(v: PasswordRow): Promise<string> {
  * Not fenced by the work lease: only a hint, right or wrong for any server. */
 export async function learnCloudVolumeKeyFile(
   volume: { id: string; key_file: string | null },
-  result: { stdout: string },
+  result: SbCloudStdout,
 ): Promise<string | null> {
   const reported = sbCloudKeyFile(result);
   if (!reported || reported === volume.key_file) return volume.key_file;

@@ -176,14 +176,18 @@ test("only an explicit null is 'none'; anything else is unknown, with the reason
     [exited(1, { head: null }), { reason: "failed" }],
     [exited(0, { head: { generation: 1 } }), { reason: "failed" }],
     [exited(0, {}), { reason: "failed" }],
-    [exited(0, "not json"), { reason: "failed" }],
+    [exited(0, "not json"), { reason: "no-result" }],
     [exited(-1, ""), { reason: "failed" }],
     // against itself, or cut
     [exited(0, { head: null, skipped_total: 1 }), { reason: "failed" }],
     [exited(0, { head: null, emptied: true }), { reason: "failed" }],
     [
       { ...exited(0, { head: null }), stdout_cut: true } as HubSbCloudResult,
-      { reason: "failed" },
+      { reason: "no-result" },
+    ],
+    [
+      { ...exited(1, { error: "x" }), stdout_cut: true } as HubSbCloudResult,
+      { reason: "no-result" },
     ],
     [{ kind: "aborted" }, { reason: "failed" }],
     [{ kind: "busy" }, { reason: "busy" }],
@@ -210,7 +214,7 @@ test("a broken HEAD is a reason of its own, whatever else is printed", async () 
   expect(seen.retired).toEqual([]);
 });
 
-test("every retry of a read has a limit; a wrong password or a broken HEAD has none", () => {
+test("every retry of a read has a limit; what would only fail again is never retried", () => {
   const allowed = (reason: Parameters<typeof hubHeadRetryMayHelp>[0]) =>
     [1, 2, 3, 4, 5, 6, 100].filter((n) => hubHeadRetryMayHelp(reason, n));
   expect(allowed("opening")).toEqual([1, 2]);
@@ -218,6 +222,7 @@ test("every retry of a read has a limit; a wrong password or a broken HEAD has n
   expect(allowed("failed")).toEqual([1, 2, 3, 4]);
   expect(allowed("key-problem")).toEqual([]);
   expect(allowed("head-problem")).toEqual([]);
+  expect(allowed("no-result")).toEqual([]);
 });
 
 test("a credential is reused while it outlasts a run, and retired when replaced", async () => {

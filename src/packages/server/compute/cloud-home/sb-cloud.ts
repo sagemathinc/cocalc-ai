@@ -22,8 +22,8 @@
 // - a volume that was ever saved, or may have been, is never pushed before its
 //   own pull on this server finished. Only the first save has no pull before it
 //   (there is nothing to pull): only if the hub's own durable record says that
-//   the volume was never saved, after an init that succeeded, and with R2
-//   explicitly reporting no HEAD;
+//   the volume was never saved and no push of it was ever started, after an init
+//   that succeeded, and with R2 explicitly reporting no HEAD;
 // - every push first checks on the VM that the folder is still the one this
 //   server started from (a push can't be built without that check, see
 //   sbCloudPushCommand);
@@ -53,7 +53,12 @@ import {
   VM_SECRETS_FAILED_EXIT,
 } from "./vm-secrets";
 import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
-import { requireCloudVolumeInit, type CloudVolumeInit } from "./volume-start";
+import {
+  requireCloudVolumeInit,
+  requireCloudVolumePushStart,
+  type CloudVolumeInit,
+  type CloudVolumePushStart,
+} from "./volume-start";
 
 /** The folder a volume is restored into and pushed from. */
 export const CLOUD_HOME_FOLDER = "/home/user";
@@ -229,9 +234,14 @@ export function markRestoredCommand(v: RestoredVolume): string {
  * still the one this server restored, and if not exits without running
  * sb-cloud (classifySbCloudResult: "folder-refused"). */
 export function sbCloudPushCommand(
-  opts: SbCloudVolume & RestoredVolume,
+  opts: SbCloudVolume &
+    RestoredVolume & {
+      /** the record that this push starts (startCloudVolumeSave) */
+      start: CloudVolumePushStart;
+    },
 ): string {
   const folder = guardedFolder(opts);
+  requireCloudVolumePushStart(opts.start, opts.name, opts.instance);
   return ifMarkedFolderCommand(
     folder,
     sbCloud(opts, [
@@ -282,9 +292,10 @@ export type SbCloudOutcome =
   /** sb-cloud doesn't know the arguments (exit 2): the wrong build, or our
    * mistake. Every run would fail the same way. */
   | { kind: "bad-arguments"; message: string }
-  /** Exit 0, but without the result: stdout was cut (VmShellResult), or isn't
-   * sb-cloud's JSON. Never a success, though a push may have saved. Running it
-   * again would print as much again: a person must look. */
+  /** The result is missing: stdout was cut (VmShellResult), whatever the exit
+   * code, or it isn't sb-cloud's JSON though it exited 0. Never a success, though
+   * a push may have saved. Running it again would print as much again: a person
+   * must look. */
   | { kind: "no-result" }
   /** the folder isn't the restored one: sb-cloud didn't run */
   | { kind: "folder-refused"; reason: FolderRefusal }
@@ -298,9 +309,10 @@ export type SbCloudOutcome =
   | { kind: "error"; message: string };
 
 /** What a run printed; `stdout_cut` as in VmShellResult. */
-interface SbCloudStdout {
+export interface SbCloudStdout {
   stdout: string;
-  stdout_cut?: boolean;
+  /** required, so that no way of running it leaves this out */
+  stdout_cut: boolean;
 }
 
 /** sb-cloud's --json result: the last line of its stdout. Undefined if that
@@ -328,13 +340,15 @@ const FAILURE_MARKERS = [
   "refused",
   "head_problem",
   "credentials_refused",
+  // a listing that was cut short
+  "incomplete",
 ];
 
 /** Files of this kind are listed or counted. sb-cloud leaves both out when there
  * are none; anything but an empty list and the number 0 isn't none. */
 function hasFiles(
   json: Record<string, any>,
-  kind: "skipped" | "unreadable",
+  kind: "skipped" | "unreadable" | "stale",
 ): boolean {
   const list = json[kind];
   const total = json[`${kind}_total`];
@@ -364,7 +378,7 @@ function contradiction(
  * command that doesn't say), or if the volume didn't open. */
 export function sbCloudKeyFile(result: SbCloudStdout): string | undefined {
   const json = resultJson(result);
-  if (!json || json.key_problem != null) return undefined;
+  if (!json || json.key_problem !== undefined) return undefined;
   const id = json.key_file;
   return typeof id === "string" && KEY_FILE_RE.test(id) ? id : undefined;
 }
@@ -379,12 +393,21 @@ export function classifySbCloudResult(
       reason: parseFolderRefusal(result.stdout),
     };
   }
-  if (result.exit_code === VM_SECRETS_FAILED_EXIT) {
+  if (result.exit_code === VM_SECRETS_FAILED_EXIT && !result.stdout_cut) {
     const { error } = parseVmSecretsResult(result.stdout);
     return {
       kind: "secrets-not-written",
       message: sanitizeSbCloudText(`${error ?? "unknown error"}`).slice(-1000),
     };
+  }
+  // (these exit codes say enough by themselves, and are never retried either)
+  if (
+    result.stdout_cut &&
+    result.exit_code !== SB_CLOUD_EXIT.usage &&
+    result.exit_code !== SB_CLOUD_EXIT.stale &&
+    result.exit_code !== SB_CLOUD_EXIT.headProblem
+  ) {
+    return { kind: "no-result" };
   }
   const parsed = resultJson(result);
   const json = parsed ?? {};
@@ -446,6 +469,41 @@ export function classifySbCloudResult(
     return { kind: "credentials-expired" };
   }
   return { kind: "error", message };
+}
+
+export type SbCloudRestore =
+  /** the folder holds exactly the expected version */
+  | { kind: "restored"; head: { generation: number; snapshot: string } }
+  /** the pull failed */
+  | { kind: "failed"; outcome: SbCloudOutcome }
+  /** it restored something else, or HEAD moved, or it doesn't say */
+  | { kind: "other-version" }
+  /** some files are from an older version, because the save left them out */
+  | { kind: "stale-files" };
+
+/** Whether a pull restored `expected`, the HEAD that the hub read in R2 before.
+ * The one check before a folder is marked as restored (markRestoredCommand) and
+ * the restore is recorded (recordCloudVolumeRestore), with `head`. */
+export function confirmSbCloudRestore(
+  result: Parameters<typeof classifySbCloudResult>[0],
+  expected: { generation: number; snapshot: string },
+): SbCloudRestore {
+  const outcome = classifySbCloudResult(result);
+  if (outcome.kind !== "ok") return { kind: "failed", outcome };
+  const json = resultJson(result) ?? {};
+  // `head` is HEAD at the pull, `restored` the version it put in the folder
+  if (
+    outcome.head?.generation !== expected.generation ||
+    outcome.head.snapshot !== expected.snapshot ||
+    json.restored !== expected.snapshot
+  ) {
+    return { kind: "other-version" };
+  }
+  if (hasFiles(json, "stale") || json.stale_incomplete !== undefined) {
+    return { kind: "stale-files" };
+  }
+  const { generation, snapshot } = expected;
+  return { kind: "restored", head: { generation, snapshot } };
 }
 
 /** Attempts in all, the first included, to open a volume whose key files

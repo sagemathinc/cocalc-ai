@@ -42,7 +42,9 @@ import { sanitizeSbCloudText } from "./sb-cloud";
 import { newCloudVolumePassword } from "./volume-keys";
 import { requireCloudVolumeRole } from "./volume-role";
 import {
+  cloudVolumePushStarted,
   decideCloudVolumeStart,
+  type CloudVolumePushStart,
   type CloudVolumeStartProblem,
 } from "./volume-start";
 
@@ -374,8 +376,8 @@ export type RestoreResult =
 
 /** The restore of the volume on this server is complete: it may save from now
  * on. `r2` is the HEAD the hub read in R2 before the restore; `restored` what
- * the VM says it restored, only from a pull without stale_total (null: nothing,
- * for a volume never saved). */
+ * the VM restored, as confirmSbCloudRestore says (null: nothing, for a volume
+ * never saved). */
 export async function recordCloudVolumeRestore({
   id,
   instance,
@@ -488,19 +490,22 @@ export type SaveResult =
         | "head-moved";
     };
 
-/** Before every push: records that one starts. The push may run only if this
- * returns the volume, which confirmCloudVolumeSave then needs. Undefined if this
+/** Before every push, also the first: records that one starts. `start` is what
+ * sbCloudPushCommand needs to build the push, so none can run before the record
+ * is committed; confirmCloudVolumeSave needs `volume` after it. Undefined if this
  * server may not save it (now). */
 export async function startCloudVolumeSave(
   id: string,
   instance: string,
-): Promise<CloudVolume | undefined> {
+): Promise<{ volume: CloudVolume; start: CloudVolumePushStart } | undefined> {
   const { volume, applied } = await updateCloudVolumeIf(
     { id, instance },
     (v, vm) => mayWrite(v, vm, instance),
     () => ({ push_started_at: NOW }),
   );
-  return applied ? volume : undefined;
+  return applied && volume
+    ? { volume, start: cloudVolumePushStarted(volume) }
+    : undefined;
 }
 
 /** A push from this server succeeded, as the VM reports it: record it as a

@@ -66,6 +66,8 @@ export type HubHead =
        * - key-problem: the password doesn't open the volume. Alert.
        * - head-problem: HEAD is there but broken (exit 5). Alert: only a
        *   person may repair it (sb-cloud repair-head).
+       * - no-result: the output was cut, or isn't sb-cloud's. Alert: the next
+       *   run would print the same.
        * - failed: anything else. May last, also because the password is wrong:
        *   an sb-cloud without key_problem doesn't say so.
        */
@@ -78,6 +80,7 @@ export type HubHeadUnknownReason =
   | "busy"
   | "key-problem"
   | "head-problem"
+  | "no-result"
   | "failed";
 
 /** Whether reading HEAD again may help. False: alert. As with
@@ -95,6 +98,7 @@ export function hubHeadRetryMayHelp(
       return attempts < RETRY_MAX_ATTEMPTS;
     case "key-problem":
     case "head-problem":
+    case "no-result":
       return false;
   }
 }
@@ -163,6 +167,9 @@ export async function readCloudVolumeHeadOnHub(
         volume_id: volume.id,
       });
       return { kind: "unknown", reason: "head-problem" };
+    }
+    if (outcome.kind === "no-result") {
+      return { kind: "unknown", reason: "no-result" };
     }
     // it may be the credential's fault: the next read mints a new one
     await retireHeadCredential(volume, deps);

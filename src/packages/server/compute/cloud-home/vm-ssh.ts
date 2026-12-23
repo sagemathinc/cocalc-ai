@@ -107,6 +107,7 @@ export interface VmShellTarget {
   privateKeyPath: string;
 }
 
+/** in JavaScript characters (UTF-16), not bytes */
 const MAX_STDOUT = 1_000_000;
 const MAX_STDERR = 64_000;
 

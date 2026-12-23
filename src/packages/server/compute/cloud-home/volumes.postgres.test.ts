@@ -16,6 +16,7 @@ import {
   runWithComputeWorkLease,
 } from "../work-lease";
 import type { HubHead } from "./hub-head";
+import { sbCloudPushCommand } from "./sb-cloud";
 import { getCloudVolumePassword } from "./volume-keys";
 import {
   cloudHomeInstance,
@@ -33,7 +34,10 @@ import {
   startCloudVolumeSave,
   type CloudVolume,
 } from "./volumes";
-import { decideCloudVolumeStart } from "./volume-start";
+import {
+  decideCloudVolumeStart,
+  type CloudVolumePushStart,
+} from "./volume-start";
 
 // a master key of its own, never this machine's
 const secrets = mkdtempSync(join(tmpdir(), "cloud-home-secrets-"));
@@ -119,7 +123,7 @@ const save = (
 /** the same, for a volume with one confirmed save (generation 5, A) */
 async function saved() {
   const s = await restored();
-  const v = (await startCloudVolumeSave(s.v.id, s.i1))!;
+  const { volume: v } = (await startCloudVolumeSave(s.v.id, s.i1))!;
   expect(await save(v, s.i1, at(5, A), r2At(5, A))).toEqual({
     kind: "saved",
     unchanged: false,
@@ -310,9 +314,105 @@ describe("the first save, when the hub dies on the way", () => {
     expect(await decide(vm, NONE)).toBe("empty");
   });
 
+  test("no push command exists before 'push started' is committed, for the first save too", async () => {
+    const { v, vm, i1 } = await restored();
+    const push = (start: CloudVolumePushStart) =>
+      sbCloudPushCommand({
+        role: "home",
+        bucket: v.bucket,
+        name: v.id,
+        vmId: vm,
+        keyFile: v.key_file,
+        instance: i1,
+        start,
+      });
+    // without the record: nothing the caller can make up is accepted
+    expect(v.push_started_at).toBeNull();
+    for (const start of [undefined as any, { volume_id: v.id, instance: i1 }]) {
+      expect(() => push(start)).toThrow("no push was recorded as started");
+    }
+    // nor from a server that may not save: nothing written, no command
+    expect(await startCloudVolumeSave(v.id, instance(vm, 2))).toBeUndefined();
+    expect((await now(vm)).push_started_at).toBeNull();
+    // another connection, open since before: it sees only what is committed
+    const other = await getPool().connect();
+    try {
+      const { start } = (await startCloudVolumeSave(v.id, i1))!;
+      const { rows } = await other.query(
+        `SELECT push_started_at, last_push_at, head_generation
+           FROM compute_cloud_volumes WHERE id=$1`,
+        [v.id],
+      );
+      expect(rows).toEqual([
+        {
+          push_started_at: expect.any(Date),
+          last_push_at: null,
+          head_generation: null,
+        },
+      ]);
+      expect(push(start)).toContain(" push --json ");
+    } finally {
+      other.release();
+    }
+  });
+
+  test("a server that was replaced, or whose VM is gone, can't start a push", async () => {
+    const { v, vm, i1 } = await restored();
+    // (it still holds the volume: only the VM's row says otherwise)
+    for (const [change, back] of [
+      ["instance_generation=2", "instance_generation=1"],
+      ["deleted_at=NOW()", "deleted_at=NULL"],
+    ]) {
+      await setVm(vm, change);
+      expect(await startCloudVolumeSave(v.id, i1)).toBeUndefined();
+      expect(await now(vm)).toMatchObject({
+        restored_instance: i1,
+        push_started_at: null,
+      });
+      await setVm(vm, back);
+    }
+    expect(await startCloudVolumeSave(v.id, i1)).toBeDefined();
+  });
+
+  // (PGlite has only one session)
+  (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test)(
+    "nor one that is being replaced at that moment",
+    async () => {
+      const { v, vm, i1 } = await restored();
+      const other = await getPool().connect();
+      try {
+        await other.query("BEGIN");
+        await other.query(
+          "UPDATE compute_vms SET instance_generation=2 WHERE id=$1",
+          [vm],
+        );
+        const starting = startCloudVolumeSave(v.id, i1);
+        // it waits for the replacement, instead of deciding on the old row
+        // (asked on this connection: the test pool has only two)
+        const waits = async () =>
+          (
+            await other.query(
+              `SELECT 1 FROM pg_locks WHERE NOT granted
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+            )
+          ).rows.length > 0;
+        for (let i = 0; i < 100 && !(await waits()); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(await waits()).toBe(true);
+        await other.query("COMMIT");
+        expect(await starting).toBeUndefined();
+        expect((await now(vm)).push_started_at).toBeNull();
+      } finally {
+        await other.query("ROLLBACK");
+        other.release();
+      }
+    },
+  );
+
   test("after the push started: whatever R2 has decides, but never an empty folder", async () => {
     const { v, vm, i1 } = await restored();
-    expect(await startCloudVolumeSave(v.id, i1)).toMatchObject({
+    expect((await startCloudVolumeSave(v.id, i1))!.volume).toMatchObject({
       id: v.id,
       push_started_at: expect.any(Date),
       head_generation: null,
@@ -351,7 +451,7 @@ describe("the first save, when the hub dies on the way", () => {
     const { v, vm, i1 } = await restored();
     await startCloudVolumeSave(v.id, i1);
     // nothing changed since: sb-cloud reports the HEAD of the push before
-    const again = (await startCloudVolumeSave(v.id, i1))!;
+    const { volume: again } = (await startCloudVolumeSave(v.id, i1))!;
     expect((await save(again, i1, at(1, A), r2At(1, A))).kind).toBe("saved");
     expect(await now(vm)).toMatchObject({
       head_generation: 1,
@@ -527,6 +627,7 @@ describe("confirming a save", () => {
       "busy",
       "key-problem",
       "head-problem",
+      "no-result",
       "failed",
     ] as const) {
       expect(await save(v, i1, at(6, B), { kind: "unknown", reason })).toEqual({

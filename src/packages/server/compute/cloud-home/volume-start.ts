@@ -112,6 +112,46 @@ export function decideCloudVolumeStart(
     : problem("head-behind");
 }
 
+/** A push of this volume from this server was recorded as started. */
+export interface CloudVolumePushStart {
+  volume_id: string;
+  instance: string;
+}
+
+const pushStarts = new WeakSet<CloudVolumePushStart>();
+
+/** What allows a push command to be built (sbCloudPushCommand). Only for
+ * startCloudVolumeSave, with the row as it is once push_started_at is
+ * committed: a push that ran without that record could leave a save the hub
+ * doesn't know may exist. */
+export function cloudVolumePushStarted(volume: {
+  id: string;
+  push_started_at: Date | null;
+  restored_instance: string | null;
+}): CloudVolumePushStart {
+  if (!volume.push_started_at || !volume.restored_instance) {
+    throw new Error("cloud volume: no push was recorded as started");
+  }
+  const start = { volume_id: volume.id, instance: volume.restored_instance };
+  pushStarts.add(start);
+  return start;
+}
+
+/** Throws unless `start` is of a push of this volume from this server. */
+export function requireCloudVolumePushStart(
+  start: CloudVolumePushStart,
+  volume_id: string,
+  instance: string,
+): void {
+  if (
+    !pushStarts.has(start) ||
+    start.volume_id !== volume_id ||
+    start.instance !== instance
+  ) {
+    throw new Error("cloud volume: no push was recorded as started");
+  }
+}
+
 /** Throws unless `init` is decideCloudVolumeStart's answer for this volume. */
 export function requireCloudVolumeInit(
   init: CloudVolumeInit,

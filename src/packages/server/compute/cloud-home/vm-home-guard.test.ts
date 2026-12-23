@@ -30,6 +30,7 @@ import {
   sbCloudPushCommand,
 } from "./sb-cloud";
 import { markFolderCommand } from "./vm-home-guard";
+import { cloudVolumePushStarted } from "./volume-start";
 
 const VM = "11111111-2222-4333-8444-555555555555";
 const volume = {
@@ -78,14 +79,28 @@ function sh(command: string) {
     ],
     { encoding: "utf8" },
   );
-  return { exit_code: r.status!, stdout: r.stdout, stderr: r.stderr };
+  return {
+    exit_code: r.status!,
+    stdout: r.stdout,
+    stdout_cut: false,
+    stderr: r.stderr,
+  };
 }
 
 const pull = () => sh(sbCloudCommand({ op: "pull", ...volume }));
 const markRestored = (instance = `${VM}:g1`) =>
   sh(markRestoredCommand({ ...volume, instance }));
+const pushCommand = (v: typeof volume & { instance: string }) =>
+  sbCloudPushCommand({
+    ...v,
+    start: cloudVolumePushStarted({
+      id: v.name,
+      push_started_at: new Date(),
+      restored_instance: v.instance,
+    }),
+  });
 const push = (v: Partial<typeof volume> = {}, instance = `${VM}:g1`) =>
-  classifySbCloudResult(sh(sbCloudPushCommand({ ...volume, ...v, instance })));
+  classifySbCloudResult(sh(pushCommand({ ...volume, ...v, instance })));
 
 function pushes(): number {
   const runs = join(dir, "runs");
@@ -103,7 +118,11 @@ function expectRefused(reason: string, outcome = push()) {
 
 function restore() {
   expect(pull().exit_code).toBe(0);
-  expect(markRestored()).toEqual({ exit_code: 0, stdout: "", stderr: "" });
+  expect(markRestored()).toMatchObject({
+    exit_code: 0,
+    stdout: "",
+    stderr: "",
+  });
 }
 
 test("the restored folder is pushed, again and again, and nothing is added to it", () => {
@@ -190,7 +209,7 @@ test("a damaged mark, or a check that can't run, refuses", () => {
     expectRefused("not-marked");
   }
   // no python3 at all
-  const command = sbCloudPushCommand({
+  const command = pushCommand({
     ...volume,
     instance: `${VM}:g1`,
   });
