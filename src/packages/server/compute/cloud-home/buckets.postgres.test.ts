@@ -83,7 +83,7 @@ const fetch_impl = (async (url: string, init: RequestInit) => {
     : Response.json({ success: true, errors: [], result: reply });
 }) as typeof fetch;
 
-const check = () => checkCloudHomeBuckets({ fetch_impl });
+const check = async () => (await checkCloudHomeBuckets({ fetch_impl }))!;
 /** what is wrong with the bucket in Western Europe */
 const problems = async () =>
   (await check()).find((b) => b.region === "weur")!.problems;
@@ -97,6 +97,15 @@ const refused = async (reason: RegExp, vm_region?: string | null) => {
   expect(error).toBeInstanceOf(CloudVolumePlacementError);
   expect(error.message).toMatch(reason);
 };
+/** the row of the bucket in Western Europe */
+const result = async () =>
+  (
+    await getPool().query(
+      `SELECT *, checked_at::text AS checked
+         FROM compute_cloud_volume_buckets WHERE bucket=$1`,
+      [WEUR],
+    )
+  ).rows[0];
 const age = (ms: number) =>
   getPool().query(
     `UPDATE compute_cloud_volume_buckets
@@ -134,6 +143,7 @@ test("rules that do no harm, or are disabled, or left out", async () => {
   r2[WEUR]["/lifecycle"].rules.push(
     { id: "off", enabled: false, deleteObjectsTransition: expire },
     { id: "nothing", enabled: true, storageClassTransitions: [] },
+    { id: "new", enabled: true, conditions: {}, somethingNew: null },
   );
   r2[WEUR]["/domains/custom"] = { domains: [{ domain: "x", enabled: false }] };
   expect(await problems()).toEqual([]);
@@ -147,7 +157,7 @@ const lifecycle = (rule: any) => ({ rules: [rule] });
 const wrong: [string, string, any, RegExp][] = [
   ["missing", "", 404, /doesn't exist/],
   ["elsewhere", "", { name: WEUR, location: "ENAM" }, /location is ENAM/],
-  ["of unknown location", "", { name: WEUR }, /location is unknown/],
+  ["of no location", "", { name: WEUR, location: "" }, /location is unknown/],
   ["another one", "", { name: "x", location: "weur" }, /another bucket/],
   [
     "in another jurisdiction",
@@ -221,6 +231,41 @@ const wrong: [string, string, any, RegExp][] = [
     /rule x deletes/,
   ],
   [
+    "with a rule that may do anything",
+    "/lifecycle",
+    lifecycle({ id: "x", enabled: true, archiveObjects: [] }),
+    /rule x/,
+  ],
+  [
+    "elsewhere, with a name that makes no sense",
+    "",
+    { name: [WEUR], location: "ENAM" },
+    /location is ENAM/,
+  ],
+  [
+    "expiring objects, by a rule that makes no sense otherwise",
+    "/lifecycle",
+    lifecycle({
+      id: 5,
+      enabled: "yes",
+      conditions: { prefix: 42 },
+      deleteObjectsTransition: { condition },
+      storageClassTransitions: {},
+    }),
+    /rule 5 deletes/,
+  ],
+  [
+    "moving objects, beside a deletion that makes no sense",
+    "/lifecycle",
+    lifecycle({
+      id: "x",
+      enabled: true,
+      deleteObjectsTransition: [],
+      storageClassTransitions: [{ condition }, 42],
+    }),
+    /rule x deletes or moves/,
+  ],
+  [
     "locked, beside a rule that makes no sense",
     "/lock",
     { rules: [42, {}] },
@@ -240,8 +285,60 @@ test.each(wrong)("a bucket %s is refused", async (_, path, reply, reason) => {
   expect((await place()).bucket).toBe(WEUR);
 });
 
+/** a harmless lifecycle rule, but for one part in another form than documented */
+const oddRules = [
+  { id: undefined },
+  { id: null },
+  { id: 5 },
+  { enabled: undefined },
+  { enabled: "no" },
+  { enabled: null },
+  { conditions: 5 },
+  { conditions: null },
+  { conditions: [] },
+  { conditions: { prefix: 42 } },
+  { conditions: { prefix: null } },
+  { conditions: { prefix: [""] } },
+  { abortMultipartUploadsTransition: [] },
+  { deleteObjectsTransition: [] },
+  { deleteObjectsTransition: [{ condition }] },
+  { deleteObjectsTransition: null },
+  { deleteObjectsTransition: "never" },
+  { storageClassTransitions: {} },
+  { storageClassTransitions: { condition } },
+  { storageClassTransitions: null },
+  { storageClassTransitions: [42] },
+  { storageClassTransitions: [[]] },
+  // also one that is off
+  { enabled: false, deleteObjectsTransition: [] },
+  { enabled: false, conditions: { prefix: 42 } },
+].map((odd) => ({
+  id: "x",
+  enabled: true,
+  conditions: { prefix: "" },
+  ...odd,
+}));
+
 /** answers that say nothing, not even that nothing is wrong */
 const unusable: [string, () => any][] = [
+  // the bucket itself, but for one part in another form than documented
+  ...[
+    { name: undefined },
+    { name: [WEUR] },
+    { location: undefined },
+    { location: null },
+    { location: ["WEUR"] },
+    { location: { name: "WEUR" } },
+    { jurisdiction: null },
+    { jurisdiction: ["default"] },
+  ].map((odd): [string, () => any] => [
+    "",
+    () => ({ ...good(WEUR, "weur")[""], ...odd }),
+  ]),
+  ...oddRules.map((rule): [string, () => any] => [
+    "/lifecycle",
+    () => lifecycle(rule),
+  ]),
   ["", () => 500],
   ["", () => 403],
   ["", () => new Error("no network")],
@@ -273,10 +370,6 @@ const unusable: [string, () => any][] = [
       { items: [] },
     ].map((reply): [string, () => any] => [path, () => reply]),
   ),
-  // harmless as far as it can be understood
-  ["/lifecycle", () => lifecycle({ id: "x" })],
-  ["/lifecycle", () => lifecycle({ id: "x", enabled: "no" })],
-  ["/lifecycle", () => lifecycle({ id: "x", enabled: true, conditions: 5 })],
   // a failure, though it comes with an answer
   ["/lock", () => Response.json({ success: false, result: { rules: [{}] } })],
   [
@@ -364,6 +457,7 @@ test("a problem that was found counts at once, whatever can't be read before or 
 test("one that can't be read keeps its last result, until that expires", async () => {
   await check();
   await age(BUCKET_CHECK_MAX_AGE_MS - 60_000);
+  const last = await result();
   for (const [path, reply] of unusable) {
     r2[WEUR] = { ...good(WEUR, "weur"), [path]: reply() };
     // the other one is still checked
@@ -375,6 +469,7 @@ test("one that can't be read keeps its last result, until that expires", async (
       },
       { region: "enam", bucket: ENAM, problems: [] },
     ]);
+    expect(await result()).toEqual(last);
     expect((await place()).bucket).toBe(WEUR);
   }
   await getPool().query(
@@ -386,20 +481,49 @@ test("one that can't be read keeps its last result, until that expires", async (
   expect((await place("us-central1")).bucket).toBe(ENAM);
 });
 
-test("a slow check doesn't replace the result of a later one", async () => {
-  // it saw the bucket before the rule was added
-  let later: Promise<unknown> | undefined;
-  await checkCloudHomeBuckets({
+test("a problem counts beside an answer in another form than documented", async () => {
+  for (const [path, reply] of unusable) {
+    if (path === "/domains/managed") continue;
+    r2[WEUR] = good(WEUR, "weur");
+    await check();
+    r2[WEUR] = {
+      ...good(WEUR, "weur"),
+      "/domains/managed": { enabled: true },
+      [path]: reply(),
+    };
+    expect((await check())[0]).toEqual({
+      region: "weur",
+      bucket: WEUR,
+      problems: [expect.stringMatching(/r2\.dev/)],
+      unread: [expect.any(String)],
+    });
+    await refused(/r2\.dev/);
+  }
+});
+
+test("one check at a time: what a slow one sees last isn't lost to a later one", async () => {
+  let second: unknown = "none";
+  let asked = 0;
+  const [weur] = (await checkCloudHomeBuckets({
     fetch_impl: (async (url: string, init: RequestInit) => {
-      const reply = await fetch_impl(url, init);
-      if (!later && url.endsWith(`${WEUR}/domains/custom`)) {
-        r2[WEUR]["/lock"] = lifecycle({ id: "l", enabled: true });
-        await (later = check());
+      if (second === "none") {
+        // started later, it would have seen a good bucket
+        second = await checkCloudHomeBuckets({ fetch_impl });
+        asked = requests.length;
+        r2[WEUR]["/domains/custom"] = { domains: [{ enabled: true }] };
       }
-      return reply;
+      return await fetch_impl(url, init);
     }) as typeof fetch,
-  });
-  await refused(/lock rule/);
+  }))!;
+  expect(second).toBeUndefined();
+  expect(asked).toBe(0);
+  expect(weur.problems).toEqual([expect.stringMatching(/domain of its own/)]);
+  await refused(/domain of its own/);
+  // it is over: the next one runs
+  r2[WEUR] = good(WEUR, "weur");
+  mockSettings.managed_vm_home_buckets = `weur=${WEUR}`;
+  expect(await check()).toHaveLength(1);
+  expect((await place()).bucket).toBe(WEUR);
 });
 
 test("a result counts only for the account and the location it was checked for", async () => {

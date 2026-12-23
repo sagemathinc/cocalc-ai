@@ -63,9 +63,11 @@ The result is kept in `compute_cloud_volume_buckets` for 26 hours, and counts on
 for the same account and location. The check makes several requests. A problem that
 one of them shows counts at once, whatever happens to the others. "As required"
 needs a usable answer to each. An answer in another form than Cloudflare documents
-isn't usable, except that no `rules` at all in an otherwise empty answer is taken
-for no rules. If nothing was found but not all could be read, the bucket keeps its
-last result, good or bad, until that expires.
+isn't usable, down to the parts of a lifecycle rule, except that no `rules` at all in
+an otherwise empty answer is taken for no rules. (To be confirmed with real buckets
+before the launch.) If nothing was found but not all could be read, the bucket keeps its
+last result, good or bad, until that expires. Only one check runs at a time on a
+bay, so a result never replaces that of a check which looked later.
 
 Nothing runs the check yet. It should run every hour, and alert if a bucket isn't as
 required or couldn't be read (`problems`, `unread`).

@@ -12,7 +12,8 @@
 //   what is wrong with it. Only an explicit answer counts: where R2 doesn't say
 //   that something is off, it isn't taken to be off. It takes several requests: a
 //   problem that one of them shows counts at once, even if the others fail, but
-//   "nothing wrong" needs a usable answer to every one.
+//   "nothing wrong" needs a usable answer to every one. Only one check runs at a
+//   time on a bay, so what it saw last is also what it writes last.
 // - placeCloudVolume says where a NEW volume goes: the listed bucket nearest to
 //   the VM, only if its last check found nothing wrong and isn't too old. The
 //   volume's row keeps that bucket for good (ensureCloudVolume), so this is never
@@ -23,7 +24,7 @@
 // results; the bay that owns a VM places its volume.
 
 import getLogger from "@cocalc/backend/logger";
-import getPool from "@cocalc/database/pool";
+import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import {
   parseCloudHomeBuckets,
@@ -100,10 +101,10 @@ function bucketReader(
   };
 }
 
-/** The rules that aren't explicitly disabled, and whether the answer is as
- * documented: an object with a list of rules, each an object. No `rules` at all
- * is taken for none, but only in an answer that has nothing else either. */
-function activeRules(result: Record<string, any> | undefined): {
+/** The rules in an answer, and whether it is as documented: an object with a list
+ * of rules, each an object. No `rules` at all is taken for none, but only in an
+ * answer that has nothing else either. */
+function rulesOf(result: Record<string, any> | undefined): {
   rules: Record<string, any>[];
   valid: boolean;
 } {
@@ -111,26 +112,42 @@ function activeRules(result: Record<string, any> | undefined): {
   const all: unknown = result?.rules;
   if (!Array.isArray(all)) return { rules: [], valid: false };
   const rules = all.filter(isObject);
-  return {
-    rules: rules.filter((rule) => rule.enabled !== false),
-    valid: rules.length === all.length,
-  };
+  return { rules, valid: rules.length === all.length };
 }
 
-/** All that a lifecycle rule may have: it may only abort unfinished uploads. */
-const HARMLESS_LIFECYCLE = new Set([
-  "id",
-  "enabled",
-  "conditions",
-  "abortMultipartUploadsTransition",
-]);
+/** (one that doesn't say whether it is on counts as on) */
+const isActive = (rule: Record<string, any>) => rule.enabled !== false;
 
+const isString = (value: unknown) => typeof value === "string";
+const isObjectList = (value: unknown) =>
+  Array.isArray(value) && value.every(isObject);
+
+/** What Cloudflare documents of a lifecycle rule. */
+const LIFECYCLE_RULE: Record<string, (value: unknown) => boolean> = {
+  id: isString,
+  enabled: (value) => typeof value === "boolean",
+  conditions: (value) =>
+    isObject(value) && (value.prefix === undefined || isString(value.prefix)),
+  abortMultipartUploadsTransition: isObject,
+  deleteObjectsTransition: isObject,
+  storageClassTransitions: isObjectList,
+};
+
+const isLifecycleRule = (rule: Record<string, any>) =>
+  isString(rule.id) &&
+  typeof rule.enabled === "boolean" &&
+  Object.entries(LIFECYCLE_RULE).every(
+    ([key, valid]) => rule[key] === undefined || valid(rule[key]),
+  );
+
+/** A rule may only abort unfinished uploads. One with a part that we don't know may
+ * do anything. (A known part in another form than documented says nothing.) */
 const deletesOrMoves = (rule: Record<string, any>) =>
+  isObject(rule.deleteObjectsTransition) ||
+  (Array.isArray(rule.storageClassTransitions) &&
+    rule.storageClassTransitions.some(isObject)) ||
   Object.entries(rule).some(
-    ([key, value]) =>
-      !HARMLESS_LIFECYCLE.has(key) &&
-      value != null &&
-      !(Array.isArray(value) && !value.length),
+    ([key, value]) => value != null && !Object.hasOwn(LIFECYCLE_RULE, key),
   );
 
 /** What is wrong with a bucket, and what couldn't be read of it. Never throws. */
@@ -163,34 +180,32 @@ async function inspectBucket(
       problems.push("it doesn't exist");
       return;
     }
-    if (info.name !== bucket) problems.push("R2 answered for another bucket");
-    if (`${info.location ?? ""}`.toLowerCase() !== region) {
-      problems.push(`its location is ${info.location ?? "unknown"}`);
+    const { name, location, jurisdiction = "default" } = info;
+    if (isString(name) && name !== bucket) {
+      problems.push("R2 answered for another bucket");
     }
-    if ((info.jurisdiction ?? "default") !== "default") {
-      problems.push(`its jurisdiction is ${info.jurisdiction}`);
+    if (isString(location) && location.toLowerCase() !== region) {
+      problems.push(`its location is ${location || "unknown"}`);
     }
+    if (isString(jurisdiction) && jurisdiction !== "default") {
+      problems.push(`its jurisdiction is ${jurisdiction}`);
+    }
+    return [name, location, jurisdiction].every(isString);
   });
   if (!exists) return { problems, unread };
   // Nothing but the hub may delete a save: a /home that hasn't changed for long
   // is live data all the same.
   await look("/lifecycle", (result) => {
-    const { rules, valid } = activeRules(result);
-    for (const rule of rules.filter(deletesOrMoves)) {
+    const { rules, valid } = rulesOf(result);
+    for (const rule of rules.filter(isActive).filter(deletesOrMoves)) {
       problems.push(`lifecycle rule ${rule.id} deletes or moves objects`);
     }
-    return (
-      valid &&
-      rules.every(
-        ({ enabled, conditions }) =>
-          enabled === true && (conditions == null || isObject(conditions)),
-      )
-    );
+    return valid && rules.every(isLifecycleRule);
   });
   // A lock would refuse the overwriting of HEAD, or the deletion of a /home.
   await look("/lock", (result) => {
-    const { rules, valid } = activeRules(result);
-    if (rules.length) problems.push("it has a lock rule");
+    const { rules, valid } = rulesOf(result);
+    if (rules.some(isActive)) problems.push("it has a lock rule");
     return valid;
   });
   await look("/domains/managed", (result) => {
@@ -219,63 +234,73 @@ export interface CheckedBucket extends CloudHomeBucket {
 
 /** Reads every listed bucket and records the results for this bay. One that can't
  * be read whole, with nothing wrong in the rest, keeps its last result, good or
- * bad, until that expires. Throws if the list is malformed. */
+ * bad, until that expires. Undefined, and nothing is read, while another check runs
+ * on this bay: that one reports. Throws if the list is malformed. */
 export async function checkCloudHomeBuckets({
   fetch_impl = fetch,
-}: { fetch_impl?: typeof fetch } = {}): Promise<CheckedBucket[]> {
+}: { fetch_impl?: typeof fetch } = {}): Promise<CheckedBucket[] | undefined> {
   const settings = await bucketSettings();
   if (!settings.buckets.length) return [];
   if (!settings.account_id || !settings.api_token) {
     throw new Error("cloud /home buckets need the R2 account and API token");
   }
-  const checked: CheckedBucket[] = [];
-  for (const entry of settings.buckets) {
-    const { bucket, region } = entry;
-    // The result is as old as the start of the reading. (As text: a Date would
-    // lose the microseconds, and with them which of two checks was first.)
-    const { rows } = await getPool().query(
-      "SELECT NOW()::timestamp::text AS started",
-    );
-    const { problems, unread } = await inspectBucket(
-      bucketReader(settings, bucket, fetch_impl),
-      entry,
-    );
-    if (unread.length) {
-      logger.warn("cloud /home: could not check all of a bucket", {
-        bucket,
-        unread,
-      });
-      if (!problems.length) {
-        checked.push({ ...entry, unread });
-        continue;
+  return await withSessionAdvisoryLock({
+    lockKey: "cloud-home-bucket-check",
+    fn: async () => {
+      const checked: CheckedBucket[] = [];
+      for (const entry of settings.buckets) {
+        checked.push(await checkBucket(settings, entry, fetch_impl));
       }
-    }
-    if (problems.length) {
-      logger.error("cloud /home: a bucket isn't as required", {
-        bucket,
-        region,
-        problems,
-      });
-    }
-    await getPool().query(
-      `INSERT INTO compute_cloud_volume_buckets AS b
-         (bucket, account_id, region, problems, checked_at)
-       VALUES ($1, $2, $3, $4::jsonb, $5::timestamp)
-       ON CONFLICT (bucket) DO UPDATE SET
-         account_id=EXCLUDED.account_id, region=EXCLUDED.region,
-         problems=EXCLUDED.problems, checked_at=EXCLUDED.checked_at
-       WHERE b.checked_at < EXCLUDED.checked_at`,
-      [
-        bucket,
-        settings.account_id,
-        region,
-        JSON.stringify(problems),
-        rows[0].started,
-      ],
-    );
-    checked.push({ ...entry, problems, ...(unread.length && { unread }) });
+      return checked;
+    },
+  });
+}
+
+/** (only by the one check that runs) */
+async function checkBucket(
+  settings: BucketSettings,
+  entry: CloudHomeBucket,
+  fetch_impl: typeof fetch,
+): Promise<CheckedBucket> {
+  const { bucket, region } = entry;
+  // the result is as old as the start of the reading
+  const { rows } = await getPool().query(
+    "SELECT NOW()::timestamp::text AS started",
+  );
+  const { problems, unread } = await inspectBucket(
+    bucketReader(settings, bucket, fetch_impl),
+    entry,
+  );
+  if (unread.length) {
+    logger.warn("cloud /home: could not check all of a bucket", {
+      bucket,
+      unread,
+    });
+    if (!problems.length) return { ...entry, unread };
   }
-  return checked;
+  if (problems.length) {
+    logger.error("cloud /home: a bucket isn't as required", {
+      bucket,
+      region,
+      problems,
+    });
+  }
+  await getPool().query(
+    `INSERT INTO compute_cloud_volume_buckets
+       (bucket, account_id, region, problems, checked_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5::timestamp)
+     ON CONFLICT (bucket) DO UPDATE SET
+       account_id=EXCLUDED.account_id, region=EXCLUDED.region,
+       problems=EXCLUDED.problems, checked_at=EXCLUDED.checked_at`,
+    [
+      bucket,
+      settings.account_id,
+      region,
+      JSON.stringify(problems),
+      rows[0].started,
+    ],
+  );
+  return { ...entry, problems, ...(unread.length && { unread }) };
 }
 
 // ---- placing a new volume
