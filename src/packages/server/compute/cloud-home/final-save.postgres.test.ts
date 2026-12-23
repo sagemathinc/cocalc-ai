@@ -499,6 +499,24 @@ describe("a save that fails while nobody pays", () => {
     expect(pushes(volume)).toBe(tries);
   });
 
+  test("the time after a stop was cancelled doesn't count for a later stop", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    const opts = { paidTimeLeft: unpaid };
+    await stop(vm, server, opts, 10);
+    expect(await cancelFinalSave(server.instance)).toBe(true);
+    // it runs on for hours, and then the credit ends again
+    await elapse(vm, 5 * 60 * MINUTE);
+    volume.say({});
+    server.write("later.txt");
+    expect(await finalSave(server, opts)).toMatchObject({ because: "saved" });
+    expect(volume.files).toEqual(["later.txt", "notes.txt"]);
+    // what was used before the cancel still counts
+    const { unpaid_ms } = await volumeOf(vm);
+    expect(unpaid_ms / MINUTE).toBeGreaterThan(9);
+    expect(unpaid_ms / MINUTE).toBeLessThan(12);
+  });
+
   test("credit added in time: the owner is asked again", async () => {
     const { vm, volume, server } = await saved();
     volume.say(FAILS);

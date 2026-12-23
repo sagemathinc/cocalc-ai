@@ -159,6 +159,8 @@ const NO_STOP = {
   discard_agreed_at: null,
   discard_agreed_by: null,
   discard_shown_save_at: null,
+  // (what was used stays counted, but the server's further life isn't a stop)
+  unpaid_counted_at: null,
 };
 
 /** What an earlier stop left, also an agreement, isn't about this server's stop. */
