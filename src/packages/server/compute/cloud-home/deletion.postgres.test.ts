@@ -4,15 +4,8 @@
  */
 
 // Deleting a cloud /home, on a real database with the real schema. R2 is a
-// double, and the alert isn't sent.
+// double, except where its answers are read; alerts are sent as they really are.
 
-const adminAlert = jest.fn(
-  async (_opts: { subject: string; body: string }) => {},
-);
-jest.mock("@cocalc/server/messages/admin-alert", () => ({
-  __esModule: true,
-  default: (opts: any) => adminAlert(opts),
-}));
 const r2 = { list: jest.fn(), remove: jest.fn() };
 jest.mock("@cocalc/backend/r2", () => ({
   ...jest.requireActual("@cocalc/backend/r2"),
@@ -33,11 +26,15 @@ jest.mock("./config", () => ({
 }));
 
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PoolClient } from "@cocalc/database/pool";
 import { markAccountDeleted } from "@cocalc/server/accounts/delete";
+import { lockAccountRehomeFence } from "@cocalc/server/accounts/rehome-fence";
+import { resetTestMessages, testMessages } from "@cocalc/server/messages/send";
 import {
   closeDedicatedHostPurchaseSessionLocal,
   reconcileDedicatedHostPurchaseSessionLocal,
@@ -60,10 +57,12 @@ import {
 import {
   cloudHomeInstance,
   ensureCloudVolume,
+  recordCloudVolumeEmptyStart,
   recordCloudVolumeInitialized,
-  recordCloudVolumeRestore,
+  startCloudVolumeInit,
   startCloudVolumeSave,
 } from "./volumes";
+import { sbCloudInitCommand } from "./vm-commands";
 
 // a master key of its own, never this machine's
 const secrets = mkdtempSync(join(tmpdir(), "cloud-home-secrets-"));
@@ -71,6 +70,13 @@ const originalKeyPath = process.env.COCALC_SITE_MASTER_KEY_PATH;
 beforeAll(async () => {
   process.env.COCALC_SITE_MASTER_KEY_PATH = join(secrets, "site-master-key");
   await before({ noConat: true });
+  // the only admin, whatever other tests left
+  await query("UPDATE accounts SET groups=NULL WHERE 'admin'=ANY(groups)");
+  await query(
+    `INSERT INTO accounts (account_id, email_address, groups, created)
+     VALUES ($1, $2, '{admin}', NOW())`,
+    [ADMIN, `${ADMIN}@example.com`],
+  );
 }, 60_000);
 afterAll(async () => {
   if (originalKeyPath == null) delete process.env.COCALC_SITE_MASTER_KEY_PATH;
@@ -80,9 +86,17 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await getPool().query("DELETE FROM compute_cloud_volumes");
+  await query("DELETE FROM messages");
+  await query("DELETE FROM admin_alert_state");
+  await resetTestMessages();
   storage.clear();
-  adminAlert.mockClear();
 });
+
+const ADMIN = randomUUID();
+const alerts = () =>
+  testMessages.filter(({ subject }) =>
+    subject.includes("Cloud /home deletion is stuck"),
+  );
 
 // (PGlite has only one session)
 const postgresTest = process.env.COCALC_TEST_USE_PGLITE ? test.skip : test;
@@ -118,6 +132,11 @@ async function makeVm(owner = randomUUID() as string) {
      VALUES ($1, $2, 'bay-0', 'ready', 'running', 1, NOW())`,
     [vm, owner],
   );
+  await query(
+    `INSERT INTO accounts (account_id, created) VALUES ($1, NOW())
+     ON CONFLICT (account_id) DO NOTHING`,
+    [owner],
+  );
   const instance = cloudHomeInstance({ id: vm, instance_generation: 1 });
   return { vm, owner, instance };
 }
@@ -131,9 +150,13 @@ async function makeHome(owner?: string): Promise<Home> {
   const vm = await makeVm(owner);
   const { id } = await ensure(vm.instance);
   const { instance } = vm;
-  await recordCloudVolumeInitialized(id, instance, { kind: "none" });
-  const r2 = { kind: "none" } as const;
-  await recordCloudVolumeRestore({ id, instance, r2, restored: null });
+  const empty = async () => ({ kind: "none" }) as const;
+  const init = (await startCloudVolumeInit(id, instance, empty))!;
+  sbCloudInitCommand(init);
+  expect(await recordCloudVolumeInitialized(init)).toBe(true);
+  expect(await recordCloudVolumeEmptyStart(id, instance, empty)).toBe(
+    "recorded",
+  );
   return { ...vm, id };
 }
 const setVm = (vm: string, set: string) =>
@@ -305,10 +328,17 @@ describe("the request", () => {
     await mark("vm-delete", owner);
   });
 
-  test("the /home a deleted VM left: only its owner, and not while the VM exists", async () => {
+  test("the /home a deleted VM left: only its owner, and only once the VM is confirmed to be gone", async () => {
     const home = await makeHome();
     expect(await deleteLater(home)).toBe("in-use");
+    // its deletion was asked for, but the provider didn't confirm it yet
     await deleteWithVm(home, { delete_home: false });
+    for (const state of ["ready", "deleting", "failed"]) {
+      await setVm(home.vm, `state='${state}'`);
+      expect(await deleteLater(home)).toBe("in-use");
+    }
+    expect(await row(home.id)).toMatchObject({ state: "ready" });
+    await setVm(home.vm, "deleted_at=NOW()");
     expect(await deleteLater(home, randomUUID())).toBe("not-found");
     expect((await row(home.id)).password_encrypted).toBeTruthy();
     expect(await deleteLater(home)).toBe("requested");
@@ -387,29 +417,68 @@ describe("an account's deletion", () => {
     expect((await row(other.id)).state).toBe("ready");
   });
 
-  postgresTest(
-    "a volume that is being created meanwhile is refused",
-    async () => {
+  postgresTest.each([0, 1])(
+    "waits for no VM, with %i volumes",
+    async (volumes) => {
       const account = await makeAccount();
-      const { vm, instance } = await makeVm(account);
+      await makeVm(account);
+      const homes = volumes ? [await makeHome(account)] : [];
+      const busy = await getPool().connect();
+      try {
+        await busy.query("BEGIN");
+        await busy.query(
+          "SELECT 1 FROM compute_vms WHERE owner_account_id=$1 FOR UPDATE",
+          [account],
+        );
+        const deletion = markAccountDeleted(account);
+        const waited = someoneWaitsFor(busy).then(
+          () => "waited",
+          () => "timeout",
+        );
+        expect(await Promise.race([deletion, waited])).toBeUndefined();
+      } finally {
+        await busy.query("ROLLBACK");
+        busy.release();
+      }
+      expect(await isDeleted(account)).toBe(true);
+      for (const { id } of homes) {
+        expect((await row(id)).state).toBe("deleting");
+      }
+    },
+  );
+
+  postgresTest.each([
+    ["for a VM it had already", false],
+    ["for a VM that was made after the account's volumes were read", true],
+  ])(
+    "a volume that is being created meanwhile is refused, %s",
+    async (_, late) => {
+      const account = await makeAccount();
+      let made = late ? undefined : await makeVm(account);
       const deletion = await getPool().connect();
       try {
         await deletion.query("BEGIN");
         expect(await deleteAccountVolumes(account, deletion)).toEqual([]);
-        const creating = ensure(instance).catch((err) => err);
+        made ??= await makeVm(account);
+        const creating = ensure(made.instance).then(
+          () => "created",
+          (err) => `${err}`,
+        );
         await someoneWaitsFor(deletion);
         await deletion.query(
           "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
           [account],
         );
         await deletion.query("COMMIT");
-        expect(`${await creating}`).toContain("account is deleted");
+        expect(await creating).toContain("account is deleted");
       } finally {
         await deletion.query("ROLLBACK");
         deletion.release();
       }
       expect(
-        await query("SELECT 1 FROM compute_cloud_volumes WHERE vm_id=$1", [vm]),
+        await query("SELECT 1 FROM compute_cloud_volumes WHERE vm_id=$1", [
+          made.vm,
+        ]),
       ).toEqual([]);
     },
   );
@@ -422,9 +491,7 @@ describe("an account's deletion", () => {
     try {
       // what ensureCloudVolume does
       await creation.query("BEGIN");
-      await creation.query("SELECT 1 FROM compute_vms WHERE id=$1 FOR UPDATE", [
-        vm,
-      ]);
+      await lockAccountRehomeFence({ db: creation, account_id: account });
       const marking = deleteAccountVolumes(account);
       await someoneWaitsFor(creation);
       await creation.query(
@@ -440,6 +507,34 @@ describe("an account's deletion", () => {
       creation.release();
     }
   });
+
+  postgresTest(
+    "the owner's own deletion waits for the fence before it locks the VM",
+    async () => {
+      const home = await makeHome();
+      await setVm(home.vm, "desired_state='deleted', deleted_at=NOW()");
+      const other = await getPool().connect();
+      try {
+        await other.query("BEGIN");
+        await lockAccountRehomeFence({ db: other, account_id: home.owner });
+        const deleting = deleteLater(home);
+        await someoneWaitsFor(other);
+        await other.query(
+          "SELECT 1 FROM compute_vms WHERE id=$1 FOR UPDATE NOWAIT",
+          [home.vm],
+        );
+        await other.query(
+          "SELECT 1 FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE NOWAIT",
+          [home.id],
+        );
+        await other.query("COMMIT");
+        expect(await deleting).toBe("requested");
+      } finally {
+        await other.query("ROLLBACK");
+        other.release();
+      }
+    },
+  );
 
   async function someoneWaitsFor(db: PoolClient) {
     for (let i = 0; i < 100; i++) {
@@ -504,6 +599,155 @@ describe("removing the objects", () => {
     ]);
     expect(remove).not.toHaveBeenCalled();
     expect((await row(home.id)).cleanup_attempts).toBe(1);
+  });
+
+  test("a wrong second list stops it before the first object of the first", async () => {
+    const home = await deletedHome();
+    const remove = jest.fn(async () => {});
+    for (const second of [
+      async () => [`vols/${randomUUID()}/HEAD`],
+      async () => {
+        throw new Error("R2 sent an unusable list of objects");
+      },
+    ]) {
+      await makeDue(home.id);
+      const list = async (prefix: string) =>
+        prefix.startsWith("lock/") ? await second() : await memory.list(prefix);
+      expect(await cleanUp({ list, remove })).toMatchObject([
+        { outcome: "failed" },
+      ]);
+    }
+    expect(remove).not.toHaveBeenCalled();
+    expect(storage.size).toBe(4);
+  });
+
+  test("an answer of R2 that isn't a whole list is never taken for an empty one", async () => {
+    // the real code from the credential to the request, and R2's text
+    mint.mockResolvedValue({
+      access_key_id: "ak",
+      secret_access_key: "sk",
+      session_token: "st",
+    });
+    r2.list.mockImplementation(
+      jest.requireActual("@cocalc/backend/r2").listR2ObjectKeys,
+    );
+    r2.remove.mockReset().mockResolvedValue(undefined);
+    const home = await deletedHome();
+    const xml = (keys: string[], more = "<IsTruncated>false</IsTruncated>") =>
+      `<ListBucketResult>${more}${keys
+        .map((key) => `<Contents><Key>${key}</Key><Size>1</Size></Contents>`)
+        .join("")}</ListBucketResult>`;
+    const next = (token: string) =>
+      `<IsTruncated>true</IsTruncated><NextContinuationToken>${token}</NextContinuationToken>`;
+    const head = `vols/${home.id}/HEAD`;
+    const key = `lock/vols/${home.id}/keys/k1`;
+    let answer: (prefix: string, token: string | null) => string;
+    const request = jest
+      .spyOn(https, "request")
+      .mockImplementation((opts: any, done: any) => {
+        const req: any = new EventEmitter();
+        req.destroy = () => {};
+        req.write = () => {};
+        req.end = () => {
+          const url = new URL(`https://r2.example.com${opts.path}`);
+          const { searchParams: q } = url;
+          const res: any = new EventEmitter();
+          res.statusCode = 200;
+          res.headers = {};
+          setImmediate(() => {
+            done(res);
+            res.emit(
+              "data",
+              Buffer.from(
+                answer(q.get("prefix")!, q.get("continuation-token")),
+              ),
+            );
+            res.emit("end");
+          });
+        };
+        return req;
+      });
+    const run = async () => {
+      await makeDue(home.id);
+      return await cleanUpDeletedCloudVolumes();
+    };
+    try {
+      for (const second of [
+        "",
+        "<html>busy</html>",
+        "<ListBucketResult></ListBucketResult>",
+        xml([key]).slice(0, -5),
+        xml([key], ""),
+        xml([key], "<IsTruncated>true</IsTruncated>"),
+      ]) {
+        answer = (prefix) =>
+          prefix.startsWith("lock/") ? second : xml([head]);
+        expect(await run()).toMatchObject([
+          {
+            outcome: "failed",
+            error: expect.stringContaining("unusable list"),
+          },
+        ]);
+      }
+      // a later page
+      answer = (prefix, token) =>
+        !prefix.startsWith("lock/")
+          ? xml([head])
+          : token
+            ? "<ListBucketResult>"
+            : xml([key], next("t1"));
+      expect(await run()).toMatchObject([{ outcome: "failed" }]);
+      expect(r2.remove).not.toHaveBeenCalled();
+      expect(await row(home.id)).toBeDefined();
+      // whole ones
+      const left = new Set([head, key]);
+      r2.remove.mockImplementation(async (opts: any) => left.delete(opts.key));
+      answer = (prefix) => xml([...left].filter((k) => k.startsWith(prefix)));
+      expect(await run()).toMatchObject([{ outcome: "purged", removed: 2 }]);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  test("a credential is recorded, for every session, before anyone gets it", async () => {
+    const actual = jest.requireActual("./credentials");
+    const { id } = await makeHome();
+    const opts = {
+      r2: { account_id: "a", api_token: "t", parent_access_key_id: "p" },
+      bucket: "b",
+      volume_id: id,
+      role: "home",
+      vm_id: "",
+      reason: "start",
+      fetch_impl: async () => {
+        // (not before it exists)
+        expect(await events(id, "cloud_home_credential_minted")).toEqual([]);
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: {
+              accessKeyId: "ak",
+              secretAccessKey: "sk",
+              sessionToken: "st",
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    };
+    // the check before anything is removed sees it from another connection, also
+    // if the caller is in a transaction that is rolled back
+    await expect(
+      inTransaction(async () => {
+        const { credential_id, expires_at } =
+          await actual.mintCloudVolumeCredentials(opts);
+        expect(await events(id, "cloud_home_credential_minted")).toMatchObject([
+          { details: { credential_id, expires_at: expires_at.toISOString() } },
+        ]);
+        throw new Error("the caller failed");
+      }),
+    ).rejects.toThrow("the caller failed");
+    expect(await events(id, "cloud_home_credential_minted")).toHaveLength(1);
   });
 
   test("what counts as the volume's own", () => {
@@ -745,7 +989,7 @@ describe("a hub that dies, and failures", () => {
     });
     const pauses: number[] = [];
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      expect(adminAlert).not.toHaveBeenCalled();
+      expect(await alertStuckCloudVolumeDeletions()).toBe(0);
       expect(await cleanUp({}, { open })).toMatchObject([
         { outcome: "failed", error: "R2 is down" },
       ]);
@@ -761,21 +1005,77 @@ describe("a hub that dies, and failures", () => {
     expect(pauses).toEqual([5, 10, 20, 40, 80, 160, 320, 640, 1280, 0]);
     expect(cleanupPauseMs(MAX_ATTEMPTS)).toBe(24 * 60 * 60_000);
     // no more tries; the alert stays, also for a hub that has just started
-    adminAlert.mockClear();
     expect(await cleanUp({}, { open })).toEqual([]);
     expect(open).toHaveBeenCalledTimes(MAX_ATTEMPTS);
-    expect(adminAlert).toHaveBeenCalledTimes(1);
-    expect(adminAlert.mock.calls[0][0].body).toContain(home.id);
+    expect(alerts()).toEqual([]);
+    expect(await alertStuckCloudVolumeDeletions()).toBe(1);
+    expect(alerts()).toMatchObject([
+      { to_ids: [ADMIN], body: expect.stringContaining(home.id) },
+    ]);
     expect((await row(home.id)).cleanup_error).toBe("R2 is down");
+    // once a day
+    expect(await alertStuckCloudVolumeDeletions()).toBe(1);
+    expect(alerts()).toHaveLength(1);
+    await query("UPDATE messages SET sent=sent - interval '25 hours'");
+    expect(await alertStuckCloudVolumeDeletions()).toBe(1);
+    expect(alerts()).toHaveLength(2);
     // a person has it tried again
-    adminAlert.mockClear();
     await setVolume(home.id, "cleanup_attempts=0");
     expect(await cleanUp()).toMatchObject([{ outcome: "purged" }]);
-    expect(adminAlert).not.toHaveBeenCalled();
+    expect(await alertStuckCloudVolumeDeletions()).toBe(0);
+    expect(alerts()).toHaveLength(2);
     const [state] = await query(
       "SELECT active FROM admin_alert_state WHERE subject LIKE 'Cloud /home%'",
     );
     expect(state.active).toBe(false);
+  });
+
+  test("an alert that reaches nobody is an error, and is sent as soon as it can be", async () => {
+    const home = await makeHome();
+    await deleteAccountVolumes(home.owner);
+    await setVolume(home.id, "delete_requested_at=NOW() - interval '73 hours'");
+    await query("UPDATE accounts SET groups='{}' WHERE account_id=$1", [ADMIN]);
+    await expect(alertStuckCloudVolumeDeletions()).rejects.toThrow("no admin");
+    await query("UPDATE accounts SET groups='{admin}' WHERE account_id=$1", [
+      ADMIN,
+    ]);
+    await query("ALTER TABLE messages RENAME TO messages_gone");
+    try {
+      await expect(alertStuckCloudVolumeDeletions()).rejects.toThrow(
+        "messages",
+      );
+    } finally {
+      await query("ALTER TABLE messages_gone RENAME TO messages");
+    }
+    expect(alerts()).toEqual([]);
+    expect(await alertStuckCloudVolumeDeletions()).toBe(1);
+    expect(alerts()).toHaveLength(1);
+  });
+
+  test("the cleanup itself doesn't alert, so it can't hold an alert up", async () => {
+    const stuck = await makeHome();
+    await deleteAccountVolumes(stuck.owner);
+    await setVolume(
+      stuck.id,
+      "delete_requested_at=NOW() - interval '73 hours'",
+    );
+    await deletedHome();
+    let finish = () => {};
+    let started = () => {};
+    const listing = new Promise<void>((resolve) => (started = resolve));
+    const hangs = new Promise<void>((resolve) => (finish = resolve));
+    const list = async (prefix: string) => {
+      started();
+      await hangs;
+      return await memory.list(prefix);
+    };
+    const cleaning = cleanUp({ list });
+    await listing;
+    expect(await alertStuckCloudVolumeDeletions()).toBe(1);
+    expect(alerts()).toHaveLength(1);
+    finish();
+    expect(await cleaning).toMatchObject([{ outcome: "purged" }]);
+    expect(alerts()).toHaveLength(1);
   });
 
   test("the last try alerts too if its hub dies, but not while it runs", async () => {
@@ -798,18 +1098,53 @@ describe("a hub that dies, and failures", () => {
     expect(await alertStuckCloudVolumeDeletions()).toBe(1);
   });
 
-  test("a try that was taken for dead doesn't undo the next one's", async () => {
+  test("a try that was taken for dead can't end the next one, or remove the row", async () => {
+    // the next one has the same number: the first one's progress reset the count
+    const other = { claim: "" };
+    const takeOver = async (id: string) => {
+      other.claim = randomUUID();
+      await setVolume(id, `cleanup_attempts=1, cleanup_claim='${other.claim}'`);
+    };
     const home = await deletedHome();
-    const list = async () => {
-      // meanwhile another hub made a try, and it failed
-      await setVolume(home.id, "cleanup_attempts=2, cleanup_error='second'");
+    const untouched = async () =>
+      expect(await row(home.id)).toMatchObject({
+        cleanup_attempts: 1,
+        cleanup_claim: other.claim,
+        cleanup_error: null,
+      });
+    // it fails
+    const fails = async () => {
+      await takeOver(home.id);
       throw new Error("first");
     };
-    expect(await cleanUp({ list })).toMatchObject([{ error: "first" }]);
-    expect(await row(home.id)).toMatchObject({
-      cleanup_attempts: 2,
-      cleanup_error: "second",
-    });
+    expect(await cleanUp({ list: fails })).toMatchObject([{ error: "first" }]);
+    await untouched();
+    // it finds nothing left
+    await makeDue(home.id);
+    await setVolume(home.id, "cleanup_attempts=0");
+    let taken: Promise<void> | undefined;
+    const remove = async (key: string) => {
+      await memory.remove(key);
+      await (taken ??= takeOver(home.id));
+    };
+    expect(await cleanUp({ remove })).toMatchObject([
+      { outcome: "failed", error: "it may not be removed any more" },
+    ]);
+    await untouched();
+    expect(storage.size).toBe(0);
+    // the next one's own
+    await makeDue(home.id);
+    expect(await cleanUp()).toMatchObject([{ outcome: "purged" }]);
+  });
+
+  test("no claim is left when a try ends", async () => {
+    const home = await deletedHome();
+    const list = async () => {
+      expect((await row(home.id)).cleanup_claim).toBeTruthy();
+      throw new Error("no");
+    };
+    await cleanUp({ list });
+    expect((await row(home.id)).cleanup_claim).toBeNull();
   });
 
   test("two hubs share the work", async () => {
@@ -843,10 +1178,6 @@ describe("the row stays while the volume is being paid for", () => {
   test("a purchase, opened and closed as for a disk", async () => {
     const home = await deletedHome();
     const other = await deletedHome(home.owner);
-    await query(
-      "INSERT INTO accounts (account_id, created) VALUES ($1, NOW())",
-      [home.owner],
-    );
     await reconcileDedicatedHostPurchaseSessionLocal({
       account_id: home.owner,
       host_id: home.id,

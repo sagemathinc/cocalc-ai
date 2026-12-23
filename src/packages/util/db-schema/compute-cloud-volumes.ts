@@ -104,6 +104,10 @@ Table({
       type: "timestamp",
       desc: "When the next try may start; while one runs, when its hub is taken for dead.",
     },
+    cleanup_claim: {
+      type: "uuid",
+      desc: "The running try's own id: only that try can end itself or remove the row. Null while none runs.",
+    },
     cleanup_error: {
       type: "string",
       desc: "Why the last try failed (sanitized).",

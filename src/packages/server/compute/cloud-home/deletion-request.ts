@@ -17,8 +17,14 @@
 // table (compute_cloud_volumes_deletion_request).
 //
 // The bay that owns the VM is authoritative: call these only there.
+//
+// The order of locks, here and wherever a volume is created or changed: the
+// account's fence, the VM, the volume. Whoever needs an earlier one takes it
+// first. A volume is created only under its account's fence (ensureCloudVolume),
+// so while an account's deletion holds it, no volume of that account can appear.
 
 import getPool, { type PoolClient } from "@cocalc/database/pool";
+import { assertAccountNotRehoming } from "@cocalc/server/accounts/rehome-fence";
 import { recordCloudVolumeEvent } from "./audit";
 
 type Queryable = Pick<PoolClient, "query">;
@@ -39,9 +45,9 @@ interface Request {
   initiator?: string;
 }
 
-/** The only way to delete a volume. Locks the volumes: lock their VMs before. One
- * that is already being deleted keeps its first request. Returns the ids of those
- * requested now. */
+/** The only way to delete a volume. Locks the volumes, so lock a VM before this,
+ * never afterwards. One that is already being deleted keeps its first request. Returns
+ * the ids of those requested now. */
 async function requestDeletion(
   db: Queryable,
   where: "id" | "vm_id" | "owner_account_id",
@@ -87,22 +93,19 @@ async function requestDeletion(
   return rows.map(({ id }) => id);
 }
 
-/** The VM's row, locked: before its volume, as everywhere (volumes.ts). */
+/** The VM's row, locked. */
 async function lockVm(db: Queryable, vm_id: string) {
   const { rows } = await db.query(
     `SELECT owner_account_id, desired_state, deleted_at
        FROM compute_vms WHERE id=$1 FOR SHARE`,
     [vm_id],
   );
-  const vm = rows[0];
-  return (
-    vm && { ...vm, deleted: vm.deleted_at || vm.desired_state === "deleted" }
-  );
+  return rows[0];
 }
 
 /** A VM is being deleted: what becomes of its /home. In the transaction (`db`)
- * that marks the VM as deleted, after it did. Returns whether /home is deleted
- * now. */
+ * that marks the VM as deleted, after it did: it has the VM's lock then, so this
+ * doesn't take the account's fence. Returns whether /home is deleted now. */
 export async function decideCloudHomeOfDeletedVm(
   db: Queryable,
   opts: {
@@ -119,7 +122,9 @@ export async function decideCloudHomeOfDeletedVm(
 ): Promise<boolean> {
   if (opts.delete_home !== true) return false;
   const vm = await lockVm(db, opts.vm_id);
-  if (!vm?.deleted) throw new Error("the VM of this /home isn't being deleted");
+  if (!vm || !(vm.deleted_at || vm.desired_state === "deleted")) {
+    throw new Error("the VM of this /home isn't being deleted");
+  }
   if (
     !opts.actor_account_id ||
     opts.actor_account_id !== vm.owner_account_id ||
@@ -136,7 +141,8 @@ export async function decideCloudHomeOfDeletedVm(
   return ids.length > 0;
 }
 
-/** The owner deletes the /home that a deleted VM left. */
+/** The owner deletes the /home that a deleted VM left. Only once the provider
+ * confirmed the VM's deletion: until then its server may still use /home. */
 export async function deleteCloudVolumeOfDeletedVm(opts: {
   id: string;
   owner_account_id: string;
@@ -147,12 +153,17 @@ export async function deleteCloudVolumeOfDeletedVm(opts: {
   | "already-requested"
   /** no such volume, or not this account's */
   | "not-found"
-  /** its VM exists: delete that instead */
+  /** its VM exists, or isn't confirmed to be gone */
   | "in-use"
 > {
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+    await assertAccountNotRehoming({
+      db: client,
+      account_id: opts.owner_account_id,
+      action: "delete a cloud /home",
+    });
     const { rows } = await client.query(
       `SELECT vm_id FROM compute_cloud_volumes
         WHERE id=$1 AND owner_account_id=$2`,
@@ -163,7 +174,7 @@ export async function deleteCloudVolumeOfDeletedVm(opts: {
       result = "not-found";
     } else if (
       rows[0].vm_id &&
-      !(await lockVm(client, rows[0].vm_id))?.deleted
+      !(await lockVm(client, rows[0].vm_id))?.deleted_at
     ) {
       result = "in-use";
     } else {
@@ -187,7 +198,11 @@ export async function deleteCloudVolumeOfDeletedVm(opts: {
 
 /** An account is being deleted: so are all its volumes on this bay. In the
  * transaction (`db`) that marks the account as deleted, before it does. Not the
- * account's VMs: the objects of a volume stay until its VM is gone. */
+ * account's VMs: the objects of a volume stay until its VM is gone.
+ *
+ * It locks no VM, so none can hold up the account's deletion. A volume that is
+ * being created is either there already, or its creation waits for the fence, and
+ * then finds the account deleted. */
 export async function deleteCloudVolumesOfAccount(
   db: Queryable,
   opts: {
@@ -197,14 +212,12 @@ export async function deleteCloudVolumesOfAccount(
     initiator: string;
   },
 ): Promise<string[]> {
-  // First the VMs: a volume that is being created for one of them
-  // (ensureCloudVolume) is either there afterwards, or refused, because that
-  // looks at the account after it locked the VM.
-  await db.query(
-    `SELECT id FROM compute_vms
-      WHERE owner_account_id=$1 AND deleted_at IS NULL ORDER BY id FOR SHARE`,
-    [opts.account_id],
-  );
+  // (the caller has it: it must be its first lock)
+  await assertAccountNotRehoming({
+    db,
+    account_id: opts.account_id,
+    action: "delete the account's cloud /homes",
+  });
   return await requestDeletion(db, "owner_account_id", opts.account_id, {
     reason: "account-delete",
     actor_account_id: opts.actor_account_id,

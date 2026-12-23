@@ -77,6 +77,7 @@ jest.mock("@cocalc/server/accounts/revocation", () => ({
 
 jest.mock("@cocalc/server/accounts/rehome-fence", () => ({
   __esModule: true,
+  assertAccountNotRehoming: async () => {},
   withAccountRehomeWriteFence: (...args: any[]) =>
     withAccountRehomeWriteFenceMock(...args),
 }));

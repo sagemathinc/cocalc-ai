@@ -10,12 +10,16 @@
 //
 // - Nothing is removed while something could still write to the volume: its VM's
 //   deletion isn't confirmed, or a credential that can write hasn't expired.
-// - Only objects under the volume's own two prefixes are deleted, checked for each
-//   object right before the call. The credential is limited to them as well.
+// - Only objects under the volume's own two prefixes are deleted. Both lists are
+//   read and checked before the first deletion, and each object right before the
+//   call. The credential is limited to these prefixes as well.
 // - A failed try is repeated MAX_ATTEMPTS times in all, with growing pauses. Then
 //   it stops, and alerts until a person has dealt with it.
+// - Each try has a claim. One that lost it, because its hub was taken for dead,
+//   can't end the next one's try or remove the row.
 // - The row goes last, and not while the volume is still being paid for.
 
+import { randomUUID } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
 import { deleteR2Object, listR2ObjectKeys } from "@cocalc/backend/r2";
 import getPool from "@cocalc/database/pool";
@@ -23,6 +27,7 @@ import {
   conditionAlert,
   conditionCleared,
 } from "@cocalc/server/hosts/condition-alert";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { isValidUUID } from "@cocalc/util/misc";
 import { recordCloudVolumeEvent } from "./audit";
 import { getCloudHomeConfig } from "./config";
@@ -67,6 +72,8 @@ interface DeletedVolume {
   role: string;
   bucket: string;
   attempts: number;
+  /** of this try */
+  claim: string;
 }
 
 /** The volume's objects. */
@@ -144,11 +151,16 @@ async function removeObjects(
   objects: CloudVolumeObjects,
   stopAt: number,
 ): Promise<{ removed: number; finished: boolean }> {
-  let removed = 0;
+  // Both lists, whole and checked, before the first object is deleted: a wrong list
+  // is no list to work from.
+  const lists: string[][] = [];
   for (const prefix of ownPrefixes(volume_id)) {
     const keys = await objects.list(prefix);
-    // (before the first one is deleted: a wrong list is no list to work from)
     for (const key of keys) requireOwnObject(volume_id, key);
+    lists.push(keys);
+  }
+  let removed = 0;
+  for (const keys of lists) {
     const errors: unknown[] = [];
     let next = 0;
     await Promise.all(
@@ -212,8 +224,9 @@ async function purgeRow(volume: DeletedVolume, removed: number): Promise<void> {
     await client.query("BEGIN");
     const { rows } = await client.query(
       `SELECT ${BILLING_OPEN} AS billing_open FROM compute_cloud_volumes v
-        WHERE v.id=$1 AND ${REQUESTED} AND ${NO_WRITER} FOR UPDATE OF v`,
-      [volume.id],
+        WHERE v.id=$1 AND v.cleanup_claim=$2 AND ${REQUESTED} AND ${NO_WRITER}
+          FOR UPDATE OF v`,
+      [volume.id, volume.claim],
     );
     if (!rows[0]) throw new Error("it may not be removed any more");
     if (rows[0].billing_open !== false) {
@@ -247,29 +260,32 @@ async function purgeRow(volume: DeletedVolume, removed: number): Promise<void> {
 async function claimNext(): Promise<DeletedVolume | undefined> {
   const { rows } = await getPool().query(
     `UPDATE compute_cloud_volumes
-        SET cleanup_attempts=cleanup_attempts + 1, updated_at=NOW(),
+        SET cleanup_attempts=cleanup_attempts + 1, cleanup_claim=$3,
+            updated_at=NOW(),
             cleanup_next_at=NOW() + $2 * interval '1 millisecond'
       WHERE id=(SELECT v.id FROM compute_cloud_volumes v
                  WHERE ${REQUESTED} AND ${NO_WRITER}
                    AND v.cleanup_attempts < $1 AND v.cleanup_next_at <= NOW()
                  ORDER BY v.cleanup_next_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-      RETURNING id, vm_id, role, bucket, cleanup_attempts AS attempts`,
-    [MAX_ATTEMPTS, CLAIM_MS],
+      RETURNING id, vm_id, role, bucket, cleanup_attempts AS attempts,
+                cleanup_claim AS claim`,
+    [MAX_ATTEMPTS, CLAIM_MS, randomUUID()],
   );
   return rows[0];
 }
 
-/** Ends a try. Only the last one counts: not one that was taken for dead. */
+/** Ends a try. Does nothing if another one has begun since. */
 async function endTry(
   volume: DeletedVolume,
   next: { attempts: number; pause_ms: number; error: string | null },
 ): Promise<void> {
   await getPool().query(
     `UPDATE compute_cloud_volumes
-        SET cleanup_attempts=$3, cleanup_error=$4, updated_at=NOW(),
+        SET cleanup_attempts=$3, cleanup_error=$4, cleanup_claim=NULL,
+            updated_at=NOW(),
             cleanup_next_at=NOW() + $5 * interval '1 millisecond'
-      WHERE id=$1 AND state='deleting' AND cleanup_attempts=$2`,
-    [volume.id, volume.attempts, next.attempts, next.error, next.pause_ms],
+      WHERE id=$1 AND state='deleting' AND cleanup_claim=$2`,
+    [volume.id, volume.claim, next.attempts, next.error, next.pause_ms],
   );
 }
 
@@ -321,7 +337,10 @@ async function cleanUp(
 }
 
 /** Alerts while a deletion on this bay has failed for good or is overdue. From the
- * rows alone, so no restart loses an alert. Returns how many there are. */
+ * rows alone, so no restart loses an alert. Returns how many there are. Throws if
+ * no admin can be told.
+ * A maintenance task of its own, on every bay, and not part of the cleanup: that
+ * can take hours, hang or fail, and this has to say so. */
 export async function alertStuckCloudVolumeDeletions(): Promise<number> {
   const { rows } = await getPool().query<{ id: string }>(
     `SELECT id FROM compute_cloud_volumes
@@ -338,19 +357,21 @@ export async function alertStuckCloudVolumeDeletions(): Promise<number> {
   await conditionAlert({
     subject: DELETION_ALERT_SUBJECT,
     body: [
-      `${rows.length} deleted cloud /home volume(s) still have data in storage or a record. They can't be opened any more.`,
+      `${rows.length} deleted cloud /home volume(s) on ${getConfiguredBayId()} still have data in storage or a record. They can't be opened any more.`,
       "",
       ...rows.slice(0, 20).map(({ id }) => `- ${id}`),
       "",
       "See cleanup_error in compute_cloud_volumes, and docs/managed-vm-cloud-home.md, Deleting a volume.",
     ].join("\n"),
     reminderMinutes: ALERT_REMINDER_MINUTES,
+    required: true,
   });
   return rows.length;
 }
 
-/** Works on up to `limit` volumes that are due, one after the other, and alerts if
- * any is stuck. For a maintenance task of every bay; several may run at once. */
+/** Works on up to `limit` volumes that are due, one after the other. For a
+ * maintenance task of every bay; several may run at once. What doesn't get done is
+ * reported by alertStuckCloudVolumeDeletions, which must run on its own. */
 export async function cleanUpDeletedCloudVolumes({
   limit = 10,
   open = openCloudVolumeObjects,
@@ -366,6 +387,5 @@ export async function cleanUpDeletedCloudVolumes({
     if (!volume) break;
     done.push(await cleanUp(volume, open, try_ms));
   }
-  await alertStuckCloudVolumeDeletions();
   return done;
 }
