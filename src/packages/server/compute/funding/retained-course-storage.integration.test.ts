@@ -637,15 +637,19 @@ it.each(["vm", "volume"])(
 
 it("reports a kept VM that is not settled at all, but not at the first failure", async () => {
   const f = await nearEndOfHold("vm");
+  const settled = (minutes: number) =>
+    getPool().query(
+      "UPDATE compute_vms SET billing_updated_at=clock_timestamp()-$2*interval '1 minute' WHERE id=$1",
+      [f.id, minutes],
+    );
+  // the course still pays
+  await settled(75);
   expect(await alertLine(f.id)).toBeUndefined();
   await elapse([f.payer, f.student], 75);
   // the hold has ended, and nothing was recorded
   expect(await siteUsage(f)).toEqual([]);
   expect(await alertLine(f.id)).toContain("SETTLEMENT FAILING");
-  await getPool().query(
-    "UPDATE compute_vms SET billing_updated_at=clock_timestamp()-interval '50 minutes' WHERE id=$1",
-    [f.id],
-  );
+  await settled(50);
   expect(await alertLine(f.id)).toBeUndefined();
 });
 
