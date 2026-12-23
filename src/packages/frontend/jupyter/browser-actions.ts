@@ -3742,7 +3742,8 @@ export class JupyterActions extends JupyterActions0 {
     if (before && before !== this.seenKernel) this.cancelRuns(KERNEL_CHANGED);
   };
 
-  private sayNotRun = (why: string): void => {
+  /** Show why code did not run, until code runs again. */
+  sayNotRun = (why: string): void => {
     if (!why) return; // (the user knows)
     this.saidNotRun = why;
     this.set_kernel_error(why);

@@ -111,6 +111,8 @@ export interface RemoteKernelVmActions {
   }) => Promise<boolean | undefined>;
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
+  /** say there why code did not run, until code runs again */
+  sayNotRun?: (why: string) => void;
   /** hold cell runs until this view's gate resolves (true: run, false: drop);
    * the run's signal aborts when it is dropped while it waits */
   setRunGate?: (view: KernelVmView) => () => void;
@@ -236,7 +238,7 @@ function KernelVmChip({
   const refusal = useRef(false);
   const explainRefusal = (message: string) => {
     refusal.current = true;
-    actions?.set_kernel_error?.(message);
+    actions?.sayNotRun?.(message);
   };
   const accessRefusal = (problem: string) =>
     `${problem} So the code did not run.`;
@@ -382,7 +384,7 @@ function KernelVmChip({
         }
         if (!found || vm?.id !== run.vmId) {
           refusal.current = false;
-          actions.set_kernel_error?.(
+          actions.sayNotRun?.(
             !found
               ? VM_UNKNOWN_MESSAGE
               : vm
@@ -462,12 +464,12 @@ function KernelVmChip({
     if (vm && !accessProblem) {
       if (releaseRuns(false, (vmId) => vmId !== vm.id)) {
         refusal.current = false; // (this stays when the new VM answers)
-        actions?.set_kernel_error?.(VM_REPLACED_MESSAGE);
+        actions?.sayNotRun?.(VM_REPLACED_MESSAGE);
       }
     } else if (releaseRuns(false)) {
       // (without a problem: the project no longer knows the VM at all)
       if (accessProblem) explainRefusal(accessRefusal(accessProblem));
-      else actions?.set_kernel_error?.(VM_GONE_MESSAGE);
+      else actions?.sayNotRun?.(VM_GONE_MESSAGE);
     }
     if (!vm) {
       setAskToStart(false);

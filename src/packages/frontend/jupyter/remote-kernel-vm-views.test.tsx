@@ -130,7 +130,9 @@ function notebook() {
     markKernelBusyForLocalRun: jest.fn(),
     requireLiveRunCompletionReplay: jest.fn(),
     replaySharedLiveRuns: async () => {},
-    set_kernel_error: jest.fn(),
+    set_kernel_error: jest.fn((kernel_error: string) => {
+      state = state.merge({ kernel_error });
+    }),
     set_error: jest.fn(),
   });
   const run = jest.fn(async (): Promise<AsyncIterable<object>> => {
@@ -691,6 +693,41 @@ describe("a remote kernel whose VM no open view knows", () => {
       view.unmount();
     }
   });
+});
+
+it("says why a view refused a run only until code runs again", async () => {
+  const lab = [{ name: "hs2", host: "lab" }] as any;
+  for (const [message, breaks, mends] of [
+    [
+      "doesn't know the host",
+      () => jest.mocked(listRemoteKernelTargets).mockResolvedValue([]),
+      () => jest.mocked(listRemoteKernelTargets).mockResolvedValue(lab),
+    ],
+    [
+      "could not be looked up",
+      () => project(Error("offline")),
+      () => project([vm("vm-1")]),
+    ],
+  ] as const) {
+    project([vm("vm-1")]);
+    registered("hs2");
+    breaks();
+    const { actions, run } = notebook();
+    const view = render(<View actions={actions} />);
+    await pass(100);
+    void actions.runCells(["a"]);
+    await pass(1_000);
+    expect(refusal(actions)).toContain(message);
+    mends();
+    await pass(25_000);
+    expect(run).not.toHaveBeenCalled();
+    expect(refusal(actions)).toContain(message);
+    void actions.runCells(["a"]);
+    await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(refusal(actions)).toBe("");
+    view.unmount();
+  }
 });
 
 describe("code that waits its turn", () => {

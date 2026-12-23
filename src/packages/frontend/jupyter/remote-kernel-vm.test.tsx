@@ -306,6 +306,7 @@ async function renderThenRun(props: {
 }
 
 function kernelActions(order: string[] = [], project = projectKernel()) {
+  const set_kernel_error = jest.fn();
   return {
     halt: jest.fn(async () => {
       order.push("halt");
@@ -313,7 +314,8 @@ function kernelActions(order: string[] = [], project = projectKernel()) {
     show_select_kernel: jest.fn(async () => {
       order.push("select");
     }),
-    set_kernel_error: jest.fn(),
+    set_kernel_error,
+    sayNotRun: set_kernel_error,
     project,
     getLiveKernelIdentity: project.getLiveKernelIdentity,
     endKernelIf: project.endKernelIf,
