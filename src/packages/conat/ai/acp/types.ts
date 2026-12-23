@@ -233,6 +233,9 @@ export type AcpControlResponse = {
     state: "queued" | "running";
   }>;
   successor_thread_id?: string;
+  // Why a control could not act, when the client must tell it apart: the turn
+  // was ended by recovery at its requeue cap and never restarted.
+  reason?: "requeue_cap";
   state?:
     | "queued"
     | "running"
