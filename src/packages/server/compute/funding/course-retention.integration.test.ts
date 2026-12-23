@@ -1091,6 +1091,12 @@ it.each(["vm", "volume"])(
       "UPDATE compute_course_retentions SET delete_at=delete_at-interval '1 minute' WHERE resource_id=$1",
       [first.id],
     );
+    // (written again, so that the table has them in the other order)
+    await query(
+      `WITH both_rows AS (DELETE FROM compute_course_retentions WHERE resource_id=ANY($1::uuid[]) RETURNING *)
+       INSERT INTO compute_course_retentions SELECT * FROM both_rows ORDER BY delete_at DESC`,
+      [both.map(({ id }) => id)],
+    );
     // Another sweep starts after this one added up what both cost.
     if (!process.env.COCALC_TEST_USE_PGLITE)
       mockMeanwhile = async () => {
