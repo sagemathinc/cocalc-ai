@@ -132,11 +132,13 @@ import {
   resolveProjectComputeVolume,
   requestComputeVolumeSize,
   resolveOwnedComputeVolume,
-  computeVolumeTermsUnapplied,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
 import {
+  COMPUTE_VOLUME_BILLING_OWED_ERROR,
+  computeVolumeBillingOwed,
   computeVolumeSizeRequestError,
+  computeVolumeTermsUnapplied,
   pendingComputeVolumeGrowth,
 } from "@cocalc/server/compute/volume-billing-terms";
 import {
@@ -1940,6 +1942,9 @@ async function setVolumeFundingModeLocal(opts: {
     await enqueueVolumeBillingFollowUps(volume.id);
     return publicVolume(volume);
   }
+  // (the same switch again is let through, to queue its work again)
+  if (!pendingFundingMode && computeVolumeBillingOwed(volume))
+    throw new Error(COMPUTE_VOLUME_BILLING_OWED_ERROR);
   await authorizeComputeMutation({
     actor: opts,
     action: "billable",
@@ -1967,7 +1972,7 @@ async function setVolumeFundingModeLocal(opts: {
   );
   if (!next)
     throw new Error(
-      "the volume is deleted or being deleted, or another funding switch is pending",
+      `the volume is deleted or being deleted, another funding switch is pending, or ${COMPUTE_VOLUME_BILLING_OWED_ERROR}`,
     );
   await appendComputeVolumeEvent({
     volume: next,

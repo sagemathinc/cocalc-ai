@@ -4,6 +4,8 @@
  */
 
 import {
+  computeVolumeBillingOwed,
+  computeVolumeTermsUnbilled,
   volumeBillingTermsStart,
   volumeBillingTermsVersion,
 } from "./volume-billing-terms";
@@ -51,6 +53,7 @@ describe("volumeBillingTermsStart", () => {
       } as any);
     expect(start("transitioning")).toEqual(t1);
     expect(start("closed")).toEqual(t1);
+    expect(start("unbilled")).toEqual(t1);
     expect(start("storage")).toEqual(t0);
     expect(start("transitioning", t0.toISOString())).toEqual(t0);
   });
@@ -73,5 +76,86 @@ describe("volumeBillingTermsVersion", () => {
     expect(row({ ready_at: t0 }, { funding_since: t1.toISOString() })).toEqual(
       t1,
     );
+  });
+});
+
+describe("what billing still owes", () => {
+  const applied = { rate_since: "a", rate_applied_since: "a" };
+  const switching = { pending_funding_mode: "site-funded" };
+  // (unbilled: the current terms have no purchase; owed: no other change may
+  //  begin)
+  it.each([
+    ["nothing", {}, applied, false, false],
+    ["a rate", {}, { rate_since: "b", rate_applied_since: "a" }, true, true],
+    ["a requested switch", {}, { ...applied, ...switching }, false, true],
+    [
+      "a requested switch, marked on the row",
+      { billing_state: "transitioning" },
+      { ...applied, ...switching },
+      false,
+      true,
+    ],
+    [
+      "a recorded switch",
+      { billing_state: "transitioning" },
+      applied,
+      true,
+      true,
+    ],
+    [
+      "a request for the funding it has",
+      {},
+      { pending_funding_mode: "account-prepaid" },
+      false,
+      false,
+    ],
+    [
+      "closed, and a requested switch",
+      { billing_state: "closed" },
+      switching,
+      true,
+      true,
+    ],
+    [
+      "closed and deleted: done",
+      { billing_state: "closed", deleted_at: t1 },
+      { rate_since: "b" },
+      false,
+      false,
+    ],
+    [
+      "deleted, closed only before that",
+      { billing_state: "unbilled", deleted_at: t1 },
+      applied,
+      true,
+      true,
+    ],
+    [
+      "deleted with a rate owed",
+      { deleted_at: t1 },
+      { rate_since: "b" },
+      true,
+      true,
+    ],
+    [
+      "never ready",
+      { ready_at: null, billing_state: "closed" },
+      { rate_since: "b", ...switching },
+      false,
+      false,
+    ],
+  ])("%s", (_what, set, billing, unbilled, owed) => {
+    const volume = {
+      ready_at: t0,
+      billing_state: "storage",
+      funding_mode: "account-prepaid",
+      ...set,
+      metadata: { billing },
+    } as any;
+    expect(computeVolumeTermsUnbilled(volume)).toBe(unbilled);
+    expect(computeVolumeBillingOwed(volume)).toBe(owed);
+    // (a course volume's billing is its slices')
+    volume.metadata.billing = { ...billing, course_funding: {} };
+    expect(computeVolumeBillingOwed(volume)).toBe(false);
   });
 });

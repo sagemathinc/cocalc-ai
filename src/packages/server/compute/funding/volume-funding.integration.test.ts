@@ -29,7 +29,10 @@ import {
   publicVolumeFundingStatus,
   enqueueCourseVolumeDeadlines,
 } from "./volume-funding";
-import { reserveCourseVolumeGrowth } from "./volume-growth";
+import {
+  recordCourseVolumeGrowth,
+  reserveCourseVolumeGrowth,
+} from "./volume-growth";
 import {
   recoverCourseVolumeFunding,
   recoverTerminalCourseVolumeFunding,
@@ -427,6 +430,83 @@ it("growth still pending when a VM's provisioning looks at the disk: it starts o
   ).toBeTruthy();
   // (a course volume's times are its slices', not rate_since)
   expect(volume.metadata.billing.rate_since).toBeUndefined();
+});
+
+describe("the same growth seen by two workers", () => {
+  /** The resize work's look at the grown disk, just after `meanwhile`. */
+  async function racing(meanwhile: (id: string) => Promise<unknown>) {
+    const f = await fixture();
+    await work(f.id, "provision_volume");
+    await reserveCourseVolumeGrowth((await getComputeVolumeById(f.id))!, {
+      operation_id: randomUUID(),
+      expected_funding_version: f.epoch,
+      size_gb: 20,
+      rate: { hourly_cost_usd: "0.02", pricing_snapshot: { provider: "gcp" } },
+    });
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1::uuid,'volume',$2,'resize_volume',$1::uuid::text,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, f.id],
+    );
+    // (it read the row before the other worker's write)
+    const seen = (await getComputeVolumeById(f.id))!;
+    await meanwhile(f.id);
+    const started = async () =>
+      (await getComputeVolumeById(f.id))!.metadata.billing.course_funding
+        .growth[0].started_at;
+    const before = await started();
+    const result = await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () =>
+        await recordCourseVolumeGrowth(seen, 20).then(
+          () => "recorded",
+          (err) => err,
+        ),
+    );
+    const after = await started();
+    await getPool().query("DELETE FROM compute_volumes WHERE id=$1", [f.id]);
+    return { result, before, after };
+  }
+  const otherWorker = async (id: string) =>
+    await recordCourseVolumeGrowth((await getComputeVolumeById(id))!, 20);
+
+  it("started by the other one: done, and it keeps its start", async () => {
+    const { result, before, after } = await racing(otherWorker);
+    expect(result).toBe("recorded");
+    expect(before).toBeTruthy();
+    expect(after).toBe(before);
+  });
+
+  it.each([
+    [
+      "the work was taken over",
+      "UPDATE compute_resource_work SET attempt=2 WHERE resource_id=$1",
+    ],
+    [
+      "the volume is being deleted",
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+    ],
+    [
+      "the volume is deleted",
+      "UPDATE compute_volumes SET deleted_at=NOW() WHERE id=$1",
+    ],
+    [
+      "its service ended",
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,service_ended_at}',to_jsonb(NOW())) WHERE id=$1",
+    ],
+    [
+      "it has other funding",
+      `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,funding_epoch}','"another"') WHERE id=$1`,
+    ],
+  ])("started by the other one, but %s: stopped", async (_what, sql) => {
+    const { result } = await racing(async (id) => {
+      await otherWorker(id);
+      await getPool().query(sql, [id]);
+    });
+    expect(result).toBeInstanceOf(ComputeWorkLeaseLostError);
+  });
 });
 
 it.each([true, false])(

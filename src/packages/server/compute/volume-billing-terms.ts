@@ -24,6 +24,10 @@ export interface RequestedVolumeSize {
   size_gb: number;
   rate?: Record<string, any>;
   since?: string;
+  // tries that didn't end with the disk confirmed, and when the next one is
+  // allowed; a new request from the owner starts over
+  tries?: number;
+  retry_at?: string;
 }
 
 /** Growth requested and not yet confirmed or dropped, even if it was cancelled
@@ -47,6 +51,65 @@ export function computeVolumeGrowthCancelled(
     volume.desired_size_gb <= volume.size_gb
   );
 }
+
+/** The last tries failed: the next one waits, so a provider that keeps
+ * refusing, or never reports the size, isn't asked every few seconds. */
+export function computeVolumeGrowthPaused(volume: ComputeVolumeRow): boolean {
+  const until = pendingComputeVolumeGrowth(volume)?.retry_at;
+  return until != null && new Date(until).valueOf() > Date.now();
+}
+
+/** Whether the volume's stored rate isn't yet applied to its billing. */
+export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
+  const billing = volume.metadata?.billing;
+  return (
+    billing?.rate_since != null &&
+    `${billing.rate_since}` !== `${billing.rate_applied_since ?? ""}`
+  );
+}
+
+/** A switch to another funding was requested, and isn't recorded yet. */
+function volumeFundingSwitchPending(volume: ComputeVolumeRow): boolean {
+  const pending = volume.metadata?.billing?.pending_funding_mode;
+  return !!pending && pending !== volume.funding_mode;
+}
+
+/** A deleted volume's billing that was closed before the deletion, e.g. by an
+ * interrupted funding switch: the time since then is still to be billed. (On a
+ * deleted volume, "closed" means done.) */
+export const VOLUME_BILLING_UNBILLED = "unbilled";
+
+/** The current terms have no purchase yet (nor, for the site, a record): a
+ * new rate, billing left closed, or a recorded switch (a requested one is
+ * "transitioning" too, but the old funding's purchase is still open). Nothing
+ * is owed before the volume is ready, nor once a deleted volume's billing is
+ * closed. */
+export function computeVolumeTermsUnbilled(volume: ComputeVolumeRow): boolean {
+  if (!volume.ready_at) return false;
+  switch (volume.billing_state) {
+    case "closed":
+      return !volume.deleted_at;
+    case VOLUME_BILLING_UNBILLED:
+      return true;
+    case "transitioning":
+      if (!volumeFundingSwitchPending(volume)) return true;
+  }
+  return computeVolumeTermsUnapplied(volume);
+}
+
+/** A change of rate, size or funding that billing hasn't recorded yet. Only
+ * the current terms and their start are kept, so another change now would
+ * lose the time in between: it is refused, or waits, until this is false. */
+export function computeVolumeBillingOwed(volume: ComputeVolumeRow): boolean {
+  if (!volume.ready_at || volume.metadata?.billing?.course_funding)
+    return false;
+  return (
+    computeVolumeTermsUnbilled(volume) || volumeFundingSwitchPending(volume)
+  );
+}
+
+export const COMPUTE_VOLUME_BILLING_OWED_ERROR =
+  "billing for the last change to this volume isn't recorded yet; try again in a minute";
 
 // (the disk there is, which some providers round up from size_gb: what the UI
 //  shows as the current size, and the least it accepts)
@@ -78,8 +141,11 @@ export function computeVolumeSizeRequestError(
 ): string | undefined {
   if (size_gb < volume.size_gb) return "compute volumes cannot be shrunk";
   const pending = pendingComputeVolumeGrowth(volume);
+  if (!pending)
+    return size_gb > volume.size_gb && computeVolumeBillingOwed(volume)
+      ? COMPUTE_VOLUME_BILLING_OWED_ERROR
+      : undefined;
   if (
-    !pending ||
     size_gb === pending.size_gb ||
     cancelsComputeVolumeGrowth(volume, size_gb)
   )
@@ -120,8 +186,9 @@ export function volumeBillingTermsStart(volume: ComputeVolumeRow): Date {
     // (a switch made before funding_since was kept, whose purchase never
     //  opened: the old funding was billed up to here)
     billing?.funding_since == null &&
-    (volume.billing_state === "transitioning" ||
-      volume.billing_state === "closed")
+    ["transitioning", "closed", VOLUME_BILLING_UNBILLED].includes(
+      volume.billing_state ?? "",
+    )
       ? volume.billing_updated_at
       : null,
   ]

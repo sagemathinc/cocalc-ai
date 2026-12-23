@@ -246,6 +246,33 @@ it("claims work while egress and provider inventory calls are pending, preservin
   }
 });
 
+it("closes the billing of deleted volumes on every pass, one pass at a time", async () => {
+  let release!: () => void;
+  const blocked = new Promise<undefined>((resolve) => {
+    release = () => resolve(undefined);
+  });
+  const next = jest
+    .mocked(volumes.nextDeletedComputeVolumeWithUnclosedBilling)
+    .mockImplementation(async () => await blocked);
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(withSessionAdvisoryLock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lockKey: "managed-compute-deleted-volume-billing",
+      }),
+    );
+    release();
+    await jest.advanceTimersByTimeAsync(31_000);
+    expect(next.mock.calls.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    stop();
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
 it("queues what a volume's billing still owes once a minute, though the funding pass runs four times as often", async () => {
   const volume = {
     id: "volume",

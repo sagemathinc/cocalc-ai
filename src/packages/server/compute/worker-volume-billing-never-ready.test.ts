@@ -52,6 +52,17 @@ jest.mock("./volume-db", () => ({
   },
   markComputeVolumeTermsApplied: async () => undefined,
   healComputeVolumeEqualModePending: async () => undefined,
+  nextVolumeTermsTime: async () => new Date(),
+  // (no usage may be recorded here: this test has no database)
+  withLockedComputeVolume: async (_id: string, fn: any) =>
+    await fn(
+      {
+        query: async () => {
+          throw new Error("site usage recorded");
+        },
+      },
+      volumeRow,
+    ),
   clearComputeVolumePendingFundingMode: async () => undefined,
   // (the requested size becomes the volume's once the disk is that large)
   confirmComputeVolumeSize: async (_id: string, observed: any, patch: any) => {

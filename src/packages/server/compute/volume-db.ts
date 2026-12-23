@@ -12,10 +12,13 @@ import { COMPUTE_VOLUME_V2_SQL } from "./contract";
 import { enqueueComputeWork } from "./db";
 import type { ComputeVolumeRow } from "./types";
 import {
+  COMPUTE_VOLUME_BILLING_OWED_ERROR,
   cancelsComputeVolumeGrowth,
+  computeVolumeBillingOwed,
   computeVolumeGrowthCancelled,
   computeVolumeSizeRequestError,
   pendingComputeVolumeGrowth,
+  volumeBillingTermsVersion,
 } from "./volume-billing-terms";
 import { effectiveComputeVolumeSizeGb } from "./volume-size";
 import { computeWorkLeaseSql, requireFencedResourceUpdate } from "./work-lease";
@@ -270,7 +273,8 @@ export async function updateComputeVolume(
   // when its rate and funding took effect (rate_since, funding_since), which
   // rate its billing has applied (rate_applied_since), the rates before it not
   // yet recorded for the site (past_rates), growth requested and not yet
-  // confirmed (requested), and a pending funding switch
+  // confirmed (requested), a disk seen larger than what is billed
+  // (unbilled_size_gb), and a pending funding switch
   // (pending_funding_mode). Those are written only by their own writers on
   // the stored row (requestComputeVolumeSize, confirmComputeVolumeSize,
   // markComputeVolumeTermsApplied, recordComputeVolumeFundingSwitch,
@@ -280,6 +284,7 @@ export async function updateComputeVolume(
     "rate",
     "requested",
     "past_rates",
+    "unbilled_size_gb",
     "rate_since",
     "rate_applied_since",
     "funding_since",
@@ -323,7 +328,25 @@ export async function updateComputeVolume(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-async function withLockedVolume<T>(
+/** When a change of the volume's billing terms takes effect: now by the
+ * database's clock, the same for every hub and worker, and always after its
+ * last change, so each change has a newer terms version. */
+export async function nextVolumeTermsTime(
+  volume: ComputeVolumeRow,
+  { client }: { client?: PoolClient } = {},
+): Promise<Date> {
+  const { rows } = await (client ?? pool()).query<{ now: Date }>(
+    "SELECT clock_timestamp() AS now",
+  );
+  return new Date(
+    Math.max(
+      new Date(rows[0].now).valueOf(),
+      volumeBillingTermsVersion(volume).valueOf() + 1,
+    ),
+  );
+}
+
+export async function withLockedComputeVolume<T>(
   id: string,
   fn: (client: PoolClient, volume: ComputeVolumeRow) => Promise<T>,
 ): Promise<T> {
@@ -354,11 +377,16 @@ async function writeVolumeSizeTerms(
   id: string,
   sizes: Pick<ComputeVolumeRow, "size_gb" | "desired_size_gb" | "resized_at">,
   billing: Record<string, any>,
-  remove: string[] = [],
+  {
+    remove = [],
+    monthly,
+  }: { remove?: string[]; monthly?: ReturnType<typeof monthlyCost> } = {},
 ) {
   await client.query(
     `UPDATE compute_volumes
         SET size_gb=$2, desired_size_gb=$3, resized_at=COALESCE($4,resized_at),
+            authorized_monthly_cost=COALESCE($7,authorized_monthly_cost),
+            monthly_price_per_gb=COALESCE($8,monthly_price_per_gb),
             metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
               (COALESCE(metadata->'billing','{}'::jsonb) - $5::text[]) || $6::jsonb),
             updated_at=NOW()
@@ -370,8 +398,27 @@ async function writeVolumeSizeTerms(
       sizes.resized_at ?? null,
       remove,
       JSON.stringify(billing),
+      monthly?.authorized_monthly_cost ?? null,
+      monthly?.monthly_price_per_gb ?? null,
     ],
   );
+}
+
+/** What a size costs a month at a rate, as the API writes it for a request:
+ * what the owner is shown, and what a later funding change is authorized for. */
+function monthlyCost(
+  volume: ComputeVolumeRow,
+  size_gb: number,
+  rate?: Record<string, any>,
+) {
+  if (rate?.hourly_cost_usd == null) return;
+  const monthly = toDecimal(rate.hourly_cost_usd).mul(730);
+  return {
+    authorized_monthly_cost: monthly.toFixed(6),
+    monthly_price_per_gb: monthly
+      .div(effectiveComputeVolumeSizeGb(volume.provider, size_gb))
+      .toFixed(6),
+  };
 }
 
 // (compared as a number and as JSON)
@@ -418,7 +465,8 @@ function rateTakingEffect(
  * confirmComputeVolumeSize. Asking for the current size cancels a pending
  * request (its volume work finds out first whether the provider has grown the
  * disk anyway); any other size is refused while one is pending. At the
- * current size, a new rate or snapshot takes effect now. */
+ * current size, a new rate or snapshot takes effect now. Whatever would start
+ * another change while billing still owes the last one is refused. */
 export async function requestComputeVolumeSize(
   id: string,
   opts: {
@@ -428,23 +476,28 @@ export async function requestComputeVolumeSize(
     funding_mode?: ComputeVolumeRow["funding_mode"];
   },
 ): Promise<ComputeVolumeRow> {
-  return await withLockedVolume(id, async (client, volume) => {
+  return await withLockedComputeVolume(id, async (client, volume) => {
     if (volume.deleted_at || volume.desired_state === "deleted")
       throw new Error("the volume is deleted or being deleted");
     const refused = computeVolumeSizeRequestError(volume, opts.size_gb);
     if (refused) throw new Error(refused);
+    const owed = computeVolumeBillingOwed(volume);
+    const cancels = cancelsComputeVolumeGrowth(volume, opts.size_gb);
+    const sameRate = sameVolumeRate(volume.metadata?.billing?.rate, opts.rate);
+    if (owed && !cancels && !sameRate && opts.size_gb === volume.size_gb)
+      throw new Error(COMPUTE_VOLUME_BILLING_OWED_ERROR);
     if (
       opts.funding_mode &&
       !(await beginComputeVolumeFundingTransition(id, opts.funding_mode, {
         client,
       }))
     )
-      throw new Error("another funding switch is pending");
-    const now = new Date();
+      throw new Error(
+        `another funding switch is pending, or ${COMPUTE_VOLUME_BILLING_OWED_ERROR}`,
+      );
+    const now = await nextVolumeTermsTime(volume, { client });
     const pending = pendingComputeVolumeGrowth(volume);
-    const size_gb = cancelsComputeVolumeGrowth(volume, opts.size_gb)
-      ? volume.size_gb
-      : opts.size_gb;
+    const size_gb = cancels ? volume.size_gb : opts.size_gb;
     const billing: Record<string, any> = {};
     if (size_gb > volume.size_gb) {
       billing.requested = {
@@ -455,14 +508,15 @@ export async function requestComputeVolumeSize(
     } else {
       // (growth requested before `requested` was kept: recorded now, so it is
       //  still billed if the provider did it)
-      if (pending) billing.requested = pending;
-      // (the same rate is stored too: its provider cost may differ)
-      Object.assign(
-        billing,
-        sameVolumeRate(volume.metadata?.billing?.rate, opts.rate)
-          ? { rate: opts.rate }
-          : rateTakingEffect(volume, opts.rate, now),
-      );
+      if (pending) {
+        const { size_gb, rate, since } = pending;
+        billing.requested = { size_gb, rate, since };
+      }
+      // (the same rate is stored too: its provider cost may differ. Growth is
+      //  cancelled even if a new rate has to wait)
+      if (sameRate) billing.rate = opts.rate;
+      else if (!owed)
+        Object.assign(billing, rateTakingEffect(volume, opts.rate, now));
     }
     await writeVolumeSizeTerms(
       client,
@@ -487,7 +541,13 @@ export async function requestComputeVolumeSize(
  * the size and its rate take effect together, now, and billing owes them
  * (rate_since) until it has applied them. A smaller disk, or one whose size
  * is unknown (0 or NaN), promotes nothing. A disk never shrinks, so an older
- * observation can't promote wrongly either.
+ * observation can't promote wrongly either. While billing still owes an
+ * earlier change, the request waits, and a later look at the disk promotes it.
+ *
+ * A disk larger than the volume with nothing requested (a cancelled growth
+ * that the provider did later) isn't billed: nobody asks for it. It is kept as
+ * billing.unbilled_size_gb, and returned as `unbilled` when that size is first
+ * seen.
  *
  * settle_cancelled: a cancelled request is dropped if the disk was seen not
  * to have grown. Only for the volume's own work, which never overlaps a
@@ -499,18 +559,30 @@ export async function confirmComputeVolumeSize(
   observed_size_gb: number | undefined,
   updates: ComputeVolumeUpdates,
   { settle_cancelled = false }: { settle_cancelled?: boolean } = {},
-): Promise<{ volume: ComputeVolumeRow; grown: boolean }> {
+): Promise<{ volume: ComputeVolumeRow; grown: boolean; unbilled?: number }> {
   const observed = Number(observed_size_gb);
   const known = Number.isFinite(observed) && observed > 0;
-  return await withLockedVolume(id, async (client, volume) => {
+  return await withLockedComputeVolume(id, async (client, volume) => {
+    const course = !!volume.metadata?.billing?.course_funding;
     const pending = pendingComputeVolumeGrowth(volume);
-    const grown =
+    const largeEnough =
       !!pending &&
       known &&
       observed >=
         effectiveComputeVolumeSizeGb(volume.provider, pending.size_gb);
+    const grown = largeEnough && !computeVolumeBillingOwed(volume);
+    const unbilled =
+      !pending &&
+      !course &&
+      known &&
+      observed >
+        effectiveComputeVolumeSizeGb(volume.provider, volume.size_gb) &&
+      observed !== volume.metadata?.billing?.unbilled_size_gb
+        ? observed
+        : undefined;
+    const at = await nextVolumeTermsTime(volume, { client });
     if (grown) {
-      const at = new Date();
+      const rate = volume.metadata?.billing?.requested?.rate;
       await writeVolumeSizeTerms(
         client,
         id,
@@ -520,28 +592,66 @@ export async function confirmComputeVolumeSize(
           resized_at: at,
         },
         // (a course volume's rate and its start are its growth slice's)
-        volume.metadata?.billing?.course_funding
-          ? {}
-          : rateTakingEffect(
-              volume,
-              volume.metadata?.billing?.requested?.rate,
-              at,
-            ),
-        ["requested"],
+        course ? {} : rateTakingEffect(volume, rate, at),
+        {
+          remove: ["requested"],
+          // (a cancellation wrote what the smaller size costs)
+          monthly: course
+            ? undefined
+            : monthlyCost(volume, pending.size_gb, pending.rate),
+        },
       );
+    } else if (unbilled) {
+      await writeVolumeSizeTerms(client, id, volume, {
+        unbilled_size_gb: unbilled,
+      });
     } else if (
       settle_cancelled &&
       known &&
+      !largeEnough &&
       computeVolumeGrowthCancelled(volume)
     ) {
-      await writeVolumeSizeTerms(client, id, volume, {}, ["requested"]);
+      await writeVolumeSizeTerms(
+        client,
+        id,
+        volume,
+        {},
+        { remove: ["requested"] },
+      );
     }
     const next = await updateComputeVolume(
       id,
-      { ...updates, ...(known ? { effective_size_gb: observed } : {}) },
+      {
+        ...updates,
+        ...(known ? { effective_size_gb: observed } : {}),
+        ...(updates.ready_at && !volume.ready_at ? { ready_at: at } : {}),
+        // (grown, but waiting for billing)
+        ...(largeEnough && !grown ? { state: "resizing" } : {}),
+      },
       { client },
     );
-    return { volume: next!, grown };
+    return { volume: next!, grown, unbilled };
+  });
+}
+
+/** A try to grow the disk, or to settle a cancellation, that didn't: the next
+ * one waits 15 seconds, then twice as long each time, up to an hour. Returns
+ * how many there were since the owner asked. Fenced by the work lease. */
+export async function pauseComputeVolumeGrowth(id: string): Promise<number> {
+  return await withLockedComputeVolume(id, async (client, volume) => {
+    const requested = pendingComputeVolumeGrowth(volume);
+    if (!requested || volume.metadata?.billing?.course_funding) return 0;
+    const tries = (requested.tries ?? 0) + 1;
+    const delay = Math.min(15_000 * 2 ** (tries - 1), 60 * 60_000);
+    await writeVolumeSizeTerms(client, id, volume, {
+      requested: {
+        ...requested,
+        tries,
+        retry_at: new Date(Date.now() + delay).toISOString(),
+      },
+    });
+    await updateComputeVolume(id, { state: volume.state }, { client });
+    return tries;
   });
 }
 
@@ -598,15 +708,6 @@ export async function healComputeVolumeEqualModePending(
             updated_at=NOW()
       WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = funding_mode${lease.clause}`,
     [id, ...lease.values],
-  );
-}
-
-/** Whether the volume's stored rate isn't yet applied to its billing. */
-export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
-  const billing = (volume.metadata as any)?.billing;
-  return (
-    billing?.rate_since != null &&
-    `${billing.rate_since}` !== `${billing.rate_applied_since ?? ""}`
   );
 }
 
@@ -673,7 +774,8 @@ export async function setComputeVolumeBillingEnforcement(
 /** Marks a funding switch as pending, only on a live volume: not deleted and
  * not being deleted, checked in the write itself (a delete can begin while
  * the request is being authorized), and with no switch to another target
- * already pending (one target at a time, until the switch is recorded).
+ * already pending (one target at a time, until the switch is recorded), nor
+ * an earlier change that billing still owes (as computeVolumeBillingOwed).
  * Returns undefined, and nothing is written, otherwise. */
 export async function beginComputeVolumeFundingTransition(
   id: string,
@@ -704,8 +806,37 @@ export async function beginComputeVolumeFundingTransition(
      WHERE id=$1 AND deleted_at IS NULL
        AND desired_state IS DISTINCT FROM 'deleted'
        AND COALESCE(metadata#>>'{billing,pending_funding_mode}', $2) = $2
+       AND (funding_mode = $2
+         OR metadata#>>'{billing,pending_funding_mode}' = $2
+         OR ready_at IS NULL
+         OR (COALESCE(billing_state,'') NOT IN ('transitioning','closed')
+           AND COALESCE(metadata#>>'{billing,rate_since}','') IN
+             ('',COALESCE(metadata#>>'{billing,rate_applied_since}',''))))
      RETURNING *`,
     [id, pending_funding_mode],
+  );
+  return rows[0];
+}
+
+/** The next deleted volume (by id) whose billing is still to be closed.
+ * Without one whose work is unfinished (its delete closes it) and
+ * course-funded ones (settled on their own). The partial index
+ * compute_volumes_deleted_unclosed_billing keeps this proportional to these
+ * volumes. */
+export async function nextDeletedComputeVolumeWithUnclosedBilling(
+  after = "00000000-0000-0000-0000-000000000000",
+): Promise<ComputeVolumeRow | undefined> {
+  const { rows } = await pool().query<ComputeVolumeRow>(
+    `SELECT * FROM compute_volumes AS volume
+      WHERE deleted_at IS NOT NULL AND billing_state <> 'closed' AND id > $1
+        AND ${COMPUTE_VOLUME_V2_SQL}
+        AND metadata#>>'{billing,course_funding}' IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM compute_resource_work AS work
+           WHERE work.resource_id=volume.id AND work.state IN ('queued','in_progress')
+        )
+      ORDER BY id LIMIT 1`,
+    [after],
   );
   return rows[0];
 }
