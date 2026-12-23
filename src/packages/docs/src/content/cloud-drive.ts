@@ -185,7 +185,9 @@ cocalc vm rsync -a my-vm:/home/user/results/ ./results/
   technically read your data, as a cloud provider can with its disks. If you need
   more, encrypt files yourself before you store them.
 - **The VM gets a credential for its own drive only,** valid for at most 3 hours.
-  Anyone who can use \`sudo\` on the VM can read it.
+  Anyone with sudo on the VM can read the drive's storage credential and its
+  password. The password does not expire, so give sudo only to people you trust
+  with everything on the drive, including its earlier versions.
 
 ## What it costs
 
