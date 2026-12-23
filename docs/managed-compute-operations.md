@@ -134,6 +134,11 @@ be deleted automatically, and the VM is charged meanwhile as described above.
 Its owner sees that too, and can delete the VM: that goes on at the next try. So
 stop the instance at the provider, or ask the owner.
 
+Once the stop worked, a VM that is being deleted is charged for its disk only, until
+the provider has deleted it. If the provider refuses that, there is no alert yet: look
+for VMs that stay in the state "deleting". When the provider has deleted it, the charge
+ends, also if the cleanup after that (its address, DNS name, volume) still fails.
+
 A stop after provision failures has its own alert, "stop after provision
 failures still unfinished".
 
