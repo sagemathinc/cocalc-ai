@@ -3820,8 +3820,9 @@ export class JupyterActions extends JupyterActions0 {
     return { kernel, vmId: [...ids][0] };
   };
 
-  /** Get a run ready at the gate of the newest view. False if it declined, and
-   * undefined if there is none to ask. */
+  /** Get a run ready at the gate of the newest view, but not one that is behind
+   * (it shows another kernel, or has not seen the VM yet) while another view knows
+   * the VM. False if it declined, and undefined if there is none to ask. */
   private askRunGate = async (
     kernel: string,
     signal: AbortSignal,
@@ -3833,7 +3834,11 @@ export class JupyterActions extends JupyterActions0 {
       !this.isClosed() &&
       `${this.store.get("kernel")}` === kernel
     ) {
-      const runGate = this.runGates[this.runGates.length - 1];
+      const isBehind = ({ vm }: RunGate) =>
+        run.vmId != null && vm != null && vm(kernel) == null;
+      const newestFirst = [...this.runGates].reverse();
+      const runGate =
+        newestFirst.find((gate) => !isBehind(gate)) ?? newestFirst[0];
       if (await runGate.gate(kernel, signal, run)) return true;
       if (this.runGates.includes(runGate)) return false;
       // its view was closed: one that is still open takes the run

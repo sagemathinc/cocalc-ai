@@ -154,11 +154,17 @@ function notebook() {
   return { actions, run, connectSlowly };
 }
 
-const View = ({ actions }: { actions: any }) => (
+const View = ({
+  actions,
+  kernel = KERNEL,
+}: {
+  actions: any;
+  kernel?: string;
+}) => (
   <FrameContext.Provider
     value={{ id: "f", actions: {}, desc: iMap(), isVisible: false } as any}
   >
-    <RemoteKernelVm project_id="project-1" kernel={KERNEL} actions={actions} />
+    <RemoteKernelVm project_id="project-1" kernel={kernel} actions={actions} />
   </FrameContext.Provider>
 );
 const pass = async (ms: number) =>
@@ -489,6 +495,41 @@ describe("a VM that stopped and came up again between two lookups", () => {
     await pass(6_000);
     await pass(1_000);
     expect(run).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a newer view that is behind", () => {
+  it("doesn't decline a run that an older view knows the VM of", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    render(<View actions={actions} />);
+    await pass(1_000);
+    // it shows the kernel that the notebook had before
+    render(<View actions={actions} kernel="reflect-other" />);
+    await pass(1_000);
+    void actions.runCells(["a"]);
+    for (let i = 0; i < 4; i++) await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(actions.set_kernel_error).not.toHaveBeenCalled();
+  });
+
+  it("still declines it if no other view knows", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    const older = render(<View actions={actions} />);
+    await pass(1_000);
+    render(<View actions={actions} kernel="reflect-other" />);
+    await pass(1_000);
+    let up!: () => void;
+    actions.waitUntilProjectIsRunning = () =>
+      new Promise<void>((resolve) => (up = resolve));
+    void actions.runCells(["a"]);
+    await pass(100);
+    older.unmount();
+    up();
+    await pass(4_000);
+    expect(run).not.toHaveBeenCalled();
+    expect(refusal(actions)).toContain("did not run");
   });
 });
 

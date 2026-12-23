@@ -577,6 +577,35 @@ describe("JupyterActions run queue cleanup", () => {
       });
     }
 
+    it("goes to the newest view that knows the VM", async () => {
+      const behind: [string, (kernel: string) => any][] = [
+        ["shows another kernel", shows("vm-2", true, "reflect-2")],
+        ["has not looked yet", () => undefined],
+      ];
+      for (const [, vm] of behind) {
+        const { actions, ran, gate, open } = setup();
+        const oldest = jest.fn(async () => true);
+        actions.setRunGate(oldest, undefined, shows("vm-1"));
+        open(shows("vm-1"));
+        const declines = jest.fn(async () => false);
+        actions.setRunGate(declines, undefined, vm);
+        await actions.runCells(["a"]);
+        expect(ran).toHaveLength(1);
+        expect(gate).toHaveBeenCalledTimes(1);
+        expect(oldest).not.toHaveBeenCalled();
+        expect(declines).not.toHaveBeenCalled();
+      }
+      // (control) what the newest view that knows it says counts
+      const { actions, ran, gate, open } = setup();
+      open(shows("vm-1"));
+      const declines = jest.fn(async () => false);
+      actions.setRunGate(declines, undefined, shows("vm-1", false));
+      await actions.runCells(["a"]);
+      expect(ran).toEqual([]);
+      expect(declines).toHaveBeenCalledTimes(1);
+      expect(gate).not.toHaveBeenCalled();
+    });
+
     it("says so if there is no connection to send it on", async () => {
       const { actions, ran, open, said } = setup();
       open(shows("vm-1"));
