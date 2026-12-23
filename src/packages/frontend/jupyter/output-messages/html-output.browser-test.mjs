@@ -142,12 +142,19 @@ try {
       "allow-forms allow-scripts allow-presentation",
     );
   }
-  const frame = async (i) => {
+  // (a frame's first, empty document is "complete" too: wait for the output)
+  const frame = async (i, selector) => {
     const f = await (await frames.nth(i).elementHandle()).contentFrame();
-    await f.waitForFunction(() => document.readyState === "complete");
+    await f.waitForFunction(
+      (selector) =>
+        document.readyState === "complete" &&
+        document.querySelector(selector) != null,
+      selector,
+      { timeout: 15000 },
+    );
     return f;
   };
-  const styled = await frame(0);
+  const styled = await frame(0, "#inline");
   assert.equal(
     await styled.evaluate(
       () => getComputedStyle(document.getElementById("inline")).color,
@@ -158,7 +165,7 @@ try {
 
   // 3. The frame sizes to its content (beyond the 320px default), and ends
   // at its final height.
-  const table = await frame(1);
+  const table = await frame(1, "table.dataframe");
   const fits = async () => {
     const content = await table.evaluate(
       () => document.documentElement.scrollHeight,
@@ -252,7 +259,7 @@ try {
   }
 
   // 6. Isolation from the app.
-  const escape = await frame(2);
+  const escape = await frame(2, "#escape");
   await escape.waitForFunction(() =>
     document.getElementById("escape")?.textContent.startsWith("{"),
   );
@@ -284,7 +291,7 @@ try {
 
   // 7. Script content containing "<head>" or "</body>" runs intact.
   for (const i of [3, 4]) {
-    const f = await frame(i);
+    const f = await frame(i, "#x");
     await f.waitForFunction(
       () => document.getElementById("x")?.textContent === "ran",
       null,
