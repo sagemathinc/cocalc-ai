@@ -73,7 +73,9 @@ bay, so a result never replaces that of a check which looked later.
 Nothing runs the check yet. It should run every hour, and alert if a bucket isn't as
 required or couldn't be read (`problems`, `unread`). It must also alert if no check
 of this bay was completed lately. The check may have thrown, may hang, or may have been
-skipped because another one was running (`undefined`).
+skipped because another one was running (`undefined`). Look at the stored `checked_at`
+for this, not only at what the check returns: a result that is older than the stored one
+isn't stored, but it is still returned.
 
 A new volume goes to the listed bucket nearest to its VM, by a fixed order of all
 locations, so there are no ties. Where the VM is, is told by the start of its region's
