@@ -52,6 +52,7 @@ let afterProviderStop: (() => unknown) | undefined;
 let onStep: ((name: string) => void) | undefined;
 
 const WORKER_LOST = "the worker is lost";
+const PROVIDER_STOPPED = "(the provider's stop returned)";
 function mockStep(name: string) {
   steps.push(name);
   onStep?.(name);
@@ -72,6 +73,7 @@ jest.mock("./db", () => {
       "updateComputeInstance",
       "appendComputeEvent",
       "enqueueComputeWork",
+      "renewCurrentComputeWorkLease",
     ].map((name) => [
       name,
       async (...args: any[]) => {
@@ -125,7 +127,7 @@ jest.mock("./provider", () => ({
     const run = afterProviderStop;
     afterProviderStop = undefined;
     await run?.();
-    mockStep("(the provider's stop returned)");
+    mockStep(PROVIDER_STOPPED);
   },
   detachNebiusComputeVmForIntentionalStop: async (vm: any) => {
     mockStep("detach");
@@ -445,7 +447,12 @@ describe.each(["gcp", "nebius"] as const)("%s", (provider) => {
     });
     await work(undisturbed, "stop", stoppedAt);
     const total = steps.length;
-    expect(total).toBeGreaterThan(8);
+    // the stop is recorded first, before even the renewal of the work's lease
+    const recording = steps.indexOf(PROVIDER_STOPPED) + 2;
+    expect(steps.slice(recording - 1, recording + 1)).toEqual([
+      "updateComputeVmIf",
+      "renewCurrentComputeWorkLease",
+    ]);
     const lost: string[] = [];
     for (let n = 1; n <= total; n += 1) {
       jest.useRealTimers();
@@ -458,21 +465,18 @@ describe.each(["gcp", "nebius"] as const)("%s", (provider) => {
       lost.push(lostAt!);
       lostBefore = 0;
       const stillRunning = (instance as string) === "running";
-      const recorded = !!(await getComputeVmById(vm.id))!.metadata
-        .pending_stop_settlement;
       const retriedAt = stoppedAt + 10 * MINUTE;
       await work(vm, "reconcile", retriedAt);
       // (not stopped at all yet, or stopped but not recorded: then known from
       // the provider's own time, or from the observation that found it)
       const at =
-        stillRunning || (!recorded && provider === "nebius" && n < total - 3)
+        stillRunning || (n <= recording && provider === "nebius")
           ? retriedAt
           : stoppedAt;
       await expectSettled(vm, at);
       await work(vm, "reconcile", retriedAt + HOUR);
       await expectSettled(vm, at);
     }
-    expect(lost).toContain("(the provider's stop returned)");
     expect(lost).toContain("reconcileDedicatedHostPurchaseSessionForAccount");
     expect(lost).toContain("updateComputeInstance");
   }, 120_000);
@@ -620,13 +624,20 @@ it("a first owed stop is never overwritten by a repeated one", async () => {
 it.each([
   ["of an earlier run", -2 * HOUR],
   ["in the future", 5 * HOUR],
-])("a provider's stop time %s is not used", async (_label, offset) => {
-  const vm = await runningVm("gcp");
-  instance = "stopped";
-  lastStopAt = new Date(stoppedAt + offset).toISOString();
-  await work(vm, "reconcile", stoppedAt);
-  await expectSettled(vm, stoppedAt);
-});
+])(
+  "a provider's stop time %s is not used, but the first observation",
+  async (_label, offset) => {
+    const vm = await runningVm("gcp");
+    instance = "stopped";
+    lastStopAt = new Date(stoppedAt + offset).toISOString();
+    // (lost right after the observation)
+    lostBefore = 2;
+    await expect(work(vm, "reconcile", stoppedAt)).rejects.toThrow(WORKER_LOST);
+    lostBefore = 0;
+    await work(vm, "reconcile", stoppedAt + HOUR);
+    await expectSettled(vm, stoppedAt);
+  },
+);
 
 it("an observation of an earlier stop is not taken for this one", async () => {
   const vm = await runningVm("nebius", {
@@ -917,6 +928,7 @@ describe("course-funded", () => {
       await work(undisturbed.vm, "stop", stoppedAt);
       expect(await undisturbed.charge()).toBe(0.15);
       const total = steps.length;
+      const recording = steps.indexOf(PROVIDER_STOPPED) + 2;
       for (let n = 1; n <= total; n += 1) {
         jest.useRealTimers();
         steps.length = 0;
@@ -929,13 +941,10 @@ describe("course-funded", () => {
         // stop): the final charge below must still follow
         expect([0, 0.1, 0.15]).toContain(await charge());
         const stillRunning = (instance as string) === "running";
-        const recorded =
-          !!(await getComputeVmById(vm.id))!.metadata.pending_stop_settlement ||
-          (await instanceStoppedAt(vm)) != null;
         const retriedAt = stoppedAt + 12_000;
         await work(vm, "reconcile", retriedAt);
         const at =
-          stillRunning || (!recorded && provider === "nebius")
+          stillRunning || (n <= recording && provider === "nebius")
             ? retriedAt
             : stoppedAt;
         const expected = at === stoppedAt ? 0.15 : 0.17;
@@ -953,6 +962,8 @@ describe("course-funded", () => {
         }
         // no purchase of the owner's
         expect(await ledger(vm)).toEqual([]);
+        // (or the site's exposure limit is reached)
+        await resources.cleanup();
       }
     },
     120_000,
