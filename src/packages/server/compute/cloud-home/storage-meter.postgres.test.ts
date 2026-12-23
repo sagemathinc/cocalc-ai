@@ -32,7 +32,8 @@ import { cloudHomeUsdPerHour } from "@cocalc/util/consts/cloud-home-price";
 import { getCloudVolumeStorageBilling } from "./storage-billing";
 import {
   alertUnmeteredCloudVolumes,
-  METER_ALERT_SUBJECT,
+  NO_PRICE_SUBJECT,
+  NO_SIZE_SUBJECT,
   runCloudStorageMeter,
 } from "./storage-meter";
 import { measureVolumeInR2 } from "./storage-listing";
@@ -84,8 +85,12 @@ beforeEach(async () => {
 });
 
 const ADMIN = randomUUID();
-const alerts = () =>
-  testMessages.filter(({ subject }) => subject.includes(METER_ALERT_SUBJECT));
+const alerts = (about = "") =>
+  testMessages.filter(({ subject }) => subject.includes(about));
+
+const NOTHING = { no_price: 0, no_size: 0 };
+const onPostgres =
+  process.env.COCALC_TEST_USE_PGLITE === "1" ? test.skip : test;
 
 const setVolume = (id: string, set: string) =>
   query(`UPDATE compute_cloud_volumes SET ${set} WHERE id=$1`, [id]);
@@ -107,8 +112,9 @@ async function makeVolume(set?: string) {
   await query(
     `INSERT INTO compute_cloud_volumes
        (id, vm_id, owner_account_id, owning_bay_id, role, bucket, state,
-        head_generation, created_at, updated_at)
-     VALUES ($1, $2, $3, 'bay-0', 'home', 'b', 'ready', 1, NOW(), NOW())`,
+        head_generation, first_saved_at, created_at, updated_at)
+     VALUES ($1, $2, $3, 'bay-0', 'home', 'b', 'ready', 1, NOW(),
+             NOW() - interval '9 days', NOW())`,
     [id, vm, owner],
   );
   if (set) await setVolume(id, set);
@@ -310,12 +316,19 @@ describe("the meter", () => {
     }
     expect((await row(id)).stored_bytes).toBe(`${GB}`);
     expect(await records(id)).toEqual([]);
-    expect(await alertUnmeteredCloudVolumes()).toBe(1);
+    const unpriced = { no_price: 1, no_size: 0 };
+    expect(await alertUnmeteredCloudVolumes()).toEqual(unpriced);
+    expect(alerts()).toEqual(alerts(NO_PRICE_SUBJECT));
     expect(alerts()).toHaveLength(1);
     expect(alerts()[0].body).toContain("no valid price");
+    // (once a day, also with one more volume)
+    const { id: other } = await makeVolume();
+    expect((await alertUnmeteredCloudVolumes()).no_price).toBe(2);
+    expect(alerts()).toHaveLength(1);
+    await query("DELETE FROM compute_cloud_volumes WHERE id=$1", [other]);
     // a price that comes later counts only from then on
     await setPrice("0.03");
-    expect(await alertUnmeteredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toEqual(NOTHING);
     await nextDay(id);
     await due(id);
     await run(GB);
@@ -330,7 +343,7 @@ describe("the meter", () => {
     expect((await records(id)).map(({ price }) => price)).toEqual([0.03]);
     // without volumes there is nothing to say
     await query("DELETE FROM compute_cloud_volumes");
-    expect(await alertUnmeteredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toEqual(NOTHING);
   });
 
   test("only of volumes that were saved, are kept, and belong to this bay", async () => {
@@ -411,7 +424,7 @@ describe("the meter", () => {
     expect(await run(slow, { budget_ms: 0 })).toEqual([]);
   });
 
-  test("two workers share the volumes; of one that both measured, the first counts", async () => {
+  test("two workers share the volumes", async () => {
     for (let i = 0; i < 6; i++) await makeVolume();
     const slow = async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -420,16 +433,74 @@ describe("the meter", () => {
     const both = (await Promise.all([run(slow), run(slow)])).flat();
     expect(new Set(both.map((r) => r.id)).size).toBe(6);
     expect(both).toHaveLength(6);
+  });
 
-    // one that was taken for dead
+  test.each([
+    ["measures it after all", false, false],
+    ["measures it after all, a day later", false, true],
+    ["fails", true, false],
+  ])(
+    "a worker that was taken for dead, and then %s: changes nothing",
+    async (_, fails, tomorrow) => {
+      const { id } = await makeVolume("pushed_bytes_since_measured=100");
+      let before: unknown;
+      const late = await run(async () => {
+        await due(id);
+        expect(await run(2 * GB)).toEqual([{ id, bytes: 2 * GB }]);
+        // (a save confirmed since)
+        await setVolume(
+          id,
+          "pushed_bytes_since_measured=pushed_bytes_since_measured + 7",
+        );
+        if (tomorrow) {
+          await nextDay(id);
+          await setVolume(id, "measure_next_at=NOW() + interval '1 hour'");
+        }
+        before = [await row(id), await records(id)];
+        if (fails) throw new Error("late");
+        return 3 * GB;
+      });
+      expect(late).toEqual([
+        {
+          id,
+          error: expect.stringContaining(fails ? "late" : "another worker"),
+        },
+      ]);
+      expect([await row(id), await records(id)]).toEqual(before);
+      expect(await row(id)).toMatchObject({
+        stored_bytes: `${2 * GB}`,
+        pushed_bytes_since_measured: "7",
+        measure_error: null,
+      });
+      expect(await records(id)).toMatchObject([{ measured: 2 * GB }]);
+    },
+  );
+
+  test("a claim that came too late is given back, and nothing is measured", async () => {
     const { id } = await makeVolume();
-    const late = await run(async () => {
-      await due(id);
-      await run(2 * GB);
-      return 3 * GB;
+    const pool = getPool();
+    const actual = pool.query.bind(pool) as (...args: any[]) => Promise<any>;
+    const spy = jest
+      .spyOn(pool, "query")
+      .mockImplementation(async (...args: any[]) => {
+        const result = await actual(...args);
+        if (/AS claim/.test(args[0])) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        return result;
+      });
+    const measure = jest.fn(async () => GB);
+    try {
+      expect(await run(measure, { budget_ms: 50 })).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(measure).not.toHaveBeenCalled();
+    expect(await row(id)).toMatchObject({
+      stored_bytes: null,
+      measure_error: null,
     });
-    expect(late).toEqual([{ id, bytes: 3 * GB }]);
-    expect(await records(id)).toMatchObject([{ measured: 2 * GB }]);
+    expect(await run(GB)).toEqual([{ id, bytes: GB }]);
   });
 
   test("what a save adds while it is measured still counts as not measured", async () => {
@@ -444,40 +515,146 @@ describe("the meter", () => {
     expect((await row(id)).pushed_bytes_since_measured).toBe("7");
   });
 
+  const later = (id: string, hours: number) =>
+    setVolume(
+      id,
+      `first_saved_at=first_saved_at - interval '${hours} hours',
+       stored_bytes_at=stored_bytes_at - interval '${hours} hours'`,
+    );
+  const unmeasured = async () => (await alertUnmeteredCloudVolumes()).no_size;
+
   test("a volume without a recent size alerts, until it has one", async () => {
     const { id } = await makeVolume();
-    // never tried: it may just have had its first save
-    await setVolume(id, "created_at=NOW() - interval '9 days'");
-    expect(await alertUnmeteredCloudVolumes()).toBe(0);
-    const fails = async () => Promise.reject(new Error("no"));
-    await run(fails);
+    await run(GB);
+    await later(id, 35);
+    expect(await unmeasured()).toBe(0);
+    await later(id, 2);
     // nobody to tell: that isn't taken for done
     await query("UPDATE accounts SET groups=NULL WHERE account_id=$1", [ADMIN]);
-    await expect(alertUnmeteredCloudVolumes()).rejects.toThrow();
+    await expect(unmeasured()).rejects.toThrow();
     await query("UPDATE accounts SET groups='{admin}' WHERE account_id=$1", [
       ADMIN,
     ]);
-    expect(await alertUnmeteredCloudVolumes()).toBe(1);
-    expect(alerts()).toHaveLength(1);
-    expect(alerts()[0].body).toContain(id);
-    // (once a day)
-    await alertUnmeteredCloudVolumes();
+    expect(await unmeasured()).toBe(1);
+    expect(alerts()).toEqual(alerts(NO_SIZE_SUBJECT));
     expect(alerts()).toHaveLength(1);
     await due(id);
     await run(GB);
-    expect(await alertUnmeteredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toEqual(NOTHING);
     // (so that the next time counts as a new one)
     expect(await query("SELECT active FROM admin_alert_state")).toEqual([
       { active: false },
     ]);
-    // also if nothing runs the meter
-    await setVolume(id, "stored_bytes_at=NOW() - interval '35 hours'");
-    expect(await alertUnmeteredCloudVolumes()).toBe(0);
-    await setVolume(id, "stored_bytes_at=NOW() - interval '37 hours'");
-    expect(await alertUnmeteredCloudVolumes()).toBe(1);
+    await later(id, 37);
+    expect(await unmeasured()).toBe(1);
     await setVolume(id, DELETING);
-    expect(await alertUnmeteredCloudVolumes()).toBe(0);
+    expect(await unmeasured()).toBe(0);
   });
+
+  test.each([
+    ["was never tried: the meter doesn't run", false],
+    ["fails each time", true],
+  ])(
+    "one without any size that %s: alerts 36 hours after its first save, not after it was created",
+    async (_, tried) => {
+      const { id } = await makeVolume();
+      for (const [hours, expected] of [
+        [0, 0],
+        [35, 0],
+        [2, 1],
+        [24, 1],
+      ]) {
+        await later(id, hours);
+        if (tried) {
+          await due(id);
+          await run(async () => Promise.reject(new Error("no")));
+        }
+        expect(await unmeasured()).toBe(expected);
+      }
+      expect((await row(id)).measure_error).toBe(tried ? "no" : null);
+      await due(id);
+      await run(GB);
+      expect(await unmeasured()).toBe(0);
+    },
+  );
+
+  test("volumes that become overdue one after the other: one message a day, whose query lists them", async () => {
+    const volumes = [await makeVolume(), await makeVolume()];
+    const [a, b] = volumes.map(({ id }) => id);
+    expect(await unmeasured()).toBe(0);
+    await later(a, 37);
+    expect(await unmeasured()).toBe(1);
+    await later(b, 37);
+    expect(await unmeasured()).toBe(2);
+    expect(alerts()).toHaveLength(1);
+    const [, sql] = /^    (SELECT[^;]*);$/m.exec(alerts()[0].body)!;
+    const listed = async () =>
+      (await query(sql)).map(({ id }) => id as string).sort();
+    expect(await listed()).toEqual([a, b].sort());
+    // one of them has a size again: still the same alert
+    await due(a);
+    await run(GB);
+    await setVolume(b, "stored_bytes_at=NOW() - interval '37 hours'");
+    expect(await unmeasured()).toBe(1);
+    expect(await listed()).toEqual([b]);
+    expect(alerts()).toHaveLength(1);
+    // a day later it is repeated
+    await query("UPDATE messages SET sent=sent - interval '25 hours'");
+    expect(await unmeasured()).toBe(1);
+    expect(alerts()).toHaveLength(2);
+  });
+
+  test("no price and no size are two alerts", async () => {
+    const { id } = await makeVolume();
+    await setPrice();
+    await alertUnmeteredCloudVolumes();
+    await later(id, 37);
+    for (let i = 0; i < 2; i++)
+      expect(await alertUnmeteredCloudVolumes()).toEqual({
+        no_price: 1,
+        no_size: 1,
+      });
+    expect(alerts(NO_PRICE_SUBJECT)).toHaveLength(1);
+    expect(alerts(NO_SIZE_SUBJECT)).toHaveLength(1);
+  });
+
+  // (needs two connections at once)
+  onPostgres(
+    "a record that waited for the volume's row until after midnight: its day hasn't begun",
+    async () => {
+      const { id } = await makeVolume();
+      const holder = await getPool().connect();
+      let released = 0;
+      try {
+        await holder.query("BEGIN");
+        const metering = run(async () => {
+          await holder.query(
+            "SELECT 1 FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE",
+            [id],
+          );
+          return GB;
+        });
+        for (let waits = false; !waits; ) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          const { rows } = await holder.query(
+            `SELECT 1 FROM pg_locks WHERE NOT granted
+                AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+          );
+          waits = rows.length > 0;
+        }
+        released = Number(
+          (await holder.query("SELECT clock_timestamp() AS now")).rows[0].now,
+        );
+        await holder.query("COMMIT");
+        await metering;
+      } finally {
+        holder.release();
+      }
+      expect(Number((await row(id)).stored_bytes_at)).toBeGreaterThanOrEqual(
+        released,
+      );
+    },
+  );
 });
 
 describe("what is billed", () => {

@@ -13,8 +13,8 @@
 // - A day without a record isn't billed. No size is ever assumed: a volume that
 //   couldn't be measured keeps its last size, with the time of it, is tried again
 //   after an hour, and alerts.
-// - Several workers may run at once. The first one that measured a volume writes the
-//   record.
+// - Several workers may run at once. Each claims a volume, and writes only while the
+//   claim is its own: one that was taken for dead changes nothing any more.
 // - The bay that owns the VM owns the volume and its meter.
 
 import getLogger from "@cocalc/backend/logger";
@@ -35,19 +35,23 @@ const logger = getLogger("server:compute:cloud-home:storage-meter");
 const MEASURE_MS = 5 * 60_000;
 /** Another worker, or the next try, may measure it only after this. */
 const CLAIM_MS = 60 * 60_000;
-/** After 12 hours of failures: a volume is measured at the same time each day. */
-const ALERT_AFTER_MS = 36 * 60 * 60_000;
-export const METER_ALERT_SUBJECT = "Cloud /home storage isn't metered";
+export const NO_PRICE_SUBJECT = "Cloud /home storage has no price";
+export const NO_SIZE_SUBJECT = "Cloud /home storage isn't measured";
 /** So close to midnight, the day that begins counts as begun. */
 const MIDNIGHT_MARGIN_MS = 60_000;
 
 interface Claim extends MeasuredVolume {
+  /** measure_next_at as this worker set it, to the microsecond: nobody else has
+   * claimed or measured the volume since, as long as it is that */
+  claim: string;
   pushed_bytes: string;
 }
 
 /** It has been saved, and isn't being deleted. */
 const MEASURED = `state NOT IN ('new', 'deleting') AND head_generation IS NOT NULL
   AND owning_bay_id=$1`;
+/** After 12 hours of failures: a volume is measured at the same time each day. */
+const NO_SIZE = `COALESCE(stored_bytes_at, first_saved_at) < NOW() - interval '36 hours'`;
 
 async function claimNext(): Promise<Claim | undefined> {
   const { rows } = await getPool().query(
@@ -58,12 +62,14 @@ async function claimNext(): Promise<Claim | undefined> {
                    AND (measure_next_at IS NULL OR measure_next_at <= NOW())
                  ORDER BY measure_next_at NULLS FIRST, id
                  LIMIT 1 FOR UPDATE SKIP LOCKED)
-      RETURNING id, vm_id, role, bucket,
+      RETURNING id, vm_id, role, bucket, measure_next_at::text AS claim,
                 COALESCE(pushed_bytes_since_measured, 0) AS pushed_bytes`,
     [getConfiguredBayId(), CLAIM_MS],
   );
   return rows[0];
 }
+
+const OWN = "id=$1 AND measure_next_at::text=$2";
 
 async function record(volume: Claim, bytes: number): Promise<void> {
   const usd_per_gb_month = await getCloudHomeUsdPerGbMonth();
@@ -71,13 +77,18 @@ async function record(volume: Claim, bytes: number): Promise<void> {
   try {
     await client.query("BEGIN");
     const { rows } = await client.query(
-      `SELECT owner_account_id, clock_timestamp() AS now
-         FROM compute_cloud_volumes
-        WHERE id=$1 AND state <> 'deleting' FOR UPDATE`,
-      [volume.id],
+      `SELECT owner_account_id FROM compute_cloud_volumes
+        WHERE ${OWN} AND state <> 'deleting' FOR UPDATE`,
+      [volume.id, volume.claim],
     );
-    if (!rows[0]) throw new Error("the volume was deleted meanwhile");
-    const { owner_account_id, now } = rows[0];
+    if (!rows[0]) {
+      throw new Error("the volume was deleted, or measured by another worker");
+    }
+    const { owner_account_id } = rows[0];
+    // (asked with the lock held: waiting for it can take until after midnight)
+    const { now } = (
+      await client.query<{ now: Date }>("SELECT clock_timestamp() AS now")
+    ).rows[0];
     const day = dayOf(Number(now) + MIDNIGHT_MARGIN_MS) + 1;
     const { rows: records } = await client.query(
       `SELECT day - DATE '1970-01-01' AS day, billed_bytes
@@ -176,7 +187,15 @@ export async function runCloudStorageMeter({
   while (Date.now() < stopAt) {
     const volume = await claimNext();
     if (!volume) break;
-    const { id } = volume;
+    const { id, claim } = volume;
+    if (Date.now() >= stopAt) {
+      // (claiming it took so long: for the next pass)
+      await getPool().query(
+        `UPDATE compute_cloud_volumes SET measure_next_at=NOW() WHERE ${OWN}`,
+        [id, claim],
+      );
+      break;
+    }
     try {
       const bytes = await measureInTime(measure, volume, measure_ms);
       await record(volume, bytes);
@@ -187,8 +206,8 @@ export async function runCloudStorageMeter({
       ).slice(0, 500);
       logger.warn("cloud /home: a volume could not be measured", { id, error });
       await getPool().query(
-        "UPDATE compute_cloud_volumes SET measure_error=$2 WHERE id=$1",
-        [id, error],
+        `UPDATE compute_cloud_volumes SET measure_error=$3 WHERE ${OWN}`,
+        [id, claim, error],
       );
       done.push({ id, error });
     }
@@ -196,38 +215,53 @@ export async function runCloudStorageMeter({
   return done;
 }
 
-/** Alerts while this bay has saved volumes and there is no price, or while one of them
- * has no recent size. A task of its own, so that a meter that hangs or doesn't run is
- * noticed too. Throws if nobody can be told. Returns how many volumes it is about. */
-export async function alertUnmeteredCloudVolumes(): Promise<number> {
-  const price = await getCloudHomeUsdPerGbMonth();
-  const { rows } = await getPool().query<{ id: string }>(
-    // (one that was never measured counts once it was tried)
-    `SELECT id FROM compute_cloud_volumes
-      WHERE ${MEASURED} AND ($3 OR (measure_next_at IS NOT NULL
-        AND COALESCE(stored_bytes_at, created_at)
-            < NOW() - $2 * interval '1 millisecond'))
-      ORDER BY id`,
-    [getConfiguredBayId(), ALERT_AFTER_MS, !price],
+/** Alerts while this bay has saved volumes and there is no price, and while one of them
+ * has no recent size: two alerts, each at most once a day while it lasts. A task of its
+ * own, so that a meter that hangs or doesn't run is noticed too. Throws if nobody can be
+ * told. Returns how many volumes each is about. */
+export async function alertUnmeteredCloudVolumes(): Promise<{
+  no_price: number;
+  no_size: number;
+}> {
+  const bay = getConfiguredBayId();
+  const { rows } = await getPool().query<{ saved: number; no_size: number }>(
+    `SELECT COUNT(*)::int AS saved, (COUNT(*) FILTER (WHERE ${NO_SIZE}))::int AS no_size
+       FROM compute_cloud_volumes WHERE ${MEASURED}`,
+    [bay],
   );
-  if (!rows.length) {
-    await conditionCleared(METER_ALERT_SUBJECT);
-    return 0;
-  }
+  const no_size = rows[0].no_size;
+  const no_price = (await getCloudHomeUsdPerGbMonth()) ? 0 : rows[0].saved;
+  // (the texts name no volumes and no numbers: conditionAlert repeats a text that has
+  // changed at once, and the volumes become overdue one after the other)
+  await alertWhile(
+    no_price > 0,
+    NO_PRICE_SUBJECT,
+    "There are saved cloud /home volumes, but the site setting managed_vm_home_usd_per_gb_month has no valid price.",
+  );
+  await alertWhile(
+    no_size > 0,
+    NO_SIZE_SUBJECT,
+    `There are cloud /home volumes without a recent size. On the database of bay ${bay}, with why:
+
+    SELECT id, stored_bytes_at, measure_error FROM compute_cloud_volumes
+     WHERE ${MEASURED.replace("$1", `'${bay}'`)}
+       AND ${NO_SIZE};`,
+  );
+  return { no_price, no_size };
+}
+
+async function alertWhile(
+  active: boolean,
+  subject: string,
+  body: string,
+): Promise<void> {
+  if (!active) return await conditionCleared(subject);
   await conditionAlert({
-    subject: METER_ALERT_SUBJECT,
-    body: [
-      price
-        ? `${rows.length} cloud /home volume(s) have no recent size.`
-        : `There are ${rows.length} cloud /home volume(s), but the site setting managed_vm_home_usd_per_gb_month has no valid price.`,
-      "A day that isn't recorded on the day before isn't billed, and never will be.",
-      "",
-      ...rows.slice(0, 20).map(({ id }) => `- ${id}`),
-      "",
-      "See measure_error and stored_bytes_at in compute_cloud_volumes.",
-    ].join("\n"),
+    subject,
+    body: `${body}
+
+A day that isn't recorded on the day before isn't billed, and never will be.`,
     reminderMinutes: 24 * 60,
     required: true,
   });
-  return rows.length;
 }

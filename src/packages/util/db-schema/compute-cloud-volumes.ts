@@ -127,6 +127,10 @@ Table({
       pg_type: "BIGINT",
       desc: "HEAD generation of the last confirmed push; only ever increases.",
     },
+    first_saved_at: {
+      type: "timestamp",
+      desc: "When its first save was confirmed (or restored, if nothing had confirmed it). Never changed: until the volume has a size, how overdue that is counts from here.",
+    },
     restored_instance: {
       type: "string",
       desc: "The VM instance whose restore of this volume completed; pushes are allowed only from it.",
@@ -218,7 +222,7 @@ Table({
     },
     measure_next_at: {
       type: "timestamp",
-      desc: "When the storage meter may measure it next; an hour after the last try, if that failed. Null: at once.",
+      desc: "When the storage meter may measure it next; an hour after the last try, if that failed. Null: at once. While it is measured, its exact value is the claim of the worker that does it.",
     },
     measure_error: {
       type: "string",
