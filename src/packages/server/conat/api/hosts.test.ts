@@ -5177,7 +5177,11 @@ describe("hosts browser fresh auth gating", () => {
         }),
       ).resolves.toMatchObject({ op_id: "op-123" });
       expect(updateLroMock).toHaveBeenCalledWith(
-        expect.objectContaining({ op_id: "op-start", status: "canceled" }),
+        expect.objectContaining({
+          op_id: "op-start",
+          status: "canceled",
+          if_status: ["queued", "running"],
+        }),
       );
       expect(publish).toHaveBeenCalledTimes(2);
     });

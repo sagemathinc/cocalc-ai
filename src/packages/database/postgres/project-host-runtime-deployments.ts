@@ -230,6 +230,22 @@ export async function listProjectHostRuntimeDeployments({
   return await selectScopeRows(pool(), { scope_type, host_id });
 }
 
+// One writer at a time per scope, until the transaction ends. Writers touch
+// several rows, in orders that differ (also for rows that don't exist yet), so
+// without this two of them can deadlock. Whoever needs both locks the global
+// scope first, then the hosts, in one call.
+async function lockScopes(
+  client: PoolClient,
+  scope_type: HostRuntimeDeploymentScopeType,
+  scope_ids: string[],
+): Promise<void> {
+  for (const scope_id of [...new Set(scope_ids)].sort()) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+      `project-host-runtime-deployments:${scope_type}:${scope_id}`,
+    ]);
+  }
+}
+
 async function upsertScopeDeployments({
   client,
   scope_type,
@@ -247,6 +263,7 @@ async function upsertScopeDeployments({
 }): Promise<HostRuntimeDeploymentUpsert[]> {
   const scope_id = scopeIdOf({ scope_type, host_id });
   const normalized = normalizeDeployments(deployments);
+  await lockScopes(client, scope_type, [scope_id]);
   if (replace) {
     await client.query(
       `
@@ -366,6 +383,7 @@ export async function promoteProjectHostRuntimeDeployments({
     });
     const targetKeys = normalized.map(targetKey);
     if (host_ids.length && targetKeys.length) {
+      await lockScopes(client, "host", host_ids);
       await client.query(
         `
           DELETE FROM project_host_runtime_deployments
@@ -394,13 +412,24 @@ export async function clearProjectHostRuntimeDeployments({
 }): Promise<void> {
   await ensureProjectHostRuntimeDeploymentsSchema();
   const scope_id = scopeIdOf({ scope_type, host_id });
-  await pool().query(
-    `
-      DELETE FROM project_host_runtime_deployments
-      WHERE scope_type=$1 AND scope_id=$2
-    `,
-    [scope_type, scope_id],
-  );
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    await lockScopes(client, scope_type, [scope_id]);
+    await client.query(
+      `
+        DELETE FROM project_host_runtime_deployments
+        WHERE scope_type=$1 AND scope_id=$2
+      `,
+      [scope_type, scope_id],
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function loadEffectiveProjectHostRuntimeDeployments({
