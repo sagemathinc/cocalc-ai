@@ -1500,7 +1500,7 @@ export async function createVolume(
       throw new Error("Course volumes require an account funding lane");
     if (opts.accept_course_retention !== true)
       throw new Error(
-        "Course volumes require acceptance of their independent funded retention and deletion policy",
+        "Course volumes require acceptance of their independent course-funded storage policy",
       );
   }
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);

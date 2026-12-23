@@ -745,11 +745,11 @@ export function VmCreateModal({
                             No automatic charge to your personal account.
                           </Text>
                           <Text>
-                            Course funding reserves up to 72 hours of stopped
-                            boot storage. An earlier deletion deadline still
-                            applies. Deletion permanently removes software and
-                            data on this VM, not notebooks saved in your CoCalc
-                            project. VM files are not backed up automatically.
+                            When course funding ends, this VM stops. It is not
+                            deleted, unless you set a deletion deadline.
+                            Deletion permanently removes software and data on
+                            this VM, not notebooks saved in your CoCalc project.
+                            VM files are not backed up automatically.
                           </Text>
                         </>
                       )}
@@ -1538,7 +1538,7 @@ export function VmCreateModal({
                   >
                     <Checkbox>
                       I accept this home volume's independent course-funded
-                      retention and deletion policy.
+                      storage policy.
                     </Checkbox>
                   </Form.Item>
                 </>
@@ -2011,8 +2011,8 @@ export function VolumeCreateModal({
               ]}
             >
               <Checkbox>
-                I accept this home volume's independent course-funded retention
-                and deletion policy.
+                I accept this home volume's independent course-funded storage
+                policy.
               </Checkbox>
             </Form.Item>
           </>

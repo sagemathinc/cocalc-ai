@@ -11,6 +11,7 @@ import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import type { ComputeVolumeRow } from "../types";
 import { getComputeVolumeById } from "../volume-db";
 import {
+  fundingEndDeletes,
   normalizeVmFundingSource,
   payerApi,
   requireSponsoredVmAdmission,
@@ -132,9 +133,16 @@ export function publicVolumeFundingStatus(
       ? volumeFundingDeadline(volume, "authorized_until")
       : undefined,
     stop_at: all.length ? volumeFundingDeadline(volume, "stop_at") : undefined,
-    storage_delete_at: all.length
-      ? volumeFundingDeadline(volume, "storage_delete_at")
-      : undefined,
+    ...(all.length
+      ? {
+          [fundingEndDeletes(all[0])
+            ? ("storage_delete_at" as const)
+            : ("storage_funded_until" as const)]: volumeFundingDeadline(
+            volume,
+            "storage_delete_at",
+          ),
+        }
+      : {}),
     as_of: (volume.billing_updated_at ?? volume.created_at).toISOString(),
   };
 }
@@ -438,8 +446,9 @@ export async function endCourseVolumeService(
     ],
   );
   if (
+    fundingEndDeletes(courseVolumeBinding(volume)) &&
     new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
-    Date.now()
+      Date.now()
   )
     await getPool().query(
       `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()

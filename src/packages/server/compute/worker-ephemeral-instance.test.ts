@@ -469,9 +469,15 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       observed = { status: "missing" };
       const asked = new Date();
       await work("reconcile");
-      expect(calls).toEqual(["config stopped", "release address"]);
+      expect(calls).toEqual([
+        "config stopped",
+        "release address",
+        "billing stopped",
+      ]);
       expect(Date.now()).toBeGreaterThan(asked.valueOf() + 30_000);
       expect(vmRow).toMatchObject({ state: "stopped", stopped_at: asked });
+      // (it has no boot storage: nothing is charged from then on)
+      expect(charges).toEqual([expect.objectContaining({ ended_at: asked })]);
     });
 
     it("a delete ends the running charge when the provider stopped, and removes the projects' entries", async () => {
@@ -565,7 +571,11 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
     loseWorkerAfterConfigWrite = false;
     calls.length = 0;
     await work("reconcile");
-    expect(calls).toEqual(["config stopped", "release address"]);
+    expect(calls).toEqual([
+      "config stopped",
+      "release address",
+      "billing stopped",
+    ]);
     expect(mockGrants[0].metadata.ssh_config).toBe("stopped");
   });
 
@@ -575,6 +585,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       state: "stopped",
       public_ip: null,
       public_address_id: null,
+      billing_state: "stopped",
     });
     observed = { status: "missing" };
     await work("reconcile");
@@ -609,7 +620,11 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
     vmRow = stoppable();
     observed = { status: "missing" };
     await work("reconcile");
-    expect(calls).toEqual(["config stopped", "release address"]);
+    expect(calls).toEqual([
+      "config stopped",
+      "release address",
+      "billing stopped",
+    ]);
   });
 
   it("is repaired if the worker was lost after the VM became ready", async () => {
@@ -617,6 +632,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
     vmRow = stoppable({
       state: "ready",
       desired_state: "running",
+      billing_state: "running",
       dns_state: "ready",
       metadata: {
         project_ssh_provider_key_fingerprint:
