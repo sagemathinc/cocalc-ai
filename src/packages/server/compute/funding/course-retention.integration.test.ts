@@ -493,6 +493,16 @@ it("needs a full day after the last notice, and the date", async () => {
   await sweep();
   await kept(f);
   await move("0");
+  // nor while it is held
+  const state = (to: string) =>
+    query(
+      "UPDATE compute_course_retentions SET state=$2 WHERE resource_id=$1",
+      [f.id, to],
+    );
+  await state("held");
+  await sweep();
+  await kept(f);
+  await state("active");
   await sweep();
   await deleted(f);
 });
