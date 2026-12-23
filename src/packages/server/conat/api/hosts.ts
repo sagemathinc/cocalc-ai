@@ -7152,7 +7152,7 @@ async function createHostLroUnlocked({
     dedupe_key,
     status: "queued",
   });
-  // Not awaited: the operation is stored. Readers order messages by send time.
+  // Not awaited: the operation is stored.
   void publishStoredLroSummary(op);
   publishLroEvent({
     scope_type: op.scope_type,
@@ -9579,7 +9579,7 @@ export async function rolloutHostRuntimeFleet({
     })}`,
     status: "queued",
   });
-  // Not awaited: the operation is stored. Readers order messages by send time.
+  // Not awaited: the operation is stored.
   void publishStoredLroSummary(op);
   void publishLroEvent({
     scope_type: op.scope_type,
