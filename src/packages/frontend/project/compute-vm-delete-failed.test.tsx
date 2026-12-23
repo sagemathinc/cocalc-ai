@@ -18,6 +18,7 @@ const vm = (name: string, patch: Partial<ComputeVm> = {}) =>
     state: "failed",
     error: `The provider did not delete this VM. The provider's error: ${name} is locked`,
     delete_failed: true,
+    delete_needs_support: true,
     ...patch,
   }) as ComputeVm;
 
@@ -51,6 +52,19 @@ test("each VM that was not deleted has an alert with its error, and a button to 
     subject: "VM two is not deleted yet",
     body: expect.stringMatching(/id-of-two.*two is locked/),
   });
+});
+
+test("no request to support yet: only what is so", () => {
+  render(
+    <VmDeleteFailed
+      accountMode
+      vms={[vm("one", { delete_needs_support: undefined })]}
+    />,
+  );
+  expect(
+    within(screen.getByRole("alert")).getByText(/one is locked/),
+  ).toBeVisible();
+  expect(screen.queryByRole("button")).toBeNull();
 });
 
 test("in a project, only the VM's owner is told", () => {

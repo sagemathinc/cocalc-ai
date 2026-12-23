@@ -106,10 +106,6 @@ export const INCOMPLETE_STOP_RETRY_LIMIT = 3;
 export const INCOMPLETE_STOP_ERROR =
   "the cloud provider has not confirmed that this VM stopped, so it may still be charged as running; stop it again, or delete it";
 
-/** What the owner sees while an automatic delete waits for the VM's stop. */
-export const DELETE_WAITS_FOR_STOP =
-  "this VM is to be deleted automatically, but the cloud provider has not confirmed that it stopped; it may still be charged. If you delete it yourself, that is not waited for much longer, and what it has not written to its home volume yet can be lost. If this lasts, please make a support request";
-
 export function incompleteStopAttempts(vm: {
   metadata?: { provider_observation?: { incomplete_stop_attempts?: unknown } };
 }): number {

@@ -8,8 +8,8 @@ import type { ComputeVm } from "@cocalc/conat/hub/api/compute";
 import openSupportTab from "@cocalc/frontend/support/open";
 
 /** For each VM whose delete the provider refuses or doesn't confirm: that it still
- * exists, what its owner is charged (`error` has both), and a way to support. Only
- * for its owner. */
+ * exists, what its owner is charged (`error` has both), and, once that lasts, a way to
+ * support. Only for its owner. */
 export default function VmDeleteFailed({
   vms,
   accountId,
@@ -36,23 +36,25 @@ export default function VmDeleteFailed({
             description={
               <>
                 <div style={{ overflowWrap: "anywhere" }}>{vm.error}</div>
-                <Button
-                  size="small"
-                  style={{ marginTop: 8 }}
-                  aria-label={`Make a support request about ${vm.name}`}
-                  onClick={() =>
-                    openSupportTab({
-                      type: "problem",
-                      subject: `VM ${vm.name} is not deleted yet`,
-                      body: `VM ${vm.name} (${vm.id}): ${vm.error}`.slice(
-                        0,
-                        1000,
-                      ),
-                    })
-                  }
-                >
-                  Make a support request
-                </Button>
+                {vm.delete_needs_support && (
+                  <Button
+                    size="small"
+                    style={{ marginTop: 8 }}
+                    aria-label={`Make a support request about ${vm.name}`}
+                    onClick={() =>
+                      openSupportTab({
+                        type: "problem",
+                        subject: `VM ${vm.name} is not deleted yet`,
+                        body: `VM ${vm.name} (${vm.id}): ${vm.error}`.slice(
+                          0,
+                          1000,
+                        ),
+                      })
+                    }
+                  >
+                    Make a support request
+                  </Button>
+                )}
               </>
             }
             style={{ marginBottom: 12 }}

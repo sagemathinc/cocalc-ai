@@ -21,7 +21,6 @@ import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import {
   DELETE_REQUESTED,
-  deleteWaitsForStop,
   owedStop,
   unconfirmedStop,
 } from "@cocalc/server/compute/contract";
@@ -160,7 +159,6 @@ import {
 } from "@cocalc/server/project-host/spend";
 import {
   assertStoppedVmChangeSupported,
-  DELETE_WAITS_FOR_STOP,
   INCOMPLETE_STOP_ERROR,
   pricingModelChangeSupported,
   resolveNewVmBootDiskGb,
@@ -183,7 +181,11 @@ import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
 import { publicComputeVmMetadata } from "@cocalc/server/compute/public";
-import { deleteFailedText } from "@cocalc/server/compute/delete-failed";
+import {
+  deleteFailedText,
+  deleteNeedsSupport,
+  deleteWaitsText,
+} from "@cocalc/server/compute/delete-failed";
 import {
   computeMachineSupportsSpot,
   defaultComputeZone,
@@ -506,6 +508,7 @@ async function publicVmWithTiming(
     ? providerObservation.state
     : undefined;
   const deleteFailed = deleteFailedText(vm);
+  const deleteWaits = deleteWaitsText(vm);
   return {
     ...result,
     ...(vm.desired_state === "stopped" && unconfirmedStop(vm)?.overdue
@@ -518,12 +521,8 @@ async function publicVmWithTiming(
         }
       : {}),
     ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
-    ...(deleteWaitsForStop(vm)
-      ? {
-          delete_waits_for_stop: true,
-          error: `${DELETE_WAITS_FOR_STOP}${vm.error ? `. Last error: ${vm.error}` : ""}`,
-        }
-      : {}),
+    ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
+    ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
     funding_status: publicVmFundingStatus(vm),
     operating_system: vm.operating_system ?? "linux",
     operating_system_version: vm.operating_system_version ?? "ubuntu-24.04",

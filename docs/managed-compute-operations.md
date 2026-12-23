@@ -140,9 +140,10 @@ that (its address, DNS name, volume) still fails.
 
 If the provider refuses the delete, the worker keeps trying, and the charge goes on.
 There is no alert for admins yet. The VM's owner reads that on the VM page, with what
-is charged, and is asked to make a support request. For such a request, look why the
+is charged, and after about 15 minutes is asked to make a support request. For such a request, look why the
 provider refuses, delete the instance there, and refund what was charged since the
-delete was first refused. These VMs, with that time and the last error, are:
+delete was first refused. The notice doesn't have the provider's error. These VMs, with
+that time and the last error, are:
 
 ```sql
 SELECT id, name, owner_account_id, provider, region, billing_state,

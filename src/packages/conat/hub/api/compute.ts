@@ -140,6 +140,8 @@ export interface ComputeVm {
   /** to be deleted, but at the last try the provider refused, or didn't confirm it:
    * `error` says so, and what its owner is charged */
   delete_failed?: boolean;
+  /** ... for so long that its owner is asked to make a support request */
+  delete_needs_support?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;
