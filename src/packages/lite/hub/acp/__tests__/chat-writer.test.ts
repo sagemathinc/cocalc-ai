@@ -509,6 +509,179 @@ describe("ChatStreamWriter", () => {
     (writer as any).dispose?.(true);
   });
 
+  describe("activity log saves", () => {
+    const command = (n: number, size = 10): AcpStreamMessage =>
+      ({
+        type: "event",
+        event: {
+          type: "terminal",
+          terminalId: "t",
+          phase: "data",
+          chunk: `${n}:${"x".repeat(size)}`,
+        },
+        seq: n,
+      }) as any;
+    const chunks = (events: any[] | undefined) =>
+      (events ?? [])
+        .filter((x) => x.type === "event" && x.event.type === "terminal")
+        .map((x) => Number(x.event.chunk.split(":")[0]));
+    const upTo = (n: number) => Array.from({ length: n }, (_, i) => i);
+    let now: number;
+    beforeEach(() => {
+      now = 1_800_000_000_000;
+      jest.spyOn(Date, "now").mockImplementation(() => now);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    function setup(set?: (key: string, events: any[]) => Promise<void>) {
+      const { syncdb, setCurrent } = makeFakeSyncDB();
+      const saved: any[][] = [];
+      const logSet = jest.fn(async (key: string, events: any[]) => {
+        await set?.(key, events);
+        saved.push(events);
+      });
+      const writer: any = new ChatStreamWriter({
+        metadata: baseMetadata,
+        client: makeFakeClient(),
+        approverAccountId: "u",
+        syncdbOverride: syncdb as any,
+        logStoreFactory: () => ({ set: logSet }) as any,
+      });
+      return { writer, saved, logSet, syncdb, setCurrent };
+    }
+
+    // The first event is saved at once; the others arrive too soon after it.
+    async function partlySavedTurn(n: number) {
+      const x = setup();
+      for (let i = 0; i < n; i++) {
+        await x.writer.handle(command(i));
+        await delay(0);
+      }
+      await waitForCondition(() => x.saved.length > 0);
+      expect(x.saved).toHaveLength(1);
+      expect(chunks(x.saved[0]).length).toBeLessThan(n);
+      return x;
+    }
+
+    it.each([
+      ["ends", { type: "summary", finalResponse: "done" }],
+      ["fails", { type: "error", error: "it broke" }],
+    ])("keeps every event when the turn %s", async (_, last) => {
+      const { writer, saved } = await partlySavedTurn(20);
+      await writer.handle({ ...last, seq: 20 } as any);
+      expect(chunks(saved.at(-1))).toEqual(upTo(20));
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      expect(chunks(saved.at(-1))).toEqual(upTo(20));
+    });
+
+    it("keeps every event when the turn is stopped", async () => {
+      const { writer, saved } = await partlySavedTurn(20);
+      writer.notifyInterrupted("Conversation interrupted.");
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      expect(chunks(saved.at(-1))).toEqual(upTo(20));
+    });
+
+    it("keeps every event when the worker dies between two saves", async () => {
+      const queued: AcpStreamMessage[] = [];
+      (queue.enqueueAcpPayload as any).mockImplementation(
+        (_context: any, payload: AcpStreamMessage) => queued.push(payload),
+      );
+      await partlySavedTurn(20);
+      // The worker is gone; another one repairs the turn from the queue.
+      const { syncdb, setCurrent } = makeFakeSyncDB();
+      setCurrent({
+        event: "chat",
+        date: "2026-03-19T20:00:00.000Z",
+        sender_id: "codex-agent",
+        message_id: "msg-0",
+        thread_id: "thread-0",
+        generating: true,
+        history: [],
+      });
+      (chatServer.acquireChatSyncDB as any).mockResolvedValue(syncdb);
+      (queue.listAcpPayloads as any).mockImplementation(() => [...queued]);
+      const repairedSet = jest.fn(async (_key: string, _events: any[]) => {});
+      (akv as any).mockReturnValue({ set: repairedSet, close: jest.fn() });
+      await repairInterruptedAcpTurn({
+        client: makeFakeClient() as any,
+        turn: {
+          project_id: "p",
+          path: "chat",
+          message_date: "2026-03-19T20:00:00.000Z",
+          sender_id: "codex-agent",
+          message_id: "msg-0",
+          thread_id: "thread-0",
+        },
+        interruptedNotice: "Conversation interrupted.",
+        interruptedReasonId: "interrupt",
+        recoveryReason: "Conversation interrupted.",
+      });
+      expect(repairedSet.mock.calls[0][0]).toBe("thread-0:msg-0");
+      expect(chunks(repairedSet.mock.calls[0][1])).toEqual(upTo(20));
+    });
+
+    it("waits after a slow save, never overlaps saves, and picks up what arrived meanwhile", async () => {
+      let running = 0;
+      let mostRunning = 0;
+      let finish: (() => void) | undefined;
+      const { writer, saved, logSet } = setup(async () => {
+        mostRunning = Math.max(mostRunning, ++running);
+        await new Promise<void>((resolve) => (finish = resolve));
+        running -= 1;
+      });
+      await writer.handle(command(0));
+      await waitForCondition(() => finish != null);
+      // This save takes 20 s, while events keep arriving.
+      now += 20_000;
+      await writer.handle(command(1));
+      finish!();
+      await waitForCondition(() => saved.length === 1);
+      await delay(0);
+      expect(chunks(saved[0])).toEqual([0]);
+      // 30 s after it started, and 30 s after it ended: still waiting.
+      for (const ms of [10_000, 25_000, 300_000]) {
+        now += ms;
+        await writer.handle(command(2));
+        await delay(5);
+        expect(logSet).toHaveBeenCalledTimes(1);
+      }
+      now += 100_000; // 435 s since it ended; due after 400 s
+      finish = undefined;
+      await writer.handle(command(3));
+      await waitForCondition(() => finish != null);
+      finish!();
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2, 2, 2, 3]);
+      expect(mostRunning).toBe(1);
+      const disposing = (async () => {
+        writer.dispose(true);
+        await writer.waitUntilDisposed();
+      })();
+      for (let i = 0; i < 20; i++) {
+        finish?.();
+        await delay(1);
+      }
+      await disposing;
+    });
+
+    it("does not write an unchanged log again", async () => {
+      const { writer, saved } = await partlySavedTurn(3);
+      await writer.handle({
+        type: "summary",
+        finalResponse: "done",
+        seq: 3,
+      } as any);
+      const n = saved.length;
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      expect(saved).toHaveLength(n);
+    });
+  });
+
   it("never notifies when a turn completes, whatever the old preferences", async () => {
     delete process.env.COCALC_CODEX_COMPLETION_NOTIFICATIONS;
     const { syncdb } = makeFakeSyncDB();
@@ -2734,7 +2907,12 @@ describe("ChatStreamWriter", () => {
     } as AcpStreamMessage);
     await flush(writer);
 
-    expect(logSet).toHaveBeenCalledTimes(3);
+    // The retry already wrote the whole log, so it is not written again.
+    expect(logSet).toHaveBeenCalledTimes(2);
+    expect(logSet.mock.calls[1][1].map(({ type }) => type)).toEqual([
+      "event",
+      "summary",
+    ]);
     expect(queue.clearAcpPayloads).toHaveBeenCalledTimes(1);
     expect(findLastChatSet(sets)?.generating).toBe(false);
     writer.dispose?.(true);

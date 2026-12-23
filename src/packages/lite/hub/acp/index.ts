@@ -169,6 +169,7 @@ import {
   resolveInlineCodeLinks,
   type InlineCodeLink,
 } from "./inline-code-links";
+import { isLogSaveDue, type LogSaveLimits } from "./log-save-policy";
 import {
   applyQueuedUserMessageEditToRequest,
   getLatestQueuedUserMessageContent,
@@ -691,6 +692,19 @@ const ACP_LIVE_LOG_MAX_BYTES = envNumber(
   8 * 1024 * 1024,
 );
 const ACP_LIVE_LOG_MAX_MSGS = envNumber("COCALC_ACP_LIVE_LOG_MAX_MSGS", 5_000);
+const ACP_LOG_SAVE_LIMITS: LogSaveLimits = {
+  minIntervalMs: ACP_LOG_CHECKPOINT_INTERVAL_MS,
+  maxIntervalMs: envNumber(
+    "COCALC_ACP_LOG_CHECKPOINT_MAX_INTERVAL_MS",
+    10 * 60_000,
+  ),
+  bytesPerSecond: 32 * 1024,
+  slowSaveFactor: 20,
+  // Half of what the live stream keeps, so a client that joins from the saved
+  // log and the live stream finds no gap between them.
+  maxUnsavedBytes: ACP_LIVE_LOG_MAX_BYTES / 2,
+  maxUnsavedEvents: ACP_LIVE_LOG_MAX_MSGS / 2,
+};
 const ACP_PATCHFLOW_COMMIT_TARGET = envNumber(
   "COCALC_ACP_PATCHFLOW_COMMIT_TARGET",
   6,
@@ -1414,6 +1428,15 @@ function jobStillLikelyOwnedByLiveWorker({
       Number(started_at ?? 0),
     ),
   });
+}
+
+// The length of a payload's JSON, used only to decide when to save the log.
+function approximateJsonBytes(payload: unknown): number {
+  try {
+    return JSON.stringify(payload)?.length ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 function envNumber(name: string, fallback: number): number {
@@ -2451,7 +2474,14 @@ export class ChatStreamWriter {
   private logKey: string;
   private logSubject: string;
   private logPersistChain: Promise<void> = Promise.resolve();
-  private lastLogCheckpointAt = 0;
+  private lastLogSaveEndedAt?: number;
+  private lastLogSaveDurationMs = 0;
+  // The events the last successful save wrote (events is never mutated).
+  private savedEvents?: AcpStreamMessage[];
+  private logBytes = 0;
+  private savedLogBytes = 0;
+  private logEventCount = 0;
+  private savedLogEventCount = 0;
   private pendingLogCheckpoint = false;
   private liveLogStream?: AStream<AcpStreamMessage | AcpStreamMessage[]>;
   private liveLogStreamName: string;
@@ -3485,6 +3515,8 @@ export class ChatStreamWriter {
     if ((payload.seq ?? -1) >= this.seq) {
       this.seq = (payload.seq ?? -1) + 1;
     }
+    this.logBytes += approximateJsonBytes(payload);
+    this.logEventCount += 1;
     if (persist) {
       try {
         enqueueAcpPayload(this.metadata, payload);
@@ -4992,15 +5024,23 @@ export class ChatStreamWriter {
     ) {
       return;
     }
-    const now = Date.now();
     if (
-      now - this.lastLogCheckpointAt < ACP_LOG_CHECKPOINT_INTERVAL_MS ||
-      this.pendingLogCheckpoint
+      this.pendingLogCheckpoint ||
+      !isLogSaveDue(
+        {
+          now: Date.now(),
+          lastSaveEndedAt: this.lastLogSaveEndedAt,
+          lastSaveDurationMs: this.lastLogSaveDurationMs,
+          logBytes: this.logBytes,
+          unsavedBytes: this.logBytes - this.savedLogBytes,
+          unsavedEvents: this.logEventCount - this.savedLogEventCount,
+        },
+        ACP_LOG_SAVE_LIMITS,
+      )
     ) {
       return;
     }
     this.pendingLogCheckpoint = true;
-    this.lastLogCheckpointAt = now;
     const persist = this.logPersistChain
       .catch(() => {
         // Keep checkpoint failures isolated and let later persists proceed.
@@ -5022,7 +5062,18 @@ export class ChatStreamWriter {
   }
 
   private async persistLogNow(): Promise<void> {
-    if (this.events.length === 0) return;
+    if (this.events.length === 0 || this.savedEvents === this.events) return;
+    const saveStarted = Date.now();
+    try {
+      await this.writeLog();
+    } finally {
+      // A failed save also waits before the next one.
+      this.lastLogSaveEndedAt = Date.now();
+      this.lastLogSaveDurationMs = this.lastLogSaveEndedAt - saveStarted;
+    }
+  }
+
+  private async writeLog(): Promise<void> {
     const store = this.getLogStore();
     let lastError: unknown;
     for (
@@ -5036,7 +5087,12 @@ export class ChatStreamWriter {
       }
       try {
         const started = performance.now();
-        await store.set(this.logKey, this.events);
+        // Events can arrive while this waits: note what is being saved.
+        const { events, logBytes, logEventCount } = this;
+        await store.set(this.logKey, events);
+        this.savedEvents = events;
+        this.savedLogBytes = logBytes;
+        this.savedLogEventCount = logEventCount;
         const durationMs = performance.now() - started;
         if (durationMs >= ACP_LOG_PERSIST_SLOW_MS) {
           logger.warn("acp final log persist slow", {
