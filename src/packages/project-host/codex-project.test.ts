@@ -1379,6 +1379,268 @@ describe("initCodexProjectRunner", () => {
     },
   );
 
+  const cloudflareToken = {
+    connector: "cloudflare",
+    token: "cf_cli_token",
+    expires_at: Date.now() + 900000,
+    description: "API token",
+  };
+
+  it.each(["turn-ended", "renewal-failed"])(
+    "removes every CLI token although a lost mark cannot be changed (%s)",
+    async (how) => {
+      hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue(undefined);
+      hubApi.agent.beginCliConnectorTurn.mockResolvedValue([
+        githubToken,
+        cloudflareToken,
+      ]);
+      const t = await spawnWithRotatableIdentity(`codex-project-mark-${how}-`);
+      try {
+        await t.spawned.beginConnectorTurn!(t.chat);
+        const files = ["github-token", "cloudflare-token"].map((name) =>
+          cliFile(t, name),
+        );
+        for (const file of files) expect(await present(file)).toBe(true);
+        await fs.mkdir(cliFile(t, "github-lost"));
+        if (how === "turn-ended") {
+          await t.spawned.endConnectorTurn!();
+        } else {
+          hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+            new Error("timeout"),
+          );
+          const [renew] = t.connectorTimers();
+          renew();
+          await waitFor(async () => !(await present(files[1])));
+        }
+        for (const file of files) expect(await present(file)).toBe(false);
+      } finally {
+        await t.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    ["first request", "answers"],
+    ["first request", "fails"],
+    ["renewal", "answers"],
+    ["renewal", "fails"],
+  ])(
+    "leaves the next turn's CLI tokens alone when an ended turn's %s %s late",
+    async (request, how) => {
+      hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue(undefined);
+      hubApi.agent.beginCliConnectorTurn.mockResolvedValue([githubToken]);
+      const t = await spawnWithRotatableIdentity("codex-project-cli-late-");
+      const timeoutSpy = jest.spyOn(global, "setTimeout");
+      try {
+        let answer!: (tokens: any[]) => void;
+        let fail!: (error: Error) => void;
+        const pending = () =>
+          hubApi.agent.beginCliConnectorTurn.mockImplementationOnce(
+            () =>
+              new Promise((resolve, reject) => {
+                answer = resolve;
+                fail = reject;
+              }),
+          );
+        let first: Promise<unknown> | undefined;
+        if (request === "first request") {
+          pending();
+          first = t.spawned.beginConnectorTurn!(t.chat).catch(() => undefined);
+          await waitFor(() => fail != null);
+        } else {
+          await t.spawned.beginConnectorTurn!(t.chat);
+          pending();
+          t.connectorTimers()[0]();
+          await waitFor(() => fail != null);
+        }
+        await t.spawned.endConnectorTurn!();
+        const tokenFile = cliFile(t, "github-token");
+        expect(await present(tokenFile)).toBe(false);
+        hubApi.agent.beginCliConnectorTurn.mockResolvedValue([
+          { ...githubToken, token: "gho_next_turn" },
+        ]);
+        await t.spawned.beginConnectorTurn!({
+          ...t.chat,
+          message_id: "message-2",
+          message_date: "2026-09-25T00:01:00.000Z",
+        });
+        expect(await fs.readFile(tokenFile, "utf8")).toBe("gho_next_turn\n");
+        const { ino } = await fs.stat(tokenFile);
+        // A turn's own network lookup also waits up to 5 seconds.
+        const retriesBefore = timeoutSpy.mock.calls.filter(
+          ([, delay]) => delay === 5_000,
+        ).length;
+        if (how === "answers") answer([githubToken]);
+        else fail(new Error("timeout"));
+        await first;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(await fs.readFile(tokenFile, "utf8")).toBe("gho_next_turn\n");
+        // Not even rewritten, and no retry for the ended turn.
+        expect((await fs.stat(tokenFile)).ino).toBe(ino);
+        expect(await present(cliFile(t, "github-lost"))).toBe(false);
+        expect(
+          timeoutSpy.mock.calls.filter(([, delay]) => delay === 5_000),
+        ).toHaveLength(retriesBefore);
+      } finally {
+        timeoutSpy.mockRestore();
+        await t.cleanup();
+      }
+    },
+  );
+
+  describe("the retries of a failed CLI token renewal", () => {
+    // Retries by delay, without waiting for them; every other timer is real.
+    async function withRetries(
+      prefix: string,
+      body: (
+        t: Awaited<ReturnType<typeof spawnWithRotatableIdentity>>,
+        r: {
+          renew: () => void;
+          waiting: () => number[];
+          fire: () => void;
+          asked: () => number;
+        },
+      ) => Promise<void>,
+    ) {
+      hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue(undefined);
+      hubApi.agent.beginCliConnectorTurn.mockResolvedValue([githubToken]);
+      const t = await spawnWithRotatableIdentity(prefix);
+      await t.spawned.beginConnectorTurn!(t.chat);
+      const realSet = global.setTimeout;
+      const realClear = global.clearTimeout;
+      const timers = new Map<any, { fn: () => void; ms: number }>();
+      const setSpy = jest.spyOn(global, "setTimeout").mockImplementation(((
+        fn: any,
+        ms: number,
+        ...args: any[]
+      ) => {
+        if (![5_000, 10_000, 20_000].includes(ms))
+          return realSet(fn, ms, ...args);
+        const handle = { unref: () => handle };
+        timers.set(handle, { fn, ms });
+        return handle;
+      }) as any);
+      const clearSpy = jest.spyOn(global, "clearTimeout").mockImplementation(((
+        handle: any,
+      ) => {
+        if (!timers.delete(handle)) realClear(handle);
+      }) as any);
+      try {
+        await body(t, {
+          renew: t.connectorTimers()[0],
+          waiting: () => [...timers.values()].map(({ ms }) => ms),
+          fire: () => {
+            const [[handle, { fn }]] = timers;
+            timers.delete(handle);
+            fn();
+          },
+          asked: () => hubApi.agent.beginCliConnectorTurn.mock.calls.length,
+        });
+      } finally {
+        setSpy.mockRestore();
+        clearSpy.mockRestore();
+        await t.cleanup();
+      }
+    }
+
+    it("come after 5, 10 and 20 seconds, then only with the regular renewal", async () => {
+      await withRetries("codex-project-retry-steps-", async (t, r) => {
+        hubApi.agent.beginCliConnectorTurn.mockRejectedValue(
+          new Error("timeout"),
+        );
+        r.renew();
+        for (const ms of [5_000, 10_000, 20_000]) {
+          await waitFor(() => r.waiting().length === 1);
+          expect(r.waiting()).toEqual([ms]);
+          r.fire();
+        }
+        await waitFor(() => r.waiting().length === 0);
+        // The regular renewal goes on, and a success starts over at 5 seconds.
+        hubApi.agent.beginCliConnectorTurn.mockResolvedValueOnce([githubToken]);
+        r.renew();
+        await waitFor(() => present(cliFile(t, "github-token")));
+        r.renew();
+        await waitFor(() => r.waiting().length === 1);
+        expect(r.waiting()).toEqual([5_000]);
+      });
+    });
+
+    it("are canceled when the regular renewal succeeds first", async () => {
+      await withRetries("codex-project-retry-cancel-", async (t, r) => {
+        hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+          new Error("timeout"),
+        );
+        r.renew();
+        await waitFor(() => r.waiting().length === 1);
+        r.renew();
+        await waitFor(() => present(cliFile(t, "github-token")));
+        expect(r.waiting()).toEqual([]);
+      });
+    });
+
+    it("never run next to a regular renewal", async () => {
+      await withRetries("codex-project-retry-overlap-", async (t, r) => {
+        hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+          new Error("timeout"),
+        );
+        r.renew();
+        await waitFor(() => r.waiting().length === 1);
+        let answer!: (tokens: any[]) => void;
+        hubApi.agent.beginCliConnectorTurn.mockImplementationOnce(
+          () => new Promise((resolve) => (answer = resolve)),
+        );
+        // The retry's request is still open when the regular one is due.
+        r.fire();
+        const asked = r.asked();
+        r.renew();
+        expect(r.asked()).toBe(asked);
+        answer([githubToken]);
+        await waitFor(() => present(cliFile(t, "github-token")));
+        expect(r.waiting()).toEqual([]);
+      });
+    });
+
+    it("are canceled when the turn ends", async () => {
+      await withRetries("codex-project-retry-end-", async (t, r) => {
+        hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+          new Error("timeout"),
+        );
+        r.renew();
+        await waitFor(() => r.waiting().length === 1);
+        await t.spawned.endConnectorTurn!();
+        expect(r.waiting()).toEqual([]);
+        expect(await present(cliFile(t, "github-token"))).toBe(false);
+        expect(await present(cliFile(t, "github-lost"))).toBe(false);
+      });
+    });
+
+    it("stop, and the lost mark says so, when the identity names another agent", async () => {
+      const lease = overrideLeaseRun();
+      try {
+        await withRetries("codex-project-retry-agent-", async (t, r) => {
+          hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+            new Error("timeout"),
+          );
+          r.renew();
+          await waitFor(() => r.waiting().length === 1);
+          const lostFile = cliFile(t, "github-lost");
+          expect(await fs.readFile(lostFile, "utf8")).toBe("");
+          lease.state.override = (run) => ({ ...run, agent_id: "other-agent" });
+          const asked = r.asked();
+          r.fire();
+          await waitFor(
+            async () => (await fs.readFile(lostFile, "utf8")) !== "",
+          );
+          expect(r.asked()).toBe(asked);
+          expect(r.waiting()).toEqual([]);
+          expect(await present(cliFile(t, "github-token"))).toBe(false);
+        });
+      } finally {
+        lease.restore();
+      }
+    });
+  });
+
   it("recovers CLI tokens when a renewal finds the run already expired", async () => {
     hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue(undefined);
     const github = {

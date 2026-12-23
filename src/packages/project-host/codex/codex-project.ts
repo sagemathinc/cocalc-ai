@@ -821,16 +821,20 @@ export async function createProjectCliTokenLease({
     // The connectors this turn started with: one that has no token now was
     // lost during the turn, and its wrappers say so.
     expected: readonly CliConnector[] = [],
+    renewing = true,
   ) =>
     queueConnectorOperation(async () => {
-      if (closed || !stillCurrent()) {
+      // A late answer of an earlier turn: the files are not its own any more.
+      // endConnectorTurn already removed its tokens, whatever happens here.
+      if (!stillCurrent()) return;
+      if (closed) {
         tokens = [];
         expected = [];
       }
       // Fail closed: the prompt names only connectors whose files were all
       // written; any failure leaves no token files at all.
       cliTokens = [];
-      await syncCliConnectorTokens(leaseDir, tokens, expected);
+      await syncCliConnectorTokens(leaseDir, tokens, expected, renewing);
       cliTokens = tokens;
     });
   const beginCliTurn = async (
@@ -845,13 +849,21 @@ export async function createProjectCliTokenLease({
     let failures = 0;
     const renew = () => {
       if (closed || renewalPending || !stillCurrent()) return;
+      // This attempt replaces a retry that is still waiting.
+      if (cliRetryTimer) clearTimeout(cliRetryTimer);
+      cliRetryTimer = undefined;
       // The agent's identity run can be replaced during a long turn (after a
       // gap that let it expire), and the hub only accepts a live run. Renew
       // under the current run, but only for the same agent.
       const identity = identityLease?.currentRun;
       if (!identity || identity.agent_id !== request.agent_id) {
         stopCliRenewal();
-        void setCliTokens([], stillCurrent, expected).catch(() => undefined);
+        void setCliTokens([], stillCurrent, expected, false).catch((error) =>
+          logger.error("CLI connector tokens could not be removed", {
+            projectId,
+            err: `${error}`,
+          }),
+        );
         return;
       }
       renewalPending = true;
@@ -862,6 +874,7 @@ export async function createProjectCliTokenLease({
           failures = 0;
         })
         .catch(async (error) => {
+          if (!stillCurrent()) return;
           // Any failure removes the tokens: the hub could not confirm the
           // grant is still on. The next successful renewal restores them.
           logger.warn("CLI connector renewal failed", {
@@ -871,8 +884,7 @@ export async function createProjectCliTokenLease({
           // Ask again soon: most failures are brief (a busy hub or host), and
           // gh and git are signed out until a renewal succeeds.
           const delay = CLI_CONNECTOR_RETRY_MS[failures++];
-          if (delay && !closed && stillCurrent()) {
-            if (cliRetryTimer) clearTimeout(cliRetryTimer);
+          if (delay && !closed) {
             cliRetryTimer = setTimeout(renew, delay);
             cliRetryTimer.unref();
           }

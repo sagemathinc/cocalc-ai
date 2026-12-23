@@ -10,6 +10,7 @@
 // running; without one, every wrapper just runs the real command unchanged.
 
 import { join } from "node:path";
+import getLogger from "@cocalc/backend/logger";
 import { BeneathDir } from "../beneath-copy";
 import {
   CLI_CONNECTOR_BIN_ENV,
@@ -19,29 +20,43 @@ import {
   type CliConnectorTurnToken,
 } from "@cocalc/util/ai/cli-connectors";
 
+const logger = getLogger("codex:cli-connector-files");
+
 export const CLI_CONNECTOR_DIR = "cli";
 
 function tokenFile(connector: CliConnector): string {
   return `${connector}-token`;
 }
 
-// Present (and empty) while a turn that started with this connector has no
-// token for it: a renewal failed, or the connector was turned off.
+// Present while a turn that started with this connector has no token for it: a
+// renewal failed, or the connector was turned off. Empty while CoCalc still asks
+// for a token, not empty once it stopped. Only for the note below: a problem
+// with this file never keeps a token from being removed.
 function lostFile(connector: CliConnector): string {
   return `${connector}-lost`;
 }
 
 // Said instead of inactiveNote then: the connector is on for this turn, so
 // "not active here" would send the agent looking in the wrong place.
-function lostNote(command: string, connector: CliConnector): string {
+function lostNote(
+  command: string,
+  connector: CliConnector,
+  renewing: boolean,
+): string {
   const label = CLI_CONNECTOR_INFO[connector].label;
-  return `${command}: note: the CoCalc ${label} connector was signed in at the start of this turn, but the sign-in was lost during the turn. CoCalc keeps trying to restore it: wait a minute and try again. If it stays lost, the user may have turned ${label} off for this agent, or must sign in to ${label} again in CoCalc.`;
+  const next = renewing
+    ? `It may come back: try again in a minute or two. If it stays lost, the user may have turned ${label} off for this agent, or may have to sign in to ${label} again in CoCalc.`
+    : "It does not come back in this turn.";
+  return `${command}: note: the CoCalc ${label} connector was signed in at the start of this turn, but the sign-in was lost during the turn. ${next}`;
 }
 
 // Shell: why there is no token.
 function noTokenNote(command: string, connector: CliConnector): string {
-  return `if [ -e "$self_dir/../${lostFile(connector)}" ]; then
-    echo "${lostNote(command, connector)}" >&2
+  return `lost_file="$self_dir/../${lostFile(connector)}"
+  if [ -s "$lost_file" ]; then
+    echo "${lostNote(command, connector, false)}" >&2
+  elif [ -e "$lost_file" ]; then
+    echo "${lostNote(command, connector, true)}" >&2
   else
     echo "${inactiveNote(command, connector)}" >&2
   fi`;
@@ -309,36 +324,16 @@ function validToken(token: string): boolean {
   return !!token && token.length <= 4096 && !/\s/.test(token);
 }
 
-// Makes the token files match exactly the given tokens. Fails closed: if
-// any write fails, every token file is removed and the error is rethrown.
-// The `expected` connectors without a token are marked as lost.
+// Makes the token files match exactly the given tokens. Fails closed: if any
+// write or removal fails, every token file is removed (each is tried, whatever
+// happens to the others) and the error is rethrown. The `expected` connectors
+// without a token are marked as lost.
 export async function syncCliConnectorTokens(
   leaseDir: BeneathDir,
   tokens: CliConnectorTurnToken[],
   expected: readonly CliConnector[] = [],
-): Promise<void> {
-  try {
-    await writeCliConnectorTokens(leaseDir, tokens, expected);
-  } catch (err) {
-    await clearCliConnectorTokens(leaseDir);
-    throw err;
-  }
-}
-
-export async function clearCliConnectorTokens(
-  leaseDir: BeneathDir,
-): Promise<void> {
-  const dir = leaseDir.child(CLI_CONNECTOR_DIR);
-  for (const connector of CLI_CONNECTORS) {
-    dir.unlink(tokenFile(connector));
-    dir.unlink(lostFile(connector));
-  }
-}
-
-async function writeCliConnectorTokens(
-  leaseDir: BeneathDir,
-  tokens: CliConnectorTurnToken[],
-  expected: readonly CliConnector[],
+  // Whether CoCalc goes on asking for the lost tokens.
+  renewing = true,
 ): Promise<void> {
   const dir = leaseDir.child(CLI_CONNECTOR_DIR);
   const byConnector = new Map<CliConnector, string>();
@@ -347,19 +342,62 @@ async function writeCliConnectorTokens(
       byConnector.set(connector, token);
     }
   }
-  for (const connector of CLI_CONNECTORS) {
-    const token = byConnector.get(connector);
-    if (token == null) {
+  try {
+    removeTokenFiles(
+      dir,
+      CLI_CONNECTORS.filter((connector) => !byConnector.has(connector)),
+    );
+    for (const [connector, token] of byConnector) {
+      dir.writeFile(tokenFile(connector), `${token}\n`, 0o600);
+    }
+  } catch (err) {
+    byConnector.clear();
+    removeTokenFiles(dir, CLI_CONNECTORS);
+    throw err;
+  } finally {
+    markLostConnectors(
+      dir,
+      expected.filter((connector) => !byConnector.has(connector)),
+      renewing,
+    );
+  }
+}
+
+// Tries every file, then throws the first error.
+function removeTokenFiles(
+  dir: BeneathDir,
+  connectors: readonly CliConnector[],
+): void {
+  const errors: unknown[] = [];
+  for (const connector of connectors) {
+    try {
       dir.unlink(tokenFile(connector));
-      if (expected.includes(connector)) {
-        dir.writeFile(lostFile(connector), "", 0o600);
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length) throw errors[0];
+}
+
+// Never throws: the marks only choose which note a wrapper prints.
+function markLostConnectors(
+  dir: BeneathDir,
+  lost: readonly CliConnector[],
+  renewing: boolean,
+): void {
+  for (const connector of CLI_CONNECTORS) {
+    try {
+      if (lost.includes(connector)) {
+        dir.writeFile(lostFile(connector), renewing ? "" : "stopped\n", 0o600);
       } else {
         dir.unlink(lostFile(connector));
       }
-      continue;
+    } catch (err) {
+      logger.debug("could not update a lost connector mark", {
+        connector,
+        err: `${err}`,
+      });
     }
-    dir.writeFile(tokenFile(connector), `${token}\n`, 0o600);
-    dir.unlink(lostFile(connector));
   }
 }
 
