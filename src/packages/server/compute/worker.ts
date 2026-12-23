@@ -1348,26 +1348,30 @@ export async function reconcileComputeProviderInventory() {
       },
       COMPUTE_ORPHAN_GRACE_MS,
       async (row) => {
+        const deletable =
+          row.observation_count >= 2 &&
+          !!row.eligible_delete_at &&
+          row.eligible_delete_at <= new Date();
         if (!row.stopped_at) {
-          await stopOrphanProviderComputeInstance({
-            provider: instance.provider,
-            resource_id: instance.instance_id,
-            resource_name: instance.name,
-            region: instance.region,
-            zone: instance.zone,
-          });
-          await updateComputeOrphan(row.id, {
-            state: "stopped",
-            stopped_at: new Date(),
-            last_error: null,
-          });
+          const deleted = await stopOrphanProviderComputeInstance(
+            {
+              provider: instance.provider,
+              resource_id: instance.instance_id,
+              resource_name: instance.name,
+              region: instance.region,
+              zone: instance.zone,
+            },
+            { deleteInError: deletable },
+          );
+          await updateComputeOrphan(
+            row.id,
+            deleted
+              ? { state: "deleted", resolved_at: new Date(), last_error: null }
+              : { state: "stopped", stopped_at: new Date(), last_error: null },
+          );
           return;
         }
-        if (
-          row.observation_count >= 2 &&
-          row.eligible_delete_at &&
-          row.eligible_delete_at <= new Date()
-        ) {
+        if (deletable) {
           await deleteOrphanProviderComputeInstance({
             provider: instance.provider,
             resource_id: instance.instance_id,
@@ -4575,7 +4579,7 @@ async function remove(vm: ComputeVmRow) {
     desired_state: "deleted",
   });
   if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
-    await stopProviderComputeVm(vm);
+    await stopProviderComputeVm(vm, { deleteInError: true });
     await renewCurrentComputeWorkLease();
   }
   vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);

@@ -81,7 +81,9 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
 }));
 jest.mock("./provider", () => ({
   ...jest.requireActual("./provider"),
-  stopProviderComputeVm: async () => undefined,
+  stopProviderComputeVm: async (_vm: any, opts: any) => {
+    events.push(`stop VM ${JSON.stringify(opts)}`);
+  },
   deleteProviderComputeVm: async () => {
     events.push("delete VM instance");
   },
@@ -129,6 +131,10 @@ describe("deleting a VM keeps its home volume", () => {
         idempotency_key: "delete-1",
       } as any);
       expect(vmRow.state).toBe("deleted");
+      // (one that the provider reports in error is deleted without a stop)
+      expect(events.indexOf('stop VM {"deleteInError":true}')).toBe(
+        events.findIndex((e) => /^stop VM|^delete VM/.test(e)),
+      );
       expect(events).toContain("delete VM instance");
       expect(events).toContain("detach volume from 11111111");
       // the volume row is only detached: never marked deleted, never

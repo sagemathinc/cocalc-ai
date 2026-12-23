@@ -12,6 +12,7 @@ import {
   hasNotFoundCode,
   providerErrorCodes,
 } from "@cocalc/cloud/provider-errors";
+import getLogger from "@cocalc/backend/logger";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -53,6 +54,7 @@ export {
   quoteNebiusComputeSpotPrice,
 } from "./providers/nebius";
 
+const logger = getLogger("server:compute:provider");
 const execFileAsync = promisify(execFile);
 
 /** As hasNotFoundCode, or, without any code, by the text, as for a Google operation
@@ -93,21 +95,47 @@ async function readInstance(
 }
 
 /** Stop the instance. If that fails, the instance is read once: only one that is
- * missing or has stopped needs no stop, whatever the error says. */
+ * missing or has stopped needs no stop, whatever the error says.
+ *
+ * `deleteInError`, only if the instance is to be deleted next: one that the provider
+ * itself reports in error, and that it isn't working on, may never stop, so it is
+ * deleted, keeping its disks. Returns true if it was deleted, never if it isn't sure:
+ * "in error" doesn't mean that it has stopped. */
 async function stopInstance(
   adapter: ManagedComputeProviderAdapter,
   runtime: HostRuntime,
   creds: any,
-): Promise<void> {
+  { deleteInError }: { deleteInError?: boolean } = {},
+): Promise<boolean> {
   try {
     await adapter.cloud.stopHost(runtime, creds);
+    return false;
   } catch (err) {
-    const status = await readInstance(adapter, runtime, creds).then(
-      ({ status }) => status,
+    const read = await readInstance(adapter, runtime, creds).catch(
       () => undefined,
     );
-    if (status !== "missing" && status !== "stopped") throw err;
+    if (read?.status === "missing" || read?.status === "stopped") return false;
+    if (
+      !deleteInError ||
+      !adapter.deleteInstanceOnly ||
+      read?.status !== "error" ||
+      read.instance.metadata?.reconciling
+    ) {
+      throw err;
+    }
+    logger.warn(
+      "deleting a managed compute instance in error whose shutdown isn't confirmed: what it hadn't written to its disks is lost",
+      { provider: adapter.id, instance_id: runtime.instance_id, err },
+    );
   }
+  await adapter.deleteInstanceOnly(runtime, creds);
+  const { status } = await readInstance(adapter, runtime, creds);
+  if (status !== "missing") {
+    throw new Error(
+      `instance '${runtime.instance_id}' still exists after its deletion (${status})`,
+    );
+  }
+  return true;
 }
 
 export function providerComputeSshHost(
@@ -665,13 +693,15 @@ function orphanRuntime(resource: OrphanProviderResource): HostRuntime {
   } as HostRuntime;
 }
 
+/** Returns true if the instance was deleted instead (see stopInstance). */
 export async function stopOrphanProviderComputeInstance(
   resource: OrphanProviderResource,
-): Promise<void> {
+  opts?: { deleteInError?: boolean },
+): Promise<boolean> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
   const adapter = getComputeProviderAdapter(resource.provider);
-  await stopInstance(adapter, orphanRuntime(resource), creds);
+  return await stopInstance(adapter, orphanRuntime(resource), creds, opts);
 }
 
 export async function deleteOrphanProviderComputeInstance(
@@ -883,10 +913,14 @@ Write-Output "rdp-ready"`;
   await runProviderComputeWindowsPowerShell(vm, script);
 }
 
-export async function stopProviderComputeVm(vm: ComputeVmRow) {
+/** `deleteInError`: see stopInstance. */
+export async function stopProviderComputeVm(
+  vm: ComputeVmRow,
+  opts?: { deleteInError?: boolean },
+): Promise<void> {
   const { creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
-  await stopInstance(adapter, runtimeFor(vm), creds);
+  await stopInstance(adapter, runtimeFor(vm), creds, opts);
 }
 
 /** Providers whose intentional stop does not keep the instance delete it

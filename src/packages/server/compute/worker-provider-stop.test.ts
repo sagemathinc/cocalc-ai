@@ -186,6 +186,8 @@ describe("an incomplete provider stop", () => {
     await expect(work("reconcile")).rejects.toThrow(STOP_REACHED);
     expect(observations).toContainEqual({ incomplete_stop_attempts: 1 });
     expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
+    // (an ordinary stop never deletes, also not an instance in error)
+    expect(stopProviderComputeVm.mock.calls[0]).toHaveLength(1);
   });
 
   it("is retried until the limit, then reported on the VM", async () => {
