@@ -6413,11 +6413,7 @@ async function deleteVolume(volume: ComputeVolumeRow) {
 }
 
 async function reconcileVolume(volume: ComputeVolumeRow) {
-  if (volume.desired_state === "deleted") {
-    // (that has its own work, and its own time to be tried again: deleteVolumeAgain)
-    if (deletingUnfunded(volume)) return;
-    return await deleteVolume(volume);
-  }
+  if (volume.desired_state === "deleted") return await deleteVolume(volume);
   if (hasCourseVolumeFunding(volume)) {
     volume = await reserveCourseVolume(volume);
     volume = await refreshCourseVolumeForProvider(volume);
@@ -6961,6 +6957,18 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         throw err;
       }
     }
+    // The deletion for lack of money has its own work, and its own time to be tried
+    // again (deleteVolumeAgain): other work, also if it was queued before, doesn't
+    // delete it. (Once it is deleted, that only closes its billing.)
+    if (
+      volume.desired_state === "deleted" &&
+      !volume.deleted_at &&
+      deletingUnfunded(volume) &&
+      ["provision_volume", "resize_volume", "reconcile_volume"].includes(
+        row.action,
+      )
+    )
+      return;
     switch (row.action) {
       case "provision_volume":
         return await provisionVolume(volume);

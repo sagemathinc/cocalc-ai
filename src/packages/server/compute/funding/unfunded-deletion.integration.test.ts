@@ -1203,6 +1203,54 @@ describe("a home volume", () => {
     });
   });
 
+  it.each(["resize_volume", "provision_volume"])(
+    "isn't deleted by %s that was queued before, and then again by its own work",
+    async (action) => {
+      const id = await makeVolume(undefined, "1");
+      for (const hours of [0, 6, 82]) await volumeSweep(hours * HOUR);
+      const count = (await told()).length;
+      setTime(START + 106 * HOUR);
+      if (action === "resize_volume")
+        // (the sweep queues it, before it decides about the deletion)
+        await getPool().query(
+          "UPDATE compute_volumes SET desired_size_gb=60 WHERE id=$1",
+          [id],
+        );
+      else
+        await enqueueComputeWork({
+          resource_kind: "volume",
+          resource_id: id,
+          action,
+          idempotency_key: "before",
+        });
+      await enforceComputeVolumeFunding({ follow_ups: true });
+      expect((await queued(id)).map((row) => row.action).sort()).toEqual([
+        "delete_volume",
+        action,
+      ]);
+      deleteError = "the provider is busy";
+      await work();
+      expect(await works(id, action)).toMatchObject([{ state: "done" }]);
+      expect(await works(id, "delete_volume")).toMatchObject([
+        { state: "failed" },
+      ]);
+      expect(providerDeletes).toBe(1);
+      const sweepAndWork = async () => {
+        await enforceComputeVolumeFunding({ follow_ups: true });
+        await workerTick();
+      };
+      await ago(9);
+      await sweepAndWork();
+      expect(providerDeletes).toBe(1);
+      deleteError = undefined;
+      await ago(10);
+      for (const _ of [1, 2]) await sweepAndWork();
+      expect(providerDeletes).toBe(2);
+      expect((await getComputeVolumeById(id))!.state).toBe("deleted");
+      expect(await told()).toHaveLength(count + 1);
+    },
+  );
+
   it("is reported once if its work fails after the deletion", async () => {
     const id = await makeVolume(undefined, "1");
     for (const hours of [0, 6, 82, 106]) await volumeSweep(hours * HOUR);
