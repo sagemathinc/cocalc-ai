@@ -22,17 +22,27 @@ import {
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { after, before, getPool } from "@cocalc/server/test";
 import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
-import { getComputeVmById } from "../db";
+import {
+  claimComputeWork,
+  enqueueComputeReconciliation,
+  enqueueComputeWork,
+  getComputeVmById,
+} from "../db";
 import {
   ensureComputeScheduledStopSchema,
   ensureComputeWorkQueueSchema,
 } from "../schema";
 import { requestScheduledVmState } from "../scheduled-stop";
-import { getComputeVolumeById } from "../volume-db";
+import {
+  enqueueComputeVolumeReconciliation,
+  getComputeVolumeById,
+} from "../volume-db";
+import { runWithComputeWorkLease } from "../work-lease";
 import {
   enforceComputeVmFunding,
   enforceComputeVolumeFunding,
   handleComputeWork,
+  processComputeWorkWithLease,
 } from "../worker";
 import { deliverComputeResourceNotices } from "./resource-notices";
 
@@ -49,6 +59,9 @@ let duringSend: (() => unknown) | undefined;
 let answer: "lost" | "empty" | undefined;
 const unreadable = new Set<string>();
 let providerDisk: () => Promise<object | undefined>;
+let stopError: string | undefined;
+let billingError: string | undefined;
+let providerDeletes = 0;
 let deleteError: string | undefined;
 
 jest.mock("@cocalc/server/project-host/admission", () => ({
@@ -103,7 +116,9 @@ jest.mock("@cocalc/server/notifications/compute-resource", () => {
 jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: async () => undefined,
-  closeDedicatedHostPurchaseSessionForAccount: async () => undefined,
+  closeDedicatedHostPurchaseSessionForAccount: async () => {
+    if (billingError) throw new Error(billingError);
+  },
 }));
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
@@ -119,11 +134,18 @@ jest.mock("../config", () => ({
 }));
 jest.mock("../provider", () => ({
   ...jest.requireActual("../provider"),
-  stopProviderComputeVm: async () => undefined,
-  deleteProviderComputeVm: async () => undefined,
-  deleteProviderComputeVolume: async () => {
+  stopProviderComputeVm: async () => {
+    if (stopError) throw new Error(stopError);
+  },
+  deleteProviderComputeVm: async () => {
+    providerDeletes++;
     if (deleteError) throw new Error(deleteError);
   },
+  deleteProviderComputeVolume: async () => {
+    providerDeletes++;
+    if (deleteError) throw new Error(deleteError);
+  },
+  inspectProviderComputeVm: async () => ({ status: "running", instance: {} }),
   inspectProviderComputeVolume: async () => await providerDisk(),
   releaseProviderComputePublicAddress: async () => undefined,
 }));
@@ -181,6 +203,9 @@ beforeEach(async () => {
   unreadable.clear();
   providerDisk = async () => undefined;
   deleteError = undefined;
+  stopError = undefined;
+  billingError = undefined;
+  providerDeletes = 0;
   await getPool().query(
     "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
     [owner, getConfiguredBayId()],
@@ -276,6 +301,60 @@ async function runQueued(id: string) {
   }
   await deliverComputeResourceNotices();
 }
+
+/** What the worker does every 15 seconds for all that isn't deleted yet, and then with
+ * the work in the queue, whether that succeeds or fails. */
+async function workerTick() {
+  await enqueueComputeReconciliation();
+  await enqueueComputeVolumeReconciliation();
+  await work();
+}
+async function work() {
+  const worker_id = "test";
+  // (whatever its time: that is the database's)
+  await getPool().query(
+    "UPDATE compute_resource_work SET not_before=NULL WHERE state='queued'",
+  );
+  for (;;) {
+    const rows = await claimComputeWork({ worker_id, limit: 1 });
+    if (!rows.length) break;
+    for (const row of rows)
+      await runWithComputeWorkLease(
+        { id: row.id, worker_id, attempt: row.attempt },
+        async () => await processComputeWorkWithLease(row, worker_id),
+      );
+  }
+  await deliverComputeResourceNotices();
+}
+/** The first query with this text fails while it runs. */
+async function failing(text: string, run: () => Promise<void>) {
+  const pool = getPool();
+  const query = pool.query.bind(pool) as (...args: any[]) => any;
+  let failed = false;
+  const spy = jest.spyOn(pool, "query").mockImplementation((async (
+    sql: unknown,
+    args: unknown,
+  ) => {
+    if (!failed && `${sql}`.includes(text)) {
+      failed = true;
+      throw new Error("the database is busy");
+    }
+    return await query(sql, args);
+  }) as any);
+  try {
+    await run();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(failed).toBe(true);
+}
+const works = async (id: string, action: string) =>
+  (
+    await getPool().query(
+      "SELECT state,payload FROM compute_resource_work WHERE resource_id=$1 AND action=$2",
+      [id, action],
+    )
+  ).rows;
 
 describe("a stopped VM", () => {
   it("is deleted 3 days after its owner was told, and told again a day before", async () => {
@@ -1064,38 +1143,108 @@ describe("a home volume", () => {
     expect(metadata!.billing.enforcement).not.toHaveProperty("deletion");
   });
 
-  /** The work for its deletion failed so many minutes ago, by the database's clock. */
-  const failed = async (minutes: number) =>
+  /** The work for its deletion was done so many minutes ago, by the database's clock. */
+  const ago = async (minutes: number) =>
     await getPool().query(
-      "UPDATE compute_resource_work SET state='failed',updated_at=NOW()-$1*INTERVAL '1 minute' WHERE action='delete_volume'",
+      "UPDATE compute_resource_work SET updated_at=NOW()-$1*INTERVAL '1 minute' WHERE action='delete_volume'",
       [minutes],
     );
-
-  it("that the site pays for, and whose deletion fails, is also deleted later", async () => {
-    const id = await makeVolume(undefined, "1");
+  const deletedByOwner = async (id: string) => {
     await getPool().query(
-      "UPDATE compute_volumes SET funding_mode='site-funded',desired_state='deleted',state='failed' WHERE id=$1",
+      "UPDATE compute_volumes SET desired_state='deleted',state='deleting' WHERE id=$1",
       [id],
     );
-    await getPool().query(
-      "INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,created_at) VALUES ($1,'volume',$2,'delete_volume','x','{}','queued',NOW())",
-      [randomUUID(), id],
-    );
-    // (its last usage was recorded long ago: the deletion records the rest)
-    await getPool().query(
-      "UPDATE compute_volumes SET billing_updated_at=NOW()-INTERVAL '1 day'",
-    );
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: id,
+      action: "delete_volume",
+      idempotency_key: `owner:${id}`,
+    });
+  };
+
+  it("whose deletion fails is tried again 10 minutes later, and its owner told once", async () => {
+    const id = await makeVolume(undefined, "1");
+    for (const hours of [0, 6, 82, 106]) await volumeSweep(hours * HOUR);
+    const count = (await told()).length;
+    deleteError = "the provider is busy";
+    await work();
+    expect(providerDeletes).toBe(1);
+    expect(await works(id, "delete_volume")).toMatchObject([
+      { state: "failed" },
+    ]);
+    // (neither the sweep nor the worker's reconciliation tries it before)
     for (const minutes of [0, 9]) {
-      await failed(minutes);
+      await ago(minutes);
+      await workerTick();
       await volumeSweep();
-      expect(await queued(id)).toEqual([]);
+      await workerTick();
+      expect(providerDeletes).toBe(1);
     }
-    await failed(10);
-    // (whatever has changed the volume since)
-    await getPool().query("UPDATE compute_volumes SET updated_at=NOW()");
+    expect((await getComputeVolumeById(id))!.deleted_at).toBeNull();
+    expect(await told()).toHaveLength(count);
+
+    deleteError = undefined;
+    await ago(10);
+    for (const _ of [1, 2]) await volumeSweep();
+    expect(await queued(id)).toMatchObject([
+      { action: "delete_volume", payload: { no_funding: true } },
+    ]);
+    for (const _ of [1, 2, 3]) {
+      await workerTick();
+      await volumeSweep();
+    }
+    expect(providerDeletes).toBe(2);
+    expect((await getComputeVolumeById(id))!.state).toBe("deleted");
+    const all = await told();
+    expect(all).toHaveLength(count + 1);
+    expect(all.pop()).toMatchObject({
+      title: "Home volume deleted: data",
+      body_markdown: expect.stringContaining("couldn't pay for it"),
+    });
+  });
+
+  it("is reported once if its work fails after the deletion", async () => {
+    const id = await makeVolume(undefined, "1");
+    for (const hours of [0, 6, 82, 106]) await volumeSweep(hours * HOUR);
+    const count = (await told()).length;
+    await failing("INSERT INTO compute_resource_events", work);
+    expect(await works(id, "delete_volume")).toMatchObject([
+      { state: "failed" },
+    ]);
+    expect((await getComputeVolumeById(id))!.deleted_at).not.toBeNull();
+    for (const _ of [1, 2]) await workerTick();
+    expect(await told()).toHaveLength(count + 1);
+    expect((await told()).pop()!.title).toBe("Home volume deleted: data");
+  });
+
+  it("whose owner deletes it isn't announced, and is tried again without a wait", async () => {
+    const id = await makeVolume(undefined, "1");
+    await volumeSweep(0);
+    await deletedByOwner(id);
+    deleteError = "the provider is busy";
+    await work();
+    expect(providerDeletes).toBe(1);
+    for (const hours of [6, 7, 200]) await volumeSweep(hours * HOUR);
+    // (that is left to the reconciliation)
+    expect(await queued(id)).toEqual([]);
+    deleteError = undefined;
+    await workerTick();
+    expect(providerDeletes).toBe(2);
+    expect((await getComputeVolumeById(id))!.state).toBe("deleted");
+    expect(await told()).toEqual([]);
+  });
+
+  it("that the site pays for has no usage work while it is deleted, and admins are told after a day", async () => {
+    const id = await makeVolume(undefined, "1");
+    await getPool().query(
+      "UPDATE compute_volumes SET funding_mode='site-funded',billing_updated_at=NOW()-INTERVAL '1 day' WHERE id=$1",
+      [id],
+    );
+    await deletedByOwner(id);
+    deleteError = "the provider is busy";
+    await work();
     await volumeSweep();
-    expect(await queued(id)).toMatchObject([{ action: "delete_volume" }]);
-    // an admin is told after a day, also if it can't be tried again
+    expect(await queued(id)).toEqual([]);
     const alerts = () =>
       jest
         .mocked(adminAlert)
@@ -1106,82 +1255,128 @@ describe("a home volume", () => {
     await getPool().query(
       "UPDATE compute_resource_work SET created_at=NOW()-INTERVAL '25 hours'",
     );
+    // (also if it can't be tried again)
     await getPool().query(
-      "UPDATE compute_volumes SET attachment_state='unknown',error='the disk is busy'",
+      "UPDATE compute_volumes SET attachment_state='unknown'",
     );
     await volumeSweep();
     expect(alerts()).toHaveLength(1);
     expect(alerts()[0][0].subject).toContain(id);
-    expect(alerts()[0][0].body).toContain("the disk is busy");
+    expect(alerts()[0][0].body).toContain("the provider is busy");
   });
 
-  it("that is to be deleted, and has no work for that, gets it after 10 minutes", async () => {
-    const id = await makeVolume(undefined, "1");
-    for (const [minutes, count] of [
-      [0, 0],
-      [9, 0],
-      [10, 1],
-    ]) {
-      await getPool().query(
-        "UPDATE compute_volumes SET desired_state='deleted',updated_at=NOW()-$2*INTERVAL '1 minute' WHERE id=$1",
-        [id, minutes],
-      );
-      await volumeSweep();
-      expect(await queued(id)).toHaveLength(count);
-    }
-  });
-
-  it("whose deletion fails is deleted by a later sweep", async () => {
+  it("isn't tried again while a VM has it", async () => {
     const id = await makeVolume(undefined, "1");
     for (const hours of [0, 6, 82, 106]) await volumeSweep(hours * HOUR);
-    const [work] = await queued(id);
-    deleteError = "the provider is busy";
-    await expect(handleComputeWork(work)).rejects.toThrow(deleteError);
-    // (as the worker does then)
-    await getPool().query(
-      "UPDATE compute_volumes SET state='failed' WHERE id=$1",
-      [id],
-    );
-    setTime(START + 107 * HOUR);
-    await failed(9);
-    const count = (await told()).length;
-    await volumeSweep();
-    expect(await queued(id)).toEqual([]);
-    await failed(10);
-    for (const _ of [1, 2]) await volumeSweep();
-    expect(await queued(id)).toMatchObject([
-      { action: "delete_volume", payload: { no_funding: true } },
-    ]);
-    expect(await told()).toHaveLength(count);
-    deleteError = undefined;
-    await runQueued(id);
-    expect((await getComputeVolumeById(id))!.state).toBe("deleted");
-    expect((await told()).pop()).toMatchObject({
-      title: "Home volume deleted: data",
-      body_markdown: expect.stringContaining("couldn't pay for it"),
-    });
-  });
-
-  it("that its owner deleted isn't announced, and is deleted again if that failed", async () => {
-    const id = await makeVolume(undefined, "1");
-    await volumeSweep(0);
-    await getPool().query(
-      "UPDATE compute_volumes SET desired_state='deleted',state='failed',updated_at=NOW()-INTERVAL '1 hour' WHERE id=$1",
-      [id],
-    );
-    for (const hours of [6, 7, 200]) await volumeSweep(hours * HOUR);
-    expect(await told()).toEqual([]);
-    expect(await queued(id)).toMatchObject([
-      { action: "delete_volume", payload: {} },
-    ]);
-    // (not while a VM has it)
     await getPool().query("DELETE FROM compute_resource_work");
     await getPool().query(
-      "UPDATE compute_volumes SET attachment_state='attached',updated_at=NOW()-INTERVAL '1 hour' WHERE id=$1",
+      "UPDATE compute_volumes SET attachment_state='attached' WHERE id=$1",
       [id],
     );
-    await volumeSweep(201 * HOUR);
+    await volumeSweep();
     expect(await queued(id)).toEqual([]);
+    await getPool().query(
+      "UPDATE compute_volumes SET attachment_state='detached' WHERE id=$1",
+      [id],
+    );
+    await volumeSweep();
+    expect(await queued(id)).toHaveLength(1);
+  });
+
+  it("that can't be looked after doesn't hold up the others", async () => {
+    const ids = [await makeVolume(), await makeVolume()];
+    await deletedByOwner(ids[0]);
+    await getPool().query(
+      "UPDATE compute_volumes SET updated_at=NOW()-INTERVAL '1 hour' WHERE id=$1",
+      [ids[0]],
+    );
+    await failing("AS late", async () => await volumeSweep(0));
+    expect(
+      (await getComputeVolumeById(ids[1]))!.metadata!.billing.enforcement,
+    ).toMatchObject({ state: "unfunded" });
+  });
+});
+
+describe("a VM whose work fails", () => {
+  const date = 6 * HOUR + 3 * DAY;
+  const last = async () => (await told()).pop()!.title;
+
+  it("is deleted by the worker's reconciliation, and its owner told once", async () => {
+    const id = await makeVm();
+    for (const time of [0, 6 * HOUR, date - DAY, date]) await vmSweep(time);
+    const count = (await told()).length;
+    deleteError = "the provider is busy";
+    await work();
+    expect(await works(id, "delete")).toMatchObject([{ state: "failed" }]);
+    expect(await told()).toHaveLength(count);
+    deleteError = undefined;
+    for (const _ of [1, 2, 3]) await workerTick();
+    expect((await getComputeVmById(id))!.state).toBe("deleted");
+    expect(await works(id, "delete")).toMatchObject([{ state: "failed" }]);
+    expect(await told()).toHaveLength(count + 1);
+    expect(await last()).toBe("VM deleted: box");
+  });
+
+  it("is reported once if its work fails after the deletion", async () => {
+    const id = await makeVm();
+    for (const time of [0, 6 * HOUR, date - DAY, date]) await vmSweep(time);
+    const count = (await told()).length;
+    billingError = "the ledger is busy";
+    await work();
+    expect(await works(id, "delete")).toMatchObject([{ state: "failed" }]);
+    expect((await getComputeVmById(id))!.deleted_at).not.toBeNull();
+    billingError = undefined;
+    for (const _ of [1, 2]) await workerTick();
+    expect(await told()).toHaveLength(count + 1);
+    expect(await last()).toBe("VM deleted: box");
+  });
+
+  it("is stopped by the worker's reconciliation, and its owner told once", async () => {
+    const id = await makeVm(undefined, "ready");
+    stopError = "the provider is busy";
+    await vmSweep(0);
+    await work();
+    expect(await works(id, "stop")).toMatchObject([{ state: "failed" }]);
+    expect(await told()).toEqual([]);
+    stopError = undefined;
+    for (const _ of [1, 2, 3]) await workerTick();
+    expect((await getComputeVmById(id))!.state).toBe("stopped");
+    expect(await told()).toMatchObject([
+      {
+        title: "VM stopped: box",
+        body_markdown: expect.stringContaining("couldn't pay for it"),
+      },
+    ]);
+  });
+
+  it("and that is started and stopped by its owner later isn't said to be unpaid", async () => {
+    const id = await makeVm(undefined, "ready");
+    stopError = "the provider is busy";
+    await vmSweep(0);
+    await work();
+    expect(await works(id, "stop")).toMatchObject([{ state: "failed" }]);
+    // (nor is an earlier stop this one)
+    await getPool().query(
+      "UPDATE compute_vms SET stopped_at=NOW()-INTERVAL '1 hour' WHERE id=$1",
+      [id],
+    );
+    await deliverComputeResourceNotices();
+    expect(await told()).toEqual([]);
+    stopError = undefined;
+    balance = 1e4;
+    for (const desired_state of ["running", "stopped"] as const)
+      await requestScheduledVmState({
+        vm: (await getComputeVmById(id))!,
+        desired_state,
+        actor_kind: "human",
+        idempotency_key: `owner-${desired_state}`,
+      });
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped',stopped_at=NOW() WHERE id=$1",
+      [id],
+    );
+    await deliverComputeResourceNotices();
+    expect(await told()).toEqual([]);
   });
 });
 

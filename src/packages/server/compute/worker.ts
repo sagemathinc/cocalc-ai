@@ -1815,9 +1815,13 @@ async function deleteUnfundedVolume(
   });
 }
 
-/** A volume that is to be deleted, and whose work for that failed at least 10 minutes
- * ago, or doesn't exist (then 10 minutes after the volume's last change: it may be about
- * to be queued). An admin is told if that goes on for a day. */
+/** It is being deleted because its owner's account couldn't pay for it. */
+const deletingUnfunded = (volume: ComputeVolumeRow) =>
+  volume.metadata?.billing?.enforcement?.state === DELETING_UNFUNDED;
+
+/** A volume that is to be deleted. An admin is told if that isn't done a day after it
+ * was asked for. If it is for lack of money, it is tried again 10 minutes after the last
+ * try, only here. (Any other is tried again by its reconciliation.) */
 async function deleteVolumeAgain(volume: ComputeVolumeRow) {
   const {
     rows: [{ since, late, recent }],
@@ -1828,10 +1832,10 @@ async function deleteVolumeAgain(volume: ComputeVolumeRow) {
   }>(
     `SELECT MIN(created_at) AS since,
             MIN(created_at) < NOW() - INTERVAL '1 day' AS late,
-            COALESCE(MAX(updated_at), $2) > NOW() - INTERVAL '10 minutes' AS recent
+            MAX(updated_at) > NOW() - INTERVAL '10 minutes' AS recent
        FROM compute_resource_work
       WHERE resource_id=$1 AND action='delete_volume'`,
-    [volume.id, volume.updated_at],
+    [volume.id],
   );
   if (late)
     void adminAlert({
@@ -1840,16 +1844,19 @@ async function deleteVolumeAgain(volume: ComputeVolumeRow) {
       dedupMinutes: 24 * 60,
       dedupBySubject: true,
     });
-  if (recent || volume.attached_vm_id || volume.attachment_state !== "detached")
+  if (
+    recent ||
+    !deletingUnfunded(volume) ||
+    volume.attached_vm_id ||
+    volume.attachment_state !== "detached"
+  )
     return;
   await enqueueComputeWork({
     resource_kind: "volume",
     resource_id: volume.id,
     action: "delete_volume",
     idempotency_key: `delete-volume-again:${volume.id}:${Date.now()}`,
-    ...(volume.metadata?.billing?.enforcement?.state === DELETING_UNFUNDED
-      ? { payload: NO_FUNDING_WORK }
-      : {}),
+    payload: NO_FUNDING_WORK,
   });
 }
 
@@ -1915,7 +1922,10 @@ async function enforceAccountVmFunding(
         resource_id: vm.id,
         action: "stop",
         idempotency_key: `billing-stop:${vm.id}:${since}`,
-        payload: NO_FUNDING_WORK,
+        payload: {
+          ...NO_FUNDING_WORK,
+          stop_generation: blocked!.stop_generation ?? 0,
+        },
       });
     return;
   }
@@ -2158,7 +2168,14 @@ export async function enforceComputeVolumeFunding({
     // (nothing is told, decided or recorded about one that is being deleted: its
     //  deletion does the rest)
     if (volume.desired_state === "deleted") {
-      await deleteVolumeAgain(volume);
+      try {
+        await deleteVolumeAgain(volume);
+      } catch (err) {
+        logger.warn("couldn't look after the deletion of a volume", {
+          volume_id: volume.id,
+          err,
+        });
+      }
       continue;
     }
     if (fundingMode === "site-funded") {
@@ -6396,7 +6413,11 @@ async function deleteVolume(volume: ComputeVolumeRow) {
 }
 
 async function reconcileVolume(volume: ComputeVolumeRow) {
-  if (volume.desired_state === "deleted") return await deleteVolume(volume);
+  if (volume.desired_state === "deleted") {
+    // (that has its own work, and its own time to be tried again: deleteVolumeAgain)
+    if (deletingUnfunded(volume)) return;
+    return await deleteVolume(volume);
+  }
   if (hasCourseVolumeFunding(volume)) {
     volume = await reserveCourseVolume(volume);
     volume = await refreshCourseVolumeForProvider(volume);
