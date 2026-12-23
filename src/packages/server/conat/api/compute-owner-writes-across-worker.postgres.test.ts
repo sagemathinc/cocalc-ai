@@ -25,6 +25,7 @@ import type {
   ComputeWorkRow,
 } from "@cocalc/server/compute/types";
 import {
+  deliverQueuedComputeAlerts,
   handleComputeWork,
   PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_LIMIT,
@@ -242,6 +243,8 @@ postgresIt(
     expect(after.desired_state).toBe("running");
     expect(after.metadata?.provision_failures).toBeUndefined();
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    // (queued by the work; the maintenance pass delivers it)
+    await deliverQueuedComputeAlerts();
     expect(jest.mocked(adminAlert)).toHaveBeenCalledTimes(1);
     expect(jest.mocked(adminAlert).mock.calls[0][0].subject).toContain(
       "lost readiness",

@@ -6,6 +6,17 @@
 import { publicComputeVmMetadata } from "./public";
 
 describe("managed compute public metadata", () => {
+  it("does not expose the worker's alert queue, provider creates or conflicting instances", () => {
+    expect(
+      publicComputeVmMetadata({
+        pending_alerts: [{ key: "k", subject: "s", body: "an error" }],
+        delivered_alerts: ["k"],
+        provider_create: { state: "pending", account: "project-1" },
+        conflicting_instances: [{ instance_id: "i-1", account: "project-1" }],
+        machine: { cpu: 2 },
+      }),
+    ).toEqual({ machine: { cpu: 2 } });
+  });
   it("does not expose the internal sponsor reservation or payer routing reference", () => {
     expect(
       publicComputeVmMetadata({

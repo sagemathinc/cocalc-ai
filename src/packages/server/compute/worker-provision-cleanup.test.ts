@@ -95,6 +95,9 @@ jest.mock("@cocalc/database/pool", () =>
 );
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
+  // (the maintenance pass's delivery of queued alerts)
+  listComputeVmsWithQueuedAlerts: async () =>
+    vmRow?.metadata?.pending_alerts ? [vmRow] : [],
   getComputeVmById: async () => {
     const row = vmRow;
     // an owner write landing right after the give-up's re-check
@@ -307,6 +310,7 @@ jest.mock("./provider", () => {
 });
 
 import {
+  deliverQueuedComputeAlerts,
   handleComputeWork,
   PROVISION_FAILURE_LIMIT,
   PER_START_GIVE_UP_ENV,
@@ -394,15 +398,20 @@ const ownerStartsAgain = () => {
 
 const T0 = Date.parse("2026-12-12T00:00:00Z");
 const spaced = (i: number) => T0 + i * PROVISION_FAILURE_SPACING_MS;
-const work = (action: string, at: number, key = `${action}-${at}`) => {
+// A work, then the maintenance pass that delivers the alerts it queued.
+const work = async (action: string, at: number, key = `${action}-${at}`) => {
   jest.setSystemTime(at);
-  return handleComputeWork({
-    id: "w",
-    resource_kind: "vm",
-    resource_id: vmRow.id,
-    action,
-    idempotency_key: key,
-  } as any);
+  try {
+    return await handleComputeWork({
+      id: "w",
+      resource_kind: "vm",
+      resource_id: vmRow.id,
+      action,
+      idempotency_key: key,
+    } as any);
+  } finally {
+    await deliverQueuedComputeAlerts();
+  }
 };
 const providerStops = () => log.filter((e) => e === "provider:stop").length;
 const remaining = () => instances.map(({ id, status }) => ({ id, status }));
@@ -629,6 +638,46 @@ describe("an instance created with the wrong public address", () => {
 });
 
 describe("a session that was ready", () => {
+  it("a readiness alert of an earlier ready session, delivered late, does not suppress the next session's", async () => {
+    vmRow = vm("gcp", {
+      state: "ready",
+      ready_at: new Date(T0 - 3_600_000),
+      public_ip: "1.2.3.4",
+      billing_state: "running",
+      metadata: {
+        provider_generation_provisioning: false,
+        runtime: { private_ip: "10.0.0.1" },
+      },
+    });
+    instances = [
+      {
+        id: "box-instance",
+        name: "box-instance",
+        status: "running",
+        ip: "1.2.3.4",
+        privateIp: "10.0.0.2",
+      },
+    ];
+    // the first session loses readiness; its alert's delivery fails
+    alertFailures = 1;
+    await expect(work("reconcile", spaced(0))).rejects.toThrow(READINESS_ERROR);
+    expect(alerts).toEqual([]);
+    // the VM is ready again (a new session); the first alert is delivered
+    // only now
+    vmRow = {
+      ...vmRow,
+      ready_at: new Date(spaced(1)),
+      metadata: { ...vmRow.metadata, runtime: { private_ip: "10.0.0.1" } },
+    };
+    jest.setSystemTime(spaced(2));
+    await deliverQueuedComputeAlerts();
+    expect(alerts).toHaveLength(1);
+    // the second session's loss is still alerted
+    await expect(work("reconcile", spaced(3))).rejects.toThrow(READINESS_ERROR);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0].subject).not.toBe(alerts[1].subject);
+  });
+
   it("is never stopped when its readiness fails: it stays running and billed, with one alert", async () => {
     vmRow = vm("gcp", {
       state: "ready",
@@ -921,7 +970,11 @@ describe("admin alerts", () => {
     }
     expect(alertAttempts).toBe(2);
     expect(alerts).toHaveLength(1);
-    expect(vmRow.metadata.readiness_lost_alerted_generation).toBe(1);
+    // delivered once its send worked, recorded by its occurrence
+    expect(vmRow.metadata.delivered_alerts).toEqual([
+      expect.stringMatching(/^readiness_lost_alerted_generation:1:/),
+    ]);
+    expect(vmRow.metadata.pending_alerts).toBeUndefined();
   });
 
   it("an unconfirmed instance id alerts even when the inspection fails", async () => {
@@ -943,11 +996,8 @@ describe("admin alerts", () => {
     createFailures = PROVISION_FAILURE_LIMIT;
     await expect(work("provision", spaced(0))).rejects.toThrow();
     await expect(work("reconcile", spaced(1))).rejects.toThrow();
-    // the count and stop request apply; the alert's write conflicts
-    lockConflict = {
-      code: "40P01",
-      writing: "unconfirmed_instance_alerted_generation",
-    };
+    // the count and stop request apply; the alert's queue write conflicts
+    lockConflict = { code: "40P01", writing: "pending_alerts" };
     await expect(work("reconcile", spaced(2))).rejects.toBeInstanceOf(
       RetryableComputeWorkError,
     );
