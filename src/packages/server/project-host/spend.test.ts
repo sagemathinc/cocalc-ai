@@ -1180,4 +1180,45 @@ describe("dedicated host spend accounting", () => {
     expect(Number(rows[0].cost)).toBe(0);
     expect(rows[1].period_start.toISOString()).toBe(opened.toISOString());
   });
+
+  it("a purchase reopened with a start before the last one ended: starts where that one ended", async () => {
+    const account_id = await account();
+    const host_id = uuid();
+    const opened = dayjs().subtract(3, "hour").startOf("second").toDate();
+    const closed = dayjs(opened).add(2, "hour").toDate();
+    const purchase = {
+      account_id,
+      host_id,
+      resource_kind: "compute-volume" as const,
+      host_name: "VM volume: home",
+      host_bay_id: "bay-0",
+      provider: "gcp",
+      region: "us-central1",
+      billing_state: "stopped" as const,
+      machine_type: null,
+      pricing_model: null,
+      funding_lane: "prepaid" as const,
+      hourly_cost_usd: "0.36",
+      pricing_snapshot: pricingSnapshot("0.36"),
+      started_at: opened,
+    };
+    await reconcileDedicatedHostPurchaseSessionLocal(purchase);
+    await closeDedicatedHostPurchaseSessionLocal({
+      account_id,
+      host_id,
+      ended_at: closed,
+    });
+    await reconcileDedicatedHostPurchaseSessionLocal(purchase);
+    const { rows } = await getPool().query(
+      `SELECT period_start, period_end, cost
+         FROM purchases WHERE account_id=$1 AND service='dedicated-host'
+        ORDER BY id`,
+      [account_id],
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows[0].period_end.toISOString()).toBe(closed.toISOString());
+    expect(Number(rows[0].cost)).toBe(0.72);
+    expect(rows[1].period_start.toISOString()).toBe(closed.toISOString());
+    expect(rows[1].period_end).toBeNull();
+  });
 });
