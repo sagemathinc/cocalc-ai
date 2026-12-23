@@ -8,6 +8,7 @@
 // file passed and learned, and what each answer means. A volume's pause is on a real
 // database.
 
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -46,7 +47,7 @@ jest.mock("./sb-cloud-binary", () => ({
 const SNAPSHOT = "ab".repeat(32);
 const KEY_FILE = "0123456789abcdef".repeat(4);
 const volume = {
-  id: "0f8a2c1e-1111-4111-8111-111111111111",
+  id: randomUUID(),
   owner_account_id: "0f8a2c1e-4444-4444-8444-444444444444",
   vm_id: "0f8a2c1e-2222-4222-8222-222222222222",
   role: "home" as const,
@@ -61,7 +62,7 @@ const exited = (exit_code: number, json: unknown): HubSbCloudResult => ({
   stdout_cut: false,
 });
 const NONE = exited(0, { head: null });
-const other = { ...volume, id: "0f8a2c1e-3333-4333-8333-333333333333" };
+const other = { ...volume, id: randomUUID() };
 
 beforeAll(async () => {
   await before({ noConat: true });

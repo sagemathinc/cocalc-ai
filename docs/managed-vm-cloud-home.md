@@ -134,7 +134,11 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   `volumes.ts` issues after its check on the locked row: `startCloudVolumeSave` for
   one push, `startCloudVolumeInit` for one init. A permit is used once and ends with
   the hub's process. After a restart of the hub, or for a repeated push, start
-  again.
+  again. Each is numbered on the row (`push_attempt`, `init_attempt`), and only the
+  latest one can be recorded. That doesn't stop an older command that is still on its
+  way to the VM: the caller must run one at a time.
+- An init is recorded only by `recordCloudVolumeInitialized`, after the hub has read
+  once more that there is no HEAD.
 - What a server starts from is decided in `volume-start.ts` and nowhere else: a
   new repository, an empty folder or the last save. If the record and R2
   disagree, nothing is created or restored, and a person must look.
@@ -142,20 +146,24 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   push, after the hub has read the same HEAD as the VM reported. Only the server
   that restored the volume may save it, and only its latest push counts. Call it only
   for a push whose outcome is `ok`.
-- A server that starts with an empty folder is recorded by
-  `recordCloudVolumeEmptyStart`, after the hub has read once more that there is no
-  HEAD.
+- A server's start is recorded by `recordCloudVolumeRestore`, or by
+  `recordCloudVolumeEmptyStart` if it starts with an empty folder. The hub reads HEAD
+  once more for both: it must still be what was restored, or still not exist.
 - A HEAD that couldn't be read is `unknown`: not an empty volume, and not a
-  failed save. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
+  failed save. Each of these functions then returns the reason, and has recorded
+  nothing. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
   of the attempts: 3 in all while the volume is still opening, 5 when the hub
-  was busy or for a general failure. Then alert. A password that doesn't open the
+  was busy or for a general failure. Then alert. `paused` is no attempt, because
+  nothing was run: wait until `paused_until`. A password that doesn't open the
   volume, a broken HEAD (exit 5, `head-problem`), output that was cut and wrong
   arguments (exit 2) alert at once.
 - One volume can't keep the hub busy. A VM's user can add many key files, also ones
   that are costly to try, and sb-cloud has no option to try only some. So a run gets
   2 minutes of CPU time and 3 minutes in all, which is enough for about a hundred
-  usual ones. A volume has one run at a time. One that used up its run isn't opened
-  again for 10 minutes (`paused`), then 20 and so on, up to 6 hours.
+  usual ones. A volume has one run at a time, and the volumes of one account have at
+  most 2 of a hub's 4 places. A volume that used up its run isn't opened
+  again for 10 minutes (`paused`), then 20 and so on, up to 6 hours. That is on its
+  row (`head_paused_until`), so it outlasts a restart of the hub.
 
 sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
 in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the

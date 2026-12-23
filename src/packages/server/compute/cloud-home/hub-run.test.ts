@@ -284,6 +284,25 @@ test("one owner's runs leave places for the others, who don't wait behind them",
   ]);
 });
 
+test("a run that ends gives back its own owner's place", async () => {
+  const one = { ...limits, concurrent: 3, perOwner: 1, maxWaitMs: 1000 };
+  const aborts = [new AbortController(), new AbortController()];
+  const [a, b] = ["a", "b"].map((owner, i) =>
+    run("exec sleep 60", { owner, limits: one, signal: aborts[i].signal }),
+  );
+  await sleep(300);
+  aborts[0].abort();
+  await a;
+  expect(await run("echo a", { owner: "a", limits: one })).toMatchObject({
+    stdout: "a\n",
+  });
+  expect(await run("echo b", { owner: "b", limits: one })).toEqual({
+    kind: "busy",
+  });
+  aborts[1].abort();
+  await b;
+});
+
 test("a command that can't start gives its place back", async () => {
   const one = { ...limits, concurrent: 1, maxWaitMs: 100 };
   for (let i = 0; i < 2; i++) {

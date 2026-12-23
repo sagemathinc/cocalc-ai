@@ -102,8 +102,9 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   region, key_file, state, head_snapshot, head_generation, restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, restore_failed_instance,
-  restore_failed_at, restore_failures, last_push_at, last_push_bytes, last_push_ms, last_push_error_at, emptied_at,
-  pushed_bytes_since_measured, error`;
+  restore_failed_at, restore_failures, last_push_at, last_push_bytes,
+  last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
+  error`;
 
 function fromRow(row: any): CloudVolume {
   // (BIGINT columns arrive as strings)
