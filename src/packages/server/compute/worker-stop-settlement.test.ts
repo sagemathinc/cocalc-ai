@@ -90,6 +90,7 @@ let stopIncomplete = false;
 let stopsSent = 0;
 let stopFails: string | undefined;
 let deletesSent = 0;
+let duringDelete: (() => void) | undefined;
 // before each write to the locked VM, until it returns true
 let beforeLockedWrite: (() => Promise<unknown>) | undefined;
 // admin alerts that were delivered, and whether sending fails
@@ -212,6 +213,7 @@ jest.mock("./provider", () => ({
   },
   deleteProviderComputeVm: async () => {
     deletesSent += 1;
+    duringDelete?.();
     instance = "missing";
   },
   releaseProviderComputePublicAddress: async () => mockStep("release address"),
@@ -248,6 +250,7 @@ jest.mock("@cocalc/server/messages/admin-alert", () => ({
 // the owner's home bay, if it isn't this one: its purchase calls then go
 // through a (faked) remote client to that bay's own ledger functions
 let remoteHome = false;
+let remoteSaysNothing = false;
 jest.mock("@cocalc/server/bay-directory", () => ({
   ...jest.requireActual("@cocalc/server/bay-directory"),
   resolveAccountHomeBay: async () => ({
@@ -269,7 +272,8 @@ jest.mock("@cocalc/conat/inter-bay/api", () => {
     const late = beforeLedger;
     beforeLedger = undefined;
     await late?.();
-    return await spend()[name](arrived);
+    const answer = await spend()[name](arrived);
+    return remoteSaysNothing ? undefined : answer;
   };
   return {
     ...actual,
@@ -337,6 +341,7 @@ beforeEach(async () => {
   onStep = undefined;
   beforeLedger = undefined;
   remoteHome = false;
+  remoteSaysNothing = false;
   beforeInstanceUpdate = undefined;
   duringInspection = undefined;
   inspected = undefined;
@@ -344,6 +349,7 @@ beforeEach(async () => {
   stopsSent = 0;
   stopFails = undefined;
   deletesSent = 0;
+  duringDelete = undefined;
   beforeLockedWrite = undefined;
   sentAlerts.length = 0;
   alertsFail = false;
@@ -486,6 +492,12 @@ const charged = (to: number) => [
     cost: Math.round(((to - opened) / HOUR) * RUNNING_USD * 100) / 100,
   },
   { state: "stopped", from: to, to: null },
+];
+
+/** of a VM that was stopped, and then deleted */
+const chargedUntil = (stopped: number, deleted: number) => [
+  charged(stopped)[0],
+  { state: "stopped", from: stopped, to: deleted },
 ];
 
 async function instanceStoppedAt(vm: ComputeVmRow, generation = 1) {
@@ -1150,6 +1162,101 @@ describe("settling that comes late", () => {
     expect(
       await bill("running", opened, { resource_kind: "project-host" }),
     ).toBe(true);
+  });
+});
+
+describe("the ledger's answers, with volume terms and across bays", () => {
+  const request = (vm: ComputeVmRow, at: number | null, more = {}) =>
+    ({
+      account_id: vm.owner_account_id,
+      host_id: vm.id,
+      resource_kind: "compute-vm",
+      host_name: `VM: ${vm.name}`,
+      host_bay_id: vm.owning_bay_id,
+      provider: vm.provider,
+      region: vm.region,
+      billing_state: "stopped",
+      funding_lane: "prepaid",
+      ...(rate("0.25") as any),
+      started_at: at == null ? null : new Date(at),
+      ...more,
+    }) as any;
+
+  it.each([false, true])(
+    "a VM's period from before the newest one is refused, not moved; one without a start, and a volume's, are moved (home bay elsewhere: %s)",
+    async (elsewhere) => {
+      remoteHome = elsewhere;
+      const vm = await runningVm("gcp", { billing_state: "none" });
+      const bill = reconcileDedicatedHostPurchaseSessionForAccount;
+      const next = Date.now() + HOUR;
+      expect(await bill(request(vm, next))).not.toBe(false);
+      const before = await ledger(vm);
+      const other = rate("0.5") as any;
+      expect(await bill(request(vm, next - 1, other))).toBe(false);
+      expect(await ledger(vm)).toEqual(before);
+      expect(await bill(request(vm, null, other))).not.toBe(false);
+      expect(await ledger(vm)).toEqual([
+        { state: "stopped", from: next, to: next },
+        { state: "stopped", from: next, to: null },
+      ]);
+      const volume = { ...vm, id: randomUUID() };
+      const kind = { resource_kind: "compute-volume" };
+      expect(await bill(request(volume, next, kind))).not.toBe(false);
+      expect(
+        await bill(request(volume, next - 1, { ...kind, ...other })),
+      ).not.toBe(false);
+      expect((await ledger(volume))[1]).toMatchObject({ from: next, to: null });
+    },
+  );
+
+  it.each([false, true])(
+    "false means refused, for a VM's late call and for terms that are over (home bay elsewhere: %s)",
+    async (elsewhere) => {
+      remoteHome = elsewhere;
+      const vm = await runningVm("gcp");
+      const close = closeDedicatedHostPurchaseSessionForAccount as any;
+      const open = reconcileDedicatedHostPurchaseSessionForAccount;
+      const id = { account_id: vm.owner_account_id, host_id: vm.id };
+      expect(
+        await close({
+          ...id,
+          ended_at: new Date(opened - 1),
+          keep_newer: true,
+        }),
+      ).toBe(false);
+      const volume = { ...vm, id: randomUUID() };
+      const kind = { resource_kind: "compute-volume" };
+      const terms = (at: number) => ({ ...kind, terms_version: new Date(at) });
+      const vid = { ...id, host_id: volume.id };
+      expect(await open(request(volume, opened, terms(opened + 2)))).toBe(true);
+      expect(await close({ ...vid, terms_version: new Date(opened) })).toBe(
+        false,
+      );
+      expect(await open(request(volume, opened, terms(opened)))).toBe(false);
+      expect(
+        await close({
+          ...vid,
+          terms_version: new Date(opened + 2),
+          terms_ended: true,
+        }),
+      ).not.toBe(false);
+      expect(await open(request(volume, opened, terms(opened + 2)))).toBe(
+        false,
+      );
+    },
+  );
+
+  // a home bay from before the results
+  it("no answer counts as applied", async () => {
+    remoteHome = true;
+    remoteSaysNothing = true;
+    const vm = await runningVm("gcp");
+    await work(vm, "stop", stoppedAt);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      state: "stopped",
+      billing_state: "stopped",
+    });
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
   });
 });
 
@@ -3152,14 +3259,7 @@ describe("a deleted VM whose billing was not closed", () => {
       const expected = await billed(undisturbed);
       const ends = stopOwed ? stoppedAt : deletedAt;
       expect(expected).toEqual({
-        ledger: site
-          ? []
-          : [
-              charged(ends)[0],
-              ...(stopOwed
-                ? [{ state: "stopped", from: stoppedAt, to: deletedAt }]
-                : []),
-            ],
+        ledger: site ? [] : chargedUntil(ends, deletedAt),
         usage: site
           ? [
               ["running", opened, ends],
@@ -3225,10 +3325,11 @@ describe("a deleted VM whose billing was not closed", () => {
       const month = Date.parse("2026-02-01T00:00:00Z");
       expect(await ledger(vm)).toEqual(
         funding_mode === "account-prepaid"
-          ? [{ state: "running", from: opened, to: deletedAt, cost: 144 }]
+          ? chargedUntil(deletedAt, deletedAt)
           : [
               { state: "running", from: opened, to: month, cost: 96 },
               { state: "running", from: month, to: deletedAt, cost: 48 },
+              chargedUntil(deletedAt, deletedAt)[1],
             ],
       );
       // (then on the next one, once)
@@ -3248,14 +3349,14 @@ describe("a deleted VM whose billing was not closed", () => {
     await pass(later, 2);
     expect(await ledger(healthy)).toMatchObject([{ to: null }]);
     await pass(later, 2);
-    expect(await ledger(healthy)).toEqual([charged(deletedAt)[0]]);
+    expect(await ledger(healthy)).toEqual(chargedUntil(deletedAt, deletedAt));
     // round again, from the first one
     await pass(later, 2);
     billingFailsFor.clear();
     await pass(later + DAY, 2);
     await pass(later + DAY, 2);
     for (const vm of failing)
-      expect(await ledger(vm)).toEqual([charged(deletedAt)[0]]);
+      expect(await ledger(vm)).toEqual(chargedUntil(deletedAt, deletedAt));
   });
 
   it("only deleted VMs with billing to close are touched, and not while their work is unfinished", async () => {
@@ -3284,7 +3385,7 @@ describe("a deleted VM whose billing was not closed", () => {
       await pass(deletedAt + HOUR);
       expect(steps.length > 0).toBe(state === "failed");
     }
-    expect(await ledger(vm)).toEqual([charged(deletedAt)[0]]);
+    expect(await ledger(vm)).toEqual(chargedUntil(deletedAt, deletedAt));
   });
 
   it.each(["account-prepaid", "site-funded"] as const)(
@@ -3306,10 +3407,60 @@ describe("a deleted VM whose billing was not closed", () => {
         deleted_at: new Date(deletedAt),
         billing_state: "closed",
       });
-      expect(await ledger(vm)).toEqual(site ? [] : [charged(deletedAt)[0]]);
+      expect(await ledger(vm)).toEqual(
+        site ? [] : chargedUntil(deletedAt, deletedAt),
+      );
       expect(await usage(vm)).toEqual(
         site ? [["running", opened, deletedAt]] : [],
       );
+    },
+  );
+
+  it.each([
+    ["account-prepaid", 0],
+    ["account-prepaid", 2],
+    ["site-funded", 0],
+    ["site-funded", 2],
+  ] as const)(
+    "%s: the run ends when the provider's stop returned, not with a slow delete that fails %s times; the disk is charged as stopped until it is gone",
+    async (funding_mode, failures) => {
+      const site = funding_mode === "site-funded";
+      const vm = await runningVm("gcp", {
+        funding_mode,
+        state: "ready",
+        desired_state: "running",
+        billing_state: site ? "site-funded-running" : "running",
+      });
+      const stopped = deletedAt;
+      let last = 0;
+      duringDelete = () => {
+        last = Date.now() + 10 * MINUTE;
+        setTime(last);
+        if (deletesSent <= failures) throw new Error("not deleted");
+      };
+      for (let i = 0; i < failures; i += 1) {
+        await expect(
+          work(vm, i ? "reconcile" : "delete", stopped + i * HOUR),
+        ).rejects.toThrow("not deleted");
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          state: "deleting",
+          metadata: { pending_stop_settlement: { at: expect.any(String) } },
+        });
+      }
+      await work(vm, "delete", stopped + failures * HOUR);
+      expect(last).toBe(stopped + failures * HOUR + 10 * MINUTE);
+      expect(await billed(vm)).toEqual({
+        ledger: site ? [] : chargedUntil(stopped, last),
+        usage: site
+          ? [
+              ["running", opened, stopped],
+              ["stopped", stopped, last],
+            ]
+          : [],
+        state: "closed",
+        owed: undefined,
+      });
+      expect(await instanceStoppedAt(vm)).toBe(stopped);
     },
   );
 
@@ -3346,7 +3497,9 @@ describe("a deleted VM whose billing was not closed", () => {
       [vm.owner_account_id, new Date(deletedAt + MINUTE)],
     );
     await pass(deletedAt + HOUR);
-    expect(await ledger(vm)).toMatchObject([{ cost: 0, to: deletedAt }]);
+    // (zero-length: a purchase never ends before it starts)
+    const from = deletedAt + MINUTE;
+    expect(await ledger(vm)).toMatchObject([{ cost: 0, from, to: from }]);
   });
 
   it("one that can't be closed for a day is alerted, once", async () => {

@@ -148,6 +148,8 @@ export interface ComputeVm {
   dns_error?: string | null;
   public_ports: number[];
   ssh_alias: string;
+  /** listProjectVms only: whether this project's SSH access is set up */
+  project_access_state?: "pending" | "ready" | "degraded" | null;
   egress_summary: ComputeEgressSummary;
   private_ip?: string | null;
   internal_hostname?: string | null;
@@ -365,6 +367,7 @@ export const compute = {
   authorizeProjectSshKeyFromHost: authFirstRequireHost,
   startVm: authFirstRequireAccountOrComputeAgent,
   stopVm: authFirstRequireAccountOrComputeAgent,
+  extendVmAutoStop: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
@@ -479,6 +482,18 @@ export interface ComputeApi
   stopVm: (opts: {
     account_id?: string;
     id_or_name: string;
+    idempotency_key: string;
+  }) => Promise<ComputeVm>;
+  /** Move a running VM's auto-stop later. It never starts a VM: it is refused
+   * if the VM isn't running, or was stopped or started again since the caller
+   * saw it (stop_generation). */
+  extendVmAutoStop: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id_or_name: string;
+    extend_minutes: number;
+    stop_generation: number;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   deleteVm: (opts: {

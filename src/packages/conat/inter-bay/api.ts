@@ -1239,6 +1239,10 @@ export interface AccountLocalReconcileDedicatedHostPurchaseSessionRequest {
   hourly_cost_usd: MoneyValue;
   pricing_snapshot: DedicatedHostPricingSnapshot;
   started_at?: Date | string | number | null;
+  // Which of the resource's billing terms the caller has. Kept on the
+  // purchase. Refused if a purchase for newer terms already exists, or if
+  // these are over (terms_ended of a close).
+  terms_version?: Date | string | number | null;
 }
 
 export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
@@ -1247,6 +1251,11 @@ export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
   ended_at?: Date | string | number | null;
   // Leave a purchase that began after ended_at as it is.
   keep_newer?: boolean;
+  // If given, a purchase opened for newer terms than these stays open.
+  terms_version?: Date | string | number | null;
+  // These terms, and any older ones, are over for this account: no purchase can
+  // be opened for them any more, however late the request arrives.
+  terms_ended?: boolean;
 }
 
 export interface AccountLocalRecordDedicatedHostMeteredUsageRequest {
@@ -3909,6 +3918,7 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "extendVmAutoStop"
   | "deleteVm"
   | "setVmTtl"
   | "setVmFundingMode"
@@ -4229,8 +4239,9 @@ export interface InterBayAccountLocalApi
   setBillingProjection: (
     opts: AccountLocalSetBillingProjectionRequest,
   ) => Promise<void>;
-  // Both: false if the request came too late (the ledger has a later period)
-  // and was not applied. Bays from before this result return nothing.
+  // Both: false if it was refused: it came too late (the ledger has a later
+  // period, or a purchase for newer terms), or its terms are over. Bays from
+  // before this result return nothing, which counts as applied.
   reconcileDedicatedHostPurchaseSession: (
     opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
   ) => Promise<boolean | void>;

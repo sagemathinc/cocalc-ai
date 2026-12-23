@@ -2293,7 +2293,8 @@ export class GcpProvider implements CloudProvider {
       uri:
         disk?.selfLink ??
         `projects/${credentials.projectId}/zones/${opts.zone}/disks/${opts.name}`,
-      size_gb: Number(disk?.sizeGb ?? opts.size_gb),
+      // (0 if not reported: never the requested size, which isn't proof)
+      size_gb: Number(disk?.sizeGb ?? 0),
       users: Array.isArray(disk?.users)
         ? disk.users.map((user) => `${user}`)
         : [],
@@ -2781,16 +2782,25 @@ export class GcpProvider implements CloudProvider {
   async getInstance(
     runtime: HostRuntime,
     creds: any,
+    opts?: { strict?: boolean },
   ): Promise<RemoteInstance | undefined> {
     const credentials = parseCredentials(creds ?? {});
-    if (!runtime.zone) return undefined;
+    if (!runtime.zone) {
+      if (opts?.strict) throw new Error("gcp.getInstance requires zone");
+      return undefined;
+    }
     const client = new InstancesClient(credentials);
     const [instance] = await client.get({
       project: credentials.projectId,
       zone: runtime.zone,
       instance: runtime.instance_id,
     });
-    if (!instance) return undefined;
+    if (!instance) {
+      if (opts?.strict) {
+        throw new Error(`GCP returned no instance '${runtime.instance_id}'`);
+      }
+      return undefined;
+    }
     const public_ip =
       instance?.networkInterfaces?.[0]?.accessConfigs?.[0]?.natIP ?? undefined;
     const private_ip = instance?.networkInterfaces?.[0]?.networkIP ?? undefined;

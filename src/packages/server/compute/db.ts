@@ -5,6 +5,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
 import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
@@ -371,7 +372,12 @@ export async function listProjectComputeVms(opts: {
 }) {
   const deletedClause = opts.include_deleted ? "" : "AND deleted_at IS NULL";
   const { rows } = await pool().query<ComputeVmRow>(
-    `SELECT vm.* FROM compute_vms vm
+    `SELECT vm.*, (
+         SELECT access.state FROM compute_vm_project_access access
+          WHERE access.vm_id=vm.id AND access.project_id=$1
+            AND access.revoked_at IS NULL
+       ) AS project_access_state
+     FROM compute_vms vm
      WHERE (
          EXISTS (
            SELECT 1 FROM compute_vm_project_access access
@@ -1109,6 +1115,36 @@ export async function listComputeVmsWithUnconfirmedStop() {
   return rows;
 }
 
+// A failed write to a project (compute_vm_project_access access) has waited
+// out its backoff: projectAccessSyncBackoffMs in the worker.
+const PROJECT_SSH_CONFIG_DUE_SQL = `(
+  COALESCE((access.metadata->>'sync_failures')::int, 0) = 0
+  OR access.updated_at + LEAST(
+       1800, 60 * 2 ^ LEAST((access.metadata->>'sync_failures')::int - 1, 16)
+     ) * INTERVAL '1 second' <= NOW()
+)`;
+
+/** VMs of this bay deleted in the last week whose entry in some project's SSH
+ * config is not known to be removed, and is due to be tried (again). A grant
+ * without an ssh_config is one that no sync since that was added has reached:
+ * its project may well have an entry. */
+export async function listDeletedVmsWithProjectSshConfig(limit = 20) {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT vm.* FROM compute_vms vm
+      WHERE vm.deleted_at > NOW() - INTERVAL '7 days' AND vm.owning_bay_id=$2
+        AND ${COMPUTE_VM_V2_SQL}
+        AND EXISTS (
+          SELECT 1 FROM compute_vm_project_access access
+           WHERE access.vm_id=vm.id AND access.state <> 'revoked'
+             AND COALESCE(access.metadata->>'ssh_config', '') <> 'none'
+             AND ${PROJECT_SSH_CONFIG_DUE_SQL}
+        )
+      ORDER BY vm.deleted_at LIMIT $1`,
+    [limit, getConfiguredBayId()],
+  );
+  return rows;
+}
+
 export async function enqueueComputeReconciliation(limit = 100) {
   const { rows } = await pool().query<{ id: string }>(
     `SELECT id FROM compute_vms
@@ -1129,6 +1165,18 @@ export async function enqueueComputeReconciliation(limit = 100) {
          OR metadata ? 'pending_stop_settlement'
          -- and one whose stop is not confirmed, until a look confirms it
          OR metadata ? '${UNCONFIRMED_STOP}'
+         -- and, for a day, until each project's SSH config is confirmed to
+         -- say that the VM is stopped (projectSshConfigOutdated)
+         OR (
+           COALESCE(stopped_at, NOW()) > NOW() - INTERVAL '24 hours'
+           AND EXISTS (
+             SELECT 1 FROM compute_vm_project_access access
+              WHERE access.vm_id=compute_vms.id AND access.revoked_at IS NULL
+                AND NULLIF(BTRIM(access.ssh_public_key), '') IS NOT NULL
+                AND COALESCE(access.metadata->>'ssh_config', '') <> 'stopped'
+                AND ${PROJECT_SSH_CONFIG_DUE_SQL}
+           )
+         )
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [
