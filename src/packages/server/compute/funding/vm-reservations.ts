@@ -78,6 +78,7 @@ export interface VmFundingReservation {
       payer_egress_overage_usd?: string;
       transferred_at?: string;
       successor_reservation_id?: string;
+      release_short?: { pool_usd: string; grant_usd: string };
     };
   };
 }

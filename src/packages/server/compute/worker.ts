@@ -128,7 +128,12 @@ import {
   enqueueCourseVolumeDeadlines,
   requireCourseVolumeService,
 } from "./funding/volume-funding";
-import { alertRetainedCourseStorage } from "./funding/retained-course-storage";
+import {
+  alertRetainedCourseStorage,
+  isWithdrawnFundingDeletion,
+  keepFromFundingDeletion,
+} from "./funding/retained-course-storage";
+import { BOOT_STORAGE_GENERATION, vmHasBootStorage } from "./boot-storage";
 import { recordCourseVolumeGrowth } from "./funding/volume-growth";
 import {
   recoverCourseVolumeFunding,
@@ -199,6 +204,8 @@ const COMPUTE_PUBLIC_EGRESS_USD_PER_GB = 0.1;
 const COMPUTE_EGRESS_FINALIZATION_DELAY_MS = 5 * 60_000;
 const COMPUTE_EGRESS_METER_LOCK_KEY = "managed-compute-egress-meter";
 const COMPUTE_LIVE_EGRESS_LOCK_KEY = "managed-compute-live-egress";
+const COMPUTE_RETAINED_COURSE_ALERT_LOCK_KEY =
+  "managed-compute-retained-course-alert";
 const COMPUTE_LIVE_EGRESS_INTERVAL_MS = Math.min(
   5 * 60_000,
   Math.max(
@@ -348,37 +355,6 @@ async function recordSiteFundedVmInterval(
     metadata: { pricing_snapshot: rate?.pricing_snapshot },
   });
   return endedAt;
-}
-
-// metadata key: the instance generation for which the provider is known to
-// have created boot storage (an accepted create, or an inspection that found
-// the instance).
-const BOOT_STORAGE_GENERATION = "boot_storage_generation";
-
-/** Evidence that the VM has boot storage that is billable while it is
- * stopped. A generation's instance-tracking row and its provider name are
- * written before the create, so they are not evidence; nor is a /home
- * volume, which is billed as a volume. */
-export function vmHasBootStorage(
-  vm: Pick<
-    ComputeVmRow,
-    "provider" | "instance_generation" | "ready_at" | "metadata"
-  >,
-): boolean {
-  const recorded = vm.metadata?.[BOOT_STORAGE_GENERATION];
-  // this generation's create was accepted, or its instance was found
-  if (recorded === vm.instance_generation) return true;
-  // this generation became ready (recorded before this key existed)
-  if (vm.ready_at && vm.metadata?.provider_generation_provisioning !== true)
-    return true;
-  // an earlier generation's boot disk, which the provider keeps when the
-  // instance is deleted (a stop or a replacement of the instance)
-  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
-  return (
-    !capabilities.stopKeepsInstance &&
-    capabilities.stoppedVmKeepsBootDisk &&
-    (typeof recorded === "number" || !!vm.ready_at)
-  );
 }
 
 // Records that the provider has boot storage for `vm`'s generation, on the
@@ -4166,6 +4142,10 @@ export async function handleComputeWork(row: ComputeWorkRow) {
           volume.metadata.billing.course_funding.funding_epoch
       )
         return;
+      if (await keepFromFundingDeletion("volume", volume))
+        volume = (await getComputeVolumeById(volume.id))!;
+      if (isWithdrawnFundingDeletion("volume", volume, row.idempotency_key))
+        return;
       if (row.action === "funding_transition")
         throw new Error(
           "Volume payer changes require separately approved funding terms",
@@ -4206,7 +4186,7 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         );
     }
   }
-  const vm = await getComputeVmById(row.resource_id);
+  let vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
   if (
     row.payload?.funding_epoch &&
@@ -4214,6 +4194,10 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       vm.metadata?.billing?.course_funding?.funding_epoch
   )
     return;
+  if (await keepFromFundingDeletion("vm", vm))
+    vm = (await getComputeVmById(vm.id))!;
+  if (isWithdrawnFundingDeletion("vm", vm, row.idempotency_key))
+    return await reconcile(vm);
   if (
     hasCourseVmFunding(vm) &&
     !vm.metadata?.billing?.course_funding?.binding &&
@@ -4302,7 +4286,7 @@ export function startComputeVmWorker(
   let vmFundingRunning = false;
   let giveUpSweepRunning = false;
   // (first after 10 minutes: after a long outage nothing is settled yet)
-  let lastRetainedCourseAlert = Date.now() - 50 * 60_000;
+  let nextRetainedCourseAlert = Date.now() + 10 * 60_000;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
   let terminalFundingRunning = false;
@@ -4620,11 +4604,16 @@ export function startComputeVmWorker(
           giveUpSweepRunning = false;
         });
     }
-    if (Date.now() - lastRetainedCourseAlert >= 60 * 60_000) {
-      lastRetainedCourseAlert = Date.now();
-      void alertRetainedCourseStorage().catch((err) =>
-        logger.warn("retained course storage alert failed", { err }),
-      );
+    if (Date.now() >= nextRetainedCourseAlert) {
+      nextRetainedCourseAlert = Date.now() + 60 * 60_000;
+      // (one worker at a time, so that they don't all send the daily alert)
+      void withSessionAdvisoryLock({
+        lockKey: COMPUTE_RETAINED_COURSE_ALERT_LOCK_KEY,
+        fn: alertRetainedCourseStorage,
+      }).catch((err) => {
+        nextRetainedCourseAlert = Date.now() + 10 * 60_000;
+        logger.error("could not tell admins what the site pays for", { err });
+      });
     }
     if (!vmFundingRunning) {
       vmFundingRunning = true;

@@ -48,18 +48,20 @@ export function cumulativeVmCharge(
   };
 }
 
-/** What a final settlement takes from the reserves of its pool and grant: all
- * the reservation has left. A reserve is smaller than what its reservations
- * have left only if its accounting is wrong. The settlement must still succeed,
- * or the hold never closes, so it then takes only what the other reservations
- * don't need, never more than there is. `short` is the rest; the audit reports
- * it.
+/** What a settlement takes from the reserves of its pool and grant: what it
+ * charges, and at the end all the reservation has left. A reserve is smaller
+ * than what its reservations have left only if its accounting is wrong. The
+ * settlement must still succeed, or the hold never closes, so it then takes
+ * only what the other reservations don't need, never more than there is.
+ * `short` is the rest, over all settlements of this reservation; the audit
+ * reports it. The pool and grant are locked, so the others can't change.
  */
-async function finalReductions(
+async function reserveReductions(
   client: PoolClient,
   row: VmFundingReservation,
   reserved: { pool_usd: string; grant_usd: string },
   reduction: string,
+  previous?: { pool_usd: string; grant_usd: string },
 ) {
   const {
     rows: [others],
@@ -77,12 +79,14 @@ async function finalReductions(
   const pool_usd = take("pool_usd");
   const grant_usd = take("grant_usd");
   if (pool_usd === reduction && grant_usd === reduction)
-    return { pool_usd, grant_usd };
+    return { pool_usd, grant_usd, short: previous };
+  const missing = (taken: string, before = "0") =>
+    moneyToDbString(toDecimal(reduction).minus(taken).plus(before));
   const short = {
-    pool_usd: moneyToDbString(toDecimal(reduction).minus(pool_usd)),
-    grant_usd: moneyToDbString(toDecimal(reduction).minus(grant_usd)),
+    pool_usd: missing(pool_usd, previous?.pool_usd),
+    grant_usd: missing(grant_usd, previous?.grant_usd),
   };
-  logger.warn("a final settlement found less reserved than its hold", {
+  logger.warn("a settlement found less reserved than its hold needs", {
     reservation: row.id,
     short,
   });
@@ -390,15 +394,23 @@ export async function settleComputeVmFundingLocal(
     const allocatedExact = toDecimal(running.exact)
       .plus(storage.exact)
       .plus(allocatedEgress);
-    const allocatedCharged = moneyRoundToCents(allocatedExact);
     const payerExact = pool
       ? toDecimal(running.exact).plus(storage.exact).plus(egressExact)
       : allocatedExact;
     const payerCharged = moneyRoundToCents(payerExact);
-    const payerEgressOverage = payerCharged.minus(allocatedCharged);
     const previousPayerEgressOverage = toDecimal(
       previous?.payer_egress_overage_usd ?? 0,
     );
+    // Both amounts are rounded, so their difference can fall by a cent while
+    // the usage grows. The overage then stays as it was, and the allocation
+    // takes the rest: no part of a posted charge is ever reversed.
+    const roundedOverage = payerCharged.minus(
+      moneyRoundToCents(allocatedExact),
+    );
+    const payerEgressOverage = roundedOverage.gt(previousPayerEgressOverage)
+      ? roundedOverage
+      : previousPayerEgressOverage;
+    const allocatedCharged = payerCharged.minus(payerEgressOverage);
     const allocationDelta = allocatedCharged.minus(row.spent_usd);
     const overageDelta = payerEgressOverage.minus(previousPayerEgressOverage);
     const purchaseDelta = allocationDelta.plus(overageDelta);
@@ -407,8 +419,8 @@ export async function settleComputeVmFundingLocal(
     const protectedRemaining = toDecimal(binding.protected_usd).minus(
       storage.charged,
     );
-    // A course resource is kept after its hold ends. From then on the site pays
-    // (retained-course-storage.ts), so that storage is not an overrun, and
+    // A course resource is kept after its hold ends, and the site pays from then
+    // on (retained-course-storage.ts). So that storage is not an overrun, and
     // nothing is left to hold credit for.
     const holdEnd = new Date(binding.storage_delete_at);
     const holdEnded = !!pool && !!storageEnd && storageEnd >= holdEnd;
@@ -520,14 +532,14 @@ export async function settleComputeVmFundingLocal(
     const reduction = moneyToDbString(allocationDelta.plus(release));
     let releaseShort: { pool_usd: string; grant_usd: string } | undefined;
     if (pool && grant) {
-      let taken = { pool_usd: reduction, grant_usd: reduction };
-      if (finalized)
-        ({ short: releaseShort, ...taken } = await finalReductions(
-          client,
-          row,
-          { pool_usd: pool.reserved_usd, grant_usd: grant.reserved_usd },
-          reduction,
-        ));
+      const { short, ...taken } = await reserveReductions(
+        client,
+        row,
+        { pool_usd: pool.reserved_usd, grant_usd: grant.reserved_usd },
+        reduction,
+        previous?.release_short,
+      );
+      releaseShort = short;
       await client.query(
         "UPDATE compute_funding_pools SET spent_usd=spent_usd+$2,reserved_usd=reserved_usd-$3,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
         [pool.id, moneyToDbString(allocationDelta), taken.pool_usd],

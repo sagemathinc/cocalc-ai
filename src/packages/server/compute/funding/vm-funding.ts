@@ -5,7 +5,6 @@
 
 import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import getPool from "@cocalc/database/pool";
-import { recordRetainedCourseStorage } from "./retained-course-storage";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
@@ -483,22 +482,6 @@ async function meterLockedVm(
         : undefined);
     return { start, closedAt, end: end ?? asOf };
   };
-  const timing = interval(vm.instance_generation);
-  // The boot disk of a VM that has run, once its hold has ended. Recorded before
-  // the settlements: the site pays also while one of them fails.
-  if (timing.closedAt && snapshot.meter_instances.some((i) => i.running_at))
-    await recordRetainedCourseStorage({
-      kind: "vm",
-      resource: vm,
-      held_until: new Date(
-        Math.max(
-          Date.parse(binding.storage_delete_at),
-          timing.closedAt.valueOf(),
-        ),
-      ),
-      until: vm.deleted_at ?? asOf,
-      rate: vm.metadata.billing.stopped_rate,
-    });
   for (const prior of vm.metadata.billing.course_funding.history ?? []) {
     const timing = interval(
       prior.binding.resource_generation,
@@ -524,6 +507,7 @@ async function meterLockedVm(
           new Date(prior.running_until),
     });
   }
+  const timing = interval(vm.instance_generation);
   const result = await (
     await payerApi(binding.payer_account_id)
   ).settleComputeVmFunding({

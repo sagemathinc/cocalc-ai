@@ -212,20 +212,40 @@ the originating operation before attempting a correction.
 The end of course funding stops a VM but never queues the deletion of a course
 VM or volume. The storage reserve pays for the stopped disk until the binding's
 `storage_delete_at` (up to 72 hours). Settlement then releases the rest of the
-hold, so the pool can close, and the site pays: `compute_site_funded_usage` gets
-the disk's cost with the reason `course-funding-ended`, and nothing more is
-charged to the instructor or the student. A daily admin alert lists these
-resources with their monthly cost.
+hold, so the pool can close, and the site pays. Nothing more is charged to the
+instructor or the student.
 
-A hold that can't be closed does not hide this cost. The site's part is recorded
-whether or not settlement succeeds, and a kept resource that has not settled for
-an hour is listed first in the alert, marked as failing. If the pool or grant has
-less reserved than the hold (its accounting is wrong), the final settlement still
-charges all recorded usage, but takes from the reserve only what other
-reservations don't need, and closes the hold. The payer audit reports this as
-`settlement_release_short`; the amounts are in the reservation's
-`pricing_snapshot.meter.release_short`. Any other failure, such as missing
-backing, stays marked until its cause is corrected.
+**The site's cost is shown, not booked.** There are no rows for it in
+`compute_site_funded_usage` or `purchases`. Once a day, admins get an alert with
+every course VM and volume past the end of its last hold, its estimated cost per
+month and so far, and the total. The estimate uses the confirmed size of a
+volume, never a growth that was only requested. The provider's invoice has the
+exact amounts.
+
+A resource is listed until the provider confirms its deletion, whether or not
+its settlement works. These problems are marked and listed first:
+
+- `SETTLEMENT FAILING`: not settled for an hour.
+- `HOLD STILL OPEN`: settled, but the instructor's credit is still held, for
+  example because the network usage of the last run isn't measured yet.
+- `NOT CONFIRMED AS STOPPED`: priced at its running rate.
+- `CREATION NOT CONFIRMED`: the create was interrupted, so there may be a disk.
+- `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`.
+
+If no admin can be told, the worker logs an error and tries again after ten
+minutes.
+
+If the pool or grant has less reserved than its holds (its accounting is wrong),
+settlement still charges all recorded usage, but takes from the reserve only
+what other reservations don't need, and closes the hold at its end. The payer
+audit reports this as `settlement_release_short`; the amounts are in the
+reservation's `pricing_snapshot.meter.release_short`. Any other failure, such as
+missing backing, stays marked until its cause is corrected.
+
+A worker from before this rule may have queued deletions because funding ended.
+They are taken back if no worker has begun them and nobody else asked for the
+deletion. During a rolling upgrade, an old worker can still delete until it is
+replaced.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.

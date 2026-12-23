@@ -116,7 +116,7 @@ export async function auditFundingSnapshot(
       UNION ALL SELECT 'purchase_attribution_mismatch',a.purchase_id::text,'Attributed amount or payer differs from the purchase ledger.'
         FROM compute_funding_purchase_attributions a JOIN purchases p ON p.id=a.purchase_id
         WHERE a.payer_account_id=$1 AND (a.charged_usd<>p.cost OR a.payer_account_id<>p.account_id)
-      UNION ALL SELECT 'settlement_release_short',resource_id::text,'The final settlement could not give back the whole hold: its pool or grant had less reserved.'
+      UNION ALL SELECT 'settlement_release_short',resource_id::text,'Settlements could not take their whole amount from the reserves: the pool or grant had less reserved than its reservations have left.'
         FROM reservation_totals WHERE pricing_snapshot#>'{meter,release_short}' IS NOT NULL
       UNION ALL SELECT 'uncertain_resource',resource_id::text,'Provider work is uncertain; retain its backing until reconciled.'
         FROM reservation_totals WHERE state='uncertain'

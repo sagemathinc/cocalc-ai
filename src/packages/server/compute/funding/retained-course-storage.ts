@@ -5,147 +5,263 @@
 
 // Nothing that belongs to a course is deleted because its funding ended. When
 // the hold for its stopped storage ends, the hold is released (vm-settlement)
-// and the disk is kept. From then on the site pays: the cost is recorded as
-// site-funded usage, never charged to the student or the instructor, and
-// admins are told about it once a day.
+// and the disk is kept. From then on the site pays. That cost is not booked
+// anywhere: it is estimated from the resources themselves, and admins are told
+// about it once a day.
 
-import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import getAdmins from "@cocalc/server/accounts/admins";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { toDecimal } from "@cocalc/util/money";
+import { vmHasBootStorage } from "../boot-storage";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
+import { effectiveComputeVolumeSizeGb } from "../volume-size";
 
-const RECORD_INTERVAL_MS = 5 * 60_000;
 const ALERT_INTERVAL_MINUTES = 24 * 60;
 const ALERT_MAX_LISTED = 50;
-const SETTLEMENT_FAILING_MINUTES = 60;
+const OVERDUE_MS = 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
 const HOURS_PER_MONTH = 730;
 
-interface Rate {
+const hourlyCost = (rate?: {
   hourly_cost_usd?: string | number;
   provider_hourly_cost_usd?: string | number;
-  pricing_snapshot?: unknown;
+}) => toDecimal(rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd ?? 0);
+
+export interface RetainedCourseResource {
+  kind: "VM" | "Volume";
+  id: string;
+  name: string;
+  owner_account_id: string;
+  /** the end of its last hold */
+  since: Date;
+  hourly: ReturnType<typeof toDecimal>;
+  /** what an admin has to look at */
+  problems: string[];
 }
 
-const hourlyCost = (rate?: Rate) =>
-  toDecimal(rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd ?? 0);
+type Row = { now: Date } & (ComputeVmRow | ComputeVolumeRow);
 
-/** Called under the resource's meter lock. It doesn't depend on settlement: a
- * hold that can't be closed doesn't hide what the site pays. The end of the
- * recorded usage is kept with the funding epoch, so new funding (a restart or
- * a personal agreement) ends the site's part, and is written in the same
- * statement as the usage. */
-export async function recordRetainedCourseStorage(opts: {
-  kind: "vm" | "volume";
-  resource: ComputeVmRow | ComputeVolumeRow;
-  /** the end of what the course paid for */
-  held_until: Date;
-  /** the deletion, or now */
-  until: Date;
-  rate?: Rate;
-}): Promise<void> {
-  const { kind, resource, until, rate } = opts;
-  const funding = resource.metadata.billing.course_funding;
-  if (funding.binding.source.kind !== "course") return;
-  const recorded: string | undefined = funding.site_funded_through;
-  const from = recorded ? new Date(recorded) : opts.held_until;
-  const ms = until.valueOf() - from.valueOf();
-  if (ms <= 0) return;
-  if (recorded && !resource.deleted_at && ms < RECORD_INTERVAL_MS) return;
-  await getPool().query(
-    `WITH resource AS (
-       UPDATE ${kind === "vm" ? "compute_vms" : "compute_volumes"}
-       SET metadata=jsonb_set(metadata,'{billing,course_funding,site_funded_through}',to_jsonb($5::text))
-       WHERE id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3
-         AND metadata#>>'{billing,course_funding,site_funded_through}' IS NOT DISTINCT FROM $4::text
-       RETURNING id,owner_account_id,project_id,provider,region)
-     INSERT INTO compute_site_funded_usage (id,resource_kind,resource_id,owner_account_id,project_id,
-       provider,region,usage_kind,quantity,unit,provider_cost_usd,started_at,ended_at,metadata,created_at)
-     SELECT $1,$6,id,owner_account_id,project_id,provider,region,$7,$8,'seconds',$9,$10,$5::timestamptz,$11,NOW()
-     FROM resource
-     ON CONFLICT (resource_kind,resource_id,usage_kind,started_at,ended_at) DO NOTHING`,
-    [
-      randomUUID(),
-      resource.id,
-      funding.funding_epoch,
-      recorded ?? null,
-      until.toISOString(),
-      kind,
-      kind === "vm" ? "stopped" : "storage",
-      ms / 1000,
-      hourlyCost(rate).mul(ms).div(3600_000).toFixed(9),
-      from,
-      {
-        reason: "course-funding-ended",
-        pricing_snapshot: rate?.pricing_snapshot,
-      },
-    ],
-  );
+/** The storage and its cost, whatever its funding says. Undefined if there is
+ * none. */
+function retainedVm(vm: ComputeVmRow) {
+  const { billing, provider_create } = vm.metadata;
+  const problems: string[] = [];
+  if (!vmHasBootStorage(vm)) {
+    // An unanswered create may have made a disk. Without one there is none.
+    if (provider_create?.state !== "pending") return;
+    problems.push("CREATION NOT CONFIRMED, it may have a disk");
+  }
+  const stopped = vm.stopped_at != null;
+  if (!stopped) problems.push("NOT CONFIRMED AS STOPPED");
+  return {
+    problems,
+    hourly: hourlyCost(
+      (!stopped && billing.running_rates?.[vm.effective_pricing_model]) ||
+        billing.stopped_rate,
+    ),
+  };
 }
 
-/** At most one alert a day, listing what the site pays for now. A successful
- * settlement sets billing_updated_at, and the worker settles at every sweep, so
- * an old one means that settlement keeps failing (for any reason, also if
- * nothing could be recorded): these are marked and listed first. */
-export async function alertRetainedCourseStorage(): Promise<void> {
-  const { rows } = await getPool().query<{
-    kind: string;
-    id: string;
-    name: string;
-    owner_account_id: string;
-    since: string;
-    rate: Rate | null;
-    settled_at: Date | null;
-    failing: boolean;
-  }>(
-    `SELECT kind,id,name,owner_account_id,since,rate,billing_updated_at AS settled_at,failing
-     FROM (SELECT *,metadata#>>'{billing,course_funding,binding,storage_delete_at}' AS since,
-       COALESCE(billing_updated_at<=NOW()-$2*interval '1 minute',TRUE) AS failing FROM (
-       SELECT 'VM' AS kind,id,name,owner_account_id,owning_bay_id,metadata,desired_state,deleted_at,billing_updated_at,
-         metadata#>'{billing,stopped_rate}' AS rate FROM compute_vms
-       UNION ALL
-       SELECT 'Volume',id,name,owner_account_id,owning_bay_id,metadata,desired_state,deleted_at,billing_updated_at,
-         metadata#>'{billing,rate}' FROM compute_volumes) r) resources
-     WHERE owning_bay_id=$1 AND deleted_at IS NULL AND desired_state<>'deleted'
-       AND (metadata#>>'{billing,course_funding,site_funded_through}' IS NOT NULL
-         OR (failing AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
-           AND since::timestamptz<=NOW()))`,
-    [getConfiguredBayId(), SETTLEMENT_FAILING_MINUTES],
-  );
-  if (!rows.length) return;
-  const resources = rows
-    .map((row) => ({
-      ...row,
-      monthly: hourlyCost(row.rate ?? undefined).mul(HOURS_PER_MONTH),
-    }))
-    .sort(
-      (a, b) =>
-        Number(b.failing) - Number(a.failing) || b.monthly.cmp(a.monthly),
+function retainedVolume(volume: ComputeVolumeRow) {
+  const { billing, provider } = volume.metadata;
+  const problems: string[] = [];
+  if (!volume.ready_at)
+    problems.push("CREATION NOT CONFIRMED, it may not exist");
+  // The rate is that of the wanted size, also if the volume never grew to it.
+  const billed = (size_gb: number) =>
+    effectiveComputeVolumeSizeGb(volume.provider, size_gb);
+  const priced = billed(volume.desired_size_gb);
+  const confirmed = volume.ready_at
+    ? billed(provider?.size_gb ?? volume.effective_size_gb)
+    : priced;
+  if (volume.ready_at && volume.state === "failed")
+    problems.push(`FAILED: ${volume.error ?? "unknown error"}`);
+  return {
+    problems,
+    hourly: hourlyCost(billing.rate).mul(confirmed).div(priced),
+  };
+}
+
+/** Every VM and volume of a course whose last hold has ended and whose deletion
+ * the provider has not confirmed. Doesn't depend on whether its settlement
+ * works: that is one of the problems it reports. */
+export async function listRetainedCourseStorage(): Promise<
+  RetainedCourseResource[]
+> {
+  const result: RetainedCourseResource[] = [];
+  for (const [kind, table] of [
+    ["VM", "compute_vms"],
+    ["Volume", "compute_volumes"],
+  ] as const) {
+    const { rows } = await getPool().query<Row>(
+      `SELECT *,clock_timestamp() AS now FROM ${table}
+       WHERE owning_bay_id=$1 AND deleted_at IS NULL
+         AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+         AND (metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=clock_timestamp()`,
+      [getConfiguredBayId()],
     );
-  const failing = resources.filter((r) => r.failing).length;
-  const total = resources.reduce((sum, r) => sum.plus(r.monthly), toDecimal(0));
+    for (const row of rows) {
+      const funding = row.metadata.billing.course_funding;
+      // A grown volume has one more hold for each growth.
+      const since = Math.max(
+        ...[funding, ...(funding.growth ?? [])]
+          .filter((slice) => slice.binding)
+          .map((slice) => Date.parse(slice.binding.storage_delete_at)),
+      );
+      const ended = row.now.valueOf() - since;
+      if (ended < 0) continue;
+      let storage: ReturnType<typeof retainedVm>;
+      try {
+        storage =
+          kind === "VM"
+            ? retainedVm(row as ComputeVmRow)
+            : retainedVolume(row as ComputeVolumeRow);
+      } catch (err) {
+        // one bad row (e.g. a provider that was removed) doesn't hide the rest
+        storage = { hourly: toDecimal(0), problems: [`COST UNKNOWN: ${err}`] };
+      }
+      const problems: string[] = [];
+      if (ended >= OVERDUE_MS) {
+        // A successful settlement sets billing_updated_at, and the worker
+        // settles at every sweep.
+        const settled = row.billing_updated_at;
+        if (!settled || row.now.valueOf() - settled.valueOf() >= OVERDUE_MS)
+          problems.push(
+            `SETTLEMENT FAILING, last settled ${settled?.toISOString() ?? "never"}`,
+          );
+        else if (toDecimal(funding.committed_usd ?? 0).gt(0))
+          problems.push("HOLD STILL OPEN");
+      }
+      if (row.desired_state === "deleted" && storage)
+        problems.push("DELETION NOT CONFIRMED");
+      if (!storage && !problems.length) continue;
+      result.push({
+        kind,
+        id: row.id,
+        name: row.name,
+        owner_account_id: row.owner_account_id,
+        since: new Date(since),
+        hourly: storage?.hourly ?? toDecimal(0),
+        problems: [...problems, ...(storage?.problems ?? [])],
+      });
+    }
+  }
+  return result.sort(
+    (a, b) =>
+      Number(b.problems.length > 0) - Number(a.problems.length > 0) ||
+      b.hourly.cmp(a.hourly),
+  );
+}
+
+/** At most one alert a day, listing what the site pays for now, problems first.
+ * Throws if it can't be delivered, so that the worker tries again. */
+export async function alertRetainedCourseStorage(): Promise<void> {
+  const resources = await listRetainedCourseStorage();
+  if (!resources.length) return;
+  const to_ids = await getAdmins();
+  if (!to_ids.length)
+    throw new Error(
+      `no admin to tell about ${resources.length} course VMs and volumes the site pays for`,
+    );
+  const now = Date.now();
+  const soFar = (r: RetainedCourseResource) =>
+    r.hourly.mul(Math.max(0, now - r.since.valueOf())).div(HOUR_MS);
+  const sum = (f: (r: RetainedCourseResource) => typeof r.hourly) =>
+    resources.reduce((total, r) => total.plus(f(r)), toDecimal(0)).toFixed(2);
+  const monthly = (r: RetainedCourseResource) => r.hourly.mul(HOURS_PER_MONTH);
+  const problems = resources.filter((r) => r.problems.length).length;
   const listed = resources.slice(0, ALERT_MAX_LISTED);
   await adminAlert({
     subject: `Course VMs and volumes without funding (bay ${getConfiguredBayId()})`,
     body: [
-      `The site pays for ${resources.length} stopped course VMs and volumes whose course funding ended: about $${total.toFixed(2)}/month in total. They are not deleted automatically, and nobody else is charged.`,
-      ...(failing
+      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. They are not deleted automatically, and nobody else is charged. These are estimates; the cost is not booked anywhere.`,
+      ...(problems
         ? [
             "",
-            `Settlement keeps failing for ${failing} of them, so their course hold may still be open and their last charges missing. Run the payer funding audit.`,
+            `${problems} of them, listed first, have a problem. If a settlement keeps failing or a hold is still open, the instructor's credit stays reserved and the last charges may be missing: run the payer funding audit, and check that the VM's network usage is being measured. For anything not confirmed, check the provider's console.`,
           ]
         : []),
       "",
       ...listed.map(
         (r) =>
-          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${r.monthly.toFixed(2)}/month since ${r.since}${r.failing ? ` - SETTLEMENT FAILING, last settled ${r.settled_at?.toISOString() ?? "never"}` : ""}`,
+          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${monthly(r).toFixed(2)}/month since ${r.since.toISOString()}, $${soFar(r).toFixed(2)} so far${r.problems.map((p) => ` - ${p}`).join("")}`,
       ),
       ...(resources.length > listed.length
         ? [`- and ${resources.length - listed.length} more`]
         : []),
     ].join("\n"),
+    to_ids,
     dedupMinutes: ALERT_INTERVAL_MINUTES,
     dedupBySubject: true,
+    errorOnFail: true,
   });
+}
+
+const fundingDeletion = (kind: "vm" | "volume", id: string, epoch: string) =>
+  `${kind === "vm" ? "course-delete" : "course-volume-delete"}:${id}:${epoch}`;
+
+/** A worker from before this rule may have queued the deletion of a course's VM
+ * or volume because its funding ended. That is taken back if no worker has
+ * begun it, and if nothing else wants the deletion: a user's request (which is
+ * not queued again while this one is, but is recorded as an event), or any
+ * other queued deletion. An expiry is found again by the expiry sweep.
+ * Returns whether it was taken back. */
+export async function keepFromFundingDeletion(
+  kind: "vm" | "volume",
+  resource: ComputeVmRow | ComputeVolumeRow,
+): Promise<boolean> {
+  const funding = resource.metadata?.billing?.course_funding;
+  if (
+    resource.desired_state !== "deleted" ||
+    resource.deleted_at ||
+    funding?.binding?.source?.kind !== "course"
+  )
+    return false;
+  const [table, action, kept] =
+    kind === "vm"
+      ? [
+          "compute_vms",
+          "delete",
+          "desired_state='stopped',state=CASE WHEN r.stopped_at IS NULL THEN 'stopping' ELSE 'stopped' END",
+        ]
+      : [
+          "compute_volumes",
+          "delete_volume",
+          "desired_state='ready',state=CASE WHEN r.ready_at IS NULL THEN 'failed' ELSE 'ready' END",
+        ];
+  const { rowCount } = await getPool().query(
+    `UPDATE ${table} r SET ${kept},updated_at=NOW()
+     WHERE r.id=$1 AND r.desired_state='deleted' AND r.deleted_at IS NULL
+       AND r.metadata#>>'{billing,course_funding,funding_epoch}'=$2
+       AND EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=r.id AND action=$3
+         AND idempotency_key=$4 AND payload->>'funding_epoch'=$2
+         AND state IN ('queued','in_progress') AND attempt=0)
+       AND NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=r.id AND action=$3
+         AND idempotency_key<>$4 AND state IN ('queued','in_progress'))
+       AND NOT EXISTS (SELECT 1 FROM compute_resource_events WHERE resource_id=r.id AND action='delete' AND status='requested')`,
+    [
+      resource.id,
+      funding.funding_epoch,
+      action,
+      fundingDeletion(kind, resource.id, funding.funding_epoch),
+    ],
+  );
+  return !!rowCount;
+}
+
+/** Whether this work is such a deletion, which no longer applies. */
+export function isWithdrawnFundingDeletion(
+  kind: "vm" | "volume",
+  resource: ComputeVmRow | ComputeVolumeRow,
+  idempotency_key: string,
+): boolean {
+  const funding = resource.metadata?.billing?.course_funding;
+  return (
+    resource.desired_state !== "deleted" &&
+    funding?.binding?.source?.kind === "course" &&
+    idempotency_key ===
+      fundingDeletion(kind, resource.id, funding.funding_epoch)
+  );
 }
