@@ -6,7 +6,13 @@
 // Restoring and saving a VM's /home, on a real database and with the real commands
 // in a real shell. The stand-ins are in __tests__/fake-vm.ts.
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { getPool } from "@cocalc/server/test";
 import {
@@ -126,6 +132,25 @@ describe("starting", () => {
         existsSync(join(server_.home, ".cocalc-managed-vm", "ssh-host-keys")),
       ).toBe(false);
     }
+    // also if the save has one
+    const saved_ = join(volume.dir, volume.head!.snapshot, ".ssh");
+    writeFileSync(join(saved_, "ssh_host_key"), "");
+    const third = await nextServer(vm, volume);
+    await start(third);
+    expect(readdirSync(join(third.home, ".ssh"))).toEqual(["id_ed25519"]);
+  });
+
+  test("the key file that the password opened is remembered for the next run", async () => {
+    const { vm, volume, server } = await saved();
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect((await volumeOf(vm)).key_file).toBe("c".repeat(64));
+    await start(await nextServer(vm, volume));
+    expect(volume.runs.map(({ op, key_file }) => [op, key_file])).toEqual([
+      ["init", null],
+      ["push", null],
+      ["push", null],
+      ["pull", "c".repeat(64)],
+    ]);
   });
 
   test("a save that doesn't fit the disk with room to spare: nothing is restored", async () => {
