@@ -230,7 +230,7 @@ export async function settleComputeVmFundingLocal(
     const {
       rows: [{ now }],
     } = await client.query<{ now: Date }>("SELECT clock_timestamp() AS now");
-    const runEnd = new Date(fundingDate(opts.running_until));
+    let runEnd = new Date(fundingDate(opts.running_until));
     const storageEnd =
       opts.stopped_until == null
         ? undefined
@@ -327,6 +327,16 @@ export async function settleComputeVmFundingLocal(
       fundingConflict(
         "Egress watermark cannot rewind or extend into the future.",
       );
+    // A stop can be found later, with the provider's own time: just before the
+    // last answer that the VM runs, up to which it was metered. The run then
+    // ends there. (Ignored as older, it would leave the hold open for good.)
+    if (
+      previous?.running_started_at &&
+      storageEnd &&
+      runEnd < new Date(previous.running_until) &&
+      storageEnd >= new Date(previous.running_until)
+    )
+      runEnd = new Date(previous.running_until);
     // A confirmed cutover is authoritative even if an older worker observed
     // the prior epoch beyond it. The charge calculation below still refuses
     // any reversal of an already-posted charge; that needs reconciliation.

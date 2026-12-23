@@ -33,6 +33,7 @@ import {
   checkComputeVmFundingLocal,
   reserveComputeVmFundingLocal,
 } from "./funding/vm-reservations";
+import { elapse } from "./funding/__tests__/elapse";
 import { fundingResourceFixtures } from "./funding/__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "./funding/__tests__/rollout-fixture";
 import { ComputeCapacityError } from "./providers/types";
@@ -1913,6 +1914,54 @@ describe("course-funded", () => {
       }
     },
     120_000,
+  );
+
+  // The answer "running" can arrive after the provider's own stop time, and is
+  // metered. The run then ends where it was metered to: a settlement that was
+  // refused as older would leave the course's hold open for good.
+  it.each([
+    ["after the last answer that it runs", 90_000, 0.15],
+    ["while that answer was on its way", 59_800, 0.1],
+  ])(
+    "a stop found later, from %s: the course pays for it, then the storage until the hold ends",
+    async (_when, ranMs, expected) => {
+      setTime(Date.now());
+      const { vm, charge } = await courseVm("gcp");
+      const reservation = async () =>
+        (
+          await getPool().query(
+            `SELECT state, pricing_snapshot#>>'{meter,running_until}' AS ran_until
+               FROM compute_funding_reservations WHERE resource_id=$1`,
+            [vm.id],
+          )
+        ).rows[0];
+      expect(await charge()).toBe(0.1);
+      instance = "stopped";
+      lastStopAt = new Date(opened + ranMs).toISOString();
+      await work(vm, "reconcile", stoppedAt + 12_000);
+      expect(await instanceStoppedAt(vm)).toBe(opened + ranMs);
+      const ranUntil = new Date(opened + Math.max(ranMs, MINUTE)).toISOString();
+      for (let i = 0; i < 2; i += 1) {
+        expect(await charge()).toBe(expected);
+        expect(await reservation()).toEqual({
+          state: "settling",
+          ran_until: ranUntil,
+        });
+      }
+
+      const { payer_account_id } = vm.metadata.billing.course_funding.binding;
+      await elapse([payer_account_id, vm.owner_account_id], 80 * 60);
+      const row = (await getComputeVmById(vm.id))!;
+      const settled = (await meterCourseVm(row, false, {
+        bytes: 0,
+        complete_through: new Date().toISOString(),
+        finalized: false,
+      }))!;
+      expect((await reservation()).state).toBe("settled");
+      expect(Number(settled.committed_usd)).toBe(0);
+      // (72 hours of storage at $0.01)
+      expect(Number(settled.charged_usd)).toBeCloseTo(expected + 0.72, 6);
+    },
   );
 
   it("deleted while its stop is owed, and settled by the funding recovery first: charged until the stop", async () => {
