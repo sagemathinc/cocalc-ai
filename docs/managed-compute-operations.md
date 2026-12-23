@@ -172,6 +172,10 @@ made and tested first.
    developer has decided that what the new version does with it is right.
 
 6. On every bay, install the new version without starting a hub, and create the table.
+   **Run this step on a test bay first**, together with the stop before it and the start
+   after it: it was worked out by reading the scripts and unit files, and hasn't been
+   tried on a bay.
+
    In its full mode `upgrade-bay-release.sh` starts the target, and with it the hubs,
    before it runs the migrations, so don't use that mode here:
    - `upgrade-bay-release.sh` with its usual options for the bay and the bundle, and
@@ -187,8 +191,9 @@ made and tested first.
      it succeeded.
    - The table must be there: `SELECT to_regclass('resource_billing_ends');` shows its
      name, not an empty row.
-7. When all of this has succeeded on **every** bay that is to run, check once more with the command of
-   step 4 that nothing was started, and that no hub ran in between:
+
+7. When all of this has succeeded on **every** bay that is to run, check once more with
+   the command of step 4 that nothing was started, and that no hub ran in between:
    `journalctl -u 'cocalc-bay-hub@*' --since '<time of the stop>'` shows no start. If one
    ran, start over at step 3. Then, on each bay:
    - `systemctl start cocalc-bay.target` starts the hubs, billing, the Conat services and
