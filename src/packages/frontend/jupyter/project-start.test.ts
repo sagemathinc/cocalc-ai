@@ -150,6 +150,7 @@ describe("ensureProjectRunningForJupyter", () => {
 
     expect(start_project).toHaveBeenCalledWith("project-1", {
       autostart: true,
+      waitForStart: true,
     });
     expect(result).toEqual({
       initialState: "stopped",
@@ -206,6 +207,7 @@ describe("ensureProjectRunningForJupyter", () => {
 
     expect(start_project).toHaveBeenCalledWith("project-1", {
       autostart: true,
+      waitForStart: true,
     });
     expect(result).toEqual({
       initialState: "stopped",
@@ -213,6 +215,25 @@ describe("ensureProjectRunningForJupyter", () => {
       wasRunning: false,
     });
     expect(getProjectState).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails if the start does, instead of waiting for good", async () => {
+    // (as start_project does: it only throws if asked to wait for the outcome)
+    const store = new ProjectsStore("stopped");
+    const start_project = jest.fn(async (_project_id: string, opts?: any) => {
+      if (opts?.waitForStart) throw Error("no such image");
+    });
+    await expect(
+      ensureProjectRunningForJupyter({
+        redux: {
+          getStore: () => store as any,
+          getActions: () => ({ start_project }),
+        },
+        project_id: "project-1",
+        isClosed: () => false,
+        getProjectState: projectStateFromStore(store),
+      }),
+    ).rejects.toThrow("no such image");
   });
 
   it("does not autostart when automatic starts are disabled", async () => {

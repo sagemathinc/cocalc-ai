@@ -1078,6 +1078,13 @@ export const TABLE_OWNERSHIP = {
     notes:
       "Account-owned metering replay evidence, moved with financial state. Physical resource identities remain unchanged.",
   }),
+  ...entries(["resource_billing_ends"], {
+    ownership: "account-home",
+    authority: "account_id",
+    portability: "portable",
+    notes:
+      "Which billing terms of a resource are over for this account. Kept beside its purchases, and moved with financial state. Physical resource identities remain unchanged.",
+  }),
   ...entries(["compute_site_funded_usage"], {
     ownership: "stable-bay",
     authority: "local",
