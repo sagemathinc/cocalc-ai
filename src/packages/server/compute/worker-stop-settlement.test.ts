@@ -2028,6 +2028,36 @@ describe("a stop that the provider does not confirm", () => {
     },
   );
 
+  it.each(["gcp", "nebius"] as const)(
+    "%s: a stop refused in an error state: at the next looks nothing is released, settled or recorded as stopped, until the stop is confirmed",
+    async (provider) => {
+      const vm = await runningVm(provider, { public_address_id: "addr-1" });
+      answer("an error");
+      await expect(work(vm, "stop", stoppedAt)).rejects.toThrow(stopFails);
+      const untouched = async () => {
+        expect(steps).not.toContain("release address");
+        expect(steps).not.toContain("detach");
+        const row = (await getComputeVmById(vm.id))!;
+        expect(row.stopped_at).toBeNull();
+        expect(row.state).not.toBe("stopped");
+        expect(row.public_ip).toBe(vm.public_ip);
+        expect(row.metadata.pending_stop_settlement).toBeUndefined();
+        expect(await ledger(vm)).toEqual(open);
+      };
+      await untouched();
+      for (const minutes of [1, 2, 10, 20, 30, 40, 50]) {
+        await look(vm, stoppedAt + minutes * MINUTE);
+        await untouched();
+      }
+      const stopped = stoppedAt + 55 * MINUTE;
+      confirm(stopped);
+      steps.length = 0;
+      await look(vm, stopped);
+      expect(steps).toContain("release address");
+      await expectSettled(vm, stopped);
+    },
+  );
+
   // (its stop returned, so its run is settled; its instance still costs the site)
   it("a VM already marked stopped whose instance turns out not to have completed the stop: alerted too", async () => {
     const vm = await runningVm("gcp");
