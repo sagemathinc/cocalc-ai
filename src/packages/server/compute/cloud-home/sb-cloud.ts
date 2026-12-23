@@ -19,9 +19,14 @@
 //   nothing (exit 2);
 // - pull and push always use /home/user itself: sb-cloud remembers a folder by
 //   its path, so one that is renamed after its pull has no base to push from;
-// - a volume is never pushed before its own pull exited 0, and only after a
-//   check on the VM that the folder is still the restored one (a push can't
-//   be built without that check, see sbCloudPushCommand);
+// - a volume that was ever saved, or may have been, is never pushed before its
+//   own pull on this server finished. Only the first save has no pull before it
+//   (there is nothing to pull): only if the hub's own durable record says that
+//   the volume was never saved, after an init that succeeded, and with R2
+//   explicitly reporting no HEAD;
+// - every push first checks on the VM that the folder is still the one this
+//   server started from (a push can't be built without that check, see
+//   sbCloudPushCommand);
 // - a commit is confirmed by its HEAD, not only by exit 0, and never by a
 //   snapshot being there: a push that failed can leave one behind;
 // - no failure is ever read as "this volume is new".
@@ -202,8 +207,10 @@ function guardedFolder(v: RestoredVolume): GuardedFolder {
   };
 }
 
-/** Records on the VM that /home/user is the restored folder. Run only once the
- * restore is complete; without it no push runs. */
+/** Records on the VM that /home/user is the folder this server started from;
+ * without it no push runs. Run only once the restore is complete and checked, or
+ * for the first save of a volume that was never saved
+ * (docs/managed-vm-cloud-home.md: "The first save"). */
 export function markRestoredCommand(v: RestoredVolume): string {
   return markFolderCommand(guardedFolder(v));
 }

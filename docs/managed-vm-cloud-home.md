@@ -25,12 +25,17 @@ build of sagebrush-agent `2a7cff2`. It lacks these flags and checks:
 | `key_file`, `SBCLOUD_KEY_FILE`                         | a volume with many key files can take minutes to open              |
 | the check for a HEAD that names an incomplete snapshot | that HEAD problem isn't reported (other HEAD problems are: exit 5) |
 
+Its checksum can't be verified independently either: nobody can rebuild that exact
+file. The new pin must come from a reproducible build of the tool, with the
+checksum committed in the tool's repository. The same goes for a site that
+overrides the binary (`managed_vm_home_sb_cloud_sha256`).
+
 Until the pin moves to a build with all of these, nothing that a production or
 staging site can reach may run sb-cloud: no caller, API method, maintenance task
 or worker step. As part of moving it:
 
-- record the new build's real `--json` output as test fixtures, and test the
-  parser in `sb-cloud.ts` against them: `head`, `summary.data_added`,
+- record the real `--json` output of that very binary as test fixtures, and test
+  the parser in `sb-cloud.ts` against them: `head`, `summary.data_added`,
   `skipped_total`, `refused`, `key_problem`;
 - remove the notes about the old build in `sb-cloud.ts` and `sb-cloud-binary.ts`.
 
@@ -41,8 +46,14 @@ Pull and push:
 - Always pull into and push from `/home/user` itself, and never rename a folder
   after a pull. sb-cloud remembers a folder by its canonical path, so a renamed
   one has nothing to push from.
-- Push only after a pull on this server ended with exit 0. If a pull failed or
-  was stopped, pull again; never push.
+- A volume that was ever saved, or may have been: push only after a pull on this
+  server finished and was checked (next point). If a pull failed or was stopped,
+  pull again; never push.
+- Mark a folder as restored (`markRestoredCommand`) only if the pull ended with
+  exit 0, its result names a well-formed HEAD that is the version to restore, and
+  it has no `stale_total` (files restored at an older version).
+- A volume that was never saved has nothing to pull: see
+  [The first save](#the-first-save).
 - Every push has `--fail-on-empty` and `--fail-on-skip`. Never use `--force`,
   `--delete-gone` or `sync`.
 - Never run `repair-head --apply` automatically: a person decides.
@@ -53,11 +64,16 @@ Pull and push:
 
 Results:
 
-- A save counts only if sb-cloud reports success with a newer HEAD and no
-  skipped files. An explicit failure in its output wins over exit 0.
+- A save counts only if sb-cloud reports success with a newer HEAD, and nothing
+  in its output speaks against it: any failure marker, unreadable files, skipped
+  files. That wins over exit 0, and a marker counts by being there, also as
+  `null`.
+- Output that was cut is a failure, never a success, also with exit 0. `vm-ssh.ts`
+  keeps 1 MB, and a result lists every index file of the repository. Pass
+  `stdout_cut` on to the parser.
 - Do not repeat these, but alert: exit 2 (wrong build or arguments), exit 3
   (someone else pushed), exit 5 (a problem with HEAD), a password that opens
-  nothing, a refused or emptied folder, skipped files.
+  nothing, a refused or emptied folder, skipped files, output that was cut.
 - Any other failure says nothing about the volume or its password; an sb-cloud
   without `key_problem` doesn't say when the password is wrong. Nothing here
   retries by itself. A caller that does must count its attempts, stop when
@@ -70,7 +86,30 @@ Results:
 - Only a confirmed HEAD is a save. A push that failed can leave a snapshot
   behind that HEAD doesn't name.
 
+`--fail-on-empty` protects a saved home from being replaced by an empty one. It
+doesn't refuse an empty _first_ save.
+
 SSH: nothing may call `vm-ssh.ts` before its host keys are pinned.
+
+## The first save
+
+HEAD doesn't exist before the first push, and a pull then fails with "nothing
+pushed yet". So the first save has no pull before it. It is allowed only if all of
+these hold:
+
+1. the hub's own durable record says that the volume was never saved, and that no
+   push of it was ever started;
+2. `init` succeeded (it may be repeated: it leaves an existing repository alone);
+3. R2 explicitly reports that there is no HEAD (`"head": null` in a result that
+   has nothing against it).
+
+Then the folder is marked, and pushed. A pull that failed, for whatever reason, is
+never a sign of a new volume. Neither is a save that may have happened: once a
+first push was started, the record no longer says "never saved". If a HEAD is
+found then, it is restored with a pull like any other. If none is found on a new
+server, a person must look.
+
+If someone else did save meanwhile, the push exits 3 and changes nothing.
 
 ## What the check before a push covers
 
@@ -103,8 +142,10 @@ A PR that puts these on a VM must first settle:
 
 - **Shorter credentials.** One must outlive the command that uses it, because
   sb-cloud reads it only at the start. A restore only reads, so it can use a
-  read-only credential. A save needs a read-write one for as long as a save may
-  take, not for 3 hours.
+  read-only credential. A pull then can't do its one write, the record of what
+  the folder was restored from (`bases/` in the volume). sb-cloud ignores that
+  failure, so retention must not depend on those records. A save needs a
+  read-write credential for as long as a save may take, not for 3 hours.
 - **A new password after a collaborator is removed**, as an option. sb-cloud has
   no command for it yet. It also wouldn't help against someone who copied the
   volume's key file together with the old password: the two still open whatever
