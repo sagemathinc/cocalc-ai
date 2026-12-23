@@ -65,6 +65,17 @@ describe("SyncClient", () => {
     });
   });
 
+  it("does not touch activity for a client signed in under a non-UUID name", async () => {
+    const syncClient = new SyncClient(
+      createConatClient({
+        id: "conn-system",
+        info: { user: { account_id: "system" } },
+      }) as any,
+    );
+    await syncClient.touch_project("project-under-edit");
+    expect(callHubMock).not.toHaveBeenCalled();
+  });
+
   it("tells the user through the app's hook, if any", () => {
     const syncClient = new SyncClient(createConatClient() as any);
     expect(() => syncClient.alert_message({ title: "x" })).not.toThrow();

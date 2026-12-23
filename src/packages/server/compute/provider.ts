@@ -694,12 +694,22 @@ export async function releaseProviderComputePublicAddress(
   await getComputeProviderAdapter(vm.provider).releasePublicAddress(vm);
 }
 
+/** `beforeSend` runs right before the provider's create request is sent
+ * (inside the provider's create, after its own checks, disks and listing;
+ * not when it adopts an existing instance): from then on the provider may
+ * make an instance even if the call fails. */
 export async function createProviderComputeVm(
   vm: ComputeVmRow,
   volume?: ComputeVolumeRow,
-) {
+  opts?: {
+    /** `account`: the provider account of the very credentials this create
+     * is sent with (a settings change meanwhile does not change it) */
+    beforeSend?: (sent: { account: string | undefined }) => Promise<void>;
+  },
+): Promise<HostRuntime & { scope_account?: string }> {
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
+  const account = adapter.scopeAccount(creds);
   const controllerPublicKey = await ensureComputeVmControllerPublicKey(vm);
   const providerVm: ComputeVmRow = {
     ...vm,
@@ -712,10 +722,19 @@ export async function createProviderComputeVm(
   };
   const subnetwork = await adapter.resolveSubnetwork(vm);
   await adapter.assertNetworkSecurity(config);
-  return await adapter.cloud.createHost(
-    await resolvedSpecFor(providerVm, config, subnetwork, undefined, volume),
-    creds,
+  const spec = await resolvedSpecFor(
+    providerVm,
+    config,
+    subnetwork,
+    undefined,
+    volume,
   );
+  const runtime = await adapter.cloud.createHost(spec, creds, {
+    beforeSend: opts?.beforeSend
+      ? async () => await opts.beforeSend!({ account })
+      : undefined,
+  });
+  return { ...runtime, scope_account: account };
 }
 
 export async function startProviderComputeVm(vm: ComputeVmRow) {
@@ -975,6 +994,90 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
     }
     throw err;
   }
+}
+
+/** The VM's instance name at the provider (fixed when the VM is created, and
+ * the same for every generation). */
+export function providerComputeInstanceName(
+  vm: Pick<ComputeVmRow, "provider_instance_id" | "metadata">,
+): string {
+  return `${vm.metadata?.provider_instance_name ?? vm.provider_instance_id}`;
+}
+
+/** The id of the one listed instance with exactly this name, or undefined
+ * when none has it. More than one is an error, never a guess. */
+export function pickProviderInstanceIdByName(
+  instances: { instance_id?: string; name?: string }[],
+  name: string,
+): string | undefined {
+  const matches = instances.filter((instance) => instance.name === name);
+  if (matches.length > 1) {
+    throw new Error(
+      `${matches.length} provider instances are named '${name}'; expected at most one`,
+    );
+  }
+  if (matches[0] && !matches[0].instance_id) {
+    throw new Error(`provider instance '${name}' is listed without an id`);
+  }
+  return matches[0]?.instance_id;
+}
+
+/** Where a create was sent: the instance is looked up there, even if the
+ * VM's placement changed since (a GCP instance name is unique per zone). */
+export interface ProviderCreateScope {
+  region: string;
+  zone?: string | null;
+  /** the provider account the create was sent in (GCP project, Nebius
+   * parent project) */
+  account?: string | null;
+}
+
+/** Whether the instance with this id still exists where it was made. Throws
+ * when the provider cannot be asked, cannot see that scope, or is in another
+ * account than the one recorded: then nothing is known. */
+export async function providerComputeInstanceExists(
+  vm: ComputeVmRow,
+  instance: ProviderCreateScope & { instance_id: string },
+): Promise<boolean> {
+  const { creds } = await context(vm.provider, instance.region);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const account = adapter.scopeAccount(creds);
+  // (an unknown or other account: nothing is known, never "gone")
+  if (!instance.account || account !== instance.account) {
+    throw new Error(
+      `instance '${instance.instance_id}' is in provider account '${instance.account ?? "unknown"}', and the configured one is '${account ?? "none"}'`,
+    );
+  }
+  return await adapter.instanceExists(instance.instance_id, instance, creds);
+}
+
+/** The id the provider assigned the instance named as this VM's in `scope`,
+ * or undefined when the provider has no instance of that name there. Throws
+ * when the provider cannot be asked, when the lookup cannot see that scope
+ * (e.g. no project configured), or when more than one instance has the
+ * name. */
+export async function findProviderComputeInstanceIdByName(
+  vm: ComputeVmRow,
+  scope: ProviderCreateScope = { region: vm.region, zone: vm.zone },
+  exclude: string[] = [],
+): Promise<string | undefined> {
+  const { creds } = await context(vm.provider, scope.region);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  // A "not found" in another account than the create's (the configured
+  // project changed since) says nothing about the instance: a failure.
+  const account = adapter.scopeAccount(creds);
+  // (an unknown recorded account: nothing can be looked up, as for a check)
+  if (!scope.account || account !== scope.account) {
+    throw new Error(
+      `the create was sent in provider account '${scope.account ?? "unknown"}', and the lookup would be in '${account ?? "none"}'`,
+    );
+  }
+  return await adapter.findInstanceIdByName(
+    providerComputeInstanceName(vm),
+    scope,
+    creds,
+    exclude,
+  );
 }
 
 export async function setProviderComputePricing(
