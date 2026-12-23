@@ -193,11 +193,22 @@ type RunGate = (
   run: HeldRun,
 ) => Promise<boolean>;
 
-/** What gates note about one run while it waits, for the gate that takes it
- * over if its view is closed. */
+/** What is known about one run from when the user asks for it until it is sent
+ * to the kernel, for each gate that it passes. */
 export interface HeldRun {
-  /** the VM (id) that it waits for */
+  /** the notebook's kernel when the user ran the code */
+  kernel?: string;
+  /** the VM (id) that it is for: the one that the user saw then */
   vmId?: string;
+  /** time passed since a gate looked at that VM, or another view's gate did:
+   * what this view last saw may be older */
+  lookAgain?: boolean;
+}
+
+interface RunGateEntry {
+  gate: RunGate;
+  errorExplained?: (kernel: string) => Promise<boolean>;
+  vmId?: (kernel: string) => string | undefined;
 }
 
 interface DiskIpynbRead {
@@ -3650,10 +3661,7 @@ export class JupyterActions extends JupyterActions0 {
   private runQueue: any[] = [];
   private runningNow = false;
   // the gates of the notebook's open views; the newest one is used
-  private runGates: {
-    gate: RunGate;
-    errorExplained?: (kernel: string) => Promise<boolean>;
-  }[] = [];
+  private runGates: RunGateEntry[] = [];
   // the run waiting at a gate, aborted when the queued runs are dropped
   private heldRun?: AbortController;
 
@@ -3718,17 +3726,20 @@ export class JupyterActions extends JupyterActions0 {
    * the gate, which resolves true to run them or false to drop them (and
    * the runs queued behind them). A gate that is removed resolves false too:
    * its held run goes to the gate of another open view, if there is one, with
-   * what the first one noted about it (HeldRun). The
+   * what is known about it (HeldRun). If connecting to the project takes time
+   * after a gate let the run pass, the run goes through the gate again. The
    * signal aborts when the run is dropped while it waits (e.g. the kernel is
    * halted or interrupted). If given, errorExplained says whether a failed run
    * is already explained to the user (e.g. "the VM stopped"), so no generic
-   * error is shown for it. Returns a function that removes them.
+   * error is shown for it, and vmId is the VM that the view shows for a kernel
+   * right now, for code that is run now. Returns a function that removes them.
    */
   setRunGate = (
     gate: RunGate,
-    errorExplained?: (kernel: string) => Promise<boolean>,
+    errorExplained?: RunGateEntry["errorExplained"],
+    vmId?: RunGateEntry["vmId"],
   ): (() => void) => {
-    const entry = { gate, errorExplained };
+    const entry = { gate, errorExplained, vmId };
     this.runGates.push(entry);
     return () => {
       this.runGates = this.runGates.filter((other) => other !== entry);
@@ -3788,6 +3799,42 @@ export class JupyterActions extends JupyterActions0 {
     await this.show_select_kernel("bad kernel");
   };
 
+  /** What a run made now is for: the kernel, and the VM that a view shows. */
+  private noteRun = (): HeldRun => {
+    const kernel = `${this.store?.get("kernel") ?? ""}`;
+    // (the newest view may not know it yet)
+    const vmId = [...(this.runGates ?? [])]
+      .reverse()
+      .map((entry) => entry.vmId?.(kernel))
+      .find((id) => id);
+    return { kernel, vmId };
+  };
+
+  /** Whether a run may go ahead, once the gates say so. */
+  private passRunGate = async (
+    kernel: string,
+    signal: AbortSignal,
+    run: HeldRun,
+  ): Promise<boolean> => {
+    // (a kernel on no VM needs no view to look after it once it passed)
+    let proceed = !!run.lookAgain && run.vmId == null;
+    // A view of another kernel chosen meanwhile doesn't take the run.
+    while (
+      this.runGates.length > 0 &&
+      !signal.aborted &&
+      !this.isClosed() &&
+      `${this.store.get("kernel")}` === kernel
+    ) {
+      const runGate = this.runGates[this.runGates.length - 1];
+      proceed = await runGate.gate(kernel, signal, run);
+      if (proceed) break;
+      if (this.runGates.includes(runGate)) break; // declined
+      // Its view was closed: a view that is still open takes the run.
+      run.lookAgain = true;
+    }
+    return proceed;
+  };
+
   /** The cells of these that can run, as they are now; the output of empty
    * ones is cleared. */
   private runnableCells = (
@@ -3836,6 +3883,8 @@ export class JupyterActions extends JupyterActions0 {
   runCells = async (
     ids: string[],
     opts: { noHalt?: boolean; limit?: number } = {},
+    // (of a run that was queued, from when it was)
+    run: HeldRun = this.noteRun(),
   ) => {
     const runId = `${Date.now().toString(36)}-${++this.runDebugCounter}`;
     this.rememberIgnoredLiveRunId(runId);
@@ -3874,7 +3923,7 @@ export class JupyterActions extends JupyterActions0 {
     }
     if (this.runningNow) {
       const runQueue = this.getMutableRunQueue();
-      runQueue.push([ids, opts]);
+      runQueue.push([ids, opts, run]);
       this.addPendingCells(ids);
       this.runDebug("runCells.queued", {
         runId,
@@ -3936,81 +3985,80 @@ export class JupyterActions extends JupyterActions0 {
         return;
       }
 
-      if (this.runGates.length > 0) {
-        this.runDebug("runCells.gate.wait", { runId, kernel });
-        held = new AbortController();
-        this.heldRun = held;
-        const heldRun: HeldRun = {};
-        let proceed = false;
-        try {
-          while (this.runGates.length > 0) {
-            const runGate = this.runGates[this.runGates.length - 1];
-            proceed = await runGate.gate(kernel, held.signal, heldRun);
-            if (proceed || held.signal.aborted) break;
-            if (this.runGates.includes(runGate)) break; // declined
-            // Its view was closed. A view that is still open takes the run,
-            // but not a view of another kernel chosen meanwhile.
-            if (this.isClosed() || `${this.store.get("kernel")}` !== kernel)
-              break;
+      const limit = opts.limit ?? this.getMessageLimit();
+      if (run.kernel !== kernel) run = { kernel }; // chosen since
+      // Nothing may be waited for between a gate's answer and sending the
+      // cells: the VM could be another one by then. So the gate is asked again
+      // whenever there was no open connection to send them on right away.
+      for (;;) {
+        if (held != null || this.runGates.length > 0) {
+          this.runDebug("runCells.gate.wait", { runId, kernel });
+          if (held == null) {
+            held = new AbortController();
+            this.heldRun = held;
           }
-        } catch (err) {
-          // not run: the kernel may be on a machine that isn't up
-          console.warn("jupyter run gate", err);
-          if (!this.isClosed() && !held.signal.aborted) this.set_error(err);
+          let proceed = false;
+          try {
+            proceed = await this.passRunGate(kernel, held.signal, run);
+          } catch (err) {
+            // not run: the kernel may be on a machine that isn't up
+            console.warn("jupyter run gate", err);
+            if (!this.isClosed() && !held.signal.aborted) this.set_error(err);
+          }
+          this.runDebug("runCells.gate.done", {
+            runId,
+            proceed,
+            aborted: held.signal.aborted,
+          });
+          if (this.isClosed()) return;
+          if (
+            !held.signal.aborted &&
+            `${this.store.get("kernel")}` !== kernel
+          ) {
+            this.clearRunQueue(); // another kernel was chosen: also drops this
+          }
+          if (held.signal.aborted) {
+            // dropped with the queue while it waited; runs queued since are new
+            runAbortReason = "run_gate_aborted";
+            return;
+          }
+          if (!proceed) {
+            runAbortReason = "run_gate_declined";
+            this.clearRunQueue();
+            return;
+          }
+          // The wait can last minutes: the cells as they are now, without those
+          // that were deleted or turned into Markdown, say.
+          const waited = cells.splice(0).map(({ id }) => id);
+          cells.push(...this.runnableCells(waited, runId));
+          if (cells.length === 0) {
+            runAbortReason = "no_runnable_cells";
+            return;
+          }
+          // the wait may have reset the cells' run state (e.g. a kernel halt)
+          this.addPendingCells(cells.map(({ id }) => id));
+          client ??= this.jupyterClient ?? null;
+          if (client?.socket.state === "ready") break;
         }
-        this.runDebug("runCells.gate.done", {
-          runId,
-          proceed,
-          aborted: held.signal.aborted,
-        });
-        if (this.isClosed()) return;
-        if (held.signal.aborted) {
-          // dropped with the queue while it waited; runs queued since are new
-          runAbortReason = "run_gate_aborted";
+
+        client = await this.getJupyterClient();
+        if (client == null || this.isClosed()) {
+          runAbortReason =
+            client == null ? "client_unavailable" : "editor_closed";
+          this.runDebug("runCells.abort.no_client_or_closed", {
+            runId,
+            hasClient: client != null,
+          });
           return;
         }
-        if (!proceed) {
-          runAbortReason = "run_gate_declined";
-          this.clearRunQueue();
-          return;
-        }
-        // The wait can last minutes: the cells as they are now, without those
-        // that were deleted or turned into Markdown, say.
-        const waited = cells.splice(0).map(({ id }) => id);
-        cells.push(...this.runnableCells(waited, runId));
-        if (cells.length === 0) {
-          runAbortReason = "no_runnable_cells";
-          return;
-        }
-        // the wait may have reset the cells' run state (e.g. a kernel halt)
-        this.addPendingCells(cells.map(({ id }) => id));
+        // (a view may have been opened meanwhile)
+        if (held == null && this.runGates.length === 0) break;
+        run.lookAgain = true;
       }
+      if (held != null) this.heldRun = undefined;
 
       // ensures cells run in order:
       cells.sort(field_cmp("pos"));
-
-      const limit = opts.limit ?? this.getMessageLimit();
-      client = await this.getJupyterClient();
-      if (client == null || this.isClosed()) {
-        runAbortReason =
-          client == null ? "client_unavailable" : "editor_closed";
-        this.runDebug("runCells.abort.no_client_or_closed", {
-          runId,
-          hasClient: client != null,
-        });
-        return;
-      }
-      if (held != null) {
-        // (connecting takes time too)
-        if (!held.signal.aborted && `${this.store.get("kernel")}` !== kernel) {
-          this.clearRunQueue(); // another kernel was chosen: also drops this
-        }
-        if (held.signal.aborted) {
-          runAbortReason = "run_gate_aborted";
-          return;
-        }
-        this.heldRun = undefined;
-      }
       this.markKernelBusyForLocalRun(runId);
       const runner = await client.run(cells, {
         ...opts,
@@ -4357,14 +4405,14 @@ export class JupyterActions extends JupyterActions0 {
         error: runError,
       });
       if (runQueue.length > 0) {
-        const [ids, opts] = runQueue.shift();
+        const [ids, opts, run] = runQueue.shift();
         this.runDebug("runCells.dequeue", {
           runId,
           nextIds: ids,
           nextOpts: opts,
           queuedRuns: runQueue.length,
         });
-        this.runCells(ids, opts);
+        this.runCells(ids, opts, run);
       }
     }
   };

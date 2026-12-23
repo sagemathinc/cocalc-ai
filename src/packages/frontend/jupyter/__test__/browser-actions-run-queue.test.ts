@@ -144,11 +144,9 @@ describe("JupyterActions run queue cleanup", () => {
     actions.setRunGate(gate);
     const run = actions.runCells(["a"]);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(gate).toHaveBeenCalledWith(
-      "reflect-vm",
-      expect.any(AbortSignal),
-      {},
-    );
+    expect(gate).toHaveBeenCalledWith("reflect-vm", expect.any(AbortSignal), {
+      kernel: "reflect-vm",
+    });
     // waiting: the cell shows as queued and nothing ran yet
     expect(state().get("pendingCells").has("a")).toBe(true);
     expect(actions.getJupyterClient).not.toHaveBeenCalled();
@@ -251,13 +249,18 @@ describe("JupyterActions run queue cleanup", () => {
     actions.requireLiveRunCompletionReplay = jest.fn();
     actions.replaySharedLiveRuns = jest.fn(async () => {});
     const client = {
-      socket: { state: "closed" },
+      socket: { state: "ready" },
       run: async (cells) => {
+        client.socket.state = "closed";
         ran.push(...cells.map(({ id, input }) => [id, input]));
         throw Error("done with this test run");
       },
     };
-    actions.getJupyterClient = jest.fn(async () => client);
+    actions.getJupyterClient = jest.fn(async () => {
+      client.socket.state = "ready";
+      return client;
+    });
+    actions.jupyterClient = client; // (connected before)
     const gates: { open: (run: boolean) => void; signal: AbortSignal }[] = [];
     const gate = jest.fn(
       (_kernel: string, signal: AbortSignal) =>
@@ -391,6 +394,7 @@ describe("JupyterActions run queue cleanup", () => {
       haltable(actions);
       const { ran, client, gate, gates } = runnable(all);
       project.conatApi = () => ({ jupyter: { signal: async () => ({}) } });
+      actions.jupyterClient = undefined;
       let connect!: (client: any) => void;
       actions.getJupyterClient = jest.fn(
         () => new Promise((resolve) => (connect = resolve)),
@@ -410,6 +414,74 @@ describe("JupyterActions run queue cleanup", () => {
       expect(gates).toHaveLength(1); // the run queued behind it is dropped too
     });
   }
+
+  it("passes the gate again after it connected, and without any view only on no VM", async () => {
+    for (const [vmId, closed, runs] of [
+      ["vm-1", false, 1],
+      ["vm-1", true, 0],
+      [undefined, true, 1],
+    ] as const) {
+      const all = gateActions();
+      const { actions } = all;
+      haltable(actions);
+      const { ran, client } = runnable(all);
+      actions.jupyterClient = undefined;
+      let connect!: (client: any) => void;
+      actions.getJupyterClient = jest.fn(
+        () => new Promise((resolve) => (connect = resolve)),
+      );
+      const seen: any[] = [];
+      const gate = async (_kernel: string, _signal: AbortSignal, run: any) => {
+        seen.push({ ...run });
+        return true;
+      };
+      const remove = actions.setRunGate(gate, undefined, () => vmId);
+      const run = actions.runCells(["a"]);
+      await tick();
+      expect(seen).toEqual([{ kernel: "reflect-vm", vmId }]);
+      if (closed) remove();
+      connect(client);
+      await run;
+      expect(seen.slice(1)).toEqual(
+        closed ? [] : [{ kernel: "reflect-vm", vmId, lookAgain: true }],
+      );
+      expect(ran).toHaveLength(runs);
+    }
+  });
+
+  it("asks a view that was opened while it connected", async () => {
+    const all = gateActions();
+    const { actions } = all;
+    haltable(actions);
+    const { ran, client, gate, gates } = runnable(all);
+    let connect!: (client: any) => void;
+    actions.getJupyterClient = jest.fn(
+      () => new Promise((resolve) => (connect = resolve)),
+    );
+    const run = actions.runCells(["a"]);
+    await tick();
+    actions.setRunGate(gate);
+    connect(client);
+    await tick();
+    expect(ran).toEqual([]);
+    gates[0].open(false);
+    await run;
+    expect(ran).toEqual([]);
+  });
+
+  it("doesn't take the VM of one kernel for that of another one chosen before the run's turn", async () => {
+    const { actions, chooseKernel } = gateActions();
+    const gate = jest.fn(async () => false);
+    actions.setRunGate(gate, undefined, (kernel: string) =>
+      kernel === "reflect-vm" ? "vm-1" : undefined,
+    );
+    actions.waitUntilProjectIsRunning = async () => chooseKernel("reflect-2");
+    actions.ensureKernelForRun = async () => "reflect-2";
+    await actions.runCells(["a"]);
+    expect(gate).toHaveBeenCalledWith("reflect-2", expect.any(AbortSignal), {
+      kernel: "reflect-2",
+    });
+  });
 
   it("runs held cells as they are when the gate opens, without those that can't run any more", async () => {
     const all = gateActions();

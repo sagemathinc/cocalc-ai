@@ -86,7 +86,7 @@ const EXTEND_HINT = "Each click makes the VM stop one hour later.";
 const VM_GONE_MESSAGE =
   "The VM of this notebook's kernel is no longer available to this project (it was deleted, or the project's access to it was removed), so the code did not run. Choose another kernel.";
 const VM_UNKNOWN_MESSAGE =
-  "The VM of this notebook's kernel could not be looked up when the view in which your code waited was closed, so the code did not run. Run it again.";
+  "The VM of this notebook's kernel could not be looked up again after your code waited, so the code did not run. Run it again.";
 const VM_REPLACED_MESSAGE =
   "While your code waited, the VM of this notebook's kernel was replaced by another VM of the same name, so the code did not run. Run it again to use that VM.";
 const OLD_KERNEL_MESSAGE =
@@ -108,9 +108,10 @@ export interface RemoteKernelVmActions {
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
   /** hold cell runs until the gate resolves (true: run, false: drop); the
-   * signal aborts when the run is dropped while it waits; another view's gate
-   * may have held the same run before;
-   * errorExplained: a failed run needs no generic error message */
+   * signal aborts when the run is dropped while it waits; the same run may
+   * have been at a gate before, this one or another view's;
+   * errorExplained: a failed run needs no generic error message;
+   * vmId: the VM shown for the kernel, which code that is run now is for */
   setRunGate?: (
     gate: (
       kernel: string,
@@ -118,6 +119,7 @@ export interface RemoteKernelVmActions {
       run: HeldRun,
     ) => Promise<boolean>,
     errorExplained?: (kernel: string) => Promise<boolean>,
+    vmId?: (kernel: string) => string | undefined,
   ) => () => void;
 }
 
@@ -246,6 +248,10 @@ function KernelVmChip({
   >();
   // the VM (id) that did answer, since it came up: runs on it don't wait
   const answered = useRef<string | undefined>(undefined);
+  // the VM (id) whose SSH host key the project refused: nothing keeps trying
+  // it, but the next run does, as the user may have removed the old key
+  const keyRefused = useRef<string | undefined>(undefined);
+  const [tryKeyAgain, setTryKeyAgain] = useState(0);
   const sshDeadline = useRef(0);
   const [sshTimedOut, setSshTimedOut] = useState(false);
   // runs held by the gate until the VM that they wait for is up
@@ -409,19 +415,20 @@ function KernelVmChip({
         ) {
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
-        // Held before in a view that is closed now: that view knew which VM
-        // the run is for. Else it is for the VM that this one knows now.
-        const handedOver = run.vmId != null;
+        // (not known yet when the code was run)
         run.vmId ??= latest.current.vm?.id;
         // (the user may have restarted the kernel just now)
         const restart =
           latest.current.connecting === "old kernel" &&
           (await isOldKernelGone()) !== true;
-        // (what this view last saw may be older than the run, or nothing)
-        const found = handedOver ? await lookAgain() : undefined;
+        // What this view last saw may be older than the run, or nothing.
+        const fresh =
+          run.vmId != null &&
+          (run.lookAgain || latest.current.vm?.id !== run.vmId);
+        const found = fresh ? await lookAgain() : undefined;
         if (removed || signal.aborted) return false;
         const { connecting } = latest.current;
-        const { vm, problem: accessProblem } = handedOver
+        const { vm, problem: accessProblem } = fresh
           ? (found ?? {})
           : {
               vm: latest.current.vm,
@@ -431,7 +438,7 @@ function KernelVmChip({
         if (run.vmId && !accessProblem && vm?.id !== run.vmId) {
           refusal.current = false;
           actions.set_kernel_error?.(
-            handedOver && !found
+            fresh && !found
               ? VM_UNKNOWN_MESSAGE
               : vm
                 ? VM_REPLACED_MESSAGE
@@ -450,6 +457,7 @@ function KernelVmChip({
           return false;
         }
         if (state === "running" && answered.current === vm.id) return true;
+        if (keyRefused.current === vm.id) setTryKeyAgain((n) => n + 1);
         return await new Promise<boolean>((resolve) => {
           run.vmId = vm.id;
           const held = { vmId: vm.id, resolve };
@@ -485,6 +493,7 @@ function KernelVmChip({
           return false;
         }
       },
+      (runKernel) => (runKernel === kernel ? latest.current.vm?.id : undefined),
     );
     return () => {
       removed = true;
@@ -559,10 +568,9 @@ function KernelVmChip({
       if (ssh === "host-key-changed") {
         if (cameUp || waiting.current.length > 0) {
           // waiting can't fix this: say why instead of a bare kernel failure
-          actions?.set_kernel_error?.(vmHostKeyChangedMessage(vm));
+          explainRefusal(vmHostKeyChangedMessage(vm));
         }
-        // (nor does a later run wait: SSH refuses it)
-        answered.current = vm.id;
+        keyRefused.current = vm.id;
         releaseRuns(false);
         return true;
       }
@@ -596,10 +604,11 @@ function KernelVmChip({
     return () => {
       active = false;
       answered.current = undefined;
+      keyRefused.current = undefined;
       setConnecting(undefined);
       setSshTimedOut(false);
     };
-  }, [vm?.id, state, accessProblem]);
+  }, [vm?.id, state, accessProblem, tryKeyAgain]);
 
   const held = waitingRuns > 0;
   const down = state === "stopped" || state === "failed";

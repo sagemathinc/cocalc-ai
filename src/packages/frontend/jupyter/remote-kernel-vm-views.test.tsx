@@ -93,14 +93,17 @@ function project(
     .mockResolvedValue(new Map(short ? [["hs2", short]] : []));
 }
 
-/** the notebook, with one cell, as far as running it goes */
+/** the notebook, with two cells, as far as running it goes */
 function notebook() {
   const actions: any = new JupyterActions("jupyter-vm-views-test", {
     getStore: jest.fn(() => undefined),
     removeActions: jest.fn(),
   } as any);
   let state = fromJS({
-    cells: { a: { id: "a", cell_type: "code", input: "1+1", pos: 0 } },
+    cells: {
+      a: { id: "a", cell_type: "code", input: "1+1", pos: 0 },
+      b: { id: "b", cell_type: "code", input: "2+2", pos: 1 },
+    },
   }).set("pendingCells", iSet()) as any;
   actions.store = {
     get: (key: string) => (key === "kernel" ? KERNEL : state.get(key)),
@@ -128,11 +131,24 @@ function notebook() {
     set_kernel_error: jest.fn(),
     set_error: jest.fn(),
   });
-  const run = jest.fn(async () => {
+  const run = jest.fn(async (): Promise<AsyncIterable<object>> => {
+    socket.state = "closed";
     throw Error("done with this test run");
   });
-  actions.getJupyterClient = async () => ({ socket: { state: "closed" }, run });
-  return { actions, run };
+  const socket = { state: "connecting" };
+  const project = { connected: Promise.resolve() };
+  actions.getJupyterClient = async () => {
+    await project.connected;
+    socket.state = "ready";
+    return { socket, run };
+  };
+  /** connecting to the project takes until the returned function is called */
+  const connectSlowly = () => {
+    let done!: () => void;
+    project.connected = new Promise((resolve) => (done = resolve));
+    return done;
+  };
+  return { actions, run, connectSlowly };
 }
 
 const View = ({ actions }: { actions: any }) => (
@@ -165,7 +181,7 @@ afterEach(async () => {
 async function held({ olderKnows = true } = {}) {
   const starting = [vm("vm-1", "starting")];
   project(olderKnows ? starting : Error("offline"));
-  const { actions, run } = notebook();
+  const { actions, run, connectSlowly } = notebook();
   const older = render(<View actions={actions} />);
   await pass(100);
   project(starting);
@@ -177,7 +193,7 @@ async function held({ olderKnows = true } = {}) {
   expect(older.container.textContent).toBe(
     olderKnows ? "VM startingVM details" : "",
   );
-  return { actions, run, ran, older, newer };
+  return { actions, run, ran, older, newer, connectSlowly };
 }
 
 /** until the older view has looked again, but not the newer one */
@@ -278,11 +294,166 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
           project([vm("vm-1")]);
           await pass(6_000);
         }
+        await pass(1_000);
         await ran;
         await pass(30_000);
         expect(run).toHaveBeenCalledTimes(1);
         older.unmount();
       }
     }
+  });
+
+  it("runs only on that VM also if connecting to the project takes long after the view that took it over let it pass", async () => {
+    for (const [now, message] of [
+      [() => project([vm("vm-1")]), undefined],
+      [() => project([vm("vm-2")]), "another VM of the same name"],
+      [() => project([]), "no longer available"],
+      [() => project(Error("offline")), "could not be looked up"],
+    ] as const) {
+      for (const seen of [true, false]) {
+        const { actions, run, ran, older, newer, connectSlowly } = await held();
+        const connected = connectSlowly();
+        project([vm("vm-1")]);
+        newer.unmount();
+        await pass(2_000);
+        // it passed: nothing waits here any more
+        expect(older.container.textContent).toBe("VM runningStop VMVM details");
+        expect(run).not.toHaveBeenCalled();
+        now();
+        if (seen) await pass(20_000);
+        expect(run).not.toHaveBeenCalled();
+        connected();
+        await pass(2_000);
+        await ran;
+        await pass(30_000);
+        expect(run).toHaveBeenCalledTimes(message ? 0 : 1);
+        if (message) expect(refusal(actions)).toContain(message);
+        older.unmount();
+      }
+    }
+  });
+
+  it("waits again if that VM stopped while it connected, and runs once it is back", async () => {
+    const { run, ran, older, newer, connectSlowly } = await held();
+    const connected = connectSlowly();
+    project([vm("vm-1")]);
+    newer.unmount();
+    await pass(2_000);
+    project([vm("vm-1", "stopped")]);
+    connected();
+    await pass(2_000);
+    expect(older.container.textContent).toContain(
+      "VM stopped · a run is waiting",
+    );
+    expect(run).not.toHaveBeenCalled();
+    project([vm("vm-1")]);
+    await pass(8_000);
+    await ran;
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not run on a VM whose changed SSH host key the other view knows of", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    jest.mocked(checkVmSsh).mockResolvedValue("host-key-changed");
+    const older = render(<View actions={actions} />);
+    await pass(1_000);
+    expect(actions.set_kernel_error).not.toHaveBeenCalled();
+    // the newer view is still trying
+    jest.mocked(checkVmSsh).mockReturnValueOnce(new Promise(() => {}));
+    const newer = render(<View actions={actions} />);
+    await pass(1_000);
+    const ran = actions.runCells(["a"]);
+    await pass(1_000);
+    expect(newer.container.textContent).toContain("a run is waiting");
+    newer.unmount();
+    await pass(2_000);
+    await ran;
+    expect(run).not.toHaveBeenCalled();
+    expect(refusal(actions)).toContain("SSH host key of hs2 changed");
+    expect(older.container.textContent).not.toContain("waiting");
+    // nor does code that is run later, until the old key is removed
+    const later = actions.runCells(["a"]);
+    await pass(2_000);
+    await later;
+    expect(run).not.toHaveBeenCalled();
+    expect(refusal(actions)).toContain("SSH host key of hs2 changed");
+    jest.mocked(checkVmSsh).mockResolvedValue("ok");
+    void actions.runCells(["a"]);
+    for (let i = 0; i < 4; i++) await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(refusal(actions)).toBe("");
+  });
+});
+
+describe("code that waits its turn", () => {
+  it("runs on that VM also in a view that could not look it up yet", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    const older = render(<View actions={actions} />);
+    await pass(1_000);
+    project(Error("offline"));
+    const newer = render(<View actions={actions} />);
+    await pass(1_000);
+    expect(older.container.textContent).toContain("VM running");
+    expect(newer.container.textContent).toBe("");
+    project([vm("vm-1")]);
+    void actions.runCells(["a"]);
+    for (let i = 0; i < 4; i++) await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(actions.set_kernel_error).not.toHaveBeenCalled();
+  });
+
+  it("runs only on the VM that was there when the user ran it", async () => {
+    for (const replaced of [true, false]) {
+      project([vm("vm-1")]);
+      const { actions, run } = notebook();
+      const view = render(<View actions={actions} />);
+      await pass(1_000);
+      // the project is not up yet; or another run is going on
+      let up!: () => void;
+      actions.waitUntilProjectIsRunning = () =>
+        new Promise<void>((resolve) => (up = resolve));
+      void actions.runCells(["a"]);
+      await actions.runCells(["b"]);
+      if (replaced) project([vm("vm-2")]);
+      await pass(20_000);
+      expect(view.container.textContent).toContain("VM running");
+      actions.waitUntilProjectIsRunning = async () => {};
+      up();
+      await pass(4_000);
+      expect(run.mock.calls.length).toBe(replaced ? 0 : 2);
+      if (replaced) {
+        expect(refusal(actions)).toContain("another VM of the same name");
+        // (control)
+        void actions.runCells(["a"]);
+        await pass(4_000);
+        expect(run).toHaveBeenCalledTimes(1);
+      }
+      view.unmount();
+    }
+  });
+
+  it("runs in turn on the VM that each was run for", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    render(<View actions={actions} />);
+    await pass(1_000);
+    let finish!: () => void;
+    const running = new Promise<void>((resolve) => (finish = resolve));
+    run.mockImplementationOnce(async () => {
+      await running;
+      return (async function* () {})(); // no output
+    });
+    void actions.runCells(["a"]);
+    await pass(3_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    void actions.runCells(["b"]);
+    project([vm("vm-2")]);
+    await pass(20_000);
+    finish();
+    await pass(4_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(refusal(actions)).toContain("another VM of the same name");
   });
 });
