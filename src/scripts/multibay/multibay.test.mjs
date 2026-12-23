@@ -4560,6 +4560,157 @@ describe("computers across bays", () => {
   });
 });
 
+describe("extending a VM's auto-stop across bays", () => {
+  // Vera is homed on the attached bay and her VM is owned by the seed: her
+  // home hub finds the VM, and the seed checks and extends it, asking her
+  // home bay about her session.
+  const vm_id = randomUUID();
+  const stop_at = new Date(Date.now() + 2 * 3600_000);
+  const HOUR = 3600_000;
+  let vera;
+
+  const onSeed = (sql, ...params) =>
+    runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(${JSON.stringify(sql)}, ${JSON.stringify(params)});
+       return rows;`,
+    );
+  const theVm = async () => {
+    const [row] = await onSeed(
+      "SELECT stop_at, stop_generation, desired_state FROM compute_vms WHERE id=$1",
+      vm_id,
+    );
+    return { ...row, stop_at: new Date(row.stop_at).valueOf() };
+  };
+  const extend = async (account, opts = {}) =>
+    await account.client.call("compute.extendVmAutoStop", {
+      id_or_name: vm_id,
+      extend_minutes: 60,
+      stop_generation: 3,
+      idempotency_key: randomUUID(),
+      ...opts,
+    });
+
+  before(async () => {
+    vera = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "vera",
+    });
+    vera.client = await client(vera);
+    // Everyone here may use VMs on the seed, so only ownership can refuse.
+    await onSeed(
+      "INSERT INTO server_settings (name, value) VALUES ('compute_vm_admin_allowlist', $1) ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+      [vera, alice, bob].map(({ account_id }) => account_id).join(","),
+    );
+    // The scheduled-stop columns are added by the hub's compute worker, which
+    // may not have run yet. (A "local" machine isn't billed, so no membership
+    // or credit is needed.)
+    await runInBay(
+      cluster,
+      SEED,
+      `const { ensureComputeScheduledStopSchema } = server("compute/schema.js");
+       await ensureComputeScheduledStopSchema();`,
+    );
+    await onSeed(
+      `INSERT INTO compute_vms
+         (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,
+          funding_mode,provider,desired_pricing_model,effective_pricing_model,
+          instance_generation,state,desired_state,stop_at,stop_after_minutes,
+          stop_generation,billing_state,metadata,created_at,updated_at)
+       VALUES ($1,$2,$3,'extend-me',$4,2,'account-prepaid','local','on_demand',
+          'on_demand',1,'ready','running',$5,120,3,'stopped','{}'::jsonb,NOW(),NOW())`,
+      vm_id,
+      vera.account_id,
+      SEED,
+      `${vm_id}.multibay.example`,
+      stop_at.toISOString(),
+    );
+  });
+
+  after(async () => {
+    await onSeed("DELETE FROM compute_vms WHERE id=$1", vm_id);
+    await onSeed(
+      "DELETE FROM server_settings WHERE name='compute_vm_admin_allowlist'",
+    );
+  });
+
+  it("extends it on the VM's bay for an owner homed on the other bay", async () => {
+    // The seed caches its settings for a few seconds; one key extends once,
+    // however often it is sent.
+    const request = { idempotency_key: randomUUID() };
+    const extended = await eventually(async () => await extend(vera, request), {
+      what: "the seed to see who may use VMs",
+    });
+    const expected = {
+      stop_at: stop_at.valueOf() + HOUR,
+      stop_generation: 3,
+      desired_state: "running",
+    };
+    assert.equal(extended.id, vm_id);
+    assert.equal(extended.owning_bay_id, SEED);
+    assert.equal(new Date(extended.stop_at).valueOf(), expected.stop_at);
+    assert.deepEqual(await theVm(), expected);
+    await extend(vera, request);
+    assert.deepEqual(await theVm(), expected);
+    // It is recorded there as the owner's, and never a start.
+    const actions = await onSeed(
+      "SELECT action, actor_account_id FROM compute_resource_events WHERE resource_id=$1 AND actor_kind='human'",
+      vm_id,
+    );
+    assert.deepEqual(actions, [
+      { action: "extend-auto-stop", actor_account_id: vera.account_id },
+    ]);
+  });
+
+  it("refuses an extension meant for an earlier start of the VM", async () => {
+    const before = await theVm();
+    await assert.rejects(
+      extend(vera, { stop_generation: 2 }),
+      /started again or its auto-stop was changed/,
+    );
+    assert.deepEqual(await theVm(), before);
+  });
+
+  it("refuses everyone but the owner, on either bay", async () => {
+    const before = await theVm();
+    for (const other of [alice, bob]) {
+      await assert.rejects(extend(other), /not found or access denied/);
+    }
+    // The VM's bay checks that itself, whatever the caller's home bay sends.
+    const error = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { createInterBayAccountLocalClient } = require("@cocalc/conat/inter-bay/api");
+       const { getInterBayFabricClient } = server("inter-bay/fabric.js");
+       const api = createInterBayAccountLocalClient({
+         client: getInterBayFabricClient(),
+         dest_bay: ${JSON.stringify(SEED)},
+         timeout: 10000,
+       });
+       try {
+         await api.computeOwnerMutate({
+           method: "extendVmAutoStop",
+           account_home_bay: ${JSON.stringify(ATTACHED)},
+           opts: {
+             account_id: ${JSON.stringify(bob.account_id)},
+             id_or_name: ${JSON.stringify(vm_id)},
+             extend_minutes: 60,
+             stop_generation: 3,
+             idempotency_key: ${JSON.stringify(randomUUID())},
+           },
+         });
+       } catch (err) {
+         return String(err?.message ?? err);
+       }
+       return null;`,
+    );
+    assert.match(error ?? "", /not found or access denied/);
+    assert.deepEqual(await theVm(), before);
+  });
+});
+
 describe("an agent's own network name across bays", () => {
   // Erin is homed on the attached bay, so her agent names and Agent Networks
   // live there; her agent runs in a seed-owned project, so only the seed can
@@ -5388,6 +5539,102 @@ describe("billing exposure in admin health across bays", () => {
     assert.ok(
       attached.stuck_hosts.some(({ host_id }) => host_id === attachedHost),
     );
+  });
+});
+
+describe("a home volume billed to an account homed on another bay", () => {
+  const onSeed = (body) =>
+    runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const spend = server("project-host/spend.js");
+       const open = (opts) => spend.reconcileDedicatedHostPurchaseSessionForAccount({
+         resource_kind: "compute-volume", provider: "gcp", region: "us-central1",
+         billing_state: "stopped", funding_lane: "prepaid", hourly_cost_usd: "0.36",
+         pricing_snapshot: { version: 1, components: [] },
+         ...opts, started_at: opts.terms_version });
+       ${body}`,
+    );
+  const recordsOn = (bayId, account_id) =>
+    runInBay(
+      cluster,
+      bayId,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows: purchases } = await getPool().query(
+         "SELECT period_end IS NULL AS open FROM purchases WHERE account_id=$1 AND service='dedicated-host' ORDER BY id",
+         [${JSON.stringify(account_id)}]);
+       const { rows: ends } = await getPool().query(
+         "SELECT resource_id FROM resource_billing_ends WHERE account_id=$1",
+         [${JSON.stringify(account_id)}]);
+       return { purchases, ends: ends.map((r) => r.resource_id) };`,
+    );
+
+  it("a purchase for terms that ended is refused by the account's bay, however late it is asked for", async () => {
+    const { account_id } = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "vera",
+    });
+    const id = randomUUID();
+    // The volume's own work, on its bay: billed to the account, then switched
+    // to the site.
+    const late = await onSeed(
+      `const { handleComputeWork } = server("compute/worker.js");
+       const volumes = server("compute/volume-db.js");
+       const { volumeBillingTermsVersion } = server("compute/volume-billing-terms.js");
+       const id = ${JSON.stringify(id)};
+       await getPool().query(
+         \`INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,
+            provider_disk_id,size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,
+            attachment_generation,created_at,ready_at,billing_state,metadata)
+          VALUES ($1,'home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid',
+            'cocalc-vol-multibay',10,10,10,'ready','ready','detached',0,NOW(),NOW(),'pending',$4)\`,
+         [id, ${JSON.stringify(account_id)}, ${JSON.stringify(SEED)}, JSON.stringify({ billing: {
+           funding_mode: "account-prepaid",
+           rate: { hourly_cost_usd: "0.36", pricing_snapshot: { version: 1, components: [] } },
+         } })]);
+       const switchTo = (funding_mode) => handleComputeWork({
+         resource_kind: "volume", resource_id: id, action: "funding_transition", payload: { funding_mode } });
+       await switchTo("account-prepaid");
+       const terms_version = volumeBillingTermsVersion(await volumes.getComputeVolumeById(id));
+       await volumes.beginComputeVolumeFundingTransition(id, "site-funded");
+       await switchTo("site-funded");
+       return { account_id: ${JSON.stringify(account_id)}, host_id: id, terms_version };`,
+    );
+    const over = { purchases: [{ open: false }], ends: [id] };
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), over);
+    assert.equal(
+      await onSeed(`return await open(${JSON.stringify(late)});`),
+      false,
+    );
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), over);
+    assert.deepEqual(await recordsOn(SEED, account_id), {
+      purchases: [],
+      ends: [],
+    });
+  });
+
+  it("the same if no purchase had arrived before; one for newer terms is opened", async () => {
+    const { account_id } = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "wanda",
+    });
+    const id = randomUUID();
+    const opened = await onSeed(
+      `const ids = { account_id: ${JSON.stringify(account_id)}, host_id: ${JSON.stringify(id)} };
+       const now = Date.now();
+       await spend.closeDedicatedHostPurchaseSessionForAccount({
+         ...ids, terms_version: new Date(now - 1000), terms_ended: true });
+       return [
+         await open({ ...ids, terms_version: new Date(now - 1000) }),
+         await open({ ...ids, terms_version: new Date(now) }),
+       ];`,
+    );
+    assert.deepEqual(opened, [false, true]);
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), {
+      purchases: [{ open: true }],
+      ends: [id],
+    });
   });
 });
 

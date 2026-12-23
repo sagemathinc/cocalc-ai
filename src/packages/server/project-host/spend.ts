@@ -12,6 +12,7 @@ import {
   type AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
 } from "@cocalc/conat/inter-bay/api";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
+import getLogger from "@cocalc/backend/logger";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
@@ -49,6 +50,7 @@ import {
   type NebiusCatalogPriceItem,
 } from "@cocalc/util/project-host-pricing";
 
+const logger = getLogger("server:project-host:spend");
 export type DedicatedHostFundingLane = "prepaid" | "credit";
 
 export interface DedicatedHostWindowUsageSnapshot {
@@ -621,10 +623,12 @@ async function finalizeDedicatedHostPurchaseRowByIdLocal({
   client?: PoolClient;
 }): Promise<void> {
   const pool = client ?? getPool();
-  await pool.query(
+  const { rows } = await pool.query(
     `
       UPDATE purchases
-      SET period_end = $2::timestamp,
+      -- (never before the purchase's own start: no reversed period; a
+      --  purchase closed at or before its start is zero-length, cost 0)
+      SET period_end = GREATEST($2::timestamp, period_start),
           cost = COALESCE(
             cost,
             ROUND(
@@ -636,9 +640,16 @@ async function finalizeDedicatedHostPurchaseRowByIdLocal({
             )
           )
       WHERE id=$1
+      RETURNING period_start > $2::timestamp AS reversed
     `,
     [purchase_id, ended_at],
   );
+  if (rows[0]?.reversed) {
+    logger.warn("a purchase was closed before its start; kept zero-length", {
+      purchase_id,
+      ended_at,
+    });
+  }
 }
 
 async function insertDedicatedHostPurchaseSegmentLocal({
@@ -738,6 +749,81 @@ export async function rotateDedicatedHostPostpaidSegmentForCalendarMonthLocal(op
   });
 }
 
+// (a caller whose work was taken over by another attempt can be this late:
+//  the purchase opened since isn't the one it means)
+async function hasPurchaseForNewerTermsLocal({
+  account_id,
+  host_id,
+  terms_version,
+  client,
+}: {
+  account_id: string;
+  host_id: string;
+  terms_version?: Date | string | number | null;
+  client: PoolClient;
+}): Promise<boolean> {
+  if (terms_version == null) return false;
+  const { rows } = await client.query<{ terms_version: string | null }>(
+    `SELECT description->>'terms_version' AS terms_version FROM purchases
+      WHERE account_id=$1 AND service='dedicated-host' AND tag=$2
+      ORDER BY id DESC LIMIT 1`,
+    [account_id, purchaseTag(host_id)],
+  );
+  const latest = rows[0]?.terms_version;
+  if (!latest || !(new Date(latest) > new Date(terms_version))) return false;
+  logger.warn("ignored a purchase change for superseded billing terms", {
+    host_id,
+    terms_version: new Date(terms_version),
+    latest,
+  });
+  return true;
+}
+
+/** These billing terms of the resource, and older ones, are over. Kept beside
+ * the purchases, and written and read under the same lock, so it also holds if
+ * no purchase for them was ever opened. */
+async function endResourceBillingTermsLocal({
+  account_id,
+  host_id,
+  terms_version,
+  client,
+}: AccountLocalCloseDedicatedHostPurchaseSessionRequest & {
+  client: PoolClient;
+}): Promise<void> {
+  if (terms_version == null) return;
+  await client.query(
+    `INSERT INTO resource_billing_ends (account_id,resource_id,terms_version,updated_at)
+     VALUES ($1,$2,$3,NOW())
+     ON CONFLICT (account_id,resource_id) DO UPDATE
+       SET terms_version=EXCLUDED.terms_version, updated_at=NOW()
+       WHERE resource_billing_ends.terms_version < EXCLUDED.terms_version`,
+    [account_id, host_id, new Date(terms_version)],
+  );
+}
+
+async function resourceBillingTermsEndedLocal({
+  account_id,
+  host_id,
+  terms_version,
+  client,
+}: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
+  client: PoolClient;
+}): Promise<boolean> {
+  if (terms_version == null) return false;
+  const { rows } = await client.query<{ terms_version: Date }>(
+    "SELECT terms_version FROM resource_billing_ends WHERE account_id=$1 AND resource_id=$2",
+    [account_id, host_id],
+  );
+  const ended = rows[0]?.terms_version;
+  if (!ended || new Date(terms_version) > new Date(ended)) return false;
+  logger.warn("refused a purchase for billing terms that are over", {
+    host_id,
+    terms_version: new Date(terms_version),
+    ended,
+  });
+  return true;
+}
+
 async function closeDedicatedHostPurchaseSessionUnlocked({
   account_id,
   host_id,
@@ -807,10 +893,13 @@ export async function closeDedicatedHostPurchaseSessionLocal(
   await withDedicatedHostPurchaseMutation({
     ...opts,
     fn: async (client) => {
+      if (await hasPurchaseForNewerTermsLocal({ ...opts, client })) return;
       await closeDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,
       });
+      if (opts.terms_ended)
+        await endResourceBillingTermsLocal({ ...opts, client });
     },
   });
 }
@@ -830,11 +919,12 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   hourly_cost_usd,
   pricing_snapshot,
   started_at,
+  terms_version,
   client,
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
 }): Promise<void> {
-  const periodStart =
+  let periodStart =
     started_at == null
       ? new Date()
       : new Date(started_at as string | number | Date);
@@ -857,6 +947,14 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
       pricing_snapshot,
     )
   ) {
+    if (terms_version != null) {
+      await client.query(
+        `UPDATE purchases
+            SET description=description || jsonb_build_object('terms_version',$2::text)
+          WHERE id=$1`,
+        [newest.id, new Date(terms_version).toISOString()],
+      );
+    }
     if (funding_lane === "credit") {
       await rotateDedicatedHostPostpaidSegmentForCalendarMonthUnlocked({
         account_id,
@@ -870,10 +968,28 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     }
     return;
   }
+  // (the purchase replaced ends, and the new one starts, at the change; never
+  //  before the open purchase began, nor before any earlier purchase for
+  //  this resource ended, so no time is charged twice, whatever start the
+  //  caller passed)
+  if (newest?.period_start && new Date(newest.period_start) > periodStart) {
+    periodStart = new Date(newest.period_start);
+  }
+  const {
+    rows: [ended],
+  } = await client.query<{ last_end: Date | null }>(
+    `SELECT MAX(period_end) AS last_end FROM purchases
+      WHERE account_id=$1 AND service='dedicated-host' AND tag=$2
+        AND period_end IS NOT NULL`,
+    [account_id, purchaseTag(host_id)],
+  );
+  if (ended?.last_end && new Date(ended.last_end) > periodStart) {
+    periodStart = new Date(ended.last_end);
+  }
   await closeDedicatedHostPurchaseSessionUnlocked({
     account_id,
     host_id,
-    ended_at: started_at ?? null,
+    ended_at: periodStart,
     client,
   });
   const description: DedicatedHostPurchase = {
@@ -892,6 +1008,9 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     funding_lane,
     hourly_cost_usd: normalizedRate,
     pricing_snapshot,
+    ...(terms_version != null
+      ? { terms_version: new Date(terms_version).toISOString() }
+      : {}),
   };
   await createPurchase({
     account_id,
@@ -915,11 +1034,13 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   }
 }
 
+/** False if it was refused: these terms are over, or there is a purchase for
+ * newer ones. */
 export async function reconcileDedicatedHostPurchaseSessionLocal(
   opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
     client?: PoolClient;
   },
-): Promise<void> {
+): Promise<boolean> {
   const periodStart =
     opts.started_at == null
       ? new Date()
@@ -934,20 +1055,26 @@ export async function reconcileDedicatedHostPurchaseSessionLocal(
       occurred_at: new Date(),
     });
   }
-  await withDedicatedHostPurchaseMutation({
+  return await withDedicatedHostPurchaseMutation({
     ...opts,
     fn: async (client) => {
+      if (
+        (await hasPurchaseForNewerTermsLocal({ ...opts, client })) ||
+        (await resourceBillingTermsEndedLocal({ ...opts, client }))
+      )
+        return false;
       await reconcileDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,
       });
+      return true;
     },
   });
 }
 
 export async function reconcileDedicatedHostPurchaseSessionForAccount(
   opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
-): Promise<void> {
+): Promise<boolean> {
   const location = await resolveAccountHomeBay({
     account_id: opts.account_id,
     user_account_id: opts.account_id,
@@ -955,13 +1082,13 @@ export async function reconcileDedicatedHostPurchaseSessionForAccount(
   const home_bay_id =
     `${location.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
   if (home_bay_id === getConfiguredBayId()) {
-    await reconcileDedicatedHostPurchaseSessionLocal(opts);
-    return;
+    return await reconcileDedicatedHostPurchaseSessionLocal(opts);
   }
-  await createInterBayAccountLocalClient({
+  const applied = await createInterBayAccountLocalClient({
     client: getInterBayFabricClient(),
     dest_bay: home_bay_id,
   }).reconcileDedicatedHostPurchaseSession(opts);
+  return applied !== false;
 }
 
 export async function closeDedicatedHostPurchaseSessionForAccount(

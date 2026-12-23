@@ -33,7 +33,7 @@ import {
 import { stopProviderComputeVm } from "@cocalc/server/compute/provider";
 import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
 import adminAlert from "@cocalc/server/messages/admin-alert";
-import { setVmFundingMode } from "./compute";
+import { extendVmAutoStop, setVmFundingMode } from "./compute";
 
 // runs once, while the owner's request is being authorized
 let duringAuthorization: (() => Promise<void>) | undefined;
@@ -53,6 +53,10 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
 jest.mock("@cocalc/server/project-host/admission", () => ({
   ...jest.requireActual("@cocalc/server/project-host/admission"),
   assertDedicatedHostAdmissionForAccount: async () => undefined,
+}));
+jest.mock("@cocalc/server/compute/config", () => ({
+  ...jest.requireActual("@cocalc/server/compute/config"),
+  requireComputeVmStartAllowed: () => undefined,
 }));
 jest.mock("@cocalc/server/accounts/is-admin", () => ({
   __esModule: true,
@@ -344,3 +348,39 @@ postgresIt(
   },
   30_000,
 );
+
+it("an auto-stop extension that waited for fresh auth does not restart a VM that stopped meanwhile", async () => {
+  const stop_at = new Date(Date.now() + 10 * 60_000);
+  const vm = await insertVm({
+    state: "ready",
+    desired_state: "running",
+    ready_at: new Date(),
+  });
+  await getPool().query(
+    "UPDATE compute_vms SET stop_at=$2, stop_generation=1 WHERE id=$1",
+    [vm.id, stop_at],
+  );
+  const extend = async () =>
+    await extendVmAutoStop({
+      account_id: vm.owner_account_id,
+      id_or_name: vm.id,
+      extend_minutes: 60,
+      stop_generation: 1,
+      idempotency_key: randomUUID(),
+    });
+  // (control) while it runs
+  expect((await extend()).stop_at).toEqual(
+    new Date(stop_at.valueOf() + 60 * 60_000),
+  );
+  duringAuthorization = async () => {
+    await requestScheduledVmState({
+      vm: (await getComputeVmById(vm.id))!,
+      desired_state: "stopped",
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    });
+  };
+  await expect(extend()).rejects.toThrow("no longer running");
+  expect(duringAuthorization).toBeUndefined();
+  expect((await getComputeVmById(vm.id))!.desired_state).toBe("stopped");
+});
