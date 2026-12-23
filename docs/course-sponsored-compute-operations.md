@@ -503,7 +503,7 @@ Sponsorship_ (`compute_sponsorship_enabled`) and _Managed Compute VMs: Course Fu
    goes on only after the first statement above.
 
 3. Every hub and worker of every bay runs a version with this retention rule, and the
-   check above had 0 rows on every bay.
+   query under "Upgrading" had 0 rows on every bay.
 4. No bay can go back to an older version: remove older releases from the candidates
    for a rollback. An older version either deletes at once when funding ends, or never
    deletes, and doesn't know the notices.
