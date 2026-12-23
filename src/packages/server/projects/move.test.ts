@@ -2934,6 +2934,9 @@ describe("moveProjectToHost", () => {
     }));
     const progressUpdates: any[] = [];
 
+    // an interval of its own, to tell the polls from other timers
+    process.env.COCALC_MOVE_CHILD_LRO_POLL_INTERVAL_MS = "54321";
+    const setIntervalSpy = jest.spyOn(global, "setInterval");
     const { moveProjectToHost } = await import("./move");
     await expect(
       moveProjectToHost(
@@ -2949,6 +2952,11 @@ describe("moveProjectToHost", () => {
         },
       ),
     ).resolves.toBeUndefined();
+    delete process.env.COCALC_MOVE_CHILD_LRO_POLL_INTERVAL_MS;
+    // both streams already had the end, so no poll was started, or left behind
+    const polls = setIntervalSpy.mock.calls.filter(([, ms]) => ms === 54321);
+    setIntervalSpy.mockRestore();
+    expect(polls).toEqual([]);
 
     expect(progressUpdates).toEqual(
       expect.arrayContaining([
