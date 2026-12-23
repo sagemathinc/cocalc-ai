@@ -331,6 +331,8 @@ const oddConditions = (age: string) => [
   { type: "Date" },
   { type: "Date", date: 5 },
   { type: "Date", date: "soon" },
+  { type: "Date", date: "2030" },
+  { type: "Date", date: "2030-01-01T00:00:00" },
   { type: "Date", date: "2030-13-01T00:00:00Z" },
   { type: "Forever" },
 ];
