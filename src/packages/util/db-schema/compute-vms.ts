@@ -32,7 +32,7 @@ Table({
       {
         name: "compute_vms_deleted_unclosed_billing",
         query:
-          "(id) WHERE deleted_at IS NOT NULL AND billing_state <> 'closed'",
+          "(id) WHERE deleted_at IS NOT NULL AND billing_state IS DISTINCT FROM 'closed'",
       },
     ],
   },

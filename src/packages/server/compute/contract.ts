@@ -19,6 +19,19 @@ export const COMPUTE_VOLUME_V2_SQL = `
   AND funding_mode IN ('site-funded', 'account-prepaid', 'account-postpaid')
 `;
 
+// metadata key: a stop that is owed. When the run of `instance_generation`
+// ended (`at`), from when the VM must be billed as stopped and its instance
+// record closed. Written once, as soon as the stop is known, before anything
+// that can fail or take long, and removed only when both are done (the
+// worker's settleStop), however late and by whichever work comes next.
+export const PENDING_STOP_SETTLEMENT = "pending_stop_settlement";
+
+export function owedStop(
+  vm: Pick<ComputeVmRow, "metadata">,
+): { at: string; instance_generation: number } | undefined {
+  return vm.metadata?.[PENDING_STOP_SETTLEMENT];
+}
+
 export function isComputeVmV2(
   vm: Partial<ComputeVmRow> | undefined,
 ): vm is ComputeVmRow {

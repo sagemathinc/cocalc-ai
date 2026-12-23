@@ -447,6 +447,8 @@ export async function updateComputeVmEgressMetadata(
   return rows[0];
 }
 
+// (in the order in which the provider was asked, by checked_at: a late answer
+// never replaces a newer one)
 export async function updateComputeVmProviderObservation(
   id: string,
   observation: Record<string, unknown>,
@@ -454,12 +456,16 @@ export async function updateComputeVmProviderObservation(
   const lease = computeWorkLeaseSql(3);
   const { rows } = await pool().query<ComputeVmRow>(
     `${lease.cte} UPDATE compute_vms
-        SET metadata=jsonb_set(
-              COALESCE(metadata, '{}'::jsonb),
-              '{provider_observation}',
-              COALESCE(metadata->'provider_observation', '{}'::jsonb) || $2::jsonb,
-              true
-            ),
+        SET metadata=CASE
+              WHEN ($2::jsonb->>'checked_at') COLLATE "C" <
+                   (metadata#>>'{provider_observation,checked_at}') COLLATE "C"
+              THEN metadata
+              ELSE jsonb_set(
+                COALESCE(metadata, '{}'::jsonb),
+                '{provider_observation}',
+                COALESCE(metadata->'provider_observation', '{}'::jsonb) || $2::jsonb,
+                true
+              ) END,
             updated_at=NOW()
       WHERE id=$1${lease.clause}
       RETURNING *`,
@@ -1048,16 +1054,17 @@ export async function listComputeVmsWithQueuedAlerts(
 }
 
 /** The next deleted VM (by id) whose billing is still to be closed. Without
- * one whose work is unfinished (its delete closes it, or repeats), one that
- * never had a billing state, and course-funded ones (settled on their own).
- * The partial index compute_vms_deleted_unclosed_billing keeps this
+ * one whose work is unfinished (its delete closes it, or repeats), and
+ * course-funded ones (settled on their own). One without a billing state can
+ * have an open purchase (made just before that write). The partial index compute_vms_deleted_unclosed_billing keeps this
  * proportional to these VMs. */
 export async function nextDeletedComputeVmWithUnclosedBilling(
   after = "00000000-0000-0000-0000-000000000000",
 ): Promise<ComputeVmRow | undefined> {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms AS vm
-      WHERE deleted_at IS NOT NULL AND billing_state <> 'closed' AND id > $1
+      WHERE deleted_at IS NOT NULL AND billing_state IS DISTINCT FROM 'closed'
+        AND id > $1
         AND ${COMPUTE_VM_V2_SQL}
         AND metadata#>>'{billing,course_funding}' IS NULL
         AND NOT EXISTS (

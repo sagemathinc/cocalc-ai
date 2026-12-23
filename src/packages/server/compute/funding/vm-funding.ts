@@ -30,6 +30,7 @@ import type {
   ComputeVmFallbackDecision,
 } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVmRow } from "../types";
+import { owedStop } from "../contract";
 import { getComputeVmById } from "../db";
 import { randomUUID } from "node:crypto";
 import { computeDeploymentNamespace } from "../resource-names";
@@ -459,6 +460,10 @@ async function meterLockedVm(
       instance?.stopped_at,
       instance?.deleted_at,
       historicalEnd,
+      // (a stop not yet on the instance record)
+      ...(owedStop(vm)?.instance_generation === generation
+        ? [owedStop(vm)!.at]
+        : []),
       ...(generation === vm.instance_generation
         ? [vm.stopped_at, vm.deleted_at]
         : []),

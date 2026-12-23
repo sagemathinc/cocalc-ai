@@ -1245,6 +1245,8 @@ export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
   account_id: string;
   host_id: string;
   ended_at?: Date | string | number | null;
+  // Leave a purchase that began after ended_at as it is.
+  keep_newer?: boolean;
 }
 
 export interface AccountLocalRecordDedicatedHostMeteredUsageRequest {
@@ -4227,12 +4229,14 @@ export interface InterBayAccountLocalApi
   setBillingProjection: (
     opts: AccountLocalSetBillingProjectionRequest,
   ) => Promise<void>;
+  // Both: false if the request came too late (the ledger has a later period)
+  // and was not applied. Bays from before this result return nothing.
   reconcileDedicatedHostPurchaseSession: (
     opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   closeDedicatedHostPurchaseSession: (
     opts: AccountLocalCloseDedicatedHostPurchaseSessionRequest,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   recordDedicatedHostMeteredUsage: (
     opts: AccountLocalRecordDedicatedHostMeteredUsageRequest,
   ) => Promise<AccountLocalRecordDedicatedHostMeteredUsageResult>;

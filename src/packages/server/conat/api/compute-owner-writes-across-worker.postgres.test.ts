@@ -222,7 +222,8 @@ postgresIt(
     expect(switched).toMatchObject({
       state: "ready",
       desired_state: "running",
-      billing_state: "transitioning",
+      // (what is charged until the worker switches)
+      billing_state: "running",
     });
     expect(switched.metadata?.billing?.pending_funding_mode).toBe(
       "account-postpaid",

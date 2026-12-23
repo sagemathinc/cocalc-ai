@@ -357,8 +357,7 @@ function expectNoOverlap(rows: Awaited<ReturnType<typeof ledger>>) {
 
 async function requestFundingSwitch(vm: ComputeVmRow, mode: string) {
   await getPool().query(
-    `UPDATE compute_vms SET billing_state='transitioning',
-       metadata=jsonb_set(metadata,'{billing,pending_funding_mode}',to_jsonb($2::text))
+    `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}',to_jsonb($2::text))
      WHERE id=$1`,
     [vm.id, mode],
   );
@@ -1000,8 +999,8 @@ describe("a give-up of a generation with no boot storage", () => {
     } else {
       expect(giveUp).toMatchObject({ state: "done" });
     }
-    // (since the first attempt, which found no instance)
-    return { vm, stoppedAt: base + MINUTE };
+    // (an instance that never was has no earlier stop)
+    return { vm, stoppedAt: givenUpAt };
   }
 
   for (const firstBillingFails of [true, false]) {

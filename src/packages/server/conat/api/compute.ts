@@ -19,6 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
+import { owedStop } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
   routeComputeOwnerMutation,
@@ -3057,8 +3058,8 @@ async function setVmFundingModeLocal(opts: {
         current && current !== fundingMode ? current : undefined;
       return !conflictingMode;
     },
+    // (not the billing state: until the worker switches, it is what is charged)
     (row) => ({
-      billing_state: "transitioning",
       metadata: {
         ...(row.metadata ?? {}),
         billing: {
@@ -3095,6 +3096,10 @@ async function setVmFundingModeLocal(opts: {
   return publicVm(next);
 }
 
+// (it is billed at the prices the VM had then)
+const STOP_NOT_SETTLED =
+  "the VM's last stop is still being billed; try again in a minute";
+
 const vmIsStopped = (vm: ComputeVmRow) =>
   vm.state === "stopped" && vm.desired_state === "stopped";
 
@@ -3115,6 +3120,7 @@ async function setVmMachineTypeLocal(opts: {
     throw new Error("stop the VM before changing its machine type");
   }
   if (vm.machine_type === opts.machine_type) return await publicVm(vm);
+  if (owedStop(vm)) throw new Error(STOP_NOT_SETTLED);
   assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
@@ -3286,7 +3292,7 @@ async function setVmMachineTypeLocal(opts: {
   // start's mark and failure count.
   const { vm: next, applied } = await updateComputeVmIf(
     vm.id,
-    vmIsStopped,
+    (row) => vmIsStopped(row) && !owedStop(row),
     (row) => ({
       machine_type: machine.machine_type,
       boot_disk_gb: bootDiskGb,
@@ -3320,7 +3326,11 @@ async function setVmMachineTypeLocal(opts: {
     }),
   );
   if (!applied || !next) {
-    throw new Error("stop the VM before changing its machine type");
+    throw new Error(
+      next && owedStop(next)
+        ? STOP_NOT_SETTLED
+        : "stop the VM before changing its machine type",
+    );
   }
   await appendComputeEvent({
     vm: next,

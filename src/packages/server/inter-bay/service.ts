@@ -1560,10 +1560,10 @@ async function startAccountLocalService(): Promise<void> {
       );
     },
     reconcileDedicatedHostPurchaseSession: async (opts) => {
-      await reconcileDedicatedHostPurchaseSessionLocal(opts);
+      return await reconcileDedicatedHostPurchaseSessionLocal(opts);
     },
     closeDedicatedHostPurchaseSession: async (opts) => {
-      await closeDedicatedHostPurchaseSessionLocal(opts);
+      return await closeDedicatedHostPurchaseSessionLocal(opts);
     },
     recordDedicatedHostMeteredUsage: async (opts) => {
       return await recordDedicatedHostMeteredUsageLocal(opts);
