@@ -774,9 +774,21 @@ export async function enforceComputeVmFunding() {
         !vm.billing_updated_at ||
         Date.now() - vm.billing_updated_at.valueOf() >= 5 * 60_000
       ) {
+        // A stop or delete under way records the usage itself, up to when the
+        // provider stopped. If none was under way after `until` was taken, the
+        // provider had not stopped the VM by then.
+        const until = new Date();
+        const current = await getComputeVmById(vm.id);
+        if (
+          !current ||
+          current.desired_state === "deleted" ||
+          current.state === "stopping"
+        )
+          continue;
         await reconcileVmBilling(
-          vm,
-          vm.state === "stopped" ? "stopped" : "running",
+          current,
+          current.state === "stopped" ? "stopped" : "running",
+          until,
         );
       }
       continue;
@@ -2225,7 +2237,8 @@ export function managedVmProjectConfigShouldBeEnabled(
 /** Without vm.public_ip, projects' SSH config says that the VM is stopped.
  * now: also try projects that are waiting out their backoff, as when the VM
  * starts. waiting: collects the projects left out for that; only: just these.
- * remove: the VM is being deleted, so its entry goes. */
+ * remove: the VM is being deleted, so its entry goes. until: no project is
+ * asked after that. */
 async function syncVmProjectAccess(
   vm: ComputeVmRow,
   enabled: boolean,
@@ -2234,11 +2247,13 @@ async function syncVmProjectAccess(
     waiting,
     only,
     remove = false,
+    until = Infinity,
   }: {
     now?: boolean;
     waiting?: Set<string>;
     only?: Set<string>;
     remove?: boolean;
+    until?: number;
   } = {},
 ): Promise<ComputeVmRow> {
   const access = await listComputeVmProjectAccess({
@@ -2261,6 +2276,7 @@ async function syncVmProjectAccess(
     })))!;
   }
   for (const grant of access) {
+    if (Date.now() >= until) break;
     if (only && !only.has(grant.project_id)) continue;
     const shouldEnableConfig =
       !remove && managedVmProjectConfigShouldBeEnabled(grant);
@@ -3525,11 +3541,12 @@ async function stop(vm: ComputeVmRow, keepError = false) {
 
 async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   await updateComputeVm(vm.id, { state: "stopping", error });
-  await observeVmPhase(vm, "provider_stop", async () =>
-    stopProviderComputeVm(vm),
-  );
-  // The run, and its charge, end here, however long the steps below take.
-  const stoppedAt = new Date();
+  // The run, and its charge, end when the provider's stop returns, however
+  // long the steps after it take (also the renewal of the work's lease).
+  const stoppedAt = await observeVmPhase(vm, "provider_stop", async () => {
+    await stopProviderComputeVm(vm);
+    return new Date();
+  });
   const current = await getComputeVmById(vm.id);
   if (!current) return;
   const transition = computePostStopTransition(current.desired_state);
@@ -3613,6 +3630,8 @@ async function tellWaitingProjects(vm: ComputeVmRow, waiting: Set<string>) {
   }
 }
 
+const REMOVE_SSH_CONFIG_MS = 30_000;
+
 async function remove(vm: ComputeVmRow) {
   await updateComputeVm(vm.id, {
     state: "deleting",
@@ -3625,16 +3644,19 @@ async function remove(vm: ComputeVmRow) {
     stoppedAt = new Date();
     await renewCurrentComputeWorkLease();
   }
-  // (a project that can't be reached now: removeSshConfigOfDeletedVms)
+  // Projects that can't be reached must not hold up the delete: each may take
+  // half a minute. What is not removed here, and what waits out a backoff, is
+  // left to removeSshConfigOfDeletedVms.
   vm = await syncVmProjectAccess(
     { ...((await getComputeVmById(vm.id)) ?? vm), public_ip: null },
     false,
-    { remove: true },
+    { remove: true, until: Date.now() + REMOVE_SSH_CONFIG_MS },
   );
-  await observeVmPhase(vm, "provider_delete", async () =>
-    deleteProviderComputeVm(vm),
-  );
-  stoppedAt ??= new Date();
+  const deletedAt = await observeVmPhase(vm, "provider_delete", async () => {
+    await deleteProviderComputeVm(vm);
+    return new Date();
+  });
+  stoppedAt ??= deletedAt;
   vm = await releaseVmNetwork(vm);
   if (vm.home_volume_id) {
     const volume = await getComputeVolumeById(vm.home_volume_id);
@@ -4012,6 +4034,7 @@ async function reconcile(vm: ComputeVmRow) {
     );
   }
   const observed = await inspectAndRecordProviderComputeVm(vm);
+  const observedAt = new Date();
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
     if (giveUpUnfinished) {
@@ -4070,7 +4093,7 @@ async function reconcile(vm: ComputeVmRow) {
       await updateComputeVm(vm.id, {
         state: "stopped",
         public_ip: null,
-        stopped_at: vm.stopped_at ?? new Date(),
+        stopped_at: vm.stopped_at ?? observedAt,
       });
     }
     await tellWaitingProjects(vm, waiting);
@@ -4398,8 +4421,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
 export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
 /** Deleted VMs' entries in the SSH config of projects that could not be
- * reached when the VM was deleted: tried again, with the usual backoff, for a
- * week. An entry left behind reaches nothing (its host name is gone), but
+ * reached, or were not asked, when the VM was deleted: tried again, with the
+ * usual backoff, for a week. An entry left behind reaches nothing (its host name is gone), but
  * keeps another VM of that name from being connected to the project. */
 export async function removeSshConfigOfDeletedVms(): Promise<void> {
   for (const vm of await listDeletedVmsWithProjectSshConfig()) {

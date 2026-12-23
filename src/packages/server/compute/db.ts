@@ -1045,7 +1045,9 @@ const PROJECT_SSH_CONFIG_DUE_SQL = `(
 )`;
 
 /** VMs of this bay deleted in the last week whose entry in some project's SSH
- * config could not be removed, and is due to be tried again. */
+ * config is not known to be removed, and is due to be tried (again). A grant
+ * without an ssh_config is one that no sync since that was added has reached:
+ * its project may well have an entry. */
 export async function listDeletedVmsWithProjectSshConfig(limit = 20) {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT vm.* FROM compute_vms vm
@@ -1054,7 +1056,7 @@ export async function listDeletedVmsWithProjectSshConfig(limit = 20) {
         AND EXISTS (
           SELECT 1 FROM compute_vm_project_access access
            WHERE access.vm_id=vm.id AND access.state <> 'revoked'
-             AND access.metadata->>'ssh_config' IN ('running','stopped','unknown')
+             AND COALESCE(access.metadata->>'ssh_config', '') <> 'none'
              AND ${PROJECT_SSH_CONFIG_DUE_SQL}
         )
       ORDER BY vm.deleted_at LIMIT $1`,

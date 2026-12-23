@@ -68,6 +68,7 @@ jest.mock("./db", () => ({
     instanceUpdates.push(patch);
   },
   listDeletedVmsWithProjectSshConfig: async () => [vmRow],
+  renewCurrentComputeWorkLease: async () => advance(leaseRenewalMs),
   appendComputeEvent: async () => undefined,
   enqueueComputeWork: async () => undefined,
 }));
@@ -119,6 +120,7 @@ jest.mock("./provider", () => ({
   },
   deleteProviderComputeVm: async () => {
     calls.push("provider delete");
+    providerDeletedAt = new Date();
   },
   releaseProviderComputePublicAddress: async () => {
     calls.push("release address");
@@ -144,6 +146,9 @@ function advance(ms: number) {
 let fakeClock = false;
 // how long each project takes to answer, and whether it is an old one
 let projectDelayMs = 0;
+// how long the database takes to renew the work's lease, after each phase
+let leaseRenewalMs = 0;
+let providerDeletedAt: Date | undefined;
 let oldProjects = false;
 const charges: any[] = [];
 let mockGrants: any[] = [];
@@ -261,6 +266,7 @@ beforeEach(() => {
   failingProjects.clear();
   loseWorkerAfterConfigWrite = false;
   projectDelayMs = 0;
+  leaseRenewalMs = 0;
   oldProjects = false;
   charges.length = 0;
   mockGrants = [];
@@ -414,6 +420,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       jest.useFakeTimers({ now: Date.now(), doNotFake: [...REAL_TIMERS] });
       fakeClock = true;
       projectDelayMs = 30_000;
+      leaseRenewalMs = 7_000;
       failingProjects.add(OTHER);
     });
     afterEach(() => {
@@ -443,7 +450,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
         PROJECT,
         OTHER,
       ]);
-      expect(Date.now()).toBe(end.valueOf() + 60_000);
+      expect(Date.now()).toBeGreaterThan(end.valueOf() + 60_000);
       expect(vmRow.stopped_at).toEqual(end);
       expect(instanceUpdates).toContainEqual({ stopped: end });
       // the stopped charge starts, and so the running one ends, here
@@ -453,6 +460,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
     });
 
     it("a delete ends the running charge when the provider stopped, and removes the projects' entries", async () => {
+      projectDelayMs = 10_000;
       mockGrants = [grant(), grant(OTHER)];
       vmRow = stoppable({ state: "ready", billing_state: "running" });
       const end = new Date(Date.now() + PROVIDER_STOP_MS);
@@ -488,6 +496,32 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
         enabled: false,
       });
       expect(mockGrants[1].metadata).toEqual({ ssh_config: "none" });
+    });
+
+    it("a delete without a stop ends the running charge when the provider deleted", async () => {
+      mockCapabilities = { stopBeforeDelete: false };
+      vmRow = stoppable({ state: "ready", billing_state: "running" });
+      await work("delete");
+      expect(calls).not.toContain("provider stop");
+      expect(vmRow.stopped_at).toEqual(providerDeletedAt);
+      expect(charges[0].ended_at).toEqual(providerDeletedAt);
+    });
+
+    it("projects that can't be reached don't hold up a delete; the rest is asked later", async () => {
+      const projects = [1, 2, 3, 4, 5].map((n) => `${n}${PROJECT.slice(1)}`);
+      for (const project of projects) failingProjects.add(project);
+      mockGrants = projects.map((project) => grant(project));
+      vmRow = stoppable({ state: "ready", billing_state: "running" });
+      await work("delete");
+      expect(vmRow.state).toBe("deleted");
+      expect(sshConfigSyncs.map(({ project_id }) => project_id)).toEqual([
+        projects[0],
+      ]);
+      failingProjects.clear();
+      await removeSshConfigOfDeletedVms();
+      expect(sshConfigSyncs.map(({ project_id }) => project_id)).toEqual(
+        projects,
+      );
     });
 
     it("(control) deleting a VM that was stopped before charges for its disk until it is deleted", async () => {
