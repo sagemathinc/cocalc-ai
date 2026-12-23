@@ -22,8 +22,18 @@ jest.mock("../widgets/frame/relay", () => ({
   WidgetRelay: class WidgetRelay {},
 }));
 
+jest.mock("@cocalc/frontend/i18n/get-intl", () => ({
+  getIntl: async () => ({ formatMessage: ({ id }) => id }),
+}));
+// (what it does is tested in remote-kernel-check.test.ts)
+jest.mock("../remote-kernel-check", () => ({
+  whyNotRunOnKernel: jest.fn(async () => undefined),
+}));
+
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { JupyterActions } from "../browser-actions";
+import { NBGraderActions } from "../nbgrader/actions";
+import { whyNotRunOnKernel } from "../remote-kernel-check";
 
 describe("JupyterActions run queue cleanup", () => {
   it("finishes an empty cell after it is queued behind another run", async () => {
@@ -98,7 +108,7 @@ describe("JupyterActions run queue cleanup", () => {
       getStore: jest.fn(() => undefined),
       removeActions: jest.fn(),
     } as any);
-    let kernel = "reflect-vm";
+    let kernel: string | undefined = "reflect-vm";
     let state = fromJS({
       cells: {
         a: { id: "a", cell_type: "code", input: "1+1", state: "done", pos: 0 },
@@ -124,6 +134,7 @@ describe("JupyterActions run queue cleanup", () => {
     actions.isClosed = jest.fn(() => false);
     actions.getProjectRuntimeState = jest.fn(() => "running");
     actions.waitUntilProjectIsRunning = jest.fn(async () => {});
+    actions.realEnsureKernelForRun = actions.ensureKernelForRun;
     actions.ensureKernelForRun = jest.fn(async () => kernel);
     actions.clearMoreOutput = jest.fn();
     actions._set = jest.fn();
@@ -132,7 +143,7 @@ describe("JupyterActions run queue cleanup", () => {
     return {
       actions,
       state: () => state,
-      chooseKernel: (name: string) => (kernel = name),
+      chooseKernel: (name: string | undefined) => (kernel = name),
     };
   }
 
@@ -145,9 +156,11 @@ describe("JupyterActions run queue cleanup", () => {
     actions.setRunGate(gate);
     const run = actions.runCells(["a"]);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(gate).toHaveBeenCalledWith("reflect-vm", expect.any(AbortSignal), {
-      kernel: "reflect-vm",
-    });
+    expect(gate).toHaveBeenCalledWith(
+      "reflect-vm",
+      expect.any(AbortSignal),
+      expect.objectContaining({ kernel: "reflect-vm", vmId: undefined }),
+    );
     // waiting: the cell shows as queued and nothing ran yet
     expect(state().get("pendingCells").has("a")).toBe(true);
     expect(actions.getJupyterClient).not.toHaveBeenCalled();
@@ -386,6 +399,78 @@ describe("JupyterActions run queue cleanup", () => {
     });
   }
 
+  // (also on a kernel that isn't remote: then there is no gate)
+  for (const gated of [true, false]) {
+    it(`drops what was queued before an interrupt, however late the project answers, but not what is run after it${gated ? " (with a gate)" : ""}`, async () => {
+      const all = gateActions();
+      const { actions, state } = all;
+      haltable(actions);
+      const { client } = runnable(all);
+      if (gated) actions.setRunGate(async () => true);
+      const ran: string[] = [];
+      const finish: (() => void)[] = [];
+      client.run = async (cells: any) => {
+        ran.push(...cells.map(({ id }) => id));
+        return (async function* () {
+          await new Promise<void>((resolve) => finish.push(resolve));
+        })();
+      };
+      let answer!: (result: object) => void;
+      project.conatApi = () => ({
+        jupyter: {
+          signal: () => new Promise((resolve) => (answer = resolve)),
+          getKernelStatus: async () => ({ backend_state: "off" }),
+        },
+      });
+      const streaming = actions.runCells(["a"]);
+      await actions.runCells(["b"]);
+      await tick();
+      expect(ran).toEqual(["a"]);
+      const signalled = actions.signal();
+      await actions.runCells(["c"]);
+      finish[0](); // before the project answers
+      await streaming;
+      await tick();
+      expect(ran).toEqual(["a", "c"]);
+      expect(state().getIn(["cells", "b", "state"])).toBe("done");
+      answer({});
+      await signalled;
+      await tick();
+      finish[1]();
+      await tick();
+      expect(ran).toEqual(["a", "c"]);
+    });
+  }
+
+  it("runs code of a notebook that had no kernel on the one that it gets", async () => {
+    const all = gateActions();
+    const { actions, chooseKernel } = all;
+    haltable(actions);
+    const { ran } = runnable(all);
+    chooseKernel(undefined);
+    actions.ensureKernelForRun = actions.realEnsureKernelForRun;
+    actions.set_jupyter_kernels = async () => {};
+    actions.inferKernelNameForRun = () => "python3";
+    actions._set = ({ type, kernel }) => {
+      if (type === "settings") chooseKernel(kernel);
+    };
+    actions.syncdb.get_state = () => "ready";
+    project.conatApi = () => ({ jupyter: { signal: async () => ({}) } });
+    const run = actions.runCells(["a"]);
+    await actions.runCells(["b"]);
+    await run;
+    await tick();
+    await tick();
+    expect(ran.map(([id]) => id)).toEqual(["a", "b"]);
+    // (control) chosen by the user
+    actions.waitUntilProjectIsRunning = async () => {
+      actions.waitUntilProjectIsRunning = async () => {};
+      await actions.set_kernel("python3");
+    };
+    await actions.runCells(["c"]);
+    expect(ran.map(([id]) => id)).toEqual(["a", "b"]);
+  });
+
   for (const [name, during] of [
     ["is interrupted", ({ actions }) => void actions.signal()],
     ["gets another kernel", ({ chooseKernel }) => chooseKernel("python3")],
@@ -529,6 +614,11 @@ describe("JupyterActions run queue cleanup", () => {
       ],
       ["it is interrupted", ({ actions }) => actions.signal(), undefined],
       ["the kernel is halted", ({ actions }) => actions.halt(), undefined],
+      [
+        "the kernel is restarted",
+        ({ actions }) => actions.restart(),
+        undefined,
+      ],
     ];
     for (const during of [
       "waitUntilProjectIsRunning",
@@ -562,6 +652,7 @@ describe("JupyterActions run queue cleanup", () => {
           open(shows("vm-1", false)); // (one view's word is enough)
           const done = slow(during);
           const run = actions.runCells(["a"]);
+          await actions.runCells(["b"]);
           await tick();
           if (runtime) {
             actions.handleProjectRuntimeChange({
@@ -571,11 +662,251 @@ describe("JupyterActions run queue cleanup", () => {
           }
           done();
           await run;
-          expect(ran).toEqual([["a", "a"]]);
+          await tick();
+          expect(ran.map(([id]) => id)).toEqual(["a", "b"]);
           expect(said()).toBeUndefined();
         }
       });
     }
+
+    for (const during of [
+      "waitUntilProjectIsRunning",
+      "getJupyterClient",
+    ] as const) {
+      it(`is dropped as well if it isn't known yet to be for a VM: ${during}`, async () => {
+        for (const [change, message] of [
+          [({ actions }: Setup) => actions.signal(), undefined],
+          [({ actions }: Setup) => actions.halt(), undefined],
+          [
+            ({ chooseKernel }: Setup) => chooseKernel("reflect-2"),
+            "kernel was changed",
+          ],
+          // (control)
+          [() => {}, "it runs"],
+        ] as const) {
+          const all = setup();
+          const { actions, ran, open, slow, said } = all;
+          open(() => undefined);
+          const done = slow(during);
+          const run = actions.runCells(["a"]);
+          await tick();
+          await change(all);
+          done();
+          await run;
+          if (message === "it runs") {
+            expect(ran).toHaveLength(1);
+            continue;
+          }
+          expect(ran).toEqual([]);
+          if (message) expect(said()).toContain(message);
+          else expect(said()).toBeUndefined();
+        }
+      });
+
+      it(`says so if there is an error in ${during}`, async () => {
+        for (const vm of [shows("vm-1"), () => undefined, null]) {
+          for (const [change, message] of [
+            [() => {}, "did not run"],
+            [({ actions }: Setup) => void actions.signal(), undefined],
+            [
+              ({ actions }: Setup) => (actions.isClosed = () => true),
+              undefined,
+            ],
+          ] as const) {
+            const all = setup();
+            const { actions, ran, open, said } = all;
+            const close = vm && open(vm);
+            let fail!: (err: Error) => void;
+            const failing = new Promise<void>((_, reject) => (fail = reject));
+            const before = actions[during];
+            actions.jupyterClient = undefined;
+            actions[during] = () => failing;
+            const run = actions.runCells(["a"]);
+            await actions.runCells(["b"]); // it follows a: not run without it
+            await tick();
+            change(all);
+            fail(Error("offline"));
+            await run;
+            expect(ran).toEqual([]);
+            if (!message) {
+              expect(said()).toBeUndefined();
+              continue;
+            }
+            expect(said()).toContain(message);
+            expect(actions.runQueue).toHaveLength(0);
+            // over once code runs again
+            actions[during] = before;
+            await actions.runCells(["a"]);
+            expect(ran).toHaveLength(1);
+            expect(said()).toBe("");
+            close?.();
+          }
+        }
+      });
+    }
+
+    describe("when the kernel is restarted first, to run all cells", () => {
+      const ways: [string, (actions: any) => Promise<void>][] = [
+        [
+          "restart and run all, stopping on errors",
+          (actions) => {
+            actions.confirm_dialog = async ({ choices }) => choices[1].title;
+            return actions.restart_and_run_all();
+          },
+        ],
+        [
+          "restart and run all, not stopping",
+          (actions) => {
+            actions.confirm_dialog = async ({ choices }) => choices[2].title;
+            return actions.restart_and_run_all();
+          },
+        ],
+        [
+          "restart and run all without halting",
+          (actions) => {
+            actions.confirm_dialog = async ({ choices }) => choices[1].title;
+            return actions.restart_and_run_all_no_halt();
+          },
+        ],
+        [
+          "nbgrader's validate",
+          (actions) =>
+            new NBGraderActions(actions, {} as any).validate(undefined),
+        ],
+      ];
+      for (const [way, start] of ways) {
+        it(`runs them only on the kernel and VM that were there: ${way}`, async () => {
+          const changes: [(all: Setup) => unknown, string | undefined][] = [
+            [() => {}, "it runs"],
+            [
+              ({ chooseKernel }) => chooseKernel("python3"),
+              "kernel was changed",
+            ],
+            [
+              ({ open, close }: any) => {
+                close();
+                open(shows("vm-2"));
+              },
+              "different VMs",
+            ],
+            [({ actions }) => void actions.signal(), undefined],
+            [({ actions }) => void actions.halt(), undefined],
+          ];
+          for (const [change, message] of changes) {
+            const all = setup();
+            const { actions, ran, open, said } = all;
+            actions.store.get_cell_list = () => fromJS(["a", "b", "c"]);
+            const close = open(shows("vm-1"));
+            let halted!: () => void;
+            const halting = new Promise<void>((resolve) => (halted = resolve));
+            const signal = jest.fn(async () => {
+              await halting;
+              return {};
+            });
+            project.conatApi = () => ({ jupyter: { signal } });
+            const done = start(actions);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(signal).toHaveBeenCalledTimes(1);
+            change({ ...all, close } as any);
+            halted();
+            await done;
+            await tick();
+            expect(ran.map(([id]) => id)).toEqual(
+              message === "it runs" ? ["a", "b", "c"] : [],
+            );
+            if (!message || message === "it runs") {
+              expect(said()).toBeUndefined();
+            } else expect(said()).toContain(message);
+          }
+        });
+      }
+    });
+
+    describe("what else starts the kernel", () => {
+      const requests: [string, (actions: any) => Promise<any>, any][] = [
+        ["complete", (actions) => actions.complete("x", 1, "a"), false],
+        ["introspect", (actions) => actions.introspect("x", 0), undefined],
+        ["getConnectionFile", (actions) => actions.getConnectionFile(), Error],
+      ];
+      for (const [name, ask, refused] of requests) {
+        const asks = (kernel = VM) => {
+          const all = setup();
+          const { actions, chooseKernel } = all;
+          chooseKernel(kernel);
+          const api = {
+            [name]: jest.fn(async () => ({ status: "error", error: "x" })),
+          };
+          actions.jupyterApi = async () => api;
+          actions.getFrameActions = () => undefined;
+          const setState = jest.fn();
+          actions.setState = setState;
+          const result = async () => await ask(actions).catch(() => Error);
+          return { ...all, sent: api[name], result, setState };
+        };
+
+        it(`${name} is sent only if the VM is ready, and silently not otherwise`, async () => {
+          for (const vm of [
+            shows("vm-1", false),
+            // the views disagree
+            (kernel: string) => shows("vm-2")(kernel),
+          ]) {
+            const { sent, result, open, said, setState } = asks();
+            open(shows("vm-1", false));
+            open(vm);
+            expect(await result()).toBe(refused);
+            expect(sent).not.toHaveBeenCalled();
+            expect(said()).toBeUndefined();
+            for (const [state] of setState.mock.calls) {
+              expect(state).toEqual({ complete: undefined });
+            }
+          }
+          const { sent, result, open } = asks();
+          open(shows("vm-1"));
+          await result();
+          expect(sent).toHaveBeenCalledTimes(1);
+          expect(whyNotRunOnKernel).not.toHaveBeenCalled();
+        });
+
+        it(`${name} has the view look again if that was some time ago`, async () => {
+          for (const nowReady of [true, false]) {
+            const { actions, sent, result } = asks();
+            let ready = false;
+            const look = jest.fn(async () => (ready = nowReady));
+            actions.setRunGate(
+              async () => true,
+              undefined,
+              (kernel: string) => shows("vm-1", ready)(kernel),
+              look,
+            );
+            await result();
+            expect(look).toHaveBeenCalledTimes(1);
+            expect(sent).toHaveBeenCalledTimes(nowReady ? 1 : 0);
+          }
+        });
+
+        it(`${name} without a view that knows is looked up, only for a remote kernel`, async () => {
+          for (const [why, times] of [
+            ["it is stopped", 0],
+            [undefined, 1],
+          ] as const) {
+            jest.mocked(whyNotRunOnKernel).mockResolvedValue(why);
+            const { sent, result } = asks();
+            await result();
+            expect(whyNotRunOnKernel).toHaveBeenLastCalledWith("project-1", VM);
+            expect(sent).toHaveBeenCalledTimes(times);
+          }
+          jest.mocked(whyNotRunOnKernel).mockClear();
+          // a view knows that it is on another host; or it isn't remote
+          for (const kernel of [VM, "python3"]) {
+            const { sent, result, open } = asks(kernel);
+            if (kernel === VM) open(() => null);
+            await result();
+            expect(sent).toHaveBeenCalledTimes(1);
+          }
+          expect(whyNotRunOnKernel).not.toHaveBeenCalled();
+        });
+      }
+    });
 
     it("goes to the newest view that knows the VM", async () => {
       const behind: [string, (kernel: string) => any][] = [

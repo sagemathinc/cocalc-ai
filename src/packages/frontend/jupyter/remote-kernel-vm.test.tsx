@@ -6,6 +6,7 @@
 import "@testing-library/jest-dom";
 import {
   act,
+  cleanup,
   fireEvent,
   render as renderBare,
   screen,
@@ -615,14 +616,74 @@ describe("the run gate", () => {
         await jest.advanceTimersByTimeAsync(10);
       });
       expect(shown()).toEqual(notReady);
+      // and so does the kernel's registration, which is not read each time
+      const read = (listRemoteKernelTargets as jest.Mock).mock.calls.length;
       await act(async () => {
         answers.at(-1)!();
         await jest.advanceTimersByTimeAsync(10);
       });
+      expect(shown()).toEqual(notReady);
+      expect(listRemoteKernelTargets).toHaveBeenCalledTimes(read);
+      const look = actions.setRunGate.mock.lastCall![3];
+      await act(async () => {
+        void look();
+        await jest.advanceTimersByTimeAsync(10);
+        answers.at(-1)!();
+        await jest.advanceTimersByTimeAsync(10);
+      });
+      expect(listRemoteKernelTargets).toHaveBeenCalledTimes(read + 1);
       expect(shown()).toEqual(ready);
     } finally {
       await realTimers();
     }
+  });
+
+  it("tells a kernel that isn't on a managed VM from one that can't be told", async () => {
+    for (const [set, expected] of [
+      [
+        () =>
+          (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
+            { name: "hs2", host: "lab" },
+          ]),
+        null,
+      ],
+      // (another VM of that name)
+      [
+        () =>
+          (listKernelVmAliases as jest.Mock).mockResolvedValue(
+            new Map([["hs2", "other"]]),
+          ),
+        undefined,
+      ],
+    ] as const) {
+      const { actions } = gated(vm("ready"));
+      set();
+      const [, , shown, look] = actions.setRunGate.mock.lastCall!;
+      expect(shown("reflect-hs2")).toBeUndefined(); // (not looked yet)
+      await act(async () => void (await look()));
+      expect(shown("reflect-hs2")).toBe(expected);
+      cleanup();
+      (listRemoteKernelTargets as jest.Mock).mockResolvedValue(targets);
+      (listKernelVmAliases as jest.Mock).mockResolvedValue(aliases);
+    }
+  });
+
+  it("leaves nothing on the signal of a run that it let through", async () => {
+    const { actions } = gated(vm("stopped"));
+    await screen.findByText("VM stopped");
+    const { signal } = new AbortController();
+    const added = jest.spyOn(signal, "addEventListener");
+    const removed = jest.spyOn(signal, "removeEventListener");
+    const gate = actions.setRunGate.mock.lastCall![0];
+    let passed: Promise<boolean>;
+    act(() => {
+      passed = gate("reflect-hs2", signal, { kernel: "reflect-hs2", signal });
+    });
+    await screen.findByText(/a run is waiting/);
+    cleanup();
+    await expect(passed!).resolves.toBe(false);
+    expect(added).toHaveBeenCalledTimes(1);
+    expect(removed.mock.calls).toEqual(added.mock.calls);
   });
 
   it("holds a run on a stopped VM, starts it from the dialog, and runs once it is up", async () => {

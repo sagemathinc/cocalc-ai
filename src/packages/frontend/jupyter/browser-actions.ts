@@ -63,6 +63,7 @@ import { parseHeadings } from "./contents";
 import { CursorManager } from "./cursor-manager";
 import { NBGraderActions } from "./nbgrader/actions";
 import * as parsing from "./parsing";
+import { whyNotRunOnKernel } from "./remote-kernel-check";
 import { WidgetRelay } from "./widgets/frame/relay";
 import type { Kernels, Kernel } from "@cocalc/jupyter/util/misc";
 import { get_kernels_by_name_or_language } from "@cocalc/jupyter/util/misc";
@@ -186,12 +187,15 @@ type JupyterLiveRunStore = {
   isClosed?: () => boolean;
 };
 
-/** One run, from when the user asks for it until it is sent to the kernel. */
-export interface HeldRun {
-  /** the notebook's kernel when the user ran the code */
-  kernel?: string;
+/** What the user asked for: one run, from the moment of the click until it is
+ * sent to the kernel, whatever it waits for meanwhile. */
+export interface RunIntent {
+  /** the notebook's kernel then; "" if it had none yet, until it gets one */
+  kernel: string;
   /** the VM (id) that it is for: the one shown for that kernel then */
   vmId?: string;
+  /** aborted when the user interrupts, halts, restarts or changes the kernel */
+  signal: AbortSignal;
 }
 
 /** What a view knows right now about a kernel's VM. */
@@ -204,11 +208,18 @@ export interface ShownVm {
 
 /** See JupyterActions.setRunGate. */
 interface RunGate {
-  gate: (kernel: string, signal: AbortSignal, run: HeldRun) => Promise<boolean>;
+  gate: (
+    kernel: string,
+    signal: AbortSignal,
+    run: RunIntent,
+  ) => Promise<boolean>;
   errorExplained?: (kernel: string) => Promise<boolean>;
-  vm?: (kernel: string) => ShownVm | undefined;
+  vm?: (kernel: string) => ShownVm | null | undefined;
+  look?: () => Promise<unknown>;
 }
 
+const NOT_CONNECTED =
+  "The connection to the project failed, so the code did not run. Run it again.";
 const VMS_DISAGREE =
   "The open views of this notebook show different VMs for its kernel, so the code did not run. Run it again in a moment, when they are up to date.";
 
@@ -2124,9 +2135,9 @@ export class JupyterActions extends JupyterActions0 {
     }
     this.lastRuntimeRecoveryId = notice.id;
     this.closeJupyterClient(notice.reason);
-    if (this.heldRun != null) {
-      // Not sent yet, nor is what is queued behind it, e.g. as they waited for
-      // the project to start: that is no reason to drop them.
+    if (this.unsentRun != null) {
+      // Nor is what is queued behind it, e.g. as they waited for the project to
+      // start: that is no reason to drop them.
       this.clearCellRunStateKeepingRuns();
       return;
     }
@@ -2542,6 +2553,25 @@ export class JupyterActions extends JupyterActions0 {
     // this.blur();
   }
 
+  /** Restart the kernel, then run all cells: on the kernel and VM of now, unless
+   * the user interrupts that or changes the kernel meanwhile. */
+  restartThenRunAll = async (noHalt: boolean): Promise<void> => {
+    this.cancelRuns();
+    const run = this.intendRun();
+    if (run == null) {
+      this.sayNotRun(VMS_DISAGREE);
+      return;
+    }
+    await this.restartKernel();
+    if (this.isClosed()) return;
+    const dropped = this.whyDropped(run);
+    if (dropped != null) {
+      this.sayNotRun(dropped);
+      return;
+    }
+    await this.runCells(this.store.get_cell_list().toJS(), { noHalt }, run);
+  };
+
   public async restart_and_run_all_no_halt(frame_actions?): Promise<void> {
     const intl = await getIntl();
     const rara = intl.formatMessage(
@@ -2563,8 +2593,7 @@ export class JupyterActions extends JupyterActions0 {
     });
     if (choice === rara) {
       frame_actions?.set_all_md_cells_not_editing();
-      await this.restart();
-      this.run_all_cells(true);
+      await this.restartThenRunAll(true);
     }
   }
 
@@ -2592,13 +2621,11 @@ export class JupyterActions extends JupyterActions0 {
     });
     if (choice === STOP) {
       frame_actions?.set_all_md_cells_not_editing();
-      await this.restart();
-      this.run_all_cells(false);
+      await this.restartThenRunAll(false);
     }
     if (choice === NOSTOP) {
       frame_actions?.set_all_md_cells_not_editing();
-      await this.restart();
-      this.run_all_cells(true);
+      await this.restartThenRunAll(true);
     }
   }
 
@@ -3057,7 +3084,7 @@ export class JupyterActions extends JupyterActions0 {
         const default_kernel = editor_settings.getIn(["jupyter", "kernel"]);
         // TODO: check if kernel is actually known
         if (default_kernel != null) {
-          this.set_kernel(default_kernel);
+          this.set_kernel(default_kernel, { keepRuns: true });
           using_default_kernel = true;
         }
       }
@@ -3082,7 +3109,12 @@ export class JupyterActions extends JupyterActions0 {
     }
   };
 
-  set_kernel = async (kernel: string | null) => {
+  // keepRuns: this isn't the user's choice of another kernel, but gives a
+  // notebook without one its kernel; runs that wait for that go on.
+  set_kernel = async (
+    kernel: string | null,
+    { keepRuns = false }: { keepRuns?: boolean } = {},
+  ) => {
     const syncdb = this.syncdb;
     const store = this.store;
     if (this.isClosed() || syncdb == null || store == null) {
@@ -3103,11 +3135,12 @@ export class JupyterActions extends JupyterActions0 {
     if (store.get("show_kernel_selector") || kernel === "") {
       this.hide_select_kernel();
     }
+    if (!keepRuns) this.cancelRuns();
     try {
       if (kernel === "") {
-        await this.halt(); // user "detaches" kernel from notebook, we stop the kernel
+        await this.haltKernel(); // user "detaches" kernel from notebook, we stop the kernel
       } else {
-        await this.restart();
+        await this.restartKernel();
       }
     } catch (err) {
       console.warn(err);
@@ -3538,8 +3571,6 @@ export class JupyterActions extends JupyterActions0 {
     if (this.isClosed()) {
       return;
     }
-    this.heldRun?.abort();
-    this.heldRun = undefined;
     const runQueue = this.getMutableRunQueue();
     const pending = this.store?.get("pendingCells");
     if (pending != null && pending.size > 0) {
@@ -3669,9 +3700,28 @@ export class JupyterActions extends JupyterActions0 {
   private runningNow = false;
   // the gates of the notebook's open views; the newest one is used
   private runGates: RunGate[] = [];
-  // the run that is for a VM or waits at a gate, until it is sent; aborted when
-  // the queued runs are dropped
-  private heldRun?: AbortController;
+  // the run whose turn it is, until it is sent to the kernel
+  private unsentRun?: RunIntent;
+  // of all runs that the user made since the last interrupt, halt, restart or
+  // change of the kernel
+  private runsSince = new AbortController();
+  // the last message that code did not run, until some does
+  private saidNotRun = false;
+
+  /** The user interrupts, halts, restarts or changes the kernel: all runs from
+   * before that are over at once, wherever they wait, unless they were sent. */
+  private cancelRuns = (): void => {
+    if (this.isClosed()) return;
+    this.runsSince.abort();
+    this.runsSince = new AbortController();
+    this.clearRunQueue();
+  };
+
+  private sayNotRun = (why: string): void => {
+    if (!why) return; // (the user knows)
+    this.saidNotRun = true;
+    this.set_kernel_error(why);
+  };
 
   /**
    * The identity (issued by the project) of this notebook's kernel, if it is
@@ -3714,15 +3764,13 @@ export class JupyterActions extends JupyterActions0 {
     return halted;
   };
 
-  // Synchronous, so no run queued meanwhile is lost.
+  // For when the kernel was halted, say. Synchronous, so no run queued meanwhile
+  // is lost; what the user cancelled with that is already gone (cancelRuns).
   private clearCellRunStateKeepingRuns = (): void => {
     if (this.isClosed()) return;
-    const held = this.heldRun;
-    this.heldRun = undefined; // kept, so not aborted
     const queued = this.getMutableRunQueue().slice();
     const pending = this.store?.get("pendingCells")?.toArray() ?? [];
     this.clear_all_cell_run_state();
-    this.heldRun = held;
     this.getMutableRunQueue().push(...queued);
     this.addPendingCells(pending);
     this.runDebug("runQueue.kept_across_reset", { queuedRuns: queued.length });
@@ -3739,8 +3787,10 @@ export class JupyterActions extends JupyterActions0 {
    *
    * errorExplained says whether a failed run is already explained to the user
    * (e.g. "the VM stopped"), so no generic error is shown for it. vm is what the
-   * view knows about the kernel's VM right now. A run is for the VM shown when
-   * the user runs the code, and whyNotSend lets it go only to that one.
+   * view knows about the kernel's VM right now: null if the kernel isn't on a
+   * managed VM, undefined if that isn't known. look brings that up to date. A run
+   * is for the VM shown when the user runs the code, and whyNotSend lets it go
+   * only to that one.
    *
    * Returns a function that removes them.
    */
@@ -3748,8 +3798,9 @@ export class JupyterActions extends JupyterActions0 {
     gate: RunGate["gate"],
     errorExplained?: RunGate["errorExplained"],
     vm?: RunGate["vm"],
+    look?: RunGate["look"],
   ): (() => void) => {
-    const entry = { gate, errorExplained, vm };
+    const entry = { gate, errorExplained, vm, look };
     this.runGates.push(entry);
     return () => {
       this.runGates = this.runGates.filter((other) => other !== entry);
@@ -3798,7 +3849,7 @@ export class JupyterActions extends JupyterActions0 {
         runId,
         kernel: inferredKernel,
       });
-      await this.set_kernel(inferredKernel);
+      await this.set_kernel(inferredKernel, { keepRuns: true });
       return `${this.store.get("kernel") ?? inferredKernel}`;
     }
 
@@ -3812,37 +3863,46 @@ export class JupyterActions extends JupyterActions0 {
   private shownVms = (kernel: string): ShownVm[] =>
     this.runGates.flatMap(({ vm }) => vm?.(kernel) ?? []);
 
-  /** What a run made now is for; undefined if the views show different VMs. */
-  private noteRun = (): HeldRun | undefined => {
+  /** A run that the user asks for now, on the kernel and VM shown now; undefined
+   * if the views show different VMs. */
+  private intendRun = (): RunIntent | undefined => {
     const kernel = `${this.store?.get("kernel") ?? ""}`;
     const ids = new Set(this.shownVms(kernel).map(({ id }) => id));
     if (ids.size > 1) return;
-    return { kernel, vmId: [...ids][0] };
+    return { kernel, vmId: [...ids][0], signal: this.runsSince.signal };
   };
 
-  /** Get a run ready at the gate of the newest view, but not one that is behind
-   * (it shows another kernel, or has not seen the VM yet) while another view knows
-   * the VM. False if it declined, and undefined if there is none to ask. */
-  private askRunGate = async (
-    kernel: string,
-    signal: AbortSignal,
-    run: HeldRun,
-  ): Promise<boolean | undefined> => {
+  /** The newest view, but not one that is behind (it shows another kernel, or has
+   * not seen the VM yet) while another view knows the VM. */
+  private viewFor = ({ kernel, vmId }: RunIntent): RunGate | undefined => {
+    const isBehind = ({ vm }: RunGate) =>
+      vmId != null && vm != null && vm(kernel) == null;
+    const newestFirst = [...this.runGates].reverse();
+    return newestFirst.find((view) => !isBehind(view)) ?? newestFirst[0];
+  };
+
+  /** Get a run ready at the gate of a view. False if it declined, and undefined
+   * if there is none to ask. */
+  private askRunGate = async (run: RunIntent): Promise<boolean | undefined> => {
     while (
       this.runGates.length > 0 &&
-      !signal.aborted &&
       !this.isClosed() &&
-      `${this.store.get("kernel")}` === kernel
+      this.whyDropped(run) == null
     ) {
-      const isBehind = ({ vm }: RunGate) =>
-        run.vmId != null && vm != null && vm(kernel) == null;
-      const newestFirst = [...this.runGates].reverse();
-      const runGate =
-        newestFirst.find((gate) => !isBehind(gate)) ?? newestFirst[0];
-      if (await runGate.gate(kernel, signal, run)) return true;
-      if (this.runGates.includes(runGate)) return false;
-      // its view was closed: one that is still open takes the run
+      const view = this.viewFor(run)!;
+      if (await view.gate(run.kernel, run.signal, run)) return true;
+      if (this.runGates.includes(view)) return false;
+      // it was closed: one that is still open takes the run
     }
+  };
+
+  /** Whether a run is over before it was sent, and then what to tell the user:
+   * "" if the user dropped it. */
+  private whyDropped = (run: RunIntent): string | undefined => {
+    if (run.kernel && `${this.store.get("kernel")}` !== run.kernel) {
+      return "This notebook's kernel was changed after you ran the code, so the code did not run. Run it again to use the new kernel.";
+    }
+    if (run.signal.aborted) return "";
   };
 
   /**
@@ -3851,22 +3911,16 @@ export class JupyterActions extends JupyterActions0 {
    * VM, is up, usable and answered SSH. Anything else drops it with a message.
    *
    * Every run passes this right before it is sent, with nothing awaited in
-   * between, whatever the gates said. Returns undefined if the run may be sent,
-   * and else what to tell the user ("" if the user dropped it). A run that was
-   * never known to be for a VM isn't checked.
+   * between, whatever the gates said; so does what else can start a kernel (see
+   * mayStartKernel). Returns undefined if the run may be sent, and else what to
+   * tell the user ("" if the user dropped it). A run that was never known to be
+   * for a VM is only checked for its kernel.
    */
-  private whyNotSend = (
-    kernel: string,
-    run: HeldRun,
-    signal?: AbortSignal,
-  ): string | undefined => {
-    if (run.vmId == null && signal == null) return; // and no gate
-    if (`${this.store.get("kernel")}` !== kernel) {
-      return "This notebook's kernel was changed after you ran the code, so the code did not run. Run it again to use the new kernel.";
-    }
-    if (signal?.aborted) return "";
+  private whyNotSend = (run: RunIntent): string | undefined => {
+    const dropped = this.whyDropped(run);
+    if (dropped != null) return dropped;
     if (run.vmId == null) return;
-    const vms = this.shownVms(kernel);
+    const vms = this.shownVms(run.kernel);
     if (vms.length === 0) {
       return "No open view of this notebook could check the VM of its kernel, so the code did not run. Run it again.";
     }
@@ -3874,6 +3928,31 @@ export class JupyterActions extends JupyterActions0 {
     if (!vms.some(({ ready }) => ready)) {
       return "It could not be confirmed that the VM of this notebook's kernel is ready, so the code did not run. Run it again.";
     }
+  };
+
+  /**
+   * Whether a request that starts the kernel if it isn't running (completion,
+   * say) may be sent now: for a remote kernel on a VM, by the same check as for
+   * a run, but without waiting or messages.
+   */
+  private mayStartKernel = async (
+    request: RunIntent | undefined,
+  ): Promise<boolean> => {
+    if (request == null) return false;
+    const { kernel, vmId } = request;
+    if (!kernel.startsWith("reflect-")) return true;
+    if (vmId != null) {
+      if (this.whyNotSend(request) != null) {
+        // (it may only be some time since the last look)
+        await this.viewFor(request)?.look?.();
+      }
+    } else if (!this.runGates.some(({ vm }) => vm?.(kernel) === null)) {
+      // no view knows where the kernel is, e.g. as whiteboards have none
+      if ((await whyNotRunOnKernel(this.project_id, kernel)) != null) {
+        return false;
+      }
+    }
+    return !this.isClosed() && this.whyNotSend(request) == null;
   };
 
   /** The cells of these that can run, as they are now; the output of empty
@@ -3925,7 +4004,7 @@ export class JupyterActions extends JupyterActions0 {
     ids: string[],
     opts: { noHalt?: boolean; limit?: number } = {},
     // (of a run that was queued, from when it was)
-    run: HeldRun | undefined = this.noteRun(),
+    run: RunIntent | undefined = this.intendRun(),
   ) => {
     const runId = `${Date.now().toString(36)}-${++this.runDebugCounter}`;
     this.rememberIgnoredLiveRunId(runId);
@@ -3956,7 +4035,7 @@ export class JupyterActions extends JupyterActions0 {
       return;
     }
     if (run == null) {
-      this.set_kernel_error(VMS_DISAGREE);
+      this.sayNotRun(VMS_DISAGREE);
       return;
     }
     if (ids.length) {
@@ -3986,14 +4065,15 @@ export class JupyterActions extends JupyterActions0 {
     });
     runUxTrace.mark("run_accepted", { cells_requested: ids.length });
     let client: null | JupyterClient = null;
-    // Set for a run that is for a VM, or that goes through a run gate: aborted
-    // if it is dropped before it is sent to the kernel.
-    let held: AbortController | undefined;
-    const hold = () => (this.heldRun = held = new AbortController());
-    let runKernel = "";
+    const refuse = (why: string) => {
+      runAbortReason = "run_refused";
+      this.sayNotRun(why);
+      // (dropped by the user: then so was the queue, and runs since are new)
+      if (!run.signal.aborted) this.clearRunQueue();
+    };
     try {
       this.runningNow = true;
-      if (run.vmId != null) hold();
+      this.unsentRun = run;
       this.runDebug("runCells.start", { runId });
       await this.waitUntilProjectIsRunning();
       runUxTrace.mark("project_running");
@@ -4001,10 +4081,14 @@ export class JupyterActions extends JupyterActions0 {
         runAbortReason = "editor_closed_after_project_start";
         return;
       }
+      const dropped = this.whyDropped(run);
+      if (dropped != null) {
+        refuse(dropped);
+        return;
+      }
       const cells: InputCell[] = [];
-      // (a run for a VM is for the kernel that was on it)
-      const kernel =
-        run.vmId != null ? run.kernel : await this.ensureKernelForRun(runId);
+      run.kernel ||= (await this.ensureKernelForRun(runId)) ?? "";
+      const { kernel } = run;
       if (!kernel) {
         runAbortReason = "kernel_unavailable";
         this.runDebug("runCells.abort.no_kernel_ready", {
@@ -4013,7 +4097,6 @@ export class JupyterActions extends JupyterActions0 {
         });
         return;
       }
-      runKernel = kernel;
       runUxTrace.mark("kernel_ready", { kernel });
 
       this.clearMoreOutput(ids);
@@ -4035,61 +4118,55 @@ export class JupyterActions extends JupyterActions0 {
       }
 
       const limit = opts.limit ?? this.getMessageLimit();
+      let gated = false;
       let declined = false;
       // Get the run ready, and a connection to send it on. The gate is asked
       // again after connecting took time, so that it can still wait or explain.
       for (;;) {
-        if (held == null && this.runGates.length > 0) hold();
-        if (held != null) {
+        if (run.vmId != null || this.runGates.length > 0) {
+          gated = true;
           this.runDebug("runCells.gate.wait", { runId, kernel });
           let answer: boolean | undefined;
           try {
-            answer = await this.askRunGate(kernel, held.signal, run);
+            answer = await this.askRunGate(run);
           } catch (err) {
             // not run: the kernel may be on a machine that isn't up
             console.warn("jupyter run gate", err);
-            if (!this.isClosed() && !held.signal.aborted) this.set_error(err);
+            if (!this.isClosed() && !run.signal.aborted) this.set_error(err);
             answer = false;
           }
           this.runDebug("runCells.gate.done", { runId, answer });
           if (this.isClosed()) return;
           declined = answer === false;
-          if (declined || held.signal.aborted) break;
+          if (declined || this.whyDropped(run) != null) break;
           if (answer === undefined && run.vmId != null) break; // refused below
           client ??= this.jupyterClient ?? null;
           if (client?.socket.state === "ready") break;
         }
         client = await this.getJupyterClient();
         if (client == null || this.isClosed()) {
-          runAbortReason =
-            client == null ? "client_unavailable" : "editor_closed";
           this.runDebug("runCells.abort.no_client_or_closed", {
             runId,
             hasClient: client != null,
           });
-          if (client == null && run.vmId != null && !held?.signal.aborted) {
-            this.set_kernel_error(
-              "The connection to the project failed, so the code did not run. Run it again.",
-            );
+          if (this.isClosed()) runAbortReason = "editor_closed";
+          else {
+            refuse(this.whyDropped(run) ?? NOT_CONNECTED);
+            runAbortReason = "client_unavailable";
           }
           return;
         }
         // (a view may have been opened meanwhile)
-        if (held == null && this.runGates.length === 0) break;
+        if (run.vmId == null && this.runGates.length === 0) break;
       }
       // From here until it is sent, nothing may be awaited.
-      const refusal = declined
-        ? ""
-        : this.whyNotSend(kernel, run, held?.signal);
+      const refusal = declined ? "" : this.whyNotSend(run);
       if (refusal != null || client == null) {
-        runAbortReason = "run_refused";
-        if (refusal) this.set_kernel_error(refusal);
-        // (dropped by the user: then so was the queue, and runs since are new)
-        if (!held?.signal.aborted) this.clearRunQueue();
+        refuse(refusal ?? "");
         return;
       }
-      if (held != null) {
-        this.heldRun = undefined;
+      this.unsentRun = undefined;
+      if (gated) {
         // The wait can last minutes: the cells as they are now, without those
         // that were deleted or turned into Markdown, say.
         const waited = cells.splice(0).map(({ id }) => id);
@@ -4100,6 +4177,10 @@ export class JupyterActions extends JupyterActions0 {
         }
         // the wait may have reset the cells' run state (e.g. a kernel halt)
         this.addPendingCells(cells.map(({ id }) => id));
+      }
+      if (this.saidNotRun) {
+        this.saidNotRun = false;
+        this.set_kernel_error("");
       }
 
       // ensures cells run in order:
@@ -4363,15 +4444,18 @@ export class JupyterActions extends JupyterActions0 {
         if (explained == null) {
           this.set_error(err);
         } else {
-          void explained(runKernel) // (not one chosen since)
+          void explained(run.kernel) // (not one chosen since)
             .catch(() => false)
             .then((yes) => {
               if (!yes && !this.isClosed()) this.set_error(err);
             });
         }
+      } else if (this.unsentRun === run && !this.isClosed()) {
+        // the project didn't start, or can't be reached
+        refuse(this.whyDropped(run) ?? NOT_CONNECTED);
       }
     } finally {
-      if (held != null && this.heldRun === held) this.heldRun = undefined;
+      if (this.unsentRun === run) this.unsentRun = undefined;
       if (runError == null) {
         const endpoint = runCompleted
           ? "jupyter_run_complete_v2"
@@ -4602,8 +4686,10 @@ export class JupyterActions extends JupyterActions0 {
     cursor_pos = js_idx_to_char_idx(cursor_pos, code);
 
     let introspect;
+    const request = this.intendRun();
     try {
       const api = await this.jupyterApi();
+      if (!(await this.mayStartKernel(request))) return;
       introspect = await api.introspect({
         path: this.path,
         code,
@@ -4675,9 +4761,11 @@ export class JupyterActions extends JupyterActions0 {
     cursor_pos = js_idx_to_char_idx(cursor_pos, code);
 
     const start = Date.now();
+    const request = this.intendRun();
     let complete;
     try {
       const api = await this.jupyterApi();
+      if (!(await this.mayStartKernel(request))) return false;
       complete = await api.complete({
         path: this.path,
         code,
@@ -4796,20 +4884,18 @@ export class JupyterActions extends JupyterActions0 {
   private sendKernelSignal = async (
     signal = "SIGINT",
   ): Promise<KernelSignalResult | undefined> => {
-    // a run held at the gate is dropped now, not when the project answers
-    if (this.heldRun != null) this.clearRunQueue();
     const api = webapp_client.project_client.conatApi(this.project_id);
     let result: KernelSignalResult | undefined;
     try {
       result = await api.jupyter.signal({ path: this.path, signal });
     } catch {}
-    // (one that is held by now was run after this signal)
-    if (this.heldRun != null) this.clearCellRunStateKeepingRuns();
-    else this.clear_all_cell_run_state();
+    // (what is queued by now was run after this signal)
+    this.clearCellRunStateKeepingRuns();
     return result;
   };
 
   signal = async (signal = "SIGINT"): Promise<void> => {
+    this.cancelRuns(); // now, not when the project answers
     await this.sendKernelSignal(signal);
   };
 
@@ -4828,12 +4914,17 @@ export class JupyterActions extends JupyterActions0 {
   };
 
   // Kill the running kernel and does NOT start it up again.
-  halt = reuseInFlight(async (): Promise<void> => {
+  halt = async (): Promise<void> => {
+    this.cancelRuns();
+    await this.haltKernel();
+  };
+
+  private haltKernel = reuseInFlight(async (): Promise<void> => {
     if (this.restartKernelOnClose != null && this.jupyter_kernel != null) {
       this.jupyter_kernel.removeListener("closed", this.restartKernelOnClose);
       delete this.restartKernelOnClose;
     }
-    this.clear_all_cell_run_state();
+    this.clearCellRunStateKeepingRuns();
     const signalResult = await this.sendKernelSignal("SIGKILL");
     // Wait a little, since SIGKILL has to really happen on backend,
     // and server has to respond and change state.
@@ -4898,21 +4989,31 @@ export class JupyterActions extends JupyterActions0 {
     }
   });
 
-  restart = reuseInFlight(async (): Promise<void> => {
-    await this.halt();
+  restart = async (): Promise<void> => {
+    this.cancelRuns();
+    await this.restartKernel();
+  };
+
+  private restartKernel = reuseInFlight(async (): Promise<void> => {
+    await this.haltKernel();
     if (this.is_closed()) return;
-    this.clear_all_cell_run_state();
+    this.clearCellRunStateKeepingRuns();
   });
 
   shutdown = reuseInFlight(async (): Promise<void> => {
     if (this.is_closed()) return;
     await this.signal("SIGKILL");
     if (this.is_closed()) return;
-    this.clear_all_cell_run_state();
+    this.clearCellRunStateKeepingRuns();
   });
 
+  // (starts the kernel)
   getConnectionFile = async (): Promise<string> => {
+    const request = this.intendRun();
     const api = await this.jupyterApi();
+    if (!(await this.mayStartKernel(request))) {
+      throw Error("The VM of this notebook's kernel is not known to be ready.");
+    }
     return await api.getConnectionFile({ path: this.path });
   };
 

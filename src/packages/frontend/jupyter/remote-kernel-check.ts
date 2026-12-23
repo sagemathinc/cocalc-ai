@@ -21,9 +21,9 @@ import {
   vmHostKeyChangedMessage,
 } from "./remote-kernel-service";
 
-// how old a successful lookup of the VM may be for code to be sent on the
-// strength of it (from when it was asked for). While lookups work, a notebook
-// always has one, as it looks more often: no run waits for one of its own.
+// How old a successful lookup of the VM may be for code to be sent on the
+// strength of it: all of it, the kernel's registration as well as the VM, from
+// when it was asked for.
 export const LOOKUP_VALID_MS = 20_000;
 
 function remoteKernelHost(
@@ -83,27 +83,57 @@ export function vmStart(
 }
 
 export interface KernelVmLook extends ReturnType<typeof vmForRemoteKernel> {
-  /** when it was asked for */
+  /** when it was asked for: the part of it that was asked first */
   at: number;
 }
 
+/** The project's remote kernels, with their hosts, and when that was asked. */
+interface Registration {
+  at: number;
+  targets: ReturnType<typeof listRemoteKernelTargets>;
+}
+const registrations = new Map<string, Registration>();
+
+/** Reading the registration runs a program in the project, so it is not read
+ * with every look at the VM. All views in this browser share one answer until
+ * one of them asks again; so none goes on with an older one. */
+export function kernelRegistration(
+  project_id: string,
+  { again = false } = {},
+): Registration {
+  const known = registrations.get(project_id);
+  if (known != null && !again) return known;
+  const asked = {
+    at: Date.now(),
+    targets: listRemoteKernelTargets(project_id),
+  };
+  registrations.set(project_id, asked);
+  asked.targets.catch(() => {
+    if (registrations.get(project_id) === asked) {
+      registrations.delete(project_id);
+    }
+  });
+  return asked;
+}
+
 interface ProjectSide {
-  targets?: ReturnType<typeof listRemoteKernelTargets>;
+  registration?: Registration;
   aliases?: ReturnType<typeof listKernelVmAliases>;
 }
 
-/** Look up the VM of a remote kernel. Throws if any part of that fails. */
+/** Look up the VM of a remote kernel, reading all of it now unless given a part.
+ * Throws if any part fails. */
 export async function lookAtKernelVm(
   project_id: string,
   kernel: string,
   {
-    targets = listRemoteKernelTargets(project_id),
+    registration = kernelRegistration(project_id, { again: true }),
     aliases = listKernelVmAliases(project_id),
   }: ProjectSide = {},
 ): Promise<KernelVmLook> {
-  const at = Date.now();
+  const at = Math.min(Date.now(), registration.at);
   const [found, vms, known] = await Promise.all([
-    targets,
+    registration.targets,
     listKernelVms(project_id),
     aliases,
   ]);
@@ -153,7 +183,7 @@ export async function whyNotRunOnKernel(
   const notLookedUp = (err: unknown) =>
     `The VM of this kernel could not be looked up, ${NOT_RUN} (${err instanceof Error ? err.message : err})`;
   const side = {
-    targets: listRemoteKernelTargets(project_id),
+    registration: kernelRegistration(project_id, { again: true }),
     aliases: listKernelVmAliases(project_id),
   };
   let look: KernelVmLook;
@@ -192,12 +222,12 @@ export async function whyNotRunOnKernel(
  * the VMs can't be listed: its SSH config has no such host. */
 async function isOnOtherHost(
   kernel: string,
-  { targets, aliases }: Required<ProjectSide>,
+  { registration, aliases }: Required<ProjectSide>,
 ): Promise<boolean> {
   const answer = async () => {
     const known = await aliases;
     if (known.size === 0) return true;
-    const host = remoteKernelHost(kernel, await targets);
+    const host = remoteKernelHost(kernel, await registration.targets);
     return host != null && !known.has(host.toLowerCase());
   };
   try {

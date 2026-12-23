@@ -154,6 +154,12 @@ function notebook() {
   return { actions, run, connectSlowly };
 }
 
+/** on which host the kernel is */
+const registered = (host: string) =>
+  jest
+    .mocked(listRemoteKernelTargets)
+    .mockResolvedValue([{ name: "hs2", host }] as any);
+
 const View = ({
   actions,
   kernel = KERNEL,
@@ -175,9 +181,7 @@ const pass = async (ms: number) =>
 beforeEach(() => {
   jest.clearAllMocks();
   jest.useFakeTimers();
-  jest
-    .mocked(listRemoteKernelTargets)
-    .mockResolvedValue([{ name: "hs2", host: "hs2" }] as any);
+  registered("hs2");
   jest.mocked(checkVmSsh).mockResolvedValue("ok");
 });
 afterEach(async () => {
@@ -624,13 +628,18 @@ describe("code that waits its turn", () => {
     }
   });
 
-  it("is sent at once, without a lookup of its own, after a lookup that worked", async () => {
+  it("is sent at once after a full lookup, and else after one of its own", async () => {
     project([vm("vm-1")]);
     const { actions, run } = notebook();
     render(<View actions={actions} />);
     await actions.getJupyterClient();
-    // (whenever that is between two regular lookups)
-    for (const ms of [1_000, 14_000, 14_900]) {
+    for (const [ms, own] of [
+      [1_000, 0],
+      [14_000, 0], // (another regular lookup)
+      // the kernel's registration was read too long ago
+      [10_000, 1],
+      [10_000, 0],
+    ]) {
       await pass(ms);
       const asked = () =>
         [
@@ -639,13 +648,47 @@ describe("code that waits its turn", () => {
           listRemoteKernelTargets,
           checkVmSsh,
         ].map((f) => jest.mocked(f).mock.calls.length);
-      const before = asked();
+      const [vms, aliases, targets, ssh] = asked();
       run.mockClear();
       actions.jupyterClient.socket.state = "ready";
       void actions.runCells(["a"]);
       await pass(0);
       expect(run).toHaveBeenCalledTimes(1);
-      expect(asked()).toEqual(before);
+      expect(asked()).toEqual([vms + own, aliases + own, targets + own, ssh]);
+    }
+  });
+
+  it("does not go to the old VM of a kernel that was set up on another one", async () => {
+    const other = { ...vm("vm-2"), name: "hs3", ssh_alias: "hs3" };
+    for (const views of [1, 2]) {
+      project([vm("vm-1"), other]);
+      jest.mocked(listKernelVmAliases).mockResolvedValue(
+        new Map([
+          ["hs2", "vm1"],
+          ["hs3", "vm2"],
+        ]),
+      );
+      registered("hs2");
+      const { actions, run } = notebook();
+      const open = Array.from({ length: views }, () =>
+        render(<View actions={actions} />),
+      );
+      await pass(1_000);
+      // only the kernel's registration changes, e.g. in another browser
+      registered("hs3");
+      await pass(5 * 60_000);
+      const ran = actions.runCells(["a"]);
+      await pass(4_000);
+      await ran;
+      expect(run).not.toHaveBeenCalled();
+      expect(refusal(actions)).toContain("on another VM now");
+      // run again, it goes to that VM, and all views know it
+      await pass(16_000);
+      void actions.runCells(["a"]);
+      for (let i = 0; i < 4; i++) await pass(1_000);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(jest.mocked(checkVmSsh).mock.lastCall?.[1]).toBe("hs3");
+      for (const { unmount } of open) unmount();
     }
   });
 

@@ -20,7 +20,11 @@ jest.mock("../app-framework", () => ({
 }));
 
 import { jupyter_run_notebook } from "./nbgrader/api";
-import { LOOKUP_VALID_MS, whyNotRunOnKernel } from "./remote-kernel-check";
+import {
+  kernelRegistration,
+  LOOKUP_VALID_MS,
+  whyNotRunOnKernel,
+} from "./remote-kernel-check";
 import {
   checkVmSsh,
   listKernelVmAliases,
@@ -201,6 +205,19 @@ describe("code that is run without a notebook", () => {
       jest.useRealTimers();
     }
   });
+});
+
+it("reads the kernels' registration again only if asked to, or if it failed", async () => {
+  const read = async (again?: boolean) =>
+    await kernelRegistration("project-2", { again }).targets.catch(() => "no");
+  targets.mockRejectedValueOnce(Error("offline"));
+  expect(await read()).toBe("no");
+  expect(await read()).not.toBe("no");
+  await read();
+  expect(targets).toHaveBeenCalledTimes(2);
+  await read(true);
+  await read();
+  expect(targets).toHaveBeenCalledTimes(3);
 });
 
 describe("running a whole notebook to grade it", () => {

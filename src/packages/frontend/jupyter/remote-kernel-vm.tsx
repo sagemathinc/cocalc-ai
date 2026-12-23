@@ -53,8 +53,9 @@ import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { withTimeout } from "@cocalc/util/async-utils";
 import { uuid } from "@cocalc/util/misc";
-import type { HeldRun, ShownVm } from "./browser-actions";
+import type { RunIntent, ShownVm } from "./browser-actions";
 import {
+  kernelRegistration,
   kernelVmReady,
   lookAtKernelVm,
   lookIsRecent,
@@ -65,7 +66,6 @@ import {
 } from "./remote-kernel-check";
 import {
   kernelVmAlias,
-  listRemoteKernelTargets,
   ownsKernelVm,
   startKernelVm,
   checkVmSsh,
@@ -94,7 +94,7 @@ const VM_GONE_MESSAGE =
 const VM_UNKNOWN_MESSAGE =
   "The VM of this notebook's kernel could not be looked up, so the code did not run. Run it again.";
 const VM_REPLACED_MESSAGE =
-  "While your code waited, the VM of this notebook's kernel was replaced by another VM of the same name, so the code did not run. Run it again to use that VM.";
+  "This notebook's kernel is on another VM now than when you ran the code (another VM of the same name, or the kernel was set up on another one), so the code did not run. Run it again to use that VM.";
 const OLD_KERNEL_MESSAGE =
   "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again. (Restarting the project once makes this automatic.)";
 
@@ -116,15 +116,17 @@ export interface RemoteKernelVmActions {
   /** hold cell runs until the gate resolves (true: run, false: drop); the
    * signal aborts when the run is dropped while it waits;
    * errorExplained: a failed run needs no generic error message;
-   * vm: what is known now about the VM of a kernel */
+   * vm: what is known now about the VM of a kernel (null: it isn't on one);
+   * look: bring that up to date */
   setRunGate?: (
     gate: (
       kernel: string,
       signal: AbortSignal,
-      run: HeldRun,
+      run: RunIntent,
     ) => Promise<boolean>,
     errorExplained?: (kernel: string) => Promise<boolean>,
-    vm?: (kernel: string) => ShownVm | undefined,
+    vm?: (kernel: string) => ShownVm | null | undefined,
+    look?: () => Promise<unknown>,
   ) => () => void;
 }
 
@@ -254,36 +256,29 @@ function KernelVmChip({
   const accessRefusal = (problem: string) =>
     `${problem} So the code did not run.`;
 
-  // the kernel's target (a reflect call in the project), looked up when the
-  // view opens, and again before held runs go ahead
-  const targets = useRef<ReturnType<typeof listRemoteKernelTargets>>(undefined);
-  /** The kernel's VM now. oldKernel: with the kernel's identity, if it was
+  /** The kernel's VM now. The kernel's registration is as it was last read,
+   * unless it is read again: when the view opens, and before a run that would go
+   * by a look that isn't recent. oldKernel: with the kernel's identity, if it was
    * alive while the VM was down: the VM is listed after the kernel is looked
    * at, so that is a kernel from before the VM comes up, whenever this
    * browser gets around to it. */
-  const lookAtVm = async (withKernel: boolean) => {
+  const lookAtVm = async (withKernel: boolean, again = false) => {
     const live = withKernel
       ? await actions?.getLiveKernelIdentity?.()
       : undefined;
-    targets.current ??= listRemoteKernelTargets(project_id);
-    try {
-      const look = await lookAtKernelVm(project_id, kernel, {
-        targets: targets.current,
-      });
-      const down = look.vm && remoteKernelVmState(look.vm) !== "running";
-      return { ...look, oldKernel: (down && live) || undefined };
-    } catch (err) {
-      targets.current = undefined;
-      throw err;
-    }
+    const look = await lookAtKernelVm(project_id, kernel, {
+      registration: kernelRegistration(project_id, { again }),
+    });
+    const down = look.vm && remoteKernelVmState(look.vm) !== "running";
+    return { ...look, oldKernel: (down && live) || undefined };
   };
   // The newest successful look. Responses can arrive out of order: only a newer
   // look replaces a look.
   const lastLook = useRef<Awaited<ReturnType<typeof lookAtVm>>>(undefined);
   const looks = useRef({ asked: 0, shown: 0 });
-  const lookNow = async (withKernel: boolean) => {
+  const lookNow = async (withKernel: boolean, again = false) => {
     const n = ++looks.current.asked;
-    const found = await lookAtVm(withKernel);
+    const found = await lookAtVm(withKernel, again);
     return { n, found };
   };
   const show = ({ n, found }: Awaited<ReturnType<typeof lookNow>>): boolean => {
@@ -298,19 +293,20 @@ function KernelVmChip({
     lookIsRecent(lastLook.current) ? lastLook.current : undefined;
   /** Look at the VM now, also to show it; undefined if that can't be told. */
   const lookAgain = async () => {
-    targets.current = undefined; // (the kernel may have moved to another host)
     try {
-      show(await withTimeout(lookNow(false), LOOKUP_VALID_MS));
+      show(await withTimeout(lookNow(false, true), LOOKUP_VALID_MS));
     } catch {
       return;
     }
     return recentLook(); // (or a newer look that was faster)
   };
   /** What is known right now, not waiting for React: see ShownVm. */
-  const shownVm = (runKernel: string): ShownVm | undefined => {
-    const id = lastLook.current?.vm?.id;
-    if (runKernel !== kernel || id == null) return;
-    return { id, ready: kernelVmReady(lastLook.current, answered.current) };
+  const shownVm = (runKernel: string): ShownVm | null | undefined => {
+    const look = lastLook.current;
+    if (runKernel !== kernel || look == null) return;
+    const id = look.vm?.id;
+    if (id == null) return look.problem ? undefined : null;
+    return { id, ready: kernelVmReady(look, answered.current) };
   };
   const oldKernel = oldKernelOf(actions, kernel);
   /** End that kernel. Undefined if the project didn't say whether it is gone. */
@@ -342,13 +338,18 @@ function KernelVmChip({
     }
   };
 
+  const opened = useRef(false); // the first look is done
   useEffect(() => {
     setLoaded(false);
     let active = true;
     const load = async () => {
       try {
         const { state } = latest.current;
-        const look = await lookNow(state != null && state !== "running");
+        const look = await lookNow(
+          state != null && state !== "running",
+          !opened.current,
+        );
+        opened.current = true;
         if (!active || !show(look)) return;
         if (look.found.oldKernel) oldKernel.identity = look.found.oldKernel;
         setLoaded(true);
@@ -430,16 +431,23 @@ function KernelVmChip({
         if (shownVm(kernel)?.ready) return true;
         if (keyRefused.current === vm.id) setTryKeyAgain((n) => n + 1);
         return await new Promise<boolean>((resolve) => {
-          const held = { vmId: vm.id, resolve };
-          waiting.current.push(held);
-          setWaitingRuns(waiting.current.length);
-          signal.addEventListener("abort", () => {
+          const cancel = () => {
             // e.g. the kernel was halted or interrupted from the toolbar
             if (!waiting.current.includes(held)) return;
             waiting.current = waiting.current.filter((r) => r !== held);
             setWaitingRuns(waiting.current.length);
             resolve(false);
-          });
+          };
+          const held = {
+            vmId: vm.id,
+            resolve: (run: boolean) => {
+              signal.removeEventListener("abort", cancel); // (it outlives this)
+              resolve(run);
+            },
+          };
+          waiting.current.push(held);
+          setWaitingRuns(waiting.current.length);
+          signal.addEventListener("abort", cancel);
         });
       },
       async (runKernel) => {
@@ -464,6 +472,7 @@ function KernelVmChip({
         }
       },
       shownVm,
+      async () => recentLook() ?? (await lookAgain()),
     );
     return () => {
       removed = true;
