@@ -124,6 +124,7 @@ const mockViewCurrent = jest.fn(async (..._args: any[]) => true);
 // the runtime uid monitor reads the real /proc: not in these tests
 // The pinned-runtime checks read the host's files and /proc: here they are
 // stubs (oci-runtime.test.ts tests them), recording what the start asked.
+import { grantStopPermit } from "@cocalc/conat/project/runner/stop-permits";
 import { OCI_RUNTIME_PATH, OciRuntimeUnavailableError } from "./oci-runtime";
 const mockRequireOciRuntime = jest.fn(async (..._args: any[]) => {});
 const mockVerifyStartedRuntime = jest.fn(async (..._args: any[]) => ({
@@ -659,19 +660,17 @@ describe("project-runner podman orphan fallback", () => {
     expect(projectLifecycleBusy(project1)).toBe(false);
   });
 
-  it("a stop whose time ran out while it waited does nothing", async () => {
+  it("a stop whose permit was withdrawn while it waited does nothing", async () => {
     let answer!: (value: unknown) => void;
     mockPodman.mockImplementation(
       () => new Promise((resolve) => (answer = resolve)),
     );
     const first = stop({ project_id: project1 }).catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    const late = stop({
-      project_id: project1,
-      begin_before: Date.now() + 10,
-    });
+    const { permit, withdraw } = grantStopPermit();
+    const late = stop({ project_id: project1, permit });
     late.catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    withdraw();
     mockPodman.mockReset();
     mockPodman.mockResolvedValue({ stdout: "" });
     answer({ stdout: "" });
@@ -2683,10 +2682,9 @@ describe("project-runner podman orphan fallback", () => {
         });
 
         it("a pre-switch keep-id browser (the project user is the runtime user) is not separate", async () => {
-          expect(await prove({ readIdMap: async () => KEEP_ID_MAP })).toEqual({
-            proven: false,
-            reason: "uid_map:project-user",
-          });
+          expect(await prove({ readIdMap: async () => KEEP_ID_MAP })).toEqual(
+            { proven: false, reason: "uid_map:project-user" },
+          );
         });
 
         it("a map that also reaches the runtime user is not separate", async () => {
@@ -2838,14 +2836,7 @@ describe("project-runner podman orphan fallback", () => {
           expect(err.reason).toBe("inspect-running:false");
           expect(err.message).toMatch("it was removed");
           expect(mockPodman).toHaveBeenCalledWith(
-            [
-              "ps",
-              "-a",
-              "--filter",
-              `name=^${NAME}$`,
-              "--format",
-              "{{.Names}}",
-            ],
+            ["ps", "-a", "--filter", `name=^${NAME}$`, "--format", "{{.Names}}"],
             { timeout: 30 },
           );
           expect(listed).toEqual([]);

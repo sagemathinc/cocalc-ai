@@ -292,31 +292,85 @@ describe("project runtime lifecycle", () => {
       ).resolves.toBe("ok");
     });
 
-    test("keeps the newer revision of a restart that gave up", async () => {
-      const { events, running, finish } = hang();
-      const delayedStart = withProjectRuntimeLifecycle({
+    // what waits or arrives while and after a restart with revision 7 gives up
+    function operation(
+      events: string[],
+      name: string,
+      opts: Partial<Parameters<typeof withProjectRuntimeLifecycle>[0]>,
+    ) {
+      const result = withProjectRuntimeLifecycle({
         project_id,
-        revision: 1,
+        ...opts,
         fn: async () => {
-          events.push("delayed-start");
+          events.push(name);
         },
       });
-      delayedStart.catch(() => undefined);
-      await expect(
-        withProjectRuntimeLifecycle({
-          project_id,
-          revision: 2,
+      result.catch(() => undefined);
+      return result;
+    }
+    const restart = { revision: 7, require_revision: true, max_wait_ms: 10 };
+
+    test.each(["waited too long", "found the queue full", "timer was late"])(
+      "a restart that gave up (%s) keeps out older starts only",
+      async (why) => {
+        const { events, running, finish } = hang();
+        const stop = operation(events, "stop 6", {
+          revision: 6,
           require_revision: true,
-          max_wait_ms: 10,
-          fn: async () => undefined,
-        }),
-      ).rejects.toThrow("has not finished");
-      expect(getProject(project_id)?.runtime_lifecycle_revision).toBe(2);
-      finish();
-      await running;
-      await expect(delayedStart).rejects.toThrow("stale runtime lifecycle");
-      expect(events).toEqual(["stop-begin", "stop-end"]);
-    });
+        });
+        const oldStart = operation(events, "start 5", {
+          revision: 5,
+          is_start: true,
+        });
+        const keys = operation(events, "keys 5", { revision: 5 });
+        if (why === "found the queue full") {
+          const others: Promise<unknown>[] = [];
+          for (
+            let i = 4;
+            i < MAX_QUEUED_LIFECYCLE_OPERATIONS_PER_PROJECT;
+            i++
+          ) {
+            others.push(operation([], "other", { allow_unversioned: true }));
+          }
+          await expect(
+            operation(events, "restart", { ...restart, part_of_restart: true }),
+          ).rejects.toThrow("operations waiting");
+          finish();
+          await Promise.all(others);
+        } else {
+          const gaveUp = operation(events, "restart", {
+            ...restart,
+            part_of_restart: true,
+          });
+          if (why === "timer was late") {
+            await Promise.resolve();
+            // the process is busy past the deadline, and the place gets free
+            const until = performance.now() + 15;
+            while (performance.now() < until);
+            finish();
+          }
+          await expect(gaveUp).rejects.toThrow("has not finished");
+          finish();
+        }
+        await running;
+        await stop;
+        // older than the stop too, if its turn came before the restart gave up
+        await expect(oldStart).rejects.toThrow("stale runtime lifecycle");
+        // sent for the stop's number, so it is not newer than the stop
+        await expect(keys).rejects.toThrow("stale runtime lifecycle");
+        expect(events).toEqual(["stop-begin", "stop-end", "stop 6"]);
+        // the hub's number is 7 now
+        await expect(
+          operation(events, "late start", { revision: 6, is_start: true }),
+        ).rejects.toThrow("a restart with 7 came later");
+        await operation(events, "keys 6", { revision: 6 });
+        await operation(events, "start 7", { revision: 7, is_start: true });
+        await expect(
+          operation(events, "very late start", { revision: 6, is_start: true }),
+        ).rejects.toThrow("stale runtime lifecycle");
+        expect(events.slice(3)).toEqual(["keys 6", "start 7"]);
+      },
+    );
 
     test("others wait for it without a limit", async () => {
       const { events, running, finish } = hang();

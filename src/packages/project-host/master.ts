@@ -6,6 +6,7 @@ import {
   buildHostReportMetadata,
 } from "./host-report-payload";
 import { getProjectContentDomain } from "./content-origin";
+import { noteAbandonedRestart } from "./runtime-lifecycle";
 import { answerStopRequest } from "./stop-request";
 import { randomUUID } from "crypto";
 import { readFileSync } from "node:fs";
@@ -1681,6 +1682,8 @@ export async function startMasterRegistration({
         project_id,
         caller_timeout_ms,
         part_of_restart: resume_agent_turns === true,
+        abandon: () =>
+          noteAbandonedRestart(project_id, runtime_lifecycle_revision),
         ready: async () => await awaitRuntimeReadyForControl("stopProject"),
         stop: async ({ max_wait_ms }) => {
           if (!hubApi.projects?.stop) {

@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { assertStopNotLate } from "@cocalc/conat/project/runner/run";
+import { assertStopPermitted } from "@cocalc/conat/project/runner/stop-permits";
 import { randomUUID } from "node:crypto";
 import { stopContainerAndSettle } from "./container-stop";
 import {
@@ -83,30 +83,65 @@ describe("stopping a container and waiting for the container layer", () => {
     ).resolves.toEqual({ state: "opened" });
   });
 
-  test("a stop that arrives after the wait can't touch the next container", async () => {
-    // The call is delayed, not lost, and the container layer is idle all along.
-    let deliver!: () => void;
-    const delivered = new Promise<void>((resolve) => (deliver = resolve));
-    const events: string[] = [];
-    let late: Promise<void> | undefined;
-    await expect(
-      stopContainerAndSettle({
+  test.each([
+    ["no answer comes", undefined, undefined],
+    ["the call fails at once", Error("connection lost"), "connection lost"],
+  ])(
+    "when %s, the delayed request can't touch the next container",
+    async (_, failure, thrown) => {
+      // The container layer is idle all along; the request is still on its way.
+      const events: string[] = [];
+      let deliver!: () => void;
+      const stopping = withProjectRuntimeLifecycle({
         project_id,
-        stop: async ({ begin_before }) => {
-          late = delivered.then(() => {
-            assertStopNotLate({ project_id, begin_before });
-            events.push("container-removed");
-          });
-          await late;
+        fn: async () =>
+          await stopContainerAndSettle({
+            project_id,
+            stop: async ({ permit }) => {
+              deliver = () => {
+                assertStopPermitted({ project_id, permit });
+                events.push("container-removed");
+              };
+              if (failure) throw failure;
+              await new Promise(() => {});
+            },
+            isBusy: () => false,
+            // the failure comes long before this
+            reply_timeout_ms: failure ? 60_000 : 20,
+            poll_ms: 5,
+          }),
+      });
+      const start = withProjectRuntimeLifecycle({
+        project_id,
+        fn: async () => {
+          events.push("next-start");
         },
-        isBusy: () => false,
-        reply_timeout_ms: 20,
-        poll_ms: 5,
-      }),
-    ).resolves.toBe(undefined);
-    events.push("next-start");
-    deliver();
-    await expect(late).rejects.toThrow("came too late");
-    expect(events).toEqual(["next-start"]);
+      });
+      if (thrown) await expect(stopping).rejects.toThrow(thrown);
+      else await expect(stopping).resolves.toBe(undefined);
+      await start;
+      expect(() => deliver()).toThrow("came too late");
+      expect(events).toEqual(["next-start"]);
+    },
+  );
+
+  test("a request still on its way is refused while an earlier one is waited for", async () => {
+    const layer = { busy: true };
+    let deliver!: () => void;
+    const stopping = stopContainerAndSettle({
+      project_id,
+      stop: async ({ permit }) => {
+        deliver = () => assertStopPermitted({ project_id, permit });
+        deliver(); // in time
+        await new Promise(() => {});
+      },
+      isBusy: () => layer.busy,
+      reply_timeout_ms: 10,
+      poll_ms: 5,
+    });
+    await wait(60);
+    expect(() => deliver()).toThrow("came too late");
+    layer.busy = false;
+    await expect(stopping).resolves.toBe(undefined);
   });
 });

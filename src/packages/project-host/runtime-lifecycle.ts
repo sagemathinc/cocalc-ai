@@ -6,7 +6,8 @@
 import { getProject, upsertProject } from "./sqlite/projects";
 
 interface LifecycleWaiter {
-  admit: () => void;
+  /** Takes the place; false if it stopped waiting. */
+  admit: () => boolean;
 }
 interface LifecycleQueue {
   /** What the project is doing now. */
@@ -17,6 +18,11 @@ interface LifecycleQueue {
 // A project has an entry only while an operation on it runs.
 const lifecycleQueues = new Map<string, LifecycleQueue>();
 const lifecycleRevisions = new Map<string, number>();
+// The newest restart that gave up before its stop ran, by its revision. The hub
+// already counts it, so an older start that was delayed must not run any more.
+// Everything else older still may: a stop or a key update that was sent once
+// must not get lost because of a restart that did nothing.
+const abandonedRestarts = new Map<string, number>();
 
 // Each queued operation holds one of the host's shared RPC handler slots while
 // it waits. One project whose start or stop hangs must not use them all, so
@@ -70,17 +76,31 @@ function admitRevision({
   }
 }
 
-// Keeps a newer revision of an operation that does not run after all. The hub
-// already counts it, so anything older that still waits or arrives late, such
-// as a delayed start from before a restart, must not run.
-function keepNewerRevision(project_id: string, revision?: number): void {
-  const requested = normalizeRevision(revision);
-  if (requested == null) return;
-  try {
-    admitRevision({ project_id, revision: requested });
-  } catch {
-    // not newer
+/** A restart gave up before its stop ran. */
+export function noteAbandonedRestart(
+  project_id: string,
+  revision?: number,
+): void {
+  const abandoned = normalizeRevision(revision);
+  if (
+    abandoned != null &&
+    abandoned > (abandonedRestarts.get(project_id) ?? -1)
+  ) {
+    abandonedRestarts.set(project_id, abandoned);
   }
+}
+
+function assertNoNewerRestart(project_id: string, revision?: number): void {
+  const abandoned = abandonedRestarts.get(project_id);
+  if (abandoned == null) return;
+  const requested = normalizeRevision(revision);
+  if (requested == null || requested < abandoned) {
+    throw new Error(
+      `stale runtime lifecycle for project ${project_id}: requested ${requested ?? "no revision"}, a restart with ${abandoned} came later`,
+    );
+  }
+  // from here on the start's own revision keeps older ones out
+  abandonedRestarts.delete(project_id);
 }
 
 function busyError(project_id: string): Error {
@@ -100,15 +120,28 @@ function busyError(project_id: string): Error {
 // operation to the next, so nothing gets in between.
 async function takeTurn(
   queue: LifecycleQueue,
-  { operation, max_wait_ms }: { operation: string; max_wait_ms?: number },
+  {
+    operation,
+    max_wait_ms,
+    onGiveUp,
+  }: { operation: string; max_wait_ms?: number; onGiveUp: () => void },
 ): Promise<boolean> {
-  let timer: NodeJS.Timeout | undefined;
+  const deadline =
+    max_wait_ms == null ? undefined : performance.now() + max_wait_ms;
   return await new Promise<boolean>((resolve) => {
+    let timer: NodeJS.Timeout | undefined;
     const waiter: LifecycleWaiter = {
       admit: () => {
         clearTimeout(timer);
+        // The timer can be late when the process is busy.
+        if (deadline != null && performance.now() >= deadline) {
+          onGiveUp();
+          resolve(false);
+          return false;
+        }
         queue.running = { operation, since: Date.now() };
         resolve(true);
+        return true;
       },
     };
     queue.waiting.push(waiter);
@@ -116,6 +149,7 @@ async function takeTurn(
       timer = setTimeout(() => {
         // leaves nothing behind, however long the running one still takes
         queue.waiting.splice(queue.waiting.indexOf(waiter), 1);
+        onGiveUp();
         resolve(false);
       }, max_wait_ms);
     }
@@ -129,6 +163,8 @@ async function takeTurn(
 export async function withProjectRuntimeLifecycle<T>({
   project_id,
   operation = "another operation",
+  is_start = false,
+  part_of_restart = false,
   revision,
   require_revision,
   allow_unversioned,
@@ -138,6 +174,10 @@ export async function withProjectRuntimeLifecycle<T>({
   project_id: string;
   /** For the error of those that give up waiting: "a stop", "a start". */
   operation?: string;
+  /** Must not run once a newer restart was requested, even if that gave up. */
+  is_start?: boolean;
+  /** The stop of a restart. */
+  part_of_restart?: boolean;
   revision?: number;
   require_revision?: boolean;
   allow_unversioned?: boolean;
@@ -150,8 +190,12 @@ export async function withProjectRuntimeLifecycle<T>({
     queue = { waiting: [] };
     lifecycleQueues.set(project_id, queue);
   }
+  const onGiveUp = () => {
+    if (part_of_restart) noteAbandonedRestart(project_id, revision);
+  };
   const queued = queue.waiting.length + (queue.running ? 1 : 0);
   if (queued >= MAX_QUEUED_LIFECYCLE_OPERATIONS_PER_PROJECT) {
+    onGiveUp();
     throw Object.assign(
       new Error(
         `project ${project_id} has ${queued} runtime lifecycle operations waiting; try again later`,
@@ -161,11 +205,11 @@ export async function withProjectRuntimeLifecycle<T>({
   }
   if (queue.running == null) {
     queue.running = { operation, since: Date.now() };
-  } else if (!(await takeTurn(queue, { operation, max_wait_ms }))) {
-    keepNewerRevision(project_id, revision);
+  } else if (!(await takeTurn(queue, { operation, max_wait_ms, onGiveUp }))) {
     throw busyError(project_id);
   }
   try {
+    if (is_start) assertNoNewerRestart(project_id, revision);
     admitRevision({
       project_id,
       revision,
@@ -175,9 +219,9 @@ export async function withProjectRuntimeLifecycle<T>({
     return await fn();
   } finally {
     queue.running = undefined;
-    const next = queue.waiting.shift();
-    if (next) next.admit();
-    else if (lifecycleQueues.get(project_id) === queue) {
+    let next = queue.waiting.shift();
+    while (next != null && !next.admit()) next = queue.waiting.shift();
+    if (next == null && lifecycleQueues.get(project_id) === queue) {
       lifecycleQueues.delete(project_id);
     }
   }
@@ -239,4 +283,5 @@ export function applyProjectRuntimeAuthorityUpdate<T>({
 export function resetProjectRuntimeLifecycleForTesting(): void {
   lifecycleQueues.clear();
   lifecycleRevisions.clear();
+  abandonedRestarts.clear();
 }

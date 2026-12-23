@@ -7,6 +7,7 @@ Tests are in
 
 */
 
+import { assertStopPermitted } from "./stop-permits";
 import { type Client } from "@cocalc/conat/core/client";
 import state, { type ProjectStatus } from "./state";
 import { until } from "@cocalc/util/async-utils";
@@ -55,7 +56,7 @@ export interface Options {
     localPath: LocalPathFunction;
     sshServers?: SshServersFunction;
     force?: boolean;
-    begin_before?: number;
+    permit?: string;
   }) => Promise<void>;
 
   // get the status of a project here.
@@ -109,9 +110,8 @@ export interface API {
   stop: (opts?: {
     project_id: string;
     force?: boolean;
-    /** Refuse to begin the stop at or after this time (ms since the epoch):
-     * its caller has gone on, and the project may have been started again. */
-    begin_before?: number;
+    /** See stop-permits.ts. */
+    permit?: string;
   }) => Promise<ProjectStatus>;
   status: (opts?: { project_id: string }) => Promise<ProjectStatus>;
   move: (opts?: { force?: boolean }) => Promise<void>;
@@ -120,20 +120,6 @@ export interface API {
     rootfs?: boolean;
     home?: boolean;
   }) => Promise<void>;
-}
-
-export function assertStopNotLate({
-  project_id,
-  begin_before,
-}: {
-  project_id?: string;
-  begin_before?: number;
-}): void {
-  if (begin_before != null && Date.now() >= begin_before) {
-    throw Error(
-      `the request to stop project ${project_id} came too late and was not carried out`,
-    );
-  }
 }
 
 export async function server(options: Options) {
@@ -191,14 +177,10 @@ export async function server(options: Options) {
       return s;
     },
 
-    async stop(opts: {
-      project_id: string;
-      force?: boolean;
-      begin_before?: number;
-    }) {
+    async stop(opts: { project_id: string; force?: boolean; permit?: string }) {
       logger.debug("stop", opts);
       // before the state changes: it may already be that of the next start
-      assertStopNotLate(opts);
+      assertStopPermitted(opts);
       projects.set(opts.project_id, { server: id, state: "stopping" } as const);
       try {
         await stop({

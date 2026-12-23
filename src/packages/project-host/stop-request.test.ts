@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  noteAbandonedRestart,
   resetProjectRuntimeLifecycleForTesting,
   withProjectRuntimeLifecycle,
 } from "./runtime-lifecycle";
@@ -56,10 +57,12 @@ describe("answering a request to stop a project", () => {
       project_id,
       part_of_restart: false,
       ready: async () => undefined,
+      abandon: () => noteAbandonedRestart(project_id, 2),
       stop: async ({ max_wait_ms }) =>
         await withProjectRuntimeLifecycle({
           project_id,
           operation: "a stop",
+          revision: 2,
           max_wait_ms,
           fn: async () => {
             events.push("stop");
@@ -143,6 +146,21 @@ describe("answering a request to stop a project", () => {
       await jest.advanceTimersByTimeAsync(25_000);
       expect(answer.error?.message).toContain("host is still starting up");
       expect(answer.error?.message).toContain(message);
+      // a start from before the restart arrives while the host starts up
+      const oldStart = withProjectRuntimeLifecycle({
+        project_id,
+        revision: 1,
+        is_start: true,
+        fn: async () => {
+          events.push("old start");
+        },
+      });
+      if (part_of_restart) {
+        await expect(oldStart).rejects.toThrow("a restart with 2 came later");
+      } else {
+        await oldStart;
+        events.length = 0;
+      }
       becomeReady();
       await settle();
       expect(events).toEqual(after);

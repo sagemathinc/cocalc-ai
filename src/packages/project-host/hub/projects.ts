@@ -2715,8 +2715,8 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
       await fenceProjectHostAcpWork({ project_id, resume });
       const status = await stopContainerAndSettle({
         project_id,
-        stop: async ({ begin_before }) =>
-          await runnerApi.stop({ project_id, force, begin_before }),
+        stop: async ({ permit }) =>
+          await runnerApi.stop({ project_id, force, permit }),
         isBusy: () => projectLifecycleBusy(project_id),
       });
       noteProjectHostActivityProgress(activity_id);
@@ -3794,6 +3794,7 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
     }
     return await withProjectRuntimeLifecycle({
       project_id: opts.project_id,
+      is_start: true,
       revision: opts.runtime_lifecycle_revision,
       fn: async () => await createProject(opts),
     });
@@ -3802,6 +3803,7 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
     await withProjectRuntimeLifecycle({
       project_id: opts.project_id,
       operation: "a start",
+      is_start: true,
       revision: opts.runtime_lifecycle_revision,
       fn: async () => await start(opts),
     });
@@ -3812,6 +3814,7 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
       require_revision: opts.require_runtime_lifecycle_revision === true,
       allow_unversioned: opts.require_runtime_lifecycle_revision !== true,
       operation: "a stop",
+      part_of_restart: opts.resume_agent_turns === true,
       max_wait_ms: opts.max_wait_ms,
       fn: async () => await stop(opts),
     });

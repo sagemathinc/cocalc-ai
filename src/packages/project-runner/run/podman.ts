@@ -66,7 +66,7 @@ import {
   unmount as unmountRootFs,
   unmountAll as unmountAllRootFs,
 } from "./rootfs";
-import { assertStopNotLate } from "@cocalc/conat/project/runner/run";
+import { assertStopPermitted } from "@cocalc/conat/project/runner/stop-permits";
 import { type ProjectState } from "@cocalc/conat/project/runner/state";
 import { type Configuration } from "@cocalc/conat/project/runner/types";
 import { DEFAULT_PROJECT_IMAGE } from "@cocalc/util/db-schema/defaults";
@@ -3273,8 +3273,8 @@ export const stopping = new Set<string>();
 export async function stop(opts: {
   project_id?: string;
   force?: boolean;
-  /** See the runner API in conat/project/runner/run.ts. */
-  begin_before?: number;
+  /** See conat/project/runner/stop-permits.ts. */
+  permit?: string;
 }) {
   if (!opts.project_id) {
     await stopAll(opts.force);
@@ -3284,8 +3284,8 @@ export async function stop(opts: {
     throw Error(`stop: project_id '${opts.project_id}' must be a uuid`);
   }
   return await withProjectLifecycleLock(opts.project_id, async () => {
-    // under the lock: waiting for it can take longer than the caller waits
-    assertStopNotLate(opts);
+    // under the lock: the caller may have gone on while this waited for it
+    assertStopPermitted(opts);
     await stopUnlocked({ project_id: opts.project_id! }).finally(
       scheduleRuntimeUidCheck,
     );
