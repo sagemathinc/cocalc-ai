@@ -99,8 +99,12 @@ request: see the VM's events.
 
 The worker goes on looking. While the provider says that the instance runs, it
 sends the stop again at every look, at most every 15 seconds. For the other
-answers it sends the stop up to 3 more times, and none if the provider can't be
-asked. The alert is sent once per stop, however the answers change.
+answers it sends the stop up to 3 more times ("stopping": only after the hour),
+and none if the provider can't be asked. The alert is sent once per stop,
+however the answers change. The stop is open until the instance is found stopped
+or gone, or the VM is started: a stop that returned without an error is not
+enough. So a VM that has been stopped for long is alerted too if the provider
+answers with an error for an hour.
 
 The VM is charged as running until the provider confirms the stop: the charge is
 not ended automatically without that. (If the provider's stop returned without an
@@ -112,6 +116,9 @@ Check the instance at the provider. If it runs, stop it there: the worker finds
 that, and ends the charge. If it stopped earlier, refund the time since, from the
 provider's log. The owner sees that the stop is not confirmed, and can stop the
 VM again (3 more tries) or delete it.
+
+If the provider's stop fails, a delete goes on without it once the tries are used
+up, or an hour after the stop was first seen to fail.
 
 A stop after provision failures has its own alert, "stop after provision
 failures still unfinished".

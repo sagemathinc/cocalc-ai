@@ -34,8 +34,9 @@ export function owedStop(
 
 // metadata key: the VM was asked to stop, and nothing confirms yet that it did.
 // `since` is when that was first seen, one time for the whole stop, whatever the
-// provider answers meanwhile; `overdue` once admins are told. Kept by the
-// worker's maintenance pass (alertUnconfirmedComputeStops); a new start removes it.
+// provider answers meanwhile; `overdue` once admins are told. Also begun by a
+// delete whose stop fails. Removed only when the provider answers that the
+// instance is stopped or gone, and by a new start.
 export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(

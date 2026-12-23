@@ -24,8 +24,12 @@ export default function VmPowerControls({
   const again = !!vm.stop_unconfirmed;
   const stop = (
     <Popconfirm
-      title={`Stop ${vm.name}?`}
-      description="Compute and Windows license charges stop, but persistent disk charges continue."
+      title={again ? `Stop ${vm.name} again?` : `Stop ${vm.name}?`}
+      description={
+        again
+          ? "The provider has not confirmed that this VM stopped, so it may still be charged as running. This sends the stop again. Persistent disk charges continue."
+          : "Compute and Windows license charges stop, but persistent disk charges continue."
+      }
       okText="Stop VM"
       cancelText="Keep running"
       onConfirm={onStop}

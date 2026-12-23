@@ -47,6 +47,9 @@ test("project owner control requires confirmation to stop", async () => {
   await user.keyboard("{Enter}");
   expect(onStop).not.toHaveBeenCalled();
   const confirm = await screen.findByRole("button", { name: "Stop VM" });
+  expect(
+    screen.getByText(/Compute and Windows license charges stop/),
+  ).toBeInTheDocument();
   confirm.focus();
   await user.keyboard("{Enter}");
   expect(onStop).toHaveBeenCalledTimes(1);
@@ -82,6 +85,11 @@ test("a VM whose stop is not confirmed can be stopped again by keyboard, also wh
   expect(screen.getByRole("button", { name: /Stop again/ })).toHaveFocus();
   await user.keyboard("{Enter}");
   const confirm = await screen.findByRole("button", { name: "Stop VM" });
+  // (it isn't sure that the charges stop)
+  expect(
+    screen.getByText(/may still be charged as running/),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(/charges stop/)).toBeNull();
   confirm.focus();
   await user.keyboard("{Enter}");
   expect(onStop).toHaveBeenCalledTimes(1);

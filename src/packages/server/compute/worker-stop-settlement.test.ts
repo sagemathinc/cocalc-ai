@@ -1957,6 +1957,12 @@ describe("a stop that the provider does not confirm", () => {
       idempotency_key: randomUUID(),
     });
   }
+  // (all that the API's delete writes on the VM)
+  const askToDelete = async (vm: ComputeVmRow) =>
+    await getPool().query(
+      "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+      [vm.id],
+    );
   // how it is not confirmed: the provider's answer, or its stop fails
   const answers = {
     "an error": () => (inspected = "error"),
@@ -2067,15 +2073,6 @@ describe("a stop that the provider does not confirm", () => {
     const gaveUp = await runningVm("gcp", {
       metadata: { provision_failures: { stop_requested: true } },
     });
-    // (recorded, and only its billing is left to do)
-    const owed = await runningVm("gcp", {
-      metadata: {
-        pending_stop_settlement: {
-          at: new Date(stoppedAt).toISOString(),
-          instance_generation: 1,
-        },
-      },
-    });
     // (seen by the observation pass, but not recorded yet)
     const observed = await runningVm("gcp", {
       metadata: {
@@ -2087,23 +2084,217 @@ describe("a stop that the provider does not confirm", () => {
       },
     });
     await alertUnconfirmedComputeStops();
-    for (const vm of [stopped, running, gaveUp, owed, observed]) {
+    for (const vm of [stopped, running, gaveUp, observed]) {
       expect(await noted(vm)).toBeUndefined();
     }
   });
 
-  it("answers that change all the time: one time, one alert", async () => {
+  // (each of its stops fails, or returns without any effect)
+  it.each([
+    ["stopping", true],
+    ["stopping", false],
+    ["marked stopped", true],
+    ["marked stopped", false],
+  ] as const)(
+    "a VM %s (its stops fail: %s), answers that change all the time: one time, one alert",
+    async (state, fails) => {
+      const vm = await runningVm("gcp");
+      const marked = state === "marked stopped";
+      if (marked) await work(vm, "stop", stoppedAt - MINUTE);
+      const all = Object.keys(answers);
+      for (let i = 0; i <= 30; i += 1) {
+        answer(all[(i + (marked ? 4 : 0)) % all.length]);
+        if (!fails) stopFails = undefined;
+        await look(vm, stoppedAt + i * 10 * MINUTE);
+        expect(await noted(vm)).toMatchObject({
+          since: new Date(stoppedAt).toISOString(),
+        });
+        expect(await alertsQueued(vm)).toHaveLength(i < 6 ? 0 : 1);
+      }
+      if (marked) expect(await ledger(vm)).toEqual(charged(stoppedAt - MINUTE));
+      else if (fails) expect(await ledger(vm)).toEqual(open);
+    },
+  );
+
+  it("the stop returns, but the VM runs on, with an error among its answers in each hour: alerted after the first", async () => {
     const vm = await runningVm("gcp");
-    const all = Object.keys(answers);
-    for (let i = 0; i <= 30; i += 1) {
-      answer(all[i % all.length]);
+    await work(vm, "stop", stoppedAt - MINUTE);
+    for (let i = 0; i <= 12; i += 1) {
+      answers[i % 5 === 3 ? "an error" : "still running"]();
       await look(vm, stoppedAt + i * 10 * MINUTE);
-      expect(await noted(vm)).toMatchObject({
-        since: new Date(stoppedAt).toISOString(),
-      });
       expect(await alertsQueued(vm)).toHaveLength(i < 6 ? 0 : 1);
     }
+  });
+
+  it("the repeated stop returns, but the instance stays in error: the charge ends, and admins and the owner are told", async () => {
+    const vm = await runningVm("gcp");
+    inspected = "error";
+    for (let i = 0; i <= 7; i += 1) {
+      await look(vm, stoppedAt + i * 10 * MINUTE);
+    }
+    expect(stopsSent).toBe(3);
+    expect(await alertsQueued(vm)).toHaveLength(1);
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
+    expect((await getComputeVmById(vm.id))!.error).toBe(INCOMPLETE_STOP_ERROR);
+
+    // the owner asks again: 3 more, and still the same stop
+    await askToStop(vm, stoppedAt + 2 * HOUR);
+    for (let i = 0; i <= 7; i += 1) {
+      await alertUnconfirmedComputeStops();
+      await look(vm, stoppedAt + 2 * HOUR + i * 10 * MINUTE);
+    }
+    expect(stopsSent).toBe(6);
+    expect(await noted(vm)).toMatchObject({
+      since: new Date(stoppedAt).toISOString(),
+    });
+    expect(await alertsQueued(vm)).toHaveLength(1);
+
+    inspected = "stopped";
+    await look(vm, stoppedAt + 4 * HOUR);
+    expect(await noted(vm)).toBeUndefined();
+    expect((await getComputeVmById(vm.id))!.error).toBeNull();
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
+  });
+
+  it('the stop returns, but the instance stays "stopping": alerted after an hour, and sent again', async () => {
+    const vm = await runningVm("gcp");
+    await work(vm, "stop", stoppedAt - MINUTE);
+    const sent = stopsSent;
+    inspected = "stopping";
+    for (let i = 0; i <= 5; i += 1) {
+      await look(vm, stoppedAt + i * 10 * MINUTE);
+    }
+    expect(stopsSent).toBe(sent);
+    expect(await alertsQueued(vm)).toEqual([]);
+    for (let i = 6; i <= 18; i += 1) {
+      await look(vm, stoppedAt + i * 10 * MINUTE);
+      expect(await alertsQueued(vm)).toHaveLength(1);
+    }
+    expect(stopsSent).toBe(sent + 3);
+    inspected = "stopped";
+    await look(vm, stoppedAt + 4 * HOUR);
+    expect(await noted(vm)).toBeUndefined();
+    expect(await ledger(vm)).toEqual(charged(stoppedAt - MINUTE));
+  });
+
+  // its run is settled, so nothing about its billing says that it is open
+  it.each([
+    ["an error", "still running"],
+    ["a state that isn't known", "still running"],
+    ["still running", "an error"],
+  ])(
+    "alerted while billed as stopped, then stopped again by the owner: %s, then %s and a stop that fails: the same stop, sent again",
+    async (first, then) => {
+      const vm = await runningVm("gcp");
+      await work(vm, "stop", stoppedAt - MINUTE);
+      inspected = "running";
+      for (let i = 0; i <= 7; i += 1) {
+        await look(vm, stoppedAt + i * 10 * MINUTE);
+      }
+      const open = {
+        since: new Date(stoppedAt).toISOString(),
+        overdue: true,
+      };
+      expect(await noted(vm)).toEqual(open);
+      const again = stoppedAt + 2 * HOUR;
+      await askToStop(vm, again);
+      let sent = stopsSent;
+      const step = async (at: number) => {
+        await alertUnconfirmedComputeStops();
+        await look(vm, at);
+        expect(await noted(vm)).toEqual(open);
+        expect(stopsSent).toBe(sent + 1);
+        sent = stopsSent;
+      };
+      answers[first]();
+      await step(again);
+      await step(again + MINUTE);
+      answer(then);
+      await step(again + 2 * MINUTE);
+      if (then === "still running") await step(again + 3 * MINUTE);
+      expect(await alertsQueued(vm)).toHaveLength(1);
+      expect(await ledger(vm)).toEqual(charged(stoppedAt - MINUTE));
+      confirm(stoppedAt - MINUTE);
+      await look(vm, again + HOUR);
+      expect(await noted(vm)).toBeUndefined();
+    },
+  );
+
+  it("the VM runs on, and the owner asks to stop it again: still the same stop", async () => {
+    const vm = await runningVm("gcp");
+    await work(vm, "stop", stoppedAt - MINUTE);
+    inspected = "running";
+    await look(vm, stoppedAt);
+    await askToStop(vm, stoppedAt + 30 * MINUTE);
+    await look(vm, stoppedAt + 30 * MINUTE);
+    await look(vm, stoppedAt + HOUR);
+    expect(await alertsQueued(vm)).toHaveLength(1);
+  });
+
+  it("the repeated stop returned, but its billing fails until after the last try: settled all the same", async () => {
+    const vm = await runningVm("gcp");
+    inspected = "error";
+    billingFails = true;
+    for (let i = 0; i < 4; i += 1) await look(vm, stoppedAt + i * MINUTE);
+    expect(stopsSent).toBe(3);
     expect(await ledger(vm)).toEqual(open);
+    billingFails = false;
+    await look(vm, stoppedAt + HOUR);
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
+  });
+
+  it.each(["an error", "a state that isn't known", 'still "stopping"'])(
+    "%s, once, of a VM that has been stopped for long: no stop is sent, and no alert",
+    async (how) => {
+      const vm = await runningVm("gcp");
+      await work(vm, "stop", stoppedAt);
+      const sent = stopsSent;
+      await look(vm, stoppedAt + MINUTE);
+      for (const hours of [24, 25.5, 48]) {
+        answers[how]();
+        await look(vm, stoppedAt + hours * HOUR);
+        expect(await noted(vm)).toBeDefined();
+        inspected = undefined;
+        await look(vm, stoppedAt + hours * HOUR + MINUTE);
+        expect(await noted(vm)).toBeUndefined();
+      }
+      expect(stopsSent).toBe(sent);
+      expect(await alertsQueued(vm)).toEqual([]);
+      await expectSettled(vm, stoppedAt);
+    },
+  );
+
+  it.each([true, false])(
+    "the first stop returns, and the instance is in error from then on (its other stops fail: %s): told after an hour, and nothing more is charged",
+    async (fails) => {
+      const vm = await runningVm("gcp");
+      await work(vm, "stop", stoppedAt);
+      inspected = "error";
+      if (fails) stopFails = "the provider's stop failed";
+      for (let i = 1; i <= 8; i += 1) {
+        await look(vm, stoppedAt + i * 10 * MINUTE);
+      }
+      expect(stopsSent).toBe(4);
+      expect(await alertsQueued(vm)).toHaveLength(1);
+      expect(await ledger(vm)).toEqual(charged(stoppedAt));
+    },
+  );
+
+  it("a slow stop, noted, loses its note as soon as a look finds it stopped, before the hour", async () => {
+    for (const provider of ["gcp", "nebius"] as const) {
+      const vm = await runningVm(provider);
+      instance = "running";
+      setTime(stoppedAt);
+      await alertUnconfirmedComputeStops();
+      expect(await noted(vm)).toBeDefined();
+      await work(vm, "stop", stoppedAt + MINUTE);
+      expect(await selectedForReconcile(vm)).toBe(true);
+      await look(vm, stoppedAt + 2 * MINUTE);
+      expect(await noted(vm)).toBeUndefined();
+      if (provider === "nebius") {
+        expect(await selectedForReconcile(vm)).toBe(false);
+      }
+    }
   });
 
   it("an alert that can't be delivered at first is sent later, once", async () => {
@@ -2244,38 +2435,63 @@ describe("a stop that the provider does not confirm", () => {
     expect(stopsSent).toBe(0);
   });
 
+  it("after 3 repeated stops, the owner can delete the VM at once, although the provider's stop fails", async () => {
+    const vm = await runningVm("gcp");
+    answer("an error");
+    for (let i = 0; i < 3; i += 1) await look(vm, stoppedAt + i * MINUTE);
+    await askToDelete(vm);
+    const at = stoppedAt + 3 * MINUTE;
+    await work(vm, "delete", at);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      state: "deleted",
+      billing_state: "closed",
+    });
+    expect(await ledger(vm)).toEqual([
+      expect.objectContaining({ from: opened, to: at }),
+    ]);
+  });
+
+  // the provider's stop fails for good, and a delete is asked for soon
   it.each([
-    ["an error", MINUTE],
-    ['still "stopping"', HOUR],
-  ])(
-    "%s: the owner can delete the VM, also if the provider's stop fails",
-    async (how, after) => {
-      const vm = await runningVm("gcp");
-      answer(how);
-      const remove = async (at: number) => {
-        await getPool().query(
-          "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
-          [vm.id],
-        );
-        await work(vm, "delete", at);
-      };
-      await look(vm, stoppedAt);
-      // (not while its stop is only just tried)
-      await expect(remove(stoppedAt)).rejects.toThrow(stopFails);
-      await getPool().query(
-        "UPDATE compute_vms SET desired_state='stopped' WHERE id=$1",
-        [vm.id],
+    ["minutes after the stop", true, false],
+    ['after "Stop again", its tries begun anew', true, true],
+    ["before the stop was noted", false, false],
+    ["straight from running", "running", false],
+  ] as const)(
+    "a delete asked for %s doesn't hang: it goes on an hour after the stop was first seen to fail",
+    async (_, notedFirst, again) => {
+      const direct = notedFirst === "running";
+      const vm = await runningVm(
+        "gcp",
+        direct ? { state: "ready", desired_state: "running" } : {},
       );
-      await look(vm, stoppedAt + after);
-      await look(vm, stoppedAt + 2 * after);
-      await remove(stoppedAt + 3 * after);
+      answer("still running");
+      if (notedFirst === true) await look(vm, stoppedAt);
+      if (again) {
+        answer("an error");
+        for (let i = 1; i <= 4; i += 1) await look(vm, stoppedAt + i * MINUTE);
+        await askToStop(vm, stoppedAt + 5 * MINUTE);
+      }
+      await askToDelete(vm);
+      const first = notedFirst === true ? stoppedAt : stoppedAt + 6 * MINUTE;
+      for (const at of [stoppedAt + 6 * MINUTE, first + HOUR - 1]) {
+        // (by its own work, and then by the periodic reconcile)
+        await expect(
+          work(vm, at === first + HOUR - 1 ? "reconcile" : "delete", at),
+        ).rejects.toThrow(stopFails);
+        await alertUnconfirmedComputeStops();
+        expect(await selectedForReconcile(vm)).toBe(true);
+      }
+      expect(await noted(vm)).toEqual({ since: new Date(first).toISOString() });
+      await work(vm, "reconcile", first + HOUR);
       expect(await getComputeVmById(vm.id)).toMatchObject({
         state: "deleted",
         billing_state: "closed",
       });
-      expect(await ledger(vm)).toEqual([
-        expect.objectContaining({ from: opened, to: stoppedAt + 3 * after }),
-      ]);
+      expect((await ledger(vm))[0]).toMatchObject({
+        from: opened,
+        to: first + HOUR,
+      });
     },
   );
 

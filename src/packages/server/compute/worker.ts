@@ -634,42 +634,52 @@ function stopUnrecorded(vm: ComputeVmRow): boolean {
 
 export const STOP_UNCONFIRMED_ALERT_MS = 60 * 60_000;
 
-// Asked to stop, and nothing confirms yet that it did, whatever the reason: the
-// provider answers with an error, or still "stopping", or can't be asked, or its
-// stop fails or is incomplete. (A stop after provision failures has its own
-// alert: alertGiveUpStillPending.)
-const stopIsUnconfirmed = (vm: ComputeVmRow) =>
+// An unconfirmed stop is open for as long as it is noted on the VM, whatever its
+// billing, state or number of tries. It is noted when the VM was asked to stop
+// and nothing confirms it: by reconcile, for an answer that isn't a stop, and by
+// the pass below, for a VM whose work fails or hangs. Only an answer that the
+// instance is stopped or gone (in reconcile), or a new start, ends it: not a stop
+// that returned. (A stop after provision failures has its own alert:
+// alertGiveUpStillPending.)
+const canHaveUnconfirmedStop = (vm: ComputeVmRow) =>
   vm.desired_state === "stopped" &&
   !vm.deleted_at &&
-  vm.metadata?.provision_failures?.stop_requested !== true &&
-  (incompleteStopAttempts(vm) > 0 ||
-    (stopUnrecorded(vm) && !owedStop(vm) && !observedStopAt(vm)));
+  vm.metadata?.provision_failures?.stop_requested !== true;
 
-/** The VM's metadata with its unconfirmed stop noted, with the time it was first
- * seen; and once that is an hour ago, with the alert for admins, once per stop. */
+const withStopNoted = (vm: ComputeVmRow): ComputeVmRow["metadata"] => ({
+  ...(vm.metadata ?? {}),
+  [UNCONFIRMED_STOP]: { since: new Date() },
+});
+
+async function noteUnconfirmedStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  const { vm: row } = await updateComputeVmIf(
+    vm.id,
+    (row) => !unconfirmedStop(row),
+    (row) => ({ metadata: withStopNoted(row) }),
+  );
+  return row ?? vm;
+}
+
+const unconfirmedForAnHour = (vm: ComputeVmRow) =>
+  Date.now() - Date.parse(unconfirmedStop(vm)?.since ?? "") >=
+  STOP_UNCONFIRMED_ALERT_MS;
+
+/** For the maintenance pass: the VM's metadata with its unconfirmed stop noted;
+ * and once that is an hour ago, with the alert for admins, once per stop. */
 function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
+  if (!canHaveUnconfirmedStop(vm)) return vm.metadata;
   const noted = unconfirmedStop(vm);
-  const { [UNCONFIRMED_STOP]: _noted, ...metadata } = vm.metadata ?? {};
-  if (!stopIsUnconfirmed(vm)) {
-    // (otherwise it was just asked for again: still the same stop)
-    const confirmed =
-      vm.state === "stopped" || !!owedStop(vm) || !!observedStopAt(vm);
-    return noted && confirmed ? metadata : vm.metadata;
-  }
   if (!noted) {
-    return { ...metadata, [UNCONFIRMED_STOP]: { since: new Date() } };
+    // (it stopped already, and e.g. its billing is left to do)
+    const stopped = vm.state === "stopped" || !!observedStopAt(vm);
+    return stopped ? vm.metadata : withStopNoted(vm);
   }
-  if (
-    noted.overdue ||
-    Date.now() - Date.parse(noted.since) < STOP_UNCONFIRMED_ALERT_MS
-  ) {
-    return vm.metadata;
-  }
+  if (noted.overdue || !unconfirmedForAnHour(vm)) return vm.metadata;
   const seen = vm.metadata?.provider_observation ?? {};
   return withQueuedAlert(
     {
       metadata: {
-        ...metadata,
+        ...vm.metadata,
         [UNCONFIRMED_STOP]: { ...noted, overdue: true },
       },
     },
@@ -4996,13 +5006,17 @@ async function remove(vm: ComputeVmRow) {
     try {
       await stopProviderComputeVm(vm);
     } catch (err) {
+      rethrowLeaseLoss(err);
       // An instance that can't be stopped can still be deleted: a stop that
       // was tried again to the limit, or for an hour, doesn't hold it up.
+      // (The hour is of the stop before, if it was noted; else from now.)
       if (
-        !unconfirmedStop(vm)?.overdue &&
+        !unconfirmedForAnHour(vm) &&
         incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT
-      )
+      ) {
+        await noteUnconfirmedStop(vm);
         throw err;
+      }
       logger.warn("could not stop a managed compute VM; deleting it anyway", {
         vm: vm.id.slice(0, 8),
         err: `${err}`.slice(0, 300),
@@ -5363,6 +5377,8 @@ async function retryIncompleteStop(vm: ComputeVmRow) {
       });
       await updateComputeVm(vm.id, { error: decision.error });
     }
+    // (a stop that returned ended the run, whatever the instance does now)
+    await settleStop(vm);
     return;
   }
   await updateComputeVmProviderObservation(vm.id, {
@@ -5411,7 +5427,19 @@ async function reconcile(vm: ComputeVmRow) {
   const observed = await inspectAndRecordProviderComputeVm(vm);
   const observedAt = observed.answeredAt;
   if (vm.desired_state === "stopped") {
-    if (observed.status === "stopping" && !unconfirmedStop(vm)?.overdue) return;
+    const runs =
+      observed.status === "running" || observed.status === "starting";
+    const stopped = observed.status === "missing" || confirmsStop(vm, observed);
+    const notedBefore = !!unconfirmedStop(vm);
+    // (one that runs is just being stopped, unless it was stopped before)
+    if (
+      !stopped &&
+      !(runs && vm.state !== "stopped") &&
+      canHaveUnconfirmedStop(vm)
+    ) {
+      vm = await noteUnconfirmedStop(vm);
+    }
+    if (observed.status === "stopping" && !unconfirmedForAnHour(vm)) return;
     if (giveUpUnfinished) {
       // a stop after provision failures whose provider stop failed: finish
       // it, with its reason (the failed work replaced the VM's error)
@@ -5427,27 +5455,33 @@ async function reconcile(vm: ComputeVmRow) {
         throw err;
       }
     }
-    if (observed.status === "running" || observed.status === "starting") {
-      // (sent at every look, without the limit below; if an earlier one
-      // returned, and it runs all the same, that is noted as unconfirmed)
-      if (vm.state === "stopped") {
-        await updateComputeVmProviderObservation(vm.id, {
-          incomplete_stop_attempts: incompleteStopAttempts(vm) + 1,
-        });
+    // (sent at every look, without the limit below)
+    if (runs) return await stop(vm);
+    if (!stopped) {
+      // Incomplete, or stuck, or an error or a state that isn't known. The stop
+      // is sent again, a few times. (An error of a VM that was stopped before
+      // can pass: only if the next look finds it too.)
+      if (
+        vm.state === "stopped" &&
+        !notedBefore &&
+        !providerStopIncomplete(observed.instance)
+      ) {
+        return;
       }
-      return await stop(vm);
-    }
-    if (
-      observed.status === "stopping" ||
-      providerStopIncomplete(observed.instance) ||
-      (observed.status !== "missing" &&
-        !confirmsStop(vm, observed) &&
-        stopUnrecorded(vm) &&
-        !observedStopAt(vm))
-    ) {
-      // Not a stop: incomplete, or stuck, or an error or a state that isn't
-      // known. It is sent again, a few times.
       return await retryIncompleteStop(vm);
+    }
+    if (unconfirmedStop(vm)) {
+      vm =
+        (
+          await updateComputeVmIf(
+            vm.id,
+            (row) => !!unconfirmedStop(row),
+            ({ metadata }) => {
+              const { [UNCONFIRMED_STOP]: _confirmed, ...rest } = metadata!;
+              return { metadata: rest };
+            },
+          )
+        ).vm ?? vm;
     }
     if (incompleteStopAttempts(vm)) {
       await updateComputeVmProviderObservation(vm.id, {

@@ -1100,7 +1100,6 @@ export async function listComputeVmsWithUnconfirmedStop() {
         AND ${COMPUTE_VM_V2_SQL}
         AND (
           state <> 'stopped'
-          OR COALESCE(metadata#>>'{provider_observation,incomplete_stop_attempts}', '0') <> '0'
           OR metadata ? '${UNCONFIRMED_STOP}'
         )`,
   );
@@ -1125,8 +1124,8 @@ export async function enqueueComputeReconciliation(limit = 100) {
          OR COALESCE(billing_state, '') IN
               ('running', 'site-funded-running', 'transitioning', 'closed')
          OR metadata ? 'pending_stop_settlement'
-         -- and one whose stop was sent again, until a look confirms it
-         OR COALESCE(metadata#>>'{provider_observation,incomplete_stop_attempts}', '0') <> '0'
+         -- and one whose stop is not confirmed, until a look confirms it
+         OR metadata ? '${UNCONFIRMED_STOP}'
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [
