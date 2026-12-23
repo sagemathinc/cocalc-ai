@@ -1240,7 +1240,8 @@ export interface AccountLocalReconcileDedicatedHostPurchaseSessionRequest {
   pricing_snapshot: DedicatedHostPricingSnapshot;
   started_at?: Date | string | number | null;
   // Which of the resource's billing terms the caller has. Kept on the
-  // purchase; ignored if a purchase for newer terms already exists.
+  // purchase. Refused if a purchase for newer terms already exists, or if
+  // these are over (terms_ended of a close).
   terms_version?: Date | string | number | null;
 }
 
@@ -1250,6 +1251,9 @@ export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
   ended_at?: Date | string | number | null;
   // If given, a purchase opened for newer terms than these stays open.
   terms_version?: Date | string | number | null;
+  // These terms, and any older ones, are over for this account: no purchase can
+  // be opened for them any more, however late the request arrives.
+  terms_ended?: boolean;
 }
 
 export interface AccountLocalRecordDedicatedHostMeteredUsageRequest {
@@ -4232,9 +4236,11 @@ export interface InterBayAccountLocalApi
   setBillingProjection: (
     opts: AccountLocalSetBillingProjectionRequest,
   ) => Promise<void>;
+  // False if it was refused for its terms_version. (Bays from before this
+  // result return nothing.)
   reconcileDedicatedHostPurchaseSession: (
     opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   closeDedicatedHostPurchaseSession: (
     opts: AccountLocalCloseDedicatedHostPurchaseSessionRequest,
   ) => Promise<void>;

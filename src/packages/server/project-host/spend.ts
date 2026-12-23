@@ -779,6 +779,51 @@ async function hasPurchaseForNewerTermsLocal({
   return true;
 }
 
+/** These billing terms of the resource, and older ones, are over. Kept beside
+ * the purchases, and written and read under the same lock, so it also holds if
+ * no purchase for them was ever opened. */
+async function endResourceBillingTermsLocal({
+  account_id,
+  host_id,
+  terms_version,
+  client,
+}: AccountLocalCloseDedicatedHostPurchaseSessionRequest & {
+  client: PoolClient;
+}): Promise<void> {
+  if (terms_version == null) return;
+  await client.query(
+    `INSERT INTO resource_billing_ends (account_id,resource_id,terms_version,updated_at)
+     VALUES ($1,$2,$3,NOW())
+     ON CONFLICT (account_id,resource_id) DO UPDATE
+       SET terms_version=EXCLUDED.terms_version, updated_at=NOW()
+       WHERE resource_billing_ends.terms_version < EXCLUDED.terms_version`,
+    [account_id, host_id, new Date(terms_version)],
+  );
+}
+
+async function resourceBillingTermsEndedLocal({
+  account_id,
+  host_id,
+  terms_version,
+  client,
+}: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
+  client: PoolClient;
+}): Promise<boolean> {
+  if (terms_version == null) return false;
+  const { rows } = await client.query<{ terms_version: Date }>(
+    "SELECT terms_version FROM resource_billing_ends WHERE account_id=$1 AND resource_id=$2",
+    [account_id, host_id],
+  );
+  const ended = rows[0]?.terms_version;
+  if (!ended || new Date(terms_version) > new Date(ended)) return false;
+  logger.warn("refused a purchase for billing terms that are over", {
+    host_id,
+    terms_version: new Date(terms_version),
+    ended,
+  });
+  return true;
+}
+
 async function closeDedicatedHostPurchaseSessionUnlocked({
   account_id,
   host_id,
@@ -853,6 +898,8 @@ export async function closeDedicatedHostPurchaseSessionLocal(
         ...opts,
         client,
       });
+      if (opts.terms_ended)
+        await endResourceBillingTermsLocal({ ...opts, client });
     },
   });
 }
@@ -987,11 +1034,13 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   }
 }
 
+/** False if it was refused: these terms are over, or there is a purchase for
+ * newer ones. */
 export async function reconcileDedicatedHostPurchaseSessionLocal(
   opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
     client?: PoolClient;
   },
-): Promise<void> {
+): Promise<boolean> {
   const periodStart =
     opts.started_at == null
       ? new Date()
@@ -1006,21 +1055,26 @@ export async function reconcileDedicatedHostPurchaseSessionLocal(
       occurred_at: new Date(),
     });
   }
-  await withDedicatedHostPurchaseMutation({
+  return await withDedicatedHostPurchaseMutation({
     ...opts,
     fn: async (client) => {
-      if (await hasPurchaseForNewerTermsLocal({ ...opts, client })) return;
+      if (
+        (await hasPurchaseForNewerTermsLocal({ ...opts, client })) ||
+        (await resourceBillingTermsEndedLocal({ ...opts, client }))
+      )
+        return false;
       await reconcileDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,
       });
+      return true;
     },
   });
 }
 
 export async function reconcileDedicatedHostPurchaseSessionForAccount(
   opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
-): Promise<void> {
+): Promise<boolean> {
   const location = await resolveAccountHomeBay({
     account_id: opts.account_id,
     user_account_id: opts.account_id,
@@ -1028,13 +1082,13 @@ export async function reconcileDedicatedHostPurchaseSessionForAccount(
   const home_bay_id =
     `${location.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
   if (home_bay_id === getConfiguredBayId()) {
-    await reconcileDedicatedHostPurchaseSessionLocal(opts);
-    return;
+    return await reconcileDedicatedHostPurchaseSessionLocal(opts);
   }
-  await createInterBayAccountLocalClient({
+  const applied = await createInterBayAccountLocalClient({
     client: getInterBayFabricClient(),
     dest_bay: home_bay_id,
   }).reconcileDedicatedHostPurchaseSession(opts);
+  return applied !== false;
 }
 
 export async function closeDedicatedHostPurchaseSessionForAccount(

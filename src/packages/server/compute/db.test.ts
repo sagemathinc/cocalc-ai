@@ -36,7 +36,8 @@ import type { ComputeVolumeRow } from "./types";
 import {
   beginComputeVolumeFundingTransition,
   healComputeVolumeEqualModePending,
-  clearComputeVolumePendingFundingMode,
+  dropComputeVolumeFundingSwitch,
+  startComputeVolumeFundingSwitch,
   markComputeVolumeTermsApplied,
   recordComputeVolumeFundingSwitch,
   requestComputeVolumeSize,
@@ -1150,14 +1151,14 @@ describe("the writers of a volume's billing terms, on the stored row", () => {
     return volume;
   }
 
-  it("a failed switch's clear drops only its own pending target", async () => {
+  it("a failed switch drops only its own pending target", async () => {
     const volume = await pendingVolume("account-postpaid");
-    await clearComputeVolumePendingFundingMode(volume.id, "account-prepaid");
+    await dropComputeVolumeFundingSwitch(volume.id, "account-prepaid");
     expect(
       (await getComputeVolumeById(volume.id))?.metadata?.billing
         ?.pending_funding_mode,
     ).toBe("account-postpaid");
-    await clearComputeVolumePendingFundingMode(volume.id, "account-postpaid");
+    await dropComputeVolumeFundingSwitch(volume.id, "account-postpaid");
     expect(
       (await getComputeVolumeById(volume.id))?.metadata?.billing
         ?.pending_funding_mode,
@@ -1207,7 +1208,7 @@ describe("the writers of a volume's billing terms, on the stored row", () => {
   });
 });
 
-describe("a failed switch's clear, from a stale work attempt", () => {
+describe("a switch started or dropped by a stale work attempt", () => {
   it("is refused when the work's lease has passed to another attempt", async () => {
     const volume = await insertComputeVolume(volumeInput());
     await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
@@ -1221,11 +1222,21 @@ describe("a failed switch's clear, from a stale work attempt", () => {
     await runWithComputeWorkLease(
       { id: workId, worker_id: "worker-1", attempt: 1 },
       async () =>
-        await clearComputeVolumePendingFundingMode(
-          volume.id,
-          "account-postpaid",
-        ),
+        await expect(
+          dropComputeVolumeFundingSwitch(volume.id, "account-postpaid"),
+        ).rejects.toThrow(ComputeWorkLeaseLostError),
     );
+    // (nor does it set the switch's time)
+    await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () =>
+        await expect(
+          startComputeVolumeFundingSwitch(volume.id, "account-postpaid"),
+        ).rejects.toThrow(ComputeWorkLeaseLostError),
+    );
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing?.switch_at,
+    ).toBeUndefined();
     expect(
       (await getComputeVolumeById(volume.id))?.metadata?.billing
         ?.pending_funding_mode,

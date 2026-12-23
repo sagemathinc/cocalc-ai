@@ -63,7 +63,11 @@ jest.mock("./volume-db", () => ({
       },
       volumeRow,
     ),
-  clearComputeVolumePendingFundingMode: async () => undefined,
+  startComputeVolumeFundingSwitch: async (_id: string, target: string) =>
+    volumeRow.metadata?.billing?.pending_funding_mode === target
+      ? new Date()
+      : undefined,
+  dropComputeVolumeFundingSwitch: async () => volumeRow,
   // (the requested size becomes the volume's once the disk is that large)
   confirmComputeVolumeSize: async (_id: string, observed: any, patch: any) => {
     const grown =

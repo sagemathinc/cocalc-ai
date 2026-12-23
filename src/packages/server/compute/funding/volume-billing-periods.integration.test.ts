@@ -161,7 +161,7 @@ async function volume(
     `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,provider_disk_id,
       size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,attachment_generation,created_at,
       ready_at,billing_updated_at,metadata)
-     VALUES ($1,'home',$2,$3,'gcp','us-central1','us-central1-a','home',$4,'cocalc-vol-p',10,10,10,'ready','ready','detached',0,NOW(),
+     VALUES ($1,'home',$2,$3,'gcp','us-central1','us-central1-a','home',$4,'cocalc-vol-p',10,10,10,'ready','ready','detached',0,$5,
       $5,$5,$6)`,
     [
       id,
@@ -565,24 +565,31 @@ describe("a funding switch starts the new funding's purchase at the switch", () 
     expectNoOverlap(rows);
   });
 
-  it("even with the switch time lost, a new purchase never starts before the last one ended", async () => {
+  it("a purchase refused for a volume that should be billed: never recorded as billed, tried again in a minute, and an admin is told after an hour", async () => {
     const { id } = await volume("account-prepaid");
     await reconcile(id, "account-prepaid");
     await breakSnapshot(id);
     await expect(switchTo(id, "account-postpaid")).rejects.toThrow(
       "no pricing snapshot",
     );
-    // (lost by some other means)
+    // (the switch time lost by some other means: the terms are the old ones)
     await getPool().query(
       "UPDATE compute_volumes SET metadata=metadata #- '{billing,funding_since}' WHERE id=$1",
       [id],
     );
     await restoreSnapshot(id);
-    await switchTo(id, "account-postpaid");
-    const rows = await purchases(id);
-    expect(rows).toHaveLength(2);
-    expect(rows[0].cost).toBeCloseTo(1.44, 2);
-    expectNoOverlap(rows);
+    const err = await reconcile(id, "account-postpaid").catch((err) => err);
+    expect(err).toBeInstanceOf(RetryableComputeWorkError);
+    near((err.retryAt.valueOf() - Date.now()) / 1000, 60, 5);
+    const owed = await row(id);
+    expect(owed).toMatchObject({
+      state: "ready",
+      billing_state: "transitioning",
+    });
+    expect((await purchases(id)).map((r) => r.cost)).toEqual([1.44]);
+    await pass(id, 2);
+    await enforceComputeVolumeFunding();
+    expect(alerts(id, "billing change isn't applied")).toHaveLength(1);
   });
 });
 
@@ -1026,8 +1033,9 @@ describe("funding switches: one at a time, applied only as requested, never stra
     expect(await purchases(id)).toEqual([]);
   });
 
-  it("a volume marked for deletion while its purchase is being opened: closed at once, nothing left open", async () => {
-    const { id } = await volume("account-prepaid");
+  it("a volume marked for deletion while its purchase is being opened: billed until it is deleted", async () => {
+    const { id } = await volume("account-prepaid", new Date());
+    await pass(id, 4);
     const real = jest.requireActual("@cocalc/server/project-host/spend");
     (
       spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
@@ -1036,9 +1044,9 @@ describe("funding switches: one at a time, applied only as requested, never stra
       await markDeleting(id);
     });
     await reconcile(id, "account-prepaid");
-    const rows = await purchases(id);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].cost).not.toBeNull();
+    await pass(id, 2);
+    await work(id, "delete_volume");
+    expect((await purchases(id)).map((r) => r.cost)).toEqual([2.16]);
   });
 
   it("a deletion completed while a purchase's open was paused inside spend: no reversed purchase", async () => {
@@ -1064,9 +1072,8 @@ describe("funding switches: one at a time, applied only as requested, never stra
       // (no period ends before it starts)
       expect(r.end_ago).toBeLessThanOrEqual(r.start_ago);
     }
-    // (the race really opened a purchase after the deletion: zero-length)
-    expect(rows.length).toBeGreaterThan(1);
-    for (const r of rows.slice(1)) expect(r.cost).toBe(0);
+    // (the new rate's, by the deletion, for no time; the late one is refused)
+    expect(rows.slice(1).map((r) => r.cost)).toEqual([0]);
   });
 
   it("a deleted volume's billing closed late (its delete work retried a minute later): charged through the deletion only", async () => {
@@ -1235,23 +1242,44 @@ it("the alert: billing left closed while another request waits is measured by th
   ).toBe(true);
 });
 
-/** `hours` pass for the volume: every time recorded for it moves back. */
+/** `hours` pass for the volume: every time recorded for it moves back, also in
+ * the calls made to its account's bay, so they can arrive again later. */
 async function pass(id: string, hours: number) {
   const ago = "make_interval(hours => $2)";
+  for (const opts of billingCalls(id).map(({ opts }) => opts)) {
+    for (const key of ["started_at", "ended_at", "terms_version"])
+      if (opts[key] != null)
+        opts[key] = new Date(new Date(opts[key]).valueOf() - hours * HOUR);
+  }
+  await getPool().query(
+    `UPDATE purchases SET description=description || jsonb_build_object('terms_version',(description->>'terms_version')::timestamptz-${ago})
+      WHERE description->>'host_id'=$1 AND description ? 'terms_version'`,
+    [id, hours],
+  );
+  await getPool().query(
+    `UPDATE resource_billing_ends SET terms_version=terms_version-${ago} WHERE resource_id=$1`,
+    [id, hours],
+  );
   await getPool().query(
     `UPDATE purchases SET time=time-${ago}, period_start=period_start-${ago}, period_end=period_end-${ago}
       WHERE description->>'host_id'=$1`,
     [id, hours],
   );
   await getPool().query(
-    `UPDATE compute_volumes SET ready_at=ready_at-${ago}, resized_at=resized_at-${ago}, deleted_at=deleted_at-${ago},
+    `UPDATE compute_volumes SET created_at=created_at-${ago}, ready_at=ready_at-${ago}, resized_at=resized_at-${ago}, deleted_at=deleted_at-${ago},
        billing_updated_at=billing_updated_at-${ago} WHERE id=$1`,
     [id, hours],
   );
   // (rate_applied_since equals rate_since when applied: both move alike)
   const billing = (await getComputeVolumeById(id))!.metadata.billing;
   const moved: Record<string, any> = Object.fromEntries(
-    ["rate_since", "rate_applied_since", "funding_since", "pending_since"]
+    [
+      "rate_since",
+      "rate_applied_since",
+      "funding_since",
+      "pending_since",
+      "switch_at",
+    ]
       .filter((key) => billing[key])
       .map((key) => [
         key,
@@ -1275,6 +1303,37 @@ async function pass(id: string, hours: number) {
   await getPool().query(
     `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing}',(metadata->'billing')||$2::jsonb) WHERE id=$1`,
     [id, JSON.stringify(moved)],
+  );
+}
+
+/** The calls made so far to open and close the volume's purchases, in order. */
+function billingCalls(id: string) {
+  const calls: { open: boolean; opts: any; order: number }[] = [];
+  for (const open of [true, false]) {
+    const { mock } = (
+      open
+        ? spend.reconcileDedicatedHostPurchaseSessionForAccount
+        : spend.closeDedicatedHostPurchaseSessionForAccount
+    ) as jest.Mock;
+    mock.calls.forEach(([opts], n) => {
+      if (opts.host_id === id)
+        calls.push({ open, opts, order: mock.invocationCallOrder[n] });
+    });
+  }
+  return calls.sort((a, b) => a.order - b.order);
+}
+
+/** Every one of those calls arrives again, late: nothing changes. */
+async function expectLateCallsIgnored(id: string) {
+  const real = jest.requireActual("@cocalc/server/project-host/spend");
+  const before = await purchases(id);
+  for (const { open, opts } of billingCalls(id)) {
+    expect(opts.terms_version).toBeTruthy();
+    if (open) await real.reconcileDedicatedHostPurchaseSessionForAccount(opts);
+    else await real.closeDedicatedHostPurchaseSessionForAccount(opts);
+  }
+  expect((await purchases(id)).map(({ cost, lane }) => [lane, cost])).toEqual(
+    before.map(({ cost, lane }) => [lane, cost]),
   );
 }
 
@@ -2189,7 +2248,7 @@ describe("work that lost its lease to a newer attempt", () => {
       },
     ],
   ])(
-    "an account purchase a lost attempt left open on a site-funded volume, closed %s: it ends at the switch to the site, so it charges nothing",
+    "an account purchase an older worker left open on a site-funded volume, closed %s: it ends at the switch to the site, so it charges nothing",
     async (_what, close) => {
       const { id } = await volume("account-prepaid", new Date());
       await reconcile(id, "account-prepaid");
@@ -2198,10 +2257,10 @@ describe("work that lost its lease to a newer attempt", () => {
       ).mock.calls[0];
       await pass(id, 4);
       await switchTo(id, "site-funded");
-      // (it resumed, opened the purchase, and died)
+      // (it resumed, opened the purchase, and died; it sent no terms_version)
       await spend.reconcileDedicatedHostPurchaseSessionForAccount({
         ...opened,
-        hourly_cost_usd: "0.36",
+        terms_version: undefined,
       });
       await pass(id, 3);
       await close(id);
@@ -2442,52 +2501,6 @@ describe("one change at a time while billing is away", () => {
     expect(await charges(id)).toEqual([[0.36, 0.72]]);
     near((await siteUsage(id)).s, 4 * 3600);
   });
-
-  it.each([
-    [
-      "then deleted",
-      async (id: string) => {
-        await remove(id);
-      },
-      [
-        [0.36, 1.44],
-        [0.36, 0.72],
-      ],
-    ],
-    [
-      "then done again",
-      async (id: string) => {
-        await work(id, "funding_transition", {
-          funding_mode: "account-postpaid",
-        });
-      },
-      [
-        [0.36, 1.44],
-        [0.36, 0.72],
-        [0.36, null],
-      ],
-    ],
-  ])(
-    "a switch interrupted after it closed the old purchase, %s: the time since then is charged too",
-    async (_what, next, expected) => {
-      const { id } = await volume("account-prepaid", new Date());
-      await reconcile(id, "account-prepaid");
-      await pass(id, 4);
-      await beginComputeVolumeFundingTransition(id, "account-postpaid");
-      const record = jest
-        .spyOn(volumeDb, "recordComputeVolumeFundingSwitch")
-        .mockRejectedValueOnce(new ComputeWorkLeaseLostError());
-      await work(id, "funding_transition", {
-        funding_mode: "account-postpaid",
-      }).catch(() => {});
-      record.mockRestore();
-      expect((await row(id)).billing_state).toBe("closed");
-      await pass(id, 2);
-      await next(id);
-      expect(await charges(id)).toEqual(expected);
-      expectNoOverlap(await purchases(id));
-    },
-  );
 
   it("growth done while a switch waits: it stays a request until the switch is billed, then is billed from then", async () => {
     const { id, owner } = await volume("account-prepaid", new Date());
@@ -2788,6 +2801,372 @@ postgresIt(
   },
 );
 
+type Funding = "account-prepaid" | "account-postpaid" | "site-funded";
+const realSpend = () =>
+  jest.requireActual("@cocalc/server/project-host/spend") as typeof spend;
+const closeOnce = (fn: (opts: any) => Promise<void>) =>
+  (
+    spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+  ).mockImplementationOnce(fn);
+const openOnce = (fn: (opts: any) => Promise<any>) =>
+  (
+    spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+  ).mockImplementationOnce(fn);
+const replyLost = () =>
+  new RetryableComputeWorkError(
+    "the account's bay didn't answer",
+    new Date(Date.now() + 1000),
+  );
+const setPending = (id: string, mode: string | null) =>
+  getPool().query(
+    "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}',$2::jsonb) WHERE id=$1",
+    [id, JSON.stringify(mode)],
+  );
+
+/** What each payer pays in all, in USD (the volume deleted, so all is closed). */
+async function paid(id: string) {
+  const rows = await purchases(id);
+  expectNoOverlap(rows);
+  const lane = (name: string) =>
+    Number(
+      rows
+        .filter((r) => r.lane === name)
+        .reduce((sum, r) => sum + r.cost, 0)
+        .toFixed(2),
+    );
+  expect(rows.filter((r) => r.end_ago == null)).toEqual([]);
+  return {
+    "account-prepaid": lane("prepaid"),
+    "account-postpaid": lane("credit"),
+    "site-funded": Number((await siteUsage(id)).usd.toFixed(2)),
+  };
+}
+
+describe("a funding switch interrupted, 4 h at 0.36/h: every hour is still paid once, by the right payer", () => {
+  const interruptions: Record<string, () => void> = {
+    "the lease lost right after the close was committed": () =>
+      closeOnce(async (opts) => {
+        await realSpend().closeDedicatedHostPurchaseSessionForAccount(opts);
+        throw new ComputeWorkLeaseLostError();
+      }),
+    "the reply to a committed close lost": () =>
+      closeOnce(async (opts) => {
+        await realSpend().closeDedicatedHostPurchaseSessionForAccount(opts);
+        throw replyLost();
+      }),
+    "the close never arrived": () =>
+      closeOnce(async () => {
+        throw replyLost();
+      }),
+    "the lease lost before the switch is recorded": () => {
+      jest
+        .spyOn(volumeDb, "recordComputeVolumeFundingSwitch")
+        .mockRejectedValueOnce(new ComputeWorkLeaseLostError());
+    },
+  };
+  const continuations: Record<
+    string,
+    {
+      run: (id: string, to: Funding) => Promise<any>;
+      // who pays for the 2 h after the interruption
+      payer: (from: Funding, to: Funding) => Funding;
+    }
+  > = {
+    retried: {
+      run: (id, to) => work(id, "funding_transition", { funding_mode: to }),
+      payer: (_from, to) => to,
+    },
+    deleted: { run: remove, payer: (from) => from },
+    "dropped, as its retry fails for good": {
+      run: async (id, to) => {
+        closeOnce(async () => {
+          throw new Error("refused");
+        });
+        await expect(
+          work(id, "funding_transition", { funding_mode: to }),
+        ).rejects.toThrow("refused");
+        await sweep(id);
+      },
+      payer: (from) => from,
+    },
+    "no longer requested": {
+      run: async (id, to) => {
+        await setPending(id, null);
+        await work(id, "funding_transition", { funding_mode: to });
+        await sweep(id);
+      },
+      payer: (from) => from,
+    },
+  };
+  const switches: [Funding, Funding][] = [
+    ["account-prepaid", "account-postpaid"],
+    ["account-postpaid", "account-prepaid"],
+    ["account-prepaid", "site-funded"],
+    ["account-postpaid", "site-funded"],
+    ["site-funded", "account-prepaid"],
+    ["site-funded", "account-postpaid"],
+  ];
+  afterEach(() => {
+    jest.restoreAllMocks();
+    billingUp();
+  });
+
+  it.each(
+    switches.flatMap(([from, to]) =>
+      Object.keys(interruptions).flatMap((interrupted) =>
+        Object.keys(continuations).map(
+          (then) => [from, to, interrupted, then] as const,
+        ),
+      ),
+    ),
+  )("%s to %s, %s; then %s", async (from, to, interrupted, then) => {
+    const { run, payer } = continuations[then];
+    const { id } = await volume(from, new Date());
+    await reconcile(id, from);
+    await pass(id, 4);
+    await beginComputeVolumeFundingTransition(id, to);
+    interruptions[interrupted]();
+    await expect(
+      work(id, "funding_transition", { funding_mode: to }),
+    ).rejects.toThrow();
+    await pass(id, 1);
+    // (the site's periodic record, queued earlier, runs before the retry)
+    await work(id, "record_site_usage");
+    await pass(id, 1);
+    await run(id, to);
+    const expected = {
+      "account-prepaid": 0,
+      "account-postpaid": 0,
+      "site-funded": 0,
+    };
+    expected[from] += 1.44;
+    expected[payer(from, to)] += 0.72;
+    const after = await row(id);
+    expect(after.funding_mode).toBe(payer(from, to));
+    expect(after.metadata.billing.pending_funding_mode ?? null).toBeNull();
+    if (then !== "deleted") {
+      expect(after.billing_state).toBe(
+        after.funding_mode === "site-funded"
+          ? "site-funded-storage"
+          : "storage",
+      );
+      // (an account that pays has a purchase open)
+      expect((await purchases(id)).filter((r) => r.cost == null)).toHaveLength(
+        after.funding_mode === "site-funded" ? 0 : 1,
+      );
+      await expectLateCallsIgnored(id);
+      await remove(id);
+    }
+    expect((await row(id)).billing_state).toBe("closed");
+    expect(await paid(id)).toEqual(expected);
+    await expectLateCallsIgnored(id);
+  });
+
+  it("another request instead, once the first has closed the old purchase: the old funding is billed until then, the newest from then", async () => {
+    const { id, owner } = await volume("account-prepaid", new Date());
+    await makeAdmin(owner);
+    await reconcile(id, "account-prepaid");
+    await pass(id, 4);
+    await request(id, owner, "account-postpaid");
+    interruptions["the reply to a committed close lost"]();
+    await runQueued(id, 1);
+    // (refused, by the API and in the write itself, while one is pending)
+    await expect(request(id, owner, "site-funded")).rejects.toThrow(/pending/);
+    expect(
+      await beginComputeVolumeFundingTransition(id, "site-funded"),
+    ).toBeUndefined();
+    // (written by some other means)
+    await setPending(id, "site-funded");
+    await pass(id, 2);
+    await sweep(id);
+    await remove(id);
+    expect(await paid(id)).toEqual({
+      "account-prepaid": 1.44,
+      "account-postpaid": 0,
+      "site-funded": 0.72,
+    });
+    await expectLateCallsIgnored(id);
+  });
+
+  it("the old funding's billing reconciled meanwhile: the switch that has begun is left alone", async () => {
+    const { id } = await volume("account-prepaid", new Date());
+    await reconcile(id, "account-prepaid");
+    await pass(id, 4);
+    await beginComputeVolumeFundingTransition(id, "account-postpaid");
+    interruptions["the close never arrived"]();
+    await work(id, "funding_transition", {
+      funding_mode: "account-postpaid",
+    }).catch(() => {});
+    const before = await row(id);
+    const calls = billingCalls(id).length;
+    await reconcile(id, "account-prepaid");
+    expect(billingCalls(id)).toHaveLength(calls);
+    expect(await row(id)).toEqual(before);
+  });
+
+  it("before the volume was ready: billed from then, and switched at a new time", async () => {
+    const { id } = await volume("account-prepaid", new Date());
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=NULL, state='requested' WHERE id=$1",
+      [id],
+    );
+    await beginComputeVolumeFundingTransition(id, "account-postpaid");
+    interruptions["the reply to a committed close lost"]();
+    await work(id, "funding_transition", {
+      funding_mode: "account-postpaid",
+    }).catch(() => {});
+    expect((await row(id)).metadata.billing.switch_at).toBeTruthy();
+    await pass(id, 1);
+    await work(id, "provision_volume");
+    expect(await charges(id)).toEqual([[0.36, null]]);
+    await pass(id, 4);
+    await sweep(id);
+    await pass(id, 2);
+    await remove(id);
+    expect(await paid(id)).toEqual({
+      "account-prepaid": 1.44,
+      "account-postpaid": 0.72,
+      "site-funded": 0,
+    });
+  });
+
+  it.each(Object.keys(continuations).slice(0, 3))(
+    "from postpaid, over the end of a month; then %s",
+    async (then) => {
+      const now = new Date();
+      const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+      const hours = Math.ceil((now.valueOf() - monthStart + 60_000) / HOUR);
+      for (const interrupted of [
+        "the reply to a committed close lost",
+        "the close never arrived",
+      ]) {
+        const { id, owner } = await volume("account-postpaid", new Date());
+        await reconcile(id, "account-postpaid");
+        await pass(id, 4);
+        await beginComputeVolumeFundingTransition(id, "account-prepaid");
+        interruptions[interrupted]();
+        await work(id, "funding_transition", {
+          funding_mode: "account-prepaid",
+        }).catch(() => {});
+        // (the switch's time is now in the last month)
+        await pass(id, hours);
+        await realSpend().rotateDedicatedHostPostpaidSegmentForCalendarMonthLocal(
+          { account_id: owner, host_id: id },
+        );
+        await continuations[then].run(id, "account-prepaid");
+        if (then !== "deleted") await remove(id);
+        const total = await paid(id);
+        expect(
+          total["account-prepaid"] + total["account-postpaid"],
+        ).toBeCloseTo(0.36 * (hours + 4), 1);
+        if (then !== "retried") expect(total["account-prepaid"]).toBe(0);
+        else expect(total["account-postpaid"]).toBeLessThan(1.44 + 0.37);
+        await expectLateCallsIgnored(id);
+      }
+    },
+  );
+});
+
+describe("a call to open a purchase that arrives after its terms are over", () => {
+  afterEach(billingUp);
+
+  it("the first one ever, after the deletion: refused, so nothing is left open", async () => {
+    const { id } = await volume("account-prepaid", new Date());
+    openOnce(async () => {
+      throw new Error("the account's bay didn't answer");
+    });
+    await reconcile(id, "account-prepaid").catch(() => {});
+    await pass(id, 4);
+    await remove(id);
+    expect(await row(id)).toMatchObject({
+      state: "deleted",
+      billing_state: "closed",
+    });
+    const [{ opts }] = billingCalls(id);
+    expect(
+      await realSpend().reconcileDedicatedHostPurchaseSessionForAccount(opts),
+    ).toBe(false);
+    expect(await purchases(id)).toEqual([]);
+  });
+
+  it.each([
+    ["later than its last change", 1000],
+    ["not later than its last change (deleted by an earlier version)", 0],
+  ])("a volume deleted %s: refused", async (_what, ms) => {
+    const { id } = await volume("account-prepaid", new Date());
+    await reconcile(id, "account-prepaid");
+    await getPool().query(
+      `UPDATE compute_volumes SET desired_state='deleted', state='deleted', billing_state='storage',
+         deleted_at=created_at+make_interval(secs => $2::float/1000) - interval '1 millisecond' WHERE id=$1`,
+      [id, ms],
+    );
+    await closeDeletedComputeVolumeBilling();
+    expect(await charges(id)).toEqual([[0.36, 0]]);
+    await expectLateCallsIgnored(id);
+    expect(await charges(id)).toEqual([[0.36, 0]]);
+  });
+
+  it("while the volume is switched back from the site: the site's hours aren't charged to the account", async () => {
+    const { id } = await volume("account-prepaid", new Date());
+    await reconcile(id, "account-prepaid");
+    const [{ opts: old }] = billingCalls(id);
+    await pass(id, 4);
+    await switchTo(id, "site-funded");
+    await pass(id, 3);
+    // (after the switch has closed what might be open, before it opens)
+    openOnce(async (opts) => {
+      const real = realSpend().reconcileDedicatedHostPurchaseSessionForAccount;
+      expect(await real(old)).toBe(false);
+      return await real(opts);
+    });
+    await switchTo(id, "account-prepaid");
+    await pass(id, 2);
+    await remove(id);
+    expect(await paid(id)).toEqual({
+      "account-prepaid": 2.16,
+      "account-postpaid": 0,
+      "site-funded": 1.08,
+    });
+  });
+});
+
+describe("a deletion interrupted while it closes the billing", () => {
+  afterEach(billingUp);
+
+  it.each([
+    ["the open of what is owed", true],
+    ["the final close", false],
+  ])(
+    "%s committed, its reply lost: finished by the next pass, nothing charged twice",
+    async (_what, open) => {
+      const { id } = await volume("account-prepaid", new Date());
+      await reconcile(id, "account-prepaid");
+      await pass(id, 4);
+      await reprice(id, rate("0.18"));
+      await pass(id, 2);
+      await (open ? openOnce : closeOnce)(async (opts) => {
+        if (open)
+          await realSpend().reconcileDedicatedHostPurchaseSessionForAccount(
+            opts,
+          );
+        else
+          await realSpend().closeDedicatedHostPurchaseSessionForAccount(opts);
+        throw replyLost();
+      });
+      await remove(id);
+      expect((await row(id)).billing_state).not.toBe("closed");
+      await pass(id, 3);
+      await closeDeletedComputeVolumeBilling();
+      expect((await row(id)).billing_state).toBe("closed");
+      expect(await charges(id)).toEqual([
+        [0.36, 1.44],
+        [0.18, 0.36],
+      ]);
+      await expectLateCallsIgnored(id);
+    },
+  );
+});
+
 it("a change takes effect after the last one, even if that is later than the database's time", async () => {
   const { id } = await volume("account-prepaid");
   const later = new Date(Date.now() + HOUR);
@@ -2797,6 +3176,18 @@ it("a change takes effect after the last one, even if that is later than the dat
       resized_at: later,
     }),
   ).toEqual(new Date(later.valueOf() + 1));
+  // (and after what the site has recorded)
+  const recorded = { ...(await row(id)), billing_updated_at: later };
+  expect(
+    await volumeDb.nextVolumeTermsTime({
+      ...recorded,
+      funding_mode: "site-funded",
+    }),
+  ).toEqual(new Date(later.valueOf() + 1));
+  near(
+    (await volumeDb.nextVolumeTermsTime(recorded)).valueOf() / 1000,
+    Date.now() / 1000,
+  );
 });
 
 it("the site's usage and how far it got are written together: a failure between them records no time twice", async () => {

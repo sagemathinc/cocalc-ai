@@ -198,7 +198,8 @@ import {
   nextDeletedComputeVolumeWithUnclosedBilling,
   nextVolumeTermsTime,
   pauseComputeVolumeGrowth,
-  clearComputeVolumePendingFundingMode,
+  dropComputeVolumeFundingSwitch,
+  startComputeVolumeFundingSwitch,
   confirmComputeVolumeSize,
   healComputeVolumeEqualModePending,
   updateComputeVolume,
@@ -210,11 +211,13 @@ import {
   computeVolumeGrowthCancelled,
   computeVolumeGrowthPaused,
   computeVolumeTermsUnapplied,
+  computeVolumeSwitchTime,
   computeVolumeTermsUnbilled,
   pendingComputeVolumeGrowth,
   VOLUME_BILLING_UNBILLED,
   volumeBillingTermsStart,
   volumeBillingTermsVersion,
+  volumeFundingSwitchPending,
 } from "./volume-billing-terms";
 import {
   computeOrphanId,
@@ -594,6 +597,12 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   // (no billing is opened for a volume deleted or being deleted, checked on
   //  the stored row right before: its deletion closes its billing)
   if (await volumeDeletedOrDeleting(volume.id)) return;
+  if (computeVolumeSwitchTime(volume) && !volumeFundingSwitchPending(volume))
+    // (nobody asks for the switch that has begun any more)
+    volume = await dropComputeVolumeFundingSwitch(
+      volume.id,
+      volume.funding_mode,
+    );
   if (volume.funding_mode === "site-funded") {
     // (its switch to site funding closed the account's purchase; one left or
     //  opened since then ends at that switch. This runs every few minutes, so
@@ -612,34 +621,21 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     await healComputeVolumeEqualModePending(volume.id);
     return;
   }
-  await openVolumePurchase(volume);
-  // (deleted while it was being opened: closed again at once, at its
-  //  deletion time if it has one, so nothing after it is charged)
+  // (a switch has begun: its next try bills this funding until its time)
+  if (computeVolumeSwitchTime(volume)) return;
+  const refused = (await openVolumePurchase(volume)) === false;
+  // (deleted while it was being opened: closed at its deletion)
   const raced = await getComputeVolumeById(volume.id);
-  if (!raced || raced.deleted_at || raced.desired_state === "deleted") {
-    await closeDedicatedHostPurchaseSessionForAccount({
-      account_id: volume.owner_account_id,
-      host_id: volume.id,
-      ended_at: accountPurchaseEnd(
-        raced ?? volume,
-        closeTimeFor(raced ?? volume),
-      ),
-    });
-    return;
-  }
-  // (another funding took over meanwhile, so this attempt was superseded: what
-  //  it may have opened ends at that switch. The new funding's own purchase
-  //  has newer terms, so it stays)
-  if (raced.funding_mode !== volume.funding_mode) {
-    await closeDedicatedHostPurchaseSessionForAccount({
-      account_id: volume.owner_account_id,
-      host_id: volume.id,
-      terms_version: volumeBillingTermsVersion(volume),
-      ended_at: raced.metadata?.billing?.funding_since
-        ? new Date(raced.metadata.billing.funding_since)
-        : new Date(),
-    });
-    return;
+  if (raced?.deleted_at) return await closeVolumeBilling(raced);
+  if (refused) {
+    // (these terms are over: another attempt switched or deleted the volume
+    //  meanwhile, and this one has lost its lease. Otherwise it stays owed:
+    //  tried again, and an operator is told if that goes on for an hour)
+    await renewCurrentComputeWorkLease();
+    throw new RetryableComputeWorkError(
+      `the purchase for compute volume '${volume.id}' was refused: its billing terms are over`,
+      new Date(Date.now() + 60_000),
+    );
   }
   await updateComputeVolume(volume.id, {
     billing_state: "storage",
@@ -652,13 +648,14 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
 
 /** The account's purchase for the volume's current terms, opened (or kept)
  * from when they began: ready_at for the first, the time of the change for any
- * later one, kept across retries. */
-async function openVolumePurchase(volume: ComputeVolumeRow) {
+ * later one, kept across retries. False if it was refused, as these terms are
+ * over. */
+async function openVolumePurchase(volume: ComputeVolumeRow): Promise<boolean> {
   const rate = volume.metadata?.billing?.rate;
   if (!rate?.hourly_cost_usd || !rate?.pricing_snapshot) {
     throw new Error(`compute volume '${volume.id}' has no pricing snapshot`);
   }
-  await reconcileDedicatedHostPurchaseSessionForAccount({
+  return await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,
     host_id: volume.id,
     resource_kind: "compute-volume",
@@ -748,6 +745,10 @@ export async function enqueueVolumeBillingFollowUps(volumeId: string) {
   }
 }
 
+/** Ends the volume's billing on these terms, for a switch or its deletion.
+ * Every step may already have been done by an earlier try whose result was
+ * lost. The account's bay keeps which terms are over, so a purchase for them
+ * can't be opened any more, however late the request arrives. */
 async function closeVolumeBilling(
   volume: ComputeVolumeRow,
   // (when it ends: a funding switch's time; else the volume's stored deletion
@@ -758,21 +759,25 @@ async function closeVolumeBilling(
   // (only the purchase for these terms, or older ones: a switch's attempt that
   //  lost its lease can't close the purchase opened since. A deleted volume
   //  keeps none, whatever its terms)
-  const expected = volume.deleted_at
-    ? {}
-    : { terms_version: volumeBillingTermsVersion(volume) };
+  const version = volumeBillingTermsVersion(volume);
+  const terms_version =
+    volume.deleted_at && new Date(volume.deleted_at) > version
+      ? new Date(volume.deleted_at)
+      : version;
   await renewCurrentComputeWorkLease();
   const site = volume.funding_mode === "site-funded";
   if (!site && computeVolumeTermsUnbilled(volume)) {
     // (what is still owed is charged first, from its own start: the time
-    //  until `at` isn't left at the old rate, or uncharged)
+    //  until `at` isn't left at the old rate, or uncharged. Refused if an
+    //  earlier try has already ended these terms)
     await openVolumePurchase(volume);
   }
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,
     host_id: volume.id,
     ended_at: accountPurchaseEnd(volume, at),
-    ...expected,
+    terms_version,
+    terms_ended: true,
   });
   if (site) {
     await renewCurrentComputeWorkLease();
@@ -839,7 +844,9 @@ async function recordSiteFundedVolumeInterval(
 ): Promise<void> {
   await withLockedComputeVolume(id, async (client, volume) => {
     if (volume.funding_mode !== "site-funded") return;
-    let endedAt = at ?? (await nextVolumeTermsTime(volume, { client }));
+    // (once a switch to the account has begun, the site pays until its time)
+    const endedBy = at ?? computeVolumeSwitchTime(volume);
+    let endedAt = endedBy ?? (await nextVolumeTermsTime(volume, { client }));
     if (volume.deleted_at && new Date(volume.deleted_at) < endedAt) {
       endedAt = new Date(volume.deleted_at);
     }
@@ -980,18 +987,18 @@ async function transitionVolumeFunding(
       await enqueueVolumeBillingFollowUps(volume.id);
       return;
     }
-    // (one switch time: the old funding ends and the new one starts then,
-    //  kept on the row so a retry of the new funding's purchase starts then
-    //  too)
-    const switchedAt = await nextVolumeTermsTime(volume);
     try {
-      await closeVolumeBilling(volume, switchedAt);
-      const result = await recordComputeVolumeFundingSwitch(
+      // (one switch time, on the row before anything is closed: on every try,
+      //  the old funding ends and the new one starts then)
+      const switchedAt = await startComputeVolumeFundingSwitch(
         volume.id,
         target,
-        switchedAt,
       );
-      if (!result.switched) {
+      if (switchedAt) await closeVolumeBilling(volume, switchedAt);
+      const result =
+        switchedAt &&
+        (await recordComputeVolumeFundingSwitch(volume.id, target, switchedAt));
+      if (!result?.switched) {
         // (superseded meanwhile: not applied; billing is reopened for what
         //  is stored, and any newer request gets its own work)
         await enqueueVolumeBillingFollowUps(volume.id);
@@ -1007,11 +1014,11 @@ async function transitionVolumeFunding(
         !(err instanceof RetryableComputeWorkError) &&
         !(err instanceof ComputeWorkLeaseLostError)
       ) {
-        await clearComputeVolumePendingFundingMode(volume.id, target).catch(
-          (clearErr) =>
-            logger.warn("couldn't clear a failed funding switch", {
+        await dropComputeVolumeFundingSwitch(volume.id, target).catch(
+          (dropErr) =>
+            logger.warn("couldn't drop a failed funding switch", {
               volume_id: volume.id,
-              err: `${clearErr}`,
+              err: `${dropErr}`,
             }),
         );
       }
@@ -5270,6 +5277,13 @@ async function deleteVolume(volume: ComputeVolumeRow) {
   await updateComputeVolume(volume.id, { state: "deleting", error: null });
   await deleteProviderComputeVolume(volume);
   await renewCurrentComputeWorkLease();
+  // (a switch that has begun won't be done: the old funding goes on from its
+  //  time to the deletion)
+  if (computeVolumeSwitchTime(volume))
+    volume = await dropComputeVolumeFundingSwitch(
+      volume.id,
+      volume.metadata?.billing?.pending_funding_mode,
+    );
   const next = (await updateComputeVolume(volume.id, {
     state: "deleted",
     desired_state: "deleted",

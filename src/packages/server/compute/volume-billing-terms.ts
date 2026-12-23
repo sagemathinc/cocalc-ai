@@ -69,7 +69,7 @@ export function computeVolumeTermsUnapplied(volume: ComputeVolumeRow): boolean {
 }
 
 /** A switch to another funding was requested, and isn't recorded yet. */
-function volumeFundingSwitchPending(volume: ComputeVolumeRow): boolean {
+export function volumeFundingSwitchPending(volume: ComputeVolumeRow): boolean {
   const pending = volume.metadata?.billing?.pending_funding_mode;
   return !!pending && pending !== volume.funding_mode;
 }
@@ -153,6 +153,18 @@ export function computeVolumeSizeRequestError(
   return computeVolumeGrowthCancelled(volume)
     ? `growing this volume to ${pending.size_gb} GB is being cancelled; try again in a minute`
     : `this volume is still being grown to ${pending.size_gb} GB; request ${pending.size_gb} GB again to retry, or its current size, ${currentDiskSizeGb(volume)} GB, to cancel that first`;
+}
+
+/** When a funding switch whose work has begun takes effect. It is stored before
+ * the old funding is billed until then, and stays until the switch is recorded
+ * or the old funding goes on from there (each then is a newer change), so it
+ * is the same for every try. */
+export function computeVolumeSwitchTime(
+  volume: ComputeVolumeRow,
+): Date | undefined {
+  const at = volume.metadata?.billing?.switch_at;
+  if (at != null && new Date(at) > volumeBillingTermsVersion(volume))
+    return new Date(at);
 }
 
 /** Which of the volume's billing terms a caller has: the latest time any of

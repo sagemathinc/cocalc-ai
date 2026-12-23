@@ -15,6 +15,7 @@ import {
   COMPUTE_VOLUME_BILLING_OWED_ERROR,
   cancelsComputeVolumeGrowth,
   computeVolumeBillingOwed,
+  computeVolumeSwitchTime,
   computeVolumeGrowthCancelled,
   computeVolumeSizeRequestError,
   pendingComputeVolumeGrowth,
@@ -275,11 +276,11 @@ export async function updateComputeVolume(
   // yet recorded for the site (past_rates), growth requested and not yet
   // confirmed (requested), a disk seen larger than what is billed
   // (unbilled_size_gb), and a pending funding switch
-  // (pending_funding_mode). Those are written only by their own writers on
-  // the stored row (requestComputeVolumeSize, confirmComputeVolumeSize,
-  // markComputeVolumeTermsApplied, recordComputeVolumeFundingSwitch,
-  // beginComputeVolumeFundingTransition); any snapshot write keeps the row's
-  // values, exactly (nested nulls included).
+  // (pending_funding_mode) with its time (switch_at). Those are written only
+  // by their own writers on the stored row (requestComputeVolumeSize,
+  // confirmComputeVolumeSize, markComputeVolumeTermsApplied, and
+  // begin/start/record/drop for a switch); any snapshot write keeps the
+  // row's values, exactly (nested nulls included).
   const termKeys = [
     "rate",
     "requested",
@@ -290,6 +291,7 @@ export async function updateComputeVolume(
     "funding_since",
     "pending_funding_mode",
     "pending_since",
+    "switch_at",
   ];
   const storedTerms = termKeys
     .map(
@@ -330,7 +332,8 @@ export async function updateComputeVolume(
 
 /** When a change of the volume's billing terms takes effect: now by the
  * database's clock, the same for every hub and worker, and always after its
- * last change, so each change has a newer terms version. */
+ * last change, so each change has a newer terms version, and after what the
+ * site has already recorded. */
 export async function nextVolumeTermsTime(
   volume: ComputeVolumeRow,
   { client }: { client?: PoolClient } = {},
@@ -342,6 +345,9 @@ export async function nextVolumeTermsTime(
     Math.max(
       new Date(rows[0].now).valueOf(),
       volumeBillingTermsVersion(volume).valueOf() + 1,
+      volume.funding_mode === "site-funded" && volume.billing_updated_at
+        ? new Date(volume.billing_updated_at).valueOf() + 1
+        : 0,
     ),
   );
 }
@@ -678,23 +684,70 @@ export async function markComputeVolumeTermsApplied(
   );
 }
 
-/** A pending funding switch to `target` dropped (the switch failed before
- * it was recorded): only while that is still the pending target, so a later
- * switch can be requested. */
-export async function clearComputeVolumePendingFundingMode(
+/** The time of the pending switch to `target` (computeVolumeSwitchTime), stored
+ * now unless an earlier try did. None if that isn't the pending request, or the
+ * volume is deleted or being deleted. Fenced by the work lease. */
+export async function startComputeVolumeFundingSwitch(
   id: string,
   target: string,
-): Promise<void> {
-  // (fenced by the work lease: a stale attempt never clears it)
-  const lease = computeWorkLeaseSql(3);
-  await pool().query(
-    `${lease.cte} UPDATE compute_volumes
-        SET metadata=jsonb_set(jsonb_set(metadata,'{billing,pending_funding_mode}','null'::jsonb),
-              '{billing,pending_since}','null'::jsonb),
-            updated_at=NOW()
-      WHERE id=$1 AND metadata#>>'{billing,pending_funding_mode}' = $2${lease.clause}`,
-    [id, target, ...lease.values],
-  );
+): Promise<Date | undefined> {
+  return await withLockedComputeVolume(id, async (client, volume) => {
+    if (
+      volume.deleted_at ||
+      volume.desired_state === "deleted" ||
+      volume.metadata?.billing?.pending_funding_mode !== target
+    )
+      return;
+    const stored = computeVolumeSwitchTime(volume);
+    if (stored) return stored;
+    const at = await nextVolumeTermsTime(volume, { client });
+    const lease = computeWorkLeaseSql(3);
+    const { rows } = await client.query(
+      `${lease.cte} UPDATE compute_volumes
+          SET metadata=jsonb_set(metadata,'{billing,switch_at}',to_jsonb($2::text)),updated_at=NOW()
+        WHERE id=$1${lease.clause} RETURNING id`,
+      [id, at.toISOString(), ...lease.values],
+    );
+    requireFencedResourceUpdate(rows[0]);
+    return at;
+  });
+}
+
+/** The switch to `target` won't be done (it failed, or the volume is deleted):
+ * it is no longer pending. If its time was stored, the old funding may have
+ * been billed only until then, and its purchase can't be opened again on the
+ * terms that ended: so from then on it has new terms, with billing owed. (The
+ * site's records just go on.) Another request still pending is kept, with the
+ * time. Fenced by the work lease. */
+export async function dropComputeVolumeFundingSwitch(
+  id: string,
+  target?: string | null,
+): Promise<ComputeVolumeRow> {
+  return await withLockedComputeVolume(id, async (client, volume) => {
+    const pending = volume.metadata?.billing?.pending_funding_mode;
+    if (volume.deleted_at || (pending && pending !== target)) return volume;
+    const at = computeVolumeSwitchTime(volume);
+    const resumed = !!at && volume.funding_mode !== "site-funded";
+    const lease = computeWorkLeaseSql(4);
+    const { rows } = await client.query<ComputeVolumeRow>(
+      `${lease.cte} UPDATE compute_volumes
+          SET billing_state=CASE WHEN $3 THEN 'transitioning' ELSE billing_state END,
+              metadata=jsonb_set(metadata,'{billing}',((metadata->'billing') - 'switch_at') || $2::jsonb),
+              updated_at=NOW()
+        WHERE id=$1${lease.clause} RETURNING *`,
+      [
+        id,
+        JSON.stringify({
+          pending_funding_mode: null,
+          pending_since: null,
+          ...(resumed ? { funding_since: at } : {}),
+        }),
+        resumed,
+        ...lease.values,
+      ],
+    );
+    return requireFencedResourceUpdate(rows[0])!;
+  });
 }
 
 /** A pending switch equal to the funding the volume already has is dropped
@@ -742,7 +795,7 @@ export async function recordComputeVolumeFundingSwitch(
             billing_updated_at=CASE WHEN old.applies THEN $3::timestamptz ELSE v.billing_updated_at END,
             metadata=CASE WHEN old.applies
               THEN COALESCE(v.metadata,'{}'::jsonb) || jsonb_build_object('billing',
-                COALESCE(v.metadata->'billing','{}'::jsonb) || jsonb_build_object(
+                (COALESCE(v.metadata->'billing','{}'::jsonb) - 'switch_at') || jsonb_build_object(
                   'funding_mode',$2::text,
                   'pending_funding_mode',NULL,
                   'pending_since',NULL,

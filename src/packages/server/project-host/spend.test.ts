@@ -1240,12 +1240,21 @@ describe("dedicated host spend accounting", () => {
             started_at,
             terms_version: version,
           }),
-        close: (terms_version?: Date) =>
+        close: (terms_version?: Date, terms_ended?: boolean) =>
           closeDedicatedHostPurchaseSessionLocal({
             ...ids,
             ended_at: at(9),
             terms_version,
+            terms_ended,
           }),
+        ends: async () =>
+          (
+            await getPool().query(
+              "SELECT resource_id, terms_version FROM resource_billing_ends WHERE account_id=$1",
+              [ids.account_id],
+            )
+          ).rows,
+        ids,
         rows: async () =>
           (
             await getPool().query(
@@ -1290,6 +1299,53 @@ describe("dedicated host spend accounting", () => {
       await open("0.36", undefined, at(5));
       await close(at(4));
       expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+    });
+
+    it.each([true, false])(
+      "terms that are over (there was a purchase: %s): one for them or older ones is refused, a newer or none opens",
+      async (before) => {
+        for (const version of [at(6), undefined]) {
+          const { open, close, rows } = await session();
+          if (before) expect(await open("0.36", at(5))).toBe(true);
+          await close(at(5), true);
+          const closed = before ? [{ rate: 0.36, open: false }] : [];
+          expect(await open("0.36", at(5))).toBe(false);
+          expect(await open("0.36", at(4))).toBe(false);
+          expect(await rows()).toEqual(closed);
+          expect(await open("0.36", version, at(6))).toBe(true);
+          expect(await rows()).toEqual([...closed, { rate: 0.36, open: true }]);
+        }
+      },
+    );
+
+    it("which terms are over: the newest closed as such, for this account and resource, if no purchase is newer", async () => {
+      const { open, close, rows, ends, ids } = await session();
+      await open("0.36", at(5));
+      await close(at(5));
+      await close(undefined, true);
+      expect(await ends()).toEqual([]);
+      await close(at(5), true);
+      await close(at(4), true);
+      const over = [{ resource_id: ids.host_id, terms_version: at(5) }];
+      expect(await ends()).toEqual(over);
+      await open("0.18", at(7));
+      await close(at(6), true);
+      expect(await ends()).toEqual(over);
+      expect((await rows())[1]).toEqual({ rate: 0.18, open: true });
+      const other = await session();
+      expect(await other.open("0.36", at(4))).toBe(true);
+    });
+
+    it("a rate change ends the old rate's purchase, not its successor's terms", async () => {
+      const { open, rows, ends } = await session();
+      await open("0.36", at(5));
+      expect(await open("0.18", at(6))).toBe(true);
+      expect(await open("0.36", at(5))).toBe(false);
+      expect(await rows()).toEqual([
+        { rate: 0.36, open: false },
+        { rate: 0.18, open: true },
+      ]);
+      expect(await ends()).toEqual([]);
     });
   });
 });
