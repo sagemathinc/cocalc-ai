@@ -380,6 +380,11 @@ describe("creating the repository", () => {
     // another VM's volume
     const other = instance((await makeVm()).id);
     expect(await startCloudVolumeInit(id, other, NOBODY_ASKS)).toBeUndefined();
+    const { id: vm2 } = await makeVm();
+    await ensure(vm2);
+    expect(
+      await startCloudVolumeInit(id, instance(vm2), NOBODY_ASKS),
+    ).toBeUndefined();
     // any trace of an earlier save, also one that comes while R2 is read
     const db = getPool();
     for (const [trace, none] of [

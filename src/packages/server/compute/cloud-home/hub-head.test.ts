@@ -36,6 +36,11 @@ jest.mock("./volume-keys", () => ({
   },
 }));
 
+jest.mock("./sb-cloud-binary", () => ({
+  pinnedSbCloudBinary: async () => {},
+  sbCloudBinaryPath: () => "/opt/sb-cloud",
+}));
+
 const SNAPSHOT = "ab".repeat(32);
 const KEY_FILE = "0123456789abcdef".repeat(4);
 const volume = {
@@ -329,6 +334,10 @@ test("a volume that uses up its runs is left alone for a while, longer each time
     expect(await read(NONE, other)).toEqual({ kind: "none" });
     later(1);
   }
+  // also if sb-cloud itself says that it ran out of time
+  await read(exited(1, { key_problem: "not-all-tried" }));
+  expect(await read(NONE)).toMatchObject({ reason: "paused" });
+  later(360 * MIN);
   // once it opens, it starts again from the shortest
   expect(await read(NONE)).toEqual({ kind: "none" });
   await read(kill);
