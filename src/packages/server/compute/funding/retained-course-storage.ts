@@ -49,14 +49,22 @@ export interface RetainedCourseResource {
   problems: string[];
 }
 
+interface Kept {
+  problems: string[];
+  hourly: () => ReturnType<typeof toDecimal>;
+}
+
 type Row = { now: Date; create_attempted: boolean } & (
   | ComputeVmRow
   | ComputeVolumeRow
 );
 
-/** The storage and its cost, whatever its funding says. Undefined if there is
- * none. */
-function retainedVm(vm: ComputeVmRow, create_attempted: boolean) {
+/** The storage and what it costs, whatever its funding says. Undefined if there
+ * is none. */
+function retainedVm(
+  vm: ComputeVmRow,
+  create_attempted: boolean,
+): Kept | undefined {
   const { billing, provider_create } = vm.metadata;
   const problems: string[] = [];
   if (!vmHasBootStorage(vm)) {
@@ -69,30 +77,34 @@ function retainedVm(vm: ComputeVmRow, create_attempted: boolean) {
   if (!stopped) problems.push("NOT CONFIRMED AS STOPPED");
   return {
     problems,
-    hourly: hourlyCost(
-      (!stopped && billing.running_rates?.[vm.effective_pricing_model]) ||
-        billing.stopped_rate,
-    ),
+    hourly: () =>
+      hourlyCost(
+        stopped
+          ? billing.stopped_rate
+          : billing.running_rates?.[vm.effective_pricing_model],
+      ),
   };
 }
 
-function retainedVolume(volume: ComputeVolumeRow) {
+function retainedVolume(volume: ComputeVolumeRow): Kept {
   const { billing, provider } = volume.metadata;
   const problems: string[] = [];
   if (!volume.ready_at)
     problems.push("CREATION NOT CONFIRMED, it may not exist");
-  // The rate is that of the wanted size, also if the volume never grew to it.
-  const billed = (size_gb: number) =>
-    effectiveComputeVolumeSizeGb(volume.provider, size_gb);
-  const priced = billed(volume.desired_size_gb);
-  const confirmed = volume.ready_at
-    ? billed(provider?.size_gb ?? volume.effective_size_gb)
-    : priced;
   if (volume.ready_at && volume.state === "failed")
     problems.push(`FAILED: ${volume.error ?? "unknown error"}`);
   return {
     problems,
-    hourly: hourlyCost(billing.rate).mul(confirmed).div(priced),
+    hourly: () => {
+      // The rate is that of the wanted size, also if the volume never grew to it.
+      const billed = (size_gb: number) =>
+        effectiveComputeVolumeSizeGb(volume.provider, size_gb);
+      const priced = billed(volume.desired_size_gb);
+      const confirmed = volume.ready_at
+        ? billed(provider?.size_gb ?? volume.effective_size_gb)
+        : priced;
+      return hourlyCost(billing.rate).mul(confirmed).div(priced);
+    },
   };
 }
 
@@ -115,15 +127,17 @@ function retained(
   const since = Math.min(...paid);
   if (now < since) return;
   const allEnded = Math.max(...ends([funding, ...growth]));
-  let storage: ReturnType<typeof retainedVm>;
+  let hourly = toDecimal(0);
+  let storage: Kept | undefined = { problems: [], hourly: () => hourly };
   try {
     storage =
       kind === "VM"
         ? retainedVm(row as ComputeVmRow, row.create_attempted)
         : retainedVolume(row as ComputeVolumeRow);
+    if (storage) hourly = storage.hourly();
   } catch (err) {
-    // (e.g. a provider that was removed)
-    storage = { hourly: toDecimal(0), problems: [`COST UNKNOWN: ${err}`] };
+    // (e.g. it has no rate, or its provider was removed)
+    storage!.problems.push(`COST UNKNOWN: ${err}`);
   }
   const problems: string[] = [];
   if (now - since >= OVERDUE_MS) {
@@ -150,7 +164,7 @@ function retained(
     );
   return {
     since: new Date(since),
-    hourly: storage?.hourly ?? toDecimal(0),
+    hourly,
     problems: [...problems, ...(storage?.problems ?? [])],
   };
 }

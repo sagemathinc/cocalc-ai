@@ -114,9 +114,9 @@ The allowance also pays for the disks for up to 72 hours after a VM stops.
 
 **The end of course funding stops a VM but does not delete it.** The VM's disks
 and course-funded home volumes are kept, and after those 72 hours neither the
-course nor the student is charged for them. They are deleted only when you delete
-them, at a deletion deadline you set, or with your account or project. A resource
-that you switched to personal funding follows the deadlines of that agreement.
+course nor the student is charged for them. CoCalc keeps them for a limited time,
+not for good, so copy what you need, or switch them to personal funding, which has
+its own deadlines. You can also delete them, or set a deletion deadline.
 
 Separately attached home volumes have their own policy;
 do not assume that deleting a VM also deletes or stops billing its home volume.
