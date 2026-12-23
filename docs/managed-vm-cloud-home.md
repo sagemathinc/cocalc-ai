@@ -361,11 +361,12 @@ More is missing then:
 - Whatever gives a VM a credential that can write must do so under the same fence, and
   not for a volume that is being deleted.
 
-**Before the deploy**, the schema update comes first, as always: deleting an account
-reads `compute_cloud_volumes`. (A hub whose database doesn't have the table yet still
-deletes accounts: there is no volume then.) The update adds the constraint
-`compute_cloud_volumes_deletion_request`. So before it, an operator confirms that no row violates it. Otherwise the schema update fails when
-the hub starts.
+**Before the deploy**, the schema update comes first, as always: deleting an
+account reads `compute_cloud_volumes`. (A hub whose database doesn't have the table
+yet still deletes accounts: there is no volume then.) The update adds the
+constraint `compute_cloud_volumes_deletion_request`. So before it, an operator
+confirms that no row violates it. Otherwise the schema update fails when the hub
+starts.
 
 An upload that was cut off can leave parts in R2 that no list shows. R2 removes them
 if the bucket has a lifecycle rule that aborts unfinished uploads.
