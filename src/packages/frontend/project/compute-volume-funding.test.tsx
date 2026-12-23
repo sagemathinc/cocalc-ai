@@ -102,7 +102,7 @@ function volume(): ComputeVolume {
       committed_usd: "8",
       protected_storage_usd: "2",
       authorized_until: new Date(Date.now() + 3600000).toISOString(),
-      storage_delete_at: new Date(Date.now() + 7200000).toISOString(),
+      storage_funded_until: new Date(Date.now() + 7200000).toISOString(),
       as_of: new Date().toISOString(),
     },
   } as ComputeVolume;
@@ -127,7 +127,12 @@ it("shows independent owner, payer, storage amounts and retention deadlines", ()
   expect(within(section).getByText("independent-owner")).toBeVisible();
   expect(within(section).getAllByText("Course storage")).toHaveLength(2);
   expect(within(section).getByText("Committed to this volume")).toBeVisible();
-  expect(within(section).getByText("Volume deletion deadline")).toBeVisible();
+  expect(
+    within(section).getByText(
+      "Storage reserve ends (the volume is kept for a limited time)",
+    ),
+  ).toBeVisible();
+  expect(within(section).queryByText("Volume deletion deadline")).toBeNull();
   expect(
     within(section).getByText(/Deleting the VM does not delete/),
   ).toBeVisible();
