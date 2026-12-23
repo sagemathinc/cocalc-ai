@@ -45,6 +45,19 @@ export function unconfirmedStop(
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 
+// metadata key: when the provider's delete of the instance first returned. The VM's
+// billing ends there. Written before the cleanup after it (its address, DNS, volume),
+// which can fail and be tried again for long; deleted_at is written after that.
+export const PROVIDER_DELETED = "provider_deleted_at";
+
+/** When the VM was deleted at the provider, also while its cleanup isn't done. */
+export function vmDeletedAt(
+  vm: Pick<ComputeVmRow, "metadata" | "deleted_at">,
+): Date | undefined {
+  const at = vm.metadata?.[PROVIDER_DELETED];
+  return vm.deleted_at ?? (at ? new Date(at) : undefined);
+}
+
 // metadata key: a person asked for the VM's delete. Without it the VM is deleted
 // automatically (it expired, or its funding ended), or nobody knows why.
 export const DELETE_REQUESTED = "delete_requested";

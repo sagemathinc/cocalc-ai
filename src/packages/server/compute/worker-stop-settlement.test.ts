@@ -101,6 +101,7 @@ let alertsFail = false;
 
 const WORKER_LOST = "the worker is lost";
 const PROVIDER_STOPPED = "(the provider's stop returned)";
+const PROVIDER_DELETED = "(the provider's delete returned)";
 function mockStep(name: string) {
   steps.push(name);
   onStep?.(name);
@@ -222,6 +223,7 @@ jest.mock("./provider", () => ({
     deletesSent += 1;
     duringDelete?.();
     instance = "missing";
+    mockStep(PROVIDER_DELETED);
   },
   releaseProviderComputePublicAddress: async () => mockStep("release address"),
   ensureProviderComputePublicAddress: async () => ({
@@ -3000,6 +3002,41 @@ describe("a stop that the provider does not confirm", () => {
     );
 
     it.each(Object.keys(how))(
+      "%s, and has a volume: once its stop worked, it doesn't wait for a stop, also if the delete then fails",
+      async (reason) => {
+        const vm = await runningVm("gcp", { ...running, ...withVolume });
+        const owner = { account_id: vm.owner_account_id, id_or_name: vm.id };
+        answer("an error");
+        await how[reason](vm);
+        await refused(vm, stoppedAt);
+        expect((await getVm(owner)).delete_waits_for_stop).toBe(true);
+        const refusal = stopFails;
+        stopFails = undefined;
+        duringDelete = () => {
+          throw new Error("not deleted");
+        };
+        const works = stoppedAt + 30 * MINUTE;
+        for (const at of [works, works + HOUR, works + 5 * HOUR]) {
+          await expect(work(vm, "delete", at)).rejects.toThrow("not deleted");
+          await alertUnconfirmedComputeStops();
+          expect(await noted(vm)).toBeUndefined();
+          expect((await getVm(owner)).delete_waits_for_stop).toBeUndefined();
+          expect(await alertsQueued(vm)).toEqual([]);
+          expect(await ledger(vm)).toEqual(charged(works));
+        }
+        // a stop that fails after that is a new one, with its own hour
+        stopFails = refusal;
+        const again = works + 6 * HOUR;
+        await expect(work(vm, "delete", again)).rejects.toThrow(stopFails);
+        await alertUnconfirmedComputeStops();
+        expect(await noted(vm)).toEqual({
+          since: new Date(again).toISOString(),
+        });
+        expect(await alertsQueued(vm)).toEqual([]);
+      },
+    );
+
+    it.each(Object.keys(how))(
       "%s, and has no volume: it goes on after the hour",
       async (reason) => {
         const vm = await runningVm("gcp", running);
@@ -3260,84 +3297,118 @@ describe("a deleted VM whose billing was not closed", () => {
     owed: (await getComputeVmById(vm.id))!.metadata.pending_stop_settlement,
   });
 
-  // Every write and purchase call after the deletion is recorded: the delete
-  // is lost before it, and then the pass too, before each of its own.
-  it.each([
+  // Every write and purchase call after the deletion is recorded: the delete is
+  // lost before it. Then its work comes again a day later; or if the VM is marked
+  // deleted, the pass, which is lost too, before each of its own.
+  describe.each([
     ["account-prepaid", false],
     ["account-prepaid", true],
     ["account-postpaid", false],
     ["account-postpaid", true],
     ["site-funded", false],
     ["site-funded", true],
-  ] as const)(
-    "%s (a stop owed: %s): closed by the pass as by an undisturbed delete, once",
-    async (funding_mode, stopOwed) => {
-      const site = funding_mode === "site-funded";
-      const newVm = async () => {
-        jest.useRealTimers();
-        instance = "running";
-        const vm = await runningVm("gcp", {
-          funding_mode,
-          desired_state: stopOwed ? "stopped" : "running",
-          billing_state: site ? "site-funded-running" : "running",
-        });
-        if (stopOwed) {
-          billingFails = true;
-          await expect(work(vm, "stop", stoppedAt)).rejects.toThrow();
-          billingFails = false;
-        }
-        return vm;
-      };
-      const undisturbed = await newVm();
-      // (its billing ends at the deletion, not at its slower close)
-      onStep = (name) => {
-        if (name === "updateComputeInstance") setTime(deletedAt + MINUTE);
-      };
-      await remove(undisturbed);
+  ] as const)("%s (a stop owed: %s)", (funding_mode, stopOwed) => {
+    const site = funding_mode === "site-funded";
+    const newVm = async () => {
+      jest.useRealTimers();
       onStep = undefined;
-      const expected = await billed(undisturbed);
-      const ends = stopOwed ? stoppedAt : deletedAt;
-      expect(expected).toEqual({
-        ledger: site ? [] : chargedUntil(ends, deletedAt),
-        usage: site
-          ? [
-              ["running", opened, ends],
-              ...(stopOwed ? [["stopped", stoppedAt, deletedAt]] : []),
-            ]
-          : [],
-        state: "closed",
-        owed: undefined,
+      instance = "running";
+      const vm = await runningVm("gcp", {
+        funding_mode,
+        desired_state: stopOwed ? "stopped" : "running",
+        billing_state: site ? "site-funded-running" : "running",
       });
-      const total = steps.length;
-      const first = steps.indexOf("updateComputeInstance") + 1;
-      expect(total - first).toBeGreaterThanOrEqual(1);
-      let passSteps = 1;
-      for (let n = first; n <= total; n += 1) {
-        for (let m = 1; m <= passSteps; m += 1) {
-          const vm = await newVm();
-          lostBefore = n;
-          await expect(remove(vm)).rejects.toThrow(WORKER_LOST);
-          steps.length = 0;
-          lostBefore = m;
-          await pass(deletedAt + HOUR);
-          passSteps = Math.max(passSteps, steps.length);
-          expect((await billed(vm)).state).not.toBe("closed");
-          lostBefore = 0;
-          steps.length = 0;
-          await pass(deletedAt + 41 * DAY);
-          passSteps = Math.max(passSteps, steps.length);
-          expect(await billed(vm)).toEqual(expected);
-          // closed: no later pass does anything
-          steps.length = 0;
-          await pass(deletedAt + 42 * DAY);
-          expect(steps).toEqual([]);
-          expect(await billed(vm)).toEqual(expected);
-        }
-        passSteps = 1;
+      if (stopOwed) {
+        billingFails = true;
+        await expect(work(vm, "stop", stoppedAt)).rejects.toThrow();
+        billingFails = false;
       }
-    },
-    120_000,
-  );
+      return vm;
+    };
+
+    it.each([false, true])(
+      "lost at any step after the deletion, closed as by an undisturbed delete, once (its first close fails: %s)",
+      async (closeFails) => {
+        const failFirstClose = () => {
+          let done = !closeFails;
+          onStep = (name) => {
+            if (
+              done ||
+              !steps.includes(PROVIDER_DELETED) ||
+              ![
+                "updateComputeVm",
+                "closeDedicatedHostPurchaseSessionForAccount",
+              ].includes(name)
+            )
+              return;
+            done = true;
+            throw new Error("not closed");
+          };
+        };
+        const undisturbed = await newVm();
+        failFirstClose();
+        await remove(undisturbed);
+        const expected = await billed(undisturbed);
+        const ends = stopOwed ? stoppedAt : deletedAt;
+        expect(expected).toEqual({
+          ledger: site ? [] : chargedUntil(ends, deletedAt),
+          usage: site
+            ? [
+                ["running", opened, ends],
+                ...(stopOwed ? [["stopped", stoppedAt, deletedAt]] : []),
+              ]
+            : [],
+          state: "closed",
+          owed: undefined,
+        });
+        const total = steps.length;
+        // (the one after the deletion's time is written)
+        const first = steps.indexOf(PROVIDER_DELETED) + 3;
+        expect(steps[first - 2]).toBe("updateComputeVmIf");
+        const lost = { "the delete": 0, "the pass": 0 };
+        for (let n = first; n <= total; n += 1) {
+          let passSteps = 1;
+          for (let m = 1; m <= passSteps; m += 1) {
+            const vm = await newVm();
+            failFirstClose();
+            lostBefore = n;
+            await expect(remove(vm)).rejects.toThrow(WORKER_LOST);
+            onStep = undefined;
+            lostBefore = 0;
+            const row = (await getComputeVmById(vm.id))!;
+            if (!row.deleted_at) {
+              lost["the delete"] += 1;
+              await work(vm, "reconcile", deletedAt + DAY);
+            } else if (row.billing_state !== "closed") {
+              lost["the pass"] += 1;
+              expect(closeFails).toBe(true);
+              steps.length = 0;
+              lostBefore = m;
+              await pass(deletedAt + HOUR);
+              passSteps = Math.max(passSteps, steps.length);
+              expect((await billed(vm)).state).not.toBe("closed");
+              lostBefore = 0;
+              steps.length = 0;
+              await pass(deletedAt + 41 * DAY);
+              passSteps = Math.max(passSteps, steps.length);
+            }
+            expect(await billed(vm)).toEqual(expected);
+            expect((await getComputeVmById(vm.id))!.deleted_at).toEqual(
+              new Date(deletedAt),
+            );
+            // closed: no later pass does anything
+            steps.length = 0;
+            await pass(deletedAt + 42 * DAY);
+            expect(steps).toEqual([]);
+            expect(await billed(vm)).toEqual(expected);
+          }
+        }
+        expect(lost["the delete"]).toBeGreaterThan(3);
+        expect(lost["the pass"] > 0).toBe(closeFails);
+      },
+      120_000,
+    );
+  });
 
   it.each(["account-prepaid", "account-postpaid"] as const)(
     "%s: found months later, nothing after the deletion is charged, and no statement had it",
@@ -3481,10 +3552,16 @@ describe("a deleted VM whose billing was not closed", () => {
         await expect(
           work(vm, i ? "reconcile" : "delete", stopped + i * HOUR),
         ).rejects.toThrow("not deleted");
-        expect(await getComputeVmById(vm.id)).toMatchObject({
+        // (meanwhile it is charged as stopped already)
+        const row = (await getComputeVmById(vm.id))!;
+        expect(row).toMatchObject({
           state: "deleting",
-          metadata: { pending_stop_settlement: { at: expect.any(String) } },
+          stopped_at: new Date(stopped),
+          billing_state: site ? "site-funded-stopped" : "stopped",
         });
+        expect(row.metadata).not.toHaveProperty("pending_stop_settlement");
+        expect(await ledger(vm)).toEqual(site ? [] : charged(stopped));
+        expect(await instanceStoppedAt(vm)).toBe(stopped);
       }
       await work(vm, "delete", stopped + failures * HOUR);
       expect(last).toBe(stopped + failures * HOUR + 10 * MINUTE);
@@ -3503,18 +3580,175 @@ describe("a deleted VM whose billing was not closed", () => {
     },
   );
 
-  it("an open purchase of a VM whose billing state was never written is closed too", async () => {
-    const vm = await runningVm("gcp", { desired_state: "running" });
+  it.each([null, "pending", "transitioning", "closed"])(
+    "an open purchase of a VM whose billing state says %s: the run ends at the stop, the disk at the slow delete",
+    async (billing_state) => {
+      const vm = await runningVm("gcp", { desired_state: "running" });
+      await getPool().query(
+        "UPDATE compute_vms SET billing_state=$2 WHERE id=$1",
+        [vm.id, billing_state],
+      );
+      const gone = deletedAt + 2 * DAY;
+      duringDelete = () => {
+        expect(steps.filter((name) => name.startsWith("reconcileDed"))).toEqual(
+          ["reconcileDedicatedHostPurchaseSessionForAccount"],
+        );
+        setTime(gone);
+      };
+      await remove(vm);
+      expect(await ledger(vm)).toEqual(chargedUntil(deletedAt, gone));
+      expect((await billed(vm)).state).toBe("closed");
+    },
+  );
+
+  it("one without boot storage: only its run is charged", async () => {
+    const vm = await runningVm("gcp", {
+      desired_state: "running",
+      metadata: { provider_generation_provisioning: true },
+    });
     await getPool().query(
-      "UPDATE compute_vms SET billing_state=NULL WHERE id=$1",
+      "UPDATE compute_vms SET billing_state='pending' WHERE id=$1",
       [vm.id],
     );
-    billingFails = true;
-    await expect(remove(vm)).rejects.toThrow();
-    billingFails = false;
-    await pass(deletedAt + HOUR);
+    duringDelete = () => setTime(deletedAt + DAY);
+    await remove(vm);
     expect(await ledger(vm)).toEqual([charged(deletedAt)[0]]);
-    expect((await billed(vm)).state).toBe("closed");
+  });
+
+  it("a VM that never got ready is charged nothing, also if it has a disk", async () => {
+    const vm = await runningVm("gcp", {
+      desired_state: "running",
+      state: "provisioning",
+      ready_at: null,
+      billing_state: "pending",
+      billing_updated_at: null,
+      metadata: { boot_storage_generation: 1 },
+    } as any);
+    duringDelete = () => setTime(deletedAt + DAY);
+    await remove(vm);
+    expect(await billed(vm)).toMatchObject({ ledger: [], state: "closed" });
+  });
+
+  it.each([
+    ["account-prepaid", false],
+    ["account-prepaid", true],
+    ["account-postpaid", false],
+    ["site-funded", false],
+  ] as const)(
+    "%s: deleted at the provider, but its cleanup fails for days: nothing is charged after the deletion (its billing fails too: %s)",
+    async (funding_mode, closeFails) => {
+      const site = funding_mode === "site-funded";
+      const vm = await runningVm("gcp", {
+        funding_mode,
+        state: "ready",
+        desired_state: "running",
+        billing_state: site ? "site-funded-running" : "running",
+      });
+      const gone = deletedAt + 10 * MINUTE;
+      duringDelete = () => {
+        setTime(gone);
+        billingFails = closeFails;
+      };
+      onStep = (name) => {
+        if (name === "release address") throw new Error("no address service");
+      };
+      const expected = {
+        ledger: site ? [] : chargedUntil(deletedAt, gone),
+        usage: site
+          ? [
+              ["running", opened, deletedAt],
+              ["stopped", deletedAt, gone],
+            ]
+          : [],
+        state: "closed",
+        owed: undefined,
+      };
+      await expect(remove(vm)).rejects.toThrow("no address service");
+      duringDelete = undefined;
+      billingFails = false;
+      const row = (await getComputeVmById(vm.id))!;
+      expect(row).toMatchObject({ state: "deleting", deleted_at: null });
+      expect(publicComputeVmMetadata(row.metadata)).not.toHaveProperty(
+        "provider_deleted_at",
+      );
+      if (closeFails) {
+        expect(await ledger(vm)).toEqual(charged(deletedAt));
+      } else {
+        expect(await billed(vm)).toEqual(expected);
+      }
+      for (const days of [1, 2]) {
+        await expect(
+          work(vm, "reconcile", deletedAt + days * DAY),
+        ).rejects.toThrow("no address service");
+        expect(await billed(vm)).toEqual(expected);
+      }
+      onStep = undefined;
+      await work(vm, "reconcile", deletedAt + 3 * DAY);
+      expect(await billed(vm)).toEqual(expected);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        state: "deleted",
+        deleted_at: new Date(gone),
+        stopped_at: new Date(deletedAt),
+      });
+      expect(await instanceStoppedAt(vm)).toBe(deletedAt);
+      expect(stopsSent).toBe(1);
+    },
+  );
+
+  it("a stop that was owed already is settled although the delete's own stop fails", async () => {
+    const vm = await runningVm("gcp");
+    billingFails = true;
+    await expect(work(vm, "stop", stoppedAt)).rejects.toThrow();
+    billingFails = false;
+    stopFails = "no answer";
+    await expect(remove(vm)).rejects.toThrow("no answer");
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
+  });
+
+  it("the stop can't be settled: the VM is deleted all the same, and nothing is lost", async () => {
+    const vm = await runningVm("gcp", {
+      state: "ready",
+      desired_state: "running",
+    });
+    billingFails = true;
+    duringDelete = () => {
+      expect(steps).toContain(
+        "reconcileDedicatedHostPurchaseSessionForAccount",
+      );
+      billingFails = false;
+      setTime(deletedAt + DAY);
+    };
+    await remove(vm);
+    expect(await ledger(vm)).toEqual(chargedUntil(deletedAt, deletedAt + DAY));
+  });
+
+  it("a stop owed whose instance record was never written, of a VM marked stopped: it stopped then, not at the delete", async () => {
+    const vm = await runningVm("gcp", {
+      state: "stopped",
+      stopped_at: new Date(stoppedAt),
+      metadata: {
+        pending_stop_settlement: {
+          at: new Date(stoppedAt).toISOString(),
+          instance_generation: 1,
+        },
+      },
+    });
+    // (nothing can be settled until the last step)
+    onStep = (name) => {
+      if (name === "updateComputeInstance" && !steps.includes(PROVIDER_DELETED))
+        throw new Error("not written");
+      if (name.startsWith("closeDed")) throw new Error("not closed");
+    };
+    duringDelete = () => setTime(deletedAt + HOUR);
+    beforeInstanceUpdate = async () => {
+      if ((await getComputeVmById(vm.id))!.deleted_at) return;
+      throw new Error("not written");
+    };
+    await expect(remove(vm)).rejects.toThrow("not closed");
+    onStep = undefined;
+    expect(await instanceStoppedAt(vm)).toBe(stoppedAt);
+    await pass(deletedAt + DAY);
+    expect(await ledger(vm)).toEqual(chargedUntil(stoppedAt, deletedAt + HOUR));
   });
 
   it("a stop owed that can never be billed (no price): closed at the stop", async () => {
@@ -3524,7 +3758,14 @@ describe("a deleted VM whose billing was not closed", () => {
     await expect(work(vm, "stop", stoppedAt)).rejects.toThrow(
       "no stopped pricing snapshot",
     );
-    await remove(vm);
+    // (closed before the cleanup, which fails)
+    onStep = (name) => {
+      if (name === "release address") throw new Error("no address service");
+    };
+    await expect(remove(vm)).rejects.toThrow("no address service");
+    expect(await ledger(vm)).toEqual([charged(stoppedAt)[0]]);
+    onStep = undefined;
+    await work(vm, "reconcile", deletedAt + DAY);
     expect(await ledger(vm)).toEqual([charged(stoppedAt)[0]]);
     expect((await billed(vm)).state).toBe("closed");
   });

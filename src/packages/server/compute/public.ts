@@ -19,6 +19,7 @@ export function publicComputeVmMetadata(
     pending_stop_settlement: _pendingStopSettlement,
     unconfirmed_stop: _unconfirmedStop,
     delete_requested: _deleteRequested,
+    provider_deleted_at: _providerDeletedAt,
     billing,
     runtime,
     ...publicMetadata
