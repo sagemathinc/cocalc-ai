@@ -674,6 +674,16 @@ it("no capacity: the stop is owed with the stopped state, and billed from then a
   expect(await ledger(vm)).toEqual(charged(stoppedAt));
 });
 
+it("a VM without boot storage: the running charge ends at the stop, and nothing is billed after it", async () => {
+  const vm = await runningVm("gcp", { ready_at: null });
+  instance = "missing";
+  billingFails = true;
+  await expect(work(vm, "reconcile", stoppedAt)).rejects.toThrow();
+  billingFails = false;
+  await work(vm, "reconcile", stoppedAt + HOUR);
+  expect(await ledger(vm)).toEqual([charged(stoppedAt)[0]]);
+});
+
 it.each(["gcp", "nebius"] as const)(
   "%s: a funding switch or delete settles an owed stop before it closes the billing",
   async (provider) => {
@@ -747,9 +757,17 @@ describe("site-funded", () => {
       billingFails = true;
       await expect(work(vm, "stop", stoppedAt)).rejects.toThrow();
       billingFails = false;
+      // (as the worker marks a VM whose work failed)
+      await getPool().query(
+        "UPDATE compute_vms SET state='failed' WHERE id=$1",
+        [vm.id],
+      );
       const at = stoppedAt + HOUR;
       setTime(at);
       await enforceComputeVmFunding();
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        billing_state: "site-funded-stopped",
+      });
       await work(vm, "reconcile", at + HOUR);
       expect((await usage(vm)).slice(0, 2)).toEqual([
         ["running", opened, stoppedAt],
