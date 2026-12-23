@@ -1047,6 +1047,29 @@ export async function listComputeVmsWithQueuedAlerts(
   return rows;
 }
 
+/** The next deleted VM (by id) whose billing is still to be closed. Without
+ * one whose work is unfinished (its delete closes it, or repeats), one that
+ * never had a billing state, and course-funded ones (settled on their own).
+ * The partial index compute_vms_deleted_unclosed_billing keeps this
+ * proportional to these VMs. */
+export async function nextDeletedComputeVmWithUnclosedBilling(
+  after = "00000000-0000-0000-0000-000000000000",
+): Promise<ComputeVmRow | undefined> {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms AS vm
+      WHERE deleted_at IS NOT NULL AND billing_state <> 'closed' AND id > $1
+        AND ${COMPUTE_VM_V2_SQL}
+        AND metadata#>>'{billing,course_funding}' IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM compute_resource_work AS work
+           WHERE work.resource_id=vm.id AND work.state IN ('queued','in_progress')
+        )
+      ORDER BY id LIMIT 1`,
+    [after],
+  );
+  return rows[0];
+}
+
 /** VMs with a stop after provision failures still unfinished (marked):
  * meant to stay stopped, not deleted. */
 export async function listComputeVmsWithUnfinishedGiveUp() {

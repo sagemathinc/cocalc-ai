@@ -43,6 +43,7 @@ import {
   listComputeVmsWithUnfinishedGiveUp,
   listComputeVmsForEgressMetering,
   listComputeVmsForInventory,
+  nextDeletedComputeVmWithUnclosedBilling,
   updateComputeInstance,
   updateComputeVmProviderObservation,
   updateComputeVmIf,
@@ -204,6 +205,7 @@ const logger = getLogger("server:compute:worker");
 const COMPUTE_PUBLIC_EGRESS_USD_PER_GB = 0.1;
 const COMPUTE_EGRESS_FINALIZATION_DELAY_MS = 5 * 60_000;
 const COMPUTE_EGRESS_METER_LOCK_KEY = "managed-compute-egress-meter";
+const COMPUTE_DELETED_BILLING_LOCK_KEY = "managed-compute-deleted-billing";
 const COMPUTE_LIVE_EGRESS_LOCK_KEY = "managed-compute-live-egress";
 const COMPUTE_LIVE_EGRESS_INTERVAL_MS = Math.min(
   5 * 60_000,
@@ -685,7 +687,11 @@ async function reconcileVmBilling(
   });
 }
 
-async function closeVmBilling(vm: ComputeVmRow) {
+// (a deleted VM's billing ends at its deletion, however late it is closed)
+async function closeVmBilling(
+  vm: ComputeVmRow,
+  until = vm.deleted_at ?? new Date(),
+) {
   vm = await settleStop(vm);
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm, true);
@@ -696,7 +702,7 @@ async function closeVmBilling(vm: ComputeVmRow) {
       vm.state === "stopped" || vm.desired_state === "stopped"
         ? "stopped"
         : "running";
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    const endedAt = await recordSiteFundedVmInterval(vm, billingState, until);
     await updateComputeVm(vm.id, {
       billing_state: "closed",
       billing_updated_at: endedAt,
@@ -706,11 +712,42 @@ async function closeVmBilling(vm: ComputeVmRow) {
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
+    ended_at: until,
   });
   await updateComputeVm(vm.id, {
     billing_state: "closed",
     billing_updated_at: new Date(),
   });
+}
+
+let deletedBillingCursor: string | undefined;
+
+/** The maintenance pass's close of the billing of deleted VMs whose delete
+ * could not close it: at the time of the deletion. Deleted VMs are not
+ * reconciled, so nothing else would. It goes through them by id, a few at a
+ * time, so ones that keep failing do not hold up the others. */
+export async function closeDeletedComputeVmBilling(limit = 20) {
+  for (let n = 0; n < limit; n += 1) {
+    // (each read just before its close, so that a stop owed is settled once)
+    const vm =
+      await nextDeletedComputeVmWithUnclosedBilling(deletedBillingCursor);
+    deletedBillingCursor = vm?.id;
+    if (!vm) return;
+    const details = {
+      vm: vm.id.slice(0, 8),
+      billing_state: vm.billing_state,
+      deleted_at: vm.deleted_at,
+    };
+    try {
+      await closeVmBilling(vm);
+      logger.info("closed the billing of a deleted VM", details);
+    } catch (err) {
+      logger.warn("could not close the billing of a deleted VM; retried", {
+        ...details,
+        err,
+      });
+    }
+  }
 }
 
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
@@ -4804,7 +4841,8 @@ async function remove(vm: ComputeVmRow) {
     state: "deleted",
     desired_state: "deleted",
     public_ip: null,
-    deleted_at: new Date(),
+    // (repeated work does not move it: the billing ends there)
+    deleted_at: vm.deleted_at ?? new Date(),
     error: null,
   }))!;
   await updateComputeInstance(next, { deleted: true });
@@ -5608,6 +5646,7 @@ export function startComputeVmWorker(
   let liveEgressRunning = false;
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
+  let deletedBillingRunning = false;
   let giveUpSweepRunning = false;
   let alertDeliveryRunning = false;
   let volumeFundingRunning = false;
@@ -5946,6 +5985,19 @@ export function startComputeVmWorker(
         .catch((err) => logger.warn("VM funding maintenance failed", { err }))
         .finally(() => {
           vmFundingRunning = false;
+        });
+    }
+    if (!deletedBillingRunning) {
+      deletedBillingRunning = true;
+      void withSessionAdvisoryLock({
+        lockKey: COMPUTE_DELETED_BILLING_LOCK_KEY,
+        fn: closeDeletedComputeVmBilling,
+      })
+        .catch((err) =>
+          logger.warn("closing the billing of deleted VMs failed", { err }),
+        )
+        .finally(() => {
+          deletedBillingRunning = false;
         });
     }
     if (!volumeFundingRunning) {

@@ -246,6 +246,33 @@ it("claims work while egress and provider inventory calls are pending, preservin
   }
 });
 
+it("closes the billing of deleted VMs in a locked pass of its own that never overlaps itself", async () => {
+  let release!: () => void;
+  const blocked = new Promise<undefined>((resolve) => {
+    release = () => resolve(undefined);
+  });
+  const next = jest
+    .mocked(db.nextDeletedComputeVmWithUnclosedBilling)
+    .mockReturnValue(blocked);
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(withSessionAdvisoryLock).toHaveBeenCalledWith(
+      expect.objectContaining({ lockKey: "managed-compute-deleted-billing" }),
+    );
+    const claims = jest.mocked(db.claimComputeWork).mock.calls.length;
+    release();
+    await jest.advanceTimersByTimeAsync(16_000);
+    expect(next).toHaveBeenCalledTimes(2);
+    expect(db.claimComputeWork).toHaveBeenCalledTimes(claims + 8);
+  } finally {
+    stop();
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
 it("completes provider deletion without requiring a missing binding or an available payer", async () => {
   let vm = { ...pendingVm(), desired_state: "deleted", state: "deleting" };
   vm.metadata.billing.course_funding.binding = undefined;
