@@ -18,6 +18,69 @@ jest.mock("./volume-db", () => ({
     return volumeRow;
   },
   appendComputeVolumeEvent: async () => undefined,
+  // (the billing terms' writers, on the row in memory as on the stored one:
+  //  a switch is recorded only for the pending target of a live volume)
+  recordComputeVolumeFundingSwitch: async (
+    _id: string,
+    funding_mode: string,
+    at: Date,
+  ) => {
+    const billing = volumeRow.metadata?.billing ?? {};
+    const switched =
+      billing.pending_funding_mode === funding_mode &&
+      !volumeRow.deleted_at &&
+      volumeRow.desired_state !== "deleted";
+    if (switched) {
+      volumeRow = {
+        ...volumeRow,
+        funding_mode,
+        billing_state: "transitioning",
+        billing_updated_at: at,
+        metadata: {
+          ...volumeRow.metadata,
+          billing: {
+            ...billing,
+            funding_mode,
+            pending_funding_mode: null,
+            pending_since: null,
+            funding_since: at.toISOString(),
+          },
+        },
+      };
+    }
+    return { volume: volumeRow, switched };
+  },
+  markComputeVolumeTermsApplied: async () => undefined,
+  healComputeVolumeEqualModePending: async () => undefined,
+  nextVolumeTermsTime: async () => new Date(),
+  // (no usage may be recorded here: this test has no database)
+  withLockedComputeVolume: async (_id: string, fn: any) =>
+    await fn(
+      {
+        query: async () => {
+          throw new Error("site usage recorded");
+        },
+      },
+      volumeRow,
+    ),
+  startComputeVolumeFundingSwitch: async (_id: string, target: string) =>
+    volumeRow.metadata?.billing?.pending_funding_mode === target
+      ? new Date()
+      : undefined,
+  dropComputeVolumeFundingSwitch: async () => volumeRow,
+  // (the requested size becomes the volume's once the disk is that large)
+  confirmComputeVolumeSize: async (_id: string, observed: any, patch: any) => {
+    const grown =
+      volumeRow.desired_size_gb > volumeRow.size_gb &&
+      observed >= volumeRow.desired_size_gb;
+    volumeRow = {
+      ...volumeRow,
+      ...patch,
+      effective_size_gb: observed,
+      ...(grown ? { size_gb: volumeRow.desired_size_gb } : {}),
+    };
+    return { volume: volumeRow, grown };
+  },
 }));
 // (the provider: a disk observed at the sizes the test sets, resized on
 //  request)
@@ -76,7 +139,21 @@ function volume(ready: boolean, funding_mode = "site-funded") {
   };
 }
 
-const switchTo = async (funding_mode: string) =>
+// (a switch requested through the API: marked pending on the row, then its
+//  work runs)
+const switchTo = async (funding_mode: string) => {
+  if (volumeRow.funding_mode !== funding_mode) {
+    volumeRow = {
+      ...volumeRow,
+      metadata: {
+        ...volumeRow.metadata,
+        billing: {
+          ...volumeRow.metadata?.billing,
+          pending_funding_mode: funding_mode,
+        },
+      },
+    };
+  }
   await handleComputeWork({
     id: "w",
     resource_kind: "volume",
@@ -85,6 +162,7 @@ const switchTo = async (funding_mode: string) =>
     idempotency_key: `switch-${funding_mode}`,
     payload: { funding_mode },
   } as any);
+};
 
 beforeEach(() => {
   observedSizes = [];
@@ -122,17 +200,31 @@ it("a volume never ready: any session already open for it is closed, not reopene
   expect(sessionsClosed.map((c) => c.host_id)).toContain(volumeRow.id);
 });
 
-it("late funding work on a deleted volume does nothing: no session opened, its funding mode not switched", async () => {
-  volumeRow = {
-    ...volume(true, "account-postpaid"),
-    state: "deleted",
-    desired_state: "deleted",
-    deleted_at: new Date(),
-  };
-  await switchTo("account-prepaid");
-  expect(sessionsOpened).toEqual([]);
-  expect(volumeRow.funding_mode).toBe("account-postpaid");
-});
+it.each([
+  [
+    "deleted",
+    { state: "deleted", desired_state: "deleted", deleted_at: new Date() },
+  ],
+  [
+    "being deleted (desired_state 'deleted', no deleted_at yet)",
+    { desired_state: "deleted", deleted_at: null },
+  ],
+])(
+  "late funding work on a volume %s, with the switch pending, does nothing: no session closed or opened, its funding mode not switched",
+  async (_what, patch) => {
+    volumeRow = { ...volume(true, "account-postpaid"), ...patch };
+    await switchTo("account-prepaid");
+    // (the switch was pending: nothing refused it before the work ran)
+    expect(volumeRow.metadata.billing.pending_funding_mode).toBe(
+      "account-prepaid",
+    );
+    // (its billing is its deletion's to close, at the deletion time: the
+    //  late work closes nothing, at its own time, and opens nothing)
+    expect(sessionsClosed).toEqual([]);
+    expect(sessionsOpened).toEqual([]);
+    expect(volumeRow.funding_mode).toBe("account-postpaid");
+  },
+);
 
 it("a volume never ready, its funding switched to the mode it already has (a retry): the guard closes its session (exactly once) and opens none", async () => {
   volumeRow = volume(false, "account-prepaid");
@@ -152,7 +244,8 @@ it("a disk found at 50 GB for a volume never ready, desired 60: the confirmed re
       idempotency_key: `reconcile-${Math.random()}`,
     } as any);
   const before = Date.now();
-  observedSizes = [50];
+  // (seen at 50 before the resize, and at 60 after it)
+  observedSizes = [50, 50, 60];
   await reconcile();
   expect(resizes).toEqual([60]);
   expect(volumeRow.state).toBe("ready");

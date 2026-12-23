@@ -62,6 +62,7 @@ export const FUNDING_AUTHORITY_TABLES = [
   "compute_resource_events",
   "compute_site_funded_usage",
   "compute_egress_meter_intervals",
+  "resource_billing_ends",
 ] as const;
 
 export async function listFundingAuthorityWriterRoles(
