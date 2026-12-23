@@ -5391,6 +5391,102 @@ describe("billing exposure in admin health across bays", () => {
   });
 });
 
+describe("a home volume billed to an account homed on another bay", () => {
+  const onSeed = (body) =>
+    runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const spend = server("project-host/spend.js");
+       const open = (opts) => spend.reconcileDedicatedHostPurchaseSessionForAccount({
+         resource_kind: "compute-volume", provider: "gcp", region: "us-central1",
+         billing_state: "stopped", funding_lane: "prepaid", hourly_cost_usd: "0.36",
+         pricing_snapshot: { version: 1, components: [] },
+         ...opts, started_at: opts.terms_version });
+       ${body}`,
+    );
+  const recordsOn = (bayId, account_id) =>
+    runInBay(
+      cluster,
+      bayId,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows: purchases } = await getPool().query(
+         "SELECT period_end IS NULL AS open FROM purchases WHERE account_id=$1 AND service='dedicated-host' ORDER BY id",
+         [${JSON.stringify(account_id)}]);
+       const { rows: ends } = await getPool().query(
+         "SELECT resource_id FROM resource_billing_ends WHERE account_id=$1",
+         [${JSON.stringify(account_id)}]);
+       return { purchases, ends: ends.map((r) => r.resource_id) };`,
+    );
+
+  it("a purchase for terms that ended is refused by the account's bay, however late it is asked for", async () => {
+    const { account_id } = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "vera",
+    });
+    const id = randomUUID();
+    // The volume's own work, on its bay: billed to the account, then switched
+    // to the site.
+    const late = await onSeed(
+      `const { handleComputeWork } = server("compute/worker.js");
+       const volumes = server("compute/volume-db.js");
+       const { volumeBillingTermsVersion } = server("compute/volume-billing-terms.js");
+       const id = ${JSON.stringify(id)};
+       await getPool().query(
+         \`INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,
+            provider_disk_id,size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,
+            attachment_generation,created_at,ready_at,billing_state,metadata)
+          VALUES ($1,'home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid',
+            'cocalc-vol-multibay',10,10,10,'ready','ready','detached',0,NOW(),NOW(),'pending',$4)\`,
+         [id, ${JSON.stringify(account_id)}, ${JSON.stringify(SEED)}, JSON.stringify({ billing: {
+           funding_mode: "account-prepaid",
+           rate: { hourly_cost_usd: "0.36", pricing_snapshot: { version: 1, components: [] } },
+         } })]);
+       const switchTo = (funding_mode) => handleComputeWork({
+         resource_kind: "volume", resource_id: id, action: "funding_transition", payload: { funding_mode } });
+       await switchTo("account-prepaid");
+       const terms_version = volumeBillingTermsVersion(await volumes.getComputeVolumeById(id));
+       await volumes.beginComputeVolumeFundingTransition(id, "site-funded");
+       await switchTo("site-funded");
+       return { account_id: ${JSON.stringify(account_id)}, host_id: id, terms_version };`,
+    );
+    const over = { purchases: [{ open: false }], ends: [id] };
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), over);
+    assert.equal(
+      await onSeed(`return await open(${JSON.stringify(late)});`),
+      false,
+    );
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), over);
+    assert.deepEqual(await recordsOn(SEED, account_id), {
+      purchases: [],
+      ends: [],
+    });
+  });
+
+  it("the same if no purchase had arrived before; one for newer terms is opened", async () => {
+    const { account_id } = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "wanda",
+    });
+    const id = randomUUID();
+    const opened = await onSeed(
+      `const ids = { account_id: ${JSON.stringify(account_id)}, host_id: ${JSON.stringify(id)} };
+       const now = Date.now();
+       await spend.closeDedicatedHostPurchaseSessionForAccount({
+         ...ids, terms_version: new Date(now - 1000), terms_ended: true });
+       return [
+         await open({ ...ids, terms_version: new Date(now - 1000) }),
+         await open({ ...ids, terms_version: new Date(now) }),
+       ];`,
+    );
+    assert.deepEqual(opened, [false, true]);
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), {
+      purchases: [{ open: true }],
+      ends: [id],
+    });
+  });
+});
+
 describe("public share views for a share stored off its project's bay", () => {
   // A legacy placement: the share's row is on the attached bay, while its
   // project (and so who is owner or collaborator) is on the seed.

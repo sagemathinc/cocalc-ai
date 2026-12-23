@@ -48,6 +48,10 @@ import {
 } from "@cocalc/server/compute/funding/vm-reservations";
 import { settleComputeVmFundingLocal } from "@cocalc/server/compute/funding/vm-settlement";
 import { getAccountFundingHolds } from "../get-spendable-balance";
+import {
+  closeDedicatedHostPurchaseSessionLocal,
+  reconcileDedicatedHostPurchaseSessionLocal,
+} from "@cocalc/server/project-host/spend";
 import { recordProviderRefundResult } from "../provider-refund-attempts";
 import { localPaymentSubscriptionId } from "../payment-local-reference";
 import { claimDueSubscriptionRenewalAttempts } from "../subscription-renewal-attempts";
@@ -888,6 +892,31 @@ describePg(
             renewalPayment,
           ],
         );
+        // (a resource whose billing terms are over, before it had a purchase)
+        const ended = {
+          account_id: payer,
+          host_id: randomUUID(),
+          terms_version: new Date(),
+        };
+        await onBay("transfer-a", () =>
+          closeDedicatedHostPurchaseSessionLocal({
+            ...ended,
+            terms_ended: true,
+          }),
+        );
+        const openLate = () =>
+          onBay("transfer-c", () =>
+            reconcileDedicatedHostPurchaseSessionLocal({
+              ...ended,
+              resource_kind: "compute-volume",
+              provider: "gcp",
+              billing_state: "stopped",
+              funding_lane: "prepaid",
+              hourly_cost_usd: "0.36",
+              pricing_snapshot: { version: 1, components: [] } as any,
+              started_at: ended.terms_version,
+            }),
+          );
         const beforeHolds = await onBay("transfer-a", () =>
           getAccountFundingHolds({ account_id: payer }),
         );
@@ -1081,6 +1110,7 @@ describePg(
             )
           ).rows[0].n,
         ).toBe(6);
+        expect(await openLate()).toBe(false);
         // A return move replaces only the retired shadow, never resurrecting
         // its old ledger or dropping successor settlement/receipt history.
         await onBay("transfer-c", () =>
