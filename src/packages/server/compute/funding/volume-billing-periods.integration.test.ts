@@ -111,7 +111,12 @@ jest.mock("../provider", () => ({
 }));
 
 beforeAll(async () => await before({ noConat: true }), 60_000);
-afterAll(after);
+afterAll(async () => {
+  // (a real worker in a later suite on the same database would bill them)
+  await getPool().query("DELETE FROM compute_resource_work");
+  await getPool().query("DELETE FROM compute_volumes");
+  await after();
+});
 beforeEach(() => {
   jest.clearAllMocks();
   disks.clear();
