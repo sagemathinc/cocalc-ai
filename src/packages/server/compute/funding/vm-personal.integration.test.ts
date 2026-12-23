@@ -1250,24 +1250,27 @@ it("renews a personal VM for a day without its hold drifting to the cap", async 
     [f.vmId],
   );
   let hours = 0;
-  for (let i = 0; hours < 24; i++) {
-    const minutes = i === 0 ? 15.5 : 10.5;
+  const serve = async () => {
+    const minutes = hours === 0 ? 15.5 : 10.5;
     await elapse([f.payer, f.student], minutes);
     hours += minutes / 60;
     await observeRunning(f.vmId);
     vm = (await getComputeVmById(f.vmId))!;
     await requireCourseVmService(vm, false, true);
     await meterCourseVm((await getComputeVmById(f.vmId))!);
-  }
-  const {
-    rows: [held],
-  } = await getPool().query(
-    `SELECT r.authorized_usd::float8 AS authorized,r.spent_usd::float8 AS spent,r.protected_usd::float8 AS protected,
+  };
+  while (hours < 24) await serve();
+  const read = async () =>
+    (
+      await getPool().query(
+        `SELECT r.authorized_usd::float8 AS authorized,r.spent_usd::float8 AS spent,r.protected_usd::float8 AS protected,
       h.remaining_usd::float8 AS remaining,c.committed_usd::float8 AS committed,c.spent_usd::float8 AS consent_spent
       FROM compute_funding_reservations r JOIN account_funding_holds h ON h.id=r.personal_hold_id
       JOIN compute_vm_personal_consents c ON c.id=$2 WHERE r.id=$1`,
-    [id, f.consentId],
-  );
+        [id, f.consentId],
+      )
+    ).rows[0];
+  const held = await read();
   expect(held.spent).toBeCloseTo(0.05 * hours, 1);
   // the run to 20 minutes from now, and 72 h of storage
   expect(held.authorized).toBeGreaterThanOrEqual(0.05 * hours + 0.72);
@@ -1276,6 +1279,45 @@ it("renews a personal VM for a day without its hold drifting to the cap", async 
   expect(held.remaining).toBeCloseTo(held.authorized - held.spent, 9);
   expect(held.committed).toBeCloseTo(held.remaining, 9);
   expect(held.consent_spent).toBeCloseTo(held.spent, 9);
+
+  // 0.05 too much, held everywhere: given back by the next renewal
+  const inflate = async (held: string) => {
+    await getPool().query(
+      `UPDATE compute_funding_reservations SET authorized_usd=authorized_usd+0.05,
+        pricing_snapshot=jsonb_set(pricing_snapshot,'{binding,authorized_usd}',to_jsonb((authorized_usd+0.05)::text)) WHERE id=$1`,
+      [id],
+    );
+    await getPool().query(
+      "UPDATE account_funding_holds SET authorized_usd=authorized_usd+0.05,remaining_usd=remaining_usd+$2 WHERE source_id=$1",
+      [id, held],
+    );
+    await getPool().query(
+      "UPDATE compute_vm_personal_consents SET committed_usd=committed_usd+0.05 WHERE id=$1",
+      [f.consentId],
+    );
+  };
+  await inflate("0.05");
+  await serve();
+  const returned = await read();
+  expect(returned.authorized).toBeLessThan(0.05 * (hours + 0.34) + 0.75);
+  expect(returned.remaining).toBeCloseTo(
+    returned.authorized - returned.spent,
+    9,
+  );
+  expect(returned.remaining).toBeGreaterThanOrEqual(returned.protected);
+  expect(returned.committed).toBeCloseTo(returned.remaining, 9);
+
+  // held by the reservation, but not by the account's hold: kept, and the
+  // renewal goes on
+  await inflate("0");
+  const before = await read();
+  await serve();
+  const kept = await read();
+  expect(kept.authorized).toBe(before.authorized);
+  expect(kept.remaining).toBeCloseTo(
+    before.remaining - (kept.spent - before.spent),
+    9,
+  );
 }, 60_000);
 
 it("expires active personal consent without releasing its existing commitments", async () => {

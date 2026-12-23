@@ -482,7 +482,63 @@ it("adds nothing to a hold that is already too large, and returns the excess", a
   expect(reserved).toBeGreaterThan(6);
   await serve(f, 0.1);
   expect((await held(f)).authorized).toBeCloseTo(0.02, 9);
+  const row = await budgets(f);
+  expect(row.pool).toBeCloseTo(row.left, 9);
+  expect(row.grant).toBeCloseTo(row.left, 9);
+  expect(row.left).toBeGreaterThanOrEqual(row.protected);
+  expect(row.protected).toBeGreaterThan(0);
 });
+
+it.each(["pool", "grant"] as const)(
+  "keeps an excess that the %s doesn't have set aside, and still renews",
+  async (short) => {
+    const f = await volumeFixture(GB_HOUR);
+    await serve(f, 1);
+    // the reservation holds 6 more, but one of the budgets has only 1 of it
+    await inflate(f, 6, 3);
+    await getPool().query(
+      `UPDATE compute_funding_${short}s SET reserved_usd=reserved_usd-5
+        WHERE id=(SELECT ${short}_id FROM compute_funding_reservations WHERE resource_id=$1)`,
+      [f.id],
+    );
+    const before = await budgets(f);
+    const { authorized_until } = await reservation(f);
+    for (let i = 0; i < 2; i++) {
+      await elapse([f.payer, f.student], 10.5);
+      await f.sweep();
+    }
+    const after = await budgets(f);
+    // (elapse moved the old end into the past: it is well before the new one)
+    expect(+(await reservation(f)).authorized_until).toBeGreaterThan(
+      +authorized_until - 21 * 60_000 + 15 * 60_000,
+    );
+    expect(after.authorized).toBe(before.authorized);
+    expect(after.pool).toBeCloseTo(
+      before.pool - (after.spent - before.spent),
+      9,
+    );
+    expect(after.grant).toBeCloseTo(
+      before.grant - (after.spent - before.spent),
+      9,
+    );
+    // still in service
+    expect((await f.read()).desired_state).toBe("ready");
+    expect(["settled", "settling"]).not.toContain((await reservation(f)).state);
+  },
+);
+
+async function budgets(f: Fixture) {
+  const { rows } = await getPool().query(
+    `SELECT r.authorized_usd::float8 AS authorized,r.spent_usd::float8 AS spent,
+      r.protected_usd::float8 AS protected,
+      (r.authorized_usd-r.spent_usd-r.released_usd)::float8 AS "left",
+      p.reserved_usd::float8 AS pool,g.reserved_usd::float8 AS "grant"
+      FROM compute_funding_reservations r JOIN compute_funding_grants g ON g.id=r.grant_id
+      JOIN compute_funding_pools p ON p.id=r.pool_id WHERE r.resource_id=$1`,
+    [f.id],
+  );
+  return rows[0];
+}
 
 /** Hold more, everywhere it is recorded. */
 async function inflate(f: Fixture, authorized: number, protectedUsd: number) {
@@ -600,7 +656,7 @@ describe("what is charged doesn't depend on how much is held", () => {
 describe("the hold of a renewed reservation", () => {
   const at = (hours: number) =>
     new Date(Date.UTC(2026, 0, 1) + hours * 3600_000);
-  const hold = (row: object, meter?: object) =>
+  const hold = (row: object, meter?: object, backing: string[] = []) =>
     renewedVmFundingHold(
       {
         authorized_usd: "1",
@@ -616,6 +672,7 @@ describe("the hold of a renewed reservation", () => {
         },
       } as any,
       at(10),
+      backing,
     );
   // 72 h and the 5 minute margin at 0.12/h are 8.65
   it("counts the run from the earlier of creation and dispatch", () => {
@@ -651,5 +708,19 @@ describe("the hold of a renewed reservation", () => {
       protected_usd: "9.8500000000",
       change_usd: "-10.1500000000",
     });
+    // 20 are left of it: nothing is given back unless every budget has them
+    const row = { authorized_usd: "50", spent_usd: "30" };
+    expect(hold(row, undefined, ["20", "20"]).change_usd).toBe(
+      "-10.1500000000",
+    );
+    for (const backing of [
+      ["19.99", "20"],
+      ["20", "0"],
+    ])
+      expect(hold(row, undefined, backing)).toEqual({
+        authorized_usd: "50.0000000000",
+        protected_usd: "9.8500000000",
+        change_usd: "0.0000000000",
+      });
   });
 });

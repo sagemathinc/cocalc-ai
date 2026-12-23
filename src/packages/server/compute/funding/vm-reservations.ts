@@ -133,6 +133,12 @@ export function quoteVmFunding(opts: {
  * authorized amount: negative when more is held than this needs, as after
  * renewals that added rounded slices. Never below what is spent plus the
  * protected storage.
+ *
+ * `backing`: what the rows this reservation draws on (pool and grant, or hold
+ * and consent) still set aside. The excess is given back only if each covers
+ * all this reservation has left; then each still covers it afterwards. If one
+ * doesn't, their accounting differs (the reconciliation audit reports it): the
+ * excess stays held, and the renewal goes on.
  */
 export function renewedVmFundingHold(
   reservation: Pick<
@@ -145,6 +151,7 @@ export function renewedVmFundingHold(
     | "pricing_snapshot"
   >,
   until: Date,
+  backing: string[],
 ) {
   const { request, binding, meter } = reservation.pricing_snapshot;
   const start = Math.min(
@@ -169,7 +176,15 @@ export function renewedVmFundingHold(
   const owed = storage
     .plus(reservation.spent_usd)
     .plus(reservation.released_usd);
-  const authorized = need.gt(owed) ? need : owed;
+  let authorized = need.gt(owed) ? need : owed;
+  const left = toDecimal(reservation.authorized_usd)
+    .minus(reservation.spent_usd)
+    .minus(reservation.released_usd);
+  if (
+    authorized.lt(reservation.authorized_usd) &&
+    backing.some((usd) => left.gt(usd))
+  )
+    authorized = toDecimal(reservation.authorized_usd);
   return {
     authorized_usd: moneyToDbString(authorized),
     protected_usd: moneyToDbString(storage),
@@ -635,7 +650,10 @@ export async function checkComputeVmFundingLocal(
         ),
       );
       if (until > reservation.authorized_until) {
-        const hold = renewedVmFundingHold(reservation, until);
+        const hold = renewedVmFundingHold(reservation, until, [
+          pool.reserved_usd,
+          grant.reserved_usd,
+        ]);
         const change = hold.change_usd;
         const grows = toDecimal(change).gt(0);
         // (without more to hold, the new end is still checked)

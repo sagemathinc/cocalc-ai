@@ -93,7 +93,10 @@ export async function getComputeVmFallbackDecisionLocal(
     // What a renewal would add (checkComputeVmFundingLocal); one that adds
     // nothing isn't refused for lack of credit.
     const additional = toDecimal(
-      renewedVmFundingHold(reservation, new Date(until)).change_usd,
+      renewedVmFundingHold(reservation, new Date(until), [
+        pool.reserved_usd,
+        grant.reserved_usd,
+      ]).change_usd,
     );
     if (additional.lte(0)) return decision;
     // Account limits, suspensions, and missing payment authorization must not be

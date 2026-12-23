@@ -336,8 +336,8 @@ export async function lockPersonalVmReservation(
   );
   const {
     rows: [hold],
-  } = await client.query<{ id: string }>(
-    "SELECT id FROM account_funding_holds WHERE payer_account_id=$1 AND source_kind='resource' AND source_id=$2 FOR UPDATE",
+  } = await client.query<{ id: string; remaining_usd: string }>(
+    "SELECT id,remaining_usd FROM account_funding_holds WHERE payer_account_id=$1 AND source_kind='resource' AND source_id=$2 FOR UPDATE",
     [opts.account_id, supplied.reservation_id],
   );
   const {
@@ -379,6 +379,7 @@ export async function lockPersonalVmReservation(
     binding,
     consent,
     hold_id: hold.id,
+    hold_remaining_usd: hold.remaining_usd,
     pool: null,
     grant: null,
   };
@@ -391,7 +392,7 @@ export async function checkPersonalVmFunding(
     ? await loadFundingExposureBudget(opts.binding.owning_bay_id)
     : undefined;
   return withFundingAccountTransaction(opts.account_id, async (client) => {
-    const { reservation, binding, consent, hold_id } =
+    const { reservation, binding, consent, hold_id, hold_remaining_usd } =
       await lockPersonalVmReservation(client, opts);
     const now = new Date();
     if (
@@ -446,7 +447,10 @@ export async function checkPersonalVmFunding(
         ),
       );
       if (until > reservation.authorized_until) {
-        const next = renewedVmFundingHold(reservation, until);
+        const next = renewedVmFundingHold(reservation, until, [
+          hold_remaining_usd,
+          consent.committed_usd,
+        ]);
         const change = next.change_usd;
         const grows = toDecimal(change).gt(0);
         if (
