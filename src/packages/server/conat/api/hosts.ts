@@ -7152,7 +7152,8 @@ async function createHostLroUnlocked({
     dedupe_key,
     status: "queued",
   });
-  await publishStoredLroSummary(op);
+  // Not awaited: the operation is stored. Readers order messages by send time.
+  void publishStoredLroSummary(op);
   publishLroEvent({
     scope_type: op.scope_type,
     scope_id: op.scope_id,
@@ -7242,7 +7243,8 @@ async function cancelHostOpsPreemptedByDestructiveAction(host_id: string) {
       error:
         "canceled because a destructive host operation was requested for this host",
     });
-    await publishStoredLroSummary(updated);
+    // Not awaited: the cancel is stored.
+    void publishStoredLroSummary(updated);
   }
 }
 
@@ -9577,8 +9579,9 @@ export async function rolloutHostRuntimeFleet({
     })}`,
     status: "queued",
   });
-  await publishStoredLroSummary(op);
-  await publishLroEvent({
+  // Not awaited: the operation is stored. Readers order messages by send time.
+  void publishStoredLroSummary(op);
+  void publishLroEvent({
     scope_type: op.scope_type,
     scope_id: op.scope_id,
     op_id: op.op_id,

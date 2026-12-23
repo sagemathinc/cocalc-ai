@@ -5392,7 +5392,8 @@ async function runProjectStartLikeAction({
     await runStart();
   } else if (foreground_wait_ms != null && foreground_wait_ms > 0) {
     type ForegroundStartResult =
-      { status: "succeeded" } | { status: "failed"; error: unknown };
+      | { status: "succeeded" }
+      | { status: "failed"; error: unknown };
     const completion: Promise<ForegroundStartResult> = runStart().then(
       () => ({ status: "succeeded" }),
       (error) => ({ status: "failed", error }),

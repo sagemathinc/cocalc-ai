@@ -1205,7 +1205,14 @@ async function openChildLroStreamWithTimeout({
     if (timedOut) {
       return undefined;
     }
-    return await getLroStream({ op_id, scope_type, scope_id, client });
+    return await getLroStream({
+      op_id,
+      scope_type,
+      scope_id,
+      client,
+      // If this fails, the database is polled; don't retry forever.
+      bootstrapRetry: false,
+    });
   };
   const streamPromise = open()
     .then((stream) => {

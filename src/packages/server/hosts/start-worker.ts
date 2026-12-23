@@ -3281,8 +3281,9 @@ async function handleOp(op: LroSummary): Promise<void> {
       progressStep,
     });
     if (readinessAttempt) {
-      readinessAttempt.workId = (actionResult as { cloudWorkId?: string })
-        ?.cloudWorkId;
+      readinessAttempt.workId = (
+        actionResult as { cloudWorkId?: string }
+      )?.cloudWorkId;
     }
 
     const wait = waitConfig(kind);

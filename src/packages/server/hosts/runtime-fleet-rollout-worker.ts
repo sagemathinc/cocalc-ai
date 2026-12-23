@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { conat } from "@cocalc/backend/conat";
 import getLogger from "@cocalc/backend/logger";
-import getPool from "@cocalc/database/pool";
+import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { promoteProjectHostRuntimeDeployments } from "@cocalc/database/postgres/project-host-runtime-deployments";
 import { getProjectHostStoragePressureWindows } from "@cocalc/database/postgres/project-host-metrics";
 import type { LroSummary } from "@cocalc/conat/hub/api/lro";
@@ -869,6 +869,13 @@ async function assertPromotionCohortStillComplete(
   }
 }
 
+// The rollout was canceled, or ended in some other way, while it was running.
+class RolloutStoppedError extends Error {
+  constructor() {
+    super("fleet rollout canceled");
+  }
+}
+
 async function handleRollout(op: LroSummary): Promise<void> {
   const input = op.input ?? {};
   const account_id = `${op.created_by ?? input.account_id ?? ""}`.trim();
@@ -909,6 +916,11 @@ async function handleRollout(op: LroSummary): Promise<void> {
   heartbeat.unref?.();
   const shouldCancel = async () =>
     (await getLro(op.op_id))?.status === "canceled";
+  const assertStillRunning = async () => {
+    if ((await getLro(op.op_id))?.status !== "running") {
+      throw new RolloutStoppedError();
+    }
+  };
   let results = completedResults(op).filter(
     (result) => result.status === "succeeded",
   );
@@ -958,7 +970,10 @@ async function handleRollout(op: LroSummary): Promise<void> {
       status: "running",
       progress_summary,
       error: null,
+      // never over a cancel
+      if_status: ["running"],
     });
+    if (!updated) throw new RolloutStoppedError();
     await publishStoredLroSummary(updated);
     await publishLroEvent({
       scope_type: op.scope_type,
@@ -973,6 +988,8 @@ async function handleRollout(op: LroSummary): Promise<void> {
         detail: progress_summary,
       },
     }).catch(() => undefined);
+    // Sending can take long, and a cancel may have been stored meanwhile.
+    await assertStillRunning();
   };
 
   try {
@@ -1024,7 +1041,6 @@ async function handleRollout(op: LroSummary): Promise<void> {
     });
 
     for (const wave of waves) {
-      if (await shouldCancel()) throw new Error("fleet rollout canceled");
       await publishProgress({
         phase:
           wave.ids.length === 1 && wave.ids[0] === canaryHostId
@@ -1078,6 +1094,39 @@ async function handleRollout(op: LroSummary): Promise<void> {
       });
     }
 
+    const storeSuccess = async (client?: PoolClient) => {
+      const updated = await updateLro({
+        op_id: op.op_id,
+        status: "succeeded",
+        progress_summary: {
+          phase: "done",
+          message: "paced runtime fleet rollout complete",
+          version,
+          components,
+          completed: hostIds.length,
+          total: hostIds.length,
+          progress: 100,
+          hosts: results,
+          recovery_stop_gate_baseline: recoveryStopGateBaseline,
+          recovery_stop_gate_latest: recoveryStopGateLatest,
+          recovery_stop_gate_passed_host_ids: Array.from(gatedHostIds),
+        },
+        result: {
+          version,
+          components,
+          host_count: hostIds.length,
+          promote_global: input.promote_global === true,
+          hosts: results,
+        },
+        error: null,
+        if_status: ["running"],
+        client,
+      });
+      if (!updated) throw new RolloutStoppedError();
+      return updated;
+    };
+    let succeeded: LroSummary | undefined;
+
     if (input.promote_global === true) {
       recoveryStopGateLatest = await captureRecoveryStopGate({
         account_id,
@@ -1107,6 +1156,8 @@ async function handleRollout(op: LroSummary): Promise<void> {
         component_runtime_versions,
         completed_at: new Date().toISOString(),
       };
+      // One transaction, so a cancel comes either before both and stops the
+      // promotion, or after both, when the rollout has already succeeded.
       await promoteProjectHostRuntimeDeployments({
         host_ids: hostIds,
         requested_by: account_id,
@@ -1116,58 +1167,44 @@ async function handleRollout(op: LroSummary): Promise<void> {
           reason: input.reason,
           metadata,
         }),
+        inTransaction: async (client) => {
+          succeeded = await storeSuccess(client);
+        },
       });
+    } else {
+      succeeded = await storeSuccess();
     }
-
-    const result = {
+    await publishStoredLroSummary(succeeded);
+  } catch (err) {
+    const message = `${err instanceof Error ? err.message : err}`;
+    const progress_summary = (phase: string) => ({
+      phase,
+      message,
       version,
       components,
-      host_count: hostIds.length,
-      promote_global: input.promote_global === true,
-      hosts: results,
-    };
-    const updated = await updateLro({
-      op_id: op.op_id,
-      status: "succeeded",
-      progress_summary: {
-        phase: "done",
-        message: "paced runtime fleet rollout complete",
-        version,
-        components,
-        completed: hostIds.length,
-        total: hostIds.length,
-        progress: 100,
-        hosts: results,
-        recovery_stop_gate_baseline: recoveryStopGateBaseline,
-        recovery_stop_gate_latest: recoveryStopGateLatest,
-        recovery_stop_gate_passed_host_ids: Array.from(gatedHostIds),
-      },
-      result,
-      error: null,
+      completed: Array.from(resultByHost.values()).filter(
+        (result) => result.status === "succeeded",
+      ).length,
+      total: hostIds.length,
+      hosts: Array.from(resultByHost.values()),
+      recovery_stop_gate_baseline: recoveryStopGateBaseline,
+      recovery_stop_gate_latest: recoveryStopGateLatest,
+      recovery_stop_gate_passed_host_ids: Array.from(gatedHostIds),
     });
-    await publishStoredLroSummary(updated);
-  } catch (err) {
-    const latest = await getLro(op.op_id);
-    const canceled = latest?.status === "canceled";
-    const updated = await updateLro({
-      op_id: op.op_id,
-      status: canceled ? "canceled" : "failed",
-      progress_summary: {
-        phase: canceled ? "canceled" : "paused",
-        message: `${err instanceof Error ? err.message : err}`,
-        version,
-        components,
-        completed: Array.from(resultByHost.values()).filter(
-          (result) => result.status === "succeeded",
-        ).length,
-        total: hostIds.length,
-        hosts: Array.from(resultByHost.values()),
-        recovery_stop_gate_baseline: recoveryStopGateBaseline,
-        recovery_stop_gate_latest: recoveryStopGateLatest,
-        recovery_stop_gate_passed_host_ids: Array.from(gatedHostIds),
-      },
-      error: `${err instanceof Error ? err.message : err}`,
-    });
+    const updated =
+      (await updateLro({
+        op_id: op.op_id,
+        status: "failed",
+        progress_summary: progress_summary("paused"),
+        error: message,
+        if_status: ["running"],
+      })) ??
+      // Canceled: only add which hosts are done.
+      (await updateLro({
+        op_id: op.op_id,
+        progress_summary: progress_summary("canceled"),
+        if_status: ["canceled"],
+      }));
     await publishStoredLroSummary(updated);
   } finally {
     clearInterval(heartbeat);
@@ -1211,6 +1248,7 @@ export function startHostRuntimeFleetRolloutWorker({
             op_id: op.op_id,
             status: "failed",
             error: `${err}`,
+            if_status: ["running"],
           });
           await publishStoredLroSummary(updated);
         })

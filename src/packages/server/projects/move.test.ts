@@ -2278,7 +2278,10 @@ describe("moveProjectToHost", () => {
         expect(getLroStreamMock).not.toHaveBeenCalled();
       } else {
         expect(getLroStreamMock).toHaveBeenCalledWith(
-          expect.objectContaining({ client: ROUTED_LRO_CLIENT }),
+          expect.objectContaining({
+            client: ROUTED_LRO_CLIENT,
+            bootstrapRetry: false,
+          }),
         );
       }
     },

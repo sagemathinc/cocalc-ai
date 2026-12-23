@@ -123,4 +123,32 @@ describe("forwardRemoteStartLroProgress", () => {
     expect(getLroClientMock).toHaveBeenCalledTimes(1);
     expect(getLroStreamMock).not.toHaveBeenCalled();
   });
+
+  it("ends the start even if forwarding its progress hangs", async () => {
+    configuredBayId = "bay-1";
+    publishProgressMock = jest.fn(() => new Promise(() => {}));
+    const event = (ts: number) => ({ type: "progress", ts, phase: `p${ts}` });
+    getLroStreamMock = jest.fn(async () => ({
+      getAll: () => [event(1), event(2)],
+      on: jest.fn(),
+      removeListener: jest.fn(),
+      close: jest.fn(),
+    }));
+    const { forwardRemoteStartLroProgress } =
+      await import("./start-lro-forward");
+    const close = await forwardRemoteStartLroProgress({
+      project_id: "00000000-0000-4000-8000-000000000001",
+      op_id: "00000000-0000-4000-8000-000000000002",
+      source_bay_id: "bay-0",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const started = Date.now();
+    await close();
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(publishProgressMock).toHaveBeenCalledTimes(1);
+    // an unreachable project host must not be retried forever
+    expect(getLroStreamMock).toHaveBeenCalledWith(
+      expect.objectContaining({ bootstrapRetry: false }),
+    );
+  });
 });

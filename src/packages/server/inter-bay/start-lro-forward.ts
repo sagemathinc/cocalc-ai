@@ -14,6 +14,9 @@ import { updateProjectActiveOperationProgress } from "@cocalc/server/projects/ac
 
 const log = getLogger("server:inter-bay:start-lro-forward");
 
+// A start waits at most this long for its last progress to be forwarded.
+const CLOSE_TIMEOUT_MS = 2_000;
+
 type CloseFn = () => Promise<void>;
 
 export async function forwardRemoteStartLroProgress({
@@ -40,6 +43,7 @@ export async function forwardRemoteStartLroProgress({
   let lastIndex = 0;
   let lastProgressTs = -1;
   let closed = false;
+  let abandoned = false;
   let pending = Promise.resolve();
 
   const forwardProgress = (
@@ -51,6 +55,9 @@ export async function forwardRemoteStartLroProgress({
     lastProgressTs = event.ts;
     pending = pending
       .then(async () => {
+        if (abandoned) {
+          return;
+        }
         await updateProjectActiveOperationProgress({
           project_id,
           op_id,
@@ -59,7 +66,7 @@ export async function forwardRemoteStartLroProgress({
           progress: event.progress,
           detail: event.detail,
         });
-        if (!bridge) {
+        if (abandoned) {
           return;
         }
         await bridge.publishProgress({
@@ -126,6 +133,8 @@ export async function forwardRemoteStartLroProgress({
         scope_type: "project",
         scope_id: project_id,
         client,
+        // Forwarding is optional; don't retry forever.
+        bootstrapRetry: false,
       });
       if (closed) {
         opened.close();
@@ -160,10 +169,15 @@ export async function forwardRemoteStartLroProgress({
     stream?.removeListener("reset", onReset);
     stream?.removeListener("closed", onClosed);
     stream?.close();
-    try {
-      await pending;
-    } catch {
-      // already logged
-    }
+    // Each update can take long, and the result of the start waits for this.
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CLOSE_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    abandoned = true;
   };
 }
