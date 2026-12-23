@@ -811,7 +811,7 @@ describe("ChatStreamWriter", () => {
       expect(saved).toHaveLength(2);
     });
 
-    it("saves a burst that came during a slow save as soon as that ends", async () => {
+    it("saves a burst that came during a slow save soon after that ends", async () => {
       const advance = useTimers();
       const finish: (() => void)[] = [];
       const { writer, saved, logSet } = setup(
@@ -824,7 +824,11 @@ describe("ChatStreamWriter", () => {
       await advance(10_000);
       expect(logSet).toHaveBeenCalledTimes(1);
       finish[0]();
-      // Silence from here on.
+      await waitForCondition(() => saved.length === 1);
+      // Silence from here on. The save took 20 s, so the next waits that long.
+      await advance(19_000);
+      expect(logSet).toHaveBeenCalledTimes(1);
+      await advance(1_000);
       await waitForCondition(() => finish.length === 2);
       expect(chunks(logSet.mock.calls[1][1])).toEqual([0, 1]);
       await advance(5_000);
@@ -839,6 +843,66 @@ describe("ChatStreamWriter", () => {
       expect(chunks(logSet.mock.calls[2][1])).toEqual([0, 1, 2]);
       finish[2]();
       await delay(5);
+    });
+
+    it("saves when delayed live stream messages reach the limit", async () => {
+      // The limits are read when the module is loaded.
+      const old = process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS;
+      process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS = "4";
+      let Writer: any;
+      try {
+        await jest.isolateModulesAsync(async () => {
+          Writer = (await import("../index")).ChatStreamWriter;
+        });
+      } finally {
+        if (old == null) delete process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS;
+        else process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS = old;
+      }
+      const saved: any[][] = [];
+      let publishedAtSave = -1;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const publish = jest.fn(async () => {
+        if (publish.mock.calls.length === 1) await held;
+      });
+      const writer: any = new Writer({
+        metadata: baseMetadata,
+        client: makeFakeClient(),
+        approverAccountId: "u",
+        syncdbOverride: makeFakeSyncDB().syncdb as any,
+        logStoreFactory: () => ({
+          set: async (_key: string, events: any[]) => {
+            publishedAtSave = publish.mock.calls.length;
+            saved.push(events);
+          },
+        }),
+        liveLogStreamFactory: () => ({ publish, close: () => {} }),
+      });
+      const status = (n: number) =>
+        ({ type: "status", state: "running", threadId: `${n}`, seq: n }) as any;
+      const seqs = (events: any[]) => events.map(({ seq }) => seq);
+      try {
+        await writer.handle(status(0));
+        await waitForCondition(() => saved.length === 1);
+        expect(seqs(saved[0])).toEqual([0]);
+        for (let n = 1; n < 5; n++) await writer.handle(status(n));
+        await delay(20);
+        // All wait behind the first message, so nothing is large yet.
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(saved).toHaveLength(1);
+        // No more events from here on, and the clock stands still.
+        release();
+        await waitForCondition(() => publish.mock.calls.length === 5);
+        await waitForCondition(() => saved.length === 2);
+        expect(seqs(saved[1])).toEqual(upTo(5));
+        expect(publishedAtSave).toBeLessThan(4);
+        await delay(20);
+        expect(saved).toHaveLength(2);
+      } finally {
+        release();
+        writer.dispose(true);
+        await writer.waitUntilDisposed();
+      }
     });
 
     it("saves 4 MB at once, also right after a save", async () => {

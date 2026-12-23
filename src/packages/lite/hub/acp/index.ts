@@ -4811,6 +4811,14 @@ export class ChatStreamWriter {
       maxItems: ACP_LIVE_LOG_BATCH_MAX_EVENTS,
       flush: async (batch) => {
         this.liveLogMessages += 1;
+        if (
+          this.liveLogMessages - this.savedLiveLogMessages >=
+          ACP_LOG_SAVE_LIMITS.maxUnsavedMessages
+        ) {
+          // Messages are counted here, which can be long after their events
+          // arrived, and maybe no more events come to plan the save.
+          this.planLogSave();
+        }
         try {
           const stream = await this.getLiveLogStream();
           await stream.publish(batch.length === 1 ? batch[0] : batch);
@@ -5106,8 +5114,9 @@ export class ChatStreamWriter {
   }
 
   // Saves the log if that is due, or else sets a timer for when it is, so that
-  // what arrived is also saved if nothing more arrives. Called for each event
-  // and when a save ends. The turn's end saves the log on its own.
+  // what arrived is also saved if nothing more arrives. Called for each event,
+  // when a save ends and when many live stream messages are unsaved. The turn's
+  // end saves the log on its own.
   private planLogSave(): void {
     if (
       this.finished ||

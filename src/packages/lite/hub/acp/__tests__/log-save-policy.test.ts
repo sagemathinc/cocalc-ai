@@ -123,7 +123,7 @@ describe("when to save a running turn's activity log", () => {
   });
 
   it("saves earlier when unsaved events could leave the live stream", () => {
-    const large = { logBytes: 100 * MB, lastSaveDurationMs: 60_000 };
+    const large = { logBytes: 100 * MB, lastSaveDurationMs: 30_000 };
     expect(isLogSaveDue(state(large), LIMITS)).toBe(false);
     expect(
       isLogSaveDue(state({ ...large, unsavedBytes: 4 * MB }), LIMITS),
@@ -133,9 +133,16 @@ describe("when to save a running turn's activity log", () => {
     ).toBe(true);
   });
 
-  it("does not wait at all when much is unsaved, except after a failed save", () => {
+  it("hardly waits when much is unsaved, except after a failed save", () => {
     const justSaved = { lastSaveEndedAt: 1_000_000, unsavedBytes: 4 * MB };
     expect(logSaveDelayMs(state(justSaved), LIMITS)).toBe(0);
+    // Not back to back: at most about half the time is spent on saving.
+    expect(
+      logSaveDelayMs(
+        state({ ...justSaved, lastSaveDurationMs: 7_000 }),
+        LIMITS,
+      ),
+    ).toBe(7_000);
     expect(
       logSaveDelayMs(state({ ...justSaved, lastSaveFailed: true }), LIMITS),
     ).toBe(30_000);

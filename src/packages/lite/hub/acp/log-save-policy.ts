@@ -10,11 +10,12 @@
 // takes as long as the interval, the next one starts right away. So the wait
 // after a save grows with the size of the log and with how long the save took.
 //
-// Nothing depends on these saves alone: every event is also queued in the
-// worker's local database until the turn's final save, and clients follow a
-// running turn through its live stream. That stream keeps only the newest
-// events, though, so once much is unsaved a save is due at once, whatever the
-// wait.
+// Normally nothing depends on these saves alone: every event is also queued in
+// the worker's local database until the turn's final save (unless that write
+// fails, or the project's queue is emptied because the project stopped), and
+// clients follow a running turn through its live stream. That stream keeps
+// only the newest events, though, so once much is unsaved the wait is only as
+// long as the last save took. That way saves take at most about half the time.
 
 export interface LogSaveLimits {
   // The usual shortest wait between two saves, counted from the end of the
@@ -76,11 +77,12 @@ export function logSaveDelayMs(
   const large =
     state.unsavedBytes >= limits.maxUnsavedBytes ||
     state.unsavedMessages >= limits.maxUnsavedMessages;
-  if (large && !state.lastSaveFailed) return 0;
-  const wait =
-    large || state.unsavedOnlyInMemory
-      ? limits.minIntervalMs
-      : logSaveIntervalMs(state, limits);
+  let wait = logSaveIntervalMs(state, limits);
+  if (large && !state.lastSaveFailed) {
+    wait = Math.min(wait, state.lastSaveDurationMs);
+  } else if (large || state.unsavedOnlyInMemory) {
+    wait = limits.minIntervalMs;
+  }
   return Math.max(0, state.lastSaveEndedAt + wait - state.now);
 }
 
