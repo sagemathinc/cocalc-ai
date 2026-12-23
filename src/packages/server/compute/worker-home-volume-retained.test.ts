@@ -56,6 +56,10 @@ jest.mock("./volume-db", () => ({
     events.push(`update volume ${JSON.stringify(patch)}`);
     return { ...volumeRow, ...patch };
   },
+  confirmComputeVolumeSize: async (_id: string, _size: any, patch: any) => {
+    events.push(`update volume ${JSON.stringify(patch)}`);
+    return { volume: { ...volumeRow, ...patch }, grown: false };
+  },
   detachComputeVolumeFromVm: async (vmId: string) => {
     events.push(`detach volume from ${vmId.slice(0, 8)}`);
   },
@@ -118,11 +122,16 @@ function vm(provider: string) {
 }
 
 describe("deleting a VM keeps its home volume", () => {
-  it.each(["gcp", "nebius"])(
-    "%s: detaches the volume and never deletes it",
-    async (provider) => {
+  it.each([
+    ["gcp", true],
+    ["nebius", true],
+    ["nebius", false],
+  ])(
+    "%s: detaches the volume and never deletes it (asked for by a person: %s)",
+    async (provider, requested) => {
       events.length = 0;
       vmRow = vm(provider);
+      if (requested) vmRow.metadata = { delete_requested: true };
       await handleComputeWork({
         id: "work-1",
         resource_kind: "vm",
@@ -131,8 +140,9 @@ describe("deleting a VM keeps its home volume", () => {
         idempotency_key: "delete-1",
       } as any);
       expect(vmRow.state).toBe("deleted");
-      // (one that the provider reports in error is deleted all the same)
-      expect(events.indexOf('stop VM {"beforeDelete":true}')).toBe(
+      // (one that the provider reports in error is deleted all the same if a
+      // person asked: an automatic delete waits, for what is on the volume)
+      expect(events.indexOf(`stop VM {"beforeDelete":${requested}}`)).toBe(
         events.findIndex((e) => /^stop VM|^delete VM/.test(e)),
       );
       expect(events).toContain("delete VM instance");

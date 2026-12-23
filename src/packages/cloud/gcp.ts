@@ -2293,7 +2293,8 @@ export class GcpProvider implements CloudProvider {
       uri:
         disk?.selfLink ??
         `projects/${credentials.projectId}/zones/${opts.zone}/disks/${opts.name}`,
-      size_gb: Number(disk?.sizeGb ?? opts.size_gb),
+      // (0 if not reported: never the requested size, which isn't proof)
+      size_gb: Number(disk?.sizeGb ?? 0),
       users: Array.isArray(disk?.users)
         ? disk.users.map((user) => `${user}`)
         : [],
@@ -2825,6 +2826,8 @@ export class GcpProvider implements CloudProvider {
         machine_type: `${instance.machineType ?? ""}`.split("/").pop(),
         pricing_model: pricingModelFromInstance(instance),
         provider_status: instance.status ?? undefined,
+        // (of the last run, also while a new one is under way)
+        last_stop_at: instance.lastStopTimestamp ?? undefined,
         gcp_security: {
           service_account_count: instance?.serviceAccounts?.length ?? 0,
           can_ip_forward: instance?.canIpForward === true,

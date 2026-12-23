@@ -107,7 +107,7 @@ describe("a stop that is refused, before a delete", () => {
   // (a leftover is recorded as stopped only for "true")
   it("doesn't hold it up for an instance in error, which hasn't stopped", async () => {
     api.get.mockResolvedValue(instance("ERROR"));
-    await stopProviderComputeVm(vm, beforeDelete);
+    expect(await stopProviderComputeVm(vm, beforeDelete)).toBe(false);
     expect(
       await stopOrphanProviderComputeInstance(
         leftoverAt("nebius"),

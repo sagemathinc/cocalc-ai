@@ -30,6 +30,7 @@ import type {
   ComputeVmFallbackDecision,
 } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVmRow } from "../types";
+import { owedStop, vmDeletedAt } from "../contract";
 import { getComputeVmById } from "../db";
 import { randomUUID } from "node:crypto";
 import { computeDeploymentNamespace } from "../resource-names";
@@ -450,6 +451,8 @@ async function meterLockedVm(
   if (!vm.metadata.billing.course_funding.binding) return;
   const binding = courseVmBinding(vm);
   const asOf = snapshot.meter_as_of;
+  // (its provider's delete, not the end of the cleanup after it)
+  const deletedAt = vmDeletedAt(vm);
   const interval = (generation: number, historicalEnd?: string) => {
     const instance = snapshot.meter_instances.find(
       (i) => i.generation === generation,
@@ -461,8 +464,12 @@ async function meterLockedVm(
       instance?.stopped_at,
       instance?.deleted_at,
       historicalEnd,
+      // (a stop not yet on the instance record)
+      ...(owedStop(vm)?.instance_generation === generation
+        ? [owedStop(vm)!.at]
+        : []),
       ...(generation === vm.instance_generation
-        ? [vm.stopped_at, vm.deleted_at]
+        ? [vm.stopped_at, deletedAt]
         : []),
     ]
       .filter((value) => value != null)
@@ -517,9 +524,9 @@ async function meterLockedVm(
     meter_as_of: asOf.toISOString(),
     running_until: timing.end.toISOString(),
     stopped_until: timing.closedAt
-      ? (vm.deleted_at ?? asOf).toISOString()
+      ? (deletedAt ?? asOf).toISOString()
       : undefined,
-    deleted: vm.deleted_at != null,
+    deleted: deletedAt != null,
     public_egress_bytes: egress?.bytes,
     egress_complete_through: egress?.complete_through,
     egress_finalized: egress?.finalized,
@@ -533,7 +540,7 @@ async function meterLockedVm(
       vm.id,
       binding.funding_epoch,
       result.charged_usd,
-      vm.deleted_at
+      deletedAt
         ? "closed"
         : timing.closedAt
           ? "course-stopped"

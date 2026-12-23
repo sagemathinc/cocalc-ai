@@ -920,14 +920,14 @@ Write-Output "rdp-ready"`;
   await runProviderComputeWindowsPowerShell(vm, script);
 }
 
-/** For the option see stopInstance. */
+/** For the option and the result see stopInstance. */
 export async function stopProviderComputeVm(
   vm: ComputeVmRow,
   opts?: { beforeDelete?: boolean },
-): Promise<void> {
+): Promise<boolean> {
   const { creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
-  await stopInstance(adapter, runtimeFor(vm), creds, opts);
+  return await stopInstance(adapter, runtimeFor(vm), creds, opts);
 }
 
 /** Providers whose intentional stop does not keep the instance delete it

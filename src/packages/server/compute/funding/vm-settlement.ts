@@ -230,11 +230,12 @@ export async function settleComputeVmFundingLocal(
     const {
       rows: [{ now }],
     } = await client.query<{ now: Date }>("SELECT clock_timestamp() AS now");
-    const runEnd = new Date(fundingDate(opts.running_until));
-    const storageEnd =
+    let runEnd = new Date(fundingDate(opts.running_until));
+    const reportedEnd =
       opts.stopped_until == null
         ? undefined
         : new Date(fundingDate(opts.stopped_until));
+    let storageEnd = reportedEnd;
     if (
       runEnd > now ||
       (storageEnd && (storageEnd < runEnd || storageEnd > now))
@@ -327,6 +328,29 @@ export async function settleComputeVmFundingLocal(
       fundingConflict(
         "Egress watermark cannot rewind or extend into the future.",
       );
+    // A deletion can be recorded after a metering that was already past it. The
+    // charge then ends there: ignored as older, it would leave the hold open for good.
+    if (
+      previous?.running_started_at &&
+      opts.deleted === true &&
+      !transferredAt &&
+      storageEnd
+    ) {
+      const metered = new Date(
+        previous.stopped_until ?? previous.running_until,
+      );
+      if (storageEnd < metered) storageEnd = metered;
+    }
+    // A stop can be found later, with the provider's own time: just before the
+    // last answer that the VM runs, up to which it was metered. The run then
+    // ends there. (Ignored as older, it would leave the hold open for good.)
+    if (
+      previous?.running_started_at &&
+      storageEnd &&
+      runEnd < new Date(previous.running_until) &&
+      storageEnd >= new Date(previous.running_until)
+    )
+      runEnd = new Date(previous.running_until);
     // A confirmed cutover is authoritative even if an older worker observed
     // the prior epoch beyond it. The charge calculation below still refuses
     // any reversal of an already-posted charge; that needs reconciliation.
@@ -523,7 +547,8 @@ export async function settleComputeVmFundingLocal(
         (opts.egress_finalized === true &&
           completeThrough != null &&
           new Date(completeThrough) >=
-            (transferredAt ? runEnd : (storageEnd ?? runEnd))));
+            // (the egress ends with the VM, not where its charge does)
+            (transferredAt ? runEnd : (reportedEnd ?? runEnd))));
     const release = finalized
       ? toDecimal(row.authorized_usd)
           .minus(allocatedCharged)

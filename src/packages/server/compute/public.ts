@@ -16,6 +16,11 @@ export function publicComputeVmMetadata(
     delivered_alerts: _deliveredAlerts,
     provider_create: _providerCreate,
     conflicting_instances: _conflictingInstances,
+    pending_stop_settlement: _pendingStopSettlement,
+    unconfirmed_stop: _unconfirmedStop,
+    unconfirmed_delete: _unconfirmedDelete,
+    delete_requested: _deleteRequested,
+    provider_deleted_at: _providerDeletedAt,
     billing,
     runtime,
     ...publicMetadata

@@ -5,8 +5,9 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
-import { COMPUTE_VM_V2_SQL } from "./contract";
+import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
   ComputeVmInstanceTimingRow,
@@ -371,7 +372,12 @@ export async function listProjectComputeVms(opts: {
 }) {
   const deletedClause = opts.include_deleted ? "" : "AND deleted_at IS NULL";
   const { rows } = await pool().query<ComputeVmRow>(
-    `SELECT vm.* FROM compute_vms vm
+    `SELECT vm.*, (
+         SELECT access.state FROM compute_vm_project_access access
+          WHERE access.vm_id=vm.id AND access.project_id=$1
+            AND access.revoked_at IS NULL
+       ) AS project_access_state
+     FROM compute_vms vm
      WHERE (
          EXISTS (
            SELECT 1 FROM compute_vm_project_access access
@@ -447,6 +453,8 @@ export async function updateComputeVmEgressMetadata(
   return rows[0];
 }
 
+// (in the order in which the provider was asked, by checked_at: a late answer
+// never replaces a newer one)
 export async function updateComputeVmProviderObservation(
   id: string,
   observation: Record<string, unknown>,
@@ -454,12 +462,16 @@ export async function updateComputeVmProviderObservation(
   const lease = computeWorkLeaseSql(3);
   const { rows } = await pool().query<ComputeVmRow>(
     `${lease.cte} UPDATE compute_vms
-        SET metadata=jsonb_set(
-              COALESCE(metadata, '{}'::jsonb),
-              '{provider_observation}',
-              COALESCE(metadata->'provider_observation', '{}'::jsonb) || $2::jsonb,
-              true
-            ),
+        SET metadata=CASE
+              WHEN ($2::jsonb->>'checked_at') COLLATE "C" <
+                   (metadata#>>'{provider_observation,checked_at}') COLLATE "C"
+              THEN metadata
+              ELSE jsonb_set(
+                COALESCE(metadata, '{}'::jsonb),
+                '{provider_observation}',
+                COALESCE(metadata->'provider_observation', '{}'::jsonb) || $2::jsonb,
+                true
+              ) END,
             updated_at=NOW()
       WHERE id=$1${lease.clause}
       RETURNING *`,
@@ -750,7 +762,8 @@ export async function updateComputeInstance(
     running?: boolean;
     ready?: boolean;
     preempted?: boolean;
-    stopped?: boolean;
+    /** when, if it isn't now */
+    stopped?: boolean | Date;
     deleted?: boolean;
     terminal_reason?: string;
   },
@@ -772,7 +785,10 @@ export async function updateComputeInstance(
   if (updates.preempted) {
     sets.push("preempted_at=COALESCE(preempted_at,NOW())");
   }
-  if (updates.stopped) sets.push("stopped_at=COALESCE(stopped_at,NOW())");
+  if (updates.stopped) {
+    values.push(updates.stopped instanceof Date ? updates.stopped : new Date());
+    sets.push(`stopped_at=COALESCE(stopped_at,$${values.length})`);
+  }
   if (updates.deleted) sets.push("deleted_at=COALESCE(deleted_at,NOW())");
   if (updates.terminal_reason !== undefined) {
     addValue("terminal_reason", updates.terminal_reason);
@@ -967,13 +983,17 @@ export async function enqueueExpiredComputeVms(limit = 100) {
     `UPDATE compute_vms
      SET desired_state='deleted', state='deleting', updated_at=NOW(),
          error='lease expired'
-     WHERE id IN (
+     -- (an array, not IN: that can run the subquery again, past its limit)
+     WHERE id = ANY(ARRAY(
        SELECT id FROM compute_vms
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
          AND expires_at <= NOW()
          AND ${COMPUTE_VM_V2_SQL}
-       ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
-     )
+       -- (first those that expired just now, then the tried ones in turn: their
+       -- delete can fail for long)
+       ORDER BY desired_state='deleted', updated_at LIMIT $1
+       FOR UPDATE SKIP LOCKED
+     ))
      RETURNING id`,
     [limit],
   );
@@ -992,12 +1012,14 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
     `UPDATE compute_vms
      SET desired_state='stopped', updated_at=NOW(),
          error='site-wide emergency stop requested'
-     WHERE id IN (
+     -- (an array: as a subquery it can be run again for each row, and then take
+     --  more than the limit)
+     WHERE id = ANY(ARRAY(
        SELECT id FROM compute_vms
        WHERE deleted_at IS NULL AND desired_state='running'
          AND ${COMPUTE_VM_V2_SQL}
        ORDER BY updated_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
-     )
+     ))
      RETURNING id`,
     [limit],
   );
@@ -1043,6 +1065,30 @@ export async function listComputeVmsWithQueuedAlerts(
   return rows;
 }
 
+/** The next deleted VM (by id) whose billing is still to be closed. Without
+ * one whose work is unfinished (its delete closes it, or repeats), and
+ * course-funded ones (settled on their own). One without a billing state can
+ * have an open purchase (made just before that write). The partial index
+ * compute_vms_deleted_unclosed_billing keeps this proportional to these VMs. */
+export async function nextDeletedComputeVmWithUnclosedBilling(
+  after = "00000000-0000-0000-0000-000000000000",
+): Promise<ComputeVmRow | undefined> {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms AS vm
+      WHERE deleted_at IS NOT NULL AND billing_state IS DISTINCT FROM 'closed'
+        AND id > $1
+        AND ${COMPUTE_VM_V2_SQL}
+        AND metadata#>>'{billing,course_funding}' IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM compute_resource_work AS work
+           WHERE work.resource_id=vm.id AND work.state IN ('queued','in_progress')
+        )
+      ORDER BY id LIMIT 1`,
+    [after],
+  );
+  return rows[0];
+}
+
 /** VMs with a stop after provision failures still unfinished (marked):
  * meant to stay stopped, not deleted. */
 export async function listComputeVmsWithUnfinishedGiveUp() {
@@ -1053,6 +1099,51 @@ export async function listComputeVmsWithUnfinishedGiveUp() {
         AND ${COMPUTE_VM_V2_SQL}
         AND COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
       ORDER BY updated_at`,
+  );
+  return rows;
+}
+
+/** VMs asked to stop that may not have, or that are noted as such, also by
+ * their delete. */
+export async function listComputeVmsWithUnconfirmedStop() {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms
+      WHERE deleted_at IS NULL
+        AND ${COMPUTE_VM_V2_SQL}
+        AND (
+          (desired_state='stopped' AND state <> 'stopped')
+          OR (desired_state<>'running' AND metadata ? '${UNCONFIRMED_STOP}')
+        )`,
+  );
+  return rows;
+}
+
+// A failed write to a project (compute_vm_project_access access) has waited
+// out its backoff: projectAccessSyncBackoffMs in the worker.
+const PROJECT_SSH_CONFIG_DUE_SQL = `(
+  COALESCE((access.metadata->>'sync_failures')::int, 0) = 0
+  OR access.updated_at + LEAST(
+       1800, 60 * 2 ^ LEAST((access.metadata->>'sync_failures')::int - 1, 16)
+     ) * INTERVAL '1 second' <= NOW()
+)`;
+
+/** VMs of this bay deleted in the last week whose entry in some project's SSH
+ * config is not known to be removed, and is due to be tried (again). A grant
+ * without an ssh_config is one that no sync since that was added has reached:
+ * its project may well have an entry. */
+export async function listDeletedVmsWithProjectSshConfig(limit = 20) {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT vm.* FROM compute_vms vm
+      WHERE vm.deleted_at > NOW() - INTERVAL '7 days' AND vm.owning_bay_id=$2
+        AND ${COMPUTE_VM_V2_SQL}
+        AND EXISTS (
+          SELECT 1 FROM compute_vm_project_access access
+           WHERE access.vm_id=vm.id AND access.state <> 'revoked'
+             AND COALESCE(access.metadata->>'ssh_config', '') <> 'none'
+             AND ${PROJECT_SSH_CONFIG_DUE_SQL}
+        )
+      ORDER BY vm.deleted_at LIMIT $1`,
+    [limit, getConfiguredBayId()],
   );
   return rows;
 }
@@ -1070,8 +1161,25 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
-         -- and one with a running charge still to settle
-         OR COALESCE(billing_state, '') IN ('running', 'site-funded-running')
+         -- and one with a running charge, or a stop, still to settle, or
+         -- with nothing billed (a funding switch that was interrupted)
+         OR COALESCE(billing_state, '') IN
+              ('running', 'site-funded-running', 'transitioning', 'closed')
+         OR metadata ? 'pending_stop_settlement'
+         -- and one whose stop is not confirmed, until a look confirms it
+         OR metadata ? '${UNCONFIRMED_STOP}'
+         -- and, for a day, until each project's SSH config is confirmed to
+         -- say that the VM is stopped (projectSshConfigOutdated)
+         OR (
+           COALESCE(stopped_at, NOW()) > NOW() - INTERVAL '24 hours'
+           AND EXISTS (
+             SELECT 1 FROM compute_vm_project_access access
+              WHERE access.vm_id=compute_vms.id AND access.revoked_at IS NULL
+                AND NULLIF(BTRIM(access.ssh_public_key), '') IS NOT NULL
+                AND COALESCE(access.metadata->>'ssh_config', '') <> 'stopped'
+                AND ${PROJECT_SSH_CONFIG_DUE_SQL}
+           )
+         )
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [
