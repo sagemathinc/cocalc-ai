@@ -319,10 +319,16 @@ SELECT kind, id, state, desired_state, source, other_source,
    resources whose funding ended meanwhile. Keep everything stopped, let a developer
    decide on each row and correct only that one, and run the query again. A row may
    stay only if the developer has decided that it is right.
-5. Install the new version. Before any hub starts, check again that none ran since
-   the query, and that `/opt/cocalc/bay/current` is the new version. If old code did
-   run, start over at step 1. Start the watchdog only when all hubs run the new
-   version.
+5. Right before the release script (`upgrade-bay-release.sh`), check that no hub ran
+   since the query. If one did, start over at step 1. The script installs the new
+   version, points `/opt/cocalc/bay/current` at it, and only then starts the hubs and
+   the watchdog, so nothing has to be started by hand. When it is done, check that
+   every hub in the list of step 1, also one above the configured number, runs the
+   new version or is stopped.
+
+   If the upgrade is given up before the new version is installed, start the old one
+   as usual. Its deadlines apply again, and the next try starts at step 1.
+
 6. Record who ran the query, when, and that there were 0 rows, or the decision on
    each row that stayed.
 
@@ -352,6 +358,9 @@ personal funding, or delete it. A user's deletion, an explicit VM deletion
 deadline and personal funding deadlines still delete.
 
 ## Safe Disablement And Rollback
+
+**Never roll back to a version whose funding deadlines delete** while a course's VM or
+volume exists: it would delete the ones that are kept. See "Upgrading" above.
 
 Disable new sponsorship before a rollback. Do not roll back to an old worker
 which interprets VM ownership as financial responsibility. Keep all financial
