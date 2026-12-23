@@ -25,6 +25,28 @@ function tokenFile(connector: CliConnector): string {
   return `${connector}-token`;
 }
 
+// Present (and empty) while a turn that started with this connector has no
+// token for it: a renewal failed, or the connector was turned off.
+function lostFile(connector: CliConnector): string {
+  return `${connector}-lost`;
+}
+
+// Said instead of inactiveNote then: the connector is on for this turn, so
+// "not active here" would send the agent looking in the wrong place.
+function lostNote(command: string, connector: CliConnector): string {
+  const label = CLI_CONNECTOR_INFO[connector].label;
+  return `${command}: note: the CoCalc ${label} connector was signed in at the start of this turn, but the sign-in was lost during the turn. CoCalc keeps trying to restore it: wait a minute and try again. If it stays lost, the user may have turned ${label} off for this agent, or must sign in to ${label} again in CoCalc.`;
+}
+
+// Shell: why there is no token.
+function noTokenNote(command: string, connector: CliConnector): string {
+  return `if [ -e "$self_dir/../${lostFile(connector)}" ]; then
+    echo "${lostNote(command, connector)}" >&2
+  else
+    echo "${inactiveNote(command, connector)}" >&2
+  fi`;
+}
+
 // Said when a command fails without a token: agents otherwise take a plain
 // auth failure (in a sensor script, say) for something else entirely.
 function inactiveNote(command: string, connector: CliConnector): string {
@@ -100,7 +122,7 @@ if [ -r "$token_file" ]; then
 fi
 ${RUN_REAL_AS_CHILD}
 if [ "$status" -ne 0 ]; then
-  echo "${inactiveNote(command, connector)}" >&2
+  ${noTokenNote(command, connector)}
 fi
 exit "$status"
 `;
@@ -202,7 +224,7 @@ if [ "$status" -ne 0 ]; then
   done
   case "$sub" in
     push|pull|fetch|clone|ls-remote)
-      echo "${inactiveNote("git", "github")}" >&2 ;;
+      ${noTokenNote("git", "github")} ;;
   esac
 fi
 exit "$status"
@@ -289,12 +311,14 @@ function validToken(token: string): boolean {
 
 // Makes the token files match exactly the given tokens. Fails closed: if
 // any write fails, every token file is removed and the error is rethrown.
+// The `expected` connectors without a token are marked as lost.
 export async function syncCliConnectorTokens(
   leaseDir: BeneathDir,
   tokens: CliConnectorTurnToken[],
+  expected: readonly CliConnector[] = [],
 ): Promise<void> {
   try {
-    await writeCliConnectorTokens(leaseDir, tokens);
+    await writeCliConnectorTokens(leaseDir, tokens, expected);
   } catch (err) {
     await clearCliConnectorTokens(leaseDir);
     throw err;
@@ -307,12 +331,14 @@ export async function clearCliConnectorTokens(
   const dir = leaseDir.child(CLI_CONNECTOR_DIR);
   for (const connector of CLI_CONNECTORS) {
     dir.unlink(tokenFile(connector));
+    dir.unlink(lostFile(connector));
   }
 }
 
 async function writeCliConnectorTokens(
   leaseDir: BeneathDir,
   tokens: CliConnectorTurnToken[],
+  expected: readonly CliConnector[],
 ): Promise<void> {
   const dir = leaseDir.child(CLI_CONNECTOR_DIR);
   const byConnector = new Map<CliConnector, string>();
@@ -325,9 +351,15 @@ async function writeCliConnectorTokens(
     const token = byConnector.get(connector);
     if (token == null) {
       dir.unlink(tokenFile(connector));
+      if (expected.includes(connector)) {
+        dir.writeFile(lostFile(connector), "", 0o600);
+      } else {
+        dir.unlink(lostFile(connector));
+      }
       continue;
     }
     dir.writeFile(tokenFile(connector), `${token}\n`, 0o600);
+    dir.unlink(lostFile(connector));
   }
 }
 

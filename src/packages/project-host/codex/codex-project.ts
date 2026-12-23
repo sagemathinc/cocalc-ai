@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import {
   cliConnectorTurnContext,
+  type CliConnector,
   type CliConnectorTurnToken,
 } from "@cocalc/util/ai/cli-connectors";
 import {
@@ -649,6 +650,10 @@ async function rotateProjectCliBearerWithRetry(
   }
 }
 
+// After failed renewals of the gh/git/cf tokens, how soon to ask again. Later
+// failures wait for the regular renewal, once a minute.
+const CLI_CONNECTOR_RETRY_MS = [5_000, 10_000, 20_000];
+
 export type ProjectCliTokenLease = {
   identityContainerPath?: string;
   connectorContainerPath?: string;
@@ -801,19 +806,31 @@ export async function createProjectCliTokenLease({
   // grants and the live turn on every renewal; a token it no longer returns
   // is removed at once.
   let cliTimer: NodeJS.Timeout | undefined;
+  let cliRetryTimer: NodeJS.Timeout | undefined;
+  const stopCliRenewal = () => {
+    if (cliTimer) clearInterval(cliTimer);
+    if (cliRetryTimer) clearTimeout(cliRetryTimer);
+    cliTimer = cliRetryTimer = undefined;
+  };
   let cliTokens: CliConnectorTurnToken[] = [];
   // This turn should have CLI tokens but the host could not get them.
   let cliUnavailable = false;
   const setCliTokens = (
     tokens: CliConnectorTurnToken[],
     stillCurrent = () => true,
+    // The connectors this turn started with: one that has no token now was
+    // lost during the turn, and its wrappers say so.
+    expected: readonly CliConnector[] = [],
   ) =>
     queueConnectorOperation(async () => {
-      if (closed || !stillCurrent()) tokens = [];
+      if (closed || !stillCurrent()) {
+        tokens = [];
+        expected = [];
+      }
       // Fail closed: the prompt names only connectors whose files were all
       // written; any failure leaves no token files at all.
       cliTokens = [];
-      await syncCliConnectorTokens(leaseDir, tokens);
+      await syncCliConnectorTokens(leaseDir, tokens, expected);
       cliTokens = tokens;
     });
   const beginCliTurn = async (
@@ -823,24 +840,27 @@ export async function createProjectCliTokenLease({
     const tokens = await hubApi.agent.beginCliConnectorTurn(request);
     await setCliTokens(tokens ?? [], stillCurrent);
     if (!tokens?.length || closed || !stillCurrent()) return;
+    const expected = tokens.map(({ connector }) => connector);
     let renewalPending = false;
-    cliTimer = setInterval(() => {
+    let failures = 0;
+    const renew = () => {
       if (closed || renewalPending || !stillCurrent()) return;
-      void sweepStaleTokens();
       // The agent's identity run can be replaced during a long turn (after a
       // gap that let it expire), and the hub only accepts a live run. Renew
       // under the current run, but only for the same agent.
       const identity = identityLease?.currentRun;
       if (!identity || identity.agent_id !== request.agent_id) {
-        if (cliTimer) clearInterval(cliTimer);
-        cliTimer = undefined;
-        void setCliTokens([], stillCurrent).catch(() => undefined);
+        stopCliRenewal();
+        void setCliTokens([], stillCurrent, expected).catch(() => undefined);
         return;
       }
       renewalPending = true;
       void hubApi.agent
         .beginCliConnectorTurn({ ...request, run_id: identity.run_id })
-        .then((next) => setCliTokens(next ?? [], stillCurrent))
+        .then(async (next) => {
+          await setCliTokens(next ?? [], stillCurrent, expected);
+          failures = 0;
+        })
         .catch(async (error) => {
           // Any failure removes the tokens: the hub could not confirm the
           // grant is still on. The next successful renewal restores them.
@@ -848,7 +868,15 @@ export async function createProjectCliTokenLease({
             projectId,
             err: `${error}`,
           });
-          await setCliTokens([], stillCurrent);
+          // Ask again soon: most failures are brief (a busy hub or host), and
+          // gh and git are signed out until a renewal succeeds.
+          const delay = CLI_CONNECTOR_RETRY_MS[failures++];
+          if (delay && !closed && stillCurrent()) {
+            if (cliRetryTimer) clearTimeout(cliRetryTimer);
+            cliRetryTimer = setTimeout(renew, delay);
+            cliRetryTimer.unref();
+          }
+          await setCliTokens([], stillCurrent, expected);
           // An expired run is replaced on the identity's next refresh; do it
           // now, so the next renewal can use the new run.
           void prepareIdentity().catch(() => undefined);
@@ -862,18 +890,25 @@ export async function createProjectCliTokenLease({
         .finally(() => {
           renewalPending = false;
         });
+    };
+    cliTimer = setInterval(() => {
+      if (!closed && stillCurrent()) void sweepStaleTokens();
+      renew();
     }, 60_000);
     cliTimer.unref();
   };
   const endConnectorTurn = async (): Promise<void> => {
     ++connectorGeneration;
+    stopCliRenewal();
+    await Promise.all([setCliTokens([]), endManagedConnectorTurn()]);
+  };
+  // Ends only the managed CoCalc connector. The agent's turn, and its gh, git
+  // and cf tokens, which the hub grants and renews separately, go on.
+  const endManagedConnectorTurn = async (): Promise<void> => {
     if (connectorTimer) clearInterval(connectorTimer);
     connectorTimer = undefined;
-    if (cliTimer) clearInterval(cliTimer);
-    cliTimer = undefined;
     const active = connectorTurn;
     connectorTurn = undefined;
-    await setCliTokens([]);
     await clearConnectorKey();
     if (!active) return;
     await hubApi.agent.endCocalcConnectorTurn({
@@ -1054,7 +1089,7 @@ export async function createProjectCliTokenLease({
             return;
           }
           if (connectorTurn === active) {
-            await endConnectorTurn().catch((err) => {
+            await endManagedConnectorTurn().catch((err) => {
               logger.warn("managed CoCalc connector revocation unconfirmed", {
                 projectId,
                 err: `${err}`,

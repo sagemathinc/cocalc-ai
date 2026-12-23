@@ -1205,6 +1205,180 @@ describe("initCodexProjectRunner", () => {
     }
   });
 
+  const githubToken = {
+    connector: "github",
+    token: "gho_cli_token",
+    expires_at: Date.now() + 900000,
+    description: "@octo",
+  };
+  const cliFile = (t: { spawned: any; home: string }, name: string) =>
+    path
+      .join(t.spawned.runtimeEnv!.PATH.split(":")[0], "..", name)
+      .replace("/home/user", t.home);
+  const present = (file: string) =>
+    fs.stat(file).then(
+      () => true,
+      () => false,
+    );
+
+  it("keeps CLI tokens, and renewing them, when only the managed connector's renewal fails", async () => {
+    hubApi.agent.beginCliConnectorTurn.mockResolvedValue([githubToken]);
+    hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue({
+      turn_id: "turn-1",
+      key_id: "key-1",
+      secret: "secret-1.scoped-key",
+      expires_at: Date.now() + 300000,
+      config_id: "config-id",
+      config_revision: 1,
+    });
+    hubApi.agent.endCocalcConnectorTurn.mockResolvedValue(undefined);
+    hubApi.agent.renewCocalcConnectorTurn.mockRejectedValue(
+      new Error("timeout"),
+    );
+    const t = await spawnWithRotatableIdentity("codex-project-cli-managed-");
+    try {
+      await t.spawned.beginConnectorTurn!(t.chat);
+      const tokenFile = cliFile(t, "github-token");
+      const keyFile =
+        t.spawned.runtimeEnv!.COCALC_CONNECTOR_API_KEY_FILE.replace(
+          "/home/user",
+          t.home,
+        );
+      expect(await present(tokenFile)).toBe(true);
+      expect(await present(keyFile)).toBe(true);
+      const [renewCli, renewManaged] = t.connectorTimers();
+      const ended = hubApi.agent.endCocalcConnectorTurn.mock.calls.length;
+      renewManaged();
+      await waitFor(
+        () => hubApi.agent.endCocalcConnectorTurn.mock.calls.length > ended,
+      );
+      // The managed key is gone; gh and git stay signed in.
+      expect(await present(keyFile)).toBe(false);
+      expect(await present(tokenFile)).toBe(true);
+      const calls = hubApi.agent.beginCliConnectorTurn.mock.calls.length;
+      renewCli();
+      await waitFor(
+        () => hubApi.agent.beginCliConnectorTurn.mock.calls.length > calls,
+      );
+      expect(await present(tokenFile)).toBe(true);
+      await t.spawned.endConnectorTurn!();
+      expect(await present(tokenFile)).toBe(false);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("asks again soon after a failed CLI token renewal, and marks the token as lost meanwhile", async () => {
+    hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue(undefined);
+    hubApi.agent.beginCliConnectorTurn.mockResolvedValue([githubToken]);
+    const t = await spawnWithRotatableIdentity("codex-project-cli-retry-");
+    const timeoutSpy = jest.spyOn(global, "setTimeout");
+    const retry = (ms: number) =>
+      timeoutSpy.mock.calls.filter(([, delay]) => delay === ms).at(-1)?.[0] as
+        | (() => void)
+        | undefined;
+    try {
+      await t.spawned.beginConnectorTurn!(t.chat);
+      const tokenFile = cliFile(t, "github-token");
+      const lostFile = cliFile(t, "github-lost");
+      const [renew] = t.connectorTimers();
+      hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+        new Error("timeout"),
+      );
+      renew();
+      await waitFor(() => present(lostFile));
+      expect(await present(tokenFile)).toBe(false);
+      expect(retry(5_000)).toBeDefined();
+      retry(5_000)!();
+      await waitFor(() => present(tokenFile));
+      expect(await present(lostFile)).toBe(false);
+      // A retry left over from an ended turn asks for nothing.
+      hubApi.agent.beginCliConnectorTurn.mockRejectedValueOnce(
+        new Error("timeout"),
+      );
+      renew();
+      await waitFor(() => present(lostFile));
+      await t.spawned.endConnectorTurn!();
+      expect(await present(lostFile)).toBe(false);
+      const calls = hubApi.agent.beginCliConnectorTurn.mock.calls.length;
+      retry(5_000)!();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(hubApi.agent.beginCliConnectorTurn.mock.calls.length).toBe(calls);
+      expect(await present(tokenFile)).toBe(false);
+    } finally {
+      timeoutSpy.mockRestore();
+      await t.cleanup();
+    }
+  });
+
+  it.each(["turn-ended", "runtime-closed", "revoked", "turn-refused"])(
+    "never leaves a CLI token behind after a managed renewal failure (%s)",
+    async (how) => {
+      hubApi.agent.beginCliConnectorTurn.mockResolvedValue([githubToken]);
+      hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue({
+        turn_id: "turn-1",
+        key_id: "key-1",
+        secret: "secret-1.scoped-key",
+        expires_at: Date.now() + 300000,
+        config_id: "config-id",
+        config_revision: 1,
+      });
+      hubApi.agent.endCocalcConnectorTurn.mockResolvedValue(undefined);
+      hubApi.agent.renewCocalcConnectorTurn.mockRejectedValue(
+        new Error("timeout"),
+      );
+      const t = await spawnWithRotatableIdentity(`codex-project-cli-${how}-`);
+      try {
+        await t.spawned.beginConnectorTurn!(t.chat);
+        const tokenFile = cliFile(t, "github-token");
+        const [renewCli, renewManaged] = t.connectorTimers();
+        const ended = hubApi.agent.endCocalcConnectorTurn.mock.calls.length;
+        renewManaged();
+        await waitFor(
+          () => hubApi.agent.endCocalcConnectorTurn.mock.calls.length > ended,
+        );
+        expect(await present(tokenFile)).toBe(true);
+        if (how === "revoked" || how === "turn-refused") {
+          // The hub's next answer: the grant was turned off, or the turn or
+          // identity run is no longer live.
+          if (how === "revoked")
+            hubApi.agent.beginCliConnectorTurn.mockResolvedValue([]);
+          else
+            hubApi.agent.beginCliConnectorTurn.mockRejectedValue(
+              new Error("turn is no longer live"),
+            );
+          renewCli();
+          await waitFor(async () => !(await present(tokenFile)));
+          return;
+        }
+        // A renewal is on its way when the turn ends: its late answer must
+        // not bring the token back.
+        let answer!: (tokens: any[]) => void;
+        hubApi.agent.beginCliConnectorTurn.mockImplementationOnce(
+          () => new Promise((resolve) => (answer = resolve)),
+        );
+        renewCli();
+        if (how === "turn-ended") {
+          await t.spawned.endConnectorTurn!();
+        } else {
+          for (const listener of t.spawned.proc.listeners("exit"))
+            await listener(0);
+        }
+        await waitFor(async () => !(await present(tokenFile)));
+        answer([githubToken]);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(await present(tokenFile)).toBe(false);
+        const calls = hubApi.agent.beginCliConnectorTurn.mock.calls.length;
+        renewCli();
+        expect(hubApi.agent.beginCliConnectorTurn.mock.calls.length).toBe(
+          calls,
+        );
+      } finally {
+        await t.cleanup();
+      }
+    },
+  );
+
   it("recovers CLI tokens when a renewal finds the run already expired", async () => {
     hubApi.agent.beginCocalcConnectorTurn.mockResolvedValue(undefined);
     const github = {

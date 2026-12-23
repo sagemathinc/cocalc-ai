@@ -167,6 +167,34 @@ describe("saying what is going on", () => {
     expect(withToken.stderr).toBe("");
   });
 
+  it("a failure after the token was lost during the turn says that", async () => {
+    const leaseDir = new BeneathDir(dir);
+    const missing = join(dir, "no-such-repo");
+    // The turn began with GitHub, and a renewal could not get its token.
+    await syncCliConnectorTokens(leaseDir, tokens, ["github", "cloudflare"]);
+    await syncCliConnectorTokens(
+      leaseDir,
+      [tokens[1]],
+      ["github", "cloudflare"],
+    );
+    for (const failed of [
+      sh("gh", ["fail"]),
+      sh("git", ["-c", "core.askPass=true", "ls-remote", missing]),
+    ]) {
+      expect(failed.status).not.toBe(0);
+      expect(failed.stderr).toContain("the sign-in was lost during the turn");
+      expect(failed.stderr).not.toContain("not active here");
+    }
+    // Restored: nothing to explain.
+    await syncCliConnectorTokens(leaseDir, tokens, ["github", "cloudflare"]);
+    expect(sh("gh", ["fail"]).stderr).toBe("");
+    // The turn ended: no trace of it is left.
+    await syncCliConnectorTokens(leaseDir, [tokens[1]], ["github"]);
+    await syncCliConnectorTokens(leaseDir, []);
+    expect(await fs.readdir(join(dir, "cli"))).toEqual(["bin"]);
+    expect(sh("gh", ["fail"]).stderr).toContain("not active here");
+  });
+
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
