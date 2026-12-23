@@ -1353,7 +1353,7 @@ export async function reconcileComputeProviderInventory() {
           !!row.eligible_delete_at &&
           row.eligible_delete_at <= new Date();
         if (!row.stopped_at) {
-          const deleted = await stopOrphanProviderComputeInstance(
+          const stopped = await stopOrphanProviderComputeInstance(
             {
               provider: instance.provider,
               resource_id: instance.instance_id,
@@ -1361,15 +1361,17 @@ export async function reconcileComputeProviderInventory() {
               region: instance.region,
               zone: instance.zone,
             },
-            { deleteInError: deletable },
+            { beforeDelete: deletable },
           );
-          await updateComputeOrphan(
-            row.id,
-            deleted
-              ? { state: "deleted", resolved_at: new Date(), last_error: null }
-              : { state: "stopped", stopped_at: new Date(), last_error: null },
-          );
-          return;
+          if (stopped) {
+            await updateComputeOrphan(row.id, {
+              state: "stopped",
+              stopped_at: new Date(),
+              last_error: null,
+            });
+            return;
+          }
+          // (in error, and it may be deleted: below)
         }
         if (deletable) {
           await deleteOrphanProviderComputeInstance({
@@ -4579,7 +4581,7 @@ async function remove(vm: ComputeVmRow) {
     desired_state: "deleted",
   });
   if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
-    await stopProviderComputeVm(vm, { deleteInError: true });
+    await stopProviderComputeVm(vm, { beforeDelete: true });
     await renewCurrentComputeWorkLease();
   }
   vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);

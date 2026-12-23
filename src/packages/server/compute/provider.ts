@@ -95,47 +95,54 @@ async function readInstance(
 }
 
 /** Stop the instance. If that fails, the instance is read once: only one that is
- * missing or has stopped needs no stop, whatever the error says.
+ * missing or has stopped needs no stop, whatever the error says. Returns true then.
  *
- * `deleteInError`, only if the instance is to be deleted next: one that the provider
- * itself reports in error, and that it isn't working on, may never stop, so it is
- * deleted, keeping its disks. Returns true if it was deleted, never if it isn't sure:
- * "in error" doesn't mean that it has stopped. */
+ * `beforeDelete`, only if the instance is to be deleted next: returns false for one
+ * that the provider itself reports in error, and that it isn't working on. It may
+ * never stop, so it can be deleted all the same, but that doesn't mean that it has
+ * stopped. */
 async function stopInstance(
   adapter: ManagedComputeProviderAdapter,
   runtime: HostRuntime,
   creds: any,
-  { deleteInError }: { deleteInError?: boolean } = {},
+  { beforeDelete }: { beforeDelete?: boolean } = {},
 ): Promise<boolean> {
   try {
     await adapter.cloud.stopHost(runtime, creds);
-    return false;
+    return true;
   } catch (err) {
     const read = await readInstance(adapter, runtime, creds).catch(
       () => undefined,
     );
-    if (read?.status === "missing" || read?.status === "stopped") return false;
+    if (read?.status === "missing" || read?.status === "stopped") return true;
     if (
-      !deleteInError ||
-      !adapter.deleteInstanceOnly ||
+      !beforeDelete ||
       read?.status !== "error" ||
       read.instance.metadata?.reconciling
     ) {
       throw err;
     }
     logger.warn(
-      "deleting a managed compute instance in error whose shutdown isn't confirmed: what it hadn't written to its disks is lost",
+      "a managed compute instance in error can't be stopped before its deletion: what it hadn't written to its disks is lost",
       { provider: adapter.id, instance_id: runtime.instance_id, err },
     );
+    return false;
   }
-  await adapter.deleteInstanceOnly(runtime, creds);
+}
+
+/** After its deletion, whatever that answered, and before anything that relies on it:
+ * its disks, its address, the end of its charge. */
+async function assertInstanceGone(
+  adapter: ManagedComputeProviderAdapter,
+  runtime: HostRuntime,
+  creds: any,
+): Promise<void> {
   const { status } = await readInstance(adapter, runtime, creds);
   if (status !== "missing") {
     throw new Error(
       `instance '${runtime.instance_id}' still exists after its deletion (${status})`,
     );
   }
-  return true;
 }
 
 export function providerComputeSshHost(
@@ -693,10 +700,10 @@ function orphanRuntime(resource: OrphanProviderResource): HostRuntime {
   } as HostRuntime;
 }
 
-/** Returns true if the instance was deleted instead (see stopInstance). */
+/** For the option and the result see stopInstance. */
 export async function stopOrphanProviderComputeInstance(
   resource: OrphanProviderResource,
-  opts?: { deleteInError?: boolean },
+  opts?: { beforeDelete?: boolean },
 ): Promise<boolean> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
@@ -709,14 +716,14 @@ export async function deleteOrphanProviderComputeInstance(
 ): Promise<void> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
-  const provider = getComputeProviderAdapter(resource.provider).cloud;
+  const adapter = getComputeProviderAdapter(resource.provider);
+  const runtime = orphanRuntime(resource);
   try {
-    await provider.deleteHost(orphanRuntime(resource), creds, {
-      preserveDataDisk: true,
-    });
+    await adapter.cloud.deleteHost(runtime, creds, { preserveDataDisk: true });
   } catch (err) {
     if (!isProviderNotFound(err)) throw err;
   }
+  await assertInstanceGone(adapter, runtime, creds);
 }
 
 export async function deleteOrphanProviderComputeAddress(
@@ -913,10 +920,10 @@ Write-Output "rdp-ready"`;
   await runProviderComputeWindowsPowerShell(vm, script);
 }
 
-/** `deleteInError`: see stopInstance. */
+/** For the option see stopInstance. */
 export async function stopProviderComputeVm(
   vm: ComputeVmRow,
-  opts?: { deleteInError?: boolean },
+  opts?: { beforeDelete?: boolean },
 ): Promise<void> {
   const { creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
@@ -1023,7 +1030,10 @@ export function managedVmHomeMountSshArgs(opts: {
 export async function deleteProviderComputeVm(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
   const runtime = runtimeFor(vm);
-  await getComputeProviderAdapter(vm.provider).deleteVm(runtime, creds);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  await adapter.deleteVm(runtime, creds, () =>
+    assertInstanceGone(adapter, runtime, creds),
+  );
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {

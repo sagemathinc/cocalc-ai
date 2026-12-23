@@ -131,8 +131,8 @@ describe("deleting a VM keeps its home volume", () => {
         idempotency_key: "delete-1",
       } as any);
       expect(vmRow.state).toBe("deleted");
-      // (one that the provider reports in error is deleted without a stop)
-      expect(events.indexOf('stop VM {"deleteInError":true}')).toBe(
+      // (one that the provider reports in error is deleted all the same)
+      expect(events.indexOf('stop VM {"beforeDelete":true}')).toBe(
         events.findIndex((e) => /^stop VM|^delete VM/.test(e)),
       );
       expect(events).toContain("delete VM instance");
