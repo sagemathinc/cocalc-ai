@@ -20,6 +20,13 @@ export const SAVE_INTERVAL_MS = 15 * MINUTE;
 /** After a save that failed, and after RETRY_MAX_ATTEMPTS of them in a row. */
 export const SAVE_RETRY_MS = 5 * MINUTE;
 export const SAVE_SLOW_RETRY_MS = 60 * MINUTE;
+/** The save before a stop holds up the stop: tried again sooner. */
+export const FINAL_SAVE_RETRY_MS = 2 * MINUTE;
+
+/** Server time that a VM may use for its final save while nobody pays for it, on one
+ * UTC day. Whichever comes first. */
+export const UNPAID_MAX_MS = 60 * MINUTE;
+export const UNPAID_MAX_USD = 5;
 
 /** Who has to do something before a save is worth another try:
  * - owner: something about /home itself. Only the owner's own request tries again;
@@ -106,4 +113,87 @@ export function cloudHomeSaveHealth(v: CloudVolume): CloudHomeSaveHealth {
       failing && (!!v.save_waits_for || v.attempts >= RETRY_MAX_ATTEMPTS),
     waits_for: v.save_waits_for,
   };
+}
+
+// ---- the final save
+
+type UnpaidTime = Pick<
+  CloudVolume,
+  | "unpaid_day"
+  | "unpaid_ms"
+  | "unpaid_usd"
+  | "unpaid_instance"
+  | "unpaid_counted_at"
+>;
+
+/** What the VM has used unpaid on this day, up to now. Between two calls all time
+ * counts, whatever the hub did meanwhile: the server ran. Time that goes on over
+ * midnight stays with the day it began, so midnight gives a stop no more time. */
+export function countUnpaidTime(
+  v: UnpaidTime,
+  {
+    instance,
+    unpaid_ms,
+    usd_per_hour,
+    now,
+  }: {
+    instance: string;
+    /** null: someone pays now. Else how long nobody has, if this is the first call
+     * that says so. */
+    unpaid_ms: number | null;
+    usd_per_hour: number;
+    now: number;
+  },
+): UnpaidTime {
+  const since = v.unpaid_instance === instance ? v.unpaid_counted_at : null;
+  const day = since ? v.unpaid_day : new Date(now).toISOString().slice(0, 10);
+  const more = since ? Math.max(0, now - since.valueOf()) : (unpaid_ms ?? 0);
+  const usd = usd_per_hour > 0 ? (more / (60 * MINUTE)) * usd_per_hour : 0;
+  const sameDay = v.unpaid_day === day;
+  return {
+    unpaid_day: day,
+    unpaid_ms: (sameDay ? v.unpaid_ms : 0) + Math.round(more),
+    unpaid_usd: (sameDay ? v.unpaid_usd : 0) + usd,
+    unpaid_instance: instance,
+    unpaid_counted_at: unpaid_ms === null ? null : new Date(now),
+  };
+}
+
+/** How much longer (ms) the VM may run unpaid. If its price isn't known, only the
+ * time counts. */
+export function unpaidTimeLeft(v: UnpaidTime, usd_per_hour: number): number {
+  const time = UNPAID_MAX_MS - v.unpaid_ms;
+  const money = UNPAID_MAX_USD - v.unpaid_usd;
+  return Math.max(
+    0,
+    usd_per_hour > 0
+      ? Math.min(time, (money / usd_per_hour) * 60 * MINUTE)
+      : time,
+  );
+}
+
+/** What to do about a server that is to be deleted and whose /home isn't saved yet:
+ * try to save it, give up and stop, or wait (without a time: until a save has worked
+ * or the owner has agreed). It gives up only if nobody pays for it. */
+export function finalSaveStep(
+  v: SaveState & UnpaidTime & Pick<CloudVolume, "stop_attempt_at">,
+  {
+    unpaid,
+    usd_per_hour,
+    now,
+  }: { unpaid: boolean; usd_per_hour: number; now: number },
+): "try" | "stop" | { wait_until?: Date } {
+  const end = now + unpaidTimeLeft(v, usd_per_hour);
+  if (unpaid && end <= now) return "stop";
+  const tried = v.stop_attempt_at;
+  // (the first try is made also if the timer's saves wait for the owner)
+  if (v.save_waits_for === "operator" || (v.save_waits_for && tried)) {
+    return unpaid ? "stop" : {};
+  }
+  const soon = unpaid || v.attempts < RETRY_MAX_ATTEMPTS;
+  const at = tried
+    ? after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS)
+    : new Date(now);
+  if (at.valueOf() <= now) return "try";
+  return { wait_until: unpaid && at.valueOf() > end ? new Date(end) : at };
 }

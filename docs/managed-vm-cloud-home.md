@@ -313,6 +313,45 @@ since when saves fail, why (without anything secret), and when the last good sav
 after 5 failures in a row, or if someone has to act. It is read from the row, so a
 notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
 
+## The final save
+
+Before a server is deleted, `finalSaveCloudHome` (`final-save.ts`) makes one try to save
+`/home`. It ends the user's programs first, and lets nobody but the hub in, so that
+nothing changes while it is saved. **Only the answer `stop` allows the server to be
+deleted.** Nothing calls it yet.
+
+| What failed | Someone pays for the server                                                                                                   | Nobody pays for it                                                              |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| may pass    | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop |
+| doesn't     | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | Stop at once: more time wouldn't help                                           |
+
+In every case the last good save is kept.
+
+**The owner's agreement** (`agreeToLoseUnsaved`) stops a paid server although its save
+fails. The owner must be shown the time of the last good save, and it is stored what
+time that was (`discard_shown_save_at`). If it isn't the right one any more, nothing is
+stored, and the owner has to be asked again. An agreement holds for the stop that is
+under way and for nothing else. So whatever cancels a stop must call `cancelFinalSave`.
+
+**The limit without credit** is per VM and UTC day (`UNPAID_MAX_MS`, `UNPAID_MAX_USD`).
+It counts all time that the server runs for its final save while nobody pays: the first
+try, the waits and the time that a hub was down. A try is ended when the limit is
+reached. So on an expensive server a large save may not be finished: $5 are 15 minutes
+of a server that costs $20 an hour. Its owner then loses what changed since the last
+good save. A second stop on the same day goes on where the first one ended, so breaking
+saves again and again gains nothing. A stop that goes on over midnight stays with the
+day it began. If it can't be found out whether someone pays, the server isn't stopped.
+
+What the caller must do:
+
+- say how long the server is paid (`paidTimeLeft`) and what it costs its payer;
+- answer `stillWanted` under the lock that a start takes. After that, a start waits
+  until the server is deleted;
+- after `keep-running`, let the user in again. The timer's saves go on. After a failed
+  try, the next one begins with a save that throws nobody out, and only if that works
+  the user's programs are ended again;
+- tell the owner, and the admins, when changes were lost (`because: "no-credit"`).
+
 ## What the check before a push covers
 
 Right before a push the VM checks that `/home/user` is still the folder this

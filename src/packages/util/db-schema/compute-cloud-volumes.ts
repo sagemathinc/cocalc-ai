@@ -159,6 +159,38 @@ Table({
       type: "timestamp",
       desc: "When the final save was last attempted.",
     },
+    discard_agreed_at: {
+      type: "timestamp",
+      desc: "When the owner agreed that stop_instance is stopped although its final save failed. Void once the stop is cancelled.",
+    },
+    discard_agreed_by: { type: "uuid", desc: "The account that agreed." },
+    discard_shown_save_at: {
+      type: "timestamp",
+      desc: "The time of the last good save that the owner was shown when agreeing; null: that there is none.",
+    },
+    unpaid_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The UTC day (YYYY-MM-DD) that unpaid_ms and unpaid_usd count for. Time that goes on over midnight counts for the day it began.",
+    },
+    unpaid_ms: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How long the VM's servers ran on that day for a final save while nobody paid for them (limit: cloud-home/policy.ts).",
+    },
+    unpaid_usd: {
+      type: "number",
+      pg_type: "DOUBLE PRECISION",
+      desc: "The price of that time in USD.",
+    },
+    unpaid_instance: {
+      type: "string",
+      desc: "The VM instance whose unpaid time was counted last.",
+    },
+    unpaid_counted_at: {
+      type: "timestamp",
+      desc: "Its time is counted up to here, and goes on being counted. Null: somebody pays.",
+    },
     last_restore_at: { type: "timestamp" },
     push_started_at: {
       type: "timestamp",

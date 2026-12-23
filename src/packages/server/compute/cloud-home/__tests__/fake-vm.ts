@@ -190,6 +190,8 @@ export class FakeServer implements CloudHomeServer {
   readonly commands: string[] = [];
   readonly progress: object[] = [];
   readonly installs: number[] = [];
+  /** how often the user's processes were ended */
+  quiesced = 0;
   /** Called before each command: may throw, or answer instead. */
   intercept?: (
     command: string,
@@ -231,7 +233,13 @@ export class FakeServer implements CloudHomeServer {
       } = {},
     ): Promise<VmShellResult> => {
       this.commands.push(command);
-      const instead = await this.intercept?.(command);
+      let instead = await this.intercept?.(command);
+      // Never run here: it would end the processes of whoever runs the tests.
+      if (!instead && /sudo|authorized_keys|kill/.test(command)) {
+        if (!command.includes("quiesce:")) throw new Error("not in a test");
+        this.quiesced += 1;
+        instead = {};
+      }
       if (instead) {
         return {
           exit_code: 0,
@@ -350,3 +358,17 @@ export async function auditActions(volume_id: string): Promise<string[]> {
   );
   return rows.map(({ action }) => action);
 }
+
+/** Time goes by, for the rows and so for the hub. */
+export const elapse = (vm: { id: string }, ms: number) => {
+  const columns = [
+    "stop_attempt_at",
+    "push_started_at",
+    "last_push_error_at",
+    "last_push_at",
+    "last_restore_at",
+    "unpaid_counted_at",
+  ];
+  const set = columns.map((c) => `${c} = ${c} - interval '${ms} milliseconds'`);
+  return setVolume(vm, set.join(", "));
+};

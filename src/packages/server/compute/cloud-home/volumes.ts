@@ -96,6 +96,19 @@ export interface CloudVolume extends HubHeadVolume {
   save_waits_for: SaveWaitsFor | null;
   /** the size of the files in the last confirmed save */
   home_bytes: number | null;
+  /** the server whose final save is under way; the next four are about it */
+  stop_instance: string | null;
+  stop_attempt_at: Date | null;
+  /** the owner agreed to lose what isn't saved, knowing of this last good save */
+  discard_agreed_at: Date | null;
+  discard_agreed_by: string | null;
+  discard_shown_save_at: Date | null;
+  /** time that nobody paid for, see countUnpaidTime (policy.ts) */
+  unpaid_day: string | null;
+  unpaid_ms: number;
+  unpaid_usd: number;
+  unpaid_instance: string | null;
+  unpaid_counted_at: Date | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
   restore_failures: number;
@@ -112,7 +125,10 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   region, key_file, state, head_snapshot, head_generation, restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, attempts, attempts_instance,
-  save_failing_since, save_waits_for, home_bytes, restore_failed_instance,
+  save_failing_since, save_waits_for, home_bytes, stop_instance,
+  stop_attempt_at, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
+  unpaid_day, unpaid_ms, unpaid_usd, unpaid_instance, unpaid_counted_at,
+  restore_failed_instance,
   restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
   error`;
@@ -131,6 +147,8 @@ function fromRow(row: any): CloudVolume {
     push_attempt: Number(row.push_attempt ?? 0),
     attempts: Number(row.attempts ?? 0),
     home_bytes: int(row.home_bytes),
+    unpaid_ms: Number(row.unpaid_ms ?? 0),
+    unpaid_usd: Number(row.unpaid_usd ?? 0),
     restore_failures: Number(row.restore_failures ?? 0),
   };
 }
@@ -217,7 +235,7 @@ function permitted(volume: CloudVolume, instance: string): PermittedVolume {
 
 // ---- writes
 
-const NOW = Symbol("the database's NOW()");
+export const NOW = Symbol("the database's NOW()");
 
 type Updates = Partial<
   Record<
@@ -233,7 +251,7 @@ type Updates = Partial<
       // (a hint, written by learnCloudVolumeKeyFile alone)
       | "key_file"
     >,
-    string | number | null | typeof NOW
+    string | number | Date | null | typeof NOW
   >
 >;
 
@@ -244,12 +262,13 @@ interface VmNow {
   wanted: boolean;
 }
 
-/** Update a volume only if `applies` holds for it, and for its VM, as they are
+/** For volumes.ts and final-save.ts alone.
+ * Update a volume only if `applies` holds for it, and for its VM, as they are
  * now: both rows are locked while `applies` and `updates` read them. Under a
  * work lease, only while the lease is held (else ComputeWorkLeaseLostError).
  * Like updateComputeVmIf (../db.ts). `instance` is the server the write is
  * about. Returns the volume as written, or as found when it didn't apply. */
-async function updateCloudVolumeIf(
+export async function updateCloudVolumeIf(
   { id, instance }: { id: string; instance: string },
   applies: (volume: CloudVolume, vm: VmNow) => boolean,
   updates: (volume: CloudVolume) => Updates,

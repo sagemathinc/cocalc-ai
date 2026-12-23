@@ -1,0 +1,488 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The last save before a server is deleted, on a real database. The server is the one
+// of __tests__/fake-vm.ts, and the provider only deletes it when it is told to.
+
+import { getPool } from "@cocalc/server/test";
+import {
+  auditActions,
+  elapse,
+  FakeR2,
+  FakeServer,
+  firstServer,
+  nextServer,
+  placement,
+  setVolume,
+  useCloudHomeDatabase,
+  volumeOf,
+} from "./__tests__/fake-vm";
+import {
+  agreeToLoseUnsaved,
+  cancelFinalSave,
+  finalSaveCloudHome,
+  type FinalSaveOptions,
+  type FinalSaveResult,
+} from "./final-save";
+import { lastGoodSaveAt } from "./policy";
+import { restoreCloudHome, saveCloudHome } from "./run";
+
+useCloudHomeDatabase();
+
+const MINUTE = 60_000;
+const KEY = `ssh-ed25519 ${"A".repeat(68)} hub`;
+const FAILS = { push: { exit: 1, stdout: "{}", stderr: "no route to host\n" } };
+const paid = async () => Infinity;
+const unpaid = async () => 0;
+
+async function saved(volume = new FakeR2()) {
+  const s = await firstServer(volume);
+  await restoreCloudHome(s.server, placement);
+  s.server.write("notes.txt", "hello");
+  expect(await saveCloudHome(s.server, "timer")).toEqual({ kind: "saved" });
+  return s;
+}
+
+const finalSave = (
+  server: FakeServer,
+  opts: Partial<FinalSaveOptions> = {},
+): Promise<FinalSaveResult> =>
+  finalSaveCloudHome(server, {
+    controllerPublicKey: KEY,
+    usd_per_hour: 2,
+    paidTimeLeft: paid,
+    stillWanted: async () => true,
+    ...opts,
+  });
+
+/** The provider's side of a stop: the server runs, and costs, until it may be deleted
+ * or `most` minutes have passed. */
+async function stop(
+  vm: { id: string },
+  server: FakeServer,
+  opts: Partial<FinalSaveOptions>,
+  most = 24 * 60,
+) {
+  let minutes = 0;
+  let calls = 0;
+  for (;;) {
+    const result = await finalSave(server, opts);
+    calls += 1;
+    if (result.action !== "keep-running" || minutes >= most) {
+      return { result, minutes, calls };
+    }
+    const wait = (result.try_again_at?.valueOf() ?? Infinity) - Date.now();
+    const ms = Math.max(1000, Math.min(wait, (most - minutes) * MINUTE));
+    await elapse(vm, ms);
+    minutes += ms / MINUTE;
+  }
+}
+
+const pushes = (volume: FakeR2) =>
+  volume.runs.filter(({ op }) => op === "push").length;
+
+describe("a save that works", () => {
+  test("comes after the user's programs have ended, and then the server may go", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("late.txt");
+    server.intercept = (command) => {
+      if (command.includes(" push ")) expect(server.quiesced).toBe(1);
+    };
+    const result = await finalSave(server);
+    const v = await volumeOf(vm);
+    expect(result).toEqual({
+      action: "stop",
+      because: "saved",
+      last_good_save_at: v.last_push_at,
+    });
+    expect(volume.files).toEqual(["late.txt", "notes.txt"]);
+    expect(v).toMatchObject({
+      restored_instance: null,
+      released_instance: server.instance,
+    });
+    expect(volume.runs.at(-1)!.token).toContain(":stop");
+    // the hub was restarted before the server was deleted: nothing more to do
+    expect(await finalSave(server)).toMatchObject({
+      action: "stop",
+      because: "nothing-to-save",
+    });
+    expect(pushes(volume)).toBe(2);
+    expect(await auditActions(v.id)).toEqual([
+      "cloud_home_restored",
+      "cloud_home_saved",
+      "cloud_home_saved",
+    ]);
+  });
+
+  test("a server that never had /home, or whose /home was deleted, has nothing to save", async () => {
+    const nothing = { action: "stop", because: "nothing-to-save" };
+    const fresh = await firstServer();
+    expect(await finalSave(fresh.server)).toEqual({
+      ...nothing,
+      last_good_save_at: null,
+    });
+    const { vm, volume } = await saved();
+    const next = await nextServer(vm, volume);
+    expect(await finalSave(next)).toMatchObject(nothing);
+    expect(next.commands).toEqual([]);
+    const other = await saved();
+    await setVolume(
+      other.vm,
+      `state='deleting', password_encrypted=NULL, delete_requested_at=NOW(),
+       delete_reason='vm-delete', delete_requested_by=owner_account_id`,
+    );
+    expect(await finalSave(other.server)).toMatchObject(nothing);
+    expect(pushes(other.volume)).toBe(1);
+  });
+
+  test("a start that came first: nobody is thrown out, nothing is saved", async () => {
+    const { vm, volume, server } = await saved();
+    const stillWanted = async () => false;
+    expect(await finalSave(server, { stillWanted })).toEqual({
+      action: "cancelled",
+    });
+    expect(server.quiesced).toBe(0);
+    expect(pushes(volume)).toBe(1);
+    expect((await volumeOf(vm)).restored_instance).toBe(server.instance);
+    expect(await cancelFinalSave(server.instance)).toBe(true);
+    expect(await cancelFinalSave(server.instance)).toBe(false);
+  });
+});
+
+describe("a save that fails while the server is paid", () => {
+  test("never stops the server by itself, however long it takes", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    const { result, calls } = await stop(vm, server, {}, 12 * 60);
+    expect(result).toMatchObject({ action: "keep-running" });
+    // 5 tries soon, then one an hour
+    expect(calls).toBeGreaterThanOrEqual(15);
+    expect(calls).toBeLessThanOrEqual(18);
+    const v = await volumeOf(vm);
+    expect(v).toMatchObject({
+      restored_instance: server.instance,
+      save_failing_since: expect.any(Date),
+      error: "Saving /home failed: no route to host",
+      unpaid_ms: 0,
+    });
+    // and as soon as it works, the stop goes on
+    volume.say({});
+    server.write("rescued.txt");
+    await elapse(vm, 60 * MINUTE);
+    expect(await finalSave(server)).toMatchObject({ because: "saved" });
+    expect(volume.files).toContain("rescued.txt");
+  }, 60_000);
+
+  test("the user is thrown out once, and again only when a save has worked", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    await stop(vm, server, {}, 10);
+    expect(server.quiesced).toBe(1);
+    volume.say({});
+    await elapse(vm, 60 * MINUTE);
+    const before = pushes(volume);
+    expect(await finalSave(server)).toMatchObject({ because: "saved" });
+    expect(server.quiesced).toBe(2);
+    expect(pushes(volume)).toBe(before + 2);
+  });
+
+  test("called too early, it does nothing", async () => {
+    const { volume, server } = await saved();
+    volume.say(FAILS);
+    const first = await finalSave(server);
+    const commands = server.commands.length;
+    const again = await finalSave(server);
+    expect(server.commands).toHaveLength(commands);
+    expect(again).toEqual(first);
+    const { try_again_at } = first as { try_again_at: Date };
+    const minutes = (try_again_at.valueOf() - Date.now()) / MINUTE;
+    expect(minutes).toBeGreaterThan(1.5);
+    expect(minutes).toBeLessThanOrEqual(2);
+  });
+
+  test("one that can't work by itself waits for someone, without a time", async () => {
+    const { vm, volume, server } = await saved();
+    volume.head = { generation: 9, snapshot: "ab".repeat(32) };
+    expect(await finalSave(server)).toEqual({
+      action: "keep-running",
+      try_again_at: undefined,
+    });
+    await elapse(vm, 24 * 60 * MINUTE);
+    expect(await finalSave(server)).toEqual({
+      action: "keep-running",
+      try_again_at: undefined,
+    });
+    expect(pushes(volume)).toBe(2);
+  });
+
+  test("programs that can't be ended are a failed save", async () => {
+    const { vm, volume, server } = await saved();
+    server.intercept = (command) =>
+      command.includes("quiesce:")
+        ? { exit_code: 1, stderr: "quiesce: 2 user process(es) still running" }
+        : undefined;
+    expect(await finalSave(server)).toMatchObject({ action: "keep-running" });
+    expect(pushes(volume)).toBe(1);
+    expect(await volumeOf(vm)).toMatchObject({
+      attempts: 1,
+      error: expect.stringContaining("2 user process(es) still running"),
+    });
+  });
+
+  test("if nobody knows who pays, it isn't stopped either", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    const paidTimeLeft = async () => undefined;
+    const { result } = await stop(vm, server, { paidTimeLeft }, 5 * 60);
+    expect(result).toMatchObject({ action: "keep-running" });
+    // nor when that was known before: the time still counts, once it is known again
+    await finalSave(server, { paidTimeLeft: unpaid });
+    await elapse(vm, 59 * MINUTE);
+    expect(await finalSave(server, { paidTimeLeft })).toMatchObject({
+      action: "keep-running",
+    });
+    await elapse(vm, 2 * MINUTE);
+    expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
+      because: "no-credit",
+    });
+  }, 60_000);
+});
+
+describe("the owner agrees to lose what isn't saved", () => {
+  async function failing() {
+    const s = await saved();
+    s.volume.say(FAILS);
+    await finalSave(s.server);
+    const v = await volumeOf(s.vm);
+    return { ...s, shown_save_at: lastGoodSaveAt(v)!, v };
+  }
+
+  test("knowing the last good save: the server may go, and that is on record", async () => {
+    const { vm, volume, server, shown_save_at, v } = await failing();
+    const agreement = {
+      instance: server.instance,
+      account_id: vm.owner,
+      shown_save_at,
+    };
+    expect(await agreeToLoseUnsaved(agreement)).toEqual({ kind: "agreed" });
+    expect(await volumeOf(vm)).toMatchObject({
+      discard_agreed_at: expect.any(Date),
+      discard_agreed_by: vm.owner,
+      discard_shown_save_at: shown_save_at,
+    });
+    const before = server.commands.length;
+    expect(await finalSave(server)).toEqual({
+      action: "stop",
+      because: "discarded",
+      last_good_save_at: shown_save_at,
+    });
+    expect(server.commands).toHaveLength(before);
+    // the last good save is still there, and the next server gets it
+    volume.say({});
+    const next = await nextServer(vm, volume);
+    expect(await restoreCloudHome(next, placement)).toEqual({
+      kind: "restored",
+    });
+    expect(next.files).toEqual(["notes.txt"]);
+    const { rows } = await getPool().query(
+      `SELECT actor_account_id, details FROM compute_resource_events
+        WHERE resource_id=$1 AND action='cloud_home_unsaved_discarded'`,
+      [v.id],
+    );
+    expect(rows).toEqual([
+      {
+        actor_account_id: vm.owner,
+        details: {
+          instance: server.instance,
+          last_good_save_at: shown_save_at.toISOString(),
+          shown_save_at: shown_save_at.toISOString(),
+          unpaid_ms: 0,
+        },
+      },
+    ]);
+  });
+
+  test("shown another time, or by someone else, it isn't an agreement", async () => {
+    const { vm, server, shown_save_at } = await failing();
+    const { instance } = server;
+    const account_id = vm.owner;
+    for (const shown of [null, new Date(shown_save_at.valueOf() - 1)]) {
+      expect(
+        await agreeToLoseUnsaved({
+          instance,
+          account_id,
+          shown_save_at: shown,
+        }),
+      ).toEqual({ kind: "changed", last_good_save_at: shown_save_at });
+    }
+    await expect(
+      agreeToLoseUnsaved({
+        instance,
+        account_id: vm.id,
+        shown_save_at,
+      }),
+    ).rejects.toThrow("only the VM's owner");
+    expect((await volumeOf(vm)).discard_agreed_at).toBe(null);
+    await elapse(vm, 5 * MINUTE);
+    expect(await finalSave(server)).toMatchObject({ action: "keep-running" });
+  });
+
+  test("of a VM that was never saved: there is no time to show", async () => {
+    const { vm, volume, server } = await firstServer();
+    await restoreCloudHome(server, placement);
+    volume.say(FAILS);
+    await finalSave(server);
+    const agree = (shown_save_at: Date | null) =>
+      agreeToLoseUnsaved({
+        instance: server.instance,
+        account_id: vm.owner,
+        shown_save_at,
+      });
+    expect(await agree(new Date())).toEqual({
+      kind: "changed",
+      last_good_save_at: null,
+    });
+    expect(await agree(null)).toEqual({ kind: "agreed" });
+    expect(await finalSave(server)).toEqual({
+      action: "stop",
+      because: "discarded",
+      last_good_save_at: null,
+    });
+  });
+
+  test("only for a stop that is under way, and not for the next one", async () => {
+    const { vm, volume, server, shown_save_at } = await failing();
+    const { instance } = server;
+    const agree = (instance: string) =>
+      agreeToLoseUnsaved({ instance, account_id: vm.owner, shown_save_at });
+    expect(await agree(instance)).toEqual({ kind: "agreed" });
+    // the owner starts the VM again instead
+    expect(await cancelFinalSave(instance)).toBe(true);
+    expect(await agree(instance)).toEqual({ kind: "no-stop" });
+    expect(await finalSave(server)).toMatchObject({ action: "keep-running" });
+    // nor for the next server
+    expect(await agree(instance)).toEqual({ kind: "agreed" });
+    volume.say({});
+    const next = await nextServer(vm, volume);
+    await restoreCloudHome(next, placement);
+    expect(await agree(next.instance)).toEqual({ kind: "no-stop" });
+    expect(await agree(instance)).toEqual({ kind: "no-stop" });
+    volume.say(FAILS);
+    expect(await finalSave(next)).toMatchObject({ action: "keep-running" });
+    expect((await volumeOf(vm)).discard_agreed_at).toBe(null);
+  });
+});
+
+describe("a save that fails while nobody pays", () => {
+  const cost = (minutes: number, usd_per_hour: number) =>
+    (minutes / 60) * usd_per_hour;
+
+  test.each([
+    ["a cheap server: an hour", 2, 60],
+    ["one of $20 an hour: $5", 20, 15],
+    ["one without a known price: an hour", 0, 60],
+  ])(
+    "%s",
+    async (_, usd_per_hour, most) => {
+      const { vm, volume, server } = await saved();
+      volume.say(FAILS);
+      const opts = { usd_per_hour, paidTimeLeft: unpaid };
+      const { result, minutes, calls } = await stop(vm, server, opts);
+      const v = await volumeOf(vm);
+      expect(result).toEqual({
+        action: "stop",
+        because: "no-credit",
+        last_good_save_at: v.last_push_at,
+      });
+      expect(minutes).toBeGreaterThan(most - 1);
+      expect(minutes).toBeLessThanOrEqual(most + 0.1);
+      expect(cost(minutes, usd_per_hour)).toBeLessThanOrEqual(5.05);
+      expect(calls).toBeGreaterThan(most / 3);
+      expect(v.restored_instance).toBe(null);
+      expect(await auditActions(v.id)).toContain("cloud_home_unsaved_lost");
+      // the last good save is kept
+      volume.say({});
+      const next = await nextServer(vm, volume);
+      await restoreCloudHome(next, placement);
+      expect(next.files).toEqual(["notes.txt"]);
+
+      // the same again on the same day: no second hour, not even a first try
+      volume.say(FAILS);
+      const again = await stop(vm, next, opts);
+      expect(again.result).toMatchObject({ because: "no-credit" });
+      expect(again.calls).toBe(1);
+      expect(next.quiesced).toBe(0);
+      // the next day has its own
+      const third = await nextServer(vm, volume);
+      volume.say({});
+      await restoreCloudHome(third, placement);
+      await setVolume(vm, "unpaid_day='2020-01-01'");
+      expect(await finalSave(third, opts)).toMatchObject({ because: "saved" });
+    },
+    120_000,
+  );
+
+  test("one that takes long ends with the unpaid time, not after an hour", async () => {
+    const { volume, server } = await saved();
+    volume.say({ push: { sleep: 20 } });
+    const began = Date.now();
+    // $5 last 2 seconds
+    const opts = { usd_per_hour: 9000, paidTimeLeft: unpaid };
+    expect(await finalSave(server, opts)).toMatchObject({
+      because: "no-credit",
+    });
+    expect(Date.now() - began).toBeLessThan(10_000);
+  }, 30_000);
+
+  test("credit that ends during a try: the try ends with it, and the rest counts", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say({ push: { sleep: 20 } });
+    let credit = 1000;
+    const paidTimeLeft = async () => {
+      const left = credit;
+      credit = 0;
+      return left;
+    };
+    expect(
+      await finalSave(server, { usd_per_hour: 9000, paidTimeLeft }),
+    ).toMatchObject({ because: "no-credit" });
+    expect((await volumeOf(vm)).unpaid_ms).toBeGreaterThanOrEqual(1900);
+  }, 30_000);
+
+  test("one that can't work isn't tried for an hour", async () => {
+    const { volume, server } = await saved();
+    volume.head = { generation: 9, snapshot: "ab".repeat(32) };
+    expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
+      because: "no-credit",
+    });
+    expect(pushes(volume)).toBe(2);
+  });
+
+  test("a hub that was down meanwhile makes the hour no longer", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    const opts = { paidTimeLeft: unpaid };
+    expect(await finalSave(server, opts)).toMatchObject({
+      action: "keep-running",
+    });
+    await elapse(vm, 61 * MINUTE);
+    const tries = pushes(volume);
+    expect(await finalSave(server, opts)).toMatchObject({
+      because: "no-credit",
+    });
+    expect(pushes(volume)).toBe(tries);
+  });
+
+  test("credit added in time: the owner is asked again", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    await stop(vm, server, { paidTimeLeft: unpaid }, 30);
+    const { result } = await stop(vm, server, {}, 5 * 60);
+    expect(result).toMatchObject({ action: "keep-running" });
+    const v = await volumeOf(vm);
+    expect(v.unpaid_ms / MINUTE).toBeGreaterThan(29);
+    expect(v.unpaid_ms / MINUTE).toBeLessThan(33);
+  }, 60_000);
+});
