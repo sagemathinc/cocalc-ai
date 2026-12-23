@@ -1174,6 +1174,8 @@ it("doesn't start for what it can't read or isn't sure to exist, or a VM not kno
   expect([...(await rows(f)), ...(await rows(vm))]).toEqual([]);
   await set("volume", f.id, "attachment_state='detached',ready_at=NULL");
   await set("vm", vm.id, "stopped_at=NOW(),ready_at=NULL");
+  // (also if the course can't pay for anything)
+  await query("UPDATE compute_funding_grants SET state='revoked'");
   await sweep();
   expect([...(await rows(f)), ...(await rows(vm))]).toEqual([]);
   await set(
@@ -1575,7 +1577,9 @@ it("changes nothing if it is off for less than an hour", async () => {
   const row = await last(f);
   await turn("off");
   expect(await status(f)).toBeUndefined();
+  expect(await alertBody()).not.toContain("to be deleted");
   await turn("on");
+  expect(await alertBody()).toContain("to be deleted");
   await sweep();
   expect(await rows(f)).toEqual([row]);
 });
