@@ -74,6 +74,21 @@ test.each([false, true])(
   },
 );
 
+test("offers support for a kept disk whose course funding was never set up", () => {
+  render(
+    <VmFundingStatus
+      funding={{
+        ...funding,
+        state: "pending",
+        retained_until: "2026-10-15T12:20:00Z",
+      }}
+      now={now}
+    />,
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/contact support/);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/add credit/);
+});
+
 test("shows when personal funding deletes the disk", () => {
   const { storage_funded_until, ...rest } = funding;
   render(

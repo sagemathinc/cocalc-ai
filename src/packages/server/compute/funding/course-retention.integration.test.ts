@@ -40,6 +40,8 @@ let mockNoticeFails:
   | undefined;
 // How the payer's bay answers if the course can pay.
 let mockPayer: "ok" | "down" | "old" = "ok";
+// How it answers if there is a reservation whose reply was lost.
+let mockLookup: "ok" | "down" | "none" = "ok";
 
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
@@ -72,6 +74,16 @@ jest.mock("@cocalc/server/notifications/compute-resource", () => ({
       .requireActual("@cocalc/server/notifications/compute-resource")
       .receiveComputeResourceNotice(notice);
     if (fails) throw new Error("reply lost");
+  },
+}));
+jest.mock("./vm-lookup", () => ({
+  lookupComputeVmFundingLocal: async (opts) => {
+    if (mockLookup === "down") throw new Error("payer bay down");
+    return mockLookup === "none"
+      ? null
+      : await jest
+          .requireActual("./vm-lookup")
+          .lookupComputeVmFundingLocal(opts);
   },
 }));
 jest.mock("./vm-fallback-reason", () => ({
@@ -110,6 +122,7 @@ afterEach(async () => {
   jest.clearAllMocks();
   mockNoticeFails = undefined;
   mockPayer = "ok";
+  mockLookup = "ok";
   mockDeleted.length = 0;
   for (const key in mockSettings) delete mockSettings[key];
   await cleanupCourseResources();
@@ -740,6 +753,190 @@ it("doesn't start for what it can't read or isn't sure to exist, or a VM not kno
   await sweep();
   expect(await rows(f)).toEqual([]);
   expect(await rows(vm)).toHaveLength(1);
+});
+
+/** It exists, but the answer to its reservation was lost. A VM is stopped. */
+async function unbound(kind: string, change = "") {
+  const f = await make(kind);
+  await query(
+    `UPDATE ${kind === "vm" ? "compute_vms" : "compute_volumes"}
+     SET metadata=(metadata #- '{billing,course_funding,binding}')${change}
+       ${kind === "vm" ? ",state='stopped',desired_state='stopped',stopped_at=NOW()" : ""}
+     WHERE id=$1`,
+    [f.id],
+  );
+  return f;
+}
+const bound = async (f: Fixture) =>
+  (await f.read()).metadata.billing.course_funding.binding != null;
+
+it.each(["vm", "volume"])(
+  "gives a %s without a reservation its own time, from when it is first seen",
+  async (kind) => {
+    mockLookup = "none";
+    const f = await unbound(kind);
+    // its reservation can still be made
+    await pass(f, 50);
+    await sweep();
+    await alertRetainedCourseStorage();
+    expect(await rows(f)).toEqual([]);
+    expect(adminAlert).not.toHaveBeenCalled();
+
+    // the payer's bay can't tell if there is one
+    await pass(f, 40 * DAY);
+    mockLookup = "down";
+    await sweep();
+    expect(await rows(f)).toEqual([]);
+    expect(await alertBody()).toMatch(
+      new RegExp(`${f.id}.*NO RESERVATION, nobody was charged for it`),
+    );
+
+    mockLookup = "none";
+    await sweep();
+    expect(await daysLeft(f)).toBeCloseTo(30, 2);
+    expect(await last(f)).toMatchObject({
+      state: "active",
+      payer_account_id: f.payer,
+    });
+    expect(await status(f)).toBe((await last(f)).delete_at.toISOString());
+    for (const account of [f.student, f.payer]) {
+      const [{ body_markdown }] = await notices(account, f.id);
+      expect(body_markdown).toContain("contact support");
+      expect(body_markdown).not.toContain("credit");
+    }
+    await days(f, 22);
+    await days(f, 7.5, 0.5);
+    expect(await told(f)).toEqual([3, 3]);
+    await kept(f);
+    mockLookup = "down";
+    await days(f, 3);
+    await kept(f);
+    mockLookup = "none";
+    await sweep();
+    await deleted(f);
+    expect(await rows(f)).toHaveLength(1);
+  },
+);
+
+it.each(["vm", "volume"])(
+  "starts a full time for a %s whose lost reservation is found long after its end",
+  async (kind) => {
+    const f = await unbound(kind);
+    await pass(f, 40 * DAY);
+    await sweep();
+    expect(await bound(f)).toBe(true);
+    await f.sweep();
+    await f.sweep();
+    await sweep();
+    await kept(f);
+    expect(await daysLeft(f)).toBeCloseTo(30, 2);
+    expect(await told(f)).toEqual([1, 1]);
+    expect((await notices(f.student, f.id))[0].body_markdown).toContain(
+      "add credit",
+    );
+    await days(f, 22);
+    await days(f, 7.5, 0.5);
+    expect(await told(f)).toEqual([3, 3]);
+    await kept(f);
+    await days(f, 1.5, 0.5);
+    await deleted(f);
+  },
+);
+
+it.each(["vm", "volume"])(
+  "goes on with the time of a %s when its lost reservation is found",
+  async (kind) => {
+    mockLookup = "none";
+    const f = await unbound(kind);
+    await pass(f, 40 * DAY);
+    await sweep();
+    await days(f, 20);
+    const before_ = await last(f);
+    mockLookup = "ok";
+    await sweep();
+    expect(await bound(f)).toBe(true);
+    await f.sweep();
+    await sweep();
+    expect(await rows(f)).toEqual([before_]);
+    await days(f, 9.5, 0.5);
+    expect(await told(f)).toEqual([3, 3]);
+    await kept(f);
+    await days(f, 1.5, 0.5);
+    await deleted(f);
+  },
+);
+
+it.each(["vm", "volume"])(
+  "stops the clock of a %s while the hold of a found reservation pays",
+  async (kind) => {
+    mockLookup = "none";
+    const f = await unbound(kind);
+    await pass(f, 2 * HOUR);
+    await sweep();
+    expect(await daysLeft(f)).toBeCloseTo(30, 2);
+    await days(f, 1);
+    // (a shorter setting is for disks whose time starts after it)
+    mockSettings.compute_vm_course_retention_days = "7";
+    mockLookup = "ok";
+    await sweep();
+    expect(await last(f)).toMatchObject({
+      state: "ended",
+      reason: "course-funded",
+    });
+    await days(f, 1);
+    expect(await rows(f)).toHaveLength(1);
+    await days(f, 2);
+    expect(await rows(f)).toHaveLength(2);
+    // the 29 days that were left
+    expect(await daysLeft(f)).toBeGreaterThan(27.9);
+    await kept(f);
+  },
+);
+
+it("leaves a disk without a reservation to an admin if its instructor isn't known", async () => {
+  for (const kind of ["vm", "volume"]) {
+    // (a source without a payer or an epoch can't have a reservation)
+    const f = await unbound(
+      kind,
+      `#-'{billing,course_funding,source,payer_account_id}' #- '{billing,course_funding,funding_epoch}'`,
+    );
+    await query(
+      `UPDATE ${kind === "vm" ? "compute_vms" : "compute_volumes"}
+       SET metadata=jsonb_set(metadata,'{billing,course_funding,source,pool_id}',to_jsonb($2::text)) WHERE id=$1`,
+      [f.id, randomUUID()],
+    );
+    await pass(f, 40 * DAY);
+    await sweep();
+    const row = await last(f);
+    expect(row).toMatchObject({
+      state: "held",
+      payer_account_id: null,
+      reason: "its instructor isn't known",
+    });
+    await days(f, 40, 20);
+    await kept(f);
+    expect(await told(f)).toEqual([0, 0]);
+    expect(await decide("keep", row.id, randomUUID())).toBe(1);
+    await sweep();
+    expect(await told(f)).toEqual([1, 0]);
+    expect(await status(f)).toBe((await last(f)).delete_at.toISOString());
+  }
+});
+
+it("has no time for a course VM or volume that was never made", async () => {
+  mockLookup = "none";
+  for (const kind of ["vm", "volume"]) {
+    const f = await unbound(kind);
+    await query(
+      `UPDATE ${kind === "vm" ? "compute_vms" : "compute_volumes"} SET ready_at=NULL WHERE id=$1`,
+      [f.id],
+    );
+    await pass(f, DAY);
+    await sweep();
+    expect(await rows(f)).toEqual([]);
+  }
+  await alertRetainedCourseStorage();
+  expect(adminAlert).not.toHaveBeenCalled();
 });
 
 it.each(["vm", "volume"])(

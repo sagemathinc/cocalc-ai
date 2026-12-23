@@ -76,6 +76,21 @@ describe("compute resource notices", () => {
     expect(instructor.body_markdown).not.toContain("your own funding");
   });
 
+  it("offers only support for a disk that never had a course reservation", async () => {
+    for (const recipient of ["student", "instructor"] as const) {
+      await receiveComputeResourceNotice({
+        ...scheduled,
+        recipient,
+        no_reservation: true,
+      });
+      const { body_markdown } = (createGraph.mock.lastCall as any)[0].input
+        .payload_json;
+      expect(body_markdown).toContain("keeps it until 2026-12-05 12:34 UTC");
+      expect(body_markdown).toContain("contact support");
+      expect(body_markdown).not.toMatch(/add credit|move it to/);
+    }
+  });
+
   it("rejects a scheduled deletion without date or recipient, and these for anything else", async () => {
     const recipient = "student" as const;
     for (const bad of [
@@ -86,6 +101,7 @@ describe("compute resource notices", () => {
       { ...scheduled, recipient, action: "stop" },
       { ...notice, recipient },
       { ...notice, delete_at: scheduled.delete_at },
+      { ...notice, no_reservation: true },
     ])
       await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
         "Invalid resource notice",
