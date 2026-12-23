@@ -3,11 +3,26 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Only the provider's own "it doesn't exist", about the VM itself, means that it is
-// gone, and only its own refusal that it was stopped already. Any other error must
-// reach the worker, which tries again: a VM that runs would otherwise count as
-// stopped or missing.
+// A VM is gone only if the provider answers so, by its code, when asked for the
+// instance, and it has stopped only if its instance says so. Nothing else that a
+// failed stop or status says ends anything: the error reaches the worker, which
+// tries again. Otherwise a VM that runs would count as stopped or missing.
+// (The real adapters of both providers; only their API clients are faked.)
 
+const nebius = { get: jest.fn(), stop: jest.fn() };
+const gcp = { get: jest.fn(), stop: jest.fn() };
+const wait = jest.fn();
+
+jest.mock("@cocalc/cloud/nebius/client", () => ({
+  NebiusClient: class {
+    readonly instances = nebius;
+    async [Symbol.asyncDispose]() {}
+  },
+}));
+jest.mock("@google-cloud/compute", () => ({
+  InstancesClient: jest.fn(() => gcp),
+  ZoneOperationsClient: jest.fn(() => ({ wait })),
+}));
 jest.mock("@cocalc/server/cloud/provider-context", () => ({
   getProviderContext: jest.fn(async () => ({
     creds: { parentId: "project-1" },
@@ -15,7 +30,10 @@ jest.mock("@cocalc/server/cloud/provider-context", () => ({
 }));
 jest.mock("./config", () => ({
   ...jest.requireActual("./config"),
-  getComputeVmConfig: jest.fn(async () => ({ environment: "development" })),
+  getComputeVmConfig: jest.fn(async () => ({
+    environment: "development",
+    gcp_service_account_json: '{"project_id": "project-1"}',
+  })),
 }));
 
 import {
@@ -28,27 +46,117 @@ import { getComputeProviderAdapter } from "./providers";
 import { managedComputeVmProviderName } from "./resource-names";
 import type { ComputeVmRow } from "./types";
 
-const vm = {
-  provider: "nebius",
-  region: "eu-north1",
-  zone: null,
-  provider_instance_id: "id-own",
-  metadata: { provider_instance_name: "cocalc-box" },
-} as unknown as ComputeVmRow;
-
 const error = (message: string, fields = {}) =>
   Object.assign(new Error(message), fields);
 
-// as the clients of the providers make them
-const gone: [string, Error][] = [
-  ["gRPC", error("the instance is gone", { code: 5 })],
-  ["HTTP", error("no such VM", { response: { status: 404 } })],
-  ["HTTP, text only", error("Request failed with status code 404")],
-  ["Google", error("The resource 'x' was not found", { code: 5 })],
-  ["gRPC, text only", error("5 NOT_FOUND: x")],
-  ["JSON", error('{"error": {"code": 404, "message": "no such VM"}}')],
-];
-const passing: [string, Error][] = [
+const PROVIDERS = {
+  gcp: {
+    api: gcp,
+    region: "us-west1",
+    zone: "us-west1-a",
+    /** as the API answers a get */
+    instance: (status: string) => [{ name: "id-own", status }],
+    stopped: "TERMINATED",
+  },
+  nebius: {
+    api: nebius,
+    region: "eu-north1",
+    zone: null,
+    instance: (name: string) => ({ status: { state: { name } } }),
+    stopped: "STOPPED",
+  },
+};
+type Provider = keyof typeof PROVIDERS;
+const both = Object.keys(PROVIDERS) as Provider[];
+
+const vmAt = (provider: Provider) =>
+  ({
+    provider,
+    region: PROVIDERS[provider].region,
+    zone: PROVIDERS[provider].zone,
+    provider_instance_id: "id-own",
+    metadata: { provider_instance_name: "cocalc-box" },
+  }) as unknown as ComputeVmRow;
+
+const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+beforeEach(() => {
+  process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "test-1";
+  for (const mock of [nebius.get, nebius.stop, gcp.get, gcp.stop, wait]) {
+    mock.mockReset();
+  }
+  for (const provider of both) {
+    const adapter = getComputeProviderAdapter(provider);
+    jest
+      .spyOn(adapter, "resolveSubnetwork")
+      .mockResolvedValue(undefined as any);
+    jest
+      .spyOn(adapter, "assertInstanceSecurity")
+      .mockResolvedValue(undefined as any);
+  }
+});
+afterEach(() => {
+  jest.restoreAllMocks();
+  if (deployment == null) delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
+  else process.env.COCALC_COMPUTE_DEPLOYMENT_ID = deployment;
+});
+
+const stopLeftover = async (provider: Provider, zone: string | null) =>
+  await stopOrphanProviderComputeInstance({
+    provider,
+    resource_id: "id-own",
+    resource_name: managedComputeVmProviderName("a".repeat(32), "development"),
+    region: PROVIDERS[provider].region,
+    zone,
+  } as any);
+
+/** what stopping the VM, and a leftover instance, throws */
+const stops = async (provider: Provider) => {
+  const thrown: unknown[] = [];
+  for (const stop of [
+    () => stopProviderComputeVm(vmAt(provider)),
+    () => stopLeftover(provider, PROVIDERS[provider].zone),
+  ]) {
+    thrown.push(
+      await stop().then(
+        () => "stopped",
+        (err) => err,
+      ),
+    );
+  }
+  expect(thrown[1]).toEqual(thrown[0]);
+  return thrown[0];
+};
+
+describe("isProviderNotFound", () => {
+  it.each<[string, Error]>([
+    ["gRPC", error("the instance is gone", { code: 5 })],
+    ["HTTP", error("no such VM", { response: { status: 404 } })],
+    ["HTTP, statusCode", error("no such VM", { statusCode: 404 })],
+    ["both", error("no such VM", { code: 5, response: { status: 404 } })],
+    ["HTTP, text only", error("Request failed with status code 404")],
+    ["gRPC, text only", error("5 NOT_FOUND: x")],
+    ["JSON", error('{"error": {"code": 404, "message": "no such VM"}}')],
+    ["a Google operation", error("RESOURCE_NOT_FOUND: The address 'x'")],
+  ])("it doesn't exist: %s", (_, err) => {
+    expect(isProviderNotFound(err)).toBe(true);
+  });
+
+  it.each<[string, Error]>([
+    ["503, text only", error("Request failed with status code 503")],
+    ["a name with 404", error("quota exceeded for cocalc-vm-1a404b7c")],
+    ["503 of a proxy", error("503: upstream not found", { status: 503 })],
+    ["statusCode", error("upstream not found", { statusCode: 503 })],
+    ["JSON", error('{"error": {"code": 503, "message": "not found"}}')],
+    ["5 and 503", error("not found", { code: 5, response: { status: 503 } })],
+    ["503 and 5", error("not found", { code: 503, status: 5 })],
+    ["no permission", error("not found, or no access", { code: 7 })],
+  ])("nothing is known about it: %s", (_, err) => {
+    expect(isProviderNotFound(err)).toBe(false);
+  });
+});
+
+// answers to a request for the instance that don't say that it is gone
+const unknown: [string, Error][] = [
   ...[500, 502, 503, 504].map((status): [string, Error] => [
     `HTTP ${status}`,
     error(`Request failed with status code ${status}`, {
@@ -56,131 +164,151 @@ const passing: [string, Error][] = [
       response: { status },
     }),
   ]),
-  [
-    "login service",
-    error("Request failed with status code 503", { status: 503 }),
-  ],
-  ["503, text only", error("Request failed with status code 503")],
-  ["gRPC", error("5 seconds passed without an answer", { code: 14 })],
-  ["a name with 404", error("quota exceeded for cocalc-vm-1a404b7c")],
-  ["503 of a proxy", error("503: upstream not found", { status: 503 })],
+  ["gRPC 14", error("5 seconds passed: route not found", { code: 14 })],
   [
     "a service account that is gone",
-    error("invalid_grant: Invalid grant: account not found", {
-      code: "400",
-      status: 400,
-    }),
+    error("invalid_grant: account not found", { code: "400", status: 400 }),
   ],
-  ["no permission", error("not found, or no access", { code: 7 })],
+  ["without a code", error("getaddrinfo: host not found")],
 ];
 
-afterEach(() => jest.restoreAllMocks());
+describe.each(both)("%s", (provider) => {
+  const { api, instance, stopped } = PROVIDERS[provider];
+  const vm = vmAt(provider);
 
-it.each(gone)("it doesn't exist: %s", (_, err) => {
-  expect(isProviderNotFound(err)).toBe(true);
-});
-
-it.each(passing)("nothing is known about it: %s", async (_, err) => {
-  expect(isProviderNotFound(err)).toBe(false);
-
-  const { cloud } = getComputeProviderAdapter(vm.provider);
-  jest.spyOn(cloud, "stopHost").mockRejectedValue(err);
-  jest.spyOn(cloud, "getStatus").mockRejectedValue(err);
-  jest.spyOn(cloud, "getInstance").mockRejectedValue(err);
-  await expect(stopProviderComputeVm(vm)).rejects.toBe(err);
-  await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
-});
-
-it("a VM that is gone: missing, and nothing to stop", async () => {
-  const { cloud } = getComputeProviderAdapter(vm.provider);
-  const err = error("x", { code: 5 });
-  jest.spyOn(cloud, "stopHost").mockRejectedValue(err);
-  jest.spyOn(cloud, "getStatus").mockRejectedValue(err);
-  jest.spyOn(cloud, "getInstance").mockRejectedValue(err);
-  await expect(stopProviderComputeVm(vm)).resolves.toBeUndefined();
-  await expect(inspectProviderComputeVm(vm)).resolves.toEqual({
-    status: "missing",
-    instance: undefined,
-  });
-});
-
-it.each<[string, Error]>([
-  ["gRPC", error("subnetwork x", { code: 5 })],
-  ["HTTP", error("The resource 'x' was not found", { status: 404 })],
-  ["text only", error("security group not found")],
-])("a VM that runs isn't missing if its network is: %s", async (_, err) => {
-  const adapter = getComputeProviderAdapter(vm.provider);
-  const instance = { instance_id: "id-own" };
-  jest.spyOn(adapter.cloud, "getStatus").mockResolvedValue("running");
-  jest.spyOn(adapter.cloud, "getInstance").mockResolvedValue(instance);
-  const subnetwork = jest
-    .spyOn(adapter, "resolveSubnetwork")
-    .mockResolvedValue(undefined as any);
-  const security = jest
-    .spyOn(adapter, "assertInstanceSecurity")
-    .mockResolvedValue(undefined as any);
-  await expect(inspectProviderComputeVm(vm)).resolves.toEqual({
-    status: "running",
-    instance,
-  });
-  security.mockRejectedValue(err);
-  await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
-  security.mockResolvedValue(undefined as any);
-  subnetwork.mockRejectedValue(err);
-  await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
-});
-
-describe("a stop that fails", () => {
-  const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
-  beforeEach(() => {
-    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "test-1";
-  });
-  afterEach(() => {
-    if (deployment == null) delete process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
-    else process.env.COCALC_COMPUTE_DEPLOYMENT_ID = deployment;
-  });
-
-  /** what each of the two throws */
-  const stops = async (err: Error) => {
-    const { cloud } = getComputeProviderAdapter(vm.provider);
-    jest.spyOn(cloud, "stopHost").mockRejectedValue(err);
-    const leftover = {
-      provider: vm.provider,
-      resource_id: "id-left",
-      resource_name: managedComputeVmProviderName(
-        "a".repeat(32),
-        "development",
-      ),
-      region: "eu-north1",
-    } as any;
-    return await Promise.all(
+  describe("a refused stop", () => {
+    // Texts that say it has stopped, that say the opposite, and that say it is gone
+    it.each<[string, Error]>([
+      ["already stopped", error("VM is already stopped", { status: 400 })],
+      ["not running", error("instance is not running", { code: 9 })],
       [
-        stopProviderComputeVm(vm),
-        stopOrphanProviderComputeInstance(leftover),
-      ].map((stop) => stop.catch((thrown) => thrown)),
-    );
-  };
+        "while a backup runs",
+        error("cannot stop while backup is running", { code: 9 }),
+      ],
+      [
+        "while the VM runs",
+        error("operation not allowed while VM is running", { code: 409 }),
+      ],
+      ["not terminated", error("instance is not TERMINATED", { code: 9 })],
+      ["a connection that broke", error("terminated")],
+      ["a server error", error("not running", { response: { status: 503 } })],
+      ["not found, another code", error("route not found", { code: 14 })],
+    ])("only the instance counts: %s", async (_, err) => {
+      api.stop.mockRejectedValue(err);
+      for (const state of ["RUNNING", "STOPPING", "UNKNOWN"]) {
+        api.get.mockResolvedValue(instance(state));
+        expect(await stops(provider)).toBe(err);
+      }
+      for (const [, failed] of unknown) {
+        api.get.mockRejectedValue(failed);
+        expect(await stops(provider)).toBe(err);
+      }
+      api.get.mockResolvedValue(instance(stopped));
+      expect(await stops(provider)).toBe("stopped");
+      api.get.mockRejectedValue(error("x", { code: 5 }));
+      expect(await stops(provider)).toBe("stopped");
+    });
 
-  it.each<[string, Error]>([
-    ["HTTP 400", error("VM is already stopped", { status: 400 })],
-    ["HTTP 409", error("VM is not running", { response: { status: 409 } })],
-    ["HTTP 412", error("VM is not running", { status: 412 })],
-    ["gRPC 9", error("instance is TERMINATED", { code: 9 })],
-    ["Google's 400", error("instance is not running", { code: 3 })],
-    ["Google's 409", error("instance is not running", { code: 10 })],
-  ])("it was stopped already: %s", async (_, err) => {
-    expect(await stops(err)).toEqual([undefined, undefined]);
+    it("isn't asked about if the stop succeeds", async () => {
+      api.stop.mockResolvedValue(provider === "gcp" ? [{}] : { wait });
+      expect(await stops(provider)).toBe("stopped");
+      expect(api.get).not.toHaveBeenCalled();
+    });
   });
 
-  it.each<[string, Error]>([
-    ["a connection that broke", error("terminated")],
-    ["without a code", error("Connection terminated unexpectedly")],
-    ["a server error", error("backend is not running", { status: 503 })],
-    ["gRPC 14", error("upstream terminated", { code: 14 })],
-    ["another refusal", error("quota exceeded", { status: 409 })],
-  ])("it may still run: %s", async (_, err) => {
-    const thrown = await stops(err);
-    expect(thrown[0]).toBe(err);
-    expect(thrown[1]).toBe(err);
+  describe("a stop that was accepted and then fails", () => {
+    it.each<[string, any]>([
+      ["the operation isn't found", error("operation x", { code: 5 })],
+      ["not found, another code", error("route not found", { code: 14 })],
+    ])("only the instance counts: %s", async (_, err) => {
+      api.stop.mockResolvedValue(
+        provider === "gcp" ? [{ name: "op", status: "RUNNING" }] : { wait },
+      );
+      wait.mockRejectedValue(err);
+      api.get.mockResolvedValue(instance("RUNNING"));
+      expect(await stops(provider)).toBe(err);
+      api.get.mockResolvedValue(instance(stopped));
+      expect(await stops(provider)).toBe("stopped");
+    });
   });
+
+  describe("looking at a VM", () => {
+    const missing = { status: "missing", instance: undefined };
+
+    it("is missing if the provider says so", async () => {
+      api.get.mockRejectedValue(error("x", { code: 5 }));
+      expect(await inspectProviderComputeVm(vm)).toEqual(missing);
+      expect(api.get).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(unknown)("isn't known: %s", async (_, err) => {
+      api.get.mockRejectedValue(err);
+      await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
+    });
+
+    it.each([
+      ["running", "RUNNING"],
+      ["stopped", stopped],
+      ["stopping", "STOPPING"],
+    ])("is %s", async (status, state) => {
+      api.get.mockResolvedValue(instance(state));
+      expect(await inspectProviderComputeVm(vm)).toMatchObject({
+        status,
+        instance: { instance_id: "id-own", status: state },
+      });
+    });
+
+    // two answers that contradict each other
+    it("isn't missing or stopped if only its status can't be read", async () => {
+      const err = error("route not found", { code: 14 });
+      api.get
+        .mockResolvedValueOnce(instance("RUNNING"))
+        .mockRejectedValueOnce(err);
+      await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
+
+      const { cloud } = getComputeProviderAdapter(provider);
+      const gone = error("x", { code: 5 });
+      jest.spyOn(cloud, "getStatus").mockRejectedValue(gone);
+      api.get.mockResolvedValue(instance("RUNNING"));
+      await expect(inspectProviderComputeVm(vm)).rejects.toBe(gone);
+    });
+
+    it("isn't missing if its network is", async () => {
+      const adapter = getComputeProviderAdapter(provider);
+      api.get.mockResolvedValue(instance("RUNNING"));
+      for (const err of [
+        error("subnetwork x", { code: 5 }),
+        error("The resource 'x' was not found", { status: 404 }),
+        error("security group not found"),
+      ]) {
+        for (const part of [
+          jest.mocked(adapter.assertInstanceSecurity),
+          jest.mocked(adapter.resolveSubnetwork),
+        ]) {
+          part.mockRejectedValueOnce(err);
+          await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
+        }
+      }
+    });
+  });
+});
+
+it("a Google operation that fails without a code: the VM may run", async () => {
+  gcp.stop.mockResolvedValue([
+    {
+      name: "op",
+      status: "DONE",
+      error: { errors: [{ code: "RESOURCE_NOT_FOUND", message: "disk x" }] },
+    },
+  ]);
+  gcp.get.mockResolvedValue(PROVIDERS.gcp.instance("RUNNING"));
+  expect(await stops("gcp")).toEqual(error("RESOURCE_NOT_FOUND: disk x"));
+  gcp.get.mockRejectedValue(error("x", { code: 5 }));
+  expect(await stops("gcp")).toBe("stopped");
+});
+
+it("a leftover at Google whose zone isn't known isn't gone", async () => {
+  await expect(stopLeftover("gcp", null)).rejects.toThrow(
+    "gcp.stopHost requires zone",
+  );
 });

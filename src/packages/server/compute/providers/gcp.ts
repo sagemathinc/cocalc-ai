@@ -35,6 +35,7 @@ import {
   computeDeploymentNamespace,
 } from "../resource-names";
 import {
+  hasNotFoundCode,
   isProviderNotFound,
   managedVmBootstrapScript,
   managedWindowsSshKeysScript,
@@ -860,8 +861,7 @@ async function detachGcpHomeVolume(
       instance: vm.provider_instance_id,
     });
   } catch (err) {
-    const code = (err as { code?: number })?.code;
-    if (code === 404 || code === 5 || isProviderNotFound(err)) return;
+    if (hasNotFoundCode(err)) return;
     throw err;
   }
   if (instance.status !== "TERMINATED")

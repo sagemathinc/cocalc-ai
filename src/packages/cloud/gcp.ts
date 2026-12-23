@@ -2781,9 +2781,13 @@ export class GcpProvider implements CloudProvider {
   async getInstance(
     runtime: HostRuntime,
     creds: any,
+    opts?: { strict?: boolean },
   ): Promise<RemoteInstance | undefined> {
     const credentials = parseCredentials(creds ?? {});
-    if (!runtime.zone) return undefined;
+    if (!runtime.zone) {
+      if (opts?.strict) throw new Error("gcp.getInstance requires zone");
+      return undefined;
+    }
     const client = new InstancesClient(credentials);
     const [instance] = await client.get({
       project: credentials.projectId,
