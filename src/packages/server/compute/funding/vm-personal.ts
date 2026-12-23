@@ -43,6 +43,7 @@ import {
 import type { PersonalVmApprovalReview } from "./approval-personal";
 import { withFundingAccountTransaction } from "./backing";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
+import { pendingComputeVolumeGrowth } from "../volume-billing-terms";
 import { getComputeFundingPolicyInTransaction } from "./policy";
 import { loadFundingExposureBudget } from "./exposure";
 import { resolvePersonalResourceReview } from "./resource-review";
@@ -328,6 +329,7 @@ export async function reviewedHomeVolume(
     !volume.ready_at ||
     volume.attached_vm_id !== vm.id ||
     volume.desired_size_gb !== volume.size_gb ||
+    pendingComputeVolumeGrowth(volume) ||
     volume.state !== "ready" ||
     volume.attachment_state !== "attached" ||
     (volume.metadata.billing.course_funding?.growth ?? []).some(

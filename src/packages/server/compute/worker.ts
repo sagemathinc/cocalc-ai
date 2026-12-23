@@ -187,10 +187,16 @@ import {
   markComputeVolumeTermsApplied,
   computeVolumeTermsUnapplied,
   clearComputeVolumePendingFundingMode,
+  confirmComputeVolumeSize,
   healComputeVolumeEqualModePending,
   updateComputeVolume,
 } from "./volume-db";
-import { volumeBillingTermsStart } from "./volume-billing-terms";
+import type { ComputeVolumeUpdates } from "./volume-db";
+import {
+  computeVolumeGrowthCancelled,
+  volumeBillingTermsStart,
+  volumeBillingTermsVersion,
+} from "./volume-billing-terms";
 import {
   computeOrphanId,
   observeComputeOrphan,
@@ -548,6 +554,7 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
+      terms_version: volumeBillingTermsVersion(volume),
     });
     return;
   }
@@ -557,10 +564,19 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
   //  the stored row right before: its deletion closes its billing)
   if (await volumeDeletedOrDeleting(volume.id)) return;
   if (volume.funding_mode === "site-funded") {
+    // (its switch to site funding closed the account's purchase; one left or
+    //  opened since then ends at that switch. This runs every few minutes, so
+    //  an attempt that lost its lease can be here after a switch back to the
+    //  account: its older terms_version can't close that purchase, and the
+    //  renewal stops it from recording the site's time again)
+    const siteSince = volume.metadata?.billing?.funding_since;
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
+      terms_version: volumeBillingTermsVersion(volume),
+      ...(siteSince ? { ended_at: new Date(siteSince) } : {}),
     });
+    await renewCurrentComputeWorkLease();
     const endedAt = await recordSiteFundedVolumeInterval(volume);
     await updateComputeVolume(volume.id, {
       billing_state: "site-funded-storage",
@@ -591,6 +607,7 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     // (a purchase for these terms starts when they began: ready_at for the
     //  first, the time of the change for any later one, kept across retries)
     started_at: volumeBillingTermsStart(volume),
+    terms_version: volumeBillingTermsVersion(volume),
   });
   // (deleted while it was being opened: closed again at once, at its
   //  deletion time if that is earlier, so nothing after it is charged)
@@ -602,6 +619,20 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
       account_id: volume.owner_account_id,
       host_id: volume.id,
       ended_at: deletedAt < now ? deletedAt : now,
+    });
+    return;
+  }
+  // (another funding took over meanwhile, so this attempt was superseded: what
+  //  it may have opened ends at that switch. The new funding's own purchase
+  //  has newer terms, so it stays)
+  if (raced.funding_mode !== volume.funding_mode) {
+    await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: volume.owner_account_id,
+      host_id: volume.id,
+      terms_version: volumeBillingTermsVersion(volume),
+      ended_at: raced.metadata?.billing?.funding_since
+        ? new Date(raced.metadata.billing.funding_since)
+        : new Date(),
     });
     return;
   }
@@ -625,10 +656,10 @@ async function markVolumeTermsApplied(volume: ComputeVolumeRow) {
  * after every successful volume action, by the funding sweep and by the API:
  * a funding switch requested but not applied (its own work, so a request
  * accepted while other work ran isn't stranded); billing left closed or
- * mid-switch with no purchase for the current funding (reopened); and a
- * stored rate not yet applied (the resize work reconciles billing at an
- * equal size). Nothing for a volume deleted or being deleted, or course
- * funded. */
+ * mid-switch with no purchase for the current funding (reopened); a rate not
+ * yet applied (work that only reconciles billing, so it never depends on
+ * growth still pending at the provider); and a cancelled growth to settle.
+ * Nothing for a volume deleted or being deleted, or course funded. */
 export async function enqueueVolumeBillingFollowUps(volumeId: string) {
   const volume = await getComputeVolumeById(volumeId);
   if (
@@ -651,7 +682,8 @@ export async function enqueueVolumeBillingFollowUps(volumeId: string) {
     });
   } else if (
     volume.billing_state === "transitioning" ||
-    volume.billing_state === "closed"
+    volume.billing_state === "closed" ||
+    computeVolumeTermsUnapplied(volume)
   ) {
     await enqueueComputeWork({
       resource_kind: "volume",
@@ -661,12 +693,12 @@ export async function enqueueVolumeBillingFollowUps(volumeId: string) {
       payload: { funding_mode: volume.funding_mode },
     });
   }
-  if (computeVolumeTermsUnapplied(volume)) {
+  if (computeVolumeGrowthCancelled(volume)) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
       action: "resize_volume",
-      idempotency_key: `terms:${volume.id}:${billing.rate_since}`,
+      idempotency_key: `cancel-growth:${volume.id}:${Date.now()}`,
     });
   }
 }
@@ -679,12 +711,21 @@ async function closeVolumeBilling(
   at: Date = closeTimeFor(volume),
 ) {
   if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // (only the purchase for these terms, or older ones: a switch's attempt that
+  //  lost its lease can't close the purchase opened since. A deleted volume
+  //  keeps none, whatever its terms)
+  const expected = volume.deleted_at
+    ? {}
+    : { terms_version: volumeBillingTermsVersion(volume) };
+  await renewCurrentComputeWorkLease();
   if (volume.funding_mode === "site-funded") {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
       ended_at: at,
+      ...expected,
     });
+    await renewCurrentComputeWorkLease();
     const endedAt = await recordSiteFundedVolumeInterval(volume, at);
     await updateComputeVolume(volume.id, {
       billing_state: "closed",
@@ -696,6 +737,7 @@ async function closeVolumeBilling(
     account_id: volume.owner_account_id,
     host_id: volume.id,
     ended_at: at,
+    ...expected,
   });
   await updateComputeVolume(volume.id, {
     billing_state: "closed",
@@ -726,21 +768,35 @@ async function recordSiteFundedVolumeInterval(
   const startedAt = new Date(
     Math.min(endedAt.valueOf(), Math.max(from.valueOf(), readyAt.valueOf())),
   );
-  const rate = volume.metadata?.billing?.rate;
-  const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
-  await recordSiteFundedUsage({
-    resource: volume,
-    resource_kind: "volume",
-    usage_kind: "storage",
-    started_at: startedAt,
-    ended_at: endedAt,
-    quantity: seconds,
-    unit: "seconds",
-    provider_cost_usd:
-      (seconds / 3600) *
-      Number(rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd ?? 0),
-    metadata: { pricing_snapshot: rate?.pricing_snapshot },
-  });
+  // (each rate for its own time: those that ended since the last record, then
+  //  the current one)
+  const { rate, past_rates = [] } = volume.metadata?.billing ?? {};
+  let start = startedAt;
+  for (const segment of [...past_rates, { rate, until: endedAt }]) {
+    const end = new Date(
+      Math.min(endedAt.valueOf(), new Date(segment.until).valueOf()),
+    );
+    if (!(end > start)) continue;
+    const seconds = (end.valueOf() - start.valueOf()) / 1000;
+    await recordSiteFundedUsage({
+      resource: volume,
+      resource_kind: "volume",
+      usage_kind: "storage",
+      started_at: start,
+      ended_at: end,
+      quantity: seconds,
+      unit: "seconds",
+      provider_cost_usd:
+        (seconds / 3600) *
+        Number(
+          segment.rate?.provider_hourly_cost_usd ??
+            segment.rate?.hourly_cost_usd ??
+            0,
+        ),
+      metadata: { pricing_snapshot: segment.rate?.pricing_snapshot },
+    });
+    start = end;
+  }
   return endedAt;
 }
 
@@ -3210,14 +3266,13 @@ async function provisionOnce(
         `previously ready compute volume '${volume.name}' is missing at the provider`,
       );
     }
-    volume = (await updateComputeVolume(volume.id, {
+    // (what was observed: growth still pending at the provider stays pending)
+    volume = await recordObservedVolumeSize(volume, disk.size_gb, {
       state: "ready",
-      size_gb: volume.desired_size_gb,
-      effective_size_gb: disk.size_gb,
       ready_at: volume.ready_at ?? new Date(),
       error: null,
       metadata: { ...(volume.metadata ?? {}), provider: disk },
-    }))!;
+    });
   }
   provisioning = await ensureVmPublicAddress(provisioning);
   await refreshCourseVmForProvider(provisioning);
@@ -3781,6 +3836,24 @@ async function remove(vm: ComputeVmRow) {
   }
 }
 
+/** A disk seen at the provider, recorded on its volume: see
+ * confirmComputeVolumeSize. A course volume's growth slice starts first. */
+async function recordObservedVolumeSize(
+  volume: ComputeVolumeRow,
+  size_gb: number,
+  updates: ComputeVolumeUpdates,
+  opts?: { settle_cancelled?: boolean },
+): Promise<ComputeVolumeRow> {
+  await recordCourseVolumeGrowth(volume, size_gb);
+  const result = await confirmComputeVolumeSize(
+    volume.id,
+    size_gb,
+    updates,
+    opts,
+  );
+  return result.volume;
+}
+
 async function provisionVolume(volume: ComputeVolumeRow) {
   if (volume.desired_state === "deleted") return await deleteVolume(volume);
   if (hasCourseVolumeFunding(volume)) {
@@ -3801,14 +3874,12 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     await refreshCourseVolumeForProvider(provisioning),
   );
   await renewCurrentComputeWorkLease();
-  const next = (await updateComputeVolume(volume.id, {
+  const next = await recordObservedVolumeSize(volume, disk.size_gb, {
     state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: disk.size_gb,
     ready_at: volume.ready_at ?? new Date(),
     error: null,
     metadata: { ...(volume.metadata ?? {}), provider: disk },
-  }))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_kind: "worker",
@@ -3830,32 +3901,46 @@ async function resizeVolume(volume: ComputeVolumeRow) {
   if (volume.desired_size_gb === volume.size_gb) {
     // (nothing to grow: a repricing at the same size, or a retry after the
     //  provider confirmed the size but billing wasn't reconciled; billing
-    //  only for a volume that exists)
+    //  only for a volume that exists. Growth cancelled meanwhile is settled by
+    //  what the provider has: dropped, or billed if the disk did grow)
+    if (volume.ready_at && computeVolumeGrowthCancelled(volume)) {
+      const disk = await inspectProviderComputeVolume(volume);
+      await renewCurrentComputeWorkLease();
+      if (disk)
+        volume = await recordObservedVolumeSize(
+          volume,
+          disk.size_gb,
+          { state: "ready", error: null },
+          { settle_cancelled: true },
+        );
+    }
     if (volume.ready_at && !volume.deleted_at)
       await reconcileVolumeBilling(volume);
     return;
   }
   await updateComputeVolume(volume.id, { state: "resizing", error: null });
-  await resizeProviderComputeVolume(volume);
-  await renewCurrentComputeWorkLease();
-  if (hasCourseVolumeFunding(volume)) {
-    const disk = await inspectProviderComputeVolume(volume);
-    if (
-      !disk ||
-      disk.size_gb <
-        effectiveComputeVolumeSizeGb(volume.provider, volume.desired_size_gb)
-    )
-      throw new Error("Volume growth is not yet confirmed by the provider");
-    await recordCourseVolumeGrowth(volume, disk.size_gb);
+  const course = hasCourseVolumeFunding(volume);
+  const needed = effectiveComputeVolumeSizeGb(
+    volume.provider,
+    volume.desired_size_gb,
+  );
+  // (a retry may find the disk already grown)
+  let disk = course ? undefined : await inspectProviderComputeVolume(volume);
+  if (!disk || !(disk.size_gb >= needed)) {
+    await resizeProviderComputeVolume(volume);
+    await renewCurrentComputeWorkLease();
+    // (the size is read back: the provider's answer to the resize, or none,
+    //  doesn't prove that the disk has grown, and an unknown size is no proof)
+    disk = await inspectProviderComputeVolume(volume);
   }
-  const next = (await updateComputeVolume(volume.id, {
+  await renewCurrentComputeWorkLease();
+  if (!disk || !(disk.size_gb >= needed)) {
+    const message = "Volume growth is not yet confirmed by the provider";
+    if (course) throw new Error(message);
+    throw new RetryableComputeWorkError(message, new Date(Date.now() + 15_000));
+  }
+  const next = await recordObservedVolumeSize(volume, disk.size_gb, {
     state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: effectiveComputeVolumeSizeGb(
-      volume.provider,
-      volume.desired_size_gb,
-    ),
-    resized_at: new Date(),
     // (a resize the provider confirmed means the disk exists: a volume marked
     //  ready has ready_at, so its billing opens; an earlier value is kept)
     ready_at: volume.ready_at ?? new Date(),
@@ -3864,7 +3949,7 @@ async function resizeVolume(volume: ComputeVolumeRow) {
       ...(volume.metadata ?? {}),
       filesystem_resize_pending: !!volume.attached_vm_id,
     },
-  }))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_kind: "worker",
@@ -3997,7 +4082,6 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
   ) {
     return await resizeVolume(volume);
   }
-  await recordCourseVolumeGrowth(volume, observed.size_gb);
   const attachedVm = volume.attached_vm_id
     ? await getComputeVmById(volume.attached_vm_id)
     : undefined;
@@ -4005,27 +4089,28 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
     attachedVm && volumeAttachedToVm(observed.users, attachedVm)
   );
   const attachedElsewhere = observed.users.length > 0 && !attachedToExpectedVm;
-  const next = await updateComputeVolume(volume.id, {
-    state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: observed.size_gb,
-    ready_at: volume.ready_at ?? new Date(),
-    // (growth found done here, its own work having failed after the provider
-    //  grew the disk: the larger size is charged from now)
-    ...(volume.ready_at && volume.size_gb < volume.desired_size_gb
-      ? { resized_at: new Date() }
-      : {}),
-    attachment_state: attachedElsewhere
-      ? "unknown"
-      : attachedToExpectedVm
-        ? "attached"
-        : volume.attached_vm_id
-          ? "reserved"
-          : "detached",
-    error: null,
-    metadata: { ...(volume.metadata ?? {}), provider: observed },
-  });
-  if (next && hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
+  // (growth found done here, its own work having failed after the provider
+  //  grew the disk, is charged from now: rate_since makes billing owe it, and
+  //  the follow-ups after this work, and the sweep, queue it until applied)
+  const next = await recordObservedVolumeSize(
+    volume,
+    observed.size_gb,
+    {
+      state: "ready",
+      ready_at: volume.ready_at ?? new Date(),
+      attachment_state: attachedElsewhere
+        ? "unknown"
+        : attachedToExpectedVm
+          ? "attached"
+          : volume.attached_vm_id
+            ? "reserved"
+            : "detached",
+      error: null,
+      metadata: { ...(volume.metadata ?? {}), provider: observed },
+    },
+    { settle_cancelled: computeVolumeGrowthCancelled(volume) },
+  );
+  if (hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
 }
 
 async function reconcileRetainedVolume(volume: ComputeVolumeRow) {

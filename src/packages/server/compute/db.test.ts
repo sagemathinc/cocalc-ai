@@ -39,7 +39,7 @@ import {
   clearComputeVolumePendingFundingMode,
   markComputeVolumeTermsApplied,
   recordComputeVolumeFundingSwitch,
-  setComputeVolumeBillingRate,
+  requestComputeVolumeSize,
   getComputeVolumeById,
   insertComputeVolume,
   enqueueComputeVolumeReconciliation,
@@ -1110,6 +1110,12 @@ describe("compute volume durable state", () => {
   });
 });
 
+/** A rate at the volume's current size, by its own writer. */
+async function setRate(id: string, rate: Record<string, any>) {
+  const { size_gb } = (await getComputeVolumeById(id))!;
+  await requestComputeVolumeSize(id, { size_gb, rate });
+}
+
 describe("one funding switch at a time", () => {
   it("a switch to another target while one is pending: refused, nothing written; the same target is accepted", async () => {
     const volume = await insertComputeVolume(volumeInput());
@@ -1182,13 +1188,13 @@ describe("the writers of a volume's billing terms, on the stored row", () => {
 
   it("terms are marked applied only for the rate still stored", async () => {
     const volume = await insertComputeVolume(volumeInput());
-    await setComputeVolumeBillingRate(volume.id, {
+    await setRate(volume.id, {
       hourly_cost_usd: "0.36",
       pricing_snapshot: { version: 1 },
     });
     const first = (await getComputeVolumeById(volume.id))!.metadata.billing
       .rate_since;
-    await setComputeVolumeBillingRate(volume.id, {
+    await setRate(volume.id, {
       hourly_cost_usd: "0.72",
       pricing_snapshot: { version: 1 },
     });
@@ -1274,6 +1280,8 @@ describe("a volume's billing terms belong to their own writers", () => {
       metadata: {
         billing: {
           rate: { hourly_cost_usd: "9" },
+          requested: { size_gb: 20, rate: { hourly_cost_usd: "9" } },
+          past_rates: [],
           rate_since: "2026-01-01T00:00:00Z",
           rate_applied_since: "2026-01-01T00:00:00Z",
           funding_since: "2026-01-01T00:00:00Z",
@@ -1355,9 +1363,9 @@ describe("a compute volume's billing metadata", () => {
 describe("a funding switch begins only on a live volume", () => {
   async function volumeWith(patch: Partial<ComputeVolumeRow>) {
     const volume = await insertComputeVolume(volumeInput());
-    await updateComputeVolume(volume.id, patch);
     // (the rate is a server-owned term: written by its own writer)
-    await setComputeVolumeBillingRate(volume.id, { hourly_cost_usd: "1" });
+    await setRate(volume.id, { hourly_cost_usd: "1" });
+    await updateComputeVolume(volume.id, patch);
     return volume;
   }
 

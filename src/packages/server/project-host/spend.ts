@@ -749,6 +749,36 @@ export async function rotateDedicatedHostPostpaidSegmentForCalendarMonthLocal(op
   });
 }
 
+// (a caller whose work was taken over by another attempt can be this late:
+//  the purchase opened since isn't the one it means)
+async function hasPurchaseForNewerTermsLocal({
+  account_id,
+  host_id,
+  terms_version,
+  client,
+}: {
+  account_id: string;
+  host_id: string;
+  terms_version?: Date | string | number | null;
+  client: PoolClient;
+}): Promise<boolean> {
+  if (terms_version == null) return false;
+  const { rows } = await client.query<{ terms_version: string | null }>(
+    `SELECT description->>'terms_version' AS terms_version FROM purchases
+      WHERE account_id=$1 AND service='dedicated-host' AND tag=$2
+      ORDER BY id DESC LIMIT 1`,
+    [account_id, purchaseTag(host_id)],
+  );
+  const latest = rows[0]?.terms_version;
+  if (!latest || !(new Date(latest) > new Date(terms_version))) return false;
+  logger.warn("ignored a purchase change for superseded billing terms", {
+    host_id,
+    terms_version: new Date(terms_version),
+    latest,
+  });
+  return true;
+}
+
 async function closeDedicatedHostPurchaseSessionUnlocked({
   account_id,
   host_id,
@@ -818,6 +848,7 @@ export async function closeDedicatedHostPurchaseSessionLocal(
   await withDedicatedHostPurchaseMutation({
     ...opts,
     fn: async (client) => {
+      if (await hasPurchaseForNewerTermsLocal({ ...opts, client })) return;
       await closeDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,
@@ -841,6 +872,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   hourly_cost_usd,
   pricing_snapshot,
   started_at,
+  terms_version,
   client,
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
@@ -868,6 +900,14 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
       pricing_snapshot,
     )
   ) {
+    if (terms_version != null) {
+      await client.query(
+        `UPDATE purchases
+            SET description=description || jsonb_build_object('terms_version',$2::text)
+          WHERE id=$1`,
+        [newest.id, new Date(terms_version).toISOString()],
+      );
+    }
     if (funding_lane === "credit") {
       await rotateDedicatedHostPostpaidSegmentForCalendarMonthUnlocked({
         account_id,
@@ -921,6 +961,9 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
     funding_lane,
     hourly_cost_usd: normalizedRate,
     pricing_snapshot,
+    ...(terms_version != null
+      ? { terms_version: new Date(terms_version).toISOString() }
+      : {}),
   };
   await createPurchase({
     account_id,
@@ -966,6 +1009,7 @@ export async function reconcileDedicatedHostPurchaseSessionLocal(
   await withDedicatedHostPurchaseMutation({
     ...opts,
     fn: async (client) => {
+      if (await hasPurchaseForNewerTermsLocal({ ...opts, client })) return;
       await reconcileDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,

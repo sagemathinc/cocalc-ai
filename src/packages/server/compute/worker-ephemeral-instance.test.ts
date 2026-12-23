@@ -87,6 +87,10 @@ jest.mock("./volume-db", () => ({
     volumeUpdates.push(patch);
     return { ...volumeRow, ...patch };
   },
+  confirmComputeVolumeSize: async (_id: string, observed: any, patch: any) => {
+    volumeUpdates.push({ ...patch, effective_size_gb: observed });
+    return { volume: { ...volumeRow, ...patch }, grown: false };
+  },
 }));
 jest.mock("../cloud/dns", () => ({
   ...jest.requireActual("../cloud/dns"),

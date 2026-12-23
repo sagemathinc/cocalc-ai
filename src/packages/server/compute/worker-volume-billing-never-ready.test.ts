@@ -53,10 +53,19 @@ jest.mock("./volume-db", () => ({
   markComputeVolumeTermsApplied: async () => undefined,
   healComputeVolumeEqualModePending: async () => undefined,
   clearComputeVolumePendingFundingMode: async () => undefined,
-  setComputeVolumeBillingRate: async () => ({
-    volume: volumeRow,
-    changed: false,
-  }),
+  // (the requested size becomes the volume's once the disk is that large)
+  confirmComputeVolumeSize: async (_id: string, observed: any, patch: any) => {
+    const grown =
+      volumeRow.desired_size_gb > volumeRow.size_gb &&
+      observed >= volumeRow.desired_size_gb;
+    volumeRow = {
+      ...volumeRow,
+      ...patch,
+      effective_size_gb: observed,
+      ...(grown ? { size_gb: volumeRow.desired_size_gb } : {}),
+    };
+    return { volume: volumeRow, grown };
+  },
 }));
 // (the provider: a disk observed at the sizes the test sets, resized on
 //  request)
@@ -220,7 +229,8 @@ it("a disk found at 50 GB for a volume never ready, desired 60: the confirmed re
       idempotency_key: `reconcile-${Math.random()}`,
     } as any);
   const before = Date.now();
-  observedSizes = [50];
+  // (seen at 50 before the resize, and at 60 after it)
+  observedSizes = [50, 50, 60];
   await reconcile();
   expect(resizes).toEqual([60]);
   expect(volumeRow.state).toBe("ready");

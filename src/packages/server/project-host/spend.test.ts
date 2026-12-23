@@ -1221,4 +1221,75 @@ describe("dedicated host spend accounting", () => {
     expect(rows[1].period_start.toISOString()).toBe(closed.toISOString());
     expect(rows[1].period_end).toBeNull();
   });
+
+  describe("terms_version: which billing terms a caller has", () => {
+    const at = (hour: number) => new Date(Date.UTC(2026, 10, 3, hour));
+    async function session() {
+      const ids = { account_id: await account(), host_id: uuid() };
+      return {
+        open: (hourly_cost_usd: string, version?: Date, started_at = version) =>
+          reconcileDedicatedHostPurchaseSessionLocal({
+            ...ids,
+            resource_kind: "compute-volume",
+            provider: "gcp",
+            region: "us-central1",
+            billing_state: "stopped",
+            funding_lane: "prepaid",
+            hourly_cost_usd,
+            pricing_snapshot: pricingSnapshot(hourly_cost_usd),
+            started_at,
+            terms_version: version,
+          }),
+        close: (terms_version?: Date) =>
+          closeDedicatedHostPurchaseSessionLocal({
+            ...ids,
+            ended_at: at(9),
+            terms_version,
+          }),
+        rows: async () =>
+          (
+            await getPool().query(
+              `SELECT cost_per_hour::float AS rate, period_end IS NULL AS open
+                 FROM purchases WHERE account_id=$1 AND service='dedicated-host' ORDER BY id`,
+              [ids.account_id],
+            )
+          ).rows,
+      };
+    }
+
+    it("older than the open purchase's: neither closes nor replaces it; the same, a newer or none does", async () => {
+      for (const version of [at(5), at(6), undefined]) {
+        const { open, close, rows } = await session();
+        await open("0.36", at(5));
+        await close(at(4));
+        await open("0.18", at(4));
+        expect(await rows()).toEqual([{ rate: 0.36, open: true }]);
+        await close(version);
+        expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+      }
+    });
+
+    it("an older caller doesn't open one after newer terms were closed", async () => {
+      const { open, close, rows } = await session();
+      await open("0.36", at(5));
+      await close(at(5));
+      await open("0.18", at(4));
+      expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+    });
+
+    it("a purchase kept for newer terms at the same rate is theirs", async () => {
+      const { open, close, rows } = await session();
+      await open("0.36", at(4));
+      await open("0.36", at(6));
+      await close(at(5));
+      expect(await rows()).toEqual([{ rate: 0.36, open: true }]);
+    });
+
+    it("a purchase from before there was a version: any caller closes it", async () => {
+      const { open, close, rows } = await session();
+      await open("0.36", undefined, at(5));
+      await close(at(4));
+      expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+    });
+  });
 });

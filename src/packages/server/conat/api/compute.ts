@@ -130,11 +130,15 @@ import {
   listOwnedComputeVolumes,
   listProjectComputeVolumes,
   resolveProjectComputeVolume,
+  requestComputeVolumeSize,
   resolveOwnedComputeVolume,
-  setComputeVolumeBillingRate,
   computeVolumeTermsUnapplied,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
+import {
+  computeVolumeSizeRequestError,
+  pendingComputeVolumeGrowth,
+} from "@cocalc/server/compute/volume-billing-terms";
 import {
   effectiveComputeVolumeSizeGb,
   validComputeVolumeSizeIncrement,
@@ -1772,6 +1776,11 @@ async function resizeVolumeLocal(opts: {
   if (sizeGb < volume.size_gb) {
     throw new Error("compute volumes cannot be shrunk");
   }
+  if (!hasCourseVolumeFunding(volume)) {
+    // (checked again when it is written)
+    const refused = computeVolumeSizeRequestError(volume, sizeGb);
+    if (refused) throw new Error(refused);
+  }
   const effectiveSizeGb = effectiveComputeVolumeSizeGb(volume.provider, sizeGb);
   const customerVolumeRate = await estimateDedicatedHostRate({
     provider: volume.provider,
@@ -1846,27 +1855,20 @@ async function resizeVolumeLocal(opts: {
       `compute volume funding transition to '${pendingFundingMode}' is already pending`,
     );
   }
-  // (a funding change: marked pending on the stored row first, refused if a
-  //  switch to another target is pending meanwhile, before anything else is
-  //  written)
-  if (
-    fundingChanging &&
-    !(await beginComputeVolumeFundingTransition(volume.id, fundingMode))
-  ) {
-    throw new Error(
-      "the volume is deleted or being deleted, or another funding switch is pending",
-    );
-  }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_size_gb: sizeGb,
-    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
-    authorized_monthly_cost: monthlyCost.toFixed(6),
-    state: sizeGb === volume.size_gb ? volume.state : "resizing",
-    error: null,
-  }))!;
-  // (the rate, on the stored row: a new rate or snapshot takes effect now,
-  //  rate_since; the same one changes nothing)
-  const repriced = await setComputeVolumeBillingRate(volume.id, volumeRate);
+  // (the size, its rate and a funding change, all or nothing, decided on the
+  //  stored row: refused if other growth or another switch is pending. Growth
+  //  is billed once the provider confirms it; the same size at a new rate or
+  //  snapshot from now; the same request again changes nothing)
+  const next = await requestComputeVolumeSize(volume.id, {
+    size_gb: sizeGb,
+    rate: volumeRate,
+    funding_mode: fundingChanging ? fundingMode : undefined,
+    updates: {
+      monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
+      authorized_monthly_cost: monthlyCost.toFixed(6),
+      error: null,
+    },
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -1887,14 +1889,11 @@ async function resizeVolumeLocal(opts: {
       payload: { funding_mode: fundingMode },
     });
   }
-  // (growth, or a stored rate not yet applied to billing, new now or from an
-  //  earlier request whose work was lost: the resize work reconciles the
-  //  billing either way; if that work is suppressed by one already running,
-  //  the worker queues it again when that one finishes)
-  if (
-    sizeGb > volume.size_gb ||
-    (repriced && computeVolumeTermsUnapplied(repriced.volume))
-  ) {
+  // (growth to do or to cancel, or a stored rate not yet applied to billing,
+  //  new now or from an earlier request whose work was lost: the resize work
+  //  does each. If it is suppressed by one already running, that one did the
+  //  same growth, and the worker queues whatever else is owed after it)
+  if (pendingComputeVolumeGrowth(next) || computeVolumeTermsUnapplied(next)) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
@@ -1902,7 +1901,7 @@ async function resizeVolumeLocal(opts: {
       idempotency_key: opts.idempotency_key,
     });
   }
-  return publicVolume(repriced?.volume ?? next);
+  return publicVolume(next);
 }
 
 async function setVolumeFundingModeLocal(opts: {

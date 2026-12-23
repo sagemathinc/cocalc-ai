@@ -4,10 +4,20 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import getPool from "@cocalc/database/pool";
+import type { PoolClient } from "@cocalc/database/pool";
+import { toDecimal } from "@cocalc/util/money";
 import { COMPUTE_VOLUME_V2_SQL } from "./contract";
 import { enqueueComputeWork } from "./db";
 import type { ComputeVolumeRow } from "./types";
+import {
+  cancelsComputeVolumeGrowth,
+  computeVolumeGrowthCancelled,
+  computeVolumeSizeRequestError,
+  pendingComputeVolumeGrowth,
+} from "./volume-billing-terms";
+import { effectiveComputeVolumeSizeGb } from "./volume-size";
 import { computeWorkLeaseSql, requireFencedResourceUpdate } from "./work-lease";
 
 const pool = () => getPool();
@@ -118,8 +128,11 @@ export async function insertComputeVolume(
   }
 }
 
-export async function getComputeVolumeById(id: string) {
-  const { rows } = await pool().query<ComputeVolumeRow>(
+export async function getComputeVolumeById(
+  id: string,
+  { client }: { client?: PoolClient } = {},
+) {
+  const { rows } = await (client ?? pool()).query<ComputeVolumeRow>(
     "SELECT * FROM compute_volumes WHERE id=$1",
     [id],
   );
@@ -209,9 +222,17 @@ export async function listComputeVolumesForInventory() {
   return rows;
 }
 
+/** What updateComputeVolume may write: not the sizes, which are written only
+ * with their rate, by requestComputeVolumeSize and confirmComputeVolumeSize. */
+export type ComputeVolumeUpdates = Omit<
+  Partial<ComputeVolumeRow>,
+  "size_gb" | "desired_size_gb" | "resized_at"
+>;
+
 export async function updateComputeVolume(
   id: string,
-  updates: Partial<ComputeVolumeRow>,
+  updates: ComputeVolumeUpdates,
+  { client }: { client?: PoolClient } = {},
 ) {
   // (billing metadata is an object or absent: anything else, an array
   //  included, would lose the named billing terms, so it is refused)
@@ -224,8 +245,6 @@ export async function updateComputeVolume(
   }
   const allowed = new Set([
     "project_id",
-    "size_gb",
-    "desired_size_gb",
     "effective_size_gb",
     "funding_mode",
     "state",
@@ -233,7 +252,6 @@ export async function updateComputeVolume(
     "attached_vm_id",
     "attachment_state",
     "ready_at",
-    "resized_at",
     "detached_at",
     "deleted_at",
     "monthly_price_per_gb",
@@ -244,20 +262,24 @@ export async function updateComputeVolume(
     "metadata",
   ]);
   const entries = Object.entries(updates).filter(([key]) => allowed.has(key));
-  if (!entries.length) return await getComputeVolumeById(id);
+  if (!entries.length) return await getComputeVolumeById(id, { client });
   const values = entries.map(([, value]) => value);
   // Provider observations must not overwrite a concurrently renewed funding
   // binding or metering checkpoint carried in an older metadata snapshot.
   // Nor the volume's billing terms: its rate (with its pricing snapshot),
   // when its rate and funding took effect (rate_since, funding_since), which
-  // rate its billing has applied (rate_applied_since), and a pending funding
-  // switch (pending_funding_mode). Those are written only by their own
-  // writers on the stored row (setComputeVolumeBillingRate,
+  // rate its billing has applied (rate_applied_since), the rates before it not
+  // yet recorded for the site (past_rates), growth requested and not yet
+  // confirmed (requested), and a pending funding switch
+  // (pending_funding_mode). Those are written only by their own writers on
+  // the stored row (requestComputeVolumeSize, confirmComputeVolumeSize,
   // markComputeVolumeTermsApplied, recordComputeVolumeFundingSwitch,
   // beginComputeVolumeFundingTransition); any snapshot write keeps the row's
   // values, exactly (nested nulls included).
   const termKeys = [
     "rate",
+    "requested",
+    "past_rates",
     "rate_since",
     "rate_applied_since",
     "funding_since",
@@ -293,7 +315,7 @@ export async function updateComputeVolume(
         : `${key}=$${index + 2}`,
   );
   const lease = computeWorkLeaseSql(values.length + 2);
-  const { rows } = await pool().query<ComputeVolumeRow>(
+  const { rows } = await (client ?? pool()).query<ComputeVolumeRow>(
     `${lease.cte} UPDATE compute_volumes SET ${assignments.join(", ")}, updated_at=NOW()
      WHERE id=$1${lease.clause} RETURNING *`,
     [id, ...values, ...lease.values],
@@ -301,43 +323,232 @@ export async function updateComputeVolume(
   return requireFencedResourceUpdate(rows[0]);
 }
 
-/** A volume's rate (with its pricing snapshot), written on the stored row:
- * rate_since moves to now only when the rate or the snapshot differs from the
- * stored one (compared as numbers and as JSON), so a repeated request
- * changes nothing. Returns the row and whether the terms changed. */
-export async function setComputeVolumeBillingRate(
+async function withLockedVolume<T>(
   id: string,
-  rate: Record<string, any>,
-): Promise<{ volume: ComputeVolumeRow; changed: boolean } | undefined> {
-  const { rows } = await pool().query(
-    `WITH old AS (
-       SELECT id,
-              NOT (NULLIF(metadata#>>'{billing,rate,hourly_cost_usd}','')::numeric
-                     IS NOT DISTINCT FROM NULLIF($2::jsonb->>'hourly_cost_usd','')::numeric
-                   AND metadata#>'{billing,rate,pricing_snapshot}'
-                     IS NOT DISTINCT FROM $2::jsonb->'pricing_snapshot') AS changed
-         FROM compute_volumes WHERE id=$1 FOR UPDATE)
-     UPDATE compute_volumes v
-        SET metadata=COALESCE(v.metadata,'{}'::jsonb) || jsonb_build_object('billing',
-              COALESCE(v.metadata->'billing','{}'::jsonb)
-              || jsonb_build_object('rate',$2::jsonb)
-              || CASE WHEN old.changed
-                   THEN jsonb_build_object('rate_since',to_jsonb(clock_timestamp()))
-                   ELSE '{}'::jsonb END),
+  fn: (client: PoolClient, volume: ComputeVolumeRow) => Promise<T>,
+): Promise<T> {
+  const client = await pool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<ComputeVolumeRow>(
+      "SELECT * FROM compute_volumes WHERE id=$1 FOR UPDATE",
+      [id],
+    );
+    if (!rows[0]) throw new Error(`compute volume ${id} not found`);
+    const result = await fn(client, rows[0]);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** The sizes and the billing keys that go with them, in one statement: the
+ * only write of either (for a course volume's requested size and rate, see
+ * reserveCourseVolumeGrowth). */
+async function writeVolumeSizeTerms(
+  client: PoolClient,
+  id: string,
+  sizes: Pick<ComputeVolumeRow, "size_gb" | "desired_size_gb" | "resized_at">,
+  billing: Record<string, any>,
+  remove: string[] = [],
+) {
+  await client.query(
+    `UPDATE compute_volumes
+        SET size_gb=$2, desired_size_gb=$3, resized_at=COALESCE($4,resized_at),
+            metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
+              (COALESCE(metadata->'billing','{}'::jsonb) - $5::text[]) || $6::jsonb),
             updated_at=NOW()
-       FROM old WHERE v.id=old.id
-     RETURNING v.*, old.changed AS terms_changed`,
-    [id, JSON.stringify(rate)],
+      WHERE id=$1`,
+    [
+      id,
+      sizes.size_gb,
+      sizes.desired_size_gb,
+      sizes.resized_at ?? null,
+      remove,
+      JSON.stringify(billing),
+    ],
   );
-  if (!rows[0]) return undefined;
-  const { terms_changed, ...volume } = rows[0];
-  return { volume: volume as ComputeVolumeRow, changed: !!terms_changed };
+}
+
+// (compared as a number and as JSON)
+function sameVolumeRate(a: any, b: any): boolean {
+  const json = (x: any) => JSON.parse(JSON.stringify(x ?? null));
+  return (
+    a?.hourly_cost_usd != null &&
+    b?.hourly_cost_usd != null &&
+    toDecimal(a.hourly_cost_usd).eq(toDecimal(b.hourly_cost_usd)) &&
+    isDeepStrictEqual(json(a.pricing_snapshot), json(b.pricing_snapshot))
+  );
+}
+
+/** The billing keys of a rate that takes effect at `at`. rate_since says that
+ * billing owes this rate until it is recorded as applied. The site's cost is
+ * recorded only every few minutes, so for a site-funded volume the rate until
+ * now is kept with its end (past_rates). */
+function rateTakingEffect(
+  volume: ComputeVolumeRow,
+  rate: Record<string, any> | undefined,
+  at: Date,
+): Record<string, any> {
+  const billing = volume.metadata?.billing ?? {};
+  const until = at.toISOString();
+  return {
+    ...(rate ? { rate } : {}),
+    rate_since: until,
+    ...(rate && billing.rate && volume.funding_mode === "site-funded"
+      ? {
+          past_rates: [
+            ...(billing.past_rates ?? []),
+            { rate: billing.rate, until },
+          ],
+        }
+      : {}),
+  };
+}
+
+/** The size the owner asks for, with its rate (and optionally another
+ * funding), decided and written at once on the locked row.
+ *
+ * A larger size is only a request: desired_size_gb and billing.requested. The
+ * confirmed size_gb and billing.rate, which are what is billed, stay until
+ * confirmComputeVolumeSize. Asking for the current size cancels a pending
+ * request (its volume work finds out first whether the provider has grown the
+ * disk anyway); any other size is refused while one is pending. At the
+ * current size, a new rate or snapshot takes effect now. */
+export async function requestComputeVolumeSize(
+  id: string,
+  opts: {
+    size_gb: number;
+    rate: Record<string, any>;
+    updates?: ComputeVolumeUpdates;
+    funding_mode?: ComputeVolumeRow["funding_mode"];
+  },
+): Promise<ComputeVolumeRow> {
+  return await withLockedVolume(id, async (client, volume) => {
+    if (volume.deleted_at || volume.desired_state === "deleted")
+      throw new Error("the volume is deleted or being deleted");
+    const refused = computeVolumeSizeRequestError(volume, opts.size_gb);
+    if (refused) throw new Error(refused);
+    if (
+      opts.funding_mode &&
+      !(await beginComputeVolumeFundingTransition(id, opts.funding_mode, {
+        client,
+      }))
+    )
+      throw new Error("another funding switch is pending");
+    const now = new Date();
+    const pending = pendingComputeVolumeGrowth(volume);
+    const size_gb = cancelsComputeVolumeGrowth(volume, opts.size_gb)
+      ? volume.size_gb
+      : opts.size_gb;
+    const billing: Record<string, any> = {};
+    if (size_gb > volume.size_gb) {
+      billing.requested = {
+        size_gb,
+        rate: opts.rate,
+        since: pending?.since ?? now.toISOString(),
+      };
+    } else {
+      // (growth requested before `requested` was kept: recorded now, so it is
+      //  still billed if the provider did it)
+      if (pending) billing.requested = pending;
+      // (the same rate is stored too: its provider cost may differ)
+      Object.assign(
+        billing,
+        sameVolumeRate(volume.metadata?.billing?.rate, opts.rate)
+          ? { rate: opts.rate }
+          : rateTakingEffect(volume, opts.rate, now),
+      );
+    }
+    await writeVolumeSizeTerms(
+      client,
+      id,
+      { size_gb: volume.size_gb, desired_size_gb: size_gb },
+      billing,
+    );
+    return (await updateComputeVolume(
+      id,
+      {
+        ...opts.updates,
+        // (until its work has grown the disk, or settled a cancellation)
+        ...(billing.requested ? { state: "resizing" } : {}),
+      },
+      { client },
+    ))!;
+  });
+}
+
+/** What was seen at the provider, and the only place where a requested size
+ * becomes the volume's size: when the disk is seen to be at least that large,
+ * the size and its rate take effect together, now, and billing owes them
+ * (rate_since) until it has applied them. A smaller disk, or one whose size
+ * is unknown (0 or NaN), promotes nothing. A disk never shrinks, so an older
+ * observation can't promote wrongly either.
+ *
+ * settle_cancelled: a cancelled request is dropped if the disk was seen not
+ * to have grown. Only for the volume's own work, which never overlaps a
+ * resize, and only if the request was cancelled before the disk was read.
+ *
+ * Fenced by the work lease. */
+export async function confirmComputeVolumeSize(
+  id: string,
+  observed_size_gb: number | undefined,
+  updates: ComputeVolumeUpdates,
+  { settle_cancelled = false }: { settle_cancelled?: boolean } = {},
+): Promise<{ volume: ComputeVolumeRow; grown: boolean }> {
+  const observed = Number(observed_size_gb);
+  const known = Number.isFinite(observed) && observed > 0;
+  return await withLockedVolume(id, async (client, volume) => {
+    const pending = pendingComputeVolumeGrowth(volume);
+    const grown =
+      !!pending &&
+      known &&
+      observed >=
+        effectiveComputeVolumeSizeGb(volume.provider, pending.size_gb);
+    if (grown) {
+      const at = new Date();
+      await writeVolumeSizeTerms(
+        client,
+        id,
+        {
+          size_gb: pending.size_gb,
+          desired_size_gb: pending.size_gb,
+          resized_at: at,
+        },
+        // (a course volume's rate and its start are its growth slice's)
+        volume.metadata?.billing?.course_funding
+          ? {}
+          : rateTakingEffect(
+              volume,
+              volume.metadata?.billing?.requested?.rate,
+              at,
+            ),
+        ["requested"],
+      );
+    } else if (
+      settle_cancelled &&
+      known &&
+      computeVolumeGrowthCancelled(volume)
+    ) {
+      await writeVolumeSizeTerms(client, id, volume, {}, ["requested"]);
+    }
+    const next = await updateComputeVolume(
+      id,
+      { ...updates, ...(known ? { effective_size_gb: observed } : {}) },
+      { client },
+    );
+    return { volume: next!, grown };
+  });
 }
 
 /** The volume's billing has applied the rate that took effect at
- * `rate_since` (a reconcile opened or kept the purchase for it): recorded
- * only if that is still the stored rate's start, so a newer rate stays
- * unapplied. */
+ * `rate_since` (a reconcile opened or kept the purchase for it, or recorded
+ * the site's cost through it): recorded only if that is still the stored
+ * rate's start, so a newer rate stays unapplied. */
 export async function markComputeVolumeTermsApplied(
   id: string,
   rate_since: string,
@@ -345,7 +556,7 @@ export async function markComputeVolumeTermsApplied(
   await pool().query(
     `UPDATE compute_volumes
         SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
-              COALESCE(metadata->'billing','{}'::jsonb)
+              (COALESCE(metadata->'billing','{}'::jsonb) - 'past_rates')
               || jsonb_build_object('rate_applied_since',$2::text)),
             updated_at=NOW()
       WHERE id=$1 AND metadata#>>'{billing,rate_since}' = $2`,
@@ -467,8 +678,9 @@ export async function setComputeVolumeBillingEnforcement(
 export async function beginComputeVolumeFundingTransition(
   id: string,
   pending_funding_mode: string,
+  { client }: { client?: PoolClient } = {},
 ): Promise<ComputeVolumeRow | undefined> {
-  const { rows } = await pool().query<ComputeVolumeRow>(
+  const { rows } = await (client ?? pool()).query<ComputeVolumeRow>(
     // (a request for the funding the volume already has leaves nothing
     //  pending, and drops an equal pending left behind; decided on the
     //  locked row. pending_since is when the request was first marked.)

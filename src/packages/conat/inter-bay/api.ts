@@ -1239,12 +1239,17 @@ export interface AccountLocalReconcileDedicatedHostPurchaseSessionRequest {
   hourly_cost_usd: MoneyValue;
   pricing_snapshot: DedicatedHostPricingSnapshot;
   started_at?: Date | string | number | null;
+  // Which of the resource's billing terms the caller has. Kept on the
+  // purchase; ignored if a purchase for newer terms already exists.
+  terms_version?: Date | string | number | null;
 }
 
 export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
   account_id: string;
   host_id: string;
   ended_at?: Date | string | number | null;
+  // If given, a purchase opened for newer terms than these stays open.
+  terms_version?: Date | string | number | null;
 }
 
 export interface AccountLocalRecordDedicatedHostMeteredUsageRequest {
