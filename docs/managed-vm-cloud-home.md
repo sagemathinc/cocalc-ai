@@ -40,6 +40,63 @@ or worker step. As part of moving it:
   `skipped_total`, `refused`, `key_problem`;
 - remove the notes about the old build in `sb-cloud.ts` and `sb-cloud-binary.ts`.
 
+## Buckets
+
+An operator creates one private R2 bucket per location where it is needed, and
+lists them in the site setting `managed_vm_home_buckets`, e.g.
+`weur=example-vmhome-weur, enam=example-vmhome-enam`. The hub only reads buckets
+(`buckets.ts`). It never creates, configures or deletes one.
+
+The check reads each listed bucket with the site's R2 API token. A bucket is as
+required if R2 says that:
+
+- it exists in the account, under this name, in the listed location, and in the
+  default jurisdiction;
+- no active lifecycle rule does anything but abort unfinished uploads. A `/home`
+  that hasn't changed for long is live data, so nothing but the hub may delete a
+  save;
+- it has no active lock rule, which would refuse a new HEAD or the deletion of a
+  `/home`;
+- its public `r2.dev` address is off, and so is every domain attached to it. An
+  answer that doesn't say so doesn't count as off.
+
+The result is kept in `compute_cloud_volume_buckets` for 26 hours, and counts only
+for the same account and location. The check makes several requests. A problem that
+one of them shows counts at once, whatever happens to the others. "As required"
+needs a usable answer to each. An answer in another form than Cloudflare documents
+isn't usable, down to the parts of a lifecycle rule, except that no `rules` at all in
+an otherwise empty answer is taken for no rules. (To be confirmed with real buckets
+before the launch.) If nothing was found but not all could be read, the bucket keeps its
+last result, good or bad, until that expires. Only one check runs at a time on a
+bay, so a result never replaces that of a check which looked later.
+
+Nothing runs the check yet. It should run every hour, and alert if a bucket isn't as
+required or couldn't be read (`problems`, `unread`).
+
+A new volume goes to the listed bucket nearest to its VM, by a fixed order of all
+locations, so there are no ties. Where the VM is, is told by the start of its region's
+name. The name isn't looked up, so any `us-...` is in North America. A name that says
+nothing is refused. If the nearest bucket isn't
+verified, the volume is refused rather than put farther away: a volume never
+moves. Its row records the bucket, and nothing looks at the list again for it. So
+removing a bucket from the list only stops new volumes, and the check no longer
+covers it: keep a bucket listed while it holds any, or check it by hand.
+
+With several bays, the seed bay owns the list, and the others get a copy, as for
+every site setting. Each bay checks the buckets itself and uses only its own
+results. The bay that owns a VM places its volume.
+
+What the check can't see:
+
+- whether the parent key (`managed_vm_home_r2_access_key_id`) may use the bucket,
+  or is allowed more than these buckets. The operator limits it to them. If it may
+  not use a bucket, the first command of a new volume fails, before anything is
+  saved;
+- a change made after the check, or a bucket that was deleted and created again
+  in the same location since;
+- that Cloudflare keeps the data where it says: a location isn't a legal
+  guarantee.
+
 ## Rules for callers
 
 Pull and push:
