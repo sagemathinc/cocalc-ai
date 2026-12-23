@@ -36,6 +36,7 @@ import "./cloud-vm-log";
 import "./cloud-vm-usage";
 import "./cloud-vm-work";
 import "./commercial-orders";
+import "./compute-cloud-volume-buckets";
 import "./compute-cloud-volumes";
 import "./compute-egress-meter-intervals";
 import "./compute-funding";

@@ -1,0 +1,337 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// Which buckets may take a new cloud /home, on a real database with the real
+// schema. Cloudflare's API is a double, with the replies its documentation
+// describes.
+
+import { after, before, getPool } from "@cocalc/server/test";
+import {
+  BUCKET_CHECK_MAX_AGE_MS,
+  checkCloudHomeBuckets,
+  CloudVolumePlacementError,
+  placeCloudVolume,
+} from "./buckets";
+
+let mockSettings: Record<string, unknown>;
+jest.mock("@cocalc/database/settings/server-settings", () => ({
+  ...jest.requireActual("@cocalc/database/settings/server-settings"),
+  getServerSettings: async () => mockSettings,
+}));
+
+beforeAll(async () => {
+  await before({ noConat: true });
+}, 60_000);
+afterAll(after);
+
+const WEUR = "site-vmhome-weur";
+const ENAM = "site-vmhome-enam";
+/** a bucket's replies, by path; a number is an HTTP error */
+type Replies = Record<string, any>;
+let r2: Record<string, Replies>;
+let requests: { url: string; init: RequestInit }[];
+
+const good = (name: string, location: string): Replies => ({
+  "": {
+    name,
+    location,
+    jurisdiction: "default",
+    storage_class: "Standard",
+    creation_date: "2026-12-01T00:00:00Z",
+  },
+  "/lifecycle": {
+    rules: [
+      {
+        id: "Default Multipart Abort Rule",
+        enabled: true,
+        conditions: { prefix: "" },
+        abortMultipartUploadsTransition: {
+          condition: { type: "Age", maxAge: 604800 },
+        },
+      },
+    ],
+  },
+  "/lock": { rules: [] },
+  "/domains/managed": { bucketId: "b", domain: "x.r2.dev", enabled: false },
+  "/domains/custom": { domains: [] },
+});
+
+beforeEach(async () => {
+  await getPool().query("DELETE FROM compute_cloud_volume_buckets");
+  mockSettings = {
+    r2_account_id: "acct",
+    r2_api_token: "TOKEN",
+    managed_vm_home_buckets: `weur=${WEUR}, enam=${ENAM}`,
+  };
+  r2 = { [WEUR]: good(WEUR, "WEUR"), [ENAM]: good(ENAM, "enam") };
+  requests = [];
+});
+
+const fetch_impl = (async (url: string, init: RequestInit) => {
+  requests.push({ url, init });
+  const m = /\/accounts\/acct\w*\/r2\/buckets\/([^/]+)(.*)$/.exec(url)!;
+  const reply = r2[m[1]] ? r2[m[1]][m[2]] : 404;
+  if (reply instanceof Error) throw reply;
+  if (reply instanceof Response) return reply;
+  return typeof reply === "number"
+    ? Response.json(
+        { success: false, errors: [{ code: 10006, message: "no" }] },
+        { status: reply },
+      )
+    : Response.json({ success: true, errors: [], result: reply });
+}) as typeof fetch;
+
+const check = () => checkCloudHomeBuckets({ fetch_impl });
+/** what is wrong with the bucket in Western Europe */
+const problems = async () =>
+  (await check()).find((b) => b.region === "weur")!.problems;
+const place = (vm_region: string | null = "eu-north1") =>
+  placeCloudVolume(vm_region);
+const refused = async (reason: RegExp, vm_region?: string | null) => {
+  const error = await place(vm_region).then(
+    () => undefined,
+    (err) => err,
+  );
+  expect(error).toBeInstanceOf(CloudVolumePlacementError);
+  expect(error.message).toMatch(reason);
+};
+const age = (ms: number) =>
+  getPool().query(
+    `UPDATE compute_cloud_volume_buckets
+        SET checked_at = NOW() - $1 * interval '1 millisecond'`,
+    [ms],
+  );
+
+test("a bucket that is as required takes new volumes, once checked", async () => {
+  await refused(/wasn't checked recently/);
+  expect(await check()).toEqual([
+    { region: "weur", bucket: WEUR, problems: [] },
+    { region: "enam", bucket: ENAM, problems: [] },
+  ]);
+  expect(await place()).toEqual({ bucket: WEUR, region: "weur" });
+  // it only reads
+  expect(requests).toHaveLength(10);
+  for (const { url, init } of requests) {
+    expect(url).toMatch(/^https:\/\/api\.cloudflare\.com\/client\/v4\//);
+    expect(init).toMatchObject({
+      redirect: "error",
+      headers: {
+        authorization: "Bearer TOKEN",
+        "cf-r2-jurisdiction": "default",
+      },
+    });
+    expect(init.method).toBeUndefined();
+  }
+});
+
+test("rules that do no harm, or are disabled, or left out", async () => {
+  const expire = { condition: { type: "Age", maxAge: 60 } };
+  r2[WEUR]["/lock"] = {
+    rules: [{ id: "l", enabled: false, condition: { type: "Indefinite" } }],
+  };
+  r2[WEUR]["/lifecycle"].rules.push(
+    { id: "off", enabled: false, deleteObjectsTransition: expire },
+    { id: "nothing", enabled: true, storageClassTransitions: [] },
+  );
+  r2[WEUR]["/domains/custom"] = { domains: [{ domain: "x", enabled: false }] };
+  expect(await problems()).toEqual([]);
+  r2[WEUR]["/lock"] = {};
+  r2[WEUR]["/lifecycle"] = {};
+  expect(await problems()).toEqual([]);
+});
+
+const condition = { type: "Age", maxAge: 60 };
+const lifecycle = (rule: any) => ({ rules: [rule] });
+const wrong: [string, string, any, RegExp][] = [
+  ["missing", "", 404, /doesn't exist/],
+  ["elsewhere", "", { name: WEUR, location: "ENAM" }, /location is ENAM/],
+  ["of unknown location", "", { name: WEUR }, /location is unknown/],
+  ["another one", "", { name: "x", location: "weur" }, /another bucket/],
+  [
+    "in another jurisdiction",
+    "",
+    { name: WEUR, location: "weur", jurisdiction: "eu" },
+    /jurisdiction is eu/,
+  ],
+  [
+    "expiring objects",
+    "/lifecycle",
+    lifecycle({
+      id: "x",
+      enabled: true,
+      deleteObjectsTransition: { condition },
+    }),
+    /rule x deletes/,
+  ],
+  [
+    "expiring objects under a prefix, by a rule that doesn't say it is on",
+    "/lifecycle",
+    lifecycle({
+      id: "x",
+      conditions: { prefix: "vols/" },
+      deleteObjectsTransition: { condition },
+    }),
+    /rule x deletes/,
+  ],
+  [
+    "moving objects",
+    "/lifecycle",
+    lifecycle({
+      id: "x",
+      enabled: true,
+      storageClassTransitions: [
+        { condition, storageClass: "InfrequentAccess" },
+      ],
+    }),
+    /rule x deletes or moves/,
+  ],
+  [
+    "with a rule of a kind we don't know",
+    "/lifecycle",
+    lifecycle({ id: "x", enabled: true, archiveObjects: { condition } }),
+    /rule x/,
+  ],
+  ["with an empty rule", "/lifecycle", lifecycle(null), /lifecycle rule/],
+  [
+    "locked",
+    "/lock",
+    lifecycle({ id: "l", enabled: true, prefix: "lock/", condition }),
+    /lock rule/,
+  ],
+  ["public on r2.dev", "/domains/managed", { enabled: true }, /r2\.dev/],
+  ["maybe public on r2.dev", "/domains/managed", {}, /r2\.dev/],
+  [
+    "public on a domain",
+    "/domains/custom",
+    { domains: [{ enabled: false }, { enabled: true }] },
+    /domain of its own/,
+  ],
+  [
+    "maybe public on a domain",
+    "/domains/custom",
+    { domains: [{ domain: "x" }] },
+    /domain of its own/,
+  ],
+  ["without a list of domains", "/domains/custom", {}, /domain of its own/],
+];
+test.each(wrong)("a bucket %s is refused", async (_, path, reply, reason) => {
+  await check();
+  r2[WEUR][path] = reply;
+  expect(await problems()).toEqual([expect.stringMatching(reason)]);
+  // also right after a good check, and not replaced by one farther away
+  await refused(reason);
+  expect(await place("us-central1")).toEqual({ bucket: ENAM, region: "enam" });
+  // put right
+  r2[WEUR] = good(WEUR, "weur");
+  await check();
+  expect((await place()).bucket).toBe(WEUR);
+});
+
+test("one that can't be read keeps its last result, until that expires", async () => {
+  await check();
+  await age(BUCKET_CHECK_MAX_AGE_MS - 60_000);
+  for (const [path, reply] of [
+    ["", 500],
+    ["", 403],
+    ["", new Error("no network")],
+    ["", null],
+    ["/lifecycle", 404],
+    ["/lifecycle", { rules: "none" }],
+    ["/lock", 500],
+    ["/domains/managed", 500],
+    ["/domains/custom", 500],
+    // a failure, though it comes with an answer
+    ["/lock", Response.json({ success: false, result: { rules: [{}] } })],
+    [
+      "/lock",
+      Response.json(
+        { success: true, result: { rules: [{}] } },
+        { status: 500 },
+      ),
+    ],
+  ] as [string, any][]) {
+    r2[WEUR] = { ...good(WEUR, "weur"), [path]: reply };
+    // the other one is still checked
+    expect(await check()).toEqual([
+      { region: "weur", bucket: WEUR },
+      { region: "enam", bucket: ENAM, problems: [] },
+    ]);
+    expect((await place()).bucket).toBe(WEUR);
+  }
+  await getPool().query(
+    `UPDATE compute_cloud_volume_buckets
+        SET checked_at = checked_at - interval '2 minutes' WHERE bucket=$1`,
+    [WEUR],
+  );
+  await refused(/wasn't checked recently/);
+  expect((await place("us-central1")).bucket).toBe(ENAM);
+});
+
+test("a slow check doesn't replace the result of a later one", async () => {
+  // it saw the bucket before the rule was added
+  let later: Promise<unknown> | undefined;
+  await checkCloudHomeBuckets({
+    fetch_impl: (async (url: string, init: RequestInit) => {
+      const reply = await fetch_impl(url, init);
+      if (!later && url.endsWith(`${WEUR}/domains/custom`)) {
+        r2[WEUR]["/lock"] = lifecycle({ id: "l", enabled: true });
+        await (later = check());
+      }
+      return reply;
+    }) as typeof fetch,
+  });
+  await refused(/lock rule/);
+});
+
+test("a result counts only for the account and the location it was checked for", async () => {
+  await check();
+  mockSettings.r2_account_id = "acct2";
+  await refused(/wasn't checked recently/);
+  mockSettings.r2_account_id = "acct";
+  mockSettings.managed_vm_home_buckets = `eeur=${WEUR}`;
+  await refused(/wasn't checked recently/);
+  // checked again for what the list says now
+  expect((await check())[0].problems).toEqual(["its location is WEUR"]);
+  await refused(/location is WEUR/);
+});
+
+test("a new volume goes to the listed bucket nearest to the VM", async () => {
+  await check();
+  for (const [vm_region, region] of [
+    ["eu-north1", "weur"],
+    ["eu-west1", "weur"],
+    ["uk-south1", "weur"],
+    ["me-west1", "weur"],
+    ["NORWAY-1", "weur"],
+    ["us-central1", "enam"],
+    ["us-west1", "enam"],
+    ["CANADA-1", "enam"],
+    ["US-1", "enam"],
+  ]) {
+    expect([vm_region, (await place(vm_region)).region]).toEqual([
+      vm_region,
+      region,
+    ]);
+  }
+  // never a guess: its place is for good
+  for (const unknown of [null, "", "mars-1"]) {
+    await refused(/unknown VM region/, unknown);
+  }
+});
+
+test("without a list, or with a wrong one, nothing is checked or placed", async () => {
+  await check();
+  requests = [];
+  mockSettings.managed_vm_home_buckets = "";
+  expect(await check()).toEqual([]);
+  await refused(/no bucket is configured/);
+  mockSettings.managed_vm_home_buckets = `weur=${WEUR}, enam`;
+  await expect(check()).rejects.toThrow("not region=bucket: enam");
+  await expect(place()).rejects.toThrow("not region=bucket: enam");
+  mockSettings.managed_vm_home_buckets = `weur=${WEUR}`;
+  mockSettings.r2_api_token = "";
+  await expect(check()).rejects.toThrow("API token");
+  expect(requests).toEqual([]);
+});
