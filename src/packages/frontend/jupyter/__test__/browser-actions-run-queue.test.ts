@@ -207,6 +207,23 @@ describe("JupyterActions run queue cleanup", () => {
     }
   });
 
+  it("asks for the explanation of the kernel that the run was on, not of one chosen since", async () => {
+    const { actions, chooseKernel } = gateActions();
+    actions.markKernelBusyForLocalRun = jest.fn();
+    actions.getJupyterClient = jest.fn(async () => ({
+      socket: { state: "ready" },
+      run: async () => {
+        chooseKernel("reflect-other");
+        throw Error("Kernel last terminated by signal SIGKILL");
+      },
+    }));
+    actions.set_error = jest.fn();
+    const errorExplained = jest.fn(async () => true);
+    actions.setRunGate(async () => true, errorExplained);
+    await actions.runCells(["a"]);
+    expect(errorExplained).toHaveBeenCalledWith("reflect-vm");
+  });
+
   /** a kernel that a signal stops, and whose notebook has cells a, b and c */
   function haltable(actions: any) {
     actions.store.setState({

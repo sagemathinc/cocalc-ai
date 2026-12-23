@@ -181,6 +181,18 @@ export default function RemoteKernel({
     setChecking(false);
     return ++generation.current;
   }
+  // the VM that the user chose; its alias alone may come to mean another one
+  const chosenVm = useRef<ComputeVm>(undefined);
+  /** Why a VM can't be used (any more), as of now. */
+  async function vmProblemNow(vm: ComputeVm) {
+    const { rows, aliases } = await loadVms();
+    const latest = rows.find((row) => row.id === vm.id);
+    if (latest) return kernelVmProblem(latest, rows, aliases);
+    return {
+      message: `${vm.name} is no longer available to this project (it was deleted, or the project's access to it was removed).`,
+      identified: false,
+    };
+  }
   // Use a managed VM: start it first if needed, then connect to its alias.
   // Its host key is trusted on first use, as the project's managed SSH config
   // (StrictHostKeyChecking accept-new) already does for this alias.
@@ -189,6 +201,7 @@ export default function RemoteKernel({
     const alias = kernelVmAlias(vm);
     setError(undefined);
     setHost(alias);
+    chosenVm.current = vm;
     setProbe(undefined);
     if (vm.state !== "ready") {
       try {
@@ -229,9 +242,8 @@ export default function RemoteKernel({
     if (current !== generation.current) return;
     // The alias must still be this very VM, not one of the same name.
     try {
-      const { rows, aliases } = await loadVms();
+      const problem = await vmProblemNow(vm);
       if (current !== generation.current) return;
-      const problem = kernelVmProblem(vm, rows, aliases);
       if (problem && !(problem.identified && vm.state !== "ready")) {
         setError(problem.message);
         return;
@@ -363,6 +375,7 @@ export default function RemoteKernel({
   function changeHost(value: string) {
     supersede();
     setHost(value);
+    chosenVm.current = undefined;
     setProbe(undefined);
     setError(undefined);
   }
@@ -409,6 +422,13 @@ export default function RemoteKernel({
       let name: string | undefined;
       for (let attempt = 1; ; attempt++) {
         try {
+          // (the form may have been open for long)
+          const vm = chosenVm.current;
+          if (vm && kernelVmAlias(vm) === host) {
+            const problem = await vmProblemNow(vm);
+            if (current !== generation.current) return;
+            if (problem && !problem.identified) throw Error(problem.message);
+          }
           name = await setupRemoteKernel(project_id, config, (steps) => {
             if (current === generation.current)
               setSetupTask((task) => (task ? { ...task, steps } : task));

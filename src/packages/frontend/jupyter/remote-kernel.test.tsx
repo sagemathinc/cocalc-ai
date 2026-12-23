@@ -651,6 +651,48 @@ describe("remote kernel setup", () => {
       expect(probeRemoteKernel).not.toHaveBeenCalled();
     });
 
+    it("sets nothing up on another VM that got the name while the form was open", async () => {
+      for (const [rows, short, message] of [
+        [[{ ...gpuVm("ready"), id: "vm-2" }], "vm2", "no longer available"],
+        [[], undefined, "no longer available"],
+        [[gpuVm("ready")], "vm2", "another VM of the same name"],
+        [[gpuVm("ready")], "vm1", undefined],
+      ] as const) {
+        (setupRemoteKernel as jest.Mock).mockReset();
+        (setupRemoteKernel as jest.Mock).mockResolvedValue("reflect-hs2");
+        (listKernelVms as jest.Mock).mockResolvedValue([gpuVm("ready")]);
+        (listKernelVmAliases as jest.Mock).mockResolvedValue(
+          new Map([["hs2", "vm1"]]),
+        );
+        const user = userEvent.setup();
+        const onRegistered = jest.fn();
+        const { unmount } = render(
+          <RemoteKernel project_id="p" onRegistered={onRegistered} />,
+        );
+        await user.click(screen.getByRole("button", { name: "Remote kernel" }));
+        await user.click(
+          await screen.findByRole("button", { name: "Use hs2" }),
+        );
+        const setup = await screen.findByRole("button", {
+          name: "Set up kernel",
+        });
+        (listKernelVms as jest.Mock).mockResolvedValue(rows);
+        (listKernelVmAliases as jest.Mock).mockResolvedValue(
+          new Map(short ? [["hs2", short]] : []),
+        );
+        await user.click(setup);
+        if (message) {
+          expect(await screen.findByRole("alert")).toHaveTextContent(message);
+          expect(setupRemoteKernel).not.toHaveBeenCalled();
+        } else {
+          await waitFor(() =>
+            expect(onRegistered).toHaveBeenCalledWith("reflect-hs2"),
+          );
+        }
+        unmount();
+      }
+    });
+
     it("never replaces the VM list by an older one", async () => {
       let answerOld!: (rows: any[]) => void;
       (listKernelVms as jest.Mock)

@@ -3895,6 +3895,7 @@ export class JupyterActions extends JupyterActions0 {
     // set for a run that went through a run gate: aborted if it is dropped
     // before it is sent to the kernel
     let held: AbortController | undefined;
+    let runKernel = "";
     try {
       this.runningNow = true;
       this.runDebug("runCells.start", { runId });
@@ -3914,6 +3915,7 @@ export class JupyterActions extends JupyterActions0 {
         });
         return;
       }
+      runKernel = kernel;
       runUxTrace.mark("kernel_ready", { kernel });
 
       this.clearMoreOutput(ids);
@@ -4265,11 +4267,10 @@ export class JupyterActions extends JupyterActions0 {
         this.clearRunQueue();
         const explained =
           this.runGates[this.runGates.length - 1]?.errorExplained;
-        const kernel = `${this.store?.get("kernel") ?? ""}`;
         if (explained == null) {
           this.set_error(err);
         } else {
-          void explained(kernel)
+          void explained(runKernel) // (not one chosen since)
             .catch(() => false)
             .then((yes) => {
               if (!yes && !this.isClosed()) this.set_error(err);

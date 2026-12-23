@@ -409,16 +409,19 @@ function KernelVmChip({
         ) {
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
+        // Held before in a view that is closed now: that view knew which VM
+        // the run is for. Else it is for the VM that this one knows now.
+        const handedOver = run.vmId != null;
+        run.vmId ??= latest.current.vm?.id;
         // (the user may have restarted the kernel just now)
         const restart =
           latest.current.connecting === "old kernel" &&
           (await isOldKernelGone()) !== true;
-        // Held before in a view that is closed now: that view knew which VM
-        // the run is for. What this one last saw may be older, or nothing.
-        const found = run.vmId ? await lookAgain() : undefined;
+        // (what this view last saw may be older than the run, or nothing)
+        const found = handedOver ? await lookAgain() : undefined;
         if (removed || signal.aborted) return false;
         const { connecting } = latest.current;
-        const { vm, problem: accessProblem } = run.vmId
+        const { vm, problem: accessProblem } = handedOver
           ? (found ?? {})
           : {
               vm: latest.current.vm,
@@ -428,7 +431,7 @@ function KernelVmChip({
         if (run.vmId && !accessProblem && vm?.id !== run.vmId) {
           refusal.current = false;
           actions.set_kernel_error?.(
-            !found
+            handedOver && !found
               ? VM_UNKNOWN_MESSAGE
               : vm
                 ? VM_REPLACED_MESSAGE

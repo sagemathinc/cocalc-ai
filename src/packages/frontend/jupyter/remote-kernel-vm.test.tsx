@@ -968,6 +968,46 @@ describe("the run gate", () => {
       expect(await settled(gate("reflect-hs2", signal, {}))).toBe(false);
     });
 
+    it("asks about the kernel for the VM as it was when the code was run", async () => {
+      for (const closed of [false, true]) {
+        const { actions, view } = await comesUp(false);
+        let answer!: (identity: string | null) => void;
+        actions.project.getLiveKernelIdentity.mockReturnValue(
+          new Promise((resolve) => (answer = resolve)),
+        );
+        const note: { vmId?: string } = {};
+        const { signal } = new AbortController();
+        const result = actions.setRunGate.mock.lastCall![0](
+          "reflect-hs2",
+          signal,
+          note,
+        );
+        await pass(100);
+        // meanwhile the name becomes that of another VM, which is ready
+        (listKernelVms as jest.Mock).mockResolvedValue([
+          { ...vm("ready"), id: "vm-2" },
+        ]);
+        (listKernelVmAliases as jest.Mock).mockResolvedValue(
+          new Map([["hs2", "vm2"]]),
+        );
+        if (closed) view.unmount();
+        else await pass(16_000);
+        answer(null);
+        expect(await settled(result)).toBe(false);
+        // (for the view that takes the run over)
+        expect(note.vmId).toBe("vm-1");
+        if (!closed) {
+          expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+            expect.stringContaining("another VM of the same name"),
+          );
+          view.unmount();
+          (listKernelVmAliases as jest.Mock).mockResolvedValue(
+            new Map([["hs2", "vm1"]]),
+          );
+        }
+      }
+    });
+
     it("runs code once the kernel was restarted and the VM answers SSH", async () => {
       const { actions, run } = await comesUp(false);
       (checkVmSsh as jest.Mock).mockResolvedValue("unreachable");
