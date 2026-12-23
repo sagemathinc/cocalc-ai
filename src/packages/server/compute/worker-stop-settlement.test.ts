@@ -1430,6 +1430,15 @@ it("a stop that the provider has not completed is no stop: the charge runs until
   };
   afterProviderStop = fails;
   await expect(work(vm, "stop", stoppedAt)).rejects.toThrow(WORKER_LOST);
+  // (nor is a stop time that an earlier version noted for such an answer)
+  const noted = new Date(stoppedAt).toISOString();
+  await updateComputeVmProviderObservation(vm.id, {
+    state: "stopped",
+    checked_at: noted,
+    observed_at: noted,
+    instance_generation: 1,
+    stopped_at: noted,
+  });
   stopIncomplete = true;
   afterProviderStop = fails;
   await expect(work(vm, "reconcile", stoppedAt + MINUTE)).rejects.toThrow(
@@ -1442,6 +1451,21 @@ it("a stop that the provider has not completed is no stop: the charge runs until
   const at = stoppedAt + HOUR;
   await work(vm, "reconcile", at);
   await expectSettled(vm, at);
+});
+
+it("a stop already found is settled from then, also while the provider answers with an error", async () => {
+  const vm = await runningVm("nebius");
+  const noted = new Date(stoppedAt).toISOString();
+  await updateComputeVmProviderObservation(vm.id, {
+    state: "stopped",
+    checked_at: noted,
+    observed_at: noted,
+    instance_generation: 1,
+    stopped_at: noted,
+  });
+  inspected = "error";
+  await work(vm, "reconcile", stoppedAt + HOUR);
+  await expectSettled(vm, stoppedAt);
 });
 
 // The instance stopped, and before anyone noticed, a new running purchase was
