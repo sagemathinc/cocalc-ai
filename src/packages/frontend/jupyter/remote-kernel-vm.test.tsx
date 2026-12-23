@@ -15,7 +15,8 @@ import { Map as iMap } from "immutable";
 import { isInsideKeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { FrameContext } from "@cocalc/frontend/frame-editors/frame-tree/frame-context";
 import userEvent from "@testing-library/user-event";
-import RemoteKernelVm, { vmForRemoteKernel } from "./remote-kernel-vm";
+import { vmForRemoteKernel } from "./remote-kernel-check";
+import RemoteKernelVm from "./remote-kernel-vm";
 import {
   listKernelVms,
   listKernelVmAliases,

@@ -66,8 +66,10 @@ import {
 } from "./remote-kernel-service";
 
 const KERNEL = "reflect-hs2";
-const vm = (id: string, state = "ready") => ({
+const vm = (id: string, state = "ready", start = 1) => ({
   id,
+  instance_generation: 1,
+  ready_at: new Date(Date.UTC(2026, 0, start)).toISOString(),
   name: "hs2",
   owner_account_id: "me",
   ssh_alias: "hs2",
@@ -409,6 +411,84 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
     for (let i = 0; i < 4; i++) await pass(1_000);
     expect(run).toHaveBeenCalledTimes(1);
     expect(refusal(actions)).toBe("");
+  });
+});
+
+describe("a VM that stopped and came up again between two lookups", () => {
+  const other = {
+    "the same instance again": vm("vm-1", "ready", 2),
+    "a new instance": { ...vm("vm-1"), instance_generation: 2 },
+  };
+  for (const [name, again] of Object.entries(other)) {
+    it(`has to answer SSH again: ${name}`, async () => {
+      project([vm("vm-1")]);
+      const { actions, run } = notebook();
+      const view = render(<View actions={actions} />);
+      await pass(1_000);
+      expect(checkVmSsh).toHaveBeenCalledTimes(1);
+      // (control) it doesn't while it is the same start
+      await pass(60_000);
+      expect(checkVmSsh).toHaveBeenCalledTimes(1);
+      jest.mocked(checkVmSsh).mockResolvedValue("unreachable");
+      project([again]);
+      await pass(16_000);
+      expect(view.container.textContent).toContain("VM running");
+      const ran = actions.runCells(["a"]);
+      await pass(20_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(view.container.textContent).toContain("a run is waiting");
+      jest.mocked(checkVmSsh).mockResolvedValue("ok");
+      await pass(6_000);
+      await pass(1_000);
+      await ran;
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(actions.set_kernel_error.mock.lastCall?.[0] ?? "").toBe("");
+    });
+  }
+
+  it("is not taken for ready by a run that already passed, from the lookup on", async () => {
+    project([vm("vm-1")]);
+    const { actions, run, connectSlowly } = notebook();
+    render(<View actions={actions} />);
+    await pass(1_000);
+    const connected = connectSlowly();
+    void actions.runCells(["a"]);
+    await pass(1_000);
+    jest.mocked(checkVmSsh).mockResolvedValue("unreachable");
+    project([vm("vm-1", "ready", 2)]);
+    await act(async () => {
+      // (React shows it only after this)
+      await jest.advanceTimersByTimeAsync(16_000);
+      connected();
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    await pass(10_000);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("is not taken to have answered if it did so only before", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    let answer!: () => void;
+    jest
+      .mocked(checkVmSsh)
+      .mockReturnValueOnce(
+        new Promise((resolve) => (answer = () => resolve("ok"))),
+      )
+      .mockResolvedValue("unreachable");
+    render(<View actions={actions} />);
+    await pass(1_000);
+    void actions.runCells(["a"]);
+    await pass(1_000);
+    project([vm("vm-1", "ready", 2)]);
+    answer();
+    await pass(4_000);
+    await pass(10_000);
+    expect(run).not.toHaveBeenCalled();
+    jest.mocked(checkVmSsh).mockResolvedValue("ok");
+    await pass(6_000);
+    await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 });
 
