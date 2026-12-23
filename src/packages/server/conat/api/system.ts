@@ -120,7 +120,10 @@ import {
   assertProjectCollaboratorAccessAllowRemote,
   resolveProjectReferenceAllowRemote,
 } from "@cocalc/server/conat/project-remote-access";
-import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import {
+  getServerSettings,
+  resetServerSettingsCache,
+} from "@cocalc/database/settings/server-settings";
 import { getAIUsageStatus } from "@cocalc/server/ai/usage-status";
 import {
   AI_USAGE_UNITS_PER_DOLLAR,
@@ -157,7 +160,10 @@ import {
   isAiLaunchDisabled,
   LAUNCH_KILL_SWITCHES,
 } from "@cocalc/server/launch/kill-switches";
-import { to_bool } from "@cocalc/util/db-schema/site-defaults";
+import {
+  course_retention_switch,
+  to_bool,
+} from "@cocalc/util/db-schema/site-defaults";
 import { EXTRAS as SITE_SETTINGS_EXTRAS } from "@cocalc/util/db-schema/site-settings-extras";
 import { getProjectRecoveryNotificationConfiguration } from "@cocalc/server/projects/recovery-notification-configuration";
 import { is_valid_email_address, isValidUUID } from "@cocalc/util/misc";
@@ -1003,6 +1009,8 @@ export async function getSiteSettingsOnSeed({
     names == null || names.length === 0
       ? [...SITE_SETTING_NAMES].sort()
       : [...new Set(names.map(normalizeSiteSettingName))].sort();
+  // (another process of this bay can have saved one)
+  resetServerSettingsCache();
   const settings = await getServerSettings();
   const { rows } = await getPool().query(
     "SELECT name, readonly FROM server_settings WHERE name = ANY($1::text[])",
@@ -1425,12 +1433,12 @@ export async function syncSiteSettingsToBaysOnSeed(): Promise<SiteSettingsSyncRe
       `syncSiteSettingsToBaysOnSeed must run on seed bay '${seedBayId}', not '${localBayId}'`,
     );
   }
+  // First the version: if a setting is saved meanwhile, the bays are recorded as
+  // behind it, and the next repair sends them the new value.
+  const version = await getGlobalConfigVersion(SERVER_SETTINGS_CONFIG_SCOPE);
   return await propagateSiteSettingsToBays(
     await getConfiguredSiteSettingUpdates(),
-    {
-      scope: SERVER_SETTINGS_CONFIG_SCOPE,
-      version: await getGlobalConfigVersion(SERVER_SETTINGS_CONFIG_SCOPE),
-    },
+    { scope: SERVER_SETTINGS_CONFIG_SCOPE, version },
   );
 }
 
@@ -1640,16 +1648,28 @@ export async function getSiteSettings({
   await assertAdmin(account_id);
   const localBayId = getConfiguredBayId();
   const seedBayId = getConfiguredClusterSeedBayId();
-  if (localBayId !== seedBayId) {
-    return await getInterBayBridge()
-      .bayOps(seedBayId, { timeout_ms: 15_000 })
-      .getSiteSettings({
-        account_id,
-        names,
-        source_bay_id: localBayId,
-      });
-  }
-  return await getSiteSettingsOnSeed({ names });
+  const result =
+    localBayId !== seedBayId
+      ? await getInterBayBridge()
+          .bayOps(seedBayId, { timeout_ms: 15_000 })
+          .getSiteSettings({
+            account_id,
+            names,
+            source_bay_id: localBayId,
+          })
+      : await getSiteSettingsOnSeed({ names });
+  return {
+    ...result,
+    settings: result.settings.map((setting) =>
+      // (its id is only for the bays)
+      setting.name === "compute_vm_course_retention_enabled"
+        ? {
+            ...setting,
+            value: course_retention_switch(setting.value) ? "yes" : "no",
+          }
+        : setting,
+    ),
+  };
 }
 
 export async function manageApiKeys({

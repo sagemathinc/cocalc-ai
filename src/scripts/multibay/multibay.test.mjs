@@ -5212,7 +5212,7 @@ describe("a course's kept disks when the instructor is on the other bay", () => 
       ])
     )[0].desired_state;
 
-  it("starts again with all notices if it was turned off and on, also if this bay never saw it off", async () => {
+  it("starts again with all notices if it was turned off and on, also if this bay got an old setting after that", async () => {
     await pass(6);
     await sweep();
     await toldBoth(4);
@@ -5220,20 +5220,36 @@ describe("a course's kept disks when the instructor is on the other bay", () => 
     const on = await stored(ATTACHED);
     assert.match(on, /^yes [0-9a-f-]{36}$/);
     assert.equal(await stored(SEED), on);
-    await turn("no");
-    assert.deepEqual(
-      [await stored(SEED), await stored(ATTACHED)],
-      ["no", "no"],
+    // A full sync reads the setting, and sends it only after an admin turned it off
+    // and on again.
+    await runInBay(
+      cluster,
+      SEED,
+      `const api = server("conat/api/system.js");
+       const db = require("@cocalc/database").db();
+       const get = db.get_server_setting;
+       let saved = false;
+       db.get_server_setting = (opts) => get({ ...opts, cb: async (err, value) => {
+         if (opts.name === ${JSON.stringify(SETTING)} && !saved) {
+           saved = true;
+           for (const value of ["no", "yes"])
+             await api.setSiteSettingsOnSeed({ settings: [{ name: opts.name, value }] });
+         }
+         opts.cb(err, value);
+       }});
+       await api.syncSiteSettingsToBaysOnSeed();`,
+      { fresh: true },
     );
-    // (as if that never came)
-    await sql(ATTACHED, "UPDATE server_settings SET value=$2 WHERE name=$1", [
-      SETTING,
-      on,
-    ]);
-    await turn("yes");
-    const again = await stored(ATTACHED);
+    const again = await stored(SEED);
     assert.notEqual(again, on);
-    assert.equal(await stored(SEED), again);
+    // Until the next repair this bay has the old one, and deletes nothing.
+    assert.equal(await stored(ATTACHED), on);
+    await sweep();
+    assert.equal(await desired(), "stopped");
+    await eventually(async () => (await stored(ATTACHED)) === again, {
+      timeoutMs: 150_000,
+      what: "the repair to send the new setting",
+    });
     // Its date is over and all its notices were sent, but under the old one.
     await sweep();
     assert.equal(await desired(), "stopped");

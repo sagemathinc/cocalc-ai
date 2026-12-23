@@ -108,6 +108,26 @@ jest.mock("./vm-fallback-reason", () => ({
     return decision;
   },
 }));
+// The bay with the admins' settings, if it is another one, and its answer.
+let mockSeed: undefined | (() => Promise<unknown>);
+jest.mock("@cocalc/server/cluster-config", () => {
+  const actual = jest.requireActual("@cocalc/server/cluster-config");
+  return {
+    ...actual,
+    getConfiguredClusterSeedBayId: () =>
+      mockSeed ? "the-seed" : actual.getConfiguredClusterSeedBayId(),
+  };
+});
+jest.mock("@cocalc/server/inter-bay/bridge", () => ({
+  ...jest.requireActual("@cocalc/server/inter-bay/bridge"),
+  getInterBayBridge: () => ({
+    bayOps: (bay: string) => ({
+      getSiteSettings: async ({ names }) => ({
+        settings: [{ name: names[0], value: await mockSeed!(), bay }],
+      }),
+    }),
+  }),
+}));
 const mockDeleted: string[] = [];
 jest.mock("../provider", () => ({
   ...jest.requireActual("../provider"),
@@ -137,6 +157,7 @@ afterEach(async () => {
   mockPayer = "ok";
   mockLookup = "ok";
   mockMeanwhile = undefined;
+  mockSeed = undefined;
   mockDeleted.length = 0;
   for (const key in mockSettings) delete mockSettings[key];
   await turn("on");
@@ -1051,6 +1072,88 @@ postgresIt("waits for an admin who is deciding", async () => {
   await swept;
   await kept(f);
   expect((await last(f)).state).toBe("active");
+});
+
+it.each(["vm", "volume"])(
+  "deletes only what is due first, here a %s, if the credit is enough for the other one",
+  async (kind) => {
+    const c = await course();
+    const both = [await make("vm", c), await make("volume", c)];
+    await endHold(both[0]);
+    await both[1].sweep();
+    await sweep();
+    await days(both[0], 29.5, 0.5);
+    await pass(both[0], 2 * DAY);
+    await credit(both[0], 1.5 * PERIOD);
+    const first = both.find((f) => f.kind === kind)!;
+    const other = both.find((f) => f !== first)!;
+    await query(
+      "UPDATE compute_course_retentions SET delete_at=delete_at-interval '1 minute' WHERE resource_id=$1",
+      [first.id],
+    );
+    // Another sweep starts after this one added up what both cost.
+    if (!process.env.COCALC_TEST_USE_PGLITE)
+      mockMeanwhile = async () => {
+        mockMeanwhile = undefined;
+        await sweep();
+      };
+    await sweep();
+    await deleted(first);
+    await kept(other);
+    expect(await last(other)).toMatchObject({ reason: "course-funded" });
+  },
+);
+
+it("deletes nothing on a bay whose setting is old, or if the seed doesn't answer", async () => {
+  const f = await ended();
+  await sweep();
+  await days(f, 29.5, 0.5);
+  await pass(f, 2 * DAY);
+  const now = mockSettings.compute_vm_course_retention_enabled;
+  for (const seed of [
+    async () => `yes ${randomUUID()}`,
+    async () => "no",
+    async () => undefined,
+    async () => {
+      throw new Error("seed down");
+    },
+  ]) {
+    mockSeed = seed;
+    await sweep();
+    await kept(f);
+    expect((await last(f)).state).toBe("active");
+  }
+  expect(await alertBody()).toMatch(new RegExp(`${f.id}.*DELETION OVERDUE`));
+  mockSeed = async () => now;
+  await sweep();
+  await deleted(f);
+});
+
+postgresIt("can't be turned off while it deletes", async () => {
+  const f = await ended();
+  await sweep();
+  await days(f, 29.5, 0.5);
+  await pass(f, 2 * DAY);
+  const admin = await getPool().connect();
+  let swept: Promise<void> | undefined;
+  try {
+    // The deletion waits here, after it read the setting.
+    await admin.query("BEGIN");
+    await admin.query("LOCK TABLE compute_resource_events IN SHARE MODE");
+    swept = sweep();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await admin.query("SET LOCAL lock_timeout='500ms'");
+    await expect(
+      admin.query(
+        "UPDATE server_settings SET value='no' WHERE name='compute_vm_course_retention_enabled'",
+      ),
+    ).rejects.toMatchObject({ code: "55P03" });
+  } finally {
+    await admin.query("ROLLBACK");
+    admin.release();
+  }
+  await swept;
+  await deleted(f);
 });
 
 postgresIt(

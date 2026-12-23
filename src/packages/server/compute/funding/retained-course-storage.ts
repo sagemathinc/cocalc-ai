@@ -308,22 +308,35 @@ export async function alertRetainedCourseStorage(): Promise<void> {
   const monthly = (r: RetainedCourseResource) => r.hourly.mul(HOURS_PER_MONTH);
   const held = (r: RetainedCourseResource) =>
     Number(r.retention?.state === "held");
-  for (const r of resources)
+  // (a date under another turning on of the setting doesn't count)
+  const dated = ({ retention }: RetainedCourseResource) =>
+    enabled &&
+    retention?.state === "active" &&
+    retention.switched_on === switched_on;
+  for (const r of resources) {
     if (soFar(r).gt(alert_usd)) r.problems.push(`COST MORE THAN $${alert_usd}`);
+    if (
+      dated(r) &&
+      now - r.retention!.delete_at.valueOf() >= ALERT_INTERVAL_MINUTES * 60_000
+    )
+      r.problems.push(
+        'DELETION OVERDUE, search this bay\'s hub log for "course disk not deleted" and "course retention unchanged"',
+      );
+  }
   resources.sort(
     (a, b) =>
       held(b) - held(a) ||
       Number(b.problems.length > 0) - Number(a.problems.length > 0) ||
       b.hourly.cmp(a.hourly),
   );
-  const kept = ({ retention }: RetainedCourseResource) =>
-    retention?.state === "held"
-      ? `HELD, YOU HAVE TO DECIDE (retention ${retention.id}, ${retention.hold}): ${retention.reason}`
-      : !enabled
-        ? "no deletion date"
-        : retention && retention.switched_on === switched_on
-          ? `to be deleted ${retention.delete_at.toISOString()}`
-          : "no deletion date (the course can pay, or its time hasn't started)";
+  const kept = (r: RetainedCourseResource) =>
+    r.retention?.state === "held"
+      ? `HELD, YOU HAVE TO DECIDE (retention ${r.retention.id}, ${r.retention.hold}): ${r.retention.reason}`
+      : dated(r)
+        ? `to be deleted ${r.retention!.delete_at.toISOString()}`
+        : enabled
+          ? "no deletion date (the course can pay, or its time hasn't started)"
+          : "no deletion date";
   const problems = resources.filter((r) => r.problems.length).length;
   const listed = resources.slice(0, ALERT_MAX_LISTED);
   if (resources.length > listed.length)

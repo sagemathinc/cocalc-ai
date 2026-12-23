@@ -75,6 +75,7 @@ describe("compute resource notices", () => {
     expect(instructor.body_markdown).toContain(
       "those with the earliest date are deleted first",
     );
+    expect(instructor.body_markdown).toContain("doesn't hold up the others");
     // it isn't in the instructor's list of VMs
     expect(instructor.action_link).toBeUndefined();
     expect(instructor.body_markdown).not.toContain("your own funding");

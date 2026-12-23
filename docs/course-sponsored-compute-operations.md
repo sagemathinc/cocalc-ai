@@ -294,7 +294,12 @@ the resource, is one period of time that is left:
   `compute_resource_events` has the reason `retention-expired`. A volume attached
   to a stopped VM waits until the VM's own time is over.
 - If the resource or the course's credit can't be read, nothing changes. The
-  worker tries every hour and logs `course retention unchanged`.
+  worker tries every hour and logs `course retention unchanged`. If the credit or the
+  seed took more than 5 seconds to answer, or the seed has another setting, it logs
+  `course disk not deleted`. The daily alert marks a disk that is still there a day
+  after its date with `DELETION OVERDUE`.
+- A bay runs one sweep at a time, and what is due first goes first. A disk that can't
+  be deleted at its date doesn't hold up the others.
 
 **Held disks.** A row with `state='held'` waits for an admin, for any length of
 time, and the site pays meanwhile. So a person has to follow the daily alert. It
@@ -358,8 +363,11 @@ A value without an id counts as off. So the environment variable for this settin
 one, old dates and notices count again.
 
 Right before a deletion the setting is read from the bay's own database, not from a
-cache. An attached bay gets a change from the seed at once, or within some minutes if
-that failed. If it can't be reached for longer, it goes on with what it has.
+cache, and an attached bay also asks the seed. If the seed doesn't answer or has another
+value, nothing is deleted. So a bay that can't reach the seed deletes nothing, also if
+its own copy still says on. It still sends notices then, and creates course VMs and
+volumes by its own copy. It gets the seed's value within some minutes after it can be
+reached again.
 
 If the pool or grant has less reserved than its holds (its accounting is wrong),
 settlement still charges all recorded usage, but takes from the reserve only

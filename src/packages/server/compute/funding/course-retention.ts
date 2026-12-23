@@ -25,9 +25,11 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { v5 as uuidv5 } from "uuid";
 import { getLogger } from "@cocalc/backend/logger";
-import getPool from "@cocalc/database/pool";
+import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { getConfiguredClusterSeedBayId } from "@cocalc/server/cluster-config";
+import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import { course_retention_switch } from "@cocalc/util/db-schema/site-defaults";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
@@ -388,13 +390,30 @@ const isDue = ({ state, decided_at, notices, delete_at, now }: Retention) =>
       days * DAY_MS,
   );
 
+const SWITCH = "compute_vm_course_retention_enabled";
 /** Which time the feature was turned on; undefined if it is off. Not the cached
- * setting: this bay's own, as it is now. */
-async function switchedOn(db: Db): Promise<string | undefined> {
+ * setting: this bay's own, as it is now, and with `lock` until the transaction ends. */
+async function switchedOn(db: Db, lock = false): Promise<string | undefined> {
   const { rows } = await db.query(
-    "SELECT value FROM server_settings WHERE name='compute_vm_course_retention_enabled'",
+    `SELECT value FROM server_settings WHERE name=$1${lock ? " FOR SHARE" : ""}`,
+    [SWITCH],
   );
   return course_retention_switch(rows[0]?.value);
+}
+
+/** Is the period still valid at the seed, where admins save the setting? This bay's
+ * copy can be old. Throws if the seed doesn't answer: then nothing is deleted. */
+async function seedAgrees({ switched_on }: Retention): Promise<boolean> {
+  const seed = getConfiguredClusterSeedBayId();
+  // (its own setting is checked in the transaction)
+  if (seed === getConfiguredBayId()) return true;
+  const { settings } = await getInterBayBridge()
+    .bayOps(seed, { timeout_ms: MAX_CREDIT_AGE_MS })
+    .getSiteSettings({
+      names: [SWITCH],
+      source_bay_id: getConfiguredBayId(),
+    });
+  return course_retention_switch(settings[0]?.value) === switched_on;
 }
 
 /** What an owner's deletion does, all in one transaction. `asked` is what the
@@ -417,10 +436,22 @@ async function deleteIfDue(
       endReason(resource, retention.funding_epoch) ||
       resource!.busy ||
       !isDeepStrictEqual(charge(kind, resource!), asked) ||
-      (await switchedOn(client)) !== retention.switched_on ||
-      performance.now() - asked_at > MAX_CREDIT_AGE_MS
+      (await switchedOn(client, true)) !== retention.switched_on
     ) {
       await client.query("ROLLBACK");
+      return;
+    }
+    const age_ms = performance.now() - asked_at;
+    if (age_ms > MAX_CREDIT_AGE_MS) {
+      await client.query("ROLLBACK");
+      logger.warn(
+        "course disk not deleted: its credit was asked for too long ago",
+        {
+          kind,
+          id,
+          age_ms,
+        },
+      );
       return;
     }
     await client.query(
@@ -524,19 +555,38 @@ async function sweepResource(
   }
   // (these two do nothing for a held one)
   await sendDueNotice(retention, resource!);
+  retention = await readOpen(getPool(), id);
+  if (!retention || !isDue(retention)) return;
+  if (!(await seedAgrees(retention))) {
+    logger.warn("course disk not deleted: the seed has another setting", {
+      kind,
+      id,
+    });
+    return;
+  }
   await deleteIfDue(kind, id, charge(kind, resource!), asked_at);
 }
 
 /** Each resource under its meter lock, so that no other worker, settlement or
  * switch to personal funding changes it meanwhile. The payer can be on another
  * bay, so the course's credit is read a few seconds before the deletion, not in its
- * transaction. */
+ * transaction.
+ *
+ * Only one sweep at a time, and what is due first goes first: each deletion can make
+ * the course's credit enough for the disks after it. */
 export async function sweepCourseRetentions(): Promise<void> {
+  await withSessionAdvisoryLock({
+    lockKey: `compute-course-retentions:${getConfiguredBayId()}`,
+    fn: sweepAll,
+  });
+}
+
+async function sweepAll(): Promise<void> {
   if (!(await switchedOn(getPool()))) return;
   const found = new Map<string, { kind: Kind; funding_epoch?: string }>();
   const { rows } = await getPool().query(
     `SELECT resource_id,resource_kind FROM compute_course_retentions
-     WHERE owning_bay_id=$1 AND state IN ('active','held')`,
+     WHERE owning_bay_id=$1 AND state IN ('active','held') ORDER BY delete_at,resource_id`,
     [getConfiguredBayId()],
   );
   for (const { resource_id, resource_kind } of rows)

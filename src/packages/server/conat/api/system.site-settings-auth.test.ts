@@ -46,6 +46,7 @@ jest.mock("@cocalc/database/pool", () => ({
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: (...args: any[]) => getServerSettingsMock(...args),
+  resetServerSettingsCache: jest.fn(),
 }));
 
 jest.mock("@cocalc/database/postgres/central-log", () => ({
@@ -792,6 +793,65 @@ describe("site settings dangerous-session auth", () => {
     for (const value of on)
       expect(value).toMatch(/^yes [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
     expect(new Set(on).size).toBe(4);
+  });
+
+  it("shows admins only if the course disk limit is on, without its id", async () => {
+    const name = "compute_vm_course_retention_enabled";
+    const id = "yes 6f1c1b0e-5a0e-4f0e-9d3a-0f6a5a1b2c3d";
+    const { getSiteSettings, getSiteSettingsOnSeed } = await import("./system");
+    for (const [value, shown] of [
+      [id, "yes"],
+      ["yes", "no"],
+      ["no", "no"],
+    ]) {
+      getServerSettingsMock = jest.fn(async () => ({ [name]: value }));
+      const opts = { account_id: ACCOUNT_ID, names: [name] };
+      expect((await getSiteSettings(opts)).settings[0].value).toBe(shown);
+      // (what an attached bay compares its own with)
+      expect((await getSiteSettingsOnSeed(opts)).settings[0].value).toBe(value);
+    }
+  });
+
+  it("records a full sync that a save overtook as behind it", async () => {
+    listClusterBayRegistryMock = jest.fn(async () => [
+      { bay_id: "seed" },
+      { bay_id: "attached-a" },
+    ]);
+    const sent: string[] = [];
+    bayOpsMock = jest.fn(() => ({
+      setServerSetting: async ({ name, value }) => {
+        if (name === "site_name") sent.push(value);
+      },
+    }));
+    const { setSiteSettingsOnSeed, syncSiteSettingsToBaysOnSeed } =
+      await import("./system");
+    const save = async (value: string) =>
+      await setSiteSettingsOnSeed({ settings: [{ name: "site_name", value }] });
+    await save("old");
+    const get = dbMock.get_server_setting.getMockImplementation()!;
+    let saved = false;
+    dbMock.get_server_setting.mockImplementation(({ name, cb }) =>
+      get({
+        name,
+        cb: async (err, value) => {
+          if (name === "site_name" && !saved) {
+            saved = true;
+            await save("new");
+          }
+          cb(err, value);
+        },
+      }),
+    );
+    const { version } = await syncSiteSettingsToBaysOnSeed();
+    expect(sent).toEqual(["old", "new", "old"]);
+    // so the next repair sends the new value again
+    expect(version).toBe(1);
+    const recorded = getPoolQueryMock.mock.calls.filter(
+      ([sql, params]) =>
+        `${sql}`.includes("INSERT INTO global_config_bay_state") &&
+        params[0] === "attached-a",
+    );
+    expect(recorded.map(([, params]) => params[2])).toEqual([1, 2, 1]);
   });
 
   it("replicates the gate only through its own service", async () => {
