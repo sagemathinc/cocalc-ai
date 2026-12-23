@@ -750,7 +750,8 @@ export async function updateComputeInstance(
     running?: boolean;
     ready?: boolean;
     preempted?: boolean;
-    stopped?: boolean;
+    /** when, if it isn't now */
+    stopped?: boolean | Date;
     deleted?: boolean;
     terminal_reason?: string;
   },
@@ -772,7 +773,10 @@ export async function updateComputeInstance(
   if (updates.preempted) {
     sets.push("preempted_at=COALESCE(preempted_at,NOW())");
   }
-  if (updates.stopped) sets.push("stopped_at=COALESCE(stopped_at,NOW())");
+  if (updates.stopped) {
+    values.push(updates.stopped instanceof Date ? updates.stopped : new Date());
+    sets.push(`stopped_at=COALESCE(stopped_at,$${values.length})`);
+  }
   if (updates.deleted) sets.push("deleted_at=COALESCE(deleted_at,NOW())");
   if (updates.terminal_reason !== undefined) {
     addValue("terminal_reason", updates.terminal_reason);
@@ -1070,8 +1074,9 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
-         -- and one with a running charge still to settle
+         -- and one with a running charge, or a stop, still to settle
          OR COALESCE(billing_state, '') IN ('running', 'site-funded-running')
+         OR metadata ? 'pending_stop_settlement'
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

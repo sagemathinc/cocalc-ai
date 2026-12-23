@@ -1,9 +1,9 @@
 # Managed Compute VM Operations
 
 Runbook for the admin alerts the managed compute worker sends about provider
-instances whose identity it could not confirm. The worker never stops or
-deletes such an instance on a guess; these steps are for the cases it leaves
-to an operator.
+instances whose identity it could not confirm (it never stops or deletes such
+an instance on a guess), and about billing it does not correct on a guess.
+These steps are for the cases it leaves to an operator.
 
 ## A create that stays unresolved
 
@@ -73,3 +73,14 @@ an instance named like a VM only while that VM is not deleted. Once the VM row
 is deleted (as for any deleted VM), a leftover instance with its name is an
 orphan: the inventory stops it at once and deletes it after the orphan grace
 period (24 hours), and the reminders end with the row.
+
+## A stopped VM that was billed as running
+
+Alert: "Managed compute VM was billed as running while stopped".
+
+The VM was stopped by a version of the worker that did not record a stop as
+owed, and its stopped billing failed. The worker billed it as stopped from when
+it found this, and sent the alert once. The running charge from the stop until
+then is not corrected automatically: the alert has both times. Check them
+against the VM's events and the provider's log, then refund that part of the
+purchase.

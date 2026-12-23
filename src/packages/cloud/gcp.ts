@@ -2816,6 +2816,8 @@ export class GcpProvider implements CloudProvider {
         machine_type: `${instance.machineType ?? ""}`.split("/").pop(),
         pricing_model: pricingModelFromInstance(instance),
         provider_status: instance.status ?? undefined,
+        // (of the last run, also while a new one is under way)
+        last_stop_at: instance.lastStopTimestamp ?? undefined,
         gcp_security: {
           service_account_count: instance?.serviceAccounts?.length ?? 0,
           can_ip_forward: instance?.canIpForward === true,

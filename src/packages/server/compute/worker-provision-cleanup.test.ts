@@ -1440,16 +1440,15 @@ describe("an owner's restart of a VM that was ready, with the per-start gate on"
   });
 });
 
-// As on main: a stopped-billing call that failed is billed, when retried,
-// from the retry's own time (backdating it to the provider's stop is left
-// to a ledger with receipts and fences).
-describe("a give-up's stopped billing, retried, bills from the retry", () => {
+// A stopped-billing call that failed is billed, when retried, from the
+// provider's stop.
+describe("a give-up's stopped billing, retried, bills from the stop", () => {
   const HOUR = 3_600_000;
   const stoppedBilling = () =>
     billingCalls.filter((c) => c.billing_state === "stopped");
 
   it.each(["gcp", "nebius"] as const)(
-    "%s: a stopped-billing call retried an hour later bills from then",
+    "%s: a stopped-billing call retried an hour later bills from the stop",
     async (provider) => {
       vmRow = vm(provider);
       await expect(work("provision", spaced(0))).rejects.toThrow();
@@ -1462,7 +1461,7 @@ describe("a give-up's stopped billing, retried, bills from the retry", () => {
       expect(stoppedBilling()).toEqual([]);
       await work("reconcile", spaced(2) + HOUR);
       expect(stoppedBilling()).toEqual([
-        { billing_state: "stopped", started_at: new Date(spaced(2) + HOUR) },
+        { billing_state: "stopped", started_at: new Date(spaced(2)) },
       ]);
       expect(vmRow).toMatchObject({
         state: "stopped",
@@ -1473,7 +1472,7 @@ describe("a give-up's stopped billing, retried, bills from the retry", () => {
     },
   );
 
-  it("a restart's give-up bills from the retry, and keeps the earlier stopped_at, as main", async () => {
+  it("a restart's give-up bills from its own stop, and keeps the earlier stopped_at", async () => {
     process.env[PER_START_GIVE_UP_ENV] = "1";
     // stopped at T0 - 1 h, restarted at spaced(0), never ready
     vmRow = vm("gcp", {
@@ -1512,7 +1511,7 @@ describe("a give-up's stopped billing, retried, bills from the retry", () => {
     );
     await work("reconcile", spaced(3) + HOUR);
     expect(stoppedBilling()).toEqual([
-      { billing_state: "stopped", started_at: new Date(spaced(3) + HOUR) },
+      { billing_state: "stopped", started_at: new Date(spaced(3)) },
     ]);
     expect(vmRow).toMatchObject({
       state: "stopped",
@@ -1522,10 +1521,9 @@ describe("a give-up's stopped billing, retried, bills from the retry", () => {
   });
 });
 
-// No stored time is ever a billing start: every stopped billing call bills
-// from its own time (the VM's stopped_at, the give-up's failure time and the
-// provider's stop are records only).
-describe("a stopped purchase starts at its billing call", () => {
+// The billing start is the time of this stop, never the VM's stopped_at (it
+// may be of an earlier run) or the give-up's failure time.
+describe("a stopped purchase starts at the stop", () => {
   const HOUR = 3_600_000;
   const stoppedBilling = () =>
     billingCalls.filter((c) => c.billing_state === "stopped");
@@ -1566,7 +1564,7 @@ describe("a stopped purchase starts at its billing call", () => {
     expect(vmRow.metadata.provision_failures?.stop_requested).toBe(true);
     await work("reconcile", spaced(2) + HOUR);
     expect(stoppedBilling()).toEqual([
-      { billing_state: "stopped", started_at: new Date(spaced(2) + HOUR) },
+      { billing_state: "stopped", started_at: new Date(spaced(2)) },
     ]);
     expect(vmRow.metadata.provision_failures).toBeUndefined();
   });
