@@ -233,7 +233,10 @@ describe("creating a VM's volume", () => {
     const { id: vm } = await makeVm();
     const { id } = await ensure(vm);
     await getPool().query(
-      "UPDATE compute_cloud_volumes SET state='deleting' WHERE id=$1",
+      `UPDATE compute_cloud_volumes
+          SET state='deleting', password_encrypted=NULL,
+              delete_requested_at=NOW(), delete_reason='account-delete'
+        WHERE id=$1`,
       [id],
     );
     await expect(ensure(vm)).rejects.toThrow(/being deleted/);

@@ -1,7 +1,8 @@
 # Cloud /home for managed VMs
 
 **In development.** The code is in `src/packages/server/compute/cloud-home/`.
-Nothing calls it yet, and nothing offers or accepts a cloud /home.
+Nothing calls it yet, except that an account's deletion also deletes its volumes
+([Deleting a volume](#deleting-a-volume)). Nothing offers or accepts a cloud /home.
 
 A managed VM with a cloud /home keeps `/home/user` in Cloudflare R2, as one
 encrypted `sb-cloud` volume. The VM's own disk is a working copy: restored when
@@ -186,7 +187,44 @@ The credential for the hub's own reading of HEAD (`verify`) is always read-only.
 
 ## Deleting a volume
 
-The hub deletes its copy of the volume's password first, and then the volume's
-objects in R2. Neither step alone is enough: someone who had a shell on the VM
-may still have the password, and until the objects are gone they exist, only
-encrypted.
+A volume is treated like a persistent disk. It is deleted only if its owner deletes
+the VM together with its /home, or deletes the /home that a deleted VM left, or if
+the owner's account is deleted. **Never because funding ended or is missing**, for a
+course or anyone else, and never because the system deletes the VM. The table
+refuses a deletion without a reason of these three, a time and, except for an
+account that the system deletes, a person.
+
+Whether /home goes with the VM is one argument of `decideCloudHomeOfDeletedVm`
+(`delete_home`). If it stays, nothing changes for the volume: it remains its
+owner's.
+
+1. **The request** (`deletion-request.ts`), in one transaction with the deletion of
+   the VM or the account. It erases the hub's copy of the password, so the hub can't
+   open the volume from then on. This can't be undone. No server can save or
+   restore the volume any more. Older backups of the database still have the
+   encrypted password until they expire.
+2. **The objects in R2** (`deletion.ts`), only once the provider's deletion of the VM
+   is confirmed and every credential that could write to the volume has expired
+   (up to 3 hours). Each object is checked right before the call: it must be under
+   `vols/<id>/` or `lock/vols/<id>/`. The credential is limited to these as well.
+3. **The row**, only once no object is left and its billing is closed.
+
+Neither of the first two is enough alone: someone who had a shell on the VM may
+still have the password, and until the objects are gone they exist, only encrypted.
+
+`cleanUpDeletedCloudVolumes` does steps 2 and 3. It goes on where a hub that died
+left off. A try that fails is repeated after 5 minutes, then 10, 20 and so on up to a
+day, 10 times in all. Then, or if a deletion isn't finished after 3 days whatever the
+reason, it alerts every day. `cleanup_error` says why. To try again, set
+`cleanup_attempts=0, cleanup_next_at=NOW()` on the row.
+
+Nothing runs it yet. Before a volume can exist, a maintenance task of every bay must.
+Two more things are missing then:
+
+- An account's deletion marks its volumes only on the account's home bay. With
+  several bays, the others need a sweep.
+- It doesn't delete the account's VMs, and the objects of a volume stay until its VM
+  is gone.
+
+An upload that was cut off can leave parts in R2 that no list shows. R2 removes them
+if the bucket has a lifecycle rule that aborts unfinished uploads.

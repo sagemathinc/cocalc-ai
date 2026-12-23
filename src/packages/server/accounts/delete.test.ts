@@ -272,6 +272,23 @@ describe("delete account", () => {
     expect(flushApiKeyDirectoryCleanupsMock).toHaveBeenCalledWith(["key-mon"]);
   });
 
+  it("deletes the account's cloud /home volumes before the account is marked, in the same transaction", async () => {
+    const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
+    withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {
+      await fn(db);
+    });
+    const { default: deleteAccount } = await import("./delete");
+    await deleteAccount(ACCOUNT_ID);
+    const calls = db.query.mock.calls as any[];
+    const index = (text: string) =>
+      calls.findIndex(([sql]) => `${sql}`.includes(text));
+    expect(index("FROM compute_cloud_volumes")).toBeGreaterThanOrEqual(0);
+    expect(calls[index("FROM compute_cloud_volumes")][1]).toEqual([ACCOUNT_ID]);
+    expect(index("FROM compute_cloud_volumes")).toBeLessThan(
+      index("UPDATE accounts"),
+    );
+  });
+
   it("a failed directory cleanup after commit neither fails the deletion nor skips the account's directory removal", async () => {
     const db = { query: jest.fn(async () => ({ rows: [], rowCount: 1 })) };
     withAccountRehomeWriteFenceMock.mockImplementation(async ({ fn }) => {

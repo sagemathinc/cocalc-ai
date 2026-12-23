@@ -266,18 +266,22 @@ export async function ensureCloudVolume({
     ]);
     const { rows: vms } = await client.query(
       `SELECT vm.owner_account_id, vm.owning_bay_id, vm.desired_state,
-              vm.deleted_at, vm.instance_generation,
-              EXISTS (SELECT 1 FROM accounts a
-                       WHERE a.account_id=vm.owner_account_id
-                         AND a.deleted IS TRUE) AS account_deleted
-         FROM compute_vms vm WHERE vm.id=$1 FOR UPDATE OF vm`,
+              vm.deleted_at, vm.instance_generation
+         FROM compute_vms vm WHERE vm.id=$1 FOR UPDATE`,
       [vm_id],
     );
     const vm = vms[0];
     if (!vm || vm.deleted_at || vm.desired_state === "deleted") {
       throw new CloudVolumeRefusedError("the VM is deleted");
     }
-    if (vm.account_deleted) {
+    // Only now: the statement above would show the account as it was before it
+    // waited for the lock, which an account's deletion holds
+    // (deleteCloudVolumesOfAccount).
+    const { rows: deletedAccounts } = await client.query(
+      "SELECT 1 FROM accounts WHERE account_id=$1 AND deleted IS TRUE",
+      [vm.owner_account_id],
+    );
+    if (deletedAccounts.length) {
       throw new CloudVolumeRefusedError("the VM's account is deleted");
     }
     if (

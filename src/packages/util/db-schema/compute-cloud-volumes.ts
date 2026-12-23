@@ -23,6 +23,18 @@ Table({
     ],
     // one volume per role per VM (NULL vm_id rows are detached volumes)
     pg_unique_indexes: ["vm_id, role"],
+    pg_constraints: [
+      {
+        // Deleting a volume can't be undone, so the table itself wants to know
+        // who, why and when. Funding is no reason (see
+        // server/compute/cloud-home/deletion-request.ts).
+        // (A constraint is recognized by its name: rename it to change it.)
+        name: "compute_cloud_volumes_deletion_request",
+        type: "check",
+        expression:
+          "state <> 'deleting' OR (password_encrypted IS NULL AND delete_requested_at IS NOT NULL AND delete_reason IS NOT NULL AND delete_reason IN ('vm-delete', 'volume-delete', 'account-delete') AND (delete_requested_by IS NOT NULL OR delete_reason = 'account-delete'))",
+      },
+    ],
   },
   fields: {
     id: {
@@ -77,7 +89,7 @@ Table({
     },
     delete_requested_by: {
       type: "uuid",
-      desc: "The account that decided it (the owner, or an admin deleting the account).",
+      desc: "The account that decided it: the owner, or an admin deleting the account. Null only if the system deleted the account.",
     },
     delete_reason: {
       type: "string",
@@ -86,15 +98,20 @@ Table({
     },
     cleanup_attempts: {
       type: "integer",
-      desc: "Passes that tried to remove the volume's R2 objects.",
+      desc: "Tries to remove the volume's R2 objects and row, the running one included. At the limit (cloud-home/deletion.ts) they end, and an alert stays until a person sets this to 0.",
     },
     cleanup_next_at: {
       type: "timestamp",
-      desc: "When the next pass may run (refused deletes under Object Lock are retried daily).",
+      desc: "When the next try may start; while one runs, when its hub is taken for dead.",
     },
     cleanup_error: {
       type: "string",
-      desc: "Why the last pass didn't finish (sanitized).",
+      desc: "Why the last try failed (sanitized).",
+    },
+    billing_state: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "null (never billed), open or closed. Set to open before the first purchase or hold for this volume is made, on whatever bay, and to closed only once all of them are: the row isn't removed while it is open. Nothing bills a volume yet.",
     },
     head_snapshot: {
       type: "string",
