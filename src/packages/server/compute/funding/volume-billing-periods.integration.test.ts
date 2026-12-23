@@ -1590,6 +1590,47 @@ describe("growth is billed as the provider confirmed it, not as it was requested
     near(rows[1].start_ago, 0);
   });
 
+  it("a VM provisioned while the disk's size isn't reported: the known size stays", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    (inspectProviderComputeVolume as jest.Mock).mockResolvedValue({
+      size_gb: 0,
+      users: [],
+    });
+    await provisionVm(id, owner);
+    expect(await row(id)).toMatchObject({ size_gb: 10, effective_size_gb: 10 });
+  });
+
+  it("a size the provider rounds up is confirmed by the rounded size only", async () => {
+    const { id } = await volume("account-prepaid");
+    await getPool().query(
+      `UPDATE compute_volumes SET provider='nebius', size_gb=50, desired_size_gb=100, effective_size_gb=93 WHERE id=$1`,
+      [id],
+    );
+    expect((await volumeDb.confirmComputeVolumeSize(id, 120, {})).grown).toBe(
+      false,
+    );
+    expect((await volumeDb.confirmComputeVolumeSize(id, 186, {})).grown).toBe(
+      true,
+    );
+  });
+
+  it("growth and another funding in one request: both are done, each from its own time", async () => {
+    const { id, owner } = await volume("account-prepaid", new Date());
+    await reconcile(id, "account-prepaid");
+    await pass(id, 4);
+    await ask(id, owner, 20, rate("0.72"), {
+      funding_mode: "account-postpaid",
+    });
+    await runQueued(id);
+    expect(await row(id)).toMatchObject({
+      size_gb: 20,
+      funding_mode: "account-postpaid",
+    });
+    const rows = await expectContiguous(id, 4);
+    expect(rows[0]).toMatchObject({ lane: "prepaid", cost: 1.44 });
+    expect(rows[rows.length - 1]).toMatchObject({ lane: "credit", rate: 0.72 });
+  });
+
   it("a VM provisioned after the disk grew but its own work failed: the growth is recorded, and billed by the next sweep from then", async () => {
     const { id, owner } = await volume("account-prepaid", new Date());
     await reconcile(id, "account-prepaid");
@@ -1794,11 +1835,14 @@ describe("growth the provider keeps refusing", () => {
   it("another size is refused with what to do, and nothing changes; not even a funding change in the same request", async () => {
     const { id, owner } = await refused();
     const before = await row(id);
+    (estimateDedicatedHostRate as jest.Mock).mockClear();
     await expect(
       ask(id, owner, 20, rate("0.72"), { funding_mode: "account-postpaid" }),
     ).rejects.toThrow(
       "still being grown to 500 GB; request 500 GB again to retry, or its current size, 10 GB, to cancel that first",
     );
+    // (before a quote, or asking the owner to confirm it)
+    expect(estimateDedicatedHostRate).not.toHaveBeenCalled();
     // (also when only the write sees it: the request read an older row)
     await expect(
       requestComputeVolumeSize(id, {
@@ -1943,6 +1987,32 @@ describe("growth the provider keeps refusing", () => {
     expect(await purchases(id)).toHaveLength(1);
   });
 
+  it("requested by an earlier version, cancelled, but the disk had grown: billed at the growth's rate", async () => {
+    const { id, owner } = await volume("account-prepaid");
+    await reconcile(id, "account-prepaid");
+    await getPool().query(
+      `UPDATE compute_volumes SET desired_size_gb=20, state='failed',
+         metadata=jsonb_set(metadata,'{billing,rate}',$2::jsonb) WHERE id=$1`,
+      [id, JSON.stringify(rate("0.72"))],
+    );
+    disks.set(id, 20);
+    await ask(id, owner, 10, rate("0.36"));
+    await runQueued(id);
+    expect(await row(id)).toMatchObject({ size_gb: 20, desired_size_gb: 20 });
+    expect((await purchases(id)).map((r) => r.rate)).toEqual([0.36, 0.72]);
+  });
+
+  it("requested again just as its cancellation is settled: the request stays", async () => {
+    const { id } = await refused();
+    await volumeDb.confirmComputeVolumeSize(
+      id,
+      10,
+      {},
+      { settle_cancelled: true },
+    );
+    expect((await row(id)).metadata.billing.requested.size_gb).toBe(500);
+  });
+
   it("a volume being deleted can't be resized", async () => {
     const { id } = await volume("account-prepaid");
     await getPool().query(
@@ -2047,11 +2117,32 @@ describe("work that lost its lease to a newer attempt", () => {
       async () => {
         await runQueued(id);
         await switchTo(id, "site-funded");
+        await pass(id, 2);
       },
     );
     const rows = await purchases(id);
     expect(rows.map((r) => r.end_ago === null)).not.toContain(true);
     expect(rows.reduce((sum, r) => sum + r.cost, 0)).toBeCloseTo(1.44, 2);
+  });
+
+  it("an account purchase a lost attempt left open on a site-funded volume: ended at the switch to the site, so it charges nothing", async () => {
+    const { id } = await volume("account-prepaid", new Date());
+    await reconcile(id, "account-prepaid");
+    const [opened] = (
+      spend.reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mock.calls[0];
+    await pass(id, 4);
+    await switchTo(id, "site-funded");
+    // (it resumed, opened the purchase, and died)
+    await spend.reconcileDedicatedHostPurchaseSessionForAccount({
+      ...opened,
+      hourly_cost_usd: "0.36",
+    });
+    await pass(id, 3);
+    expect(await sweep(id)).toEqual(["record_site_usage"]);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.cost)).toEqual([1.44, 0]);
   });
 
   it("an account reconcile at the old rate, resumed after growth was billed: the growth's purchase stays", async () => {

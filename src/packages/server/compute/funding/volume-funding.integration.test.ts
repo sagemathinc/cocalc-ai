@@ -58,6 +58,9 @@ jest.mock("../provider", () => ({
   resizeProviderComputeVolume: jest.fn(),
   deleteProviderComputeVolume: jest.fn(),
   detachProviderComputeHomeVolume: jest.fn(),
+  ensureProviderComputePublicAddress: jest.fn(async () => {
+    throw new Error("no address yet");
+  }),
 }));
 const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
 const fixtures = fundingResourceFixtures();
@@ -379,6 +382,51 @@ it("fences a stale resize after provider success and preserves the successor's d
   expect(
     volume.metadata.billing.course_funding.growth[0].started_at,
   ).toBeUndefined();
+});
+
+it("growth still pending when a VM's provisioning looks at the disk: it starts only once the disk has grown", async () => {
+  const f = await fixture();
+  await work(f.id, "provision_volume");
+  await reserveCourseVolumeGrowth((await getComputeVolumeById(f.id))!, {
+    operation_id: randomUUID(),
+    expected_funding_version: f.epoch,
+    size_gb: 20,
+    rate: { hourly_cost_usd: "0.02", pricing_snapshot: { provider: "gcp" } },
+  });
+  const vmId = randomUUID();
+  await getPool().query(
+    `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,provider,region,zone,machine_type,desired_pricing_model,effective_pricing_model,instance_generation,state,desired_state,stop_generation,billing_state,home_volume_id,metadata)
+     VALUES ($1::uuid,$2,$3,'vm','vm-' || $1::uuid::text || '.example',2,'account-prepaid','gcp','us-central1','us-central1-a','e2-small','on_demand','on_demand',1,'requested','running',0,'pending',$4,'{}')`,
+    [vmId, f.student, getConfiguredBayId(), f.id],
+  );
+  // (the VM itself isn't created: only its look at the disk matters here)
+  const provision = async () =>
+    await expect(
+      handleComputeWork({
+        resource_kind: "vm",
+        resource_id: vmId,
+        action: "provision",
+        payload: {},
+      } as any),
+    ).rejects.toThrow("no address yet");
+  await provision();
+  let volume = (await getComputeVolumeById(f.id))!;
+  expect(volume).toMatchObject({ size_gb: 10, desired_size_gb: 20 });
+  expect(
+    volume.metadata.billing.course_funding.growth[0].started_at,
+  ).toBeUndefined();
+  (inspectProviderComputeVolume as jest.Mock).mockResolvedValue({
+    size_gb: 20,
+    users: [],
+  });
+  await provision();
+  volume = (await getComputeVolumeById(f.id))!;
+  expect(volume).toMatchObject({ size_gb: 20, desired_size_gb: 20 });
+  expect(
+    volume.metadata.billing.course_funding.growth[0].started_at,
+  ).toBeTruthy();
+  // (a course volume's times are its slices', not rate_since)
+  expect(volume.metadata.billing.rate_since).toBeUndefined();
 });
 
 it.each([true, false])(
