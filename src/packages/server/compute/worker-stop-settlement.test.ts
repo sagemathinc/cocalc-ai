@@ -780,12 +780,16 @@ describe("site-funded", () => {
 
 describe("a VM left stopped but billed as running by an earlier version", () => {
   // (its failed work marked it "failed", or left it "stopped")
-  it.each(["stopped", "failed"] as const)(
-    "%s: one alert with the times; billed as stopped from now, never from a guess",
-    async (state) => {
+  it.each([
+    ["stopped", true],
+    ["failed", true],
+    ["stopped", false],
+  ] as const)(
+    "%s (stop time known: %s): one alert with the times; billed as stopped from now, never from a guess",
+    async (state, known) => {
       const vm = await runningVm("nebius", {
         state,
-        stopped_at: new Date(stoppedAt),
+        stopped_at: known ? new Date(stoppedAt) : null,
       });
       instance = "missing";
       expect(await selectedForReconcile(vm)).toBe(true);
@@ -801,9 +805,9 @@ describe("a VM left stopped but billed as running by an earlier version", () => 
         expect.stringContaining("was billed as running while stopped"),
       ]);
       expect(row.metadata.pending_alerts[0].body).toContain(
-        new Date(stoppedAt).toISOString(),
+        known ? new Date(stoppedAt).toISOString() : "an unknown time",
       );
-      expect(row.stopped_at).toEqual(new Date(stoppedAt));
+      expect(row.stopped_at).toEqual(known ? new Date(stoppedAt) : null);
     },
   );
 });
