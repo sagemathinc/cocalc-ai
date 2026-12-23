@@ -19,10 +19,12 @@ export interface ComputeResourceNotice {
   resource_name: string;
   action: "stop" | "delete";
   /** scheduled: a course's disk is deleted at delete_at (only this has the
-   * two fields after it) */
+   * three fields after it) */
   phase: "requested" | "completed" | "scheduled";
   delete_at?: string;
   recipient?: "student" | "instructor";
+  /** The course never had a reservation for it: more credit doesn't help. */
+  no_reservation?: boolean;
   observed_at: string;
   /** Why CoCalc stopped it, when not the user or a schedule. */
   reason?: "spot_price_above_max";

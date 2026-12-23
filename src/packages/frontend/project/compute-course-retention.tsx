@@ -9,9 +9,12 @@ import { Alert, Typography } from "antd";
  * instructor who can see the resource. */
 export default function CourseRetention({
   until,
+  pending = false,
   compact = false,
 }: {
   until?: string;
+  /** its course funding was never set up completely */
+  pending?: boolean;
   compact?: boolean;
 }) {
   const time = Date.parse(until ?? "");
@@ -24,7 +27,11 @@ export default function CourseRetention({
       type="warning"
       style={{ margin: "8px 0" }}
       title={title}
-      description="The course can no longer pay for it. Nobody is charged for this time, and there is no automatic backup. To keep the data, its owner can move it to personal funding, or copy the data out while it has funding. The instructor can add credit, if the course allowance is still open."
+      description={`${pending ? "Its course funding was never set up completely." : "The course can no longer pay for it."} Nobody is charged for this time, and there is no automatic backup. ${
+        pending
+          ? "If you need the data, contact support before then."
+          : "To keep the data, its owner can move it to personal funding, or copy the data out while it has funding. The instructor can add credit, if the course allowance is still open."
+      }`}
     />
   );
 }

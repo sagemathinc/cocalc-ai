@@ -109,7 +109,10 @@ export default function VolumeFundingStatus({
       style={{ overflowWrap: "anywhere" }}
     >
       <Typography.Text strong>{volumeFundingLabel(volume)}</Typography.Text>
-      <CourseRetention until={funding?.retained_until} />
+      <CourseRetention
+        until={funding?.retained_until}
+        pending={funding?.state === "pending"}
+      />
       {source && volumeFundingUnavailable(volume) && (
         <Alert
           showIcon

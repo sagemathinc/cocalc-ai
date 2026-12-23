@@ -21,14 +21,19 @@ import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { COURSE_VOLUME_RETENTION_AGREEMENT } from "@cocalc/util/compute-volume-funding";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
-import { vmHasBootStorage } from "../boot-storage";
 import { getCourseRetentionSettings } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
 import { sendComputeResourceNotice } from "./resource-notices";
-import { listRetainedCourseStorage } from "./retained-course-storage";
+import {
+  listRetainedCourseStorage,
+  reserveEnds,
+  surelyExists,
+} from "./retained-course-storage";
 import { courseVmBinding, payerApi } from "./vm-funding";
+import { recoverExistingCourseVmFunding } from "./vm-worker-recovery";
 import { courseVolumeBinding } from "./volume-funding";
+import { recoverCourseVolumeFunding } from "./volume-recovery";
 
 const logger = getLogger("compute:funding:course-retention");
 
@@ -52,7 +57,8 @@ interface Retention {
   resource_id: string;
   funding_epoch: string;
   owner_account_id: string;
-  payer_account_id: string;
+  /** null if it was never found out */
+  payer_account_id: string | null;
   days: number;
   delete_at: Date;
   notices: {
@@ -129,9 +135,13 @@ function endReason(
   if (!resource || resource.deleted_at || resource.desired_state === "deleted")
     return "resource-deleted";
   const funding = resource.metadata.billing.course_funding;
-  if (funding?.binding?.source.kind !== "course") return "other-funding";
-  if (funding.funding_epoch !== epoch) return "restarted";
+  if ((funding?.binding ?? funding)?.source?.kind !== "course")
+    return "other-funding";
+  if ((funding.funding_epoch ?? resource.id) !== epoch) return "restarted";
   if (resource.in_use) return "in-use";
+  // (the binding of a lost reservation was found, and its hold is still open)
+  if (funding.binding && Date.now() < Math.max(...reserveEnds(funding)))
+    return "course-funded";
 }
 
 /** Does the credit that the course has left cover this disk for `days`? */
@@ -141,6 +151,8 @@ async function courseCanPay(
   days: number,
 ): Promise<boolean> {
   const { billing } = resource.metadata;
+  // (nothing can be charged to a course without a reservation)
+  if (!billing.course_funding.binding) return false;
   const [binding, rate] =
     kind === "vm"
       ? [courseVmBinding(resource as ComputeVmRow), billing.stopped_rate]
@@ -164,34 +176,44 @@ async function courseCanPay(
  * stopped the clock: the days that were left then are left now.
  *
  * Someone who creates a course volume accepts how long it is kept. If the
- * version that they accepted didn't say it, the row starts as held. */
+ * version that they accepted didn't say it, the row starts as held. So does one
+ * without a known instructor, who can't be told. */
 async function start(kind: Kind, resource: Resource, days: number) {
-  const { binding, retention_agreement } =
+  const { binding, source, retention_agreement, funding_epoch } =
     resource.metadata.billing.course_funding;
-  const accepted =
-    kind === "vm" ||
-    retention_agreement?.version >= COURSE_VOLUME_RETENTION_AGREEMENT;
+  const payer =
+    (binding ?? source).payer_account_id ??
+    (
+      await getPool().query(
+        "SELECT payer_account_id FROM compute_funding_pools WHERE id=$1",
+        [source.pool_id],
+      )
+    ).rows[0]?.payer_account_id;
+  const undecided =
+    kind === "volume" &&
+    !(retention_agreement?.version >= COURSE_VOLUME_RETENTION_AGREEMENT)
+      ? `its owner accepted version ${retention_agreement?.version ?? "(none)"} of the retention agreement, which doesn't say when it is deleted`
+      : !payer
+        ? "its instructor isn't known"
+        : null;
   await getPool().query(
     `INSERT INTO compute_course_retentions
        (id,owning_bay_id,resource_kind,resource_id,funding_epoch,owner_account_id,payer_account_id,days,started_at,delete_at,notices,state,reason)
      SELECT $1,$2,$3,$4,$5,$6,$7,$8::integer,clock_timestamp(),clock_timestamp()+GREATEST(make_interval(days=>$9::integer),
-         LEAST(make_interval(days=>$8::integer),
-           (SELECT delete_at-ended_at FROM compute_course_retentions WHERE resource_id=$4 AND funding_epoch=$5
-            ORDER BY started_at DESC LIMIT 1))),'{}',$10,$11`,
+         COALESCE((SELECT delete_at-ended_at FROM compute_course_retentions WHERE resource_id=$4 AND funding_epoch=$5
+            ORDER BY started_at DESC LIMIT 1),make_interval(days=>$8::integer))),'{}',$10,$11`,
     [
       randomUUID(),
       resource.owning_bay_id,
       kind,
       resource.id,
-      binding.funding_epoch,
+      funding_epoch ?? resource.id,
       resource.owner_account_id,
-      binding.payer_account_id,
+      payer,
       days,
       MIN_DAYS,
-      accepted ? "active" : "held",
-      accepted
-        ? null
-        : `its owner accepted version ${retention_agreement?.version ?? "(none)"} of the retention agreement, which doesn't say when it is deleted`,
+      undecided ? "held" : "active",
+      undecided,
     ],
   );
 }
@@ -221,7 +243,9 @@ async function sendDueNotice(retention: Retention, resource: Resource) {
   try {
     for (const [account_id, recipient] of [
       [student, "student"],
-      ...(instructor === student ? [] : [[instructor, "instructor"]]),
+      ...(!instructor || instructor === student
+        ? []
+        : [[instructor, "instructor"]]),
     ] as [string, "student" | "instructor"][])
       await sendComputeResourceNotice({
         id: uuidv5(recipient, notice_id),
@@ -233,6 +257,7 @@ async function sendDueNotice(retention: Retention, resource: Resource) {
         action: "delete",
         phase: "scheduled",
         delete_at: sending.delete_at.toISOString(),
+        no_reservation: !resource.metadata.billing.course_funding.binding,
         observed_at: now.toISOString(),
       });
   } catch (err) {
@@ -346,8 +371,17 @@ async function sweepResource(
   let retention = await readOpen(getPool(), id);
   const epoch = retention?.funding_epoch ?? ended_epoch;
   if (!epoch) return;
-  const resource = await readResource(getPool(), kind, id);
+  let resource = await readResource(getPool(), kind, id);
   let ended = endReason(resource, epoch);
+  const funding = resource?.metadata.billing.course_funding;
+  if (!ended && !funding.binding && funding.funding_epoch) {
+    // Only the payer's bay knows if there is a reservation whose answer was lost.
+    await (kind === "vm"
+      ? recoverExistingCourseVmFunding(resource as ComputeVmRow)
+      : recoverCourseVolumeFunding(resource as ComputeVolumeRow));
+    resource = await readResource(getPool(), kind, id);
+    ended = endReason(resource, epoch);
+  }
   if (!ended && (resource as ComputeVolumeRow).attachment_state === "unknown")
     throw new Error("it isn't known if the volume is in use");
   if (!ended && (await courseCanPay(kind, resource!, retention?.days ?? days)))
@@ -368,12 +402,7 @@ async function sweepResource(
   }
   if (!retention) {
     // only what surely exists
-    if (
-      kind === "vm"
-        ? !vmHasBootStorage(resource as ComputeVmRow)
-        : !resource!.ready_at
-    )
-      return;
+    if (!surelyExists(kind === "vm" ? "VM" : "Volume", resource)) return;
     await start(kind, resource!, days);
     retention = (await readOpen(getPool(), id))!;
   }
@@ -422,6 +451,7 @@ export async function addRetentionDates(
   resources: {
     id: string;
     funding_status?: {
+      source: { kind: string };
       funding_version?: string;
       storage_funded_until?: string;
       retained_until?: string;
@@ -430,7 +460,8 @@ export async function addRetentionDates(
 ): Promise<void> {
   const ended = resources.filter(
     ({ funding_status: s }) =>
-      Date.parse(s?.storage_funded_until ?? "") <= Date.now(),
+      s?.source.kind === "course" &&
+      !(Date.parse(s.storage_funded_until ?? "") > Date.now()),
   );
   if (!ended.length) return;
   const { rows } = await getPool().query(
@@ -440,7 +471,7 @@ export async function addRetentionDates(
   );
   for (const { id, funding_status } of ended) {
     const row = rows.find((r) => r.resource_id === id);
-    if (row && row.funding_epoch === funding_status!.funding_version)
+    if (row && row.funding_epoch === (funding_status!.funding_version ?? id))
       funding_status!.retained_until = row.delete_at.toISOString();
   }
 }

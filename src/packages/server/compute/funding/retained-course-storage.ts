@@ -25,6 +25,9 @@ const logger = getLogger("compute:funding:retained-course-storage");
 const ALERT_INTERVAL_MINUTES = 24 * 60;
 const ALERT_MAX_LISTED = 200;
 const OVERDUE_MS = 60 * 60_000;
+// Longer than any reservation of a new VM or volume can still be made: it is
+// refused 25 minutes after its creation.
+const RESERVING_MS = 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const HOURS_PER_MONTH = 730;
 
@@ -46,7 +49,8 @@ export interface RetainedCourseResource {
    * Undefined if its funding can't be read. */
   since?: Date;
   hourly: ReturnType<typeof toDecimal>;
-  /** Set if no hold pays for any of it anymore: the funding that ended. */
+  /** Set if no hold pays for any of it (anymore): the funding that ended, or
+   * that never began. */
   ended_epoch?: string;
   /** how long it is kept (course-retention) */
   retention?: { id: string; state: string; delete_at: Date; reason?: string };
@@ -113,6 +117,24 @@ function retainedVolume(volume: ComputeVolumeRow): Kept {
   };
 }
 
+/** Is it certain that the provider has made it? */
+export const surelyExists = (kind: RetainedCourseResource["kind"], row: any) =>
+  kind === "VM" ? vmHasBootStorage(row) : row.ready_at != null;
+
+/** When the holds for a course's stopped storage end. A growth that the provider
+ * never confirmed pays for nothing. */
+export const reserveEnds = (funding: any, unconfirmed = false): number[] =>
+  [
+    funding,
+    ...(funding.growth ?? []).filter(
+      (s) => s.binding && (unconfirmed || s.started_at),
+    ),
+  ].map(({ binding }) => {
+    const end = Date.parse(binding.storage_delete_at);
+    if (Number.isNaN(end)) throw new Error("invalid storage_delete_at");
+    return end;
+  });
+
 /** Undefined if a hold still pays for all of it, or there is no storage. */
 function retained(
   kind: RetainedCourseResource["kind"],
@@ -125,18 +147,15 @@ function retained(
   | undefined {
   const funding = row.metadata.billing.course_funding;
   const now = row.now.valueOf();
-  const ends = (slices: any[]) =>
-    slices.map(({ binding }) => {
-      const end = Date.parse(binding.storage_delete_at);
-      if (Number.isNaN(end)) throw new Error("invalid storage_delete_at");
-      return end;
-    });
-  const growth = (funding.growth ?? []).filter(({ binding }) => binding);
-  // A growth that the provider never confirmed pays for nothing.
-  const paid = ends([funding, ...growth.filter((s) => s.started_at)]);
+  // Its reservation was never made, or the answer was lost, so nothing meters it.
+  const unbound = !funding.binding;
+  const created = row.created_at.valueOf();
+  if (unbound && (now - created < RESERVING_MS || !surelyExists(kind, row)))
+    return;
+  const paid = unbound ? [created] : reserveEnds(funding);
   const since = Math.min(...paid);
   if (now < since) return;
-  const allEnded = Math.max(...ends([funding, ...growth]));
+  const allEnded = unbound ? created : Math.max(...reserveEnds(funding, true));
   let hourly = toDecimal(0);
   let storage: Kept | undefined = { problems: [], hourly: () => hourly };
   try {
@@ -150,7 +169,8 @@ function retained(
     storage!.problems.push(`COST UNKNOWN: ${err}`);
   }
   const problems: string[] = [];
-  if (now - since >= OVERDUE_MS) {
+  if (unbound) problems.push("NO RESERVATION, nobody was charged for it");
+  else if (now - since >= OVERDUE_MS) {
     // A successful settlement sets billing_updated_at, and the worker settles
     // at every sweep.
     const settled = row.billing_updated_at;
@@ -175,7 +195,7 @@ function retained(
   return {
     since: new Date(since),
     hourly,
-    ended_epoch: now >= last ? funding.funding_epoch : undefined,
+    ended_epoch: now >= last ? (funding.funding_epoch ?? row.id) : undefined,
     problems: [...problems, ...(storage?.problems ?? [])],
   };
 }
@@ -204,7 +224,8 @@ export async function listRetainedCourseStorage(): Promise<
       `SELECT *,clock_timestamp() AS now,
          EXISTS (SELECT 1 FROM compute_vm_instances i WHERE i.vm_id=r.id) AS create_attempted
        FROM ${table} r WHERE owning_bay_id=$1 AND deleted_at IS NULL
-         AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'`,
+         AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+           metadata#>>'{billing,course_funding,source,kind}')='course'`,
       [getConfiguredBayId()],
     );
     for (const row of rows) {

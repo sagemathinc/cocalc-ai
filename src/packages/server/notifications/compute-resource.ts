@@ -9,6 +9,23 @@ function scheduledDeletion(notice: ComputeResourceNotice, kind: string) {
   const date = `${new Date(notice.delete_at!).toISOString().slice(0, 16).replace("T", " ")} UTC`;
   const add =
     "add credit to the course allowance that paid for it, if that allowance is still open. It has to cover the disk for the whole time that CoCalc keeps disks (normally 30 days)";
+  const action = {
+    action_label: "View compute",
+    action_link: "/hosts?tab=vms",
+  };
+  if (notice.no_reservation) {
+    const rest = `Nobody was charged for it, and it can't be started, used or moved to other funding. CoCalc keeps it until ${date} and then deletes it with everything on it. There is no automatic backup.`;
+    return notice.recipient === "instructor"
+      ? {
+          title: `${kind} of a student will be deleted: ${notice.resource_name}`,
+          body_markdown: `The course funding of a student's ${kind}, "${notice.resource_name}", was never set up completely. ${rest} The student got this notice too. If its data is needed, contact support before then.`,
+        }
+      : {
+          title: `${kind} will be deleted: ${notice.resource_name}`,
+          body_markdown: `The course funding of your ${kind} "${notice.resource_name}" was never set up completely. ${rest} If you need its data, contact support before then. Files in your CoCalc project are not deleted.`,
+          ...action,
+        };
+  }
   return notice.recipient === "instructor"
     ? {
         title: `${kind} of a student will be deleted: ${notice.resource_name}`,
@@ -17,8 +34,7 @@ function scheduledDeletion(notice: ComputeResourceNotice, kind: string) {
     : {
         title: `${kind} will be deleted: ${notice.resource_name}`,
         body_markdown: `Your course can no longer pay for the disk of your ${kind} "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it with everything on it. You are not charged for this time. There is no automatic backup. To keep your data, do one of these before then: move it to your own funding (only you can do that; nothing is charged to you otherwise), copy the data out while it has funding, or ask your instructor to ${add}. Files in your CoCalc project are not deleted.`,
-        action_label: "View compute",
-        action_link: "/hosts?tab=vms",
+        ...action,
       };
 }
 
@@ -38,7 +54,9 @@ export async function receiveComputeResourceNotice(
       ? notice.action !== "delete" ||
         !Number.isFinite(Date.parse(notice.delete_at ?? "")) ||
         !["student", "instructor"].includes(notice.recipient ?? "")
-      : notice.delete_at != null || notice.recipient != null) ||
+      : notice.delete_at != null ||
+        notice.recipient != null ||
+        notice.no_reservation != null) ||
     typeof notice.resource_name !== "string" ||
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
