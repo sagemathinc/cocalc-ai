@@ -4062,6 +4062,11 @@ export class JupyterActions extends JupyterActions0 {
             runId,
             hasClient: client != null,
           });
+          if (client == null && run.vmId != null && !held?.signal.aborted) {
+            this.set_kernel_error(
+              "The connection to the project failed, so the code did not run. Run it again.",
+            );
+          }
           return;
         }
         // (a view may have been opened meanwhile)

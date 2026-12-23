@@ -577,6 +577,16 @@ describe("JupyterActions run queue cleanup", () => {
       });
     }
 
+    it("says so if there is no connection to send it on", async () => {
+      const { actions, ran, open, said } = setup();
+      open(shows("vm-1"));
+      actions.jupyterClient = undefined;
+      actions.getJupyterClient = async () => null;
+      await actions.runCells(["a"]);
+      expect(ran).toEqual([]);
+      expect(said()).toContain("connection to the project failed");
+    });
+
     it("is not made if the views show different VMs", async () => {
       const { actions, ran, open, said, gate } = setup();
       const close = open(shows("vm-1"));
