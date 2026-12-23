@@ -624,7 +624,7 @@ it("recovers an existing lost reservation after cancellation without minting ano
   ).toBe("0.0000000000");
 });
 
-it("enqueues expiry from local state, refuses uncertain attachment deletion, then detaches a confirmed stopped VM without deleting its boot disk", async () => {
+it("keeps a course volume at its storage deadline, refuses uncertain attachment deletion, then detaches a confirmed stopped VM without deleting its boot disk", async () => {
   const f = await fixture();
   await work(f.id, "provision_volume");
   const volume = (await getComputeVolumeById(f.id))!;
@@ -636,7 +636,9 @@ it("enqueues expiry from local state, refuses uncertain attachment deletion, the
     [f.id, JSON.stringify(binding)],
   );
   await enqueueCourseVolumeDeadlines();
-  expect((await getComputeVolumeById(f.id))!.desired_state).toBe("deleted");
+  expect((await getComputeVolumeById(f.id))!.desired_state).toBe("ready");
+  // the owner deletes it
+  await updateComputeVolume(f.id, { desired_state: "deleted" });
   const vm = randomUUID();
   await getPool().query(
     "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state,stopped_at) VALUES ($1,$2,$3,$4,'stopped','stopped',NOW())",

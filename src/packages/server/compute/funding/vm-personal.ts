@@ -48,6 +48,7 @@ import { getComputeFundingPolicyInTransaction } from "./policy";
 import { loadFundingExposureBudget } from "./exposure";
 import { resolvePersonalResourceReview } from "./resource-review";
 import {
+  heldForEgress,
   quoteVmFundingAdmission,
   fundingConflict,
   VM_FUNDING_STORAGE_MS,
@@ -464,7 +465,7 @@ export async function reviewVm(
       : undefined;
   if (
     toDecimal(quote.authorized_usd)
-      .plus(egress)
+      .plus(heldForEgress(egress))
       .plus(volumeQuote?.authorized_usd ?? 0)
       .gt(terms.cap_usd)
   )
