@@ -106,28 +106,63 @@ test("mint asks for read-write on both prefixes and logs without secrets", async
   expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET");
 });
 
-test("base volumes are read-only", async () => {
+test("a credential that only reads HEAD is read-only, and its retirement says so", async () => {
   const fetch_impl = okFetch();
-  await mintCloudVolumeCredentials({
+  const log = jest.fn();
+  const verify = {
     ...base,
-    role: "base",
-    reason: "start",
+    role: "home" as const,
+    reason: "verify" as const,
     fetch_impl: fetch_impl as any,
-    log: jest.fn(),
-  });
+    log,
+  };
+  const creds = await mintCloudVolumeCredentials(verify);
+  expect(creds.permission).toBe("object-read-only");
   expect(JSON.parse(fetch_impl.mock.calls[0][1].body).permission).toBe(
     "object-read-only",
   );
+  // no caller can ask for more
+  await expect(
+    mintCloudVolumeCredentials({ ...verify, permission: "object-read-write" }),
+  ).rejects.toThrow("must be read-only");
+  expect(fetch_impl).toHaveBeenCalledTimes(1);
+  // the audit of its end names what was minted, whatever ends it
+  for (const reason of ["verify", "volume-deleted"] as const) {
+    await retireCloudVolumeCredentials({
+      credentials: creds,
+      parent_access_key_id: r2.parent_access_key_id,
+      bucket: base.bucket,
+      volume_id: base.volume_id,
+      role: "home",
+      vm_id: base.vm_id,
+      reason,
+      log,
+    });
+  }
+  expect(log.mock.calls.map(([, r]) => [r.event, r.permission])).toEqual([
+    ["mint", "object-read-only"],
+    ["retire", "object-read-only"],
+    ["retire", "object-read-only"],
+  ]);
+  expect(mockAuditEvents.map((e) => e.details.permission)).toEqual([
+    "object-read-only",
+    "object-read-only",
+    "object-read-only",
+  ]);
+});
+
+test("no credential is minted for a role other than home", async () => {
+  const fetch_impl = okFetch();
   await expect(
     mintCloudVolumeCredentials({
       ...base,
-      role: "base",
+      role: "ckpt" as any,
       reason: "start",
-      permission: "object-read-write",
       fetch_impl: fetch_impl as any,
       log: jest.fn(),
     }),
-  ).rejects.toThrow("a base volume is read-only");
+  ).rejects.toThrow("unsupported cloud volume role");
+  expect(fetch_impl).not.toHaveBeenCalled();
 });
 
 test("a failed mint is logged as a warning and rethrown", async () => {
@@ -167,11 +202,12 @@ test("retire logs the key id and until when it stays valid", async () => {
       access_key_id: "tmp-access-id",
       credential_id: "c0ffee0123456789",
       expires_at: new Date("2026-12-16T15:00:00Z"),
+      permission: "object-read-write",
     },
     parent_access_key_id: "parent-vm-home",
     bucket: "lite-vm-home",
     volume_id: "v1a2b3",
-    role: "ckpt",
+    role: "home",
     vm_id: "vm-42",
     reason: "stop",
     log,
@@ -180,8 +216,9 @@ test("retire logs the key id and until when it stays valid", async () => {
     event: "retire",
     access_key_id: "tmp-access-id",
     credential_id: "c0ffee0123456789",
-    role: "ckpt",
+    role: "home",
     reason: "stop",
+    permission: "object-read-write",
     expires_at: "2026-12-16T15:00:00.000Z",
   });
 });
@@ -274,6 +311,7 @@ describe("durable audit of credentials (compute_resource_events)", () => {
           access_key_id: "a",
           credential_id: "c0ffee0123456789",
           expires_at: new Date("2026-12-16T15:00:00Z"),
+          permission: "object-read-write",
         },
         parent_access_key_id: "p",
         bucket: "b",

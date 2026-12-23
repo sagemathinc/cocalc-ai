@@ -22,7 +22,7 @@
 // `install` and shell redirection follow symlinks, hence this program.
 // Secrets arrive on stdin (never argv or env) and are never printed.
 
-import type { CloudVolumeRole } from "./sb-cloud";
+import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
 
 /** Secrets on the VM live on tmpfs, never on a disk or in the synced /home.
  * /dev/shm, not /run: in a container /run may be on the container's own
@@ -143,8 +143,6 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-const ROLES: CloudVolumeRole[] = ["home", "ckpt", "base"];
-
 /** The command (run as the account that runs sb-cloud) that writes a
  * role's secrets, read as JSON from stdin. */
 export function writeVmSecretsCommand(
@@ -189,7 +187,6 @@ function vmSecretsCommand(
   role: CloudVolumeRole,
   top: string,
 ): string {
-  if (!ROLES.includes(role)) throw new Error("invalid role");
   return [
     "python3",
     "-I",
@@ -197,7 +194,7 @@ function vmSecretsCommand(
     shellQuote(VM_SECRETS_PROGRAM),
     action,
     shellQuote(top),
-    role,
+    requireCloudVolumeRole(role),
   ].join(" ");
 }
 

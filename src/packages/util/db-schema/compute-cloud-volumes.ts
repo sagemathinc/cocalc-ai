@@ -47,7 +47,7 @@ Table({
     role: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "home (the VM user's home), ckpt (~/ckpt) or base (read-only course data).",
+      desc: "Always home (the VM user's home); any other value is refused. Kept because the password's AAD binds it.",
     },
     bucket: {
       type: "string",
@@ -60,7 +60,7 @@ Table({
     },
     password_encrypted: {
       type: "string",
-      desc: "The sb-cloud repository password, encrypted with the site keyring. NULL once the volume is being deleted (crypto-shredded: the repository can't be read any more).",
+      desc: "The sb-cloud repository password, encrypted with the site keyring. NULL once the volume is being deleted: from then on the hub can't open the repository, whose R2 objects are deleted as well.",
     },
     key_file: {
       type: "string",
@@ -69,7 +69,7 @@ Table({
     state: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "new (no repository yet), ready, error, or deleting (crypto-shredded; its R2 objects are being removed, then the row is).",
+      desc: "new (no repository yet), ready, error, or deleting (its password is gone and its R2 objects are being removed, then the row is).",
     },
     delete_requested_at: {
       type: "timestamp",
@@ -137,10 +137,6 @@ Table({
     stop_attempt_at: {
       type: "timestamp",
       desc: "When the final save was last attempted.",
-    },
-    push_skipped_since: {
-      type: "timestamp",
-      desc: "First periodic save skipped since the last save (a checkpoint was being written).",
     },
     last_restore_at: { type: "timestamp" },
     last_push_at: { type: "timestamp" },

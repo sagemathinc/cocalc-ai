@@ -3,8 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Proof, checked on the VM right before every push, that the folder about to
-// be pushed is the one this server restored.
+// A check on the VM, right before every push, that the folder about to be
+// pushed is the one this server restored.
 //
 // A push makes the saved /home equal to the folder. If /home is unmounted,
 // replaced or emptied, a push from its path would save that instead of the
@@ -22,7 +22,11 @@
 //
 // Filesystem ids, not device numbers: those may change at a reboot.
 //
-// This catches accidents, not attacks: the user has root on the VM.
+// It looks once: a folder replaced or emptied after the check, while sb-cloud
+// starts or runs, isn't noticed here (an empty one is refused by sb-cloud's
+// --fail-on-empty). Where the filesystem doesn't tell a folder's creation
+// time, one that was deleted and made again with the same inode number passes.
+// It catches accidents, not attacks: the user has root on the VM.
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;

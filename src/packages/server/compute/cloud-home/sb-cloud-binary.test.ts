@@ -36,7 +36,6 @@ import {
   expectedSbCloudSha256,
   SB_CLOUD_SHA256,
   SbCloudBinaryPinError,
-  sbCloudFailsOnEmpty,
 } from "./sb-cloud-binary";
 import type { VmShell } from "./vm-ssh";
 
@@ -81,15 +80,6 @@ describe("pinning the sb-cloud binary", () => {
     expect(await expectedSbCloudSha256()).toBe(SB_CLOUD_SHA256);
   });
 
-  test("only the build from before --fail-on-empty is run without it", () => {
-    expect(
-      sbCloudFailsOnEmpty(
-        "5112683665b4418ceee3ee0935cb3ef06fadf04d08e94a9f8baa15ecfb0a636c",
-      ),
-    ).toBe(false);
-    expect(sbCloudFailsOnEmpty(sha(binary))).toBe(true);
-  });
-
   test("a binary that isn't pinned is refused before anything runs on the VM", async () => {
     const shell = recordingShell();
     const err = await ensureSbCloudInstalled(shell).catch((e) => e);
@@ -102,9 +92,12 @@ describe("pinning the sb-cloud binary", () => {
   test("the site setting pins another binary (any case), which is then installed", async () => {
     settings = { managed_vm_home_sb_cloud_sha256: sha(binary).toUpperCase() };
     const shell = recordingShell();
-    // (a newly pinned binary must know --fail-on-empty)
-    expect(await ensureSbCloudInstalled(shell)).toEqual({ failOnEmpty: true });
+    await ensureSbCloudInstalled(shell);
     expect(shell.commands).toHaveLength(3);
+    // its state directory, and no other
+    expect(shell.commands[2]).toMatch(
+      / \/var\/lib\/sb-cloud \/var\/lib\/sb-cloud\/home$/,
+    );
     // the VM checks the same sha256 again before moving it into place
     expect(shell.commands[1]).toContain(`${sha(binary)}  $t`);
   });

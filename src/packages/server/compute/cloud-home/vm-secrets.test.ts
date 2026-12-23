@@ -202,10 +202,13 @@ maybe("refuses unexpected input keys", () => {
 });
 
 test("commands quote the program and take secrets only on stdin", () => {
-  const cmd = writeVmSecretsCommand("ckpt");
+  const cmd = writeVmSecretsCommand("home");
   expect(cmd.startsWith("python3 -I -c '")).toBe(true);
-  expect(cmd.endsWith(" write '/dev/shm/sb-cloud' ckpt")).toBe(true);
-  expect(() => writeVmSecretsCommand("x" as any)).toThrow("invalid role");
+  expect(cmd.endsWith(" write '/dev/shm/sb-cloud' home")).toBe(true);
+  for (const role of ["ckpt", "base", "x"] as any[]) {
+    expect(() => writeVmSecretsCommand(role)).toThrow("unsupported");
+    expect(() => removeVmSecretsCommand(role)).toThrow("unsupported");
+  }
 });
 
 maybe(

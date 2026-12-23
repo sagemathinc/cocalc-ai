@@ -67,13 +67,18 @@ async function column(id: string, name: "key_file" | "password_encrypted") {
   return rows[0].value;
 }
 
-test("a VM has one volume per role; detached ones don't count", async () => {
+test("a VM has one volume; detached ones don't count", async () => {
   const vm = randomUUID();
   await insertVolume(vm);
-  await insertVolume(vm, "ckpt");
   await expect(insertVolume(vm)).rejects.toThrow(/duplicate key/);
   await insertVolume(null);
   await insertVolume(null);
+});
+
+test("a volume with any role but home gets no password", async () => {
+  await expect(insertVolume(randomUUID(), "ckpt")).rejects.toThrow(
+    "unsupported cloud volume role",
+  );
 });
 
 test("a password is random, stored encrypted, and opens only from its own row", async () => {

@@ -4,15 +4,16 @@
  */
 
 import {
+  CLOUD_HOME_FOLDER,
   classifySbCloudResult,
   describeSbCloudProgress,
-  finishCkptRestoreCommand,
   markRestoredCommand,
   NOT_ALL_TRIED_MAX_ATTEMPTS,
   parseSbCloudHead,
   parseSbCloudProgress,
   pushConfirmed,
   quiesceUserCommand,
+  RETRY_MAX_ATTEMPTS,
   sanitizeSbCloudText,
   sbCloudCommand,
   sbCloudKeyFile,
@@ -40,9 +41,7 @@ function allCommands(keyFile: string | null): string[] {
     ...(["init", "pull", "status", "head"] as const).map((op) =>
       sbCloudCommand({ op, ...v }),
     ),
-    ...[true, false].map((failOnEmpty) =>
-      sbCloudPushCommand({ ...v, instance, failOnEmpty }),
-    ),
+    sbCloudPushCommand({ ...v, instance }),
   ];
 }
 
@@ -54,20 +53,20 @@ describe("sb-cloud commands on a VM", () => {
         "SBCLOUD_PASSWORD_FILE=/dev/shm/sb-cloud/home/password",
       );
       expect(cmd).toContain("SBCLOUD_NO_KEY_CACHE=1");
-      expect(cmd).toContain("HOME=/var/lib/sb-cloud/home");
+      // sb-cloud's state: the same for every command, never inside /home
+      const homes = [...cmd.matchAll(/(?:^| )HOME=(\S+)/g)].map((m) => m[1]);
+      expect(homes).toEqual(["/var/lib/sb-cloud/home"]);
+      expect(`${homes[0]}/`.startsWith(`${CLOUD_HOME_FOLDER}/`)).toBe(false);
       expect(cmd).not.toContain("--force");
       expect(cmd).not.toContain("--delete-gone");
       expect(cmd).not.toMatch(/sb-cloud sync/);
     }
   });
 
-  it("asks a push to refuse an empty folder, if the installed sb-cloud can", () => {
-    const push = (failOnEmpty: boolean) =>
-      sbCloudPushCommand({ role: "home", instance, failOnEmpty, ...vol });
-    expect(push(true)).toMatch(
-      /push --json --progress --fail-on-empty '\/home\/user'$/,
+  it("makes every push refuse an empty folder and skipped files", () => {
+    expect(sbCloudPushCommand({ role: "home", instance, ...vol })).toMatch(
+      / push --json --progress --fail-on-empty --fail-on-skip '\/home\/user'$/,
     );
-    expect(push(false)).toMatch(/push --json --progress '\/home\/user'$/);
   });
 
   it("records the VM's id as the writer, never the provider hostname", () => {
@@ -93,31 +92,27 @@ describe("sb-cloud commands on a VM", () => {
     }
   });
 
-  it("restores home in place, and checkpoints into a staging directory renamed when complete", () => {
-    expect(sbCloudCommand({ op: "pull", role: "home", ...vol })).toMatch(
-      /pull --json --progress --to '\/home\/user'$/,
+  it("restores into the very folder that is pushed later, never renaming it", () => {
+    const pull = sbCloudCommand({ op: "pull", role: "home", ...vol });
+    expect(pull).toMatch(/ pull --json --progress --to '\/home\/user'$/);
+    expect(pull).not.toMatch(/\bmv\b/);
+    expect(sbCloudCommand({ op: "status", role: "home", ...vol })).toMatch(
+      / status --json '\/home\/user'$/,
     );
-    expect(sbCloudCommand({ op: "pull", role: "ckpt", ...vol })).toMatch(
-      /--to '\/home\/user\/.ckpt-restoring'$/,
-    );
-    expect(finishCkptRestoreCommand()).toBe(
-      "test ! -e /home/user/ckpt && mv /home/user/.ckpt-restoring /home/user/ckpt",
-    );
-    // pushes push the live directory
-    expect(
-      sbCloudPushCommand({
-        role: "ckpt",
-        instance,
-        failOnEmpty: false,
-        ...vol,
-      }),
-    ).toMatch(/push --json --progress '\/home\/user\/ckpt'$/);
   });
 
-  it("never pushes a course's read-only base volume, and rejects odd names", () => {
-    expect(() =>
-      sbCloudPushCommand({ role: "base", instance, failOnEmpty: true, ...vol }),
-    ).toThrow("read-only");
+  it("refuses any role but home, and odd names", () => {
+    for (const role of ["ckpt", "base", "", "../x"] as any[]) {
+      for (const command of [
+        ...(["init", "pull", "status", "head"] as const).map(
+          (op) => () => sbCloudCommand({ op, role, ...vol }),
+        ),
+        () => sbCloudPushCommand({ role, instance, ...vol }),
+        () => markRestoredCommand({ role, name: vol.name, vmId: VM, instance }),
+      ]) {
+        expect(command).toThrow("unsupported cloud volume role");
+      }
+    }
     expect(() =>
       sbCloudCommand({
         op: "pull",
@@ -244,10 +239,12 @@ describe("failures a retry must not hide", () => {
     for (const problem of ["wrong-password", "none-opens", "not-all-tried"]) {
       const json = { error: "can't open", key_problem: problem, head: null };
       // (stderr that would otherwise read as an expired credential)
-      expect(run(1, json, "the token expired")).toEqual({
-        kind: "key-problem",
-        problem,
-      });
+      for (const exit_code of [0, 1, 3, 5]) {
+        expect(run(exit_code, json, "the token expired")).toEqual({
+          kind: "key-problem",
+          problem,
+        });
+      }
       for (const exit_code of [0, 1]) {
         expect(
           parseSbCloudHead({ exit_code, stdout: JSON.stringify(json) }),
@@ -264,6 +261,25 @@ describe("failures a retry must not hide", () => {
     ).toEqual({ kind: "unknown" });
   });
 
+  it("a failure without key_problem is just that: not a new volume, not a right password", () => {
+    // (an sb-cloud that doesn't report key_problem, with a wrong password)
+    const json = { error: "incorrect password", head: null };
+    const outcome = run(1, json, "sb-cloud: open: incorrect password");
+    expect(outcome).toEqual({
+      kind: "error",
+      message: "sb-cloud: open: incorrect password",
+    });
+    expect(pushConfirmed(outcome, undefined)).toBe(false);
+    expect(sbCloudRetryMayHelp(outcome, RETRY_MAX_ATTEMPTS)).toBe(false);
+    for (const exit_code of [0, 1]) {
+      expect(
+        parseSbCloudHead({ exit_code, stdout: JSON.stringify(json) }),
+      ).toEqual({ kind: "unknown" });
+    }
+    // it names no key file, so none is learned
+    expect(sbCloudKeyFile({ stdout: JSON.stringify(json) })).toBeUndefined();
+  });
+
   it("a refused folder is never a save, whatever the exit code", () => {
     const head = { generation: 9, snapshot: "ab".repeat(32) };
     for (const refused of ["empty-folder", "folder-gone"]) {
@@ -273,6 +289,77 @@ describe("failures a retry must not hide", () => {
         expect(pushConfirmed(outcome, 8)).toBe(false);
       }
     }
+  });
+
+  it("a failure the result itself reports wins over exit 0", () => {
+    const head = { generation: 9, snapshot: "ab".repeat(32) };
+    for (const failure of [
+      { error: "something" },
+      { key_problem: "one-we-do-not-know" },
+      { refused: "for-a-new-reason" },
+      { unreadable: [], unreadable_total: 2 },
+    ]) {
+      const outcome = run(0, { head, ...failure });
+      expect(outcome.kind).toBe("error");
+      expect(pushConfirmed(outcome, 8)).toBe(false);
+      expect(
+        parseSbCloudHead({
+          exit_code: 0,
+          stdout: JSON.stringify({ ...failure, head: null }),
+        }),
+      ).toEqual({ kind: "unknown" });
+    }
+  });
+
+  it("a push that left files out is not a save, though it exits 0 with a newer HEAD", () => {
+    const head = { generation: 9, snapshot: "ab".repeat(32) };
+    const skip = (skipped_total: unknown) => run(0, { head, skipped_total });
+    expect(skip(1)).toEqual({ kind: "files-skipped", total: 1, head });
+    // a number that makes no sense isn't taken for none
+    for (const bad of [-1, 1.5, "0", "2", true, {}, []]) {
+      expect(skip(bad)).toEqual({ kind: "files-skipped", head });
+    }
+    for (const total of [1, "2"]) {
+      expect(pushConfirmed(skip(total), 8)).toBe(false);
+    }
+    // refused by --fail-on-skip: HEAD is still the earlier one
+    expect(run(1, { error: "x", skipped_total: 3, head })).toEqual({
+      kind: "files-skipped",
+      total: 3,
+    });
+    // sb-cloud leaves the number out when there are none
+    for (const none of [undefined, null, 0]) {
+      expect(pushConfirmed(skip(none), 8)).toBe(true);
+    }
+  });
+
+  it("an sb-cloud that doesn't know our options has saved nothing, and isn't asked again", () => {
+    const outcome = run(
+      2,
+      {},
+      "error: unexpected argument '--fail-on-skip' found",
+    );
+    expect(outcome).toEqual({
+      kind: "bad-arguments",
+      message: "error: unexpected argument '--fail-on-skip' found",
+    });
+    expect(pushConfirmed(outcome, 8)).toBe(false);
+    expect(sbCloudRetryMayHelp(outcome, 1)).toBe(false);
+  });
+
+  it("a problem with HEAD (exit 5) is never a save, an empty volume or a reason to try again", () => {
+    const head = { generation: 9, snapshot: "ab".repeat(32) };
+    const json = { error: "head", head_problem: "HEAD is missing", head };
+    const outcome = run(5, json, "sb-cloud: the token expired");
+    expect(outcome).toEqual({ kind: "head-problem" });
+    expect(pushConfirmed(outcome, 8)).toBe(false);
+    expect(sbCloudRetryMayHelp(outcome, 1)).toBe(false);
+    expect(
+      parseSbCloudHead({
+        exit_code: 5,
+        stdout: JSON.stringify({ ...json, head: null }),
+      }),
+    ).toEqual({ kind: "unknown" });
   });
 
   it("an empty folder saved over a saved one is not a save, though HEAD moved", () => {
@@ -295,7 +382,7 @@ describe("failures a retry must not hide", () => {
       kind: "secrets-not-written",
       message: "/dev/shm/sb-cloud: mode 755, password=[redacted]",
     });
-    expect(sbCloudRetryMayHelp(outcome, 100)).toBe(true);
+    expect(sbCloudRetryMayHelp(outcome, 1)).toBe(true);
     expect(pushConfirmed(outcome, 8)).toBe(false);
     // the writer didn't even start
     expect(
@@ -320,6 +407,8 @@ describe("failures a retry must not hide", () => {
       { kind: "empty-folder" },
       { kind: "folder-gone" },
       { kind: "emptied" },
+      { kind: "files-skipped", total: 1 },
+      { kind: "bad-arguments", message: "x" },
       { kind: "folder-refused", reason: "missing" },
       { kind: "stale" },
       { kind: "head-problem" },
@@ -335,10 +424,15 @@ describe("failures a retry must not hide", () => {
       false,
       false,
     ]);
-    // the caller's own time budget limits these
-    expect(sbCloudRetryMayHelp({ kind: "error", message: "x" }, 100)).toBe(
-      true,
-    );
+    // others may pass, but nothing is tried forever
+    for (const outcome of [
+      { kind: "error", message: "x" },
+      { kind: "credentials-expired" },
+      { kind: "secrets-not-written", message: "x" },
+    ] as SbCloudOutcome[]) {
+      expect(retries(outcome)).toEqual([true, true, true, true, false]);
+    }
+    expect(RETRY_MAX_ATTEMPTS).toBe(5);
   });
 });
 

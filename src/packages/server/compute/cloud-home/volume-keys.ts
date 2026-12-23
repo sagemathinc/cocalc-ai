@@ -16,6 +16,7 @@ import {
 } from "@cocalc/database/settings/secret-settings";
 import { isEncryptedSecretSettingValue } from "@cocalc/util/secret-settings-crypto";
 import { sbCloudKeyFile } from "./sb-cloud";
+import { requireCloudVolumeRole } from "./volume-role";
 
 const logger = getLogger("server:compute:cloud-home:volume-keys");
 
@@ -31,7 +32,8 @@ interface PasswordRow {
  * the new one, or the volume can't be opened there. Must match the master-key
  * migration scanner in @cocalc/database/settings/master-key-migration. */
 export function cloudVolumePasswordAad(v: PasswordRow): string {
-  return `sb-cloud-volume:v1:${v.id}:${v.role}:${v.owning_bay_id}`;
+  const role = requireCloudVolumeRole(v.role);
+  return `sb-cloud-volume:v1:${v.id}:${role}:${v.owning_bay_id}`;
 }
 
 /** A new random password for a new volume, encrypted for its row's

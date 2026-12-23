@@ -27,7 +27,7 @@ import {
   type TemporaryR2Permission,
 } from "@cocalc/server/bay-backup/disposable-gcp";
 import { recordCloudVolumeEvent } from "./audit";
-import type { CloudVolumeRole } from "./sb-cloud";
+import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
 
 const logger = getLogger("server:compute:cloud-home:credentials");
 
@@ -50,10 +50,10 @@ export type CloudHomeCredentialReason =
   | "delete"
   /** the hub's scheduled retention run (sb-cloud forget --prune) */
   | "retention"
-  /** the hub reads the volume's HEAD in R2 itself */
+  /** the hub reads the volume's HEAD in R2 itself: always read-only */
   | "verify"
   /** the volume was deleted: its live credentials are retired */
-  | "shred";
+  | "volume-deleted";
 
 export interface CloudHomeR2Parent {
   account_id: string;
@@ -136,6 +136,8 @@ export function cloudVolumePrefixes(volume_id: string): string[] {
 }
 
 export interface MintedCloudHomeCredentials extends TemporaryR2Credentials {
+  /** what it may do, as minted */
+  permission: TemporaryR2Permission;
   expires_at: Date;
   credential_id: string;
 }
@@ -151,7 +153,7 @@ export async function mintCloudVolumeCredentials({
   role,
   vm_id,
   reason,
-  permission = role === "base" ? "object-read-only" : "object-read-write",
+  permission = reason === "verify" ? "object-read-only" : "object-read-write",
   ttl_seconds = CLOUD_HOME_CREDENTIAL_TTL_SECONDS,
   now = () => new Date(),
   fetch_impl,
@@ -171,8 +173,9 @@ export async function mintCloudVolumeCredentials({
   log?: AuditLog;
   audit?: DurableAudit;
 }): Promise<MintedCloudHomeCredentials> {
-  if (role === "base" && permission !== "object-read-only") {
-    throw new Error("a base volume is read-only");
+  requireCloudVolumeRole(role);
+  if (reason === "verify" && permission !== "object-read-only") {
+    throw new Error("a credential that only reads HEAD must be read-only");
   }
   const prefixes = cloudVolumePrefixes(volume_id);
   const fields = {
@@ -235,7 +238,7 @@ export async function mintCloudVolumeCredentials({
       "could not record the R2 credential in the audit log; not using it",
     );
   }
-  return { ...creds, expires_at, credential_id };
+  return { ...creds, permission, expires_at, credential_id };
 }
 
 /** Record that the hub stopped using a credential (replaced, VM stopped,
@@ -249,13 +252,12 @@ export async function retireCloudVolumeCredentials({
   role,
   vm_id,
   reason,
-  permission = role === "base" ? "object-read-only" : "object-read-write",
   log = defaultLog,
   audit = defaultDurableAudit,
 }: {
   credentials: Pick<
     MintedCloudHomeCredentials,
-    "access_key_id" | "expires_at" | "credential_id"
+    "access_key_id" | "expires_at" | "credential_id" | "permission"
   >;
   parent_access_key_id: string;
   bucket: string;
@@ -263,7 +265,6 @@ export async function retireCloudVolumeCredentials({
   role: CloudVolumeRole;
   vm_id: string;
   reason: CloudHomeCredentialReason;
-  permission?: TemporaryR2Permission;
   log?: AuditLog;
   audit?: DurableAudit;
 }): Promise<void> {
@@ -276,7 +277,7 @@ export async function retireCloudVolumeCredentials({
     volume_id,
     role,
     vm_id,
-    permission,
+    permission: credentials.permission,
     prefixes: cloudVolumePrefixes(volume_id),
     reason,
     expires_at: credentials.expires_at.toISOString(),

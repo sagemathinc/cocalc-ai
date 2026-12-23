@@ -85,9 +85,7 @@ const pull = () => sh(sbCloudCommand({ op: "pull", ...volume }));
 const markRestored = (instance = `${VM}:g1`) =>
   sh(markRestoredCommand({ ...volume, instance }));
 const push = (v: Partial<typeof volume> = {}, instance = `${VM}:g1`) =>
-  classifySbCloudResult(
-    sh(sbCloudPushCommand({ ...volume, ...v, instance, failOnEmpty: true })),
-  );
+  classifySbCloudResult(sh(sbCloudPushCommand({ ...volume, ...v, instance })));
 
 function pushes(): number {
   const runs = join(dir, "runs");
@@ -195,7 +193,6 @@ test("a damaged mark, or a check that can't run, refuses", () => {
   const command = sbCloudPushCommand({
     ...volume,
     instance: `${VM}:g1`,
-    failOnEmpty: true,
   });
   expectRefused(
     "error",
