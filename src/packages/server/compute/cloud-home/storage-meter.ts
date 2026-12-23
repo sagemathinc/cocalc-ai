@@ -196,7 +196,8 @@ export async function runCloudStorageMeter({
 }
 
 /** Alerts while a volume of this bay has no recent size. A task of its own, so that
- * a meter that hangs or doesn't run is noticed too. Returns how many there are. */
+ * a meter that hangs or doesn't run is noticed too. Throws if nobody can be told.
+ * Returns how many there are. */
 export async function alertUnmeasuredCloudVolumes(): Promise<number> {
   const { rows } = await getPool().query<{ id: string }>(
     // (one that was never measured counts once it was tried)
@@ -221,6 +222,7 @@ export async function alertUnmeasuredCloudVolumes(): Promise<number> {
       "See measure_error and stored_bytes_at in compute_cloud_volumes.",
     ].join("\n"),
     reminderMinutes: 24 * 60,
+    required: true,
   });
   return rows.length;
 }

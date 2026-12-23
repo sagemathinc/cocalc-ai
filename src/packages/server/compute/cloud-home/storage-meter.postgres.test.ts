@@ -427,6 +427,12 @@ describe("the meter", () => {
     expect(await alertUnmeasuredCloudVolumes()).toBe(0);
     const fails = async () => Promise.reject(new Error("no"));
     await run(fails);
+    // nobody to tell: that isn't taken for done
+    await query("UPDATE accounts SET groups=NULL WHERE account_id=$1", [ADMIN]);
+    await expect(alertUnmeasuredCloudVolumes()).rejects.toThrow();
+    await query("UPDATE accounts SET groups='{admin}' WHERE account_id=$1", [
+      ADMIN,
+    ]);
     expect(await alertUnmeasuredCloudVolumes()).toBe(1);
     expect(alerts()).toHaveLength(1);
     expect(alerts()[0].body).toContain(id);
