@@ -8447,13 +8447,15 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
                 "physical_iops": 9900,
             },
         )
+        # Scaled IOPS limits stop at each disk's own IOPS (sdb 3900, sdc
+        # 6000); lifecycle-pool keeps its device-request budget.
         self.assertEqual(
             calculated["rows"][0]["limits"],
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 14040,
-                "wiops": 14040,
+                "riops": 3900,
+                "wiops": 3900,
             },
         )
         self.assertEqual(
@@ -8461,7 +8463,7 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 50 * 1024**2,
-                "riops": 12000,
+                "riops": 6000,
                 "wiops": 6000,
             },
         )
@@ -8474,8 +8476,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 14040,
-                "wiops": 14040,
+                "riops": 3900,
+                "wiops": 3900,
             },
         )
         self.assertEqual(
@@ -8483,7 +8485,7 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 90 * 1024**2,
                 "wbps": 39_321_600,
-                "riops": 9000,
+                "riops": 6000,
                 "wiops": 4500,
             },
         )
@@ -8517,8 +8519,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 14040,
-                "wiops": 14040,
+                "riops": 3900,
+                "wiops": 3900,
             },
         )
         self.assertEqual(
@@ -8526,8 +8528,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 100 * 1024**2,
-                "riops": 12000,
-                "wiops": 12000,
+                "riops": 6000,
+                "wiops": 6000,
             },
         )
 
@@ -8539,8 +8541,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 171_756_748,
                 "wbps": 171_756_748,
-                "riops": 14040,
-                "wiops": 14040,
+                "riops": 3510,
+                "wiops": 3510,
             },
         )
         self.assertEqual(
@@ -8548,8 +8550,8 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             {
                 "rbps": 120 * 1024**2,
                 "wbps": 30 * 1024**2,
-                "riops": 12000,
-                "wiops": 3600,
+                "riops": 3000,
+                "wiops": 900,
             },
         )
 
@@ -8573,12 +8575,14 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
         ]
         observed_read_bios_per_s = 2806
         expected = {
-            # 4x the device-request budget: 50% of 7500, then the scope share
-            "pool": (15000, 7500),
-            "lifecycle-pool": (15000, 4500),
+            # 4x the device-request budget (50% of 7500, then the scope
+            # share), at most the disk's 7500 IOPS
+            "pool": (7500, 7500),
+            # protect keeps its device-request budget
+            "lifecycle-pool": (3750, 1125),
             "standard": (3750, 1875),
             "member": (7500, 3750),
-            "premium": (11250, 5625),
+            "premium": (7500, 5625),
             # unchanged: maintenance keeps its deliberate device budget
             "maintenance": (375, 187),
         }
@@ -8595,22 +8599,43 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             premium["rows"][0]["limits"]["riops"], observed_read_bios_per_s
         )
 
-    def test_pending_policy_switches_bound_the_pre_merge_scaling(self) -> None:
-        # Two one-line switches pending review: keep protect's lifecycle-pool
-        # IOPS caps unscaled, and cap every scaled IOPS limit at the device.
-        helper_text = bootstrap.PROJECT_IO_POLICY_HELPER
-        for old, new in (
-            (
-                'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance",)',
-                'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance", "lifecycle-pool")',
-            ),
-            (
-                "CAP_SCALED_IOPS_AT_PHYSICAL = False",
-                "CAP_SCALED_IOPS_AT_PHYSICAL = True",
-            ),
-        ):
-            self.assertEqual(helper_text.count(old), 1, old)
-            helper_text = helper_text.replace(old, new)
+    def test_policy_switches_bound_the_pre_merge_scaling(self) -> None:
+        # Both switches are on: protect's lifecycle-pool IOPS caps stay
+        # unscaled, and no scaled IOPS limit exceeds the device. Turning
+        # either one off must change the limits (each one is in effect).
+        on_excluded = 'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance", "lifecycle-pool")'
+        off_excluded = 'BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance",)'
+        on_cap = "CAP_SCALED_IOPS_AT_PHYSICAL = True"
+        off_cap = "CAP_SCALED_IOPS_AT_PHYSICAL = False"
+        source = bootstrap.PROJECT_IO_POLICY_HELPER
+        self.assertEqual(source.count(on_excluded), 1)
+        self.assertEqual(source.count(on_cap), 1)
+        variants = {
+            "both on": source,
+            "protect scaled": source.replace(on_excluded, off_excluded),
+            "no device cap": source.replace(on_cap, off_cap),
+        }
+        expected = {
+            # the device does 7500 IOPS
+            "both on": {
+                "pool": (7500, 7500),
+                "premium": (7500, 5625),
+                "lifecycle-pool": (3750, 1125),
+                "maintenance": (375, 187),
+            },
+            "protect scaled": {
+                "pool": (7500, 7500),
+                "premium": (7500, 5625),
+                "lifecycle-pool": (7500, 4500),
+                "maintenance": (375, 187),
+            },
+            "no device cap": {
+                "pool": (15000, 7500),
+                "premium": (11250, 5625),
+                "lifecycle-pool": (3750, 1125),
+                "maintenance": (375, 187),
+            },
+        }
         devices = [
             {
                 "device": "/dev/sdc",
@@ -8623,26 +8648,21 @@ class ProjectIoPolicyHelperTest(unittest.TestCase):
             }
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
-            helper = Path(tmpdir) / "cocalc-project-io-policy"
-            helper.write_text(helper_text, encoding="utf-8")
-
-            def limits(scope: str) -> tuple[int, int]:
-                result = subprocess.run(
-                    [sys.executable, str(helper), "calculate", scope],
-                    input=json.dumps(devices),
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                row = json.loads(result.stdout)["rows"][0]["limits"]
-                return row["riops"], row["wiops"]
-
-            # the device does 7500 IOPS
-            self.assertEqual(limits("pool"), (7500, 7500))
-            self.assertEqual(limits("premium"), (7500, 5625))
-            self.assertEqual(limits("lifecycle-pool"), (3750, 1125))
-            self.assertEqual(limits("maintenance"), (375, 187))
+            for index, (name, text) in enumerate(variants.items()):
+                helper = Path(tmpdir) / f"cocalc-project-io-policy-{index}"
+                helper.write_text(text, encoding="utf-8")
+                for scope, limits in expected[name].items():
+                    with self.subTest(variant=name, scope=scope):
+                        result = subprocess.run(
+                            [sys.executable, str(helper), "calculate", scope],
+                            input=json.dumps(devices),
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        row = json.loads(result.stdout)["rows"][0]["limits"]
+                        self.assertEqual((row["riops"], row["wiops"]), limits)
 
     def test_dynamic_capacity_rejects_unmodeled_storage(self) -> None:
         result = self.run_calculation(
