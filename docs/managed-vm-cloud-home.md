@@ -196,7 +196,11 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   latest one can be recorded. That doesn't stop an older command that is still on its
   way to the VM: the caller must run one at a time.
 - An init is recorded only by `recordCloudVolumeInitialized`, after the hub has read
-  once more that there is no HEAD.
+  once more that there is no HEAD. Both init functions say what to do if they didn't
+  permit or record it. `superseded`: stop, the VM has another server, is being
+  deleted or doesn't have this volume. `problem`: alert, the volume is new, but R2 or
+  its row says otherwise. `decide-again`: the row has changed, so decide again what
+  the server starts from.
 - What a server starts from is decided in `volume-start.ts` and nowhere else: a
   new repository, an empty folder or the last save. If the record and R2
   disagree, nothing is created or restored, and a person must look.
@@ -222,6 +226,23 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   most 2 of a hub's 4 places. A volume that used up its run isn't opened
   again for 10 minutes (`paused`), then 20 and so on, up to 6 hours. That is on its
   row (`head_paused_until`), so it outlasts a restart of the hub.
+- A run that a signal killed also counts as used up, such as one that was killed because
+  the hub had no memory left. So trouble on a hub can pause volumes that are fine. A
+  pause ends by itself, but the next one is longer until HEAD could be read once. To end
+  one at once, after the cause is gone, an operator resets it in the database of the
+  volume's owning bay:
+
+  ```sql
+  UPDATE compute_cloud_volumes
+     SET head_pauses = 0, head_paused_until = NULL
+   WHERE id = '<volume id>';
+  ```
+
+- The limit of 2 places per account holds in each hub process, so two accounts can take
+  all 4 places of one. Others then wait, or get `busy`.
+- A run's password and credential are in the hub's private tmpfs until it ends. If they
+  can't be removed then, that is logged, and they stay there until that hub has ended
+  and another one starts.
 
 sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
 in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the
