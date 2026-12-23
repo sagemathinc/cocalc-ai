@@ -1454,6 +1454,21 @@ describe("a site-funded volume's periodic usage", () => {
     await runQueued(id);
     near((await seconds(id)).s, 4 * 3600);
   });
+
+  it("switched to the account by another worker meanwhile: nothing is recorded for the site", async () => {
+    const { id } = await volume("site-funded");
+    (
+      spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(async () => {
+      await getPool().query(
+        "UPDATE compute_volumes SET funding_mode='account-prepaid', billing_state='storage' WHERE id=$1",
+        [id],
+      );
+    });
+    await work(id, "record_site_usage");
+    expect((await seconds(id)).s).toBe(0);
+    expect((await getComputeVolumeById(id))!.billing_state).toBe("storage");
+  });
 });
 
 it("a pass of the sweep without follow-ups queues none", async () => {
@@ -2730,32 +2745,46 @@ describe("a larger disk that nobody asks for, and growth that doesn't end", () =
   });
 });
 
-it("a hub or worker whose clock is off: a change takes effect at the database's time, and after the last one", async () => {
+// (PGlite runs in this process, so its clock is the one that is off)
+const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
+
+postgresIt(
+  "a hub or worker whose clock is off: a change takes effect at the database's time",
+  async () => {
+    const { id } = await volume("account-prepaid");
+    await getPool().query(
+      "UPDATE compute_volumes SET created_at=ready_at WHERE id=$1",
+      [id],
+    );
+    await reconcile(id, "account-prepaid");
+    const now = Date.now();
+    jest.useFakeTimers({
+      now: now - 3 * HOUR,
+      doNotFake: [
+        "hrtime",
+        "nextTick",
+        "performance",
+        "queueMicrotask",
+        "setImmediate",
+        "clearImmediate",
+        "setInterval",
+        "clearInterval",
+        "setTimeout",
+        "clearTimeout",
+      ],
+    });
+    try {
+      await reprice(id, rate("0.72"));
+    } finally {
+      jest.useRealTimers();
+    }
+    const { rate_since } = (await row(id)).metadata.billing;
+    near(Date.parse(rate_since) / 1000, now / 1000);
+  },
+);
+
+it("a change takes effect after the last one, even if that is later than the database's time", async () => {
   const { id } = await volume("account-prepaid");
-  await reconcile(id, "account-prepaid");
-  const now = Date.now();
-  jest.useFakeTimers({
-    now: now - 3 * HOUR,
-    doNotFake: [
-      "hrtime",
-      "nextTick",
-      "performance",
-      "queueMicrotask",
-      "setImmediate",
-      "clearImmediate",
-      "setInterval",
-      "clearInterval",
-      "setTimeout",
-      "clearTimeout",
-    ],
-  });
-  try {
-    await reprice(id, rate("0.72"));
-  } finally {
-    jest.useRealTimers();
-  }
-  const { rate_since } = (await row(id)).metadata.billing;
-  near(Date.parse(rate_since) / 1000, now / 1000);
   const later = new Date(Date.now() + HOUR);
   expect(
     await volumeDb.nextVolumeTermsTime({

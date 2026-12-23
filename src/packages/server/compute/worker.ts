@@ -759,7 +759,6 @@ async function closeVolumeBilling(
   if (site) {
     await renewCurrentComputeWorkLease();
     await recordSiteFundedVolumeInterval(volume, "closed", at);
-    await markVolumeTermsApplied(volume);
     return;
   }
   await updateComputeVolume(volume.id, {
