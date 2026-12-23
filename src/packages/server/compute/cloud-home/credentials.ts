@@ -52,6 +52,8 @@ export type CloudHomeCredentialReason =
   | "retention"
   /** the hub reads the volume's HEAD in R2 itself: always read-only */
   | "verify"
+  /** the storage meter lists the volume's objects: always read-only */
+  | "measure"
   /** the volume was deleted: its live credentials are retired */
   | "volume-deleted";
 
@@ -150,6 +152,9 @@ export function cloudCredentialId(session_token: string): string {
   return createHash("sha256").update(session_token).digest("hex").slice(0, 16);
 }
 
+const readsOnly = (reason: CloudHomeCredentialReason) =>
+  reason === "verify" || reason === "measure";
+
 /** The hub's, the database's and Cloudflare's clocks differ by less. */
 const CLOCK_MARGIN_MS = 5 * 60_000;
 
@@ -163,7 +168,7 @@ export async function mintCloudVolumeCredentials({
   role,
   vm_id,
   reason,
-  permission = reason === "verify" ? "object-read-only" : "object-read-write",
+  permission = readsOnly(reason) ? "object-read-only" : "object-read-write",
   ttl_seconds = CLOUD_HOME_CREDENTIAL_TTL_SECONDS,
   now = () => new Date(),
   fetch_impl,
@@ -184,8 +189,8 @@ export async function mintCloudVolumeCredentials({
   audit?: DurableAudit;
 }): Promise<MintedCloudHomeCredentials> {
   requireCloudVolumeRole(role);
-  if (reason === "verify" && permission !== "object-read-only") {
-    throw new Error("a credential that only reads HEAD must be read-only");
+  if (readsOnly(reason) && permission !== "object-read-only") {
+    throw new Error(`a credential to ${reason} must be read-only`);
   }
   const prefixes = cloudVolumePrefixes(volume_id);
   const fields = {

@@ -961,6 +961,31 @@ describe("recording a restore", () => {
     });
   });
 
+  test("the time of the first save: from its confirmation, or the restore of one that wasn't confirmed; it stays", async () => {
+    // an empty start isn't a save
+    const { v, vm, i1 } = await restored();
+    expect(v.first_saved_at).toBeNull();
+    await push(v.id, i1);
+    await setVm(vm, "instance_generation=2");
+    expect(await restore(vm, v.id, r2At(1, A), at(1, A), 2)).toEqual(RECORDED);
+    expect((await now(vm)).first_saved_at).toEqual(expect.any(Date));
+
+    const other = await saved();
+    expect(other.v.first_saved_at).toEqual(expect.any(Date));
+    await getPool().query(
+      "UPDATE compute_cloud_volumes SET first_saved_at='2026-01-01' WHERE id=$1",
+      [other.v.id],
+    );
+    const { first_saved_at } = await now(other.vm);
+    const start = await push(other.v.id, other.i1);
+    expect(await save(start, at(6, B), r2At(6, B))).toEqual(SAVED);
+    await setVm(other.vm, "instance_generation=2");
+    expect(
+      await restore(other.vm, other.v.id, r2At(6, B), at(6, B), 2),
+    ).toEqual(RECORDED);
+    expect((await now(other.vm)).first_saved_at).toEqual(first_saved_at);
+  });
+
   test("an empty folder pushed over the last save is not restored as if it were the newer one", async () => {
     const { v, vm, i1 } = await saved();
     expect(await recordCloudVolumeEmptied(v.id, i1)).toBe(true);
