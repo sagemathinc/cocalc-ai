@@ -528,7 +528,7 @@ describe("the run gate", () => {
     let explained: ((kernel: string) => Promise<boolean>) | undefined;
     const actions = {
       ...kernelActions(),
-      setRunGate: jest.fn((g, e) => {
+      setRunGate: jest.fn((g, e, _vm) => {
         gate = g;
         explained = e;
         return () => {
@@ -553,6 +553,75 @@ describe("the run gate", () => {
     await screen.findByText("VM running");
     await expect(run()).resolves.toBe(true);
     await expect(run("python3")).resolves.toBe(true);
+  });
+
+  it("lets no run made for a VM through for another kernel", async () => {
+    const { actions } = gated(vm("ready"));
+    await screen.findByText("VM running");
+    const [gate, , shown] = actions.setRunGate.mock.lastCall!;
+    const { signal } = new AbortController();
+    const run = { kernel: "reflect-2", vmId: "vm-1" };
+    await expect(gate("reflect-2", signal, run)).resolves.toBe(false);
+    expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+      expect.stringContaining("did not run"),
+    );
+    expect(shown("reflect-2")).toBeUndefined();
+    expect(shown("reflect-hs2")).toEqual({ id: "vm-1", ready: true });
+  });
+
+  it("says that a VM is ready only while all of that is so", async () => {
+    jest.useFakeTimers();
+    try {
+      const { actions } = gated(vm("ready"));
+      const shown = () => actions.setRunGate.mock.lastCall![2]("reflect-hs2");
+      const ready = { id: "vm-1", ready: true };
+      const notReady = { id: "vm-1", ready: false };
+      await pass(100);
+      await pass(100);
+      expect(shown()).toEqual(ready);
+      // from the moment that a lookup says so, not when React shows it
+      for (const now of [
+        vm("stopped"),
+        { ...vm("ready"), desired_state: "stopped" },
+        { ...vm("ready"), project_access_state: "degraded" },
+      ]) {
+        (listKernelVms as jest.Mock).mockResolvedValue([now]);
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(16_000);
+          expect(shown()).toEqual(notReady);
+        });
+        // it has to answer SSH again
+        (checkVmSsh as jest.Mock).mockResolvedValue("unreachable");
+        (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+        await pass(16_000);
+        await pass(100);
+        expect(shown()).toEqual(notReady);
+        (checkVmSsh as jest.Mock).mockResolvedValue("ok");
+        await pass(6_000);
+        await pass(100);
+        expect(shown()).toEqual(ready);
+      }
+      // a lookup counts from when it was asked for
+      const answers: (() => void)[] = [];
+      (listKernelVms as jest.Mock).mockImplementation(
+        () =>
+          new Promise((resolve) => answers.push(() => resolve([vm("ready")]))),
+      );
+      await pass(40_000);
+      expect(shown()).toEqual(notReady);
+      await act(async () => {
+        answers[0]();
+        await jest.advanceTimersByTimeAsync(10);
+      });
+      expect(shown()).toEqual(notReady);
+      await act(async () => {
+        answers.at(-1)!();
+        await jest.advanceTimersByTimeAsync(10);
+      });
+      expect(shown()).toEqual(ready);
+    } finally {
+      await realTimers();
+    }
   });
 
   it("holds a run on a stopped VM, starts it from the dialog, and runs once it is up", async () => {

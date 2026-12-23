@@ -136,11 +136,12 @@ function notebook() {
     throw Error("done with this test run");
   });
   const socket = { state: "connecting" };
+  const client = { socket, run };
   const project = { connected: Promise.resolve() };
   actions.getJupyterClient = async () => {
     await project.connected;
     socket.state = "ready";
-    return { socket, run };
+    return (actions.jupyterClient = client);
   };
   /** connecting to the project takes until the returned function is called */
   const connectSlowly = () => {
@@ -247,6 +248,8 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
       [() => project(Error("offline")), "could not be looked up"],
     ] as const) {
       for (const olderKnows of [true, false]) {
+        // (then it waits on: see below)
+        if (olderKnows && message === "could not be looked up") continue;
         const { actions, run, ran, older, newer } = await held({ olderKnows });
         now();
         newer.unmount();
@@ -273,6 +276,7 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
     await pass(100);
     expect(newer.container.textContent).toContain("a run is waiting");
     project([vm("vm-1", "stopped")]);
+    await pass(16_000);
     newer.unmount();
     await pass(1_000);
     expect(run).not.toHaveBeenCalled();
@@ -303,6 +307,20 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
     }
   });
 
+  it("waits on while lookups fail, and runs once it is known to be ready", async () => {
+    const { run, ran, older, newer } = await held();
+    project(Error("offline"));
+    newer.unmount();
+    await pass(60_000);
+    expect(older.container.textContent).toContain("a run is waiting");
+    expect(run).not.toHaveBeenCalled();
+    project([vm("vm-1")]);
+    await pass(6_000);
+    await pass(1_000);
+    await ran;
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("runs only on that VM also if connecting to the project takes long after the view that took it over let it pass", async () => {
     for (const [now, message] of [
       [() => project([vm("vm-1")]), undefined],
@@ -319,8 +337,15 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
         // it passed: nothing waits here any more
         expect(older.container.textContent).toBe("VM runningStop VMVM details");
         expect(run).not.toHaveBeenCalled();
-        now();
-        if (seen) await pass(20_000);
+        if (seen) {
+          now();
+          await pass(21_000);
+        } else {
+          // lookups hang meanwhile: what the view knows gets too old
+          jest.mocked(listKernelVms).mockReturnValue(new Promise(() => {}));
+          await pass(21_000);
+          now();
+        }
         expect(run).not.toHaveBeenCalled();
         connected();
         await pass(2_000);
@@ -340,6 +365,7 @@ describe("a run held for one VM, when the view that holds it is closed", () => {
     newer.unmount();
     await pass(2_000);
     project([vm("vm-1", "stopped")]);
+    await pass(16_000);
     connected();
     await pass(2_000);
     expect(older.container.textContent).toContain(
@@ -431,6 +457,74 @@ describe("code that waits its turn", () => {
         expect(run).toHaveBeenCalledTimes(1);
       }
       view.unmount();
+    }
+  });
+
+  it("is not sent on the strength of an old lookup, however lookups fail", async () => {
+    for (const [lookups, now, sent] of [
+      ["fail", vm("vm-2"), 1],
+      ["hang", vm("vm-2"), 1],
+      // (control) the same VM: looked up again, and sent once
+      ["fail", vm("vm-1"), 2],
+      ["hang", vm("vm-1"), 2],
+      // (control) lookups that never work again
+      ["fail", undefined, 1],
+      ["hang", undefined, 1],
+    ] as const) {
+      project([vm("vm-1")]);
+      const { actions, run } = notebook();
+      const view = render(<View actions={actions} />);
+      await pass(1_000);
+      let finish!: () => void;
+      const running = new Promise<void>((resolve) => (finish = resolve));
+      run.mockImplementationOnce(async () => {
+        await running;
+        return (async function* () {})(); // no output
+      });
+      void actions.runCells(["a"]);
+      await pass(1_000);
+      void actions.runCells(["b"]);
+      if (lookups === "fail") project(Error("offline"));
+      else jest.mocked(listKernelVms).mockReturnValue(new Promise(() => {}));
+      await pass(10 * 60_000);
+      // as far as this view knows, nothing changed
+      expect(view.container.textContent).toContain("VM running");
+      if (now) project([now]);
+      finish();
+      expect(actions.jupyterClient.socket.state).toBe("ready");
+      await pass(25_000);
+      expect(run).toHaveBeenCalledTimes(sent);
+      if (sent === 1) {
+        expect(refusal(actions)).toContain(
+          now ? "another VM of the same name" : "could not be looked up",
+        );
+      }
+      view.unmount();
+    }
+  });
+
+  it("is sent at once, without a lookup of its own, after a lookup that worked", async () => {
+    project([vm("vm-1")]);
+    const { actions, run } = notebook();
+    render(<View actions={actions} />);
+    await actions.getJupyterClient();
+    // (whenever that is between two regular lookups)
+    for (const ms of [1_000, 14_000, 14_900]) {
+      await pass(ms);
+      const asked = () =>
+        [
+          listKernelVms,
+          listKernelVmAliases,
+          listRemoteKernelTargets,
+          checkVmSsh,
+        ].map((f) => jest.mocked(f).mock.calls.length);
+      const before = asked();
+      run.mockClear();
+      actions.jupyterClient.socket.state = "ready";
+      void actions.runCells(["a"]);
+      await pass(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(asked()).toEqual(before);
     }
   });
 
