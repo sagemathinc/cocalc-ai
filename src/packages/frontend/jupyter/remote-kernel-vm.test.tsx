@@ -523,7 +523,7 @@ describe("the run gate", () => {
   function gated(initial: any) {
     (listKernelVms as jest.Mock).mockResolvedValue([initial]);
     let gate:
-      | ((kernel: string, signal: AbortSignal) => Promise<boolean>)
+      | ((kernel: string, signal: AbortSignal, run: object) => Promise<boolean>)
       | undefined;
     let explained: ((kernel: string) => Promise<boolean>) | undefined;
     const actions = {
@@ -543,7 +543,7 @@ describe("the run gate", () => {
       actions,
       view,
       run: (kernel = "reflect-hs2", signal = new AbortController().signal) =>
-        gate!(kernel, signal),
+        gate!(kernel, signal, {}),
       explains: (kernel = "reflect-hs2") => explained!(kernel),
     };
   }
@@ -965,7 +965,7 @@ describe("the run gate", () => {
       await screen.findByText(/restart the kernel/);
       const gate = actions.setRunGate.mock.lastCall![0];
       const { signal } = new AbortController();
-      expect(await settled(gate("reflect-hs2", signal))).toBe(false);
+      expect(await settled(gate("reflect-hs2", signal, {}))).toBe(false);
     });
 
     it("runs code once the kernel was restarted and the VM answers SSH", async () => {
@@ -1042,6 +1042,19 @@ describe("the run gate", () => {
       expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
         expect.stringContaining("another VM of the same name"),
       );
+    });
+
+    it("does not run if the kernel was moved to another host while it waited", async () => {
+      const { run } = gated(upAndStarting);
+      await screen.findByText(/VM starting/);
+      const result = run();
+      await screen.findByText(/a run is waiting/);
+      (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
+        { name: "hs2", host: "user@example.com" },
+      ]);
+      (listKernelVms as jest.Mock).mockResolvedValue([vm("ready")]);
+      await pass(6_000);
+      expect(await settled(result)).toBe(false);
     });
 
     it("does not run if the VM was stopped by the time it goes ahead", async () => {
@@ -1268,7 +1281,7 @@ describe("the run gate", () => {
     );
     const hidden = renderBare(ui(false));
     await screen.findByText("VM stopped");
-    void gate("reflect-hs2", new AbortController().signal);
+    void gate("reflect-hs2", new AbortController().signal, {});
     await screen.findByText(/a run is waiting/);
     expect(screen.queryByRole("dialog")).toBeNull();
     hidden.rerender(ui(true));
@@ -1306,7 +1319,7 @@ describe("the run gate", () => {
     );
     const started = Date.now();
     await expect(
-      gate("reflect-hs2", new AbortController().signal),
+      gate("reflect-hs2", new AbortController().signal, {}),
     ).resolves.toBe(true);
     expect(Date.now() - started).toBeLessThan(5_000);
   });

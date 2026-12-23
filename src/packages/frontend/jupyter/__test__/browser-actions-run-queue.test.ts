@@ -144,7 +144,11 @@ describe("JupyterActions run queue cleanup", () => {
     actions.setRunGate(gate);
     const run = actions.runCells(["a"]);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(gate).toHaveBeenCalledWith("reflect-vm", expect.any(AbortSignal));
+    expect(gate).toHaveBeenCalledWith(
+      "reflect-vm",
+      expect.any(AbortSignal),
+      {},
+    );
     // waiting: the cell shows as queued and nothing ran yet
     expect(state().get("pendingCells").has("a")).toBe(true);
     expect(actions.getJupyterClient).not.toHaveBeenCalled();

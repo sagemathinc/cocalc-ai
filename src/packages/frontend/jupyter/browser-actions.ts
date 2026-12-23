@@ -187,7 +187,18 @@ type JupyterLiveRunStore = {
 };
 
 /** See JupyterActions.setRunGate. */
-type RunGate = (kernel: string, signal: AbortSignal) => Promise<boolean>;
+type RunGate = (
+  kernel: string,
+  signal: AbortSignal,
+  run: HeldRun,
+) => Promise<boolean>;
+
+/** What gates note about one run while it waits, for the gate that takes it
+ * over if its view is closed. */
+export interface HeldRun {
+  /** the VM (id) that it waits for */
+  vmId?: string;
+}
 
 interface DiskIpynbRead {
   bytes: number;
@@ -3706,7 +3717,8 @@ export class JupyterActions extends JupyterActions0 {
    * of a remote kernel, which may have to be started first: runs wait for
    * the gate, which resolves true to run them or false to drop them (and
    * the runs queued behind them). A gate that is removed resolves false too:
-   * its held run goes to the gate of another open view, if there is one. The
+   * its held run goes to the gate of another open view, if there is one, with
+   * what the first one noted about it (HeldRun). The
    * signal aborts when the run is dropped while it waits (e.g. the kernel is
    * halted or interrupted). If given, errorExplained says whether a failed run
    * is already explained to the user (e.g. "the VM stopped"), so no generic
@@ -3926,11 +3938,12 @@ export class JupyterActions extends JupyterActions0 {
         this.runDebug("runCells.gate.wait", { runId, kernel });
         held = new AbortController();
         this.heldRun = held;
+        const heldRun: HeldRun = {};
         let proceed = false;
         try {
           while (this.runGates.length > 0) {
             const runGate = this.runGates[this.runGates.length - 1];
-            proceed = await runGate.gate(kernel, held.signal);
+            proceed = await runGate.gate(kernel, held.signal, heldRun);
             if (proceed || held.signal.aborted) break;
             if (this.runGates.includes(runGate)) break; // declined
             // Its view was closed. A view that is still open takes the run,

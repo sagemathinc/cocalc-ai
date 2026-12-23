@@ -53,6 +53,7 @@ import { providerErrorSummary } from "@cocalc/frontend/project/compute-vms";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { uuid } from "@cocalc/util/misc";
+import type { HeldRun } from "./browser-actions";
 import {
   kernelVmAlias,
   kernelVmProblem,
@@ -84,6 +85,8 @@ const EXTEND_HINT = "Each click makes the VM stop one hour later.";
 
 const VM_GONE_MESSAGE =
   "The VM of this notebook's kernel is no longer available to this project (it was deleted, or the project's access to it was removed), so the code did not run. Choose another kernel.";
+const VM_UNKNOWN_MESSAGE =
+  "The VM of this notebook's kernel could not be looked up when the view in which your code waited was closed, so the code did not run. Run it again.";
 const VM_REPLACED_MESSAGE =
   "While your code waited, the VM of this notebook's kernel was replaced by another VM of the same name, so the code did not run. Run it again to use that VM.";
 const OLD_KERNEL_MESSAGE =
@@ -105,10 +108,15 @@ export interface RemoteKernelVmActions {
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
   /** hold cell runs until the gate resolves (true: run, false: drop); the
-   * signal aborts when the run is dropped while it waits;
+   * signal aborts when the run is dropped while it waits; another view's gate
+   * may have held the same run before;
    * errorExplained: a failed run needs no generic error message */
   setRunGate?: (
-    gate: (kernel: string, signal: AbortSignal) => Promise<boolean>,
+    gate: (
+      kernel: string,
+      signal: AbortSignal,
+      run: HeldRun,
+    ) => Promise<boolean>,
     errorExplained?: (kernel: string) => Promise<boolean>,
   ) => () => void;
 }
@@ -274,7 +282,8 @@ function KernelVmChip({
   const accessRefusal = (problem: string) =>
     `${problem} So the code did not run.`;
 
-  // the kernel's target (a reflect call in the project), looked up once
+  // the kernel's target (a reflect call in the project), looked up when the
+  // view opens, and again before held runs go ahead
   const targets = useRef<ReturnType<typeof listRemoteKernelTargets>>(undefined);
   /** The kernel's VM now. oldKernel: with the kernel's identity, if it was
    * alive while the VM was down: the VM is listed after the kernel is looked
@@ -309,6 +318,20 @@ function KernelVmChip({
     looks.current.shown = look;
     setBound(found);
     return true;
+  };
+  /** The VM as it is right now, also shown; undefined if that can't be told. */
+  const lookAgain = async () => {
+    targets.current = undefined; // (the kernel may have moved to another host)
+    for (let i = 0; i < 3; i++) {
+      const look = ++looks.current.asked;
+      try {
+        const found = await lookAtVm(false);
+        if (show(look, found)) return found;
+        // (a newer look was faster)
+      } catch {
+        return;
+      }
+    }
   };
   const oldKernel = oldKernelOf(actions, kernel);
   /** End that kernel. Undefined if the project didn't say whether it is gone. */
@@ -375,7 +398,7 @@ function KernelVmChip({
     if (!actions?.setRunGate) return;
     let removed = false;
     const removeGate = actions.setRunGate(
-      async (runKernel, signal) => {
+      async (runKernel, signal, run) => {
         if (runKernel !== kernel) return true;
         const deadline = Date.now() + FIRST_LOAD_WAIT_MS;
         while (
@@ -390,8 +413,29 @@ function KernelVmChip({
         const restart =
           latest.current.connecting === "old kernel" &&
           (await isOldKernelGone()) !== true;
+        // Held before in a view that is closed now: that view knew which VM
+        // the run is for. What this one last saw may be older, or nothing.
+        const found = run.vmId ? await lookAgain() : undefined;
         if (removed || signal.aborted) return false;
-        const { vm, state, connecting, accessProblem } = latest.current;
+        const { connecting } = latest.current;
+        const { vm, problem: accessProblem } = run.vmId
+          ? (found ?? {})
+          : {
+              vm: latest.current.vm,
+              problem: latest.current.accessProblem,
+            };
+        const state = vm ? remoteKernelVmState(vm) : undefined;
+        if (run.vmId && !accessProblem && vm?.id !== run.vmId) {
+          refusal.current = false;
+          actions.set_kernel_error?.(
+            !found
+              ? VM_UNKNOWN_MESSAGE
+              : vm
+                ? VM_REPLACED_MESSAGE
+                : VM_GONE_MESSAGE,
+          );
+          return false;
+        }
         if (accessProblem) {
           // the VM can't be used, or it isn't known which one this would be
           explainRefusal(accessRefusal(accessProblem));
@@ -404,6 +448,7 @@ function KernelVmChip({
         }
         if (state === "running" && answered.current === vm.id) return true;
         return await new Promise<boolean>((resolve) => {
+          run.vmId = vm.id;
           const held = { vmId: vm.id, resolve };
           waiting.current.push(held);
           setWaitingRuns(waiting.current.length);
@@ -520,12 +565,10 @@ function KernelVmChip({
       }
       if (ssh !== "ok") return false;
       // The answer is this VM's only if the name still means this VM.
-      const look = ++looks.current.asked;
-      const found = await lookAtVm(false);
+      const found = await lookAgain();
       if (!active) return true;
       if (
-        !show(look, found) ||
-        found.vm?.id !== vm.id ||
+        found?.vm?.id !== vm.id ||
         found.problem ||
         remoteKernelVmState(found.vm) !== "running"
       ) {
