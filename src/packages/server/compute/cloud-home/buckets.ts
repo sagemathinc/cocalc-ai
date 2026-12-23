@@ -118,27 +118,74 @@ function rulesOf(result: Record<string, any> | undefined): {
 /** (one that doesn't say whether it is on counts as on) */
 const isActive = (rule: Record<string, any>) => rule.enabled !== false;
 
-const isString = (value: unknown) => typeof value === "string";
-const isObjectList = (value: unknown) =>
-  Array.isArray(value) && value.every(isObject);
+// What Cloudflare documents of these rules, down to the last part. One that is
+// disabled must have this form too: else we don't know what we read.
 
-/** What Cloudflare documents of a lifecycle rule. */
-const LIFECYCLE_RULE: Record<string, (value: unknown) => boolean> = {
-  id: isString,
-  enabled: (value) => typeof value === "boolean",
-  conditions: (value) =>
-    isObject(value) && (value.prefix === undefined || isString(value.prefix)),
-  abortMultipartUploadsTransition: isObject,
-  deleteObjectsTransition: isObject,
-  storageClassTransitions: isObjectList,
+type Form = (value: unknown) => boolean;
+
+/** An object with these parts; the `optional` ones may be left out. */
+const object =
+  (parts: Record<string, Form>, optional: Record<string, Form> = {}): Form =>
+  (value) =>
+    isObject(value) &&
+    Object.entries(parts).every(([key, form]) => form(value[key])) &&
+    Object.entries(optional).every(
+      ([key, form]) => value[key] === undefined || form(value[key]),
+    );
+const listOf =
+  (form: Form): Form =>
+  (value) =>
+    Array.isArray(value) && value.every(form);
+const oneOf =
+  (...forms: Form[]): Form =>
+  (value) =>
+    forms.some((form) => form(value));
+const exactly =
+  (text: string): Form =>
+  (value) =>
+    value === text;
+const isString: Form = (value) => typeof value === "string";
+const isBoolean: Form = (value) => typeof value === "boolean";
+const isSeconds: Form = (value) =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+const isDateTime: Form = (value) =>
+  typeof value === "string" &&
+  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/.test(value) &&
+  !Number.isNaN(Date.parse(value));
+
+const AGE = object({ type: exactly("Age"), maxAge: isSeconds });
+const DATE = object({ type: exactly("Date"), date: isDateTime });
+
+/** the parts of a lifecycle rule that do something */
+const TRANSITIONS: Record<string, Form> = {
+  abortMultipartUploadsTransition: object({}, { condition: AGE }),
+  deleteObjectsTransition: object({}, { condition: oneOf(AGE, DATE) }),
+  storageClassTransitions: listOf(
+    object({
+      condition: oneOf(AGE, DATE),
+      storageClass: exactly("InfrequentAccess"),
+    }),
+  ),
 };
+const LIFECYCLE_PARTS: Record<string, Form> = {
+  id: isString,
+  enabled: isBoolean,
+  conditions: object({ prefix: isString }),
+};
+const isLifecycleRule = object(LIFECYCLE_PARTS, TRANSITIONS);
 
-const isLifecycleRule = (rule: Record<string, any>) =>
-  isString(rule.id) &&
-  typeof rule.enabled === "boolean" &&
-  Object.entries(LIFECYCLE_RULE).every(
-    ([key, valid]) => rule[key] === undefined || valid(rule[key]),
-  );
+const isLockRule = object(
+  {
+    id: isString,
+    enabled: isBoolean,
+    condition: oneOf(
+      object({ type: exactly("Age"), maxAgeSeconds: isSeconds }),
+      DATE,
+      object({ type: exactly("Indefinite") }),
+    ),
+  },
+  { prefix: isString },
+);
 
 /** A rule may only abort unfinished uploads. One with a part that we don't know may
  * do anything. (A known part in another form than documented says nothing.) */
@@ -147,7 +194,10 @@ const deletesOrMoves = (rule: Record<string, any>) =>
   (Array.isArray(rule.storageClassTransitions) &&
     rule.storageClassTransitions.some(isObject)) ||
   Object.entries(rule).some(
-    ([key, value]) => value != null && !Object.hasOwn(LIFECYCLE_RULE, key),
+    ([key, value]) =>
+      value != null &&
+      !Object.hasOwn(LIFECYCLE_PARTS, key) &&
+      !Object.hasOwn(TRANSITIONS, key),
   );
 
 /** What is wrong with a bucket, and what couldn't be read of it. Never throws. */
@@ -206,7 +256,7 @@ async function inspectBucket(
   await look("/lock", (result) => {
     const { rules, valid } = rulesOf(result);
     if (rules.some(isActive)) problems.push("it has a lock rule");
-    return valid;
+    return valid && rules.every(isLockRule);
   });
   await look("/domains/managed", (result) => {
     if (result?.enabled !== false) {
@@ -235,7 +285,9 @@ export interface CheckedBucket extends CloudHomeBucket {
 /** Reads every listed bucket and records the results for this bay. One that can't
  * be read whole, with nothing wrong in the rest, keeps its last result, good or
  * bad, until that expires. Undefined, and nothing is read, while another check runs
- * on this bay: that one reports. Throws if the list is malformed. */
+ * on this bay: that one reports. Throws if the list is malformed.
+ * So it can end without a result, or hang: whatever runs it every hour must also
+ * alert if no check of this bay was completed lately. */
 export async function checkCloudHomeBuckets({
   fetch_impl = fetch,
 }: { fetch_impl?: typeof fetch } = {}): Promise<CheckedBucket[] | undefined> {
@@ -256,7 +308,8 @@ export async function checkCloudHomeBuckets({
   });
 }
 
-/** (only by the one check that runs) */
+/** (Only by the one check that runs. Should its lock be lost, because the connection
+ * broke, it still doesn't replace a newer result.) */
 async function checkBucket(
   settings: BucketSettings,
   entry: CloudHomeBucket,
@@ -286,12 +339,13 @@ async function checkBucket(
     });
   }
   await getPool().query(
-    `INSERT INTO compute_cloud_volume_buckets
+    `INSERT INTO compute_cloud_volume_buckets AS b
        (bucket, account_id, region, problems, checked_at)
      VALUES ($1, $2, $3, $4::jsonb, $5::timestamp)
      ON CONFLICT (bucket) DO UPDATE SET
        account_id=EXCLUDED.account_id, region=EXCLUDED.region,
-       problems=EXCLUDED.problems, checked_at=EXCLUDED.checked_at`,
+       problems=EXCLUDED.problems, checked_at=EXCLUDED.checked_at
+     WHERE b.checked_at <= EXCLUDED.checked_at`,
     [
       bucket,
       settings.account_id,
