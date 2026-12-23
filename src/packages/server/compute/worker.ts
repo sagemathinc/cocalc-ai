@@ -39,6 +39,7 @@ import {
   getComputeVmById,
   insertComputeInstance,
   listComputeVmsForBillingEnforcement,
+  listComputeVmsWithQueuedAlerts,
   listComputeVmsWithUnfinishedGiveUp,
   listComputeVmsForEgressMetering,
   listComputeVmsForInventory,
@@ -52,7 +53,10 @@ import {
   ComputeWorkLeaseLostError,
   markCurrentComputeWorkLeaseCompleted,
   markCurrentComputeWorkLeaseLost,
+  currentComputeWorkLease,
+  requireCurrentComputeWorkLease,
   runWithComputeWorkLease,
+  withoutComputeWorkLease,
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
@@ -90,6 +94,8 @@ import {
   ensureProviderComputePublicAddress,
   ensureProviderComputePublicAddressAttached,
   ensureProviderComputeSshAccess,
+  findProviderComputeInstanceIdByName,
+  providerComputeInstanceExists,
   inspectProviderComputeVm,
   inspectProviderComputeVolume,
   getProviderComputePublicEgressBytes,
@@ -97,6 +103,7 @@ import {
   nebiusComputeInstanceReplacementReason,
   nebiusComputeSpotPriceStopCap,
   probeProviderComputeSpot,
+  providerComputeInstanceName,
   providerInstanceIdIsProvisional,
   releaseProviderComputePublicAddress,
   replaceProviderComputeInstance,
@@ -128,6 +135,8 @@ import {
   enqueueCourseVolumeDeadlines,
   requireCourseVolumeService,
 } from "./funding/volume-funding";
+import { alertRetainedCourseStorage } from "./funding/retained-course-storage";
+import { BOOT_STORAGE_GENERATION, vmHasBootStorage } from "./boot-storage";
 import { recordCourseVolumeGrowth } from "./funding/volume-growth";
 import {
   recoverCourseVolumeFunding,
@@ -198,6 +207,8 @@ const COMPUTE_PUBLIC_EGRESS_USD_PER_GB = 0.1;
 const COMPUTE_EGRESS_FINALIZATION_DELAY_MS = 5 * 60_000;
 const COMPUTE_EGRESS_METER_LOCK_KEY = "managed-compute-egress-meter";
 const COMPUTE_LIVE_EGRESS_LOCK_KEY = "managed-compute-live-egress";
+const COMPUTE_RETAINED_COURSE_ALERT_LOCK_KEY =
+  "managed-compute-retained-course-alert";
 const COMPUTE_LIVE_EGRESS_INTERVAL_MS = Math.min(
   5 * 60_000,
   Math.max(
@@ -349,37 +360,6 @@ async function recordSiteFundedVmInterval(
   return endedAt;
 }
 
-// metadata key: the instance generation for which the provider is known to
-// have created boot storage (an accepted create, or an inspection that found
-// the instance).
-const BOOT_STORAGE_GENERATION = "boot_storage_generation";
-
-/** Evidence that the VM has boot storage that is billable while it is
- * stopped. A generation's instance-tracking row and its provider name are
- * written before the create, so they are not evidence; nor is a /home
- * volume, which is billed as a volume. */
-export function vmHasBootStorage(
-  vm: Pick<
-    ComputeVmRow,
-    "provider" | "instance_generation" | "ready_at" | "metadata"
-  >,
-): boolean {
-  const recorded = vm.metadata?.[BOOT_STORAGE_GENERATION];
-  // this generation's create was accepted, or its instance was found
-  if (recorded === vm.instance_generation) return true;
-  // this generation became ready (recorded before this key existed)
-  if (vm.ready_at && vm.metadata?.provider_generation_provisioning !== true)
-    return true;
-  // an earlier generation's boot disk, which the provider keeps when the
-  // instance is deleted (a stop or a replacement of the instance)
-  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
-  return (
-    !capabilities.stopKeepsInstance &&
-    capabilities.stoppedVmKeepsBootDisk &&
-    (typeof recorded === "number" || !!vm.ready_at)
-  );
-}
-
 // Records that the provider has boot storage for `vm`'s generation, on the
 // locked row while that generation is still current (nothing is written for
 // a superseded generation). Best effort: a failed write (e.g. a lock
@@ -425,6 +405,44 @@ function rethrowLeaseLoss(err: unknown): void {
 // an inspection result that means the instance exists
 const instanceExists = (status: string | undefined) =>
   status !== undefined && status !== "missing";
+
+// A VM ready and meant to run whose billing is not running: never started
+// (pending or unset), or still stopped from before a restart; sponsored
+// (course) VMs are metered on their own.
+const NOT_RUNNING_BILLING_STATES = new Set([
+  "pending",
+  "stopped",
+  "site-funded-stopped",
+]);
+export function runningBillingNotStarted(
+  vm: Pick<ComputeVmRow, "billing_state" | "metadata">,
+): boolean {
+  return (
+    !hasCourseVmFunding(vm) &&
+    (vm.billing_state == null ||
+      NOT_RUNNING_BILLING_STATES.has(vm.billing_state))
+  );
+}
+
+// A VM about to be marked stopped whose billing still runs (or never
+// started): stopped billing first, as a stop does (#1830's rule: only kept
+// boot storage is billed while stopped; sponsored VMs are metered on their
+// own). A failure propagates, so the VM is not marked stopped.
+const UNSETTLED_STOPPED_BILLING_STATES = new Set([
+  "pending",
+  "running",
+  "site-funded-running",
+]);
+async function settleStoppedBilling(vm: ComputeVmRow) {
+  if (hasCourseVmFunding(vm)) return;
+  if (
+    vm.billing_state != null &&
+    !UNSETTLED_STOPPED_BILLING_STATES.has(vm.billing_state)
+  ) {
+    return;
+  }
+  await reconcileVmBilling(vm, "stopped");
+}
 
 async function reconcileVmBilling(
   vm: ComputeVmRow,
@@ -1436,6 +1454,14 @@ export async function reconcileComputeProviderInventory() {
     "boot_disk",
     "address",
   ]);
+  // (never fails the pass: each check and reminder stands alone)
+  try {
+    await remindConflictingInstances(vms.filter(isComputeVmV2));
+  } catch (err) {
+    logger.warn("managed compute conflicting instance reminders failed", {
+      err: `${err}`.slice(0, 300),
+    });
+  }
   let orphanDnsRecordCount: number | undefined;
   try {
     const managedDnsRecords = await listManagedVmDnsRecords();
@@ -1538,11 +1564,16 @@ export function providerComputeInstanceIsExpected(
   );
 }
 
+// `failureState` null leaves the VM's state as it is. `retryAction` retries
+// with another action than the failed work's: "reconcile" re-derives what
+// to do from the VM as it is then, where replaying the work (e.g. a stop)
+// could act on an intent that changed meanwhile.
 export class RetryableComputeWorkError extends Error {
   constructor(
     message: string,
     readonly retryAt: Date,
-    readonly failureState: "provisioning" | "recovering" = "recovering",
+    readonly failureState: "provisioning" | "recovering" | null = "recovering",
+    readonly retryAction?: "reconcile",
   ) {
     super(message);
     this.name = "RetryableComputeWorkError";
@@ -1550,7 +1581,9 @@ export class RetryableComputeWorkError extends Error {
 }
 
 export function computeWorkFailureState(err: unknown) {
-  return err instanceof RetryableComputeWorkError ? err.failureState : "failed";
+  return err instanceof RetryableComputeWorkError
+    ? (err.failureState ?? undefined)
+    : "failed";
 }
 
 export function isSpotCapacityError(err: unknown): boolean {
@@ -2045,6 +2078,7 @@ async function ensureVmDns(vm: ComputeVmRow): Promise<ComputeVmRow> {
       dns_error: null,
     }))!;
   } catch (err) {
+    rethrowLeaseLoss(err);
     const message = `${(err as Error)?.message ?? err}`.slice(0, 4000);
     await updateComputeVm(vm.id, {
       dns_state: "degraded",
@@ -2240,6 +2274,7 @@ async function syncVmProjectAccess(
         error: null,
       });
     } catch (err) {
+      rethrowLeaseLoss(err);
       const message = `${(err as Error)?.message ?? err}`.slice(0, 4000);
       const failures = Number(grant.metadata?.sync_failures ?? 0) + 1;
       logger.warn("managed compute project access reconciliation degraded", {
@@ -2313,6 +2348,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
       waitForSsh(vm, publicIp),
     );
   } catch (err) {
+    rethrowLeaseLoss(err);
     const current = await getComputeVmById(vm.id);
     if (current && shouldRepairNebiusSshAfterRestart(current, err)) {
       const message =
@@ -2628,61 +2664,207 @@ async function updateVmPatchingBilling(
   }));
 }
 
-// An admin alert, sent once per VM generation for a given kind (the
-// generation is recorded under `key` in the VM's metadata, before sending;
-// cleared again if the send fails). Admin alerts are deduplicated by subject
-// for a day, whatever their body, so the subject names the generation (and
-// `occurrence`, when one generation can have several): a later one is never
-// recorded as alerted while its message is dropped.
+// Admin alerts of the VM work paths are only queued on the VM
+// (metadata.pending_alerts), in a locked write, never sent there: a send can
+// hang or fail, and no stop, start or delete waits on it. The maintenance
+// pass delivers them (deliverQueuedComputeAlerts). Each is keyed by its
+// occurrence (the generation and what distinguishes it: a ready session, a
+// create attempt, an instance), and its subject names the same, since
+// subjects are deduplicated for a day: a delivered occurrence is recorded
+// by its key (metadata.delivered_alerts), and never suppresses another.
+interface QueuedComputeAlert {
+  key: string;
+  subject: string;
+  body: string;
+  queued_at: string;
+  /** failed sends so far, and when the next one is due (backoff) */
+  attempts?: number;
+  next_attempt_at?: string;
+}
+
+const DELIVERED_ALERTS_KEPT = 50;
+
+function queuedAlerts(vm: Pick<ComputeVmRow, "metadata">) {
+  return (vm.metadata?.pending_alerts ?? []) as QueuedComputeAlert[];
+}
+
+function computeAlert(
+  vm: Pick<ComputeVmRow, "instance_generation">,
+  kind: string,
+  alert: { subject: string; body: string },
+  occurrence?: string,
+): QueuedComputeAlert {
+  return {
+    key: `${kind}:${vm.instance_generation}:${occurrence ?? ""}`,
+    subject: `${alert.subject} (generation ${vm.instance_generation}${
+      occurrence ? `, ${occurrence}` : ""
+    })`,
+    body: alert.body,
+    queued_at: new Date().toISOString(),
+  };
+}
+
+// (neither queued nor delivered yet)
+function alertIsNew(
+  row: Pick<ComputeVmRow, "metadata">,
+  alert: QueuedComputeAlert,
+): boolean {
+  const delivered: string[] = row.metadata?.delivered_alerts ?? [];
+  return (
+    !delivered.includes(alert.key) &&
+    !queuedAlerts(row).some((a) => a.key === alert.key)
+  );
+}
+
+/** The row's metadata with the alert queued, unless that occurrence is
+ * already queued or delivered: for use inside a locked write. */
+function withQueuedAlert(
+  row: Pick<ComputeVmRow, "metadata">,
+  alert: QueuedComputeAlert,
+): ComputeVmRow["metadata"] {
+  if (!alertIsNew(row, alert)) return row.metadata ?? {};
+  return {
+    ...(row.metadata ?? {}),
+    pending_alerts: [...queuedAlerts(row), alert],
+  };
+}
+
+// Queues an alert in its own locked write (a failure propagates: the work
+// is retried, and queues it then).
 async function alertOncePerGeneration(
   vm: ComputeVmRow,
-  key: string,
+  kind: string,
   alert: { subject: string; body: string },
   occurrence?: string,
 ) {
-  const { applied } = await updateVmIf(
+  const queued = computeAlert(vm, kind, alert, occurrence);
+  await updateVmIf(
     vm.id,
-    (row) =>
-      row.instance_generation === vm.instance_generation &&
-      row.metadata?.[key] !== row.instance_generation,
-    (row) => ({
-      metadata: { ...(row.metadata ?? {}), [key]: row.instance_generation },
-    }),
+    (row) => alertIsNew(row, queued),
+    (row) => ({ metadata: withQueuedAlert(row, queued) }),
   );
-  if (!applied) return;
+}
+
+export const QUEUED_ALERT_DELIVERY_BATCH = 100;
+export const QUEUED_ALERT_SEND_TIMEOUT_MS = 30_000;
+// (about one maintenance tick, then doubling)
+const QUEUED_ALERT_BACKOFF_MS = 15_000;
+const QUEUED_ALERT_BACKOFF_MAX_MS = 60 * 60_000;
+// sends that may still be running (a send past its time limit keeps its
+// place here until it settles, and is not sent again meanwhile)
+const alertSendsInFlight = new Set<string>();
+
+/** The maintenance pass's delivery of queued VM alerts: deleted and expired
+ * VMs included (an alert queued by a delete is still sent), the ones due
+ * first. Each send has a time limit, and one that fails or hangs does not
+ * hold up the others: a failed alert is tried again after a backoff (so
+ * failing ones do not fill every batch), and one past its time limit is not
+ * sent again until it settles (then it records its own outcome). A
+ * delivered alert leaves the queue, recorded by its key. */
+export async function deliverQueuedComputeAlerts(
+  limit = QUEUED_ALERT_DELIVERY_BATCH,
+  sendTimeoutMs = QUEUED_ALERT_SEND_TIMEOUT_MS,
+): Promise<number> {
+  let delivered = 0;
+  // (the ones still being sent are left out before the limit applies, so
+  // hung sends never take a batch's places from the others)
+  for (const vm of await listComputeVmsWithQueuedAlerts(limit, [
+    ...alertSendsInFlight,
+  ])) {
+    for (const alert of queuedAlerts(vm)) {
+      const due = Date.parse(alert.next_attempt_at ?? "");
+      if (Number.isFinite(due) && due > Date.now()) continue;
+      const inFlight = `${vm.id}:${alert.key}`;
+      if (alertSendsInFlight.has(inFlight)) continue;
+      alertSendsInFlight.add(inFlight);
+      const sending = adminAlert({
+        subject: alert.subject,
+        body: alert.body,
+        dedupMinutes: 24 * 60,
+        dedupBySubject: true,
+        errorOnFail: true,
+      })
+        .then(
+          async () => {
+            await recordQueuedAlert(vm.id, alert, true);
+            return true;
+          },
+          async (err) => {
+            logger.warn("managed compute admin alert failed; retried later", {
+              vm: vm.id.slice(0, 8),
+              subject: alert.subject,
+              err: `${err}`.slice(0, 300),
+            });
+            await recordQueuedAlert(vm.id, alert, false);
+            return false;
+          },
+        )
+        .finally(() => alertSendsInFlight.delete(inFlight));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const sent = await Promise.race([
+        sending,
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), sendTimeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (sent) delivered += 1;
+    }
+  }
+  return delivered;
+}
+
+// A delivered alert leaves the queue (recorded by its key); a failed one
+// gets its next attempt, later each time. (A record that cannot be written
+// leaves it queued: a later send is dropped by the subject dedup.)
+async function recordQueuedAlert(
+  vmId: string,
+  alert: QueuedComputeAlert,
+  delivered: boolean,
+) {
   try {
-    await adminAlert({
-      ...alert,
-      subject: `${alert.subject} (generation ${vm.instance_generation}${
-        occurrence ? `, ${occurrence}` : ""
-      })`,
-      dedupMinutes: 24 * 60,
-      dedupBySubject: true,
-      errorOnFail: true,
-    });
+    await updateComputeVmIf(
+      vmId,
+      (row) => queuedAlerts(row).some((a) => a.key === alert.key),
+      (row) => {
+        const { pending_alerts: _queue, ...metadata } = row.metadata ?? {};
+        const queue = queuedAlerts(row).flatMap((a) => {
+          if (a.key !== alert.key) return [a];
+          if (delivered) return [];
+          const attempts = (a.attempts ?? 0) + 1;
+          const backoff = Math.min(
+            QUEUED_ALERT_BACKOFF_MAX_MS,
+            QUEUED_ALERT_BACKOFF_MS * 2 ** (attempts - 1),
+          );
+          return [
+            {
+              ...a,
+              attempts,
+              next_attempt_at: new Date(Date.now() + backoff).toISOString(),
+            },
+          ];
+        });
+        return {
+          metadata: {
+            ...metadata,
+            ...(queue.length ? { pending_alerts: queue } : {}),
+            ...(delivered
+              ? {
+                  delivered_alerts: [
+                    ...(row.metadata?.delivered_alerts ?? []),
+                    alert.key,
+                  ].slice(-DELIVERED_ALERTS_KEPT),
+                }
+              : {}),
+          },
+        };
+      },
+    );
   } catch (err) {
-    // not sent: clear the mark, so the next occurrence tries again
-    logger.warn("managed compute admin alert failed", {
-      vm: vm.id.slice(0, 8),
-      subject: alert.subject,
+    logger.warn("could not record a queued admin alert's outcome", {
+      vm: vmId.slice(0, 8),
       err: `${err}`.slice(0, 300),
     });
-    try {
-      await updateVmIf(
-        vm.id,
-        (row) => row.metadata?.[key] === vm.instance_generation,
-        (row) => {
-          const { [key]: _cleared, ...metadata } = row.metadata ?? {};
-          return { metadata };
-        },
-      );
-    } catch (clearErr) {
-      rethrowLeaseLoss(clearErr);
-      logger.warn("could not clear a failed admin alert's mark", {
-        vm: vm.id.slice(0, 8),
-        err: `${clearErr}`.slice(0, 300),
-      });
-    }
   }
 }
 
@@ -2826,6 +3008,807 @@ async function alertUnconfirmedInstance(vm: ComputeVmRow) {
   });
 }
 
+// A provider create of the VM's current generation, recorded on the VM
+// (metadata.provider_create) right before the provider's create request is
+// sent (inside the provider's create: `beforeSend`):
+//   "pending": sent; whether the provider accepted it, and which instance id
+//     it assigned, is not known. The provider may have accepted it and its
+//     answer, or the write of the id it assigned, been lost.
+//   "confirmed": the id the provider assigned is the VM's
+//     provider_instance_id.
+//   "absent": the provider refused the create (no capacity), or a lookup by
+//     the instance's name, started PROVIDER_CREATE_SETTLE_MS or more after
+//     the create was sent, found no instance.
+// While a create is pending, provider_instance_id is the provisional name
+// or the previous generation's id: an inspection, a stop or a delete by that
+// id cannot reach the instance the create made, and another create could
+// make a second instance. So before any of them, the instance is found by
+// its name, where the create was sent (resolveProviderCreate). A pending
+// create is never replaced by another attempt's.
+export interface ProviderCreateMarker {
+  generation: number;
+  provider: string;
+  name: string;
+  state: "pending" | "confirmed" | "absent";
+  requested_at: string;
+  /** where the create was sent: the instance is looked up there (a GCP
+   * create without a zone cannot be: its lookup fails, alerts and is
+   * retried, never "none") */
+  region: string;
+  zone?: string | null;
+  /** the provider account (GCP project, Nebius parent project) */
+  account?: string | null;
+  /** provider_instance_id when the create was sent */
+  prior_instance_id: string;
+  /** the provider answered the create */
+  accepted_at?: string;
+  instance_id?: string;
+  resolved_at?: string;
+  resolved_by?: "create" | "name" | "refusal";
+}
+
+/** The VM's create, if it is pending. Also one of an earlier generation:
+ * a generation bumped while a create was pending (a funding cutover) does
+ * not make its instance any less real, and it carries the same name. */
+export function unresolvedProviderCreate(
+  vm: Pick<ComputeVmRow, "instance_generation" | "metadata">,
+): ProviderCreateMarker | undefined {
+  const marker = vm.metadata?.provider_create as
+    | ProviderCreateMarker
+    | undefined;
+  return marker?.state === "pending" &&
+    marker.generation <= vm.instance_generation
+    ? marker
+    : undefined;
+}
+
+function withProviderCreate(
+  row: ComputeVmRow,
+  marker: ProviderCreateMarker,
+): ComputeVmRow["metadata"] {
+  return { ...(row.metadata ?? {}), provider_create: marker };
+}
+
+// A retry of work that waits on (or follows) a pending create's resolution:
+// through reconcile, which re-derives the intent, never a replay of the
+// work itself; the VM's state is left as it is.
+function retryThroughReconcile(message: string, delayMs: number) {
+  return new RetryableComputeWorkError(
+    message,
+    new Date(Date.now() + delayMs),
+    null,
+    "reconcile",
+  );
+}
+
+// Written right before the create request is sent; refused (so nothing is
+// sent) while an earlier create of this generation is still pending.
+// The VM, as it is now, still wants the create this attempt was started
+// for: meant to run, not deleted or expired, the same start (stop_generation
+// moves with each owner stop and start) and the same generation.
+function stillWantsCreate(
+  row: ComputeVmRow,
+  attempt: Pick<ComputeVmRow, "instance_generation" | "stop_generation">,
+): boolean {
+  return (
+    row.desired_state === "running" &&
+    !row.deleted_at &&
+    !(row.expires_at && row.expires_at.valueOf() <= Date.now()) &&
+    (row.stop_generation ?? 0) === (attempt.stop_generation ?? 0) &&
+    row.instance_generation === attempt.instance_generation
+  );
+}
+
+// Written right before the create request is sent, in the provider account
+// of the credentials the create uses; refused (so nothing is sent) while an
+// earlier create is still pending, or once the VM no longer wants this
+// create (then reconcile follows its intent).
+async function markProviderCreatePending(
+  vm: ComputeVmRow,
+  account: string | undefined,
+  // the start and generation this attempt began (not of a row read since)
+  attempt: Pick<ComputeVmRow, "instance_generation" | "stop_generation">,
+): Promise<ProviderCreateMarker> {
+  const marker: ProviderCreateMarker = {
+    generation: attempt.instance_generation,
+    provider: vm.provider,
+    name: providerComputeInstanceName(vm),
+    state: "pending",
+    requested_at: new Date().toISOString(),
+    region: vm.region,
+    zone: vm.zone ?? null,
+    account: account ?? null,
+    prior_instance_id: vm.provider_instance_id,
+  };
+  const { vm: marked, applied } = await updateVmIf(
+    vm.id,
+    (row) => stillWantsCreate(row, attempt) && !unresolvedProviderCreate(row),
+    (row) => ({ metadata: withProviderCreate(row, marker) }),
+  );
+  if (!applied || !marked) {
+    throw retryThroughReconcile(
+      marked && unresolvedProviderCreate(marked)
+        ? `an earlier create is still unresolved; no other is sent`
+        : `the VM no longer wants this create (stopped, deleted, restarted or replaced); nothing was sent`,
+      marked && unresolvedProviderCreate(marked) ? 5_000 : 0,
+    );
+  }
+  return marker;
+}
+
+// This attempt's create, refused by the provider (no capacity): it made no
+// instance. Only this attempt's own mark is resolved.
+async function markProviderCreateRefused(
+  vm: ComputeVmRow,
+  sent: ProviderCreateMarker | undefined,
+) {
+  if (!sent) return; // refused before anything was sent
+  await updateVmIf(
+    vm.id,
+    (row) => unresolvedProviderCreate(row)?.requested_at === sent.requested_at,
+    (row) => ({
+      metadata: withProviderCreate(row, {
+        ...unresolvedProviderCreate(row)!,
+        state: "absent",
+        resolved_at: new Date().toISOString(),
+        resolved_by: "refusal",
+      }),
+    }),
+  );
+}
+
+// A database error that a retry a moment later can succeed past: a lock
+// conflict (deadlock or serialization failure) or a lost connection.
+const TRANSIENT_CONNECTION_ERROR_CODES = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+]);
+
+export function isTransientDatabaseError(err: unknown): boolean {
+  const code = `${(err as any)?.code ?? ""}`;
+  return (
+    TRANSIENT_LOCK_SQLSTATES.has(code) ||
+    TRANSIENT_CONNECTION_ERROR_CODES.has(code) ||
+    // connection exceptions
+    code.startsWith("08") ||
+    /connection terminated|timeout exceeded when trying to connect/i.test(
+      `${(err as any)?.message ?? ""}`,
+    )
+  );
+}
+
+export const ACCEPTED_CREATE_WRITE_ATTEMPTS = 5;
+const ACCEPTED_CREATE_WRITE_BACKOFF_MS = 100;
+
+// The provider accepted a create: the id it assigned goes on the VM first,
+// before anything else that can fail after the provider's answer (the work
+// heartbeat included), so that reconcile, a stop and a give-up reach this
+// instance. A transient database error is retried here, in place, and is
+// never counted as a provision failure; if every attempt fails, the work is
+// retried through reconcile (uncounted), the create stays pending, and the
+// instance is found by its name.
+// The write is fenced on the generation the create was for, and on the VM's
+// instance id still being the one from before the create (or this one): it
+// never writes into a newer generation, or over an id recorded since.
+// It is the one write made even after the work lease was lost: the id the
+// provider assigned for this generation is a fact, which whoever holds the
+// work next needs (and would otherwise have to look up by name). Then the
+// lease loss is rethrown, and nothing further is done.
+// A late answer (the create was already resolved otherwise, e.g. marked
+// absent; the VM is no longer meant to run; or the lease was lost) also
+// queues a reconcile (a delete, for a VM being deleted), so that the
+// instance is stopped, deleted, or brought up as the VM's intent is then.
+async function recordAcceptedCreate(
+  vm: ComputeVmRow,
+  runtime: Pick<HostRuntime, "instance_id"> & { scope_account?: string },
+  sent: ProviderCreateMarker | undefined,
+): Promise<ComputeVmRow | undefined> {
+  // the VM as it was before the create was sent
+  const generation = vm.instance_generation;
+  const priorInstanceId = vm.provider_instance_id;
+  const assigned = runtime.instance_id || undefined;
+  const acceptedAt = new Date().toISOString();
+  let markerBefore: ProviderCreateMarker | undefined;
+  // "recorded": this attempt's create, on the VM; "already": the VM has
+  // this id; "conflict": another attempt's create is the VM's (or the VM
+  // moved on), and this instance is kept aside for cleanup; "none": no id
+  // to record, and the create is not this attempt's any more
+  let outcome = "none" as
+    | "recorded"
+    | "already"
+    | "conflict"
+    | "unrecorded"
+    | "none";
+  // this attempt's instance: where its create was sent (or, adopted with
+  // no create sent, the VM's placement), in the account of the credentials
+  // the create used
+  const account = sent?.account ?? runtime.scope_account ?? null;
+  const attemptInstance = (row: ComputeVmRow) =>
+    instanceIdentity({
+      instance_id: assigned ?? "",
+      account,
+      region: sent?.region ?? row.region,
+      zone: sent ? sent.zone : row.zone,
+    });
+  let result: Awaited<ReturnType<typeof updateComputeVmIf>> | undefined;
+  for (let attempt = 1; !result; attempt += 1) {
+    try {
+      result = await withoutComputeWorkLease(() =>
+        updateComputeVmIf(
+          vm.id,
+          () => true,
+          (row) => {
+            markerBefore = row.metadata?.provider_create;
+            // Fenced on this attempt (its pending mark, by the time it was
+            // sent), the generation, and the VM's id still being the one
+            // from before the create: a late answer never replaces a newer
+            // attempt's mark or id.
+            const thisAttempt = sent
+              ? markerBefore?.requested_at === sent.requested_at
+              : !unresolvedProviderCreate(row); // (adopted: none was sent)
+            if (
+              thisAttempt &&
+              row.instance_generation === generation &&
+              (row.provider_instance_id === priorInstanceId ||
+                (!!assigned && row.provider_instance_id === assigned))
+            ) {
+              outcome = "recorded";
+              // (an instance recorded as conflicting that becomes the VM's,
+              // e.g. adopted by the provider's create, is no longer one)
+              const own = assigned
+                ? withoutConflictingInstance(row, attemptInstance(row))
+                : row;
+              return {
+                ...(assigned ? { provider_instance_id: assigned } : {}),
+                metadata: withProviderCreate(own, {
+                  ...(sent ?? {
+                    generation,
+                    provider: row.provider,
+                    name: providerComputeInstanceName(row),
+                    state: "pending",
+                    requested_at: acceptedAt,
+                    region: row.region,
+                    zone: row.zone ?? null,
+                    account,
+                    prior_instance_id: priorInstanceId,
+                  }),
+                  accepted_at: acceptedAt,
+                  // without an id, the create is accepted but unresolved
+                  ...(assigned
+                    ? {
+                        state: "confirmed",
+                        instance_id: assigned,
+                        resolved_at: acceptedAt,
+                        resolved_by: "create",
+                      }
+                    : {}),
+                }),
+              };
+            }
+            if (!assigned) {
+              outcome = "none";
+              return {};
+            }
+            // (a GCP id is its name: the same id in another zone, or in
+            // another project, is another instance)
+            const conflict = attemptInstance(row);
+            if (isVmOwnInstance(row, conflict)) {
+              outcome = "already";
+              const own = withoutConflictingInstance(row, conflict);
+              return own === row ? {} : { metadata: own.metadata };
+            }
+            const zone = conflict.zone;
+            // An instance whose name is unique only per zone, without a
+            // zone, cannot be told apart from the VM's own: not recorded
+            // (only alerted).
+            // (the alert is queued in the same write)
+            if (zone == null && instanceNamesUniquePerZone(row)) {
+              outcome = "unrecorded";
+              return {
+                metadata: withQueuedAlert(
+                  row,
+                  conflictingInstanceAlert(row, {
+                    ...conflict,
+                    recorded: false,
+                  }),
+                ),
+              };
+            }
+            outcome = "conflict";
+            // (recorded again, not twice; the same id in another zone is
+            // another instance, and stays recorded)
+            const without = withoutConflictingInstance(row, conflict);
+            return {
+              metadata: withQueuedAlert(
+                {
+                  metadata: {
+                    ...without.metadata,
+                    conflicting_instances: [
+                      ...conflictingInstances(without),
+                      {
+                        ...conflict,
+                        generation,
+                        requested_at: sent?.requested_at ?? acceptedAt,
+                        recorded_at: acceptedAt,
+                      },
+                    ],
+                  },
+                },
+                conflictingInstanceAlert(row, { ...conflict, recorded: true }),
+              ),
+            };
+          },
+        ),
+      );
+    } catch (err) {
+      const transient = isTransientDatabaseError(err);
+      if (!transient || attempt >= ACCEPTED_CREATE_WRITE_ATTEMPTS) {
+        requireCurrentComputeWorkLease();
+        if (!transient) throw err;
+        throw retryThroughReconcile(
+          `could not record the instance the provider created: ${err}`,
+          5_000,
+        );
+      }
+      logger.warn("managed compute instance id write failed; retrying", {
+        vm: vm.id.slice(0, 8),
+        generation,
+        attempt,
+        err: `${err}`.slice(0, 300),
+      });
+      await new Promise((resolve) =>
+        setTimeout(
+          resolve,
+          ACCEPTED_CREATE_WRITE_BACKOFF_MS * 2 ** (attempt - 1),
+        ),
+      );
+    }
+  }
+  const { vm: row } = result;
+  if (row && outcome === "recorded") {
+    const late =
+      !!sent &&
+      (markerBefore?.requested_at !== sent.requested_at ||
+        markerBefore.state !== "pending");
+    if (
+      late ||
+      row.desired_state !== "running" ||
+      currentComputeWorkLease()?.lost
+    ) {
+      // (outside the lease too: the follow-up is part of the same fact)
+      await withoutComputeWorkLease(() =>
+        enqueueComputeWork({
+          resource_id: vm.id,
+          action: row.desired_state === "deleted" ? "delete" : "reconcile",
+          idempotency_key: `accepted-create:${vm.id}:${generation}:${assigned ?? acceptedAt}`,
+        }),
+      );
+    }
+  }
+  requireCurrentComputeWorkLease();
+  if (!row) return undefined;
+  if (outcome !== "recorded" && outcome !== "already") {
+    throw new Error(
+      `the VM changed while the provider accepted its create of generation ${generation}; instance '${assigned ?? providerComputeInstanceName(vm)}' was not recorded as the VM's${outcome === "none" ? "" : " (it is a conflicting instance: left running, and alerted)"}`,
+    );
+  }
+  return row;
+}
+
+// An instance a create made that is not the VM's (another attempt's create
+// is): recorded in metadata.conflicting_instances, and alerted. It is never
+// stopped or deleted automatically: it has the VM's name, so it could yet
+// become the VM's own (adopted by a later create or lookup by name), and a
+// stop or delete racing that would lose the VM's instance. The provider
+// inventory keeps it, as any instance with a VM's name, reminds an admin
+// daily while a check still finds it (one that cannot be checked is kept, and
+// logged, without a reminder), and drops the record once the provider no
+// longer has it.
+export interface ConflictingInstance {
+  instance_id: string;
+  generation: number;
+  requested_at: string;
+  region: string;
+  zone?: string | null;
+  account?: string | null;
+  recorded_at: string;
+  reminded_at?: string;
+}
+
+function conflictingInstances(
+  vm: Pick<ComputeVmRow, "metadata">,
+): ConflictingInstance[] {
+  return vm.metadata?.conflicting_instances ?? [];
+}
+
+// An instance's identity at the provider: its id (a GCP id is its name, so
+// the id alone is not enough) in a provider account, region and zone. Built
+// and compared only by these two functions.
+export interface InstanceIdentity {
+  instance_id: string;
+  account: string | null;
+  region: string;
+  zone: string | null;
+}
+
+export function instanceIdentity(instance: {
+  instance_id: string;
+  account?: string | null;
+  region: string;
+  zone?: string | null;
+}): InstanceIdentity {
+  return {
+    instance_id: instance.instance_id,
+    account: instance.account ?? null,
+    region: instance.region,
+    zone: instance.zone ?? null,
+  };
+}
+
+export function sameInstance(
+  a: Parameters<typeof instanceIdentity>[0],
+  b: Parameters<typeof instanceIdentity>[0],
+): boolean {
+  const x = instanceIdentity(a);
+  const y = instanceIdentity(b);
+  return (
+    x.instance_id === y.instance_id &&
+    x.account === y.account &&
+    x.region === y.region &&
+    x.zone === y.zone
+  );
+}
+
+// Whether this is certainly the VM's own instance. A provider's own id is
+// enough. Where the id is only a name (GCP), another project or zone can have
+// the same one: the VM's latest create, whatever its state, must have been
+// sent to exactly this account, region and zone. Anything unknown is no
+// evidence: the instance is then kept aside and alerted, never dropped.
+function isVmOwnInstance(
+  vm: ComputeVmRow,
+  instance: InstanceIdentity,
+): boolean {
+  if (instance.instance_id !== vm.provider_instance_id) return false;
+  if (!instanceNamesUniquePerZone(vm)) return true;
+  const marker = vm.metadata?.provider_create as
+    | ProviderCreateMarker
+    | undefined;
+  return (
+    !!marker?.account &&
+    !!marker.zone &&
+    sameInstance({ ...marker, instance_id: vm.provider_instance_id }, instance)
+  );
+}
+
+// The VM without this instance among its conflicting ones (the same row if
+// it was not one).
+function withoutConflictingInstance(
+  row: ComputeVmRow,
+  instance: InstanceIdentity,
+): ComputeVmRow {
+  const conflicts = conflictingInstances(row);
+  const kept = conflicts.filter((c) => !sameInstance(c, instance));
+  if (kept.length === conflicts.length) return row;
+  return {
+    ...row,
+    metadata: { ...(row.metadata ?? {}), conflicting_instances: kept },
+  };
+}
+
+function instanceNamesUniquePerZone(vm: Pick<ComputeVmRow, "provider">) {
+  return (
+    getComputeProviderAdapter(vm.provider).instanceNamesUniquePer === "zone"
+  );
+}
+
+// (an alert's occurrence for an instance: its whole identity)
+function instanceOccurrence(instance: Parameters<typeof instanceIdentity>[0]) {
+  const { instance_id, account, region, zone } = instanceIdentity(instance);
+  return `instance ${instance_id} in ${account ?? "unknown account"}/${zone ?? region}`;
+}
+
+function conflictingInstanceAlertBody(
+  vm: ComputeVmRow,
+  conflict: {
+    instance_id: string;
+    region: string;
+    zone?: string | null;
+    account?: string | null;
+  },
+) {
+  const where = `${vm.provider}, account '${conflict.account ?? "unknown"}', region '${conflict.region}', zone '${conflict.zone ?? "unknown"}'`;
+  return `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}) has a second provider instance with its name '${providerComputeInstanceName(vm)}': instance '${conflict.instance_id}' (${where}). It was NOT stopped or deleted, and it is still running at the provider and costing money (it is not billed to anyone). Before deleting it by hand, check at the provider that: the instance id is '${conflict.instance_id}', in exactly that account, region and zone; and it is NOT the VM's current instance, '${vm.provider_instance_id}'${vm.zone ? ` in zone '${vm.zone}'` : ""} (read the VM again first: a later create can adopt the second instance as the VM's own, and then it must stay). This alert repeats daily while the worker can still see the instance; if it cannot check there (e.g. the credentials are now for another account), no reminder follows, so do not take silence as its deletion. See docs/managed-compute-operations.md.`;
+}
+
+// (queued in the same write that records the conflict)
+function conflictingInstanceAlert(
+  vm: ComputeVmRow,
+  conflict: {
+    instance_id: string;
+    region: string;
+    zone?: string | null;
+    account?: string | null;
+    recorded: boolean;
+  },
+): QueuedComputeAlert {
+  return computeAlert(
+    vm,
+    "conflicting-instance",
+    {
+      subject: `Managed compute VM has a second provider instance: ${vm.id}`,
+      body: `${conflictingInstanceAlertBody(vm, conflict)}${
+        conflict.recorded
+          ? ""
+          : " Its zone is unknown, so it could not be told apart from the VM's own instance and is NOT recorded: no daily reminder will follow."
+      }`,
+    },
+    instanceOccurrence(conflict),
+  );
+}
+
+export const CONFLICTING_INSTANCE_REMINDER_MS = 24 * 60 * 60_000;
+
+// From the provider inventory pass, for each VM's conflicting instances: an
+// instance the provider (asked strictly, where it was made) no longer has is
+// dropped from the record; one it still has is alerted again at most once a
+// day. A check that fails keeps the record as it is.
+async function remindConflictingInstances(vms: ComputeVmRow[]) {
+  for (const vm of vms) {
+    for (const conflict of conflictingInstances(vm)) {
+      let exists: boolean;
+      try {
+        exists = await providerComputeInstanceExists(vm, conflict);
+      } catch (err) {
+        logger.warn("could not check a conflicting managed compute instance", {
+          vm: vm.id.slice(0, 8),
+          instance: conflict.instance_id,
+          err: `${err}`.slice(0, 300),
+        });
+        continue;
+      }
+      // (after the awaited check, only this recorded occurrence changes)
+      const same = (c: ConflictingInstance) =>
+        sameInstance(c, conflict) && c.recorded_at === conflict.recorded_at;
+      if (!exists) {
+        await updateComputeVmIf(
+          vm.id,
+          (row) => conflictingInstances(row).some(same),
+          (row) => ({
+            metadata: {
+              ...(row.metadata ?? {}),
+              conflicting_instances: conflictingInstances(row).filter(
+                (c) => !same(c),
+              ),
+            },
+          }),
+        );
+        continue;
+      }
+      const last = Date.parse(conflict.reminded_at ?? conflict.recorded_at);
+      if (
+        Number.isFinite(last) &&
+        Date.now() - last < CONFLICTING_INSTANCE_REMINDER_MS
+      ) {
+        continue;
+      }
+      // queued, with the reminder's time, in one write (delivered by the
+      // maintenance pass)
+      const remindedAt = new Date().toISOString();
+      const reminder = computeAlert(
+        vm,
+        "conflicting-instance-reminder",
+        {
+          subject: `Managed compute VM still has a second provider instance: ${vm.id}`,
+          body: conflictingInstanceAlertBody(vm, conflict),
+        },
+        `${instanceOccurrence(conflict)}, reminded at ${remindedAt}`,
+      );
+      await updateComputeVmIf(
+        vm.id,
+        (row) => conflictingInstances(row).some(same),
+        (row) => ({
+          metadata: withQueuedAlert(
+            {
+              metadata: {
+                ...(row.metadata ?? {}),
+                conflicting_instances: conflictingInstances(row).map((c) =>
+                  same(c) ? { ...c, reminded_at: remindedAt } : c,
+                ),
+              },
+            },
+            reminder,
+          ),
+        }),
+      );
+    }
+  }
+}
+
+// Once per generation: a create whose instance could not be looked up.
+async function alertUnresolvedProviderCreate(
+  vm: ComputeVmRow,
+  marker: ProviderCreateMarker,
+  err: unknown,
+) {
+  await alertOncePerGeneration(
+    vm,
+    "unresolved-create",
+    {
+      subject: `Managed compute VM create has no confirmed provider instance: ${vm.id}`,
+      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} account '${marker.account ?? "unknown"}', ${marker.region}${marker.zone ? `/${marker.zone}` : ""}): a create of generation ${marker.generation} was sent to the provider at ${marker.requested_at}, and the id of the instance it made was never confirmed. Looking the instance up by its name '${marker.name}' failed: ${`${err}`.slice(0, 500)}. The VM is not marked stopped, no other create is sent, and the lookup is retried. An instance named '${marker.name}' may be running, unbilled; check the provider console. See docs/managed-compute-operations.md for clearing a create that stays unresolved.`,
+    },
+    `create sent at ${marker.requested_at}`,
+  );
+}
+
+// A create taken as absent after the settle time (queued in the same write
+// that marks it absent).
+function absentProviderCreateAlert(
+  vm: ComputeVmRow,
+  marker: ProviderCreateMarker,
+): QueuedComputeAlert {
+  return computeAlert(
+    vm,
+    "absent-create",
+    {
+      subject: `Managed compute VM create was never listed at the provider: ${vm.id}`,
+      body: `VM ${vm.id.slice(0, 8)} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${marker.region}${marker.zone ? `/${marker.zone}` : ""}, account '${marker.account ?? "unknown"}'): the outcome of a create of generation ${marker.generation}, sent at ${marker.requested_at}, was never confirmed, and no instance named '${marker.name}' was found there ${PROVIDER_CREATE_SETTLE_MS / 60_000} minutes later, so it is taken as never made. If an instance of that name exists, it is not managed (nor billed); check the provider console. See docs/managed-compute-operations.md.`,
+    },
+    `create sent at ${marker.requested_at}`,
+  );
+}
+
+// How long after a create was sent an instance it made is certainly found
+// by name. A provider's listing is eventually consistent: an accepted
+// create's instance can be missing from it for a moment (it is listed as
+// soon as the provider records it, CREATING, normally within seconds). Ten
+// minutes is a wide margin over that, and the same as the window after
+// which a silent worker's work is reclaimed. A give-up whose creates all
+// failed after being sent waits at most this long to be marked stopped, and
+// a VM meant to run waits as long before another create is sent.
+export const PROVIDER_CREATE_SETTLE_MS = 10 * 60_000;
+// how soon a pending create is looked up again
+const PROVIDER_CREATE_RECHECK_MS = 60_000;
+
+// Before the provider is asked about the VM's instance, told to stop or
+// delete it, or sent another create: a pending create of the current
+// generation is resolved by the instance's name, where it was sent.
+// - Found: its id is saved, and the caller goes on with it. (An instance
+//   with the previous generation's id is not this create's, unless ids are
+//   names, as on GCP.)
+// - Not found by a lookup that started PROVIDER_CREATE_SETTLE_MS or more
+//   after the create was sent: the create is marked absent (an alert, once
+//   per generation), and the caller goes on with the VM's id.
+// - Not found yet: still unresolved. The work is retried through reconcile,
+//   uncounted, with nothing written: the VM is not marked stopped, a give-up
+//   keeps its mark, and no other create is sent.
+// - The lookup fails (including one that cannot see the create's scope):
+//   the same, with an alert (once per generation).
+async function resolveProviderCreate(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  const marker = unresolvedProviderCreate(vm);
+  if (!marker) return vm;
+  const lookupStartedAt = Date.now();
+  const settled =
+    lookupStartedAt - Date.parse(marker.requested_at) >=
+    PROVIDER_CREATE_SETTLE_MS;
+  let instanceId: string | undefined;
+  try {
+    instanceId = await findProviderComputeInstanceIdByName(
+      vm,
+      {
+        region: marker.region ?? vm.region,
+        zone: marker.zone !== undefined ? marker.zone : vm.zone,
+        account: marker.account,
+      },
+      // (a second instance a late answer made has the same name)
+      // (where names are unique per zone, a create without a zone excludes
+      // nothing: no conflict can be told apart from its instance)
+      marker.zone == null && instanceNamesUniquePerZone(vm)
+        ? []
+        : conflictingInstances(vm)
+            .filter((c) =>
+              sameInstance(c, { ...marker, instance_id: c.instance_id }),
+            )
+            .map((c) => c.instance_id),
+    );
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("managed compute VM's created instance could not be found", {
+      vm: vm.id.slice(0, 8),
+      provider: vm.provider,
+      generation: vm.instance_generation,
+      err: `${err}`.slice(0, 300),
+    });
+    await alertUnresolvedProviderCreate(vm, marker, err);
+    throw retryThroughReconcile(
+      `the instance a create of generation ${vm.instance_generation} may have made could not be looked up by its name '${marker.name}': ${`${err}`.slice(0, 500)}`,
+      PROVIDER_CREATE_RECHECK_MS,
+    );
+  }
+  if (
+    instanceId &&
+    instanceId === marker.prior_instance_id &&
+    instanceId !== marker.name
+  ) {
+    // the previous generation's instance (not deleted yet), not this one's
+    if (settled) {
+      const err = `only the previous generation's instance '${instanceId}' is named '${marker.name}'`;
+      await alertUnresolvedProviderCreate(vm, marker, err);
+      throw retryThroughReconcile(err, PROVIDER_CREATE_RECHECK_MS);
+    }
+    instanceId = undefined;
+  }
+  if (!instanceId && !settled) {
+    throw retryThroughReconcile(
+      `the instance a create of generation ${vm.instance_generation} may have made is not found by its name '${marker.name}' yet; looked up again until ${PROVIDER_CREATE_SETTLE_MS / 60_000} minutes after the create`,
+      PROVIDER_CREATE_RECHECK_MS,
+    );
+  }
+  let resolved: ComputeVmRow | undefined;
+  let applied: boolean;
+  try {
+    ({ vm: resolved, applied } = await updateVmIf(
+      vm.id,
+      (row) =>
+        unresolvedProviderCreate(row)?.requested_at === marker.requested_at &&
+        row.provider_instance_id === vm.provider_instance_id,
+      (row) => ({
+        ...(instanceId ? { provider_instance_id: instanceId } : {}),
+        // (found: an instance recorded as conflicting meanwhile, e.g. by a
+        // late answer that raced this lookup, is now the VM's own)
+        metadata: withProviderCreate(
+          instanceId
+            ? withoutConflictingInstance(
+                row,
+                instanceIdentity({ ...marker, instance_id: instanceId }),
+              )
+            : {
+                ...row,
+                metadata: withQueuedAlert(
+                  row,
+                  absentProviderCreateAlert(row, marker),
+                ),
+              },
+          {
+            ...marker,
+            state: instanceId ? "confirmed" : "absent",
+            ...(instanceId ? { instance_id: instanceId } : {}),
+            resolved_at: new Date().toISOString(),
+            resolved_by: "name",
+          },
+        ),
+      }),
+    ));
+  } catch (err) {
+    if (err instanceof RetryableComputeWorkError) {
+      throw retryThroughReconcile(err.message, 2_000);
+    }
+    throw err;
+  }
+  if (!resolved) return vm;
+  if (!applied) {
+    if (unresolvedProviderCreate(resolved)) {
+      throw retryThroughReconcile(
+        `the VM's provider create of generation ${vm.instance_generation} changed while it was looked up`,
+        2_000,
+      );
+    }
+    return resolved;
+  }
+  logger.info("managed compute VM's pending create resolved by name", {
+    vm: vm.id.slice(0, 8),
+    provider: vm.provider,
+    generation: vm.instance_generation,
+    found: !!instanceId,
+  });
+  return resolved;
+}
+
 // Marks the stop after provision failures that is under way, until its
 // terminal writes: kept if the provider stop fails, so reconcile finishes it.
 function giveUpStillCurrent(generation: number) {
@@ -2861,6 +3844,9 @@ async function followNewerIntent(vm: ComputeVmRow | undefined) {
 // The mark is cleared last, after billing and the event: a failure before
 // that (e.g. the billing call) leaves the give-up marked, and reconcile,
 // which always includes a marked VM, finishes it. Every step repeats safely.
+// A create of this generation whose instance id was never confirmed is
+// first resolved by the instance's name; if it cannot be, nothing is
+// written and the give-up is retried (resolveProviderCreate).
 async function finishStopAfterProvisionFailures(
   vm: ComputeVmRow,
   error: string,
@@ -2868,6 +3854,7 @@ async function finishStopAfterProvisionFailures(
   oldState: ComputeVmRow["state"] = vm.state,
 ) {
   const stillCurrent = giveUpStillCurrent(vm.instance_generation);
+  vm = await resolveProviderCreate(vm);
   let instanceMayExist = true;
   try {
     const { status } = await inspectProviderComputeVm(vm);
@@ -2948,19 +3935,39 @@ async function provisionOnce(
   opts?: { providerConfirmedMissing?: boolean },
 ) {
   if (vm.desired_state === "deleted") return await remove(vm);
-  if (vm.desired_state === "stopped") {
-    await updateComputeVm(vm.id, { state: "stopped", error: null });
-    return;
-  }
+  // (a provision replayed after a stop: the usual stop reconciliation, which
+  // resolves a pending create and stops a live instance first)
+  if (vm.desired_state === "stopped") return await reconcile(vm);
   if (runningVmWorkAlreadySatisfied(vm, opts)) return;
+  // An earlier create of this generation whose outcome is unknown is
+  // resolved before another is sent: a second create could make a second
+  // instance (and its adopt-by-name relies on the listing that may have
+  // missed the first). While it is not found yet, nothing is sent.
+  if (unresolvedProviderCreate(vm)) {
+    const resolved = await resolveProviderCreate(vm);
+    if (resolved.metadata?.provider_create?.state !== "absent") {
+      // its instance is adopted (or, never, still unresolved): what to do
+      // is derived again
+      throw retryThroughReconcile(
+        "an earlier create's instance was found by its name; reconciling it",
+        0,
+      );
+    }
+    // absent: a create may be sent, if the VM (read again by the lookup's
+    // write) is still meant to run
+    return await provisionOnce(resolved, opts);
+  }
   await refreshCourseVmForProvider(vm);
   const beginningNewGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
   if (beginningNewGeneration)
     denyCourseVmMutation(vm, "Provider generation replacement");
-  let provisioning = (await updateVmPatchingMetadata(
+  // (only while the VM still wants this start: otherwise reconcile follows
+  // its intent)
+  const started = await updateVmIf(
     vm.id,
-    {
+    (row) => stillWantsCreate(row, vm),
+    (row) => ({
       state: "provisioning",
       instance_generation:
         vm.instance_generation + (beginningNewGeneration ? 1 : 0),
@@ -2968,12 +3975,24 @@ async function provisionOnce(
         ? null
         : vm.observed_bootstrap_revision,
       error: null,
-    },
-    (metadata) => ({
-      ...metadata,
-      provider_generation_provisioning: !!vm.ready_at,
+      metadata: {
+        ...(row.metadata ?? {}),
+        provider_generation_provisioning: !!vm.ready_at,
+      },
     }),
-  ))!;
+  );
+  if (!started.applied || !started.vm) {
+    throw retryThroughReconcile(
+      "the VM no longer wants this start (stopped, deleted or restarted)",
+      0,
+    );
+  }
+  let provisioning = started.vm;
+  // what the VM must still be at the send, whatever is read in between
+  const attempt = {
+    instance_generation: started.vm.instance_generation,
+    stop_generation: started.vm.stop_generation,
+  };
   // This timestamp is the user-visible beginning of provider provisioning,
   // not the later point when the provider creation call returns.
   await insertComputeInstance(provisioning);
@@ -3008,36 +4027,54 @@ async function provisionOnce(
   provisioning = await ensureVmPublicAddress(provisioning);
   await refreshCourseVmForProvider(provisioning);
   let runtime;
+  let accepted: ComputeVmRow | undefined;
+  // this attempt's pending mark, once its create is sent
+  let sent: ProviderCreateMarker | undefined;
   try {
-    runtime = await observeVmPhase(provisioning, "provider_create", async () =>
-      createProviderComputeVm(provisioning, volume),
-    );
+    ({ runtime, accepted } = await observeVmPhase(
+      provisioning,
+      "provider_create",
+      async () => {
+        const created = await createProviderComputeVm(provisioning, volume, {
+          // Recorded right before the provider sends the create (a failure
+          // before that sent nothing): if the provider accepts it and its
+          // answer, or the write of its id, is lost, the instance is found
+          // by name.
+          beforeSend: async ({ account }) => {
+            sent = await markProviderCreatePending(
+              provisioning,
+              account,
+              attempt,
+            );
+          },
+        });
+        // the provider's id goes on the VM before anything else after its
+        // answer (the phase's work heartbeat included)
+        return {
+          runtime: created,
+          accepted: await recordAcceptedCreate(provisioning, created, sent),
+        };
+      },
+    ));
   } catch (err) {
     if (shouldRecoverSpotCapacityFailure(provisioning, err)) {
+      await markProviderCreateRefused(provisioning, sent);
       return await recoverFromSpotCapacityFailure(provisioning, err);
     }
     if (isComputeCapacityError(err)) {
+      await markProviderCreateRefused(provisioning, sent);
       return await stopForNoCapacity(provisioning, err);
     }
     throw err;
   }
-  const latest = await getComputeVmById(provisioning.id);
-  if (!latest) return;
-  provisioning = latest;
-  // The provider accepted the create: its instance id goes on the VM before
-  // anything below can fail (the address check included; the address itself
-  // is not adopted here), so that reconcile and a stop reach this instance.
-  // A provisional id (the name, before the provider assigns one) is never
-  // inspected or stopped at the provider. Without a confirmed id, whether an
-  // instance exists is unknown: retry, and the next create finds it by name.
-  if (
-    runtime.instance_id &&
-    runtime.instance_id !== provisioning.provider_instance_id
-  ) {
-    provisioning = (await updateComputeVm(provisioning.id, {
-      provider_instance_id: runtime.instance_id,
-    }))!;
-  }
+  if (!accepted) return; // the VM row is gone
+  // The provider accepted the create, and its instance id is on the VM (the
+  // address is not adopted here, so an unexpected one is caught below), so
+  // that reconcile and a stop reach this instance. A provisional id (the
+  // name, before the provider assigns one) is never inspected or stopped at
+  // the provider. Without a confirmed id, whether an instance exists is
+  // unknown: retry, and the next create finds it by name.
+  provisioning = accepted;
   // Then (never before the id: a failure here must leave this instance
   // reachable by a stop) the record that this generation has boot storage.
   await recordBootStorage(provisioning);
@@ -3138,6 +4175,23 @@ async function start(vm: ComputeVmRow) {
     return await remove(vm);
   }
   if (vm.desired_state === "stopped") return await reconcile(vm);
+  // (the inspection below reaches the instance by its id, and a provision
+  // may send a create: a create whose id was never confirmed is resolved
+  // first; then what to do is derived from the VM as it is now, since its
+  // intent may have changed during the lookup)
+  if (unresolvedProviderCreate(vm)) {
+    await resolveProviderCreate(vm);
+    const current = await getComputeVmById(vm.id);
+    if (!current) return;
+    if (unresolvedProviderCreate(current)) {
+      // (never dispatched again on a create still unresolved)
+      throw retryThroughReconcile(
+        "the VM's pending create is still unresolved",
+        PROVIDER_CREATE_RECHECK_MS,
+      );
+    }
+    return await reconcile(current);
+  }
   if (incompleteStopAttempts(vm)) {
     // a new run; its next stop gets the full number of retries
     await updateComputeVmProviderObservation(vm.id, {
@@ -3421,6 +4475,15 @@ export function stopWorkKeepsError(
 }
 
 async function stop(vm: ComputeVmRow, keepError = false) {
+  // A pending create is resolved first (the lookup can be slow), then the
+  // intent is read again. A stop runs only while the VM is meant to be
+  // stopped: a delayed or replayed stop work never stops a VM started (or
+  // being deleted) since; reconcile derives what to do instead.
+  if (unresolvedProviderCreate(vm)) {
+    await resolveProviderCreate(vm);
+    vm = (await getComputeVmById(vm.id)) ?? vm;
+  }
+  if (vm.desired_state !== "stopped") return await reconcile(vm);
   const error = keepError ? (vm.error ?? null) : null;
   if (vm.stop_at && vm.stop_at.valueOf() <= Date.now()) {
     await withSessionAdvisoryLock({
@@ -3444,6 +4507,8 @@ async function stop(vm: ComputeVmRow, keepError = false) {
 }
 
 async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
+  // (an instance whose id was never confirmed is found by name first)
+  vm = await resolveProviderCreate(vm);
   await updateComputeVm(vm.id, { state: "stopping", error });
   await observeVmPhase(vm, "provider_stop", async () =>
     stopProviderComputeVm(vm),
@@ -3503,6 +4568,8 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
 }
 
 async function remove(vm: ComputeVmRow) {
+  // (an instance whose id was never confirmed is found by name first)
+  vm = await resolveProviderCreate(vm);
   await updateComputeVm(vm.id, {
     state: "deleting",
     desired_state: "deleted",
@@ -3560,6 +4627,7 @@ async function remove(vm: ComputeVmRow) {
   try {
     await deleteComputeVmSshIdentity(vm.id);
   } catch (err) {
+    rethrowLeaseLoss(err);
     logger.warn("could not delete a deleted VM's SSH identity", {
       vm: vm.id.slice(0, 8),
       err,
@@ -3876,6 +4944,25 @@ async function reconcile(vm: ComputeVmRow) {
   ) {
     return await remove(vm);
   }
+  // The inspection, and a stop or give-up below, reach the instance by its
+  // id: an id that a create never confirmed is resolved by the instance's
+  // name first. Until it is, a VM meant to run waits too (another create
+  // could make a second instance). The lookup can be slow: what to do is
+  // then derived again from the VM as it is now (its intent, expiry,
+  // generation and give-up).
+  if (unresolvedProviderCreate(vm)) {
+    await resolveProviderCreate(vm);
+    const current = await getComputeVmById(vm.id);
+    if (!current) return;
+    if (unresolvedProviderCreate(current)) {
+      // (never dispatched again on a create still unresolved)
+      throw retryThroughReconcile(
+        "the VM's pending create is still unresolved",
+        PROVIDER_CREATE_RECHECK_MS,
+      );
+    }
+    return await reconcile(current);
+  }
   const failures = vm.metadata?.provision_failures;
   const giveUpUnfinished =
     vm.desired_state === "stopped" && failures?.stop_requested === true;
@@ -3934,6 +5021,9 @@ async function reconcile(vm: ComputeVmRow) {
     ) {
       vm = await syncVmProjectAccess(vm, false);
     }
+    // Stopped billing is settled before the VM is marked stopped: if it
+    // fails, the VM is not marked, and the next pass settles it.
+    await settleStoppedBilling(vm);
     if (vm.state !== "stopped") {
       await updateComputeVm(vm.id, {
         state: "stopped",
@@ -3987,6 +5077,16 @@ async function reconcile(vm: ComputeVmRow) {
     });
     if (checked !== true) return; // stopped after provision failures
     if (!needsReady) {
+      // A ready VM meant to run whose billing is not running (never started:
+      // e.g. the work that marked it ready lost its lease before billing it;
+      // or still stopped from before the restart) is billed running from
+      // now on, as the normal path bills from when it acts: first, before
+      // DNS or project access can fail. (This is the desired-running path:
+      // a stop in progress has desired "stopped" and never gets here.)
+      if (runningBillingNotStarted(vm)) {
+        await reconcileVmBilling(vm, "running");
+        vm = (await getComputeVmById(vm.id)) ?? vm;
+      }
       if (vm.dns_state !== "ready") vm = await ensureVmDns(vm);
       const projectAccess = await listComputeVmProjectAccess({
         vm_id: vm.id,
@@ -4024,6 +5124,7 @@ async function reconcile(vm: ComputeVmRow) {
     try {
       cap = await nebiusComputeSpotPriceStopCap(vm);
     } catch (err) {
+      rethrowLeaseLoss(err);
       logger.warn("nebius spot price-stop check failed; using spot recovery", {
         vm_id: vm.id,
         err: `${err}`,
@@ -4300,6 +5401,9 @@ export function startComputeVmWorker(
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
   let giveUpSweepRunning = false;
+  // (first after 10 minutes: after a long outage nothing is settled yet)
+  let nextRetainedCourseAlert = Date.now() + 10 * 60_000;
+  let alertDeliveryRunning = false;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
   let terminalFundingRunning = false;
@@ -4370,17 +5474,19 @@ export function startComputeVmWorker(
             ? await getComputeVmById(row.resource_id)
             : undefined;
         if (vm) {
-          await updateComputeVm(vm.id, {
-            state: err.failureState,
-            error: err.failureState === "provisioning" ? null : error,
-          });
+          if (err.failureState) {
+            await updateComputeVm(vm.id, {
+              state: err.failureState,
+              error: err.failureState === "provisioning" ? null : error,
+            });
+          }
           await appendComputeEvent({
             vm,
             actor_kind: "worker",
             action: row.action,
             idempotency_key: row.idempotency_key,
             old_state: vm.state,
-            new_state: err.failureState,
+            new_state: err.failureState ?? vm.state,
             status: "retrying",
             details: {
               error,
@@ -4400,11 +5506,12 @@ export function startComputeVmWorker(
         });
         if (!finished) return;
         markCurrentComputeWorkLeaseCompleted();
+        const retryAction = err.retryAction ?? row.action;
         await enqueueComputeWork({
           resource_kind: row.resource_kind,
           resource_id: row.resource_id,
-          action: row.action,
-          idempotency_key: `retry:${row.resource_id}:${row.action}:${err.retryAt.toISOString()}`,
+          action: retryAction,
+          idempotency_key: `retry:${row.resource_id}:${retryAction}:${err.retryAt.toISOString()}`,
           payload: row.payload,
           not_before: err.retryAt,
         });
@@ -4607,6 +5714,16 @@ export function startComputeVmWorker(
           terminalVolumeFundingRunning = false;
         });
     }
+    if (!alertDeliveryRunning) {
+      alertDeliveryRunning = true;
+      void deliverQueuedComputeAlerts()
+        .catch((err) =>
+          logger.warn("queued admin alert delivery failed", { err }),
+        )
+        .finally(() => {
+          alertDeliveryRunning = false;
+        });
+    }
     if (!giveUpSweepRunning) {
       giveUpSweepRunning = true;
       void alertUnfinishedComputeGiveUps()
@@ -4616,6 +5733,17 @@ export function startComputeVmWorker(
         .finally(() => {
           giveUpSweepRunning = false;
         });
+    }
+    if (Date.now() >= nextRetainedCourseAlert) {
+      nextRetainedCourseAlert = Date.now() + 60 * 60_000;
+      // (one worker at a time, so that they don't all send the daily alert)
+      void withSessionAdvisoryLock({
+        lockKey: COMPUTE_RETAINED_COURSE_ALERT_LOCK_KEY,
+        fn: alertRetainedCourseStorage,
+      }).catch((err) => {
+        nextRetainedCourseAlert = Date.now() + 10 * 60_000;
+        logger.error("could not tell admins what the site pays for", { err });
+      });
     }
     if (!vmFundingRunning) {
       vmFundingRunning = true;

@@ -1011,6 +1011,38 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
   return rows.length;
 }
 
+/** VMs with a queued admin alert that is due, deleted and expired ones
+ * included, the earliest due first (an alert that keeps failing is tried
+ * again after a backoff, so it does not take every batch). Alerts in
+ * `inFlight` (`<vm id>:<alert key>`) do not count, before the limit applies;
+ * another alert of the same VM still does. The partial index
+ * compute_vms_queued_alerts keeps this proportional to the queue.
+ *
+ * next_attempt_at is compared as the ISO UTC text it is written as: anything
+ * else is due now, and never fails the query for the other VMs. */
+export async function listComputeVmsWithQueuedAlerts(
+  limit = 100,
+  inFlight: string[] = [],
+) {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT vm.* FROM compute_vms vm
+       CROSS JOIN LATERAL (
+         SELECT MIN(CASE WHEN alert->>'next_attempt_at' ~
+                      '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$'
+                    THEN alert->>'next_attempt_at' ELSE '' END
+                    COLLATE "C") AS due
+           FROM jsonb_array_elements(vm.metadata->'pending_alerts') AS alert
+          WHERE NOT (vm.id::text || ':' || (alert->>'key') = ANY($2::text[]))
+       ) queued
+      WHERE vm.metadata ? 'pending_alerts'
+        AND queued.due <= to_char(NOW() AT TIME ZONE 'UTC',
+                                  'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') COLLATE "C"
+      ORDER BY queued.due ASC, vm.id LIMIT $1`,
+    [limit, inFlight],
+  );
+  return rows;
+}
+
 /** VMs with a stop after provision failures still unfinished (marked):
  * meant to stay stopped, not deleted. */
 export async function listComputeVmsWithUnfinishedGiveUp() {
@@ -1038,6 +1070,8 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
+         -- and one with a running charge still to settle
+         OR COALESCE(billing_state, '') IN ('running', 'site-funded-running')
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

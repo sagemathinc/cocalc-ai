@@ -257,6 +257,53 @@ describe("Nebius client lifecycle", () => {
     expect(clientDisposeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("a strict listing keeps a row without an id (for the caller to refuse), where a plain one drops it", async () => {
+    instancesListMock.mockResolvedValue({
+      items: [{ metadata: { name: "cocalc-box" } }],
+    });
+    const provider = new NebiusProvider();
+    await expect(
+      provider.listInstances(creds, { namePrefix: "cocalc-box", strict: true }),
+    ).resolves.toEqual([
+      expect.objectContaining({ instance_id: "", name: "cocalc-box" }),
+    ]);
+    await expect(
+      provider.listInstances(creds, { namePrefix: "cocalc-box" }),
+    ).resolves.toEqual([]);
+    instancesListMock.mockReset();
+  });
+
+  it("a strict instance read takes only the typed NOT_FOUND status as missing", async () => {
+    const provider = new NebiusProvider();
+    const unrelated = Object.assign(new Error("upstream route not found"), {
+      code: 14,
+    });
+    instancesGetMock.mockRejectedValueOnce(unrelated);
+    await expect(
+      provider.getInstance(runtime, creds, { strict: true }),
+    ).rejects.toThrow("upstream route not found");
+    // (the plain read keeps its permissive reading of the text)
+    instancesGetMock.mockRejectedValueOnce(unrelated);
+    await expect(provider.getInstance(runtime, creds)).resolves.toBeUndefined();
+    instancesGetMock.mockRejectedValueOnce(
+      Object.assign(new Error("gone"), { code: 5 }),
+    );
+    await expect(
+      provider.getInstance(runtime, creds, { strict: true }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("a strict listing without a parent fails instead of listing nothing", async () => {
+    await expect(
+      new NebiusProvider().listInstances(
+        { ...creds, parentId: "" },
+        { namePrefix: "cocalc-box", strict: true },
+      ),
+    ).rejects.toThrow("parentId is required");
+    expect(instancesListMock).not.toHaveBeenCalled();
+    expect(clientDisposeMock).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])(
     "waits for operation completion before disposal (failure=%s)",
     async (fail) => {
@@ -409,6 +456,85 @@ describe("NebiusProvider", () => {
     expect(instancesDeleteMock).not.toHaveBeenCalled();
   });
 
+  it("lists instances from every page of the parent listing", async () => {
+    instancesListMock
+      .mockResolvedValueOnce({
+        items: [{ metadata: { id: "instance-1", name: "cocalc-a" } }],
+        nextPageToken: "next",
+      })
+      .mockResolvedValueOnce({
+        items: [
+          { metadata: { id: "instance-2", name: "cocalc-b" } },
+          { metadata: { id: "instance-3", name: "other" } },
+        ],
+      });
+    const instances = await new NebiusProvider().listInstances(
+      {
+        parentId: "project-1",
+        serviceAccountId: "svc-1",
+        publicKeyId: "pub-1",
+        privateKeyPem: "key",
+        sshPublicKey: "ssh-ed25519 AAAA",
+        subnetId: "subnet-1",
+      },
+      { namePrefix: "cocalc-" },
+    );
+    expect(instances.map(({ instance_id }) => instance_id)).toEqual([
+      "instance-1",
+      "instance-2",
+    ]);
+    expect(instancesListMock).toHaveBeenCalledTimes(2);
+    expect(instancesListMock.mock.calls[1][0].pageToken).toBe("next");
+  });
+
+  it("runs beforeSend right before the instance create request, after the listing and the disks", async () => {
+    const atSend: Record<string, number> = {};
+    await new NebiusProvider().createHost(
+      buildSpec(),
+      {
+        parentId: "project-1",
+        serviceAccountId: "svc-1",
+        publicKeyId: "pub-1",
+        privateKeyPem: "key",
+        sshPublicKey: "ssh-ed25519 AAAA",
+        subnetId: "subnet-1",
+      },
+      {
+        beforeSend: async () => {
+          atSend.lists = instancesListMock.mock.calls.length;
+          atSend.disks = disksCreateMock.mock.calls.length;
+          atSend.creates = instancesCreateMock.mock.calls.length;
+        },
+      },
+    );
+    expect(atSend.lists).toBeGreaterThan(0);
+    expect(atSend.disks).toBeGreaterThan(0);
+    expect(atSend.creates).toBe(0);
+    expect(instancesCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a beforeSend that throws sends nothing", async () => {
+    await expect(
+      new NebiusProvider().createHost(
+        buildSpec(),
+        {
+          parentId: "project-1",
+          serviceAccountId: "svc-1",
+          publicKeyId: "pub-1",
+          privateKeyPem: "key",
+          sshPublicKey: "ssh-ed25519 AAAA",
+          subnetId: "subnet-1",
+        },
+        {
+          beforeSend: async () => {
+            throw new Error("an earlier create is pending");
+          },
+        },
+      ),
+    ).rejects.toThrow("an earlier create is pending");
+    expect(instancesCreateMock).not.toHaveBeenCalled();
+  });
+
   it("creates preemptible instances for spot hosts", async () => {
     mockSpotPolicy({ scheduling: "allowed" });
     const provider = new NebiusProvider();
@@ -479,6 +605,7 @@ describe("NebiusProvider", () => {
   });
 
   it("adopts a matching instance from the paginated parent listing", async () => {
+    const beforeSend = jest.fn(async () => {});
     instancesListMock
       .mockResolvedValueOnce({ items: [], nextPageToken: "next" })
       .mockResolvedValueOnce({
@@ -544,10 +671,13 @@ describe("NebiusProvider", () => {
         sshPublicKey: "ssh-ed25519 AAAA",
         subnetId: "subnet-1",
       },
+      { beforeSend },
     );
 
     expect(instancesListMock).toHaveBeenCalledTimes(2);
     expect(instancesCreateMock).not.toHaveBeenCalled();
+    // adopted: no create was sent
+    expect(beforeSend).not.toHaveBeenCalled();
     expect(runtime).toMatchObject({
       instance_id: "instance-existing",
       public_ip: "192.0.2.10",
