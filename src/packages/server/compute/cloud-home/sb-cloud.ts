@@ -53,6 +53,7 @@ import {
   VM_SECRETS_FAILED_EXIT,
 } from "./vm-secrets";
 import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
+import { requireCloudVolumeInit, type CloudVolumeInit } from "./volume-start";
 
 /** The folder a volume is restored into and pushed from. */
 export const CLOUD_HOME_FOLDER = "/home/user";
@@ -160,13 +161,22 @@ function restoreMark(role: CloudVolumeRole): string {
 /** The shell command (run as the VM user) for one sb-cloud operation. A push
  * has a builder of its own: sbCloudPushCommand. */
 export function sbCloudCommand(
-  opts: SbCloudVolume & {
-    /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
-    op: "init" | "pull" | "status" | "head";
-  },
+  opts: SbCloudVolume &
+    (
+      | {
+          /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
+          op: "pull" | "status" | "head";
+        }
+      | {
+          op: "init";
+          /** the decision to create it (decideCloudVolumeStart) */
+          init: CloudVolumeInit;
+        }
+    ),
 ): string {
   switch (opts.op) {
     case "init":
+      requireCloudVolumeInit(opts.init, opts.name);
       return sbCloud(opts, ["init", "--json"]);
     case "pull":
       // An earlier restore's mark goes first: if this pull is interrupted,
@@ -474,7 +484,8 @@ export function sbCloudRetryMayHelp(
  * "unknown", never taken as an empty volume. The command may not open the
  * repository, so no answer of it means that the password is right. "none" means
  * only that R2 has no HEAD, whether there is a repository or not: never create
- * one because of it, unless the hub's own record says that nothing was saved. */
+ * one because of it, unless the hub's own record says that nothing was saved
+ * (decideCloudVolumeStart). */
 export function parseSbCloudHead(
   result: SbCloudStdout & { exit_code: number },
 ):

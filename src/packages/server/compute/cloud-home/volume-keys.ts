@@ -68,10 +68,29 @@ export async function decryptCloudVolumePassword(
   return value;
 }
 
+/** What of a volume's row opens it (the password stays in the database). */
+export interface CloudVolumeKeys extends PasswordRow {
+  key_file: string | null;
+}
+
+/** The volume's password, read and decrypted for one run. */
+export async function getCloudVolumePassword(v: PasswordRow): Promise<string> {
+  const { rows } = await getPool().query(
+    "SELECT password_encrypted FROM compute_cloud_volumes WHERE id=$1",
+    [v.id],
+  );
+  return await decryptCloudVolumePassword(v, rows[0]?.password_encrypted);
+}
+
 /** After every sb-cloud command on a volume, whatever its outcome: store the
  * key file it reports if that isn't the one known. Returns the key file for
  * the next command. Never throws: not storing it only makes a later open
- * slower. */
+ * slower.
+ * Stored only once the hub has recorded a HEAD: from then on it is one more
+ * sign that the volume was saved (volume-start.ts), which one learned while
+ * the repository is being created must not be. Until then there is hardly more
+ * than one key file to try.
+ * Not fenced by the work lease: only a hint, right or wrong for any server. */
 export async function learnCloudVolumeKeyFile(
   volume: { id: string; key_file: string | null },
   result: { stdout: string },
@@ -81,7 +100,8 @@ export async function learnCloudVolumeKeyFile(
   try {
     await getPool().query(
       `UPDATE compute_cloud_volumes SET key_file=$2, updated_at=NOW()
-        WHERE id=$1 AND key_file IS DISTINCT FROM $2`,
+        WHERE id=$1 AND key_file IS DISTINCT FROM $2
+          AND head_generation IS NOT NULL`,
       [volume.id, reported],
     );
   } catch (err) {

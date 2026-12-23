@@ -23,6 +23,7 @@ import {
   type SbCloudOutcome,
 } from "./sb-cloud";
 import { VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
+import { decideCloudVolumeStart, type CloudVolumeInit } from "./volume-start";
 
 const VM = "227ea2aa-d229-41cb-8830-8f4f35379c5a";
 const KEY_FILE = "0123456789abcdef".repeat(4);
@@ -34,11 +35,31 @@ const vol = {
 };
 const instance = `${VM}:g3`;
 
+/** the decision that a volume's repository is to be created */
+function initOf(id: string): CloudVolumeInit {
+  const start = decideCloudVolumeStart(
+    {
+      id,
+      state: "new",
+      head_generation: null,
+      head_snapshot: null,
+      key_file: null,
+      push_started_at: null,
+      last_push_at: null,
+      emptied_at: null,
+    },
+    { kind: "none" },
+  );
+  if (start.kind !== "init") throw new Error("not init");
+  return start;
+}
+
 /** every command sb-cloud runs with on a VM */
 function allCommands(keyFile: string | null): string[] {
   const v = { ...vol, keyFile, role: "home" as const };
   return [
-    ...(["init", "pull", "status", "head"] as const).map((op) =>
+    sbCloudCommand({ op: "init", init: initOf(vol.name), ...v }),
+    ...(["pull", "status", "head"] as const).map((op) =>
       sbCloudCommand({ op, ...v }),
     ),
     sbCloudPushCommand({ ...v, instance }),
@@ -74,8 +95,23 @@ describe("sb-cloud commands on a VM", () => {
       expect(cmd).toContain(`SBCLOUD_HOST=vm-${VM} `);
     }
     expect(() =>
-      sbCloudCommand({ op: "init", role: "home", ...vol, vmId: "a/b" }),
+      sbCloudCommand({ op: "pull", role: "home", ...vol, vmId: "a/b" }),
     ).toThrow("invalid VM id");
+  });
+
+  it("create a repository only as decided for this very volume", () => {
+    const init = (init: CloudVolumeInit) => () =>
+      sbCloudCommand({ op: "init", init, role: "home", ...vol });
+    expect(init(initOf(vol.name))()).toMatch(/ init --json$/);
+    for (const other of [
+      initOf("vol-2"),
+      // not from decideCloudVolumeStart
+      { kind: "init" as const, volume_id: vol.name },
+      { ...initOf(vol.name) },
+      undefined as any,
+    ]) {
+      expect(init(other)).toThrow("was not decided");
+    }
   });
 
   it("name the key file to open with on every run, once it is known", () => {
@@ -104,7 +140,9 @@ describe("sb-cloud commands on a VM", () => {
   it("refuses any role but home, and odd names", () => {
     for (const role of ["ckpt", "base", "", "../x"] as any[]) {
       for (const command of [
-        ...(["init", "pull", "status", "head"] as const).map(
+        () =>
+          sbCloudCommand({ op: "init", init: initOf(vol.name), role, ...vol }),
+        ...(["pull", "status", "head"] as const).map(
           (op) => () => sbCloudCommand({ op, role, ...vol }),
         ),
         () => sbCloudPushCommand({ role, instance, ...vol }),
@@ -438,14 +476,22 @@ describe("failures a retry must not hide", () => {
   });
 
   it("an sb-cloud that doesn't know our options has saved nothing, and isn't asked again", () => {
-    const outcome = run(
-      2,
-      {},
-      "error: unexpected argument '--fail-on-skip' found",
-    );
+    // what the pinned build (2a7cff2) really prints: no JSON, also with --json
+    const outcome = classifySbCloudResult({
+      exit_code: 2,
+      stdout: "",
+      stderr: `error: unexpected argument '--fail-on-skip' found
+
+  tip: to pass '--fail-on-skip' as a value, use '-- --fail-on-skip'
+
+Usage: sb-cloud push --json <DIR>
+
+For more information, try '--help'.
+`,
+    });
     expect(outcome).toEqual({
       kind: "bad-arguments",
-      message: "error: unexpected argument '--fail-on-skip' found",
+      message: expect.stringContaining("argument '--fail-on-skip' found"),
     });
     expect(pushConfirmed(outcome, 8)).toBe(false);
     expect(sbCloudRetryMayHelp(outcome, 1)).toBe(false);

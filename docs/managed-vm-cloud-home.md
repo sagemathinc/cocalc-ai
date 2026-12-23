@@ -111,6 +111,31 @@ server, a person must look.
 
 If someone else did save meanwhile, the push exits 3 and changes nothing.
 
+## The hub's record and its own runs
+
+The hub reads each volume's HEAD in R2 itself (`hub-head.ts`) and doesn't rely on
+what a VM reports. The volume's row in the database of the VM's owning bay
+(`volumes.ts`) changes only on that basis.
+
+- Every push is recorded before it starts (`startCloudVolumeSave`). That is what
+  "no push was ever started" in the rule for the first save means.
+- What a server starts from is decided in `volume-start.ts` and nowhere else: a
+  new repository, an empty folder or the last save. If the record and R2
+  disagree, nothing is created or restored, and a person must look.
+- A save is recorded only by `confirmCloudVolumeSave`, after the hub has read the
+  same HEAD as the VM reported. Only the server that restored the volume may
+  save it. Call it only for a push whose outcome is `ok`.
+- A HEAD that couldn't be read is `unknown`: not an empty volume, and not a
+  failed save. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
+  of the attempts: 3 in all while the volume is still opening, 5 when the hub
+  was busy or for a general failure. Then alert. A password that doesn't open the
+  volume and a broken HEAD (exit 5, `head-problem`) alert at once.
+
+sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
+in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the
+binary. Without it the hub refuses. `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` is for
+development only. The hub also needs `setpriv`, `prlimit` and a private tmpfs.
+
 ## What the check before a push covers
 
 Right before a push the VM checks that `/home/user` is still the folder this
