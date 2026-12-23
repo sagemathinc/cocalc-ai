@@ -324,6 +324,22 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
   const serviceEnd = new Date(
     Math.min(end.valueOf(), new Date(protectedAt).valueOf()),
   );
+  // Growth slices can end at different times: the site pays once all have.
+  // Recorded before the settlements: the site pays also while one fails.
+  if (volume.ready_at && volumeFunding(volume).service_ended_at)
+    await recordRetainedCourseStorage({
+      kind: "volume",
+      resource: volume,
+      held_until: new Date(
+        Math.max(
+          ...volumeFundingBindings(volume).map((b) =>
+            Date.parse(b.storage_delete_at),
+          ),
+        ),
+      ),
+      until: end,
+      rate: volume.metadata.billing.rate,
+    });
   let spent = toDecimal(0);
   let committed = toDecimal(0);
   let commitmentKnown = !(volumeFunding(volume).growth ?? []).some(
@@ -400,21 +416,6 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
       JSON.stringify(commitmentKnown ? moneyToDbString(committed) : null),
     ],
   );
-  // Growth slices can end at different times: the site pays once all have.
-  if (volume.ready_at && volumeFunding(volume).service_ended_at)
-    await recordRetainedCourseStorage({
-      kind: "volume",
-      resource: volume,
-      held_until: new Date(
-        Math.max(
-          ...volumeFundingBindings(volume).map((b) =>
-            Date.parse(b.storage_delete_at),
-          ),
-        ),
-      ),
-      until: end,
-      rate: volume.metadata.billing.rate,
-    });
 }
 
 export async function endCourseVolumeService(

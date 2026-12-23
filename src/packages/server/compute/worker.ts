@@ -4301,7 +4301,8 @@ export function startComputeVmWorker(
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
   let giveUpSweepRunning = false;
-  let lastRetainedCourseAlert = 0;
+  // (first after 10 minutes: after a long outage nothing is settled yet)
+  let lastRetainedCourseAlert = Date.now() - 50 * 60_000;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
   let terminalFundingRunning = false;

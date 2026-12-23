@@ -25,8 +25,12 @@ import {
   fundingConflict,
   fundingEvent,
   lockVmFundingReservation,
+  type VmFundingReservation,
 } from "./vm-reservations";
 import { lockPersonalVmReservation } from "./vm-personal-reservations";
+import { getLogger } from "@cocalc/backend/logger";
+
+const logger = getLogger("compute:funding:vm-settlement");
 
 /** Exact cumulative metering, rounded only against the cumulative posted total.
  * The remainder survives polling ticks and duplicate observations.
@@ -42,6 +46,47 @@ export function cumulativeVmCharge(
     exact: moneyToDbString(bounded),
     charged: moneyToDbString(moneyRoundToCents(bounded)),
   };
+}
+
+/** What a final settlement takes from the reserves of its pool and grant: all
+ * the reservation has left. A reserve is smaller than what its reservations
+ * have left only if its accounting is wrong. The settlement must still succeed,
+ * or the hold never closes, so it then takes only what the other reservations
+ * don't need, never more than there is. `short` is the rest; the audit reports
+ * it.
+ */
+async function finalReductions(
+  client: PoolClient,
+  row: VmFundingReservation,
+  reserved: { pool_usd: string; grant_usd: string },
+  reduction: string,
+) {
+  const {
+    rows: [others],
+  } = await client.query<{ pool_usd: string; grant_usd: string }>(
+    `SELECT COALESCE(SUM(remaining),0)::text AS pool_usd,COALESCE(SUM(remaining) FILTER (WHERE grant_id=$2),0)::text AS grant_usd
+    FROM (SELECT grant_id,authorized_usd-spent_usd-released_usd AS remaining
+      FROM compute_funding_reservations WHERE pool_id=$1 AND id<>$3) r`,
+    [row.pool_id, row.grant_id, row.id],
+  );
+  const take = (budget: "pool_usd" | "grant_usd") => {
+    const free = toDecimal(reserved[budget]).minus(others[budget]);
+    if (free.gte(reduction)) return reduction;
+    return moneyToDbString(free.gt(0) ? free : 0);
+  };
+  const pool_usd = take("pool_usd");
+  const grant_usd = take("grant_usd");
+  if (pool_usd === reduction && grant_usd === reduction)
+    return { pool_usd, grant_usd };
+  const short = {
+    pool_usd: moneyToDbString(toDecimal(reduction).minus(pool_usd)),
+    grant_usd: moneyToDbString(toDecimal(reduction).minus(grant_usd)),
+  };
+  logger.warn("a final settlement found less reserved than its hold", {
+    reservation: row.id,
+    short,
+  });
+  return { pool_usd, grant_usd, short };
 }
 
 const RELEASE_REFUSED =
@@ -473,14 +518,23 @@ export async function settleComputeVmFundingLocal(
           .minus(row.released_usd)
       : toDecimal(0);
     const reduction = moneyToDbString(allocationDelta.plus(release));
+    let releaseShort: { pool_usd: string; grant_usd: string } | undefined;
     if (pool && grant) {
+      let taken = { pool_usd: reduction, grant_usd: reduction };
+      if (finalized)
+        ({ short: releaseShort, ...taken } = await finalReductions(
+          client,
+          row,
+          { pool_usd: pool.reserved_usd, grant_usd: grant.reserved_usd },
+          reduction,
+        ));
       await client.query(
         "UPDATE compute_funding_pools SET spent_usd=spent_usd+$2,reserved_usd=reserved_usd-$3,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
-        [pool.id, moneyToDbString(allocationDelta), reduction],
+        [pool.id, moneyToDbString(allocationDelta), taken.pool_usd],
       );
       await client.query(
         "UPDATE compute_funding_grants SET spent_usd=spent_usd+$2,reserved_usd=reserved_usd-$3,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
-        [grant.id, moneyToDbString(allocationDelta), reduction],
+        [grant.id, moneyToDbString(allocationDelta), taken.grant_usd],
       );
     } else {
       await client.query(
@@ -507,6 +561,7 @@ export async function settleComputeVmFundingLocal(
       payer_egress_overage_usd: moneyToDbString(payerEgressOverage),
       transferred_at: transferredAt,
       successor_reservation_id: successorId,
+      release_short: releaseShort,
     };
     await client.query(
       `UPDATE compute_funding_reservations SET spent_usd=$2,released_usd=released_usd+$3,

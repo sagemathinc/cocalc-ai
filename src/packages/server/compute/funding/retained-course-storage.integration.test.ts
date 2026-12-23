@@ -140,8 +140,11 @@ const stoppedRate = {
 };
 
 /** A course VM that has just started. */
-async function vmFixture(provider: "gcp" | "nebius" = "nebius") {
-  const c = await course();
+async function vmFixture(
+  provider: "gcp" | "nebius" = "nebius",
+  c?: Awaited<ReturnType<typeof course>>,
+) {
+  c ??= await course();
   const id = randomUUID();
   await getPool().query(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,instance_generation,stop_generation,
@@ -450,6 +453,200 @@ it("lets the pool close once the hold of a kept VM is released", async () => {
   await elapse([f.payer, f.student], HOUR);
   await f.sweep();
   expect((await siteUsage(f)).length).toBe(before + 1);
+});
+
+const settle = async (f: { kind: string; read: () => Promise<any> }) => {
+  if (f.kind === "vm") await meterCourseVm(await f.read());
+  else await meterCourseVolume(await f.read());
+};
+
+/** What the reservation still holds, by its own account. */
+const left = async (id: string) =>
+  Number(
+    (
+      await query(
+        "SELECT authorized_usd-spent_usd-released_usd AS n FROM compute_funding_reservations WHERE resource_id=$1",
+        [id],
+      )
+    )[0].n,
+  );
+
+const alertBody = async (): Promise<string> => {
+  (adminAlert as jest.Mock).mockClear();
+  await alertRetainedCourseStorage();
+  return (adminAlert as jest.Mock).mock.calls[0]?.[0].body ?? "";
+};
+
+const alertLine = async (id: string) =>
+  (await alertBody()).split("\n").find((line) => line.includes(id));
+
+/** Its hold ends in an hour; everything up to now is settled. */
+async function nearEndOfHold(kind: string) {
+  const f = kind === "vm" ? await vmFixture() : await volumeFixture();
+  await elapse([f.payer, f.student], 30);
+  if ("stopped" in f) {
+    await f.sweep();
+    await f.stopped();
+  }
+  await f.sweep();
+  await elapse([f.payer, f.student], 71 * HOUR);
+  await f.sweep();
+  return f;
+}
+
+it.each(["vm", "volume"])(
+  "closes the hold of a kept %s when its pool and grant are short, and charges all its usage",
+  async (kind) => {
+    const f = await nearEndOfHold(kind);
+    const before = await charged(f);
+    // less than what is still to be charged
+    await getPool().query(
+      "UPDATE compute_funding_pools SET reserved_usd=0.02 WHERE id=$1",
+      [f.source.pool_id],
+    );
+    await getPool().query(
+      "UPDATE compute_funding_grants SET reserved_usd=0.03 WHERE id=$1",
+      [f.source.grant_id],
+    );
+    const held = await left(f.id);
+    expect(held).toBeGreaterThan(0.1);
+    await elapse([f.payer, f.student], 3 * HOUR);
+    await settle(f);
+    expect(await reserved(f)).toEqual([0, 0]);
+    expect(await left(f.id)).toBe(0);
+    const spent = await charged(f);
+    expect(spent.student).toBe(0);
+    const last = spent.payer - before.payer;
+    expect(last).toBeGreaterThan(0.05);
+    // the last charge is the storage up to the end of the hold
+    const [{ meter, spent_usd, state }] = await query(
+      "SELECT state,spent_usd,pricing_snapshot->'meter' AS meter FROM compute_funding_reservations WHERE resource_id=$1",
+      [f.id],
+    );
+    expect(state).toBe("settled");
+    expect(spent.payer).toBeGreaterThan(71.9 * STORAGE);
+    expect(Number(spent_usd)).toBeCloseTo(spent.payer, 9);
+    expect(Number(meter.release_short.pool_usd)).toBeCloseTo(held - 0.02, 9);
+    expect(Number(meter.release_short.grant_usd)).toBeCloseTo(held - 0.03, 9);
+    const [totals] = await query(
+      `SELECT p.spent_usd AS pool,g.spent_usd AS grant FROM compute_funding_pools p
+       JOIN compute_funding_grants g ON g.pool_id=p.id WHERE p.id=$1`,
+      [f.source.pool_id],
+    );
+    expect(Number(totals.pool)).toBeCloseTo(spent.payer, 9);
+    expect(Number(totals.grant)).toBeCloseTo(spent.payer, 9);
+    expect(await audit(f)).toEqual([
+      expect.objectContaining({
+        code: "settlement_release_short",
+        resource_id: f.id,
+      }),
+    ]);
+    // once, and it stays reported
+    await elapse([f.payer, f.student], HOUR);
+    await settle(f);
+    expect(await charged(f)).toEqual(spent);
+    expect((await audit(f)).length).toBe(1);
+    const line = await alertLine(f.id);
+    expect(line).toBeDefined();
+    expect(line).not.toContain("SETTLEMENT FAILING");
+  },
+);
+
+it.each([0.5, 1.5])(
+  "leaves a pool that is short by %s of a hold what its other reservations have",
+  async (part) => {
+    const f = await nearEndOfHold("vm");
+    const other = await vmFixture("nebius", f);
+    const held = await left(f.id);
+    const rest = await left(other.id);
+    const [before] = await reserved(f);
+    expect(before).toBeCloseTo(held + rest, 9);
+    const short = part * held;
+    for (const table of ["compute_funding_pools", "compute_funding_grants"])
+      await getPool().query(
+        `UPDATE ${table} SET reserved_usd=reserved_usd-$2 WHERE id=ANY($1::uuid[])`,
+        [[f.source.pool_id, f.source.grant_id], short.toFixed(10)],
+      );
+    await elapse([f.payer, f.student], 3 * HOUR);
+    await settle(f);
+    expect(await left(f.id)).toBe(0);
+    // all the other one has left, or all there was if that is less
+    const after = Math.min(rest, before - short);
+    for (const usd of await reserved(f)) expect(usd).toBeCloseTo(after, 9);
+    // the other one settles too, now and at its end
+    await other.sweep();
+    await other.stopped();
+    await other.sweep();
+    await elapse([f.payer, f.student], 80 * HOUR);
+    await settle(other);
+    expect(await reserved(f)).toEqual([0, 0]);
+    expect((await audit(f)).map((x) => [x.code, x.resource_id])).toEqual(
+      (part < 1 ? [f.id] : [f.id, other.id].sort()).map((id) => [
+        "settlement_release_short",
+        id,
+      ]),
+    );
+  },
+);
+
+it.each(["vm", "volume"])(
+  "reports a kept %s whose settlement keeps failing, and records what the site pays",
+  async (kind) => {
+    const f = await nearEndOfHold(kind);
+    const spent = await charged(f);
+    const {
+      rows: [backing],
+    } = await getPool().query(
+      "SELECT id,remaining_usd FROM account_funding_holds WHERE payer_account_id=$1",
+      [f.payer],
+    );
+    // Usage is never dropped, so without backing nothing can be settled.
+    const setBacking = (usd: string) =>
+      getPool().query(
+        "UPDATE account_funding_holds SET remaining_usd=$2 WHERE id=$1",
+        [backing.id, usd],
+      );
+    await setBacking("0");
+    await elapse([f.payer, f.student], 75);
+    await expect(settle(f)).rejects.toThrow("Backing is missing");
+    expect((await reserved(f))[0]).toBeGreaterThan(0);
+    expect(await charged(f)).toEqual(spent);
+    const [first] = await siteUsage(f);
+    expect(first.cost).toBeCloseTo(first.hours * PROVIDER, 6);
+    let line = await alertLine(f.id);
+    expect(line).toContain(`$${(PROVIDER * 730).toFixed(2)}/month`);
+    expect(line).toContain("SETTLEMENT FAILING");
+    // (other suites can leave VMs in this database, so not the number)
+    expect(await alertBody()).toMatch(/^Settlement keeps failing for \d+ of/m);
+
+    // the site's part goes on, and nothing is charged for it later
+    await elapse([f.payer, f.student], 24 * HOUR);
+    await expect(settle(f)).rejects.toThrow("Backing is missing");
+    expect((await siteUsage(f)).length).toBe(2);
+    await setBacking(backing.remaining_usd);
+    await settle(f);
+    expect(await reserved(f)).toEqual([0, 0]);
+    expect((await charged(f)).payer).toBeLessThan(72.6 * STORAGE + 0.5 * RUN);
+    expect((await siteUsage(f)).length).toBe(2);
+    expect(await audit(f)).toEqual([]);
+    line = await alertLine(f.id);
+    expect(line).toBeDefined();
+    expect(line).not.toContain("SETTLEMENT FAILING");
+  },
+);
+
+it("reports a kept VM that is not settled at all, but not at the first failure", async () => {
+  const f = await nearEndOfHold("vm");
+  expect(await alertLine(f.id)).toBeUndefined();
+  await elapse([f.payer, f.student], 75);
+  // the hold has ended, and nothing was recorded
+  expect(await siteUsage(f)).toEqual([]);
+  expect(await alertLine(f.id)).toContain("SETTLEMENT FAILING");
+  await getPool().query(
+    "UPDATE compute_vms SET billing_updated_at=clock_timestamp()-interval '50 minutes' WHERE id=$1",
+    [f.id],
+  );
+  expect(await alertLine(f.id)).toBeUndefined();
 });
 
 it("holds a GCP VM's credit until the egress of its run is measured", async () => {

@@ -19,6 +19,7 @@ import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 const RECORD_INTERVAL_MS = 5 * 60_000;
 const ALERT_INTERVAL_MINUTES = 24 * 60;
 const ALERT_MAX_LISTED = 50;
+const SETTLEMENT_FAILING_MINUTES = 60;
 const HOURS_PER_MONTH = 730;
 
 interface Rate {
@@ -30,7 +31,8 @@ interface Rate {
 const hourlyCost = (rate?: Rate) =>
   toDecimal(rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd ?? 0);
 
-/** Called under the resource's meter lock, after settlement. The end of the
+/** Called under the resource's meter lock. It doesn't depend on settlement: a
+ * hold that can't be closed doesn't hide what the site pays. The end of the
  * recorded usage is kept with the funding epoch, so new funding (a restart or
  * a personal agreement) ends the site's part, and is written in the same
  * statement as the usage. */
@@ -82,7 +84,10 @@ export async function recordRetainedCourseStorage(opts: {
   );
 }
 
-/** At most one alert a day, listing what the site pays for now. */
+/** At most one alert a day, listing what the site pays for now. A successful
+ * settlement sets billing_updated_at, and the worker settles at every sweep, so
+ * an old one means that settlement keeps failing (for any reason, also if
+ * nothing could be recorded): these are marked and listed first. */
 export async function alertRetainedCourseStorage(): Promise<void> {
   const { rows } = await getPool().query<{
     kind: string;
@@ -91,17 +96,22 @@ export async function alertRetainedCourseStorage(): Promise<void> {
     owner_account_id: string;
     since: string;
     rate: Rate | null;
+    settled_at: Date | null;
+    failing: boolean;
   }>(
-    `SELECT kind,id,name,owner_account_id,metadata#>>'{billing,course_funding,binding,storage_delete_at}' AS since,rate
-     FROM (
-       SELECT 'VM' AS kind,id,name,owner_account_id,owning_bay_id,metadata,desired_state,deleted_at,
+    `SELECT kind,id,name,owner_account_id,since,rate,billing_updated_at AS settled_at,failing
+     FROM (SELECT *,metadata#>>'{billing,course_funding,binding,storage_delete_at}' AS since,
+       COALESCE(billing_updated_at<=NOW()-$2*interval '1 minute',TRUE) AS failing FROM (
+       SELECT 'VM' AS kind,id,name,owner_account_id,owning_bay_id,metadata,desired_state,deleted_at,billing_updated_at,
          metadata#>'{billing,stopped_rate}' AS rate FROM compute_vms
        UNION ALL
-       SELECT 'Volume',id,name,owner_account_id,owning_bay_id,metadata,desired_state,deleted_at,
-         metadata#>'{billing,rate}' FROM compute_volumes) resources
+       SELECT 'Volume',id,name,owner_account_id,owning_bay_id,metadata,desired_state,deleted_at,billing_updated_at,
+         metadata#>'{billing,rate}' FROM compute_volumes) r) resources
      WHERE owning_bay_id=$1 AND deleted_at IS NULL AND desired_state<>'deleted'
-       AND metadata#>>'{billing,course_funding,site_funded_through}' IS NOT NULL`,
-    [getConfiguredBayId()],
+       AND (metadata#>>'{billing,course_funding,site_funded_through}' IS NOT NULL
+         OR (failing AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+           AND since::timestamptz<=NOW()))`,
+    [getConfiguredBayId(), SETTLEMENT_FAILING_MINUTES],
   );
   if (!rows.length) return;
   const resources = rows
@@ -109,17 +119,27 @@ export async function alertRetainedCourseStorage(): Promise<void> {
       ...row,
       monthly: hourlyCost(row.rate ?? undefined).mul(HOURS_PER_MONTH),
     }))
-    .sort((a, b) => b.monthly.cmp(a.monthly));
+    .sort(
+      (a, b) =>
+        Number(b.failing) - Number(a.failing) || b.monthly.cmp(a.monthly),
+    );
+  const failing = resources.filter((r) => r.failing).length;
   const total = resources.reduce((sum, r) => sum.plus(r.monthly), toDecimal(0));
   const listed = resources.slice(0, ALERT_MAX_LISTED);
   await adminAlert({
     subject: `Course VMs and volumes without funding (bay ${getConfiguredBayId()})`,
     body: [
       `The site pays for ${resources.length} stopped course VMs and volumes whose course funding ended: about $${total.toFixed(2)}/month in total. They are not deleted automatically, and nobody else is charged.`,
+      ...(failing
+        ? [
+            "",
+            `Settlement keeps failing for ${failing} of them, so their course hold may still be open and their last charges missing. Run the payer funding audit.`,
+          ]
+        : []),
       "",
       ...listed.map(
         (r) =>
-          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${r.monthly.toFixed(2)}/month since ${r.since}`,
+          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${r.monthly.toFixed(2)}/month since ${r.since}${r.failing ? ` - SETTLEMENT FAILING, last settled ${r.settled_at?.toISOString() ?? "never"}` : ""}`,
       ),
       ...(resources.length > listed.length
         ? [`- and ${resources.length - listed.length} more`]

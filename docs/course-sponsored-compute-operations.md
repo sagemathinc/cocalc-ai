@@ -217,6 +217,16 @@ the disk's cost with the reason `course-funding-ended`, and nothing more is
 charged to the instructor or the student. A daily admin alert lists these
 resources with their monthly cost.
 
+A hold that can't be closed does not hide this cost. The site's part is recorded
+whether or not settlement succeeds, and a kept resource that has not settled for
+an hour is listed first in the alert, marked as failing. If the pool or grant has
+less reserved than the hold (its accounting is wrong), the final settlement still
+charges all recorded usage, but takes from the reserve only what other
+reservations don't need, and closes the hold. The payer audit reports this as
+`settlement_release_short`; the amounts are in the reservation's
+`pricing_snapshot.meter.release_short`. Any other failure, such as missing
+backing, stays marked until its cause is corrected.
+
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
 A closed pool cannot be reopened. The owner can also switch a kept resource to
