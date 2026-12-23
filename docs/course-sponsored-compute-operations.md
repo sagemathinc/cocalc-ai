@@ -193,7 +193,8 @@ differ. The existing operation key is preserved across forwarding and retry.
 1. Inspect the pool and student allowance in the course Compute budget view.
 2. Run the payer audit and identify the reservation/resource UUID holding credit.
 3. Inspect the resource on its owning bay, its current provider identity and
-   generation, metering timestamp, financial stop, and storage deletion deadline.
+   generation, metering timestamp, financial stop, and the end of its storage
+   reserve (for personal funding: its storage deletion deadline).
 4. Compare the provider's observed state with the durable operation and billing
    history. Resolve lost replies through the existing worker's idempotent retry
    path, not by creating a replacement VM under the same identity.
@@ -206,7 +207,175 @@ course-file amounts, marking an uncertain operation successful, or billing the
 student instead of the committed payer. Preserve the evidence and investigate
 the originating operation before attempting a correction.
 
+## Course Resources Kept After Funding Ends
+
+The end of course funding stops a VM but never queues the deletion of a course
+VM or volume. The storage reserve pays for the stopped disk until the binding's
+`storage_delete_at` (up to 72 hours). Settlement then releases the rest of the
+hold, so the pool can close, and the site pays. Nothing more is charged to the
+instructor or the student.
+
+**The site's cost is shown, not booked.** There are no rows for it in
+`compute_site_funded_usage` or `purchases`. Once a day, admins get an alert with
+the course VMs and volumes past the end of a hold, their estimated cost per month
+and so far, and the total. If there are more than 200, the message has the first
+200 and the total of all, and the hub's log has all of them. The estimate uses
+the confirmed size of a volume, never a growth that was only requested. A grown
+volume has a hold for each growth: it is listed when the first of them ends, at
+its whole cost, marked `THE COURSE STILL PAYS FOR A PART` until the last one ends.
+"So far" is today's full cost for all the time since then, so it is too high for a
+volume that grew or was partly paid by the course. An unknown cost counts as 0.
+The provider's invoice has the exact amounts.
+
+A resource is listed until the provider confirms its deletion, whether or not
+its settlement works. These problems are marked and listed first:
+
+- `SETTLEMENT FAILING`: not settled for an hour.
+- `HOLD STILL OPEN`: settled, but the instructor's credit is still held, for
+  example because the network usage of the last run isn't measured yet.
+- `NOT CONFIRMED AS STOPPED`: priced at its running rate.
+- `CREATION NOT CONFIRMED`: a VM's create was interrupted, or nothing says what
+  became of it, so there may be a disk; or a volume was never seen ready. This
+  includes volumes that the provider never got a request for.
+- `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`, `FUNDING CAN'T BE READ`.
+
+If no admin can be told, the worker logs an error and tries again after ten
+minutes.
+
+If the pool or grant has less reserved than its holds (its accounting is wrong),
+settlement still charges all recorded usage, but takes from the reserve only
+what other reservations don't need, and closes the hold at its end. The payer
+audit reports this as `settlement_release_short`; the amounts are in the
+reservation's `pricing_snapshot.meter.release_short`. Any other failure, such as
+missing backing, stays marked until its cause is corrected.
+
+**Upgrading.** A worker from before this rule may have queued deletions because
+funding ended, and new workers do what is queued. So before the first upgrade to a
+version with this rule, and again if an older version ran since, do this on every
+bay. Run the query of step 3 some days before as well, so that nothing in it is a
+surprise; only the run after the stop counts.
+
+1. Stop everything that runs the old server code, and keep it stopped:
+   - First the watchdog, which restarts stopped hubs:
+     `systemctl stop cocalc-bay-hub-watchdog.timer cocalc-bay-hub-watchdog.service`.
+   - List the hubs: `systemctl list-units --all 'cocalc-bay-hub@*.service'`. An
+     empty list or an error stops the upgrade: something is wrong with the
+     command or the bay. Compare the list with the configured number of workers. A
+     unit left over from an earlier deployment runs old code too.
+   - Stop **every** hub in the list, and any other unit or process that runs
+     CoCalc server code.
+   - List them again: none may be `active`, `activating` or `reloading`. Look for
+     hub processes without a unit too (`pgrep -af bay-hub-worker`, and the hub's
+     own command from `COCALC_BAY_HUB_CMD`).
+
+   Until the new version is installed, don't reboot, and don't start or restart
+   `cocalc-bay.target` or `cocalc-bay-hub-workers.target`: they start the hubs,
+   and the first one the watchdog too.
+
+2. Wait for deletions that the provider is still doing.
+3. Check once more that no hub runs, then run this query on the bay's database. It
+   lists VMs and volumes that aren't deleted yet and
+   - belong to a course and are to be deleted, or have deletion work that isn't
+     done (queued, claimed or failed);
+   - have deletion work from a funding deadline that isn't done, whatever their
+     funding says;
+   - have course funding data without a readable binding, for example because the
+     answer to its reservation was lost, or data that names two kinds of funding.
+
+```sql
+WITH resource AS (
+  SELECT 'vm' AS kind, id, state, desired_state, deleted_at,
+         metadata#>'{billing,course_funding}' AS funding FROM compute_vms
+  UNION ALL
+  SELECT 'volume', id, state, desired_state, deleted_at,
+         metadata#>'{billing,course_funding}' FROM compute_volumes
+), deletion AS (
+  SELECT id AS work_id, resource_id, idempotency_key, state
+    FROM compute_resource_work
+   WHERE state IS DISTINCT FROM 'done' AND action IN ('delete','delete_volume')
+), checked AS (
+  SELECT kind, COALESCE(resource.id, deletion.resource_id) AS id,
+         resource.state, desired_state, funding,
+         funding#>>'{binding,source,kind}' AS source,
+         funding#>>'{source,kind}' AS other_source,
+         work_id, idempotency_key AS work, deletion.state AS work_state
+    FROM resource FULL JOIN deletion ON deletion.resource_id=resource.id
+   WHERE deleted_at IS NULL
+)
+SELECT kind, id, state, desired_state, source, other_source,
+       work_id, work, work_state
+  FROM checked
+ WHERE (source='course' AND (desired_state='deleted' OR work_id IS NOT NULL))
+    OR work LIKE 'course-delete:%' OR work LIKE 'course-volume-delete:%'
+    OR (jsonb_typeof(funding) <> 'null'
+        AND COALESCE(source,'') NOT IN ('course','personal'))
+    OR source <> other_source;
+```
+
+4. Any row or error stops the upgrade, also if a user asked for the deletion. A row
+   can be right: a deletion at the deadline of **personal** funding (`source` is
+   `personal`) still happens with this rule. **Do not start the old version again to
+   finish a deletion:** its sweeps run first, and can queue the deletion of other
+   resources whose funding ended meanwhile. Keep everything stopped, let a developer
+   decide on each row and correct only that one, and run the query again. A row may
+   stay only if the developer has decided that it is right.
+5. Install the new version with `upgrade-bay-release.sh` in its full mode, with
+   `--skip-host-upgrade`: without that, the script first asks the stopped hubs for
+   the hosts and fails. Upgrade the hosts separately afterwards. None of these
+   modes completes this upgrade: `--static-only` doesn't install new hub code.
+   `--scaffold-only` and `--restart-bay-service` do: they switch to the new version
+   without restarting running hubs, and any later restart runs it.
+   `--restart-bay-service` also starts hubs that are stopped. Use these two only
+   after steps 1 to 4.
+   - Right before the command, list the hubs once more, and check that none ran
+     since the query: `journalctl -u 'cocalc-bay-hub@*' --since '<time of the query>'`
+     shows no start. If one ran, start over at step 1.
+   - The script switches `/opt/cocalc/bay/current` to the new version and only then
+     starts the hubs and the watchdog, so nothing is started by hand. The new hubs
+     start before the script runs the migrations.
+   - Afterwards check that every hub, also one above the configured number, started
+     after the switch or is stopped:
+     `systemctl show 'cocalc-bay-hub@*.service' -p Id -p ActiveState -p ExecMainStartTimestamp`
+     against `stat -c %y /opt/cocalc/bay/current`.
+
+   If the upgrade is given up before the switch, start the old version as usual. Its
+   deadlines apply again, and the next try starts at step 1.
+
+6. Record who ran the query, when, and that there were 0 rows, or the decision on
+   each row that stayed.
+
+**Never go back to a version without this rule** while a course's VM or volume
+exists: its first sweep would delete the ones that are kept. That includes
+`bay-rollback-full` and `bay-rollback-workers`, whose default is the previous
+version.
+
+**Before a release that has this rule but no limit on how long a disk is kept**, a
+person records for each site, with their name and the time:
+
+- whether course funding is available there: `compute_sponsorship_enabled`,
+  `compute_vm_course_funding_enabled`, and the proof that all bays allow it;
+- by the release coordinator: every migration in the release, and for each whether
+  the new hubs can start before it. If one can't, the release needs its own plan, as
+  the hubs start first here;
+- everything that is still funded this way: course VMs, home volumes with or
+  without a VM, reservations being made, and VMs and volumes that were switched to
+  personal funding.
+
+If nothing is, turn both settings off until the release with the limit runs
+everywhere. If something is, change no setting until a developer has decided on
+each: either setting can stop its renewal, and the deadlines of personal funding,
+and in older versions those of a course, delete.
+
+A kept VM without a home volume can start again when its original pool and grant
+have credit and have not ended; the hold of its new run is a normal reservation.
+A closed pool cannot be reopened. The owner can also switch a kept resource to
+personal funding, or delete it. A user's deletion, an explicit VM deletion
+deadline and personal funding deadlines still delete.
+
 ## Safe Disablement And Rollback
+
+**Never roll back to a version whose funding deadlines delete** while a course's VM or
+volume exists: it would delete the ones that are kept. See "Upgrading" above.
 
 Disable new sponsorship before a rollback. Do not roll back to an old worker
 which interprets VM ownership as financial responsibility. Keep all financial

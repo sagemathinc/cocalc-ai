@@ -217,7 +217,9 @@ export function publicVmFundingStatus(
     egress_cap_usd: binding?.egress_usd,
     authorized_until: binding?.authorized_until,
     stop_at: binding?.stop_at,
-    storage_delete_at: binding?.storage_delete_at,
+    ...(binding && !fundingEndDeletes(binding)
+      ? { storage_funded_until: binding.storage_delete_at }
+      : { storage_delete_at: binding?.storage_delete_at }),
     as_of: (vm.billing_updated_at ?? vm.created_at).toISOString(),
   };
 }
@@ -703,12 +705,21 @@ export async function queueCourseVmEnforcement(
   );
 }
 
+/** The end of funding deletes only what its owner paid for personally. What a
+ * course paid for is kept: its hold is released at the storage deadline and
+ * the site pays from then on (retained-course-storage.ts). An explicit
+ * expiry, a user's deletion and account or project deletion are separate.
+ */
+export const fundingEndDeletes = (binding: ComputeVmFundingBinding): boolean =>
+  binding.source.kind === "personal";
+
 export async function enqueueCourseFundingDeadlines(): Promise<void> {
   const { rows } = await getPool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
     WHERE owning_bay_id=$1 AND deleted_at IS NULL AND metadata#>'{billing,course_funding,binding}' IS NOT NULL
       AND (metadata#>>'{billing,course_funding,binding,resource_generation}')::integer=instance_generation
-      AND ((metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW()
+      AND ((metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
+          AND (metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW())
         OR (desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW())) LIMIT 100`,
     [getConfiguredBayId()],
   );
@@ -716,7 +727,8 @@ export async function enqueueCourseFundingDeadlines(): Promise<void> {
     const binding = courseVmBinding(vm);
     await queueCourseVmEnforcement(
       vm,
-      Date.now() >= new Date(binding.storage_delete_at).valueOf()
+      fundingEndDeletes(binding) &&
+        Date.now() >= new Date(binding.storage_delete_at).valueOf()
         ? "delete"
         : "stop",
     );
@@ -735,7 +747,10 @@ export async function enforceCourseVmFunding(
   )
     return;
   const binding = courseVmBinding(vm);
-  if (Date.now() >= new Date(binding.storage_delete_at).valueOf())
+  if (
+    fundingEndDeletes(binding) &&
+    Date.now() >= new Date(binding.storage_delete_at).valueOf()
+  )
     return "delete";
   if (vm.stopped_at || vm.desired_state === "stopped") return;
   try {
