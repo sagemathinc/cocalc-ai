@@ -95,6 +95,8 @@ const made: string[] = [];
 
 /** A database, and a master key that isn't this machine's. */
 export function useCloudHomeDatabase() {
+  // (each test starts many real processes, slow on a busy machine)
+  jest.setTimeout(60_000);
   beforeAll(async () => {
     process.env.COCALC_SITE_MASTER_KEY_PATH = join(secrets, "site-master-key");
     await before({ noConat: true });
