@@ -86,18 +86,19 @@ export async function finalSaveCloudHome(
   if (volume.discard_agreed_at) return await finish(volume, "discarded");
 
   const step = async (paid: number | undefined, unpaid_ms: number) => {
-    if (paid !== undefined) {
-      volume = await update(id, instance, (v) =>
-        countUnpaidTime(v, {
-          instance,
-          unpaid_ms: paid > 0 ? null : unpaid_ms,
-          usd_per_hour,
-          now: Date.now(),
-        }),
-      );
-    }
+    // (also if nothing is counted: a try has changed the row)
+    volume = await update(id, instance, (v) =>
+      paid === undefined
+        ? {}
+        : countUnpaidTime(v, {
+            instance,
+            unpaid_ms: paid > 0 ? null : unpaid_ms,
+            usd_per_hour,
+            now: Date.now(),
+          }),
+    );
     const unpaid = paid !== undefined && paid <= 0;
-    return finalSaveStep(volume!, { unpaid, usd_per_hour, now: Date.now() });
+    return finalSaveStep(volume, { unpaid, usd_per_hour, now: Date.now() });
   };
   const began = Date.now();
   const paid = await paidTimeLeft();

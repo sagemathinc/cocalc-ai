@@ -248,6 +248,18 @@ describe("a save that fails while the server is paid", () => {
       because: "no-credit",
     });
   }, 60_000);
+
+  test("nor if the save can't work by itself", async () => {
+    const { volume, server } = await saved();
+    volume.head = { generation: 9, snapshot: "ab".repeat(32) };
+    const paidTimeLeft = async () => undefined;
+    for (let i = 0; i < 2; i++) {
+      expect(await finalSave(server, { paidTimeLeft })).toEqual({
+        action: "keep-running",
+        try_again_at: undefined,
+      });
+    }
+  });
 });
 
 describe("the owner agrees to lose what isn't saved", () => {
@@ -458,6 +470,18 @@ describe("a save that fails while nobody pays", () => {
       because: "no-credit",
     });
     expect(pushes(volume)).toBe(2);
+  });
+
+  test("no time is spent on a save before the one that counts", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say(FAILS);
+    const opts = { paidTimeLeft: unpaid };
+    await finalSave(server, opts);
+    volume.say({});
+    await elapse(vm, 3 * MINUTE);
+    expect(await finalSave(server, opts)).toMatchObject({ because: "saved" });
+    expect(server.quiesced).toBe(2);
+    expect(pushes(volume)).toBe(3);
   });
 
   test("a hub that was down meanwhile makes the hour no longer", async () => {
