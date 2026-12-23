@@ -92,45 +92,123 @@ good**, however short the time is:
   answers nothing, which counts as done, but it hasn't kept what is over. A late
   request can then open a purchase again.
 
-So no old hub may run once the first new one starts, on any bay:
+So no old hub may run once the first new one starts, on any bay. If the bays can't
+all be stopped, don't upgrade: a version that works beside the old one has to be
+made and tested first.
 
-1. The database schema goes first, on every bay, also for the roles that write
-   there. `upgrade-bay-release.sh` starts the new hubs before it runs the
-   migrations, so the table has to be created before that.
-2. Start no account moves between bays, and wait until none is running. A move
+1. Start no account moves between bays, and wait until none is running. A move
    expects the new table on both bays.
-3. Run the read-only queries for the time before the upgrade that came with the
-   release. A person looks at each deleted volume whose billing isn't closed.
-4. Stop every hub on **every** bay, as in step 1 of "Upgrading" in
-   [course-sponsored compute](course-sponsored-compute-operations.md). This also
-   stops volume changes, volume work and the account services. No setting does
-   that: the modes of managed compute and its emergency stop don't pause the work
+2. Some days before, run the queries of step 5 as well, so that nothing in them is a
+   surprise. Only the run after the stop counts.
+3. Stop everything that runs the old server code on **every** bay, the watchdog first,
+   and keep it stopped, as in step 1 of "Upgrading" in
+   [course-sponsored compute](course-sponsored-compute-operations.md#course-resources-kept-after-funding-ends).
+   This also stops volume changes, volume work and the account services. No setting
+   does that: the modes of managed compute and its emergency stop don't pause the work
    on existing volumes. If that upgrade is due too, one stop serves both.
-5. Check on every bay that no hub runs. Then nothing old can still be on its way.
-6. Upgrade every bay. If one can't be upgraded, its hubs stay stopped.
-7. Run the query below. Only then allow account moves again.
+4. Check on every bay that no hub runs, also as described there. Then no old work and
+   no old billing call can still be on its way, also not to another bay.
+5. Before any new hub starts, run these three on **every** bay that has volumes. Until
+   the stop, a resize or a deletion could still add rows.
+
+   Growth that is still pending. An older request has only its new rate on the row, so
+   the new version could bill that rate before the disk has grown:
+
+   ```sql
+   -- volume billing: pending growth
+   SELECT id, provider, size_gb, desired_size_gb, effective_size_gb, state, error
+     FROM compute_volumes
+    WHERE deleted_at IS NULL AND desired_state='ready'
+      AND desired_size_gb > size_gb
+      AND metadata#>>'{billing,course_funding}' IS NULL;
+   ```
+
+   Deleted volumes whose billing isn't closed. The first new pass closes them,
+   however old they are. One left in the middle of a funding switch (`transitioning`),
+   or with a rate not yet billed, is then charged to its owner up to its deletion:
+
+   ```sql
+   -- volume billing: deleted, not closed
+   SELECT id, billing_state, funding_mode, ready_at, billing_updated_at, deleted_at
+     FROM compute_volumes
+    WHERE deleted_at IS NOT NULL AND billing_state <> 'closed'
+      AND metadata#>>'{billing,course_funding}' IS NULL
+    ORDER BY deleted_at;
+   ```
+
+   Volume work that isn't done. It survives the stop, and the new version does it:
+
+   ```sql
+   -- volume billing: unfinished work
+   SELECT w.id, w.resource_id, w.action, w.state, w.attempt, w.created_at, w.error
+     FROM compute_resource_work w
+    WHERE w.resource_kind='volume' AND w.state IN ('queued','in_progress')
+      AND w.action <> 'reconcile_volume'
+    ORDER BY w.created_at;
+   ```
+
+   (`reconcile_volume` is left out: it is queued all the time, looks at the disk, and
+   finishes a volume that was being made.) **Any row stops the upgrade.** A person looks at each one.
+   Either start the old version again on every bay, unless the course runbook forbids
+   it, let it finish or let the owner cancel the growth by requesting the current size;
+   or keep everything stopped and let a developer decide on the row. Whenever an old
+   hub ran again, for whatever reason, start over at step 3. A row may stay only if the
+   developer has decided that what the new version does with it is right.
+
+6. On every bay, install the new version without starting a hub, and create the table.
+   In its full mode `upgrade-bay-release.sh` starts hubs that were stopped before it
+   runs the migrations, so don't use that mode here:
+   - `upgrade-bay-release.sh` with its usual options for the bay and the bundle, and
+     `--scaffold-only --skip-host-upgrade`. This unpacks the version and makes it the
+     current one. Its health check at the end can fail, because no hub runs.
+   - On the bay: `systemctl restart cocalc-bay-migrations.service` (not `start`: that
+     does nothing if it ran since the last boot). This restarts the Conat services
+     too, but no hub that is stopped. `systemctl status cocalc-bay-migrations.service`
+     must show that it succeeded.
+   - The table must be there: `SELECT to_regclass('resource_billing_ends');` shows its
+     name, not an empty row.
+   - No hub runs, as in step 4.
+7. When every bay is that far, start them: `systemctl start cocalc-bay.target` starts
+   the hubs and the watchdog. Then the health check, `bay-health`. If a bay can't be
+   upgraded, its hubs stay stopped. Upgrade the project hosts separately afterwards.
+8. Run the query for open purchases below on every bay, and then the one for disks
+   smaller than what is billed. Only then allow account moves again.
 
 Going back to an older version needs the same: stop every hub on every bay before
-the first old one starts. The older version ignores the table, and after going
-forward again what ended meanwhile isn't in it, so run the query then too.
+the first old one starts. The older version ignores the table, and what ends
+meanwhile isn't in it. So after going forward again, do all steps again.
 
-If this stop isn't possible, don't upgrade: a version that works beside the old one
-has to be made and tested first.
+### Open purchases that should be closed
 
-This lists open volume purchases on the bay of the accounts:
+This lists open volume purchases on a bay. Put in the id of that bay:
 
 ```sql
 -- volume billing: open purchases
-SELECT id, account_id, description->>'host_id' AS volume_id,
-       description->>'host_bay_id' AS volume_bay, period_start
-  FROM purchases
- WHERE service='dedicated-host' AND period_end IS NULL
-   AND description->>'resource_kind'='compute-volume'
- ORDER BY id;
+SELECT p.id, p.account_id, p.description->>'host_id' AS volume_id,
+       p.description->>'host_bay_id' AS volume_bay, p.period_start,
+       a.home_bay_id AS account_home, f.state AS authority,
+       CASE WHEN (f.payer_account_id IS NULL
+                  OR (f.state='active' AND f.home_bay_id='THIS_BAY_ID'))
+             AND COALESCE(NULLIF(BTRIM(a.home_bay_id),''),'THIS_BAY_ID')='THIS_BAY_ID'
+            THEN 'yes' ELSE 'UNKNOWN' END AS charged_here
+  FROM purchases p
+  LEFT JOIN accounts a ON a.account_id=p.account_id
+  LEFT JOIN account_funding_authorities f ON f.payer_account_id=p.account_id
+ WHERE p.service='dedicated-host' AND p.period_end IS NULL
+   AND p.description->>'resource_kind'='compute-volume'
+   AND f.state IS DISTINCT FROM 'retired'
+ ORDER BY p.id;
 ```
 
-Look each volume up on its own bay. There must be one that isn't deleted, and each
-volume may be in the list only once:
+An account that moved to another bay leaves copies of its purchases on the old one.
+They stay open there, but nothing is charged for them: the query leaves them out
+(`retired`), and the account's present bay has the real ones. An account that never
+moved usually has no authority at all, and is charged here. `UNKNOWN` means that a
+move isn't finished (`frozen`), or that this bay says the account's home is another
+one. Don't count such a row and don't call it a wrong charge before engineering has
+found out where the account is charged.
+
+For each row with `yes`, look the volume up on its own bay (`volume_bay`):
 
 ```sql
 -- volume billing: its volume
@@ -138,10 +216,39 @@ SELECT id, state, desired_state, billing_state, funding_mode, deleted_at
   FROM compute_volumes WHERE id='VOLUME_ID';
 ```
 
-A purchase for a deleted volume is a wrong charge. (Within some minutes of a
-deletion it can still be about to be closed; `billing_state` is then not `closed`.)
-Don't edit the purchase: give its id to engineering, who end it at the volume's
-`deleted_at` and correct the account.
+The purchase is a wrong charge if
+
+- the volume is deleted, or isn't there. (Within some minutes of a deletion it can
+  still be about to be closed; `billing_state` is then not `closed`.);
+- the volume's `funding_mode` is `site-funded`: then the site pays, and the account
+  has no open purchase. (Also here, some minutes after a switch.);
+- the volume has another row with `yes`, on this or another bay.
+
+Don't edit the purchase. Give engineering the bay, the account and the id of the
+purchase (ids are only unique on their bay). They end it at the right time and
+correct the account.
+
+### Disks smaller than what is billed
+
+The version before this could record a requested size as the disk's size without
+reading it back from the provider. So this lists only candidates, among them every
+volume that was resized by it, also if both sizes are the same. Put in the time of
+the upgrade:
+
+```sql
+-- volume billing: sizes to check
+SELECT id, provider, provider_disk_id, size_gb, effective_size_gb, resized_at,
+       attached_vm_id
+  FROM compute_volumes
+ WHERE deleted_at IS NULL AND desired_state='ready'
+   AND (effective_size_gb IS NULL OR effective_size_gb <= 0
+        OR effective_size_gb < size_gb
+        OR resized_at < 'TIME_OF_UPGRADE');
+```
+
+Look up each disk at the provider. If it is smaller than `size_gb`, enlarge it there to
+`size_gb`; the next reconcile records it. Then refund the difference in rate for the
+time it was smaller.
 
 ## A volume's billing change that isn't applied
 
@@ -150,7 +257,8 @@ Alert: "A compute volume's billing change isn't applied yet".
 A new size, rate or funding of a live volume hasn't been billed for over an hour. The
 volume works, and can be deleted, but other changes to it are refused meanwhile.
 Until it succeeds, the old rate goes on, or nothing is charged. It is tried again
-every minute, and then billed from its own start, so nothing is lost by waiting.
+every minute, and once a try succeeds, it is billed from its own start. An error that
+doesn't pass, such as a refusal, never succeeds by itself, so don't only wait:
 
 1. Find the reason in the log of the hub that runs the compute worker, with the
    volume's id from the alert.
@@ -158,8 +266,9 @@ every minute, and then billed from its own start, so nothing is lost by waiting.
    fix that. The next try bills the volume.
 3. "the purchase for compute volume '...' was refused: its billing terms are over"
    means that the account's bay already has an end for these terms, or a purchase
-   for newer ones, although the volume is live. That shouldn't happen, and it
-   doesn't go away by itself. Collect this, read-only, and give it to engineering:
+   for newer ones, although the volume is live. That shouldn't happen, and nothing is
+   billed until a person has solved it. Collect this, read-only, and give it to
+   engineering:
 
    ```sql
    -- volume billing: refused, on the volume's bay
@@ -170,7 +279,7 @@ every minute, and then billed from its own start, so nothing is lost by waiting.
    ```
 
    ```sql
-   -- volume billing: refused, on the account's bay
+   -- volume billing: refused, on the account's present bay
    SELECT terms_version, updated_at FROM resource_billing_ends
     WHERE account_id='ACCOUNT_ID' AND resource_id='VOLUME_ID';
    SELECT id, period_start, period_end, cost_per_hour,
