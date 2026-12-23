@@ -2239,7 +2239,7 @@ export function managedVmProjectConfigShouldBeEnabled(
  * now: also try projects that are waiting out their backoff, as when the VM
  * starts. waiting: collects the projects left out for that; only: just these.
  * remove: the VM is being deleted, so its entry goes. until: no project is
- * asked after that. */
+ * asked after that. retry: not those that confirmed what they are asked for. */
 async function syncVmProjectAccess(
   vm: ComputeVmRow,
   enabled: boolean,
@@ -2249,12 +2249,14 @@ async function syncVmProjectAccess(
     only,
     remove = false,
     until = Infinity,
+    retry = false,
   }: {
     now?: boolean;
     waiting?: Set<string>;
     only?: Set<string>;
     remove?: boolean;
     until?: number;
+    retry?: boolean;
   } = {},
 ): Promise<ComputeVmRow> {
   const access = await listComputeVmProjectAccess({
@@ -2282,6 +2284,15 @@ async function syncVmProjectAccess(
     const shouldEnableConfig =
       !remove && managedVmProjectConfigShouldBeEnabled(grant);
     if (grant.revoked_at && grant.state === "revoked") continue;
+    // (asking again could only lose the confirmation, e.g. by a timeout)
+    const said = grant.metadata?.ssh_config;
+    const confirmed = remove
+      ? said === "none"
+      : !grant.revoked_at &&
+        !vm.public_ip &&
+        grant.state === "ready" &&
+        said === "stopped";
+    if (retry && confirmed) continue;
     // Another grant may have triggered this pass; a failing one waits out
     // its backoff (the VM-level keys above are already in sync).
     if (!now && projectAccessSyncBackingOff(grant)) {
@@ -4086,6 +4097,7 @@ async function reconcile(vm: ComputeVmRow) {
       const releasing = !!vm.public_ip;
       vm = await syncVmProjectAccess(stopped, false, {
         waiting: releasing ? waiting : undefined,
+        retry: !releasing,
       });
     }
     if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
@@ -4432,6 +4444,7 @@ export async function removeSshConfigOfDeletedVms(): Promise<void> {
     try {
       await syncVmProjectAccess({ ...vm, public_ip: null }, false, {
         remove: true,
+        retry: true,
       });
     } catch (err) {
       logger.warn("could not remove a deleted VM's project SSH config", {

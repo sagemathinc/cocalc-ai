@@ -32,11 +32,11 @@ import {
 } from "./worker";
 
 const asked: { project_id: string; enabled: boolean }[] = [];
-let askProject: () => Promise<void> = async () => {};
+let askProject: (project_id: string) => Promise<void> = async () => {};
 jest.mock("@cocalc/server/projects/managed-vm-ssh-config", () => ({
   syncManagedVmProjectSshConfig: async (opts: any) => {
     asked.push({ project_id: opts.project_id, enabled: opts.enabled });
-    await askProject();
+    await askProject(opts.project_id);
     return { alias: opts.vm_name, changed: true, stopped: opts.stopped };
   },
 }));
@@ -155,6 +155,42 @@ describe("the SSH config entries of a deleted VM", () => {
     expect(await due()).toEqual([]);
     await removeSshConfigOfDeletedVms();
     expect(asked).toHaveLength(1);
+  });
+
+  it("are asked about again only where that is not confirmed yet", async () => {
+    const vm = await insertVm();
+    const confirmed = await grant(vm);
+    const silent = await grant(vm);
+    askProject = async (project_id) => {
+      if (project_id === silent) throw Error("timeout");
+    };
+    await work(vm, "delete");
+    expect(asked.map((x) => x.project_id).sort()).toEqual(
+      [confirmed, silent].sort(),
+    );
+    // from now on, the confirmed one wouldn't answer either
+    askProject = async () => {
+      throw Error("timeout");
+    };
+    for (let pass = 1; pass <= 2; pass++) {
+      asked.length = 0;
+      await getPool().query(
+        "UPDATE compute_vm_project_access SET updated_at=NOW() - INTERVAL '1 hour'",
+      );
+      expect(await due()).toEqual([vm.id]);
+      await removeSshConfigOfDeletedVms();
+      expect(asked).toEqual([{ project_id: silent, enabled: false }]);
+    }
+    const said = Object.fromEntries(
+      (await listComputeVmProjectAccess({ vm_id: vm.id })).map((access) => [
+        access.project_id,
+        access.metadata,
+      ]),
+    );
+    expect(said).toEqual({
+      [confirmed]: { ssh_config: "none" },
+      [silent]: { ssh_config: "unknown", sync_failures: 3 },
+    });
   });
 
   it("are removed at the delete, which ends it", async () => {

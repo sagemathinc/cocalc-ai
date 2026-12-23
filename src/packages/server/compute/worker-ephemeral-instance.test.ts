@@ -583,6 +583,35 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
     expect(calls).toEqual(["config stopped"]);
   });
 
+  it("is not written again in a project that confirmed it, while another one doesn't", async () => {
+    mockGrants = [grant(), grant(OTHER)];
+    vmRow = stoppable();
+    observed = { status: "missing" };
+    failingProjects.add(OTHER);
+    await work("stop");
+    const both = [PROJECT, OTHER];
+    expect(sshConfigSyncs.map(({ project_id }) => project_id)).toEqual(both);
+    failingProjects.add(PROJECT); // (it would lose its confirmation)
+    for (let pass = 1; pass <= 2; pass++) {
+      mockGrants[1].updated_at = new Date(Date.now() - 3600_000);
+      await work("reconcile");
+      expect(sshConfigSyncs.map(({ project_id }) => project_id)).toEqual([
+        ...both,
+        ...Array(pass).fill(OTHER),
+      ]);
+    }
+    expect(mockGrants[0].metadata.ssh_config).toBe("stopped");
+  });
+
+  it("is written before the address is released even if it is recorded as written", async () => {
+    // (as after a worker was lost while the VM came up)
+    mockGrants = [grant(PROJECT, { ssh_config: "stopped" })];
+    vmRow = stoppable();
+    observed = { status: "missing" };
+    await work("reconcile");
+    expect(calls).toEqual(["config stopped", "release address"]);
+  });
+
   it("is repaired if the worker was lost after the VM became ready", async () => {
     mockGrants = [grant(PROJECT, { ssh_config: "stopped" })];
     vmRow = stoppable({
