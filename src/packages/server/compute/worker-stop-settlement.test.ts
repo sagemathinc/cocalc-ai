@@ -2681,6 +2681,8 @@ describe("a stop that the provider does not confirm", () => {
             writes += 1;
             if (writes < lockedWritesBefore) return false;
             await start(vm);
+            // (this work asks the provider nothing more)
+            inspected = "throws";
             return true;
           };
         };
