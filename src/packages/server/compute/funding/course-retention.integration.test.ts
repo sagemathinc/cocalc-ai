@@ -1810,6 +1810,17 @@ it("doesn't delete a disk if it was turned off right before, also if the cached 
   await deleted(f);
 });
 
+it("starts nothing more once it is turned off during a sweep", async () => {
+  const both = [await ended(), await ended("volume")];
+  mockMeanwhile = async () => {
+    mockMeanwhile = undefined;
+    await store("no");
+  };
+  await sweep();
+  // (one was already being handled)
+  expect((await Promise.all(both.map(rows))).flat()).toHaveLength(1);
+});
+
 it("starts nothing by default", async () => {
   delete mockSettings.compute_vm_course_retention_enabled;
   const { EXTRAS } = jest.requireActual(
