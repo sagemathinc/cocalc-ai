@@ -184,15 +184,9 @@ function parseGcpServiceAccount(serviceAccountJson: string): GcpAuth {
   };
 }
 
-export async function createTemporaryR2ReadCredentials({
-  account_id,
-  api_token,
-  bucket,
-  parent_access_key_id,
-  prefixes,
-  ttl_seconds,
-  fetch_impl = fetch,
-}: {
+export type TemporaryR2Permission = "object-read-only" | "object-read-write";
+
+export interface TemporaryR2CredentialsOptions {
   account_id: string;
   api_token: string;
   bucket: string;
@@ -200,6 +194,31 @@ export async function createTemporaryR2ReadCredentials({
   prefixes: string[];
   ttl_seconds: number;
   fetch_impl?: typeof fetch;
+}
+
+export async function createTemporaryR2ReadCredentials(
+  opts: TemporaryR2CredentialsOptions,
+): Promise<TemporaryR2Credentials> {
+  return await createTemporaryR2Credentials({
+    ...opts,
+    permission: "object-read-only",
+  });
+}
+
+/** Temporary R2 credentials limited to some prefixes of one bucket. They
+ * can't be revoked one by one: they end at their TTL, or when the parent
+ * access key is rotated. */
+export async function createTemporaryR2Credentials({
+  account_id,
+  api_token,
+  bucket,
+  parent_access_key_id,
+  prefixes,
+  ttl_seconds,
+  permission,
+  fetch_impl = fetch,
+}: TemporaryR2CredentialsOptions & {
+  permission: TemporaryR2Permission;
 }): Promise<TemporaryR2Credentials> {
   const normalizedPrefixes = Array.from(
     new Set(prefixes.map(cleanPrefix).filter(Boolean)),
@@ -218,7 +237,7 @@ export async function createTemporaryR2ReadCredentials({
       body: JSON.stringify({
         bucket,
         parentAccessKeyId: parent_access_key_id,
-        permission: "object-read-only",
+        permission,
         ttlSeconds: ttl_seconds,
         prefixes: normalizedPrefixes,
       }),
