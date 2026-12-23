@@ -135,9 +135,22 @@ Its owner sees that too, and can delete the VM: that goes on at the next try. So
 stop the instance at the provider, or ask the owner.
 
 Once the stop worked, a VM that is being deleted is charged for its disk only, until
-the provider has deleted it. If the provider refuses that, there is no alert yet: look
-for VMs that stay in the state "deleting". When the provider has deleted it, the charge
-ends, also if the cleanup after that (its address, DNS name, volume) still fails.
+the provider has deleted it. When it has, the charge ends, also if the cleanup after
+that (its address, DNS name, volume) still fails.
+
+If the provider refuses the delete, the worker keeps trying, and the charge goes on.
+There is no alert for admins yet. The VM's owner reads that on the VM page, with what
+is charged, and is asked to make a support request. For such a request, look why the
+provider refuses, delete the instance there, and refund what was charged since the
+delete was first refused. These VMs, with that time and the last error, are:
+
+```sql
+SELECT id, name, owner_account_id, provider, region, billing_state,
+       metadata->'unconfirmed_delete' AS refused
+  FROM compute_vms
+ WHERE desired_state='deleted' AND deleted_at IS NULL
+   AND metadata ? 'unconfirmed_delete' AND NOT metadata ? 'provider_deleted_at';
+```
 
 A stop after provision failures has its own alert, "stop after provision
 failures still unfinished".
