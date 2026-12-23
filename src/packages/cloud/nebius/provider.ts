@@ -1,6 +1,7 @@
 import type {
   CloudProvider,
   HostRuntime,
+  CreateHostOptions,
   HostSpec,
   RemoteInstance,
 } from "../types";
@@ -1060,6 +1061,7 @@ export class NebiusProvider implements CloudProvider {
   async createHost(
     spec: HostSpec,
     creds: NebiusProviderCreds,
+    opts?: CreateHostOptions,
   ): Promise<HostRuntime> {
     // The execution boundary for every caller (API, workers, spot probes and
     // returns): no preemptible instance without a pricing option (#684).
@@ -1401,6 +1403,7 @@ export class NebiusProvider implements CloudProvider {
       throw new Error("nebius platform is required");
     }
 
+    await opts?.beforeSend?.();
     const createOp = await client.instances.create(
       CreateInstanceRequest.create({
         metadata: ResourceMetadata.create({
@@ -1900,9 +1903,12 @@ export class NebiusProvider implements CloudProvider {
     await deleteDiskWithRetry(client, diskId, runtime.instance_id);
   }
 
+  /** `strict`: only the API's typed not-found status (gRPC NOT_FOUND) means
+   * no instance; any other error, whatever its text, propagates. */
   async getInstance(
     runtime: HostRuntime,
     creds: NebiusProviderCreds,
+    opts?: { strict?: boolean },
   ): Promise<RemoteInstance | undefined> {
     if (hasProvisionalInstanceId(runtime)) return undefined;
     await using client = new NebiusClient(creds);
@@ -1912,7 +1918,10 @@ export class NebiusProvider implements CloudProvider {
         GetInstanceRequest.create({ id: runtime.instance_id }),
       );
     } catch (err) {
-      if (isNotFoundError(err)) {
+      const code = (err as any)?.code;
+      if (
+        opts?.strict ? code === 5 || code === "NOT_FOUND" : isNotFoundError(err)
+      ) {
         logger.info("nebius: instance not found", {
           instance_id: runtime.instance_id,
         });
@@ -1976,32 +1985,50 @@ export class NebiusProvider implements CloudProvider {
 
   async listInstances(
     creds: NebiusProviderCreds,
-    opts?: { namePrefix?: string },
+    opts?: { namePrefix?: string; strict?: boolean },
   ): Promise<RemoteInstance[]> {
     await using client = new NebiusClient(creds);
     const parentId = client.parentId();
-    if (!parentId) return [];
-    const res = await client.instances.list(
-      ListInstancesRequest.create({
-        parentId,
-        pageSize: Long.fromNumber(999),
-        pageToken: "",
-      }),
+    if (!parentId) {
+      if (opts?.strict) {
+        throw new Error("nebius parentId is required to list instances");
+      }
+      return [];
+    }
+    // every page: a caller looking for one name must not miss it on a later
+    // page
+    const items: NonNullable<
+      Awaited<ReturnType<typeof client.instances.list>>["items"]
+    > = [];
+    let pageToken = "";
+    do {
+      const res = await client.instances.list(
+        ListInstancesRequest.create({
+          parentId,
+          pageSize: Long.fromNumber(999),
+          pageToken,
+        }),
+      );
+      items.push(...(res.items ?? []));
+      pageToken = res.nextPageToken ?? "";
+    } while (pageToken);
+    return (
+      items
+        .filter((item) => {
+          const name = item.metadata?.name ?? "";
+          return opts?.namePrefix ? name.startsWith(opts.namePrefix) : true;
+        })
+        .map((item) => ({
+          instance_id: item.metadata?.id ?? "",
+          name: item.metadata?.name ?? "",
+          status: item.status?.state?.name,
+          public_ip: normalizeIp(
+            item.status?.networkInterfaces?.[0]?.publicIpAddress?.address,
+          ),
+        }))
+        // (strict: a row without an id is kept, so a caller looking for one
+        // name sees it, and can refuse it, instead of taking it as absent)
+        .filter((item) => opts?.strict || !!item.instance_id)
     );
-    const items = res.items ?? [];
-    return items
-      .filter((item) => {
-        const name = item.metadata?.name ?? "";
-        return opts?.namePrefix ? name.startsWith(opts.namePrefix) : true;
-      })
-      .map((item) => ({
-        instance_id: item.metadata?.id ?? "",
-        name: item.metadata?.name ?? "",
-        status: item.status?.state?.name,
-        public_ip: normalizeIp(
-          item.status?.networkInterfaces?.[0]?.publicIpAddress?.address,
-        ),
-      }))
-      .filter((item) => !!item.instance_id);
   }
 }

@@ -24,6 +24,9 @@ export type {
 /** The @cocalc/cloud SDK calls the generic lifecycle code makes. */
 export type ManagedComputeCloud = CloudProvider & {
   getInstance: NonNullable<CloudProvider["getInstance"]>;
+  /** every instance whose name starts with namePrefix, with the id the
+   * provider assigned it (all pages) */
+  listInstances: NonNullable<CloudProvider["listInstances"]>;
 };
 
 export interface ManagedComputeProviderContext {
@@ -194,6 +197,33 @@ export interface ManagedComputeProviderAdapter {
     pricingModel: "spot" | "on_demand",
     creds: any,
   ): Promise<void>;
+  /** The id of the instance with this exact name in `scope` (its region,
+   * and zone where names are unique per zone), or undefined when there is
+   * none. Throws when the provider cannot be asked or cannot see that scope,
+   * and when more than one instance has the name: a lookup that cannot
+   * tell must never answer "none". */
+  findInstanceIdByName(
+    name: string,
+    scope: { region: string; zone?: string | null },
+    creds: any,
+    /** ids of instances known not to be the VM's (conflicting ones) */
+    exclude?: string[],
+  ): Promise<string | undefined>;
+  /** Whether an instance with this id exists in `scope` (its region, and
+   * zone where names are unique per zone). Throws when the provider cannot
+   * be asked or cannot see that scope: never "gone" then. */
+  instanceExists(
+    instanceId: string,
+    scope: { region: string; zone?: string | null },
+    creds: any,
+  ): Promise<boolean>;
+  /** Where instance names are unique: per zone (GCP, whose instance id is
+   * its name) or per provider account (Nebius). */
+  readonly instanceNamesUniquePer: "zone" | "account";
+  /** The provider account these creds act in (GCP project, Nebius parent
+   * project): a create records it, and a lookup in another account fails
+   * rather than finding "none" there. */
+  scopeAccount(creds: any): string | undefined;
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;
