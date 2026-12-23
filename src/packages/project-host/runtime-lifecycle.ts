@@ -99,8 +99,6 @@ function assertNoNewerRestart(project_id: string, revision?: number): void {
       `stale runtime lifecycle for project ${project_id}: requested ${requested ?? "no revision"}, a restart with ${abandoned} came later`,
     );
   }
-  // from here on the start's own revision keeps older ones out
-  abandonedRestarts.delete(project_id);
 }
 
 function busyError(project_id: string): Error {
@@ -216,6 +214,9 @@ export async function withProjectRuntimeLifecycle<T>({
       require_revision,
       allow_unversioned,
     });
+    // Only now that the start's own revision is stored does it keep older
+    // starts out by itself.
+    if (is_start) abandonedRestarts.delete(project_id);
     return await fn();
   } finally {
     queue.running = undefined;

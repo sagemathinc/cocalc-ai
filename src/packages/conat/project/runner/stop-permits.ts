@@ -11,6 +11,8 @@ import { uuid } from "@cocalc/util/misc";
 // withdraw it when it goes on; the runner refuses a call whose permit is gone.
 //
 // Permits live in this process: only for a caller in the runner's own process.
+// The project host's agent worker is another process, so a stop with a permit
+// from there would always be refused as too late.
 const permits = new Set<string>();
 
 export function grantStopPermit(): { permit: string; withdraw: () => void } {

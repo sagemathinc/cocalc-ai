@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import * as projects from "./sqlite/projects";
 import { getProject, upsertProject } from "./sqlite/projects";
 import {
   applyProjectRuntimeAuthorityUpdate,
+  noteAbandonedRestart,
   MAX_QUEUED_LIFECYCLE_OPERATIONS_PER_PROJECT,
   replyWithin,
   resetProjectRuntimeLifecycleForTesting,
@@ -371,6 +373,30 @@ describe("project runtime lifecycle", () => {
         expect(events.slice(3)).toEqual(["keys 6", "start 7"]);
       },
     );
+
+    test("a restart that gave up counts until a newer start is stored", async () => {
+      noteAbandonedRestart(project_id, 7);
+      const events: string[] = [];
+      const start = (revision: number) =>
+        withProjectRuntimeLifecycle({
+          project_id,
+          revision,
+          is_start: true,
+          fn: async () => {
+            events.push(`start ${revision}`);
+          },
+        });
+      const store = jest
+        .spyOn(projects, "upsertProject")
+        .mockImplementation(() => {
+          throw Error("disk full");
+        });
+      await expect(start(7)).rejects.toThrow("disk full");
+      store.mockRestore();
+      await expect(start(6)).rejects.toThrow("a restart with 7 came later");
+      await start(7);
+      expect(events).toEqual(["start 7"]);
+    });
 
     test("others wait for it without a limit", async () => {
       const { events, running, finish } = hang();
