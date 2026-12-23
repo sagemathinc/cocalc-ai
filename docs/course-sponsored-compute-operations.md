@@ -351,8 +351,9 @@ person records for each site, with their name and the time:
 
 - whether course funding is available there: `compute_sponsorship_enabled`,
   `compute_vm_course_funding_enabled`, and the proof that all bays allow it;
-- whether any migration in the release has to run before its hubs start. If so, the
-  release needs its own plan, as the hubs start first here;
+- by the release coordinator: every migration in the release, and for each whether
+  the new hubs can start before it. If one can't, the release needs its own plan, as
+  the hubs start first here;
 - everything that is still funded this way: course VMs, home volumes with or
   without a VM, reservations being made, and VMs and volumes that were switched to
   personal funding.
