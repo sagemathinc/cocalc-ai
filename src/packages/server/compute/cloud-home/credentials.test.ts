@@ -102,8 +102,31 @@ test("mint asks for read-write on both prefixes and logs without secrets", async
     prefixes: ["vols/v1a2b3/", "lock/vols/v1a2b3/"],
     reason: "start",
     expires_at: "2026-12-16T15:00:00.000Z",
+    ended_by: "2026-12-16T15:05:00.000Z",
   });
   expect(JSON.stringify(log.mock.calls)).not.toContain("SECRET");
+});
+
+test("a slow answer: replaced early, but not taken for expired early", async () => {
+  // Its lifetime may have begun as late as the answer came.
+  let time = new Date("2026-12-16T12:00:00Z");
+  const fetch_impl = jest.fn(async () => {
+    time = new Date("2026-12-16T12:50:00Z");
+    return await okFetch()("");
+  });
+  const { expires_at } = await mintCloudVolumeCredentials({
+    ...base,
+    now: () => time,
+    role: "home",
+    reason: "start",
+    fetch_impl: fetch_impl as any,
+    log: jest.fn(),
+  });
+  expect(expires_at.toISOString()).toBe("2026-12-16T15:00:00.000Z");
+  expect(mockAuditEvents[0].details).toMatchObject({
+    expires_at: "2026-12-16T15:00:00.000Z",
+    ended_by: "2026-12-16T15:55:00.000Z",
+  });
 });
 
 test("a credential that only reads HEAD is read-only, and its retirement says so", async () => {
@@ -274,6 +297,7 @@ describe("durable audit of credentials (compute_resource_events)", () => {
         permission: "object-read-write",
         credential_id: creds.credential_id,
         expires_at: "2026-12-16T15:00:00.000Z",
+        ended_by: "2026-12-16T15:05:00.000Z",
       },
     });
     expect(mockAuditEvents[1].details.credential_id).toBeNull();

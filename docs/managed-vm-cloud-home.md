@@ -1,7 +1,8 @@
 # Cloud /home for managed VMs
 
 **In development.** The code is in `src/packages/server/compute/cloud-home/`.
-Nothing calls it yet, and nothing offers or accepts a cloud /home.
+Nothing calls it yet, except that an account's deletion also deletes its volumes
+([Deleting a volume](#deleting-a-volume)). Nothing offers or accepts a cloud /home.
 
 A managed VM with a cloud /home keeps `/home/user` in Cloudflare R2, as one
 encrypted `sb-cloud` volume. The VM's own disk is a working copy: restored when
@@ -299,7 +300,73 @@ The credential for the hub's own reading of HEAD (`verify`) is always read-only.
 
 ## Deleting a volume
 
-The hub deletes its copy of the volume's password first, and then the volume's
-objects in R2. Neither step alone is enough: someone who had a shell on the VM
-may still have the password, and until the objects are gone they exist, only
-encrypted.
+A volume is treated like a persistent disk. It is deleted only if its owner deletes
+the VM together with its /home, or deletes the /home that a deleted VM left, or if
+the owner's account is deleted. **Not because funding ended or is missing**, for a
+course or anyone else, and not because the system deletes the VM. The table
+refuses a deletion without a reason of these three, a time and, except for an
+account that the system deletes, a person. If disks get a rule that ends their
+storage after a time and notices, a volume needs the same rule and a reason of its
+own.
+
+Whether /home goes with the VM is one argument of `decideCloudHomeOfDeletedVm`
+(`delete_home`). If it stays, nothing changes for the volume: it remains its
+owner's. The owner can delete it later (`deleteCloudVolumeOfDeletedVm`), once the
+provider has confirmed the VM's deletion.
+
+1. **The request** (`deletion-request.ts`), in one transaction with the deletion of
+   the VM or the account. It erases the hub's copy of the password, so the hub can't
+   open the volume from then on. This can't be undone. No new save or restore can
+   start. Older backups of the database still have the encrypted password until they
+   expire.
+2. **The objects in R2** (`deletion.ts`), only once the provider's deletion of the VM
+   is confirmed and every credential that could write to the volume has expired
+   (up to 3 hours after it was issued, and 5 minutes for clocks that differ:
+   `ended_by` in its event). Both lists are read and checked before the first object
+   is deleted: each must be whole (`volume-list.ts`), and each object under
+   `vols/<id>/` or `lock/vols/<id>/`. The credential is limited to these as well.
+3. **The row**, only once no object is left and its billing is closed.
+
+Neither of the first two is enough alone: someone who had a shell on the VM may
+still have the password, and until the objects are gone they exist, only encrypted.
+A VM that still runs keeps the password and its credential. The credential can write
+until it expires. That is why the objects wait for both.
+
+**Locks** are taken in one order: the account's fence (`rehome-fence.ts`), the VM,
+the volume. A volume is created only under the fence, and an account's deletion holds
+it until it is committed. So the deletion finds every volume, and it locks no VM.
+
+`cleanUpDeletedCloudVolumes` does steps 2 and 3. It goes on where a hub that died
+left off. A try that fails is repeated after 5 minutes, then 10, 20 and so on up to a
+day, 10 times in all. `cleanup_error` says why. To try again, set
+`cleanup_attempts=0, cleanup_next_at=NOW()` on the row.
+
+`alertStuckCloudVolumeDeletions` alerts every day about deletions whose tries are
+used up, or that aren't finished after 3 days, whatever the reason. It fails if no
+admin can be told.
+
+Nothing runs these two yet. Before a volume can exist, every bay must run both, as
+two separate maintenance tasks: a cleanup that hangs must not hold up the alert.
+More is missing then:
+
+- `volume-list.ts` accepts only the form of S3's documentation, and it was never run
+  against R2. First, an operator runs `check-volume-list.ts` on staging, for a prefix
+  with more than one page. It only reads, and prints the form of the answers without
+  names, keys or tokens. That form becomes a fixture of the tests.
+- An account's deletion marks its volumes only on the account's home bay. A volume is
+  created only there, but an account can move to another bay later. With several bays,
+  the others need a sweep.
+- It doesn't delete the account's VMs, and the objects of a volume stay until its VM
+  is gone.
+- Whatever gives a VM a credential that can write must do so under the same fence, and
+  not for a volume that is being deleted.
+
+**Before the deploy**, the schema update comes first, as always: deleting an
+account reads `compute_cloud_volumes`. (A hub whose database doesn't have the table
+yet still deletes accounts: there is no volume then.) The update adds the
+constraint `compute_cloud_volumes_deletion_request`. So before it, an operator
+confirms that no row violates it. Otherwise the schema update fails when the hub
+starts.
+
+An upload that was cut off can leave parts in R2 that no list shows. R2 removes them
+if the bucket has a lifecycle rule that aborts unfinished uploads.
