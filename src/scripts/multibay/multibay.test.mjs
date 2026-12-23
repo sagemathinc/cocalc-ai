@@ -4946,6 +4946,281 @@ describe("managed egress notices", () => {
   });
 });
 
+describe("a course's kept disks when the instructor is on the other bay", () => {
+  // Bob's VM and home volume are on his bay. Alice's course paid for them, so its
+  // credit is only known on her bay, and each is told at their own home bay.
+  const id = Object.fromEntries(
+    [
+      "pool",
+      "grant",
+      "hold",
+      "epoch",
+      "vm",
+      "volume",
+      "vmHold",
+      "volumeHold",
+    ].map((name) => [name, randomUUID()]),
+  );
+  const HOURLY = 0.01;
+  const PERIOD = 30 * 24 * HOURLY; // for one of the two disks
+  const iso = (days) => new Date(Date.now() + days * 86_400_000).toISOString();
+
+  const sql = async (bay, text, params = []) =>
+    await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       return (await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)})).rows;`,
+    );
+
+  const binding = (kind) => ({
+    resource_kind: kind === "vm" ? "compute-vm" : "compute-volume",
+    source: {
+      kind: "course",
+      pool_id: id.pool,
+      grant_id: id.grant,
+      payer_account_id: alice.account_id,
+    },
+    payer_account_id: alice.account_id,
+    payer_authority_epoch: id.epoch,
+    reservation_id: id[`${kind}Hold`],
+    funding_epoch: id[`${kind}Hold`],
+    resource_id: id[kind],
+    resource_generation: 1,
+    owner_account_id: bob.account_id,
+    owning_bay_id: ATTACHED,
+    lane: "prepaid",
+    authorized_usd: "1",
+    protected_usd: "0",
+    egress_usd: "0",
+    authorized_until: iso(-4),
+    stop_at: iso(-4),
+    storage_delete_at: iso(-1),
+  });
+
+  /** The course's unspent credit, on Alice's bay. */
+  const credit = async (usd) => {
+    for (const table of ["compute_funding_pools", "compute_funding_grants"])
+      await sql(
+        SEED,
+        `UPDATE ${table} SET authorized_usd=spent_usd+$2::numeric WHERE id=$1`,
+        [id[table === "compute_funding_pools" ? "pool" : "grant"], usd],
+      );
+  };
+
+  // (in a process of its own, as nothing is cached there)
+  const sweep = async () =>
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `await server("compute/funding/course-retention.js").sweepCourseRetentions();`,
+      { fresh: true, timeoutMs: 180_000 },
+    );
+  const periods = async (kind) =>
+    await sql(
+      ATTACHED,
+      "SELECT state,reason,delete_at,notices FROM compute_course_retentions WHERE resource_id=$1 ORDER BY started_at",
+      [id[kind]],
+    );
+  /** The next sweeps come so many days later. */
+  const pass = async (days) =>
+    await sql(
+      ATTACHED,
+      `UPDATE compute_course_retentions r SET started_at=started_at-d.i,delete_at=delete_at-d.i,
+         notices=(SELECT COALESCE(jsonb_object_agg(key,value || jsonb_build_object('delivered_at',(value->>'delivered_at')::timestamptz-d.i)),'{}')
+           FROM jsonb_each(r.notices))
+       FROM (SELECT make_interval(days=>$2::integer) AS i) d
+       WHERE owner_account_id=$1`,
+      [bob.account_id, days],
+    );
+  /** What an account sees about the VM, in its own notification list. */
+  const told = async (account) =>
+    (await account.client.call("notifications.list", { limit: 200 })).filter(
+      ({ summary }) =>
+        summary?.resource_id === id.vm &&
+        summary?.lifecycle_phase === "scheduled",
+    );
+  const toldBoth = async (count) => {
+    for (const account of [alice, bob])
+      await eventually(async () => (await told(account)).length === count, {
+        what: `${count} notices for ${account === alice ? "alice" : "bob"}`,
+      });
+  };
+
+  before(async () => {
+    assert.deepEqual([alice.home_bay_id, bob.home_bay_id], [SEED, ATTACHED]);
+    const course = {
+      payer: alice.account_id,
+      student: bob.account_id,
+      id,
+      from: iso(-60),
+      to: iso(60),
+      bindings: [binding("vm"), binding("volume")],
+    };
+    // as after the hold for the stopped disks was settled
+    await runInBay(
+      cluster,
+      SEED,
+      `const c = ${JSON.stringify(course)};
+       const { randomUUID } = require("crypto");
+       const getPool = require("@cocalc/database/pool").default;
+       const q = async (text, params) => await getPool().query(text, params);
+       await q("INSERT INTO account_funding_authorities (payer_account_id,epoch,home_bay_id,state) VALUES ($1,$2,$3,'active') ON CONFLICT (payer_account_id) DO UPDATE SET epoch=EXCLUDED.epoch",
+         [c.payer, c.id.epoch, ${JSON.stringify(SEED)}]);
+       await q("INSERT INTO account_funding_holds (id,payer_account_id,source_kind,source_id,lane,authorized_usd,remaining_usd) VALUES ($1,$2,'course-pool',$3,'prepaid',10,10)",
+         [c.id.hold, c.payer, c.id.pool]);
+       await q("INSERT INTO compute_funding_pools (id,payer_account_id,course_project_id,course_instance_id,hold_id,operation_id,request_hash,lane,authorized_usd,spent_usd,starts_at,ends_at,state) VALUES ($1,$2,$3,$3,$4,$3,'x','prepaid',2,2,$5,$6,'active')",
+         [c.id.pool, c.payer, randomUUID(), c.id.hold, c.from, c.to]);
+       await q("INSERT INTO compute_funding_grants (id,pool_id,beneficiary_account_id,authorized_usd,spent_usd,starts_at,ends_at,state) VALUES ($1,$2,$3,2,2,$4,$5,'active')",
+         [c.id.grant, c.id.pool, c.student, c.from, c.to]);
+       for (const b of c.bindings)
+         await q("INSERT INTO compute_funding_reservations (id,payer_account_id,pool_id,grant_id,resource_id,resource_generation,resource_kind,funding_epoch,operation_id,request_hash,pricing_snapshot,authorized_usd,spent_usd,released_usd,protected_usd,authorized_until,state) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$1,'x',$8,1,1,0,0,$9,'settled')",
+           [b.reservation_id, c.payer, c.id.pool, c.id.grant, b.resource_id, b.resource_kind, b.funding_epoch, { binding: b, request: {} }, b.authorized_until]);`,
+    );
+    const rate = { hourly_cost_usd: `${HOURLY}`, pricing_snapshot: {} };
+    const funding = (kind) => ({
+      source: binding(kind).source,
+      binding: binding(kind),
+      funding_epoch: id[`${kind}Hold`],
+      committed_usd: "0",
+      retention_agreement: { version: 2 },
+    });
+    await sql(
+      ATTACHED,
+      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,instance_generation,stop_generation,
+         state,desired_state,boot_disk_id,metadata,effective_pricing_model,desired_pricing_model,created_at,ready_at,stopped_at,billing_updated_at)
+       VALUES ($1,$2,$3,'kept-vm',$4,2,'nebius','region',1,1,'stopped','stopped','disk',$5,'on_demand','on_demand',NOW()-interval '9 days',NOW()-interval '9 days',NOW()-interval '4 days',NOW())`,
+      [
+        id.vm,
+        bob.account_id,
+        ATTACHED,
+        `${id.vm}.example`,
+        { billing: { course_funding: funding("vm"), stopped_rate: rate } },
+      ],
+    );
+    await sql(
+      ATTACHED,
+      `INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,role,funding_mode,size_gb,desired_size_gb,effective_size_gb,
+         state,desired_state,attachment_state,attachment_generation,created_at,ready_at,billing_updated_at,metadata)
+       VALUES ($1,'kept-volume',$2,$3,'nebius','region','home','account-prepaid',1,1,1,'ready','ready','detached',0,NOW()-interval '9 days',NOW()-interval '9 days',NOW(),$4)`,
+      [
+        id.volume,
+        bob.account_id,
+        ATTACHED,
+        { billing: { course_funding: funding("volume"), rate } },
+      ],
+    );
+    await turn("yes");
+  });
+
+  const turn = async (value) =>
+    await sql(
+      ATTACHED,
+      `INSERT INTO server_settings (name,value) VALUES ('compute_vm_course_retention_enabled',$1)
+       ON CONFLICT (name) DO UPDATE SET value=$1`,
+      [value],
+    );
+
+  after(async () => {
+    await turn("no");
+    for (const table of ["compute_vms", "compute_volumes"])
+      await sql(ATTACHED, `DELETE FROM ${table} WHERE owner_account_id=$1`, [
+        bob.account_id,
+      ]);
+  });
+
+  it("starts nothing while the course's credit on the other bay covers both disks", async () => {
+    await credit(2 * PERIOD + 0.01);
+    await sweep();
+    assert.deepEqual(await periods("vm"), []);
+    assert.deepEqual(await periods("volume"), []);
+  });
+
+  it("starts both and tells each on their own bay when it covers only one", async () => {
+    await credit(1.5 * PERIOD);
+    await sweep();
+    for (const kind of ["vm", "volume"])
+      assert.deepEqual(
+        (await periods(kind)).map(({ state }) => state),
+        ["active"],
+      );
+    await toldBoth(1);
+    const [forAlice] = await told(alice);
+    const [forBob] = await told(bob);
+    assert.match(forAlice.summary.title, /of a student will be deleted/);
+    assert.match(forBob.summary.body_markdown, /move it to your own funding/);
+    // stored where each of them is at home, and nowhere else
+    for (const [bay, account] of [
+      [SEED, alice],
+      [ATTACHED, bob],
+    ]) {
+      const rows = await sql(
+        bay,
+        `SELECT DISTINCT t.target_account_id AS id FROM notification_targets t JOIN notification_events e USING (event_id)
+         WHERE e.payload_json->>'resource_id'=$1`,
+        [id.vm],
+      );
+      assert.deepEqual(
+        rows.map((row) => row.id),
+        [account.account_id],
+      );
+    }
+    // the same sweep again sends nothing twice
+    await sweep();
+    await toldBoth(1);
+  });
+
+  it("ends when credit is added on the other bay, and goes on when it is gone", async () => {
+    await credit(2 * PERIOD + 0.01);
+    await sweep();
+    const [ended] = await periods("vm");
+    assert.deepEqual([ended.state, ended.reason], ["ended", "course-funded"]);
+    await credit(0);
+    await sweep();
+    assert.equal((await periods("vm")).length, 2);
+    await toldBoth(2);
+  });
+
+  it("changes nothing while the other bay doesn't answer, and goes on when it does", async () => {
+    await pass(23);
+    const before = await periods("vm");
+    let sweeping;
+    cluster.signal(SEED, "SIGSTOP");
+    try {
+      sweeping = sweep();
+      sweeping.catch(() => {});
+      await sleep(20_000);
+      assert.deepEqual(await periods("vm"), before);
+    } finally {
+      cluster.signal(SEED, "SIGCONT");
+    }
+    await sweeping;
+    await toldBoth(3);
+  });
+
+  it("deletes after both got the notices 7 days and 1 day before", async () => {
+    await pass(6);
+    await sweep();
+    await toldBoth(4);
+    const deletion = async () =>
+      (
+        await sql(
+          ATTACHED,
+          "SELECT desired_state FROM compute_vms WHERE id=$1",
+          [id.vm],
+        )
+      )[0].desired_state;
+    assert.equal(await deletion(), "stopped");
+    await pass(2);
+    await sweep();
+    assert.equal(await deletion(), "deleted");
+    assert.deepEqual(
+      (await periods("vm")).map(({ state }) => state),
+      ["ended", "deleted"],
+    );
+  });
+});
+
 describe("membership-seat order fulfillment across bays", () => {
   // Commercial orders live on the seed; membership packages are account-home
   // state. Recording fulfillment on the seed for a customer homed on the

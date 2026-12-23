@@ -11,6 +11,26 @@ Table({
   rules: {
     primary_key: "id",
     pg_indexes: ["resource_id", "owning_bay_id"],
+    pg_constraints: [
+      {
+        // both are told, or it isn't deleted
+        name: "compute_course_retentions_active",
+        type: "check",
+        expression:
+          "state <> 'active' OR (payer_account_id IS NOT NULL AND hold IS NULL)",
+      },
+      {
+        name: "compute_course_retentions_held",
+        type: "check",
+        expression: "state <> 'held' OR hold IS NOT NULL",
+      },
+      {
+        name: "compute_course_retentions_decided",
+        type: "check",
+        expression:
+          "(decided_at IS NULL) = (decided_by IS NULL) AND (decided_at IS NULL OR payer_account_id IS NOT NULL OR hold IS DISTINCT FROM 'instructor')",
+      },
+    ],
     pg_custom_indexes: [
       {
         name: "compute_course_retentions_open_unique",
@@ -46,8 +66,7 @@ Table({
     state: {
       type: "string",
       not_null: true,
-      pg_check:
-        "CHECK (state IN ('active','held','ended','deleted')) CHECK (state<>'active' OR (payer_account_id IS NOT NULL AND hold IS NULL)) CHECK (state<>'held' OR hold IS NOT NULL)",
+      pg_check: "CHECK (state IN ('active','held','ended','deleted'))",
       desc: "held: not deleted before an admin decides.",
     },
     hold: {
@@ -61,8 +80,6 @@ Table({
     // The sweep does the rest.
     decided_at: {
       type: "timestamp",
-      pg_check:
-        "CHECK ((decided_at IS NULL)=(decided_by IS NULL)) CHECK (decided_at IS NULL OR payer_account_id IS NOT NULL OR hold IS DISTINCT FROM 'instructor')",
       desc: "When an admin decided to go on with a new full period.",
     },
     decided_by: { type: "uuid", desc: "That admin." },
