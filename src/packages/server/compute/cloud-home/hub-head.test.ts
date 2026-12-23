@@ -5,8 +5,10 @@
 
 // The hub's own sb-cloud runs, with a double for the process: which
 // credential, secrets only in private files that are gone afterwards, the key
-// file passed and learned, and what each answer means.
+// file passed and learned, and what each answer means. A volume's pause is on a real
+// database.
 
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -18,6 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { after, before, getPool } from "@cocalc/server/test";
 import { cloudHomeConfigFromSettings } from "./config";
 import {
   hubHeadRetryMayHelp,
@@ -44,7 +47,8 @@ jest.mock("./sb-cloud-binary", () => ({
 const SNAPSHOT = "ab".repeat(32);
 const KEY_FILE = "0123456789abcdef".repeat(4);
 const volume = {
-  id: "0f8a2c1e-1111-4111-8111-111111111111",
+  id: randomUUID(),
+  owner_account_id: "0f8a2c1e-4444-4444-8444-444444444444",
   vm_id: "0f8a2c1e-2222-4222-8222-222222222222",
   role: "home" as const,
   bucket: "vm-home",
@@ -58,13 +62,53 @@ const exited = (exit_code: number, json: unknown): HubSbCloudResult => ({
   stdout_cut: false,
 });
 const NONE = exited(0, { head: null });
+const other = { ...volume, id: randomUUID() };
+
+beforeAll(async () => {
+  await before({ noConat: true });
+  for (const { id, owner_account_id } of [volume, other]) {
+    await getPool().query(
+      `INSERT INTO compute_cloud_volumes
+         (id, owner_account_id, owning_bay_id, role, state)
+       VALUES ($1, $2, 'bay-0', 'home', 'ready')`,
+      [id, owner_account_id],
+    );
+  }
+}, 60_000);
+afterAll(after);
+
+const setRow = (set: string) =>
+  getPool().query(`UPDATE compute_cloud_volumes SET ${set} WHERE id=$1`, [
+    volume.id,
+  ]);
+/** nothing is known of earlier reads, neither here nor on the row */
+async function forget() {
+  resetHubHeads();
+  await setRow("head_pauses=NULL, head_paused_until=NULL");
+}
+/** only the time of day: the database needs the timers */
+const fakeDate = () =>
+  jest.useFakeTimers({
+    doNotFake: [
+      "nextTick",
+      "setImmediate",
+      "clearImmediate",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "queueMicrotask",
+      "performance",
+      "hrtime",
+    ],
+  });
 
 let seen: any;
 let parent: string;
 let ttlMs: number;
-beforeEach(() => {
+beforeEach(async () => {
   process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
-  resetHubHeads();
+  await forget();
   mockLearned.length = 0;
   seen = { runs: [], mints: [], retired: [] };
   parent = "parent-1";
@@ -134,6 +178,7 @@ test("reads HEAD with a read-only credential, and secrets only in private files"
   ]);
   const [run] = seen.runs;
   expect(run.kind).toBe("head");
+  expect(run.owner).toBe(volume.owner_account_id);
   expect(run.command).toEqual(["/opt/sb-cloud", "status", "--json"]);
   // everything it gets, and nothing of the hub's own environment
   const dir = dirname(run.env.SBCLOUD_CREDS);
@@ -180,7 +225,7 @@ test("a slow open is 'still opening', never an empty volume or a failure", async
     [exited(137, "")],
     [exited(1, { head: null, key_problem: "not-all-tried" }), "not-all-tried"],
   ] as [HubSbCloudResult, string?][]) {
-    resetHubHeads();
+    await forget();
     expect(await read(answer)).toEqual(
       problem ? { ...opening, problem } : opening,
     );
@@ -218,7 +263,7 @@ test("only an explicit null is 'none'; anything else is unknown, with the reason
 
 /** what a read of this answer says, and whether it is ever tried again */
 async function readAndRetry(answer: HubSbCloudResult) {
-  resetHubHeads();
+  await forget();
   const head = await read(answer);
   if (head.kind !== "unknown") throw new Error(head.kind);
   return [head.reason, hubHeadRetryMayHelp(head.reason, 1)];
@@ -280,7 +325,7 @@ test("(real processes) too much output, then no end: not retried", async () => {
     const head = async (script: string, timeoutMs: number) => {
       writeFileSync(binary, `#!/bin/sh\n${script}\n`);
       chmodSync(binary, 0o755);
-      resetHubHeads();
+      await forget();
       return await readCloudVolumeHeadOnHub(volume, {
         ...deps(NONE),
         binary: async () => binary,
@@ -313,36 +358,81 @@ test("(real processes) too much output, then no end: not retried", async () => {
   }
 }, 40_000);
 
-test("a volume that uses up its runs is left alone for a while, longer each time", async () => {
-  jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
-  const later = (ms: number) => jest.setSystemTime(Date.now() + ms);
-  const MIN = 60_000;
+test("a volume that uses up its runs is left alone for a while, longer each time, also after a restart", async () => {
   const kill = exited(-1, "");
+  const row = async () =>
+    (
+      await getPool().query(
+        `SELECT head_pauses, head_paused_until,
+                EXTRACT(EPOCH FROM head_paused_until - NOW()) / 60 AS minutes
+           FROM compute_cloud_volumes WHERE id=$1`,
+        [volume.id],
+      )
+    ).rows[0];
+  const over = () => setRow("head_paused_until=NOW()");
   for (const minutes of [10, 20, 40, 80, 160, 320, 360, 360]) {
-    expect(await read(kill)).toMatchObject({ reason: "opening" });
+    expect(await read(kill)).toEqual({ kind: "unknown", reason: "opening" });
     const runs = seen.runs.length;
-    const until = new Date(Date.now() + minutes * MIN);
-    later(minutes * MIN - 1);
+    const { minutes: left, head_paused_until } = await row();
+    expect(Number(left)).toBeGreaterThan(minutes - 1);
+    expect(Number(left)).toBeLessThanOrEqual(minutes);
+    // what this process remembers makes no difference
+    resetHubHeads();
     expect(await read(NONE)).toEqual({
       kind: "unknown",
       reason: "paused",
-      paused_until: until,
+      paused_until: head_paused_until,
     });
     expect(seen.runs).toHaveLength(runs);
     // the others aren't held up
-    const other = { ...volume, id: "0f8a2c1e-3333-4333-8333-333333333333" };
     expect(await read(NONE, other)).toEqual({ kind: "none" });
-    later(1);
+    await over();
   }
   // also if sb-cloud itself says that it ran out of time
   await read(exited(1, { key_problem: "not-all-tried" }));
   expect(await read(NONE)).toMatchObject({ reason: "paused" });
-  later(360 * MIN);
+  await over();
   // once it opens, it starts again from the shortest
   expect(await read(NONE)).toEqual({ kind: "none" });
+  expect(await row()).toMatchObject({
+    head_pauses: 0,
+    head_paused_until: null,
+  });
   await read(kill);
-  later(10 * MIN);
-  expect(await read(NONE)).toEqual({ kind: "none" });
+  expect(Number((await row()).minutes)).toBeLessThanOrEqual(10);
+});
+
+test("what a run said counts, whatever fails after it", async () => {
+  const cut: HubSbCloudResult = { kind: "timeout", stdout_cut: true };
+  // the pause can't be stored
+  await getPool().query(
+    "ALTER TABLE compute_cloud_volumes RENAME COLUMN head_pauses TO x",
+  );
+  try {
+    expect(await read(cut)).toEqual({ kind: "unknown", reason: "no-result" });
+    expect(await read(NONE)).toEqual({ kind: "none" });
+  } finally {
+    await getPool().query(
+      "ALTER TABLE compute_cloud_volumes RENAME COLUMN x TO head_pauses",
+    );
+  }
+  // its directory can't be removed
+  const rm = jest.spyOn(jest.requireActual("node:fs/promises"), "rm");
+  try {
+    for (const [answer, expected] of [
+      [NONE, { kind: "none" }],
+      [exited(5, ""), { kind: "unknown", reason: "head-problem" }],
+      [exited(2, ""), { kind: "unknown", reason: "no-result" }],
+    ] as const) {
+      rm.mockRejectedValueOnce(new Error("EMFILE"));
+      expect(await read(answer)).toEqual(expected);
+      const dir = dirname(seen.runs.at(-1).env.SBCLOUD_CREDS);
+      expect(existsSync(dir)).toBe(true);
+      rmSync(dir, { recursive: true });
+    }
+  } finally {
+    rm.mockRestore();
+  }
 });
 
 test("a volume has only one run at a time, so it can't take every turn", async () => {
@@ -385,7 +475,8 @@ test("every retry of a read has a limit; what would only fail again is never ret
     [1, 2, 3, 4, 5, 6, 100].filter((n) => hubHeadRetryMayHelp(reason, n));
   expect(allowed("opening")).toEqual([1, 2]);
   expect(allowed("busy")).toEqual([1, 2, 3, 4]);
-  expect(allowed("paused")).toEqual([1, 2, 3, 4]);
+  // (no attempt: nothing was run)
+  expect(allowed("paused")).toEqual([1, 2, 3, 4, 5, 6, 100]);
   expect(allowed("failed")).toEqual([1, 2, 3, 4]);
   expect(allowed("key-problem")).toEqual([]);
   expect(allowed("head-problem")).toEqual([]);
@@ -393,7 +484,7 @@ test("every retry of a read has a limit; what would only fail again is never ret
 });
 
 test("a credential is reused while it outlasts a run, and retired when replaced", async () => {
-  jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+  fakeDate();
   for (let i = 0; i < 3; i++) await read(NONE);
   expect(seen.mints).toHaveLength(1);
   // 8 minutes left: too little for a run that waits 5 and takes 3
@@ -417,7 +508,7 @@ test("a credential is reused while it outlasts a run, and retired when replaced"
   await read(NONE);
   expect(seen.mints).toHaveLength(4);
   // each volume has its own
-  await read(NONE, { ...volume, id: "0f8a2c1e-3333-4333-8333-333333333333" });
+  await read(NONE, other);
   expect(seen.mints).toHaveLength(5);
 });
 

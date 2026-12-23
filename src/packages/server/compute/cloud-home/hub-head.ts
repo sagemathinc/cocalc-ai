@@ -15,13 +15,15 @@
 // known; running out of time then says nothing about the volume or its saves.
 //
 // Such a volume must not keep the hub from the others: a run has little time and
-// CPU time, a volume has only one run at a time, and one that used them up isn't
-// opened again for a while (longer each time).
+// CPU time, a volume has only one run at a time, its owner only some of the places
+// (hub-run.ts), and one that used up its run isn't opened again for a while (longer
+// each time). That pause is on the volume's row, so it outlasts a restart.
 //
 // The credential is reused (in memory) while it has enough time left, instead
 // of one per save; it is retired (logged) when replaced.
 
 import getLogger from "@cocalc/backend/logger";
+import getPool from "@cocalc/database/pool";
 import { getCloudHomeConfig, type CloudHomeConfig } from "./config";
 import {
   mintCloudVolumeCredentials,
@@ -67,30 +69,34 @@ export type HubHead =
   | { kind: "head"; generation: number; snapshot: string }
   /** no HEAD in R2; possibly no repository there either */
   | { kind: "none" }
-  /** Couldn't tell. Never an empty or new volume, and not a failed save.
-   * Nothing here retries: ask again only as hubHeadRetryMayHelp allows, else
-   * alert. */
-  | {
-      kind: "unknown";
-      /**
-       * - opening: it takes more time or CPU time than one run may (or something
-       *   else killed the run).
-       * - paused: "opening" lately, so nothing was run. Ask again after
-       *   `paused_until`.
-       * - busy: the hub had no turn for it in time, or is reading it already.
-       * - key-problem: the password doesn't open the volume. Alert.
-       * - head-problem: HEAD is there but broken (exit 5). Alert: only a
-       *   person may repair it (sb-cloud repair-head).
-       * - no-result: the output was cut (also of a run that was then killed), or
-       *   isn't what sb-cloud prints for this, or it doesn't know our arguments
-       *   (exit 2). Alert: the next run would do the same.
-       * - failed: anything else. May last, also because the password is wrong:
-       *   an sb-cloud without key_problem doesn't say so.
-       */
-      reason: HubHeadUnknownReason;
-      problem?: SbCloudKeyProblem;
-      paused_until?: Date;
-    };
+  | HubHeadUnknown;
+
+/** Couldn't tell. Never an empty or new volume, and not a failed save. Whatever
+ * needed to know (volumes.ts) returns this as it is, and has recorded nothing.
+ * Nothing here retries: ask again only as hubHeadRetryMayHelp allows, else
+ * alert. */
+export interface HubHeadUnknown {
+  kind: "unknown";
+  /**
+   * - opening: it takes more time or CPU time than one run may (or something
+   *   else killed the run).
+   * - paused: "opening" lately, so nothing was run. Ask again after
+   *   `paused_until`.
+   * - busy: the hub had no turn for it in time, or is reading it already.
+   * - key-problem: the password doesn't open the volume. Alert.
+   * - head-problem: HEAD is there but broken (exit 5). Alert: only a
+   *   person may repair it (sb-cloud repair-head).
+   * - no-result: the output was cut (also of a run that was then killed), or
+   *   isn't what sb-cloud prints for this, or it doesn't know our arguments
+   *   (exit 2). Alert: the next run would do the same.
+   * - failed: anything else. May last, also because the password is wrong:
+   *   an sb-cloud without key_problem doesn't say so.
+   */
+  reason: HubHeadUnknownReason;
+  problem?: SbCloudKeyProblem;
+  /** (with "paused") */
+  paused_until?: Date;
+}
 
 export type HubHeadUnknownReason =
   | "opening"
@@ -103,7 +109,9 @@ export type HubHeadUnknownReason =
 
 /** Whether reading HEAD again may help. False: alert. As with
  * sbCloudRetryMayHelp, the caller must count its attempts, also across restarts
- * of the hub: `attempts` made so far without an answer, this one included. */
+ * of the hub: `attempts` made so far without an answer, this one included.
+ * "paused" is no attempt, because nothing was run: don't count it, and wait until
+ * `paused_until`. (It ends: each pause follows an "opening", which counts.) */
 export function hubHeadRetryMayHelp(
   reason: HubHeadUnknownReason,
   attempts: number,
@@ -112,6 +120,7 @@ export function hubHeadRetryMayHelp(
     case "opening":
       return attempts < NOT_ALL_TRIED_MAX_ATTEMPTS;
     case "paused":
+      return true;
     case "busy":
     case "failed":
       return attempts < RETRY_MAX_ATTEMPTS;
@@ -149,16 +158,47 @@ const defaultDeps: HubHeadDeps = {
   retire: retireCloudVolumeCredentials,
 };
 
-/** volumes being read now */
+/** volumes being read now, in this process */
 const reading = new Set<string>();
-/** Volumes that used up a run lately. In this process only: a restart of the hub
- * forgets them. */
-const paused = new Map<string, { runs: number; until: number }>();
 
-function pause(volume_id: string) {
-  const runs = (paused.get(volume_id)?.runs ?? 0) + 1;
-  const ms = Math.min(PAUSE_MS * 2 ** (runs - 1), MAX_PAUSE_MS);
-  paused.set(volume_id, { runs, until: Date.now() + ms });
+/** Set if the volume used up a run lately. */
+async function pausedUntil(volume_id: string): Promise<Date | undefined> {
+  const { rows } = await getPool().query(
+    `SELECT head_paused_until FROM compute_cloud_volumes
+      WHERE id=$1 AND head_paused_until > NOW()`,
+    [volume_id],
+  );
+  return rows[0]?.head_paused_until;
+}
+
+/** The volume used up a run, or its HEAD could be read. Never throws: that a pause
+ * isn't stored must not change what the run said. (Not fenced by the work lease,
+ * like its key file: it says nothing about what is saved.) */
+async function setPaused(volume_id: string, usedUp: boolean): Promise<void> {
+  try {
+    if (usedUp) {
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET head_pauses = COALESCE(head_pauses, 0) + 1,
+                head_paused_until = NOW() + interval '1 millisecond'
+                  * LEAST($2 * 2 ^ LEAST(COALESCE(head_pauses, 0), 20), $3)
+          WHERE id=$1`,
+        [volume_id, PAUSE_MS, MAX_PAUSE_MS],
+      );
+    } else {
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET head_pauses = 0, head_paused_until = NULL
+          WHERE id=$1 AND head_pauses > 0`,
+        [volume_id],
+      );
+    }
+  } catch (err) {
+    logger.warn("cloud /home: could not store a volume's pause", {
+      volume_id,
+      err: `${(err as Error)?.message ?? err}`.slice(0, 300),
+    });
+  }
 }
 
 /** The volume's HEAD in R2, as the hub reads it. Never throws. */
@@ -167,17 +207,13 @@ export async function readCloudVolumeHeadOnHub(
   overrides: Partial<HubHeadDeps> = {},
 ): Promise<HubHead> {
   const { id } = volume;
-  const until = paused.get(id)?.until ?? 0;
-  if (until > Date.now()) {
-    return {
-      kind: "unknown",
-      reason: "paused",
-      paused_until: new Date(until),
-    };
-  }
   if (reading.has(id)) return { kind: "unknown", reason: "busy" };
   reading.add(id);
   try {
+    const paused_until = await pausedUntil(id);
+    if (paused_until) {
+      return { kind: "unknown", reason: "paused", paused_until };
+    }
     return await readHead(volume, { ...defaultDeps, ...overrides });
   } catch (err) {
     logger.warn("cloud /home: the hub could not read a volume's HEAD", {
@@ -219,7 +255,7 @@ async function readHead(
     result.kind === "timeout" ||
     (result.kind === "exited" &&
       (result.exit_code < 0 || result.exit_code > 128));
-  if (usedUp) pause(volume.id);
+  if (usedUp) await setPaused(volume.id, true);
   // What a person must look at comes first, so that nothing else makes it look
   // like something that may pass: a broken HEAD, whatever was printed; then output
   // that was cut, however the run ended.
@@ -234,7 +270,7 @@ async function readHead(
   if (result.kind !== "exited") return unknown("failed"); // (aborted)
   const head = parseSbCloudHead(result);
   if (head.kind !== "unknown") {
-    paused.delete(volume.id);
+    await setPaused(volume.id, false);
     return head;
   }
   const outcome = classifySbCloudResult({ ...result, stderr: "" });
@@ -242,7 +278,7 @@ async function readHead(
   if (outcome.kind === "key-problem") {
     const { problem } = outcome;
     if (problem !== "not-all-tried") return unknown("key-problem", problem);
-    pause(volume.id);
+    await setPaused(volume.id, true);
     return unknown("opening", problem);
   }
   if (!sbCloudRetryMayHelp(outcome, 0)) return unknown("no-result");
@@ -267,7 +303,6 @@ const headCredentials = new Map<
 /** Tests only. */
 export function resetHubHeads(): void {
   headCredentials.clear();
-  paused.clear();
 }
 
 async function headCredential(
