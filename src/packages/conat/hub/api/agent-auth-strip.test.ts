@@ -47,6 +47,10 @@ describe("a caller can never supply its own agent identity", () => {
     );
   });
 
+  it("leaves extending an auto-stop to the VM's owner", () => {
+    expect(policies["compute.extendVmAutoStop"]).toBe("account");
+  });
+
   const callers: [string, Record<string, unknown>][] = [
     ["an account", { account_id, auth_session_hash: null }],
     ["a project", { project_id }],

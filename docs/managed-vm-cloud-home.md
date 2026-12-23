@@ -111,9 +111,11 @@ Pull and push:
 - A volume that was ever saved, or may have been: push only after a pull on this
   server finished and was checked (next point). If a pull failed or was stopped,
   pull again; never push.
-- Mark a folder as restored (`markRestoredCommand`) only if the pull ended with
-  exit 0, its result names a well-formed HEAD that is the version to restore, and
-  it has no `stale_total` (files restored at an older version).
+- Mark a folder as restored (`markRestoredCommand`) only if
+  `confirmSbCloudRestore` says so: the pull ended with exit 0, both its `head`
+  and its `restored` are the version that the hub read in R2 before, and no file
+  was restored at an older version (`stale`, `stale_total`, `stale_incomplete`).
+  The restore can't be recorded without its answer (`recordCloudVolumeRestore`).
 - A volume that was never saved has nothing to pull: see
   [The first save](#the-first-save).
 - Every push has `--fail-on-empty` and `--fail-on-skip`. Never use `--force`,
@@ -130,9 +132,16 @@ Results:
   in its output speaks against it: any failure marker, unreadable files, skipped
   files. That wins over exit 0, and a marker counts by being there, also as
   `null`.
-- Output that was cut is a failure, never a success, also with exit 0. `vm-ssh.ts`
-  keeps 1 MB, and a result lists every index file of the repository. Pass
-  `stdout_cut` on to the parser.
+- Every push that succeeds makes a new generation of HEAD, also when no file
+  changed. So a success that still names the HEAD before the push isn't a save
+  (`pushConfirmed`, `confirmCloudVolumeSave`), and a push that is repeated has to be
+  confirmed by its own, newer HEAD.
+- Output that was cut is a failure, never a success, and is never retried,
+  whatever the exit code, and also if the run was killed later: the next run would
+  print as much. Only exit 5 still says that HEAD is broken. `vm-ssh.ts` keeps the
+  first 1,000,000 characters (JavaScript's, not bytes), `hub-run.ts` 16 times as
+  many, and a result lists every index file of the repository. Every way of running
+  sb-cloud must say in `stdout_cut` whether it cut any.
 - Do not repeat these, but alert: exit 2 (wrong build or arguments), exit 3
   (someone else pushed), exit 5 (a problem with HEAD), a password that opens
   nothing, a refused or emptied folder, skipped files, output that was cut.
@@ -171,7 +180,80 @@ first push was started, the record no longer says "never saved". If a HEAD is
 found then, it is restored with a pull like any other. If none is found on a new
 server, a person must look.
 
-If someone else did save meanwhile, the push exits 3 and changes nothing.
+If someone else did save meanwhile, the push exits 3. It doesn't replace HEAD, but
+it may leave a snapshot behind that it had already uploaded.
+
+## The hub's record and its own runs
+
+The hub reads each volume's HEAD in R2 itself (`hub-head.ts`) and doesn't rely on
+what a VM reports. The volume's row in the database of the VM's owning bay
+(`volumes.ts`) changes only on that basis.
+
+- Every push is recorded before it starts (`startCloudVolumeSave`), with a number
+  and the server it runs on. That is what "no push was ever started" in the rule for
+  the first save means.
+- The commands that write to R2 can't be built from data, only from a permit that
+  `volumes.ts` issues after its check on the locked row: `startCloudVolumeSave` for
+  one push, `startCloudVolumeInit` for one init. A permit is used once and ends with
+  the hub's process. After a restart of the hub, or for a repeated push, start
+  again. Each is numbered on the row (`push_attempt`, `init_attempt`), and only the
+  latest one can be recorded. That doesn't stop an older command that is still on its
+  way to the VM: the caller must run one at a time.
+- An init is recorded only by `recordCloudVolumeInitialized`, after the hub has read
+  once more that there is no HEAD. Both init functions say what to do if they didn't
+  permit or record it. `superseded`: stop, the VM has another server, is being
+  deleted or doesn't have this volume. `problem`: alert, the volume is new, but R2 or
+  its row says otherwise. `decide-again`: the row has changed, so decide again what
+  the server starts from.
+- What a server starts from is decided in `volume-start.ts` and nowhere else: a
+  new repository, an empty folder or the last save. If the record and R2
+  disagree, nothing is created or restored, and a person must look.
+- A save is recorded only by `confirmCloudVolumeSave`, with the permit of that very
+  push, after the hub has read the same HEAD as the VM reported. Only the server
+  that restored the volume may save it, and only its latest push counts. Call it only
+  for a push whose outcome is `ok`.
+- A server's start is recorded by `recordCloudVolumeRestore`, or by
+  `recordCloudVolumeEmptyStart` if it starts with an empty folder. The hub reads HEAD
+  once more for both: it must still be what was restored, or still not exist.
+- A HEAD that couldn't be read is `unknown`: not an empty volume, and not a
+  failed save. Each of these functions then returns the reason, and has recorded
+  nothing. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
+  of the attempts: 3 in all while the volume is still opening, 5 when the hub
+  was busy or for a general failure. Then alert. `paused` is no attempt, because
+  nothing was run: wait until `paused_until`. A password that doesn't open the
+  volume, a broken HEAD (exit 5, `head-problem`), output that was cut and wrong
+  arguments (exit 2) alert at once.
+- One volume can't keep the hub busy. A VM's user can add many key files, also ones
+  that are costly to try, and sb-cloud has no option to try only some. So a run gets
+  2 minutes of CPU time and 3 minutes in all, which is enough for about a hundred
+  usual ones. A volume has one run at a time, and the volumes of one account have at
+  most 2 of a hub's 4 places. A volume that used up its run isn't opened
+  again for 10 minutes (`paused`), then 20 and so on, up to 6 hours. That is on its
+  row (`head_paused_until`), so it outlasts a restart of the hub.
+- A run that a signal killed also counts as used up, such as one that was killed because
+  the hub had no memory left. So trouble on a hub can pause volumes that are fine. A
+  pause ends by itself, but the next one is longer until HEAD could be read once. To end
+  one at once, after the cause is gone, an operator resets it in the database of the
+  volume's owning bay:
+
+  ```sql
+  UPDATE compute_cloud_volumes
+     SET head_pauses = 0, head_paused_until = NULL
+   WHERE id = '<volume id>';
+  ```
+
+- The limit of 2 places per account holds in each hub process, so two accounts can take
+  all 4 places of one. Others then wait, or get `busy`.
+- A run's password and credential are in the hub's private tmpfs until it ends. If they
+  can't be removed then, that is logged, and they stay there until that hub has ended
+  and another one starts.
+
+sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
+in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the
+binary. Without it the hub refuses. `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` is for
+development only, and refused with `NODE_ENV=production`. The hub also needs
+`setpriv`, `prlimit` and a private tmpfs. `startHubSbCloudRunner` checks all of this
+when the hub's worker starts, before any credential is made.
 
 ## What the check before a push covers
 

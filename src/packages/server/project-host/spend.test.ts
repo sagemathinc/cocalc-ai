@@ -1104,4 +1104,250 @@ describe("dedicated host spend accounting", () => {
     expect(rows[1].period_start.toISOString()).toBe("2026-06-01T00:00:00.000Z");
     expect(rows[1].period_end).toBeNull();
   });
+
+  it("a purchase closed at a time before its start: kept zero-length at cost 0, never reversed", async () => {
+    const account_id = await account();
+    const host_id = uuid();
+    const opened = dayjs().subtract(1, "hour").startOf("second").toDate();
+    await reconcileDedicatedHostPurchaseSessionLocal({
+      account_id,
+      host_id,
+      resource_kind: "compute-volume",
+      host_name: "VM volume: home",
+      host_bay_id: "bay-0",
+      provider: "gcp",
+      region: "us-central1",
+      billing_state: "stopped",
+      machine_type: null,
+      pricing_model: null,
+      funding_lane: "prepaid",
+      hourly_cost_usd: "0.36",
+      pricing_snapshot: pricingSnapshot("0.36"),
+      started_at: opened,
+    });
+    await closeDedicatedHostPurchaseSessionLocal({
+      account_id,
+      host_id,
+      ended_at: dayjs(opened).subtract(10, "minute").toDate(),
+    });
+    const { rows } = await getPool().query(
+      "SELECT period_start, period_end, cost FROM purchases WHERE account_id=$1 AND service='dedicated-host'",
+      [account_id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].period_end.toISOString()).toBe(opened.toISOString());
+    expect(Number(rows[0].cost)).toBe(0);
+  });
+
+  it("a change given a time before the open purchase began: replaced at that purchase's start, never overlapping it", async () => {
+    const account_id = await account();
+    const host_id = uuid();
+    const opened = dayjs().subtract(1, "hour").startOf("second").toDate();
+    const base = {
+      account_id,
+      host_id,
+      resource_kind: "compute-volume" as const,
+      host_name: "VM volume: home",
+      host_bay_id: "bay-0",
+      provider: "gcp",
+      region: "us-central1",
+      billing_state: "stopped" as const,
+      machine_type: null,
+      pricing_model: null,
+      funding_lane: "prepaid" as const,
+    };
+    await reconcileDedicatedHostPurchaseSessionLocal({
+      ...base,
+      hourly_cost_usd: "0.36",
+      pricing_snapshot: pricingSnapshot("0.36"),
+      started_at: opened,
+    });
+    await reconcileDedicatedHostPurchaseSessionLocal({
+      ...base,
+      hourly_cost_usd: "0.72",
+      pricing_snapshot: pricingSnapshot("0.72"),
+      started_at: dayjs(opened).subtract(3, "hour").toDate(),
+    });
+    const { rows } = await getPool().query(
+      `SELECT period_start, period_end, cost
+         FROM purchases WHERE account_id=$1 AND service='dedicated-host'
+        ORDER BY id`,
+      [account_id],
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows[0].period_start.toISOString()).toBe(opened.toISOString());
+    expect(rows[0].period_end.toISOString()).toBe(opened.toISOString());
+    expect(Number(rows[0].cost)).toBe(0);
+    expect(rows[1].period_start.toISOString()).toBe(opened.toISOString());
+  });
+
+  it("a purchase reopened with a start before the last one ended: starts where that one ended", async () => {
+    const account_id = await account();
+    const host_id = uuid();
+    const opened = dayjs().subtract(3, "hour").startOf("second").toDate();
+    const closed = dayjs(opened).add(2, "hour").toDate();
+    const purchase = {
+      account_id,
+      host_id,
+      resource_kind: "compute-volume" as const,
+      host_name: "VM volume: home",
+      host_bay_id: "bay-0",
+      provider: "gcp",
+      region: "us-central1",
+      billing_state: "stopped" as const,
+      machine_type: null,
+      pricing_model: null,
+      funding_lane: "prepaid" as const,
+      hourly_cost_usd: "0.36",
+      pricing_snapshot: pricingSnapshot("0.36"),
+      started_at: opened,
+    };
+    await reconcileDedicatedHostPurchaseSessionLocal(purchase);
+    await closeDedicatedHostPurchaseSessionLocal({
+      account_id,
+      host_id,
+      ended_at: closed,
+    });
+    await reconcileDedicatedHostPurchaseSessionLocal(purchase);
+    const { rows } = await getPool().query(
+      `SELECT period_start, period_end, cost
+         FROM purchases WHERE account_id=$1 AND service='dedicated-host'
+        ORDER BY id`,
+      [account_id],
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows[0].period_end.toISOString()).toBe(closed.toISOString());
+    expect(Number(rows[0].cost)).toBe(0.72);
+    expect(rows[1].period_start.toISOString()).toBe(closed.toISOString());
+    expect(rows[1].period_end).toBeNull();
+  });
+
+  describe("terms_version: which billing terms a caller has", () => {
+    const at = (hour: number) => new Date(Date.UTC(2026, 10, 3, hour));
+    async function session() {
+      const ids = { account_id: await account(), host_id: uuid() };
+      return {
+        open: (hourly_cost_usd: string, version?: Date, started_at = version) =>
+          reconcileDedicatedHostPurchaseSessionLocal({
+            ...ids,
+            resource_kind: "compute-volume",
+            provider: "gcp",
+            region: "us-central1",
+            billing_state: "stopped",
+            funding_lane: "prepaid",
+            hourly_cost_usd,
+            pricing_snapshot: pricingSnapshot(hourly_cost_usd),
+            started_at,
+            terms_version: version,
+          }),
+        close: (terms_version?: Date, terms_ended?: boolean) =>
+          closeDedicatedHostPurchaseSessionLocal({
+            ...ids,
+            ended_at: at(9),
+            terms_version,
+            terms_ended,
+          }),
+        ends: async () =>
+          (
+            await getPool().query(
+              "SELECT resource_id, terms_version FROM resource_billing_ends WHERE account_id=$1",
+              [ids.account_id],
+            )
+          ).rows,
+        ids,
+        rows: async () =>
+          (
+            await getPool().query(
+              `SELECT cost_per_hour::float AS rate, period_end IS NULL AS open
+                 FROM purchases WHERE account_id=$1 AND service='dedicated-host' ORDER BY id`,
+              [ids.account_id],
+            )
+          ).rows,
+      };
+    }
+
+    it("older than the open purchase's: neither closes nor replaces it; the same, a newer or none does", async () => {
+      for (const version of [at(5), at(6), undefined]) {
+        const { open, close, rows } = await session();
+        await open("0.36", at(5));
+        await close(at(4));
+        await open("0.18", at(4));
+        expect(await rows()).toEqual([{ rate: 0.36, open: true }]);
+        await close(version);
+        expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+      }
+    });
+
+    it("an older caller doesn't open one after newer terms were closed", async () => {
+      const { open, close, rows } = await session();
+      await open("0.36", at(5));
+      await close(at(5));
+      await open("0.18", at(4));
+      expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+    });
+
+    it("a purchase kept for newer terms at the same rate is theirs", async () => {
+      const { open, close, rows } = await session();
+      await open("0.36", at(4));
+      await open("0.36", at(6));
+      await close(at(5));
+      expect(await rows()).toEqual([{ rate: 0.36, open: true }]);
+    });
+
+    it("a purchase from before there was a version: any caller closes it", async () => {
+      const { open, close, rows } = await session();
+      await open("0.36", undefined, at(5));
+      await close(at(4));
+      expect(await rows()).toEqual([{ rate: 0.36, open: false }]);
+    });
+
+    it.each([true, false])(
+      "terms that are over (there was a purchase: %s): one for them or older ones is refused, a newer or none opens",
+      async (before) => {
+        for (const version of [at(6), undefined]) {
+          const { open, close, rows } = await session();
+          if (before) expect(await open("0.36", at(5))).toBe(true);
+          await close(at(5), true);
+          // (an older end, late: the newer one stays)
+          await close(at(4), true);
+          const closed = before ? [{ rate: 0.36, open: false }] : [];
+          expect(await open("0.36", at(5))).toBe(false);
+          expect(await open("0.36", at(4))).toBe(false);
+          expect(await rows()).toEqual(closed);
+          expect(await open("0.36", version, at(6))).toBe(true);
+          expect(await rows()).toEqual([...closed, { rate: 0.36, open: true }]);
+        }
+      },
+    );
+
+    it("which terms are over: the newest closed as such, for this account and resource, if no purchase is newer", async () => {
+      const { open, close, rows, ends, ids } = await session();
+      await open("0.36", at(5));
+      await close(at(5));
+      await close(undefined, true);
+      expect(await ends()).toEqual([]);
+      await close(at(5), true);
+      await close(at(4), true);
+      const over = [{ resource_id: ids.host_id, terms_version: at(5) }];
+      expect(await ends()).toEqual(over);
+      await open("0.18", at(7));
+      await close(at(6), true);
+      expect(await ends()).toEqual(over);
+      expect((await rows())[1]).toEqual({ rate: 0.18, open: true });
+      const other = await session();
+      expect(await other.open("0.36", at(4))).toBe(true);
+    });
+
+    it("a rate change ends the old rate's purchase, not its successor's terms", async () => {
+      const { open, rows, ends } = await session();
+      await open("0.36", at(5));
+      expect(await open("0.18", at(6))).toBe(true);
+      expect(await open("0.36", at(5))).toBe(false);
+      expect(await rows()).toEqual([
+        { rate: 0.36, open: false },
+        { rate: 0.18, open: true },
+      ]);
+      expect(await ends()).toEqual([]);
+    });
+  });
 });

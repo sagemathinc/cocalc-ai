@@ -246,6 +246,64 @@ it("claims work while egress and provider inventory calls are pending, preservin
   }
 });
 
+it("closes the billing of deleted volumes on every pass, one pass at a time", async () => {
+  let release!: () => void;
+  const blocked = new Promise<undefined>((resolve) => {
+    release = () => resolve(undefined);
+  });
+  const next = jest
+    .mocked(volumes.nextDeletedComputeVolumeWithUnclosedBilling)
+    .mockImplementation(async () => await blocked);
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(withSessionAdvisoryLock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lockKey: "managed-compute-deleted-volume-billing",
+      }),
+    );
+    release();
+    await jest.advanceTimersByTimeAsync(31_000);
+    expect(next.mock.calls.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    stop();
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
+it("queues what a volume's billing still owes once a minute, though the funding pass runs four times as often", async () => {
+  const volume = {
+    id: "volume",
+    role: "home",
+    funding_mode: "site-funded",
+    provider: "gcp",
+    state: "ready",
+    desired_state: "ready",
+    ready_at: null,
+    attachment_generation: 0,
+    metadata: { billing: {} },
+  } as any;
+  jest
+    .mocked(volumes.listComputeVolumesForInventory)
+    .mockResolvedValue([volume]);
+  // (read only to queue the follow-ups here: no work is claimed)
+  jest.mocked(volumes.getComputeVolumeById).mockResolvedValue(volume);
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    expect(
+      jest.mocked(volumes.listComputeVolumesForInventory).mock.calls.length,
+    ).toBeGreaterThanOrEqual(38);
+    const runs = jest.mocked(volumes.getComputeVolumeById).mock.calls.length;
+    expect(runs).toBeGreaterThanOrEqual(9);
+    expect(runs).toBeLessThanOrEqual(11);
+  } finally {
+    stop();
+  }
+});
+
 it("completes provider deletion without requiring a missing binding or an available payer", async () => {
   let vm = { ...pendingVm(), desired_state: "deleted", state: "deleting" };
   vm.metadata.billing.course_funding.binding = undefined;
@@ -348,3 +406,27 @@ it.each([true, false])(
     expect(query.mock.calls[0][0]).toContain("service_ended_at}' IS NOT NULL");
   },
 );
+
+it("leaves a site-funded VM's usage to what began since the pass listed it", async () => {
+  const listed = {
+    ...pendingVm(),
+    funding_mode: "site-funded",
+    state: "ready",
+    metadata: {},
+  };
+  jest
+    .mocked(db.listComputeVmsForBillingEnforcement)
+    .mockResolvedValue([listed]);
+  for (const now of [
+    { state: "stopping", desired_state: "stopped" },
+    { state: "deleting", desired_state: "deleted" },
+    // (or to the change of its funding, which ends the site's part)
+    { funding_mode: "account-prepaid" },
+  ]) {
+    jest.mocked(db.getComputeVmById).mockResolvedValue({ ...listed, ...now });
+    await enforceComputeVmFunding();
+  }
+  expect(db.getComputeVmById).toHaveBeenCalledTimes(3);
+  expect(getPool).not.toHaveBeenCalled();
+  expect(db.updateComputeVm).not.toHaveBeenCalled();
+});

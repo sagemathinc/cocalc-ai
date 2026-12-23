@@ -1,4 +1,3 @@
-import { conat } from "@cocalc/backend/conat";
 import {
   publishLroEvent as publishLroEvent0,
   publishLroSummary as publishLroSummary0,
@@ -10,6 +9,7 @@ import type {
   LroSummary,
 } from "@cocalc/conat/hub/api/lro";
 import { publishAccountFeedEventBestEffort } from "@cocalc/server/account/feed";
+import { getLroClient } from "./route";
 
 export async function publishLroEvent(opts: {
   scope_type: LroScopeType;
@@ -20,7 +20,7 @@ export async function publishLroEvent(opts: {
 }): Promise<void> {
   await publishLroEvent0({
     ...opts,
-    client: conat(),
+    client: await getLroClient(opts),
   });
 }
 
@@ -29,10 +29,8 @@ export async function publishLroSummary(opts: {
   scope_id: string;
   summary: LroSummary;
 }): Promise<void> {
-  await publishLroSummary0({
-    ...opts,
-    client: conat(),
-  });
+  // First, and not after the stream: a stream that cannot be reached may take
+  // long to fail, and by then this could overwrite a newer state in the feed.
   const account_ids = new Set<string>();
   const created_by = `${opts.summary.created_by ?? ""}`.trim();
   if (created_by) {
@@ -55,4 +53,8 @@ export async function publishLroSummary(opts: {
       } satisfies AccountFeedEvent,
     });
   }
+  await publishLroSummary0({
+    ...opts,
+    client: await getLroClient(opts),
+  });
 }

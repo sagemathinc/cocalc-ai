@@ -18,6 +18,7 @@ import { TimeAgo } from "@cocalc/frontend/components/time-ago";
 import { webapp_client } from "@cocalc/frontend/client/client";
 import infoToMode from "@cocalc/frontend/editors/slate/elements/code-block/info-to-mode";
 import Logo from "@cocalc/frontend/jupyter/logo";
+import { whyNotRunOnKernel } from "@cocalc/frontend/jupyter/remote-kernel-check";
 import { useFileContext } from "@cocalc/frontend/lib/file-context";
 import { AsyncComponent } from "@cocalc/frontend/misc/async-component";
 import { path_split, plural } from "@cocalc/util/misc";
@@ -196,6 +197,12 @@ export default function RunButton({
           project_id,
           timeout,
         });
+        // (the last thing before the send)
+        const refused = await whyNotRunOnKernel(project_id, kernel);
+        if (refused) {
+          setOutput({ error: refused });
+          return;
+        }
         messages = await api.jupyter.apiExecute(opts);
         saveInCache({ input, history, info, messages });
       } catch (err) {
