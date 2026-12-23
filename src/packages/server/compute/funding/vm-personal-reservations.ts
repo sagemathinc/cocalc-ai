@@ -438,6 +438,9 @@ export async function checkPersonalVmFunding(
       authorized_usd: reservation.authorized_usd,
       authorized_until: binding.authorized_until,
       already_reserved: true,
+      // (as a course's: a usage window that ends doesn't end the service. What is
+      //  held counts in full in the next one too)
+      rolling_service: true,
     });
     if (opts.renew_until) {
       const until = new Date(
@@ -445,8 +448,6 @@ export async function checkPersonalVmFunding(
           new Date(fundingDate(opts.renew_until)).valueOf(),
           new Date(consent.terms.ends_at).valueOf(),
           now.valueOf() + 20 * 60_000,
-          policy.windows["5h"].window!.resets_at.valueOf(),
-          policy.windows["7d"].window!.resets_at.valueOf(),
         ),
       );
       if (until > reservation.authorized_until) {
@@ -470,6 +471,7 @@ export async function checkPersonalVmFunding(
           authorized_usd: grows ? change : next.authorized_usd,
           authorized_until: until.toISOString(),
           already_reserved: !grows,
+          rolling_service: true,
         });
         // (also with nothing more to hold: it checks, under its lock, that the
         // rollout still admits service)
