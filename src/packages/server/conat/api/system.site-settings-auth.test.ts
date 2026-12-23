@@ -12,6 +12,7 @@ let dbMock: {
   set_server_setting: jest.Mock;
 };
 let getPoolQueryMock: jest.Mock;
+const resetServerSettingsCacheMock = jest.fn();
 let getServerSettingsMock: jest.Mock;
 let centralLogMock: jest.Mock;
 let listClusterBayRegistryMock: jest.Mock;
@@ -46,7 +47,7 @@ jest.mock("@cocalc/database/pool", () => ({
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: (...args: any[]) => getServerSettingsMock(...args),
-  resetServerSettingsCache: jest.fn(),
+  resetServerSettingsCache: () => resetServerSettingsCacheMock(),
 }));
 
 jest.mock("@cocalc/database/postgres/central-log", () => ({
@@ -810,6 +811,18 @@ describe("site settings dangerous-session auth", () => {
       // (what an attached bay compares its own with)
       expect((await getSiteSettingsOnSeed(opts)).settings[0].value).toBe(value);
     }
+  });
+
+  it("tells the bays the setting as it is now, not as this process cached it", async () => {
+    const name = "compute_vm_course_retention_enabled";
+    let cached = "yes 6f1c1b0e-5a0e-4f0e-9d3a-0f6a5a1b2c3d";
+    getServerSettingsMock = jest.fn(async () => ({ [name]: cached }));
+    resetServerSettingsCacheMock.mockImplementationOnce(() => {
+      cached = "no";
+    });
+    const { getSiteSettingsOnSeed } = await import("./system");
+    const { settings } = await getSiteSettingsOnSeed({ names: [name] });
+    expect(settings[0].value).toBe("no");
   });
 
   it("records a full sync that a save overtook as behind it", async () => {

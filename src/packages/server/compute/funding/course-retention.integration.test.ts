@@ -1114,7 +1114,9 @@ it("deletes nothing on a bay whose setting is old, or if the seed doesn't answer
   const f = await ended();
   await sweep();
   await days(f, 29.5, 0.5);
-  await pass(f, 2 * DAY);
+  await pass(f, DAY);
+  expect(await alertBody()).not.toContain("DELETION OVERDUE");
+  await pass(f, DAY);
   const now = mockSettings.compute_vm_course_retention_enabled;
   for (const seed of [
     async () => `yes ${randomUUID()}`,
