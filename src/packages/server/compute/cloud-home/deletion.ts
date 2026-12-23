@@ -21,7 +21,7 @@
 
 import { randomUUID } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
-import { deleteR2Object, listR2ObjectKeys } from "@cocalc/backend/r2";
+import { deleteR2Object } from "@cocalc/backend/r2";
 import getPool from "@cocalc/database/pool";
 import {
   conditionAlert,
@@ -37,6 +37,7 @@ import {
   retireCloudVolumeCredentials,
 } from "./credentials";
 import { sanitizeSbCloudText } from "./sb-cloud";
+import { listVolumeObjects } from "./volume-list";
 import { requireCloudVolumeRole } from "./volume-role";
 
 const logger = getLogger("server:compute:cloud-home:deletion");
@@ -112,7 +113,8 @@ export async function openCloudVolumeObjects(
     bucket,
   };
   return {
-    list: (prefix) => listR2ObjectKeys({ auth, prefix }),
+    list: async (prefix) =>
+      (await listVolumeObjects({ auth, prefix })).map(({ key }) => key),
     remove: (key) => deleteR2Object({ auth, key }),
     close: () =>
       retireCloudVolumeCredentials({
@@ -198,8 +200,8 @@ const NO_WRITER = `(v.vm_id IS NULL OR EXISTS (
      WHERE e.resource_id=v.id AND e.action='cloud_home_credential_minted'
        AND e.details->>'permission' IS DISTINCT FROM 'object-read-only'
        AND e.details->>'reason' IS DISTINCT FROM 'delete'
-       AND COALESCE((e.details->>'expires_at')::timestamptz, 'infinity')
-           > NOW() - interval '5 minutes')`;
+       AND COALESCE((e.details->>'ended_by')::timestamptz, 'infinity')
+           > NOW())`;
 
 const REQUESTED = `v.state='deleting' AND v.password_encrypted IS NULL
   AND v.delete_requested_at IS NOT NULL`;
@@ -332,7 +334,16 @@ async function cleanUp(
     await endTry(volume, { attempts, pause_ms, error });
     return { id, removed: 0, outcome: "failed", error };
   } finally {
-    await objects?.close();
+    // (what was done counts, whatever this says)
+    await objects?.close().catch((err) =>
+      logger.warn("cloud /home: could not retire the cleanup's credential", {
+        id,
+        err: sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(
+          0,
+          300,
+        ),
+      }),
+    );
   }
 }
 

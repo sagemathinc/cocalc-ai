@@ -219,6 +219,12 @@ export async function deleteCloudVolumesOfAccount(
     account_id: opts.account_id,
     action: "delete the account's cloud /homes",
   });
+  // A hub may run before its database has the table. Then there is no volume, and an
+  // account can be deleted all the same.
+  const { rows } = await db.query(
+    "SELECT to_regclass('compute_cloud_volumes') IS NULL AS missing",
+  );
+  if (rows[0]?.missing) return [];
   return await requestDeletion(db, "owner_account_id", opts.account_id, {
     reason: "account-delete",
     actor_account_id: opts.actor_account_id,

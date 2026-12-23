@@ -321,8 +321,9 @@ provider has confirmed the VM's deletion.
    expire.
 2. **The objects in R2** (`deletion.ts`), only once the provider's deletion of the VM
    is confirmed and every credential that could write to the volume has expired
-   (up to 3 hours). Both lists are read and checked before the first object is
-   deleted: each must be whole (`backend/r2-list.ts`), and each object under
+   (up to 3 hours after it was issued, and 5 minutes for clocks that differ:
+   `ended_by` in its event). Both lists are read and checked before the first object
+   is deleted: each must be whole (`volume-list.ts`), and each object under
    `vols/<id>/` or `lock/vols/<id>/`. The credential is limited to these as well.
 3. **The row**, only once no object is left and its billing is closed.
 
@@ -348,6 +349,10 @@ Nothing runs these two yet. Before a volume can exist, every bay must run both, 
 two separate maintenance tasks: a cleanup that hangs must not hold up the alert.
 More is missing then:
 
+- `volume-list.ts` accepts only the form of S3's documentation, and it was never run
+  against R2. First, an operator runs `check-volume-list.ts` on staging, for a prefix
+  with more than one page. It only reads, and prints the form of the answers without
+  names, keys or tokens. That form becomes a fixture of the tests.
 - An account's deletion marks its volumes only on the account's home bay. A volume is
   created only there, but an account can move to another bay later. With several bays,
   the others need a sweep.
@@ -356,8 +361,10 @@ More is missing then:
 - Whatever gives a VM a credential that can write must do so under the same fence, and
   not for a volume that is being deleted.
 
-**Before the deploy** that adds the constraint `compute_cloud_volumes_deletion_request`,
-an operator confirms that no row violates it. Otherwise the schema update fails when
+**Before the deploy**, the schema update comes first, as always: deleting an account
+reads `compute_cloud_volumes`. (A hub whose database doesn't have the table yet still
+deletes accounts: there is no volume then.) The update adds the constraint
+`compute_cloud_volumes_deletion_request`. So before it, an operator confirms that no row violates it. Otherwise the schema update fails when
 the hub starts.
 
 An upload that was cut off can leave parts in R2 that no list shows. R2 removes them

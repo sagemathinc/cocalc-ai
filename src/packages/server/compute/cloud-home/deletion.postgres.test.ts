@@ -9,8 +9,10 @@
 const r2 = { list: jest.fn(), remove: jest.fn() };
 jest.mock("@cocalc/backend/r2", () => ({
   ...jest.requireActual("@cocalc/backend/r2"),
-  listR2ObjectKeys: (opts: any) => r2.list(opts),
   deleteR2Object: (opts: any) => r2.remove(opts),
+}));
+jest.mock("./volume-list", () => ({
+  listVolumeObjects: (opts: any) => r2.list(opts),
 }));
 const mint = jest.fn();
 const retire = jest.fn(async (_opts: any) => {});
@@ -421,6 +423,17 @@ describe("an account's deletion", () => {
     expect((await row(other.id)).state).toBe("ready");
   });
 
+  test("works before the database has the table of the volumes", async () => {
+    const account = await makeAccount();
+    await query("ALTER TABLE compute_cloud_volumes RENAME TO not_there_yet");
+    try {
+      await markAccountDeleted(account);
+    } finally {
+      await query("ALTER TABLE not_there_yet RENAME TO compute_cloud_volumes");
+    }
+    expect(await isDeleted(account)).toBe(true);
+  });
+
   postgresTest.each([0, 1])(
     "waits for no VM, with %i volumes",
     async (volumes) => {
@@ -633,19 +646,43 @@ describe("removing the objects", () => {
       session_token: "st",
     });
     r2.list.mockImplementation(
-      jest.requireActual("@cocalc/backend/r2").listR2ObjectKeys,
+      jest.requireActual("./volume-list").listVolumeObjects,
     );
-    r2.remove.mockReset().mockResolvedValue(undefined);
     const home = await deletedHome();
-    const xml = (keys: string[], more = "<IsTruncated>false</IsTruncated>") =>
-      `<ListBucketResult>${more}${keys
+    const xml = (prefix: string, keys: string[], rest: string) =>
+      `<ListBucketResult><Name>b</Name><Prefix>${encodeURIComponent(prefix)}</Prefix><EncodingType>url</EncodingType>${keys
         .map((key) => `<Contents><Key>${key}</Key><Size>1</Size></Contents>`)
-        .join("")}</ListBucketResult>`;
-    const next = (token: string) =>
-      `<IsTruncated>true</IsTruncated><NextContinuationToken>${token}</NextContinuationToken>`;
-    const head = `vols/${home.id}/HEAD`;
-    const key = `lock/vols/${home.id}/keys/k1`;
-    let answer: (prefix: string, token: string | null) => string;
+        .join("")}${rest}</ListBucketResult>`;
+    const end = "<IsTruncated>false</IsTruncated>";
+    const keys = [
+      `vols/${home.id}/HEAD`,
+      `lock/vols/${home.id}/data/ab/cd`,
+      `lock/vols/${home.id}/keys/k1`,
+    ];
+    let left: Set<string>;
+    r2.remove
+      .mockReset()
+      .mockImplementation(async ({ key }: any) => left.delete(key));
+    // each prefix has two pages, before the removal and after it
+    let requests = 0;
+    let wrong: { at: number; answer: (prefix: string) => string } | undefined;
+    const answer = (q: URLSearchParams) => {
+      const prefix = q.get("prefix")!;
+      const token = q.get("continuation-token");
+      if (requests++ === wrong?.at) return wrong.answer(prefix);
+      const found = [...left].filter((key) => key.startsWith(prefix));
+      return token
+        ? xml(
+            prefix,
+            found.slice(1),
+            `<ContinuationToken>${token}</ContinuationToken>${end}`,
+          )
+        : xml(
+            prefix,
+            found.slice(0, 1),
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>",
+          );
+    };
     const request = jest
       .spyOn(https, "request")
       .mockImplementation((opts: any, done: any) => {
@@ -653,61 +690,54 @@ describe("removing the objects", () => {
         req.destroy = () => {};
         req.write = () => {};
         req.end = () => {
-          const url = new URL(`https://r2.example.com${opts.path}`);
-          const { searchParams: q } = url;
+          const { searchParams } = new URL(`https://x${opts.path}`);
           const res: any = new EventEmitter();
           res.statusCode = 200;
           res.headers = {};
           setImmediate(() => {
             done(res);
-            res.emit(
-              "data",
-              Buffer.from(
-                answer(q.get("prefix")!, q.get("continuation-token")),
-              ),
-            );
+            res.emit("data", Buffer.from(answer(searchParams)));
             res.emit("end");
           });
         };
         return req;
       });
     const run = async () => {
+      left = new Set(keys);
+      requests = 0;
+      r2.remove.mockClear();
+      await setVolume(home.id, "cleanup_attempts=0");
       await makeDue(home.id);
       return await cleanUpDeletedCloudVolumes();
     };
     try {
-      for (const second of [
-        "",
-        "<html>busy</html>",
-        "<ListBucketResult></ListBucketResult>",
-        xml([key]).slice(0, -5),
-        xml([key], ""),
-        xml([key], "<IsTruncated>true</IsTruncated>"),
-      ]) {
-        answer = (prefix) =>
-          prefix.startsWith("lock/") ? second : xml([head]);
-        expect(await run()).toMatchObject([
-          {
-            outcome: "failed",
-            error: expect.stringContaining("unusable list"),
-          },
-        ]);
+      for (let at = 0; at < 8; at++) {
+        for (const answer of [
+          () => "",
+          () => "<html>busy</html>",
+          () => "<Error><Code>InternalError</Code></Error>",
+          (prefix: string) => xml(prefix, [], ""),
+          (prefix: string) => xml(prefix, [], end).slice(0, -5),
+          (prefix: string) =>
+            xml(prefix, [], "<IsTruncated>true</IsTruncated>"),
+          // (the list of a volume that has nothing)
+          () => xml(`vols/${randomUUID()}/`, [], end),
+        ]) {
+          wrong = { at, answer };
+          expect(await run()).toMatchObject([
+            {
+              outcome: "failed",
+              error: expect.stringContaining("unusable list"),
+            },
+          ]);
+          expect(requests).toBe(at + 1);
+          expect(r2.remove).toHaveBeenCalledTimes(at < 4 ? 0 : 3);
+          expect(await row(home.id)).toBeDefined();
+        }
       }
-      // a later page
-      answer = (prefix, token) =>
-        !prefix.startsWith("lock/")
-          ? xml([head])
-          : token
-            ? "<ListBucketResult>"
-            : xml([key], next("t1"));
-      expect(await run()).toMatchObject([{ outcome: "failed" }]);
-      expect(r2.remove).not.toHaveBeenCalled();
-      expect(await row(home.id)).toBeDefined();
-      // whole ones
-      const left = new Set([head, key]);
-      r2.remove.mockImplementation(async (opts: any) => left.delete(opts.key));
-      answer = (prefix) => xml([...left].filter((k) => k.startsWith(prefix)));
-      expect(await run()).toMatchObject([{ outcome: "purged", removed: 2 }]);
+      wrong = undefined;
+      expect(await run()).toMatchObject([{ outcome: "purged", removed: 3 }]);
+      expect(requests).toBe(8);
     } finally {
       request.mockRestore();
     }
@@ -740,7 +770,13 @@ describe("removing the objects", () => {
     const { id } = await makeHome();
     const { credential_id, expires_at } = await actualMint(id);
     expect(await events(id, "cloud_home_credential_minted")).toMatchObject([
-      { details: { credential_id, expires_at: expires_at.toISOString() } },
+      {
+        details: {
+          credential_id,
+          expires_at: expires_at.toISOString(),
+          ended_by: expect.any(String),
+        },
+      },
     ]);
     let recorded = () => {};
     let got = false;
@@ -813,7 +849,7 @@ describe("removing the objects", () => {
       secret_access_key: "sk",
       session_token: "st",
     });
-    r2.list.mockResolvedValue(["x"]);
+    r2.list.mockResolvedValue([{ key: "p/x", size: 1 }]);
     const id = randomUUID();
     const objects = await openCloudVolumeObjects({
       id,
@@ -830,7 +866,7 @@ describe("removing the objects", () => {
       sessionToken: "st",
       bucket: "b",
     };
-    expect(await objects.list("p/")).toEqual(["x"]);
+    expect(await objects.list("p/")).toEqual(["p/x"]);
     expect(r2.list).toHaveBeenCalledWith({ auth, prefix: "p/" });
     await objects.remove("p/x");
     expect(r2.remove).toHaveBeenCalledWith({ auth, key: "p/x" });
@@ -871,17 +907,19 @@ describe("removing the objects", () => {
     const minutes = (n: number) =>
       new Date(Date.now() + n * 60_000).toISOString();
     const permission = "object-read-write";
+    const past = minutes(-60);
     for (const details of [
-      { permission, reason: "refresh", expires_at: minutes(60) },
-      { permission, reason: "stop", expires_at: minutes(-1) },
-      { reason: "start", expires_at: minutes(60) },
-      { permission, reason: "start" },
+      { permission, reason: "refresh", ended_by: minutes(60) },
+      { reason: "start", ended_by: minutes(60) },
+      // (when it was to be replaced says nothing about its end)
+      { permission, reason: "stop", expires_at: past, ended_by: minutes(1) },
+      { permission, reason: "start", expires_at: past },
     ]) {
       await credential(details);
       await nothing();
     }
     // not due yet
-    await credential({ permission, reason: "stop", expires_at: minutes(-10) });
+    await credential({ permission, reason: "stop", ended_by: minutes(-1) });
     await setVolume(home.id, "cleanup_next_at=NOW() + interval '1 minute'");
     await nothing();
     await makeDue(home.id);
@@ -889,7 +927,7 @@ describe("removing the objects", () => {
     await credential({
       permission: "object-read-only",
       reason: "verify",
-      expires_at: minutes(60),
+      ended_by: minutes(60),
     });
     const fail = async () => {
       throw new Error("no");
@@ -897,7 +935,7 @@ describe("removing the objects", () => {
     expect(await cleanUp({ list: fail })).toMatchObject([
       { outcome: "failed" },
     ]);
-    await credential({ permission, reason: "delete", expires_at: minutes(60) });
+    await credential({ permission, reason: "delete", ended_by: minutes(60) });
     await makeDue(home.id);
     expect(await cleanUp()).toMatchObject([{ outcome: "purged" }]);
   });
@@ -959,6 +997,26 @@ describe("a hub that dies, and failures", () => {
     }
     // 4 lists and 4 objects
     expect(died).toBe(16);
+  });
+
+  test("a credential that can't be retired changes nothing about the result", async () => {
+    const close = async () => {
+      throw new Error("database down");
+    };
+    const homes = [await deletedHome(), await deletedHome()];
+    const results = await cleanUp({ close });
+    expect(results).toHaveLength(2);
+    for (const { id } of homes) {
+      expect(results).toContainEqual({ id, removed: 4, outcome: "purged" });
+      expect(await row(id)).toBeUndefined();
+    }
+    const { id } = await deletedHome();
+    const list = async () => {
+      throw new Error("no list");
+    };
+    expect(await cleanUp({ list, close })).toEqual([
+      { id, removed: 0, outcome: "failed", error: "no list" },
+    ]);
   });
 
   test("time runs out: the next try goes on, and it isn't a failure", async () => {
