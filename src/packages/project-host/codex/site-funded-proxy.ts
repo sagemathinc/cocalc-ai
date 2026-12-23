@@ -147,7 +147,7 @@ function relayRefusal(err: unknown): {
     return {
       status: 403,
       message:
-        "The credential selected for this chat was revoked or removed. Nothing was sent. Reconnect it, or select another one, in the agent settings.",
+        "The credential selected for this chat can no longer be used. Nothing was sent. Reconnect it, or select another one, in the agent settings.",
       reason: "revoked",
     };
   if (err instanceof CredentialAccessError)

@@ -202,7 +202,7 @@ describe("provider relay sessions on the project-reachable proxy", () => {
       "revoked",
       () => new CredentialRevokedError("internal-detail-xyz"),
       403,
-      /revoked or removed.*Reconnect it/,
+      /can no longer be used.*Reconnect it/,
     ],
     [
       "refused to this project",
