@@ -4,6 +4,7 @@
  */
 
 import getPool from "@cocalc/database/pool";
+import getAdmins from "@cocalc/server/accounts/admins";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 
 // A condition alert (a host condition that lasts) is sent once, then repeated
@@ -16,11 +17,17 @@ export async function conditionAlert({
   subject,
   body,
   reminderMinutes,
+  required,
 }: {
   subject: string;
   body: string;
   reminderMinutes: number;
+  /** throw if there is no admin to tell, or the message can't be written
+   * (default: such an alert is lost) */
+  required?: boolean;
 }): Promise<void> {
+  const to_ids = required ? await getAdmins() : undefined;
+  if (to_ids?.length === 0) throw new Error(`no admin to tell: ${subject}`);
   const { rows } = await getPool().query<{ cleared_minutes: number | null }>(
     `INSERT INTO admin_alert_state(subject, active, updated_at)
      VALUES($1, true, now())
@@ -34,6 +41,7 @@ export async function conditionAlert({
     body,
     dedupMinutes:
       cleared == null ? reminderMinutes : Math.min(reminderMinutes, cleared),
+    ...(required ? { to_ids, errorOnFail: true } : {}),
   });
 }
 
