@@ -729,8 +729,9 @@ export function ComputeBudget({
                       storage reserve. After the 3 days, neither the course nor
                       the student is charged for the disk. Once the course
                       cannot pay for it anymore, CoCalc keeps it for a limited
-                      time (normally 30 days), tells you and the student three
-                      times, and then deletes it.
+                      time (normally 30 days), tells you and the student at the
+                      start, 7 days before and 1 day before, and then deletes
+                      it.
                     </p>
                     <p style={{ marginBottom: 0 }}>
                       Deleting a VM permanently removes its boot-disk software

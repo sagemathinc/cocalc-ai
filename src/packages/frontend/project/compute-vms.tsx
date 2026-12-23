@@ -746,11 +746,12 @@ export function VmCreateModal({
                           <Text>
                             When course funding ends, this VM stops. Once the
                             course cannot pay for its disk, CoCalc keeps it for
-                            a limited time (normally 30 days), tells you three
-                            times, and then deletes it. Deletion permanently
-                            removes software and data on this VM, not notebooks
-                            saved in your CoCalc project. VM files are not
-                            backed up automatically.
+                            a limited time (normally 30 days), tells you at the
+                            start, 7 days before and 1 day before, and then
+                            deletes it. Deletion permanently removes software
+                            and data on this VM, not notebooks saved in your
+                            CoCalc project. VM files are not backed up
+                            automatically.
                           </Text>
                         </>
                       )}

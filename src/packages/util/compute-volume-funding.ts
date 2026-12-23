@@ -36,9 +36,11 @@ export interface ComputeVolumeFundingStatus {
 }
 
 /** What the creator of a course volume accepts (accept_course_retention).
- * 1: it is kept after course funding ends, without saying for how long.
+ * 1: it is kept for a limited time after course funding ends, without saying for
+ *    how long.
  * 2: CoCalc keeps it for a limited time (normally 30 days) once the course can't
- *    pay for it, tells its owner three times, and then deletes it. */
+ *    pay for it, with notices at the start, 7 days before and 1 day before, and
+ *    then deletes it. */
 export const COURSE_VOLUME_RETENTION_AGREEMENT = 2;
 
 export const SPONSORED_VOLUME_UNSUPPORTED =

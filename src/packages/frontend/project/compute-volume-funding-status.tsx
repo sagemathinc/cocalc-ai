@@ -34,7 +34,7 @@ export function VolumeRetentionNotice() {
       showIcon
       type="warning"
       title="Independent home-volume retention"
-      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. After that it cannot be used until it has funding again. If the course cannot pay for it anymore, CoCalc keeps it for a limited time (normally 30 days), tells you three times, and then deletes it. There is no automatic personal charge or automatic backup."
+      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. After that it cannot be used until it has funding again. If the course cannot pay for it anymore, CoCalc keeps it for a limited time (normally 30 days), tells you at the start, 7 days before and 1 day before, and then deletes it. There is no automatic personal charge or automatic backup."
     />
   );
 }
@@ -186,7 +186,7 @@ export default function VolumeFundingStatus({
                   : {
                       key: "reserve",
                       label:
-                        "Storage reserve ends (then CoCalc keeps the volume for a limited time)",
+                        "Storage reserve ends (the volume is kept for a limited time)",
                       children: date(funding?.storage_funded_until),
                     },
                 {

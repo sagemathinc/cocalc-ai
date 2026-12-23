@@ -281,10 +281,10 @@ the resource, records the time that is left:
   worker tries every hour and logs `course retention unchanged`.
 
 If a notice can't be delivered for 3 days, or the instructor of a disk without a
-reservation isn't known, the row is `held`: the disk is not
-deleted before an admin decides, and the daily alert lists it first with the id of
-the row and the error. Decide on the database of that bay, and fill in your own
-account id. To keep the disk for more days (all three notices are sent again):
+reservation isn't known, the row is `held`: the disk is not deleted before an admin
+decides, and the daily alert lists it first with the id of the row and the reason.
+Decide on the database of that bay, and fill in your own account id. To keep the
+disk for more days (all three notices are sent again):
 
 ```sql
 -- retention: keep
@@ -321,21 +321,36 @@ missing backing, stays marked until its cause is corrected.
 
 **Upgrading.** A worker from before this rule may have queued deletions because
 funding ended, and new workers do what is queued. So before the first upgrade to a
-version with this rule, and again if an older version ran since:
+version with this rule, and again if an older version ran since, do this on every
+bay. Run the query of step 3 some days before as well, so that nothing in it is a
+surprise; only the run after the stop counts.
 
-1. Stop every unit of the bay that runs CoCalc server code: all hubs
-   (`systemctl list-units 'hub@*'`) and any separate worker units. List the active
-   units instead of trusting the configured number: a unit left over from an
-   earlier deployment runs old code too.
+1. Stop everything that runs the old server code, and keep it stopped:
+   - First the watchdog, which restarts stopped hubs:
+     `systemctl stop cocalc-bay-hub-watchdog.timer cocalc-bay-hub-watchdog.service`.
+   - List the hubs: `systemctl list-units --all 'cocalc-bay-hub@*.service'`. An
+     empty list or an error stops the upgrade: something is wrong with the
+     command or the bay. Compare the list with the configured number of workers. A
+     unit left over from an earlier deployment runs old code too.
+   - Stop **every** hub in the list, and any other unit or process that runs
+     CoCalc server code.
+   - List them again: none may be `active`, `activating` or `reloading`. Look for
+     hub processes without a unit too (`pgrep -af bay-hub-worker`, and the hub's
+     own command from `COCALC_BAY_HUB_CMD`).
+
+   Until the new version is installed, don't reboot, and don't start or restart
+   `cocalc-bay.target` or `cocalc-bay-hub-workers.target`: they start the hubs,
+   and the first one the watchdog too.
+
 2. Wait for deletions that the provider is still doing.
-3. Run this query on the bay's database. It lists VMs and volumes that aren't
-   deleted yet and
+3. Check once more that no hub runs, then run this query on the bay's database. It
+   lists VMs and volumes that aren't deleted yet and
    - belong to a course and are to be deleted, or have deletion work that isn't
      done (queued, claimed or failed);
    - have deletion work from a funding deadline that isn't done, whatever their
      funding says;
    - have course funding data without a readable binding, for example because the
-     answer to its reservation was lost.
+     answer to its reservation was lost, or data that names two kinds of funding.
 
 ```sql
 WITH resource AS (
@@ -345,30 +360,60 @@ WITH resource AS (
   SELECT 'volume', id, state, desired_state, deleted_at,
          metadata#>'{billing,course_funding}' FROM compute_volumes
 ), deletion AS (
-  SELECT resource_id, idempotency_key, state FROM compute_resource_work
+  SELECT id AS work_id, resource_id, idempotency_key, state
+    FROM compute_resource_work
    WHERE state IS DISTINCT FROM 'done' AND action IN ('delete','delete_volume')
 ), checked AS (
-  SELECT resource.*, funding#>>'{binding,source,kind}' AS source,
-         deletion.idempotency_key AS work, deletion.state AS work_state
+  SELECT kind, COALESCE(resource.id, deletion.resource_id) AS id,
+         resource.state, desired_state, funding,
+         funding#>>'{binding,source,kind}' AS source,
+         funding#>>'{source,kind}' AS other_source,
+         work_id, idempotency_key AS work, deletion.state AS work_state
     FROM resource FULL JOIN deletion ON deletion.resource_id=resource.id
    WHERE deleted_at IS NULL
 )
-SELECT kind, id, state, desired_state, source, work, work_state FROM checked
- WHERE (source='course' AND (desired_state='deleted' OR work IS NOT NULL))
+SELECT kind, id, state, desired_state, source, other_source,
+       work_id, work, work_state
+  FROM checked
+ WHERE (source='course' AND (desired_state='deleted' OR work_id IS NOT NULL))
     OR work LIKE 'course-delete:%' OR work LIKE 'course-volume-delete:%'
     OR (jsonb_typeof(funding) <> 'null'
-        AND COALESCE(source,'') NOT IN ('course','personal'));
+        AND COALESCE(source,'') NOT IN ('course','personal'))
+    OR source <> other_source;
 ```
 
-4. Any row or error stops the upgrade, also if a user asked for the deletion. **Do
-   not start the old version again to finish it:** its sweeps run first, and can
-   queue the deletion of other resources whose funding ended meanwhile. Keep all
-   units stopped, let a developer decide on each row and correct only that one,
-   and run the query again.
-5. Do this on every bay, and record who ran it, when, and that there were 0 rows.
+4. Any row or error stops the upgrade, also if a user asked for the deletion. A row
+   can be right: a deletion at the deadline of **personal** funding (`source` is
+   `personal`) still happens with this rule. **Do not start the old version again to
+   finish a deletion:** its sweeps run first, and can queue the deletion of other
+   resources whose funding ended meanwhile. Keep everything stopped, let a developer
+   decide on each row and correct only that one, and run the query again. A row may
+   stay only if the developer has decided that it is right.
+5. Install the new version. Before any hub starts, check again that none ran since
+   the query, and that `/opt/cocalc/bay/current` is the new version. If old code did
+   run, start over at step 1. Start the watchdog only when all hubs run the new
+   version.
+6. Record who ran the query, when, and that there were 0 rows, or the decision on
+   each row that stayed.
 
 **Never go back to a version without this rule** while a course's VM or volume
-exists: its first sweep would delete the ones that are kept.
+exists: its first sweep would delete the ones that are kept. That includes
+`bay-rollback-full` and `bay-rollback-workers`, whose default is the previous
+version.
+
+**Before a release that has this rule but no limit on how long a disk is kept**, a
+person records for each site, with their name and the time:
+
+- whether course funding is available there: `compute_sponsorship_enabled`,
+  `compute_vm_course_funding_enabled`, and the proof that all bays allow it;
+- everything that is still funded this way: course VMs, home volumes with or
+  without a VM, reservations being made, and VMs and volumes that were switched to
+  personal funding.
+
+If nothing is, turn both settings off until the release with the limit runs
+everywhere. If something is, change no setting until a developer has decided on
+each: either setting can stop its renewal, and the deadlines of personal funding,
+and in older versions those of a course, delete.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
