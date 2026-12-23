@@ -49,14 +49,31 @@ export {
 
 const execFileAsync = promisify(execFile);
 
-/** The provider says that it doesn't exist (HTTP 404, gRPC 5). A temporary error
- * (500, 503, ...) says nothing about that, and a number in a name isn't a code. */
-export function isProviderNotFound(err: unknown): boolean {
+/** What the provider answered: an HTTP status or a gRPC code. None if it didn't. */
+function providerErrorCode(err: unknown): number | undefined {
   const { code, status, response } = (err ?? {}) as any;
-  const codes = [code, status, response?.status].map(Number);
-  if (codes.some((n) => n === 404 || n === 5)) return true;
-  if (codes.some((n) => n >= 500)) return false;
+  return [code, status, response?.status].map(Number).find((n) => n > 0);
+}
+
+/** The provider says that it doesn't exist: HTTP 404 or gRPC 5. With any other code
+ * it isn't known, whatever the text says. The text counts only without a code, and
+ * a number in a name isn't one. */
+export function isProviderNotFound(err: unknown): boolean {
+  const code = providerErrorCode(err);
+  if (code != null) return code === 404 || code === 5;
   return /not found|NOT_FOUND|\bcode\W{0,3}(404|5)\b/i.test(`${err}`);
+}
+
+// HTTP 400, 409 and 412, and as Google's client turns them into gRPC codes
+const REFUSED = new Set([400, 409, 412, 3, 10, 9]);
+
+/** The provider refused a stop because there is nothing to stop. Only its own answer
+ * counts: "terminated" can also be a connection that broke. */
+function isAlreadyStopped(err: unknown): boolean {
+  return (
+    REFUSED.has(providerErrorCode(err) ?? 0) &&
+    /already.*stopped|terminated|not.*running/i.test(`${err}`)
+  );
 }
 
 export function providerComputeStatusWithPresence(
@@ -633,12 +650,7 @@ export async function stopOrphanProviderComputeInstance(
   try {
     await provider.stopHost(orphanRuntime(resource), creds);
   } catch (err) {
-    if (
-      !isProviderNotFound(err) &&
-      !/already.*stopped|terminated/i.test(`${err}`)
-    ) {
-      throw err;
-    }
+    if (!isProviderNotFound(err) && !isAlreadyStopped(err)) throw err;
   }
 }
 
@@ -859,12 +871,7 @@ export async function stopProviderComputeVm(vm: ComputeVmRow) {
       creds,
     );
   } catch (err) {
-    if (
-      !isProviderNotFound(err) &&
-      !/already.*stopped|terminated|not.*running/i.test(`${err}`)
-    ) {
-      throw err;
-    }
+    if (!isProviderNotFound(err) && !isAlreadyStopped(err)) throw err;
   }
 }
 
@@ -978,28 +985,28 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
   const selectedProvider = adapter.cloud;
+  const runtime = runtimeFor(vm);
+  let status, instance;
+  // Only here: something else that doesn't exist, like its subnetwork, doesn't make
+  // the VM missing.
   try {
-    const subnetwork = await adapter.resolveSubnetwork(vm);
-    const runtime = runtimeFor(vm);
-    const [status, instance] = await Promise.all([
+    [status, instance] = await Promise.all([
       selectedProvider.getStatus(runtime, creds),
       selectedProvider.getInstance(runtime, creds),
     ]);
-    // Some provider adapters historically map an absent instance to stopped.
-    // The worker must recreate an instance that was intentionally deleted for
-    // an immutable pricing-model change, not start its stale provider ID.
-    const observedStatus = providerComputeStatusWithPresence(status, instance);
-    if (!instance) {
-      return { status: "missing" as const, instance: undefined };
-    }
-    await adapter.assertInstanceSecurity(vm, instance, config, subnetwork);
-    return { status: observedStatus, instance };
   } catch (err) {
-    if (isProviderNotFound(err)) {
-      return { status: "missing" as const, instance: undefined };
-    }
-    throw err;
+    if (!isProviderNotFound(err)) throw err;
   }
+  // Some provider adapters historically map an absent instance to stopped.
+  // The worker must recreate an instance that was intentionally deleted for
+  // an immutable pricing-model change, not start its stale provider ID.
+  if (!instance) return { status: "missing" as const, instance: undefined };
+  const subnetwork = await adapter.resolveSubnetwork(vm);
+  await adapter.assertInstanceSecurity(vm, instance, config, subnetwork);
+  return {
+    status: providerComputeStatusWithPresence(status, instance),
+    instance,
+  };
 }
 
 /** The VM's instance name at the provider (fixed when the VM is created, and
