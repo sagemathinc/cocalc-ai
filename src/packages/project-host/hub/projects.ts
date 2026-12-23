@@ -2715,7 +2715,8 @@ export function wireProjectsApi(runnerApi: RunnerApi) {
       await fenceProjectHostAcpWork({ project_id, resume });
       const status = await stopContainerAndSettle({
         project_id,
-        stop: async () => await runnerApi.stop({ project_id, force }),
+        stop: async ({ begin_before }) =>
+          await runnerApi.stop({ project_id, force, begin_before }),
         isBusy: () => projectLifecycleBusy(project_id),
       });
       noteProjectHostActivityProgress(activity_id);

@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { assertStopNotLate } from "@cocalc/conat/project/runner/run";
 import { randomUUID } from "node:crypto";
 import { stopContainerAndSettle } from "./container-stop";
 import {
@@ -80,5 +81,32 @@ describe("stopping a container and waiting for the container layer", () => {
         isBusy: () => false,
       }),
     ).resolves.toEqual({ state: "opened" });
+  });
+
+  test("a stop that arrives after the wait can't touch the next container", async () => {
+    // The call is delayed, not lost, and the container layer is idle all along.
+    let deliver!: () => void;
+    const delivered = new Promise<void>((resolve) => (deliver = resolve));
+    const events: string[] = [];
+    let late: Promise<void> | undefined;
+    await expect(
+      stopContainerAndSettle({
+        project_id,
+        stop: async ({ begin_before }) => {
+          late = delivered.then(() => {
+            assertStopNotLate({ project_id, begin_before });
+            events.push("container-removed");
+          });
+          await late;
+        },
+        isBusy: () => false,
+        reply_timeout_ms: 20,
+        poll_ms: 5,
+      }),
+    ).resolves.toBe(undefined);
+    events.push("next-start");
+    deliver();
+    await expect(late).rejects.toThrow("came too late");
+    expect(events).toEqual(["next-start"]);
   });
 });

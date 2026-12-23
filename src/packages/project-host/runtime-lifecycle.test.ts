@@ -292,10 +292,53 @@ describe("project runtime lifecycle", () => {
       ).resolves.toBe("ok");
     });
 
+    test("keeps the newer revision of a restart that gave up", async () => {
+      const { events, running, finish } = hang();
+      const delayedStart = withProjectRuntimeLifecycle({
+        project_id,
+        revision: 1,
+        fn: async () => {
+          events.push("delayed-start");
+        },
+      });
+      delayedStart.catch(() => undefined);
+      await expect(
+        withProjectRuntimeLifecycle({
+          project_id,
+          revision: 2,
+          require_revision: true,
+          max_wait_ms: 10,
+          fn: async () => undefined,
+        }),
+      ).rejects.toThrow("has not finished");
+      expect(getProject(project_id)?.runtime_lifecycle_revision).toBe(2);
+      finish();
+      await running;
+      await expect(delayedStart).rejects.toThrow("stale runtime lifecycle");
+      expect(events).toEqual(["stop-begin", "stop-end"]);
+    });
+
+    test("others wait for it without a limit", async () => {
+      const { events, running, finish } = hang();
+      const timers = jest.spyOn(global, "setTimeout");
+      const keys = withProjectRuntimeLifecycle({
+        project_id,
+        fn: async () => {
+          events.push("keys");
+        },
+      });
+      expect(timers).not.toHaveBeenCalled();
+      timers.mockRestore();
+      await wait(20);
+      finish();
+      await Promise.all([running, keys]);
+      expect(events).toEqual(["stop-begin", "stop-end", "keys"]);
+    });
+
     test("answers its own caller while it goes on and keeps its place", async () => {
       const { events, running, finish } = hang();
       await expect(
-        replyWithin(running, 10, "still stopping"),
+        replyWithin(running, 10, () => "still stopping"),
       ).rejects.toMatchObject({ code: 503, message: "still stopping" });
       const start = withProjectRuntimeLifecycle({
         project_id,

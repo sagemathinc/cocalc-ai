@@ -6,7 +6,7 @@ import {
   buildHostReportMetadata,
 } from "./host-report-payload";
 import { getProjectContentDomain } from "./content-origin";
-import { replyWithin } from "./runtime-lifecycle";
+import { answerStopRequest } from "./stop-request";
 import { randomUUID } from "crypto";
 import { readFileSync } from "node:fs";
 import { promises as fsPromises } from "node:fs";
@@ -297,9 +297,6 @@ const DEFAULT_RUNTIME_LOG_PATH =
   process.env.COCALC_PROJECT_HOST_LOG?.trim() ||
   process.env.DEBUG_FILE?.trim() ||
   "/mnt/cocalc/data/log";
-// Answer a stop before the hub gives up on it (30 s, server/project-host/
-// control.ts), so that the user sees what is going on, not a timeout.
-const STOP_REPLY_MS = 25_000;
 const SHUTDOWN_NOTICE_TIMEOUT_MS = Math.max(
   250,
   Number(process.env.COCALC_PROJECT_HOST_SHUTDOWN_NOTICE_TIMEOUT_MS ?? 1500),
@@ -1678,30 +1675,27 @@ export async function startMasterRegistration({
       project_id,
       runtime_lifecycle_revision,
       resume_agent_turns,
+      caller_timeout_ms,
     }) {
-      const deadline = Date.now() + STOP_REPLY_MS;
-      await replyWithin(
-        awaitRuntimeReadyForControl("stopProject"),
-        STOP_REPLY_MS,
-        "the project's host is still starting up; try again in a few minutes",
-      );
-      if (!hubApi.projects?.stop) {
-        throw Error("stop not available");
-      }
-      const left = Math.max(1, deadline - Date.now());
-      const status = await replyWithin(
-        hubApi.projects.stop({
-          account_id,
-          project_id,
-          runtime_lifecycle_revision,
-          require_runtime_lifecycle_revision: true,
-          resume_agent_turns: resume_agent_turns === true,
-          // a little earlier, since its error says what it waited for
-          max_wait_ms: Math.max(1, left - 1_000),
-        } as any),
-        left,
-        "the project is still stopping, which takes longer than usual; it continues on its host, so try again in a few minutes",
-      );
+      const status = await answerStopRequest({
+        project_id,
+        caller_timeout_ms,
+        part_of_restart: resume_agent_turns === true,
+        ready: async () => await awaitRuntimeReadyForControl("stopProject"),
+        stop: async ({ max_wait_ms }) => {
+          if (!hubApi.projects?.stop) {
+            throw Error("stop not available");
+          }
+          return await hubApi.projects.stop({
+            account_id,
+            project_id,
+            runtime_lifecycle_revision,
+            require_runtime_lifecycle_revision: true,
+            resume_agent_turns: resume_agent_turns === true,
+            max_wait_ms,
+          } as any);
+        },
+      });
       return { project_id, state: (status as any)?.state };
     },
     async getProjectStatus({ project_id }) {

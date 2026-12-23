@@ -21,6 +21,11 @@ const IDLE_POLL_MS = 1_000;
 // restores files before it reaches the container layer: letting it begin while
 // the old container is still going away would be unsafe.
 //
+// The call can also be late instead of lost. Then the container layer is idle
+// when the wait ends, and a stop arriving after that would remove the next
+// container, which has the same name. So the stop gets the time until which the
+// container layer may begin it (begin_before); after that it refuses.
+//
 // undefined: there was no answer; the caller checks the state.
 export async function stopContainerAndSettle<T>({
   project_id,
@@ -30,13 +35,14 @@ export async function stopContainerAndSettle<T>({
   poll_ms = IDLE_POLL_MS,
 }: {
   project_id: string;
-  stop: () => Promise<T>;
+  stop: (opts: { begin_before: number }) => Promise<T>;
   /** Whether the container layer still works on the project. */
   isBusy: () => boolean;
   reply_timeout_ms?: number;
   poll_ms?: number;
 }): Promise<T | undefined> {
-  const outcome = stop().then(
+  const begin_before = Date.now() + reply_timeout_ms;
+  const outcome = stop({ begin_before }).then(
     (value) => ({ value }),
     (error) => ({ error }),
   );

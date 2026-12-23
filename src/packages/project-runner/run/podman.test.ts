@@ -659,6 +659,28 @@ describe("project-runner podman orphan fallback", () => {
     expect(projectLifecycleBusy(project1)).toBe(false);
   });
 
+  it("a stop whose time ran out while it waited does nothing", async () => {
+    let answer!: (value: unknown) => void;
+    mockPodman.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    const first = stop({ project_id: project1 }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const late = stop({
+      project_id: project1,
+      begin_before: Date.now() + 10,
+    });
+    late.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    mockPodman.mockReset();
+    mockPodman.mockResolvedValue({ stdout: "" });
+    answer({ stdout: "" });
+    await first;
+    const calls = mockPodman.mock.calls.length;
+    await expect(late).rejects.toThrow("came too late");
+    expect(mockPodman.mock.calls.length).toBe(calls);
+  });
+
   it("force-kills a live project when podman rm reports success but conmon is still alive", async () => {
     noBrowserContainers();
     mockPodman
