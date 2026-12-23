@@ -7,6 +7,7 @@
 // Essential entrypoint never imports this module, so their bodies stay out of
 // its bundle and its size budget.
 import type { DocsEntry } from "../types";
+import { CLOUD_DRIVE_BODY } from "../content/cloud-drive";
 import { COLLABORATOR_TRUST_BODY } from "../content/collaborator-trust";
 
 export const FULL_ONLY_ENTRIES: DocsEntry[] = [
@@ -25,5 +26,22 @@ export const FULL_ONLY_ENTRIES: DocsEntry[] = [
     summary:
       "What a collaborator can see and do in a shared project, what stays out of it, and simple rules for whom to add.",
     title: "Collaborators and what they can do",
+  },
+  {
+    audiences: ["agents", "instructors", "researchers", "students", "teams"],
+    body: CLOUD_DRIVE_BODY.trim(),
+    category: "Projects",
+    id: "projects.cloud-drive",
+    lastReviewed: "2026-12-23",
+    noActionReason:
+      "Reference page about how a drive works; it is chosen in the form that creates a VM.",
+    requiredFeatures: ["compute-vms"],
+    searchKeywords:
+      "cloud drive cloud home /home persistent disk vm gpu save restore speed region provider move portable r2 rustic restic encrypted cache apt startup script not backed up rsync delete",
+    slug: "projects/cloud-drive",
+    status: "ready",
+    summary:
+      "How a VM's cloud drive (/home/user) moves between regions and providers, how long it takes, what it doesn't keep, and what happens when a save fails.",
+    title: "VM cloud drive",
   },
 ];

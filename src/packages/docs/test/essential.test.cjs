@@ -33,8 +33,9 @@ test("Essential preserves every visible article and its registry order", () => {
   );
   assert.ok(FULL_ONLY_ENTRIES.length > 0);
   for (const entry of FULL_ONLY_ENTRIES) {
-    assert.strictEqual(docs.getDocsEntry(entry.id, essentialAccess), entry);
-    assert.equal(essential.getDocsEntry(entry.id, essentialAccess), undefined);
+    const access = { ...essentialAccess, features: entry.requiredFeatures };
+    assert.strictEqual(docs.getDocsEntry(entry.id, access), entry);
+    assert.equal(essential.getDocsEntry(entry.id, access), undefined);
   }
   assert.ok(ADMIN_ENTRIES.length > 0);
   for (const entry of ADMIN_ENTRIES) {

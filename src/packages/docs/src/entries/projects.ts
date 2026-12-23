@@ -15,7 +15,6 @@ import {
   RSTUDIO_PROJECT_BODY,
   VIRTUAL_MACHINES_BODY,
 } from "../content/projects";
-import { CLOUD_DRIVE_BODY } from "../content/cloud-drive";
 import { OPEN_TERMINAL_BODY } from "../content/terminal";
 import { WEB_BROWSER_BODY } from "../content/web-browser";
 import { RESEARCH_HANDOFF_BODY } from "../content/research";
@@ -181,23 +180,6 @@ export const PROJECTS_ENTRIES: DocsEntry[] = [
     summary:
       "Create and operate managed Linux or Windows VMs with SSH, stable DNS, GPUs, metered costs, and persistent storage.",
     title: "Virtual machines",
-  },
-  {
-    audiences: ["agents", "instructors", "researchers", "students", "teams"],
-    body: CLOUD_DRIVE_BODY.trim(),
-    category: "Projects",
-    id: "projects.cloud-drive",
-    lastReviewed: "2026-12-23",
-    noActionReason:
-      "Reference page about how a drive works; it is chosen in the form that creates a VM.",
-    requiredFeatures: ["compute-vms"],
-    searchKeywords:
-      "cloud drive cloud home /home persistent disk vm gpu save restore speed region provider move portable r2 rustic restic encrypted cache apt startup script not backed up rsync delete",
-    slug: "projects/cloud-drive",
-    status: "ready",
-    summary:
-      "How a VM's cloud drive (/home/user) moves between regions and providers, how long it takes, what it doesn't keep, and what happens when a save fails.",
-    title: "VM cloud drive",
   },
   {
     audiences: ["agents", "instructors", "researchers", "students", "teams"],
