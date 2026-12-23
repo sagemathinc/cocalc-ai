@@ -444,25 +444,52 @@ async function volumeOfServer(
   return volume?.id === id ? volume : undefined;
 }
 
-/** Nothing was permitted or recorded: something isn't as it was, or R2 has a HEAD.
- * Decide again what the server starts from (decideCloudVolumeStart). */
-export interface DecideAgain {
-  kind: "decide-again";
+/** Nothing was permitted or recorded, because:
+ * - superseded: the VM has another server now, is being deleted, or doesn't have
+ *   this volume. Nothing more to do for this server
+ * - problem: the volume is new, but R2 or its own row says otherwise. Alert
+ * - decide-again: the volume isn't new any more, or another init was permitted
+ *   since. Decide again what the server starts from (decideCloudVolumeStart) */
+export type CloudVolumeNotInitialized =
+  | { kind: "superseded" }
+  | { kind: "problem"; problem: CloudVolumeStartProblem }
+  | { kind: "decide-again" };
+
+/** What there is against creating the volume's repository for this server, or
+ * against recording that this `attempt` did. As far as known without R2, if
+ * `r2` is left out. */
+function againstInit(
+  { volume, vm }: { volume: CloudVolume | undefined; vm: VmNow },
+  { r2, attempt }: { r2?: HubHead; attempt?: number },
+): HubHeadUnknown | CloudVolumeNotInitialized | undefined {
+  // (first: what an old server finds is no reason for an alert)
+  if (!volume || !vm.wanted) return { kind: "superseded" };
+  if (
+    volume.state !== "new" ||
+    (attempt !== undefined && volume.init_attempt !== attempt)
+  ) {
+    return { kind: "decide-again" };
+  }
+  if (!r2) return;
+  const start = decideCloudVolumeStart(volume, r2);
+  switch (start.kind) {
+    case "init":
+      return;
+    case "unknown":
+    case "problem":
+      return start;
+    default:
+      return { kind: "decide-again" };
+  }
 }
 
-/** Why a write about a new volume didn't apply. Only for the VM's current server:
- * the stale read of an old one is no reason for an alert. */
-function notApplied(
-  volume: CloudVolume | undefined,
-  vm: VmNow,
-  r2: HubHead,
-): HubHeadUnknown | DecideAgain {
-  if (volume && vm.wanted) {
-    const start = decideCloudVolumeStart(volume, r2);
-    if (start.kind === "unknown") return start;
-  }
-  return { kind: "decide-again" };
-}
+/** The volume and the server's VM as they are now; nothing is written. */
+const look = (server: { id: string; instance: string }) =>
+  updateCloudVolumeIf(
+    server,
+    () => false,
+    () => ({}),
+  );
 
 /** Permits this server to create the volume's repository, once: the hub reads in
  * R2 that there is no HEAD, and then the locked row must still say that the volume
@@ -474,18 +501,22 @@ export async function startCloudVolumeInit(
   instance: string,
   readHead: ReadHead = readCloudVolumeHeadOnHub,
 ): Promise<
-  { kind: "permitted"; init: CloudVolumeInit } | HubHeadUnknown | DecideAgain
+  | { kind: "permitted"; init: CloudVolumeInit }
+  | HubHeadUnknown
+  | CloudVolumeNotInitialized
 > {
-  const found = await volumeOfServer(id, instance);
-  // (not worth asking R2)
-  if (found?.state !== "new") return { kind: "decide-again" };
-  const r2 = await readHead(found);
+  const server = { id, instance };
+  const found = await look(server);
+  // (then R2 isn't worth asking)
+  const against = againstInit(found, {});
+  if (against) return against;
+  const r2 = await readHead(found.volume!);
   const { volume, vm, applied } = await updateCloudVolumeIf(
-    { id, instance },
-    (v, vm) => vm.wanted && decideCloudVolumeStart(v, r2).kind === "init",
+    server,
+    (volume, vm) => !againstInit({ volume, vm }, { r2 }),
     ({ init_attempt }) => ({ init_attempt: init_attempt + 1 }),
   );
-  if (!applied || !volume) return notApplied(volume, vm, r2);
+  if (!applied || !volume) return againstInit({ volume, vm }, { r2 })!;
   // (committed by now)
   return {
     kind: "permitted",
@@ -498,30 +529,30 @@ export async function startCloudVolumeInit(
 
 /** `sb-cloud init` succeeded, with the command built from `init`: the hub reads in
  * R2 once more that there is no HEAD, and records that the repository exists. Not if
- * no command was built, another init was permitted since, creating it is no longer
- * right for the volume as it is now, or the VM has moved on. May be repeated with
- * the same `init` if HEAD couldn't be read. */
+ * another init was permitted since, creating it is no longer right for the volume as
+ * it is now, or the VM has moved on. May be repeated with the same `init` if HEAD
+ * couldn't be read. Throws if no command was built from it. */
 export async function recordCloudVolumeInitialized(
   init: CloudVolumeInit,
   readHead: ReadHead = readCloudVolumeHeadOnHub,
-): Promise<{ kind: "recorded" } | HubHeadUnknown | DecideAgain> {
+): Promise<{ kind: "recorded" } | HubHeadUnknown | CloudVolumeNotInitialized> {
   const created = inits.afterUse(init);
-  if (!created) return { kind: "decide-again" };
-  const isLatest = (v: CloudVolume | undefined) =>
-    v?.state === "new" && v.init_attempt === created.attempt;
-  const found = await volumeOfServer(created.id, created.instance);
-  if (!found || !isLatest(found)) return { kind: "decide-again" };
-  const r2 = await readHead(found);
+  if (!created) {
+    throw new Error("cloud volume: no command was built from this init");
+  }
+  const { attempt } = created;
+  const found = await look(created);
+  const against = againstInit(found, { attempt });
+  if (against) return against;
+  const r2 = await readHead(found.volume!);
   const { volume, vm, applied } = await updateCloudVolumeIf(
     created,
-    (v, vm) =>
-      vm.wanted && isLatest(v) && decideCloudVolumeStart(v, r2).kind === "init",
+    (volume, vm) => !againstInit({ volume, vm }, { r2, attempt }),
     () => ({ state: "ready", error: null }),
   );
-  if (applied) return { kind: "recorded" };
-  return isLatest(volume)
-    ? notApplied(volume, vm, r2)
-    : { kind: "decide-again" };
+  return applied
+    ? { kind: "recorded" }
+    : againstInit({ volume, vm }, { r2, attempt })!;
 }
 
 /** A HEAD as sb-cloud reported it on the VM. */

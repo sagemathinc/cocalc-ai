@@ -70,6 +70,8 @@ const C = "cc".repeat(32);
 const NONE: HubHead = { kind: "none" };
 const OPENING: HubHead = { kind: "unknown", reason: "opening" };
 const AGAIN = { kind: "decide-again" };
+const SUPERSEDED = { kind: "superseded" };
+const problem = (problem: string) => ({ kind: "problem", problem });
 const RECORDED = { kind: "recorded" };
 const notRecorded = (reason: string) => ({ kind: "not-recorded", reason });
 const at = (generation: number, snapshot: string) => ({ generation, snapshot });
@@ -412,24 +414,32 @@ describe("creating the repository", () => {
     const i1 = instance(vm);
     const start = (r2: HubHead, i = i1) =>
       startCloudVolumeInit(id, i, hubReads(r2));
-    expect(await start(r2At(1, A))).toEqual(AGAIN);
-    expect(await start(NONE, instance(vm, 2))).toEqual(AGAIN);
+    expect(await start(r2At(1, A))).toEqual(problem("unexpected-head"));
     // another VM's volume
     const other = instance((await makeVm()).id);
-    expect(await startCloudVolumeInit(id, other, NOBODY_ASKS)).toEqual(AGAIN);
+    expect(await startCloudVolumeInit(id, other, NOBODY_ASKS)).toEqual(
+      SUPERSEDED,
+    );
     const { id: vm2 } = await makeVm();
     await ensure(vm2);
     expect(await startCloudVolumeInit(id, instance(vm2), NOBODY_ASKS)).toEqual(
-      AGAIN,
+      SUPERSEDED,
     );
     // any trace of an earlier save, also one that comes while R2 is read
     const db = getPool();
-    for (const [trace, none] of [
-      [`key_file='${C}'`, "key_file=NULL"],
-      ["push_started_at=NOW()", "push_started_at=NULL"],
-      ["head_generation=0", "head_generation=NULL"],
-      ["state='ready'", "state='new'"],
-    ]) {
+    const noHead = problem("no-head");
+    for (const [trace, none, result] of [
+      [`key_file='${C}'`, "key_file=NULL", noHead],
+      ["push_started_at=NOW()", "push_started_at=NULL", noHead],
+      ["head_generation=0", "head_generation=NULL", noHead],
+      ["state='ready'", "state='new'", AGAIN],
+      // (what R2 had before the first save was no contradiction)
+      [
+        "state='ready', push_started_at=NOW()",
+        "state='new', push_started_at=NULL",
+        AGAIN,
+      ],
+    ] as [string, string, object][]) {
       const set = (what: string) =>
         db.query(`UPDATE compute_cloud_volumes SET ${what} WHERE id=$1`, [id]);
       expect(
@@ -437,16 +447,10 @@ describe("creating the repository", () => {
           await set(trace);
           return NONE;
         }),
-      ).toEqual(AGAIN);
-      expect(await start(NONE)).toEqual(AGAIN);
+      ).toEqual(result);
+      expect(await start(NONE)).toEqual(result);
       await set(none);
     }
-    // meant to be deleted
-    await setVm(vm, "desired_state='deleted'");
-    expect(await start(NONE)).toEqual(AGAIN);
-    // (nor is a HEAD that can't be read then a reason for an alert)
-    expect(await start(OPENING)).toEqual(AGAIN);
-    await setVm(vm, "desired_state='running'");
     expect(await now(vm)).toMatchObject({ state: "new", init_attempt: 0 });
     expect(await start(NONE)).toMatchObject({ kind: "permitted" });
     expect(await now(vm)).toMatchObject({ state: "new", init_attempt: 1 });
@@ -483,9 +487,9 @@ describe("creating the repository", () => {
       { id, vm_id: vm, instance: i1 },
       undefined,
     ] as any[]) {
-      expect(await recordCloudVolumeInitialized(other, NOBODY_ASKS)).toEqual(
-        AGAIN,
-      );
+      await expect(
+        recordCloudVolumeInitialized(other, NOBODY_ASKS),
+      ).rejects.toThrow("no command was built");
     }
     sbCloudInitCommand(permit);
     const set = (what: string) =>
@@ -493,14 +497,12 @@ describe("creating the repository", () => {
         id,
       ]);
     await set("push_started_at=NOW()");
-    expect(await initialized(permit)).toEqual(AGAIN);
+    expect(await initialized(permit)).toEqual(problem("no-head"));
     await set("push_started_at=NULL");
-    await setVm(vm, "instance_generation=2");
-    expect(await initialized(permit)).toEqual(AGAIN);
-    expect(await initialized(permit, OPENING)).toEqual(AGAIN);
-    await setVm(vm, "instance_generation=1");
     // the hub looks in R2 itself, now
-    expect(await initialized(permit, r2At(1, A))).toEqual(AGAIN);
+    expect(await initialized(permit, r2At(1, A))).toEqual(
+      problem("unexpected-head"),
+    );
     expect(await initialized(permit, OPENING)).toEqual(OPENING);
     expect((await now(vm)).state).toBe("new");
     // (it can be repeated until R2 answers)
@@ -521,7 +523,7 @@ describe("creating the repository", () => {
     await setVm(vm, "instance_generation=2");
     const next = await init(id, instance(vm, 2));
     expect(await recordCloudVolumeInitialized(again, NOBODY_ASKS)).toEqual(
-      AGAIN,
+      SUPERSEDED,
     );
     expect(await initialized(next)).toEqual(RECORDED);
     // the volume isn't new any more: R2 isn't even asked
@@ -553,6 +555,146 @@ describe("creating the repository", () => {
     expect((await now(vm)).state).toBe("new");
     expect(await initialized(third!)).toEqual(RECORDED);
     expect(await now(vm)).toMatchObject({ state: "ready", init_attempt: 4 });
+  });
+
+  /** changes after which the server is not to get a repository any more */
+  const superseding: [string, (vm: string) => Promise<unknown>][] = [
+    ["was replaced", (vm) => setVm(vm, "instance_generation=2")],
+    ["is to be deleted", (vm) => setVm(vm, "desired_state='deleted'")],
+    ["is deleted", (vm) => setVm(vm, "deleted_at=NOW()")],
+    [
+      "has no such volume",
+      (vm) =>
+        getPool().query("DELETE FROM compute_cloud_volumes WHERE vm_id=$1", [
+          vm,
+        ]),
+    ],
+  ];
+
+  test.each(superseding)(
+    "isn't permitted or recorded for a server that %s, whatever R2 has",
+    async (_name, change) => {
+      const answers = [NONE, OPENING, r2At(1, A)];
+      // before R2 is read: it isn't asked
+      const { id: vm } = await makeVm();
+      const { id } = await ensure(vm);
+      const permit = await init(id, instance(vm));
+      await change(vm);
+      expect(await startCloudVolumeInit(id, instance(vm), NOBODY_ASKS)).toEqual(
+        SUPERSEDED,
+      );
+      expect(await recordCloudVolumeInitialized(permit, NOBODY_ASKS)).toEqual(
+        SUPERSEDED,
+      );
+      // or meanwhile
+      for (const r2 of answers) {
+        const { id: vm } = await makeVm();
+        const { id } = await ensure(vm);
+        const start = await startCloudVolumeInit(id, instance(vm), async () => {
+          await change(vm);
+          return r2;
+        });
+        expect(start).toEqual(SUPERSEDED);
+        const { id: vm2 } = await makeVm();
+        const permit = await init((await ensure(vm2)).id, instance(vm2));
+        const done = await recordCloudVolumeInitialized(permit, async () => {
+          await change(vm2);
+          return r2;
+        });
+        expect(done).toEqual(SUPERSEDED);
+        for (const v of [await now(vm), await now(vm2)]) {
+          expect(v?.state ?? "new").toBe("new");
+        }
+      }
+    },
+  );
+
+  /** A caller that decides again whenever it is told to. `r2` answers its reads of
+   * HEAD, one after the other, the last one for good. */
+  async function callerOf(
+    vm: string,
+    r2: (HubHead | (() => Promise<unknown>))[],
+  ) {
+    const v = await now(vm);
+    const i = instance(vm);
+    let reads = 0;
+    const readHead = async (): Promise<HubHead> => {
+      let next = r2[Math.min(reads, r2.length - 1)];
+      reads += 1;
+      if (typeof next !== "function") return next;
+      await next();
+      return NONE;
+    };
+    for (let round = 1; round <= 5; round++) {
+      // (it may have the row from before)
+      const record = (await now(vm)) ?? v;
+      const start = decideCloudVolumeStart(record, await readHead());
+      if (start.kind !== "init") return { round, reads, end: start };
+      const init = await startCloudVolumeInit(v.id, i, readHead);
+      if (init.kind === "decide-again") continue;
+      if (init.kind !== "permitted") return { round, reads, end: init };
+      sbCloudInitCommand(init.init);
+      const done = await recordCloudVolumeInitialized(init.init, readHead);
+      if (done.kind === "decide-again" || done.kind === "recorded") continue;
+      return { round, reads, end: done };
+    }
+    throw new Error("the caller never stops");
+  }
+
+  test("a caller that decides again when told to always comes to an end", async () => {
+    const make = async () => {
+      const { id: vm } = await makeVm();
+      await ensure(vm);
+      return vm;
+    };
+    // (control) it creates the repository, then the server starts empty
+    expect(await callerOf(await make(), [NONE])).toEqual({
+      round: 2,
+      reads: 4,
+      end: { kind: "empty" },
+    });
+    for (const [, change] of superseding) {
+      const vm = await make();
+      await change(vm);
+      if (await now(vm)) {
+        // the decision alone doesn't know the server
+        expect(await callerOf(vm, [NONE])).toEqual({
+          round: 1,
+          reads: 1,
+          end: SUPERSEDED,
+        });
+      }
+      // while HEAD is read the 1st, 2nd or 3rd time
+      for (const before of [[], [NONE], [NONE, NONE]]) {
+        const vm = await make();
+        const r2 = [...before, () => change(vm), NONE];
+        expect(await callerOf(vm, r2)).toEqual({
+          round: 1,
+          reads: Math.max(1, r2.length - 1),
+          end: SUPERSEDED,
+        });
+      }
+    }
+    // a HEAD that nobody may have made, also if it is there only once
+    for (const before of [[], [NONE], [NONE, NONE]]) {
+      const r2 = [...before, r2At(1, A), NONE];
+      expect(await callerOf(await make(), r2)).toEqual({
+        round: 1,
+        reads: before.length + 1,
+        end: problem("unexpected-head"),
+      });
+    }
+    // a real change: another hub created it meanwhile, for the same server
+    const vm = await make();
+    const other = async () =>
+      expect(
+        await initialized(await init((await now(vm)).id, instance(vm))),
+      ).toEqual(RECORDED);
+    expect(await callerOf(vm, [NONE, NONE, other, NONE])).toEqual({
+      round: 2,
+      reads: 4,
+      end: { kind: "empty" },
+    });
   });
 });
 
