@@ -2293,7 +2293,8 @@ export class GcpProvider implements CloudProvider {
       uri:
         disk?.selfLink ??
         `projects/${credentials.projectId}/zones/${opts.zone}/disks/${opts.name}`,
-      size_gb: Number(disk?.sizeGb ?? opts.size_gb),
+      // (0 if not reported: never the requested size, which isn't proof)
+      size_gb: Number(disk?.sizeGb ?? 0),
       users: Array.isArray(disk?.users)
         ? disk.users.map((user) => `${user}`)
         : [],

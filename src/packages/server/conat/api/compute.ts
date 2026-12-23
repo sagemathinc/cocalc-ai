@@ -131,9 +131,17 @@ import {
   listOwnedComputeVolumes,
   listProjectComputeVolumes,
   resolveProjectComputeVolume,
+  requestComputeVolumeSize,
   resolveOwnedComputeVolume,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
+import {
+  COMPUTE_VOLUME_BILLING_OWED_ERROR,
+  computeVolumeBillingOwed,
+  computeVolumeSizeRequestError,
+  computeVolumeTermsUnapplied,
+  pendingComputeVolumeGrowth,
+} from "@cocalc/server/compute/volume-billing-terms";
 import {
   effectiveComputeVolumeSizeGb,
   validComputeVolumeSizeIncrement,
@@ -1771,6 +1779,11 @@ async function resizeVolumeLocal(opts: {
   if (sizeGb < volume.size_gb) {
     throw new Error("compute volumes cannot be shrunk");
   }
+  if (!hasCourseVolumeFunding(volume)) {
+    // (checked again when it is written)
+    const refused = computeVolumeSizeRequestError(volume, sizeGb);
+    if (refused) throw new Error(refused);
+  }
   const effectiveSizeGb = effectiveComputeVolumeSizeGb(volume.provider, sizeGb);
   const customerVolumeRate = await estimateDedicatedHostRate({
     provider: volume.provider,
@@ -1845,22 +1858,20 @@ async function resizeVolumeLocal(opts: {
       `compute volume funding transition to '${pendingFundingMode}' is already pending`,
     );
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_size_gb: sizeGb,
-    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
-    authorized_monthly_cost: monthlyCost.toFixed(6),
-    state: sizeGb === volume.size_gb ? volume.state : "resizing",
-    error: null,
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        funding_mode: volume.funding_mode,
-        pending_funding_mode: fundingChanging ? fundingMode : null,
-        rate: volumeRate,
-      },
+  // (the size, its rate and a funding change, all or nothing, decided on the
+  //  stored row: refused if other growth or another switch is pending. Growth
+  //  is billed once the provider confirms it; the same size at a new rate or
+  //  snapshot from now; the same request again changes nothing)
+  const next = await requestComputeVolumeSize(volume.id, {
+    size_gb: sizeGb,
+    rate: volumeRate,
+    funding_mode: fundingChanging ? fundingMode : undefined,
+    updates: {
+      monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
+      authorized_monthly_cost: monthlyCost.toFixed(6),
+      error: null,
     },
-  }))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -1881,7 +1892,11 @@ async function resizeVolumeLocal(opts: {
       payload: { funding_mode: fundingMode },
     });
   }
-  if (sizeGb > volume.size_gb) {
+  // (growth to do or to cancel, or a stored rate not yet applied to billing,
+  //  new now or from an earlier request whose work was lost: the resize work
+  //  does each. If it is suppressed by one already running, that one did the
+  //  same growth, and the worker queues whatever else is owed after it)
+  if (pendingComputeVolumeGrowth(next) || computeVolumeTermsUnapplied(next)) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
@@ -1921,8 +1936,16 @@ async function setVolumeFundingModeLocal(opts: {
     );
   }
   if (volume.funding_mode === fundingMode && !pendingFundingMode) {
+    // (already this funding: anything its billing still owes, e.g. a switch
+    //  whose purchase never opened, is queued again)
+    const { enqueueVolumeBillingFollowUps } =
+      await import("@cocalc/server/compute/worker");
+    await enqueueVolumeBillingFollowUps(volume.id);
     return publicVolume(volume);
   }
+  // (the same switch again is let through, to queue its work again)
+  if (!pendingFundingMode && computeVolumeBillingOwed(volume))
+    throw new Error(COMPUTE_VOLUME_BILLING_OWED_ERROR);
   await authorizeComputeMutation({
     actor: opts,
     action: "billable",
@@ -1948,7 +1971,10 @@ async function setVolumeFundingModeLocal(opts: {
     volume.id,
     fundingMode,
   );
-  if (!next) throw new Error("the volume is deleted or being deleted");
+  if (!next)
+    throw new Error(
+      `the volume is deleted or being deleted, another funding switch is pending, or ${COMPUTE_VOLUME_BILLING_OWED_ERROR}`,
+    );
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

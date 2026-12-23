@@ -164,6 +164,9 @@ export interface DedicatedHostPurchase {
   unit_cost_usd_per_gb?: MoneyValue;
   usage_interval_start?: string;
   usage_interval_end?: string;
+  // The version (a time) of the resource's billing terms it was opened for;
+  // callers with an older version can't close or replace it.
+  terms_version?: string;
 }
 
 export interface DedicatedHostPricingComponent {
