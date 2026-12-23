@@ -19,6 +19,7 @@ import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { COURSE_VOLUME_RETENTION_AGREEMENT } from "@cocalc/util/compute-volume-funding";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import { vmHasBootStorage } from "../boot-storage";
 import { getCourseRetentionSettings } from "../config";
@@ -160,16 +161,23 @@ async function courseCanPay(
 }
 
 /** A course that could pay in between, without paying for a new hold, only
- * stopped the clock: the days that were left then are left now. */
+ * stopped the clock: the days that were left then are left now.
+ *
+ * Someone who creates a course volume accepts how long it is kept. If the
+ * version that they accepted didn't say it, the row starts as held. */
 async function start(kind: Kind, resource: Resource, days: number) {
-  const { binding } = resource.metadata.billing.course_funding;
+  const { binding, retention_agreement } =
+    resource.metadata.billing.course_funding;
+  const accepted =
+    kind === "vm" ||
+    retention_agreement?.version >= COURSE_VOLUME_RETENTION_AGREEMENT;
   await getPool().query(
     `INSERT INTO compute_course_retentions
-       (id,owning_bay_id,resource_kind,resource_id,funding_epoch,owner_account_id,payer_account_id,days,started_at,delete_at,notices,state)
+       (id,owning_bay_id,resource_kind,resource_id,funding_epoch,owner_account_id,payer_account_id,days,started_at,delete_at,notices,state,reason)
      SELECT $1,$2,$3,$4,$5,$6,$7,$8::integer,clock_timestamp(),clock_timestamp()+GREATEST(make_interval(days=>$9::integer),
          LEAST(make_interval(days=>$8::integer),
            (SELECT delete_at-ended_at FROM compute_course_retentions WHERE resource_id=$4 AND funding_epoch=$5
-            ORDER BY started_at DESC LIMIT 1))),'{}','active'`,
+            ORDER BY started_at DESC LIMIT 1))),'{}',$10,$11`,
     [
       randomUUID(),
       resource.owning_bay_id,
@@ -180,6 +188,10 @@ async function start(kind: Kind, resource: Resource, days: number) {
       binding.payer_account_id,
       days,
       MIN_DAYS,
+      accepted ? "active" : "held",
+      accepted
+        ? null
+        : `its owner accepted version ${retention_agreement?.version ?? "(none)"} of the retention agreement, which doesn't say when it is deleted`,
     ],
   );
 }

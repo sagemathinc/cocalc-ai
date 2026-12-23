@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { COURSE_VOLUME_RETENTION_AGREEMENT } from "@cocalc/util/compute-volume-funding";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
@@ -1654,7 +1655,7 @@ export async function createVolume(
                   source: fundingSource,
                   funding_epoch: randomUUID(),
                   retention_agreement: {
-                    version: 1,
+                    version: COURSE_VOLUME_RETENTION_AGREEMENT,
                     accepted_by: accountId,
                     accepted_at: new Date().toISOString(),
                     max_grace_hours: 72,

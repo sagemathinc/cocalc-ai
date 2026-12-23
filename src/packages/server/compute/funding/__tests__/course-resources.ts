@@ -175,7 +175,11 @@ export async function volumeFixture(c?: Awaited<ReturnType<typeof course>>) {
       {
         billing: {
           rate: stoppedRate,
-          course_funding: { source: c.source, funding_epoch: randomUUID() },
+          course_funding: {
+            source: c.source,
+            funding_epoch: randomUUID(),
+            retention_agreement: { version: 2 },
+          },
         },
       },
     ],

@@ -597,6 +597,38 @@ it("deletes a held disk at an admin's decision, unless the course can pay", asyn
   }
 });
 
+it.each([1, undefined])(
+  "leaves a volume to an admin whose owner accepted version %s of the agreement",
+  async (version) => {
+    const f = await make("volume");
+    await query(
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,retention_agreement}',$2) WHERE id=$1",
+      [f.id, JSON.stringify(version ? { version } : null)],
+    );
+    await endHold(f);
+    await sweep();
+    const { id, state } = await last(f);
+    expect(state).toBe("held");
+    expect(await alertBody()).toContain(
+      `HELD, YOU HAVE TO DECIDE (retention ${id}): its owner accepted version`,
+    );
+    await days(f, 60, 20);
+    await kept(f);
+    expect(await told(f)).toEqual([0, 0]);
+    expect(await rows(f)).toHaveLength(1);
+
+    // from then on it is like any other, with all its notices
+    expect(await decide("keep", id, randomUUID())).toBe(1);
+    await sweep();
+    expect(await told(f)).toEqual([1, 1]);
+    await days(f, 13.5, 0.5);
+    await kept(f);
+    await days(f, 1.5, 0.5);
+    await deleted(f);
+    expect(await told(f)).toEqual([3, 3]);
+  },
+);
+
 it("does everything once with several workers", async () => {
   const f = await ended();
   const g = await ended("volume");

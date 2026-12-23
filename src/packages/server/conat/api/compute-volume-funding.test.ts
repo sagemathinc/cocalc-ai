@@ -126,6 +126,7 @@ it("the authenticated volume caller reserves the selected course source without 
           course_funding: expect.objectContaining({
             source,
             retention_agreement: expect.objectContaining({
+              version: 2,
               accepted_by: student,
               max_grace_hours: 72,
               independent_of_vm: true,

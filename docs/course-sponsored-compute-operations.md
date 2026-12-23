@@ -294,6 +294,12 @@ UPDATE compute_course_retentions
  WHERE id='RETENTION_ID' AND state='held';
 ```
 
+A volume whose owner accepted version 1 of the retention agreement
+(`metadata.billing.course_funding.retention_agreement`) starts as `held` too,
+without any notice: that version didn't say when a volume is deleted. So such a
+volume is never deleted by the rule alone. Tell its owner about the rule, and then
+use the first statement, which sends all notices.
+
 Each must report `UPDATE 1`. Even then nothing is deleted if the course can pay
 again, or the VM was started or moved to personal funding.
 
