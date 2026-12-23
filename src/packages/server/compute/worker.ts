@@ -678,9 +678,9 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
       "stop_unconfirmed",
       {
         subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
-        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was asked to stop at ${noted.since}, and the provider has not confirmed it. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was asked to stop, and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
       },
-      `asked to stop at ${noted.since}`,
+      `not confirmed since at least ${noted.since}`,
     ),
   );
 }
@@ -5428,6 +5428,13 @@ async function reconcile(vm: ComputeVmRow) {
       }
     }
     if (observed.status === "running" || observed.status === "starting") {
+      // (sent at every look, without the limit below; if an earlier one
+      // returned, and it runs all the same, that is noted as unconfirmed)
+      if (vm.state === "stopped") {
+        await updateComputeVmProviderObservation(vm.id, {
+          incomplete_stop_attempts: incompleteStopAttempts(vm) + 1,
+        });
+      }
       return await stop(vm);
     }
     if (

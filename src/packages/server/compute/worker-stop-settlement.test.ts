@@ -2001,7 +2001,7 @@ describe("a stop that the provider does not confirm", () => {
       const alerts = await alertsQueued(vm);
       expect(alerts).toHaveLength(1);
       expect(alerts[0].subject).toContain(vm.id);
-      expect(alerts[0].body).toContain(`was asked to stop at ${since}`);
+      expect(alerts[0].body).toContain(`since at least ${since}.`);
       expect(alerts[0].body).toContain(
         how === "no answer"
           ? "last error: Error: the provider can't be asked"
@@ -2143,7 +2143,7 @@ describe("a stop that the provider does not confirm", () => {
     await look(vm, again + 2 * HOUR);
     const alerts = await alertsQueued(vm);
     expect(
-      alerts.map(({ body }: any) => /stop at (\S+),/.exec(body)![1]),
+      alerts.map(({ body }: any) => /since at least (\S+)\. /.exec(body)![1]),
     ).toEqual([stoppedAt, again].map((at) => new Date(at).toISOString()));
     expect(new Set(alerts.map(({ subject }: any) => subject)).size).toBe(2);
     expect((await getComputeVmById(vm.id))!.instance_generation).toBe(1);
@@ -2180,6 +2180,50 @@ describe("a stop that the provider does not confirm", () => {
       expect(stopsSent).toBe(7);
       expect(await ledger(vm)).toEqual(charged(works));
     },
+  );
+
+  it("a provider that says the VM runs, although its stop returned: alerted, and stopped at every look", async () => {
+    const vm = await runningVm("gcp");
+    inspected = "running";
+    for (let i = 0; i <= 7; i += 1) {
+      await look(vm, stoppedAt + i * 10 * MINUTE);
+      expect(await getComputeVmById(vm.id)).toMatchObject({ state: "stopped" });
+    }
+    expect(stopsSent).toBe(8);
+    const alerts = await alertsQueued(vm);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].body).toContain('It is billed as "stopped"');
+    inspected = undefined;
+    await look(vm, stoppedAt + 2 * HOUR);
+    expect(await noted(vm)).toBeUndefined();
+    expect(await ledger(vm)).toEqual(charged(stoppedAt));
+  });
+
+  // (the pass that queues the reconciles runs every 15 seconds)
+  it.each([true, false])(
+    "by the real worker, a provider that says the VM runs gets one stop per 15 seconds at most (its stop fails: %s)",
+    async (fails) => {
+      const vm = await runningVm("gcp");
+      inspected = "running";
+      if (fails) stopFails = "the provider's stop failed";
+      setTime(stoppedAt);
+      const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+      const worker = startComputeVmWorker({ interval_ms: 50, concurrency: 2 });
+      try {
+        // (long enough for many turns of the worker, with its clock stopped)
+        const sent: number[] = [];
+        for (const seconds of [0, 14, 15, 29, 30]) {
+          setTime(stoppedAt + seconds * 1000);
+          await sleep(1500);
+          sent.push(stopsSent);
+        }
+        expect(sent).toEqual([1, 1, 2, 2, 3]);
+      } finally {
+        worker();
+        await sleep(300);
+      }
+    },
+    30_000,
   );
 
   it("asked to stop again before it is an hour, between two looks: the time stays", async () => {
