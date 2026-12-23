@@ -125,11 +125,7 @@ function endReason(
   resource: Resource | undefined,
   epoch: string,
 ): string | undefined {
-  if (
-    !resource ||
-    resource.deleted_at ||
-    resource.desired_state === "deleted"
-  )
+  if (!resource || resource.deleted_at || resource.desired_state === "deleted")
     return "resource-deleted";
   const funding = resource.metadata.billing.course_funding;
   if (funding?.binding?.source.kind !== "course") return "other-funding";
@@ -195,8 +191,7 @@ async function sendDueNotice(retention: Retention, resource: Resource) {
   );
   if (
     !notice ||
-    (notice.days &&
-      delete_at.valueOf() - now.valueOf() > notice.days * DAY_MS)
+    (notice.days && delete_at.valueOf() - now.valueOf() > notice.days * DAY_MS)
   )
     return;
   // First store what is sent: a late notice moves the date that it tells.
@@ -343,10 +338,7 @@ async function sweepResource(
   let ended = endReason(resource, epoch);
   if (!ended && (resource as ComputeVolumeRow).attachment_state === "unknown")
     throw new Error("it isn't known if the volume is in use");
-  if (
-    !ended &&
-    (await courseCanPay(kind, resource!, retention?.days ?? days))
-  )
+  if (!ended && (await courseCanPay(kind, resource!, retention?.days ?? days)))
     ended = "course-funded";
   if (ended) {
     if (retention) {

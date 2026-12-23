@@ -161,9 +161,7 @@ export async function vmFixture(
 }
 
 /** A course volume in service. */
-export async function volumeFixture(
-  c?: Awaited<ReturnType<typeof course>>,
-) {
+export async function volumeFixture(c?: Awaited<ReturnType<typeof course>>) {
   c ??= await course();
   const id = randomUUID();
   await getPool().query(

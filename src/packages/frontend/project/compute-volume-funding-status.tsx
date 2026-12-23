@@ -5,6 +5,7 @@ import type { ComputeVolume } from "@cocalc/conat/hub/api/compute";
 import { moneyToCurrency } from "@cocalc/util/money";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import type { VolumePersonalFundingApi } from "@cocalc/util/compute-volume-personal-funding";
+import CourseRetention from "./compute-course-retention";
 import VolumePersonalFunding from "./compute-volume-personal-funding";
 import {
   volumeCourseSource,
@@ -33,7 +34,7 @@ export function VolumeRetentionNotice() {
       showIcon
       type="warning"
       title="Independent home-volume retention"
-      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. The volume is not deleted when course funding ends, but it cannot be used until it has funding again. It stays until you delete it. There is no automatic personal charge or automatic backup."
+      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. After that it cannot be used until it has funding again. If the course cannot pay for it anymore, CoCalc keeps it for a limited time (normally 30 days), tells you three times, and then deletes it. There is no automatic personal charge or automatic backup."
     />
   );
 }
@@ -63,6 +64,7 @@ export function VolumeFundingDetailsButton({
       >
         {label ?? volumeFundingLabel(volume)}
       </Button>
+      <CourseRetention until={volume.funding_status?.retained_until} compact />
       <Modal
         open={open}
         title={`Storage funding: ${volume.name}`}
@@ -107,6 +109,7 @@ export default function VolumeFundingStatus({
       style={{ overflowWrap: "anywhere" }}
     >
       <Typography.Text strong>{volumeFundingLabel(volume)}</Typography.Text>
+      <CourseRetention until={funding?.retained_until} />
       {source && volumeFundingUnavailable(volume) && (
         <Alert
           showIcon
@@ -179,7 +182,8 @@ export default function VolumeFundingStatus({
                     }
                   : {
                       key: "reserve",
-                      label: "Storage reserve ends (the volume is kept)",
+                      label:
+                        "Storage reserve ends (then CoCalc keeps the volume for a limited time)",
                       children: date(funding?.storage_funded_until),
                     },
                 {

@@ -238,9 +238,8 @@ its settlement works. These problems are marked and listed first:
   became of it, so there may be a disk; or a volume was never seen ready. This
   includes volumes that the provider never got a request for.
 - `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`, `FUNDING CAN'T BE READ`.
-
-- `COST MORE THAN $25`: so far, for one disk. The admin setting *Course Disk
-  Cost Alert USD* changes the amount.
+- `COST MORE THAN $25`: so far, for one disk. The admin setting _Course Disk
+  Cost Alert USD_ changes the amount.
 
 If no admin can be told, the worker logs an error and tries again after ten
 minutes.
@@ -255,8 +254,8 @@ credit for this disk, at its current rate, for the whole retention period.
 Once the course can't pay, one row in `compute_course_retentions`, on the bay of
 the resource, records the time that is left:
 
-- The disk is deleted 30 days after the row starts. The admin setting *Course Disk
-  Retention Days* (7 to 365) changes this for rows that start later. Any other
+- The disk is deleted 30 days after the row starts. The admin setting _Course Disk
+  Retention Days_ (7 to 365) changes this for rows that start later. Any other
   value means 30.
 - The student and the instructor are told at the start, 7 days before and 1 day
   before. A notice counts when it is stored at the account's home bay. A late one
@@ -309,35 +308,52 @@ missing backing, stays marked until its cause is corrected.
 funding ended, and new workers do what is queued. So before the first upgrade to a
 version with this rule, and again if an older version ran since:
 
-1. Stop every hub and worker of the bay. List the active units
-   (`systemctl list-units 'hub@*'`) instead of trusting the configured number:
-   a unit left over from an earlier deployment runs old code too.
+1. Stop every unit of the bay that runs CoCalc server code: all hubs
+   (`systemctl list-units 'hub@*'`) and any separate worker units. List the active
+   units instead of trusting the configured number: a unit left over from an
+   earlier deployment runs old code too.
 2. Wait for deletions that the provider is still doing.
-3. Run this query on the bay's database. It shows a course's resources that are to
-   be deleted, or have deletion work in any unfinished state, claimed or not, or
-   work that failed.
+3. Run this query on the bay's database. It lists VMs and volumes that aren't
+   deleted yet and
+   - belong to a course and are to be deleted, or have deletion work that isn't
+     done (queued, claimed or failed);
+   - have deletion work from a funding deadline that isn't done, whatever their
+     funding says;
+   - have course funding data without a readable binding, for example because the
+     answer to its reservation was lost.
 
 ```sql
-WITH course AS (
-  SELECT 'vm' AS kind, id, state, desired_state FROM compute_vms
-   WHERE deleted_at IS NULL
-     AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
+WITH resource AS (
+  SELECT 'vm' AS kind, id, state, desired_state, deleted_at,
+         metadata#>'{billing,course_funding}' AS funding FROM compute_vms
   UNION ALL
-  SELECT 'volume', id, state, desired_state FROM compute_volumes
+  SELECT 'volume', id, state, desired_state, deleted_at,
+         metadata#>'{billing,course_funding}' FROM compute_volumes
+), deletion AS (
+  SELECT resource_id, idempotency_key, state FROM compute_resource_work
+   WHERE state IS DISTINCT FROM 'done' AND action IN ('delete','delete_volume')
+), checked AS (
+  SELECT resource.*, funding#>>'{binding,source,kind}' AS source,
+         deletion.idempotency_key AS work, deletion.state AS work_state
+    FROM resource FULL JOIN deletion ON deletion.resource_id=resource.id
    WHERE deleted_at IS NULL
-     AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'
 )
-SELECT * FROM course
- WHERE desired_state='deleted'
-    OR EXISTS (SELECT 1 FROM compute_resource_work AS work
-                WHERE work.resource_id=course.id
-                  AND work.state <> 'done'
-                  AND work.action IN ('delete','delete_volume'));
+SELECT kind, id, state, desired_state, source, work, work_state FROM checked
+ WHERE (source='course' AND (desired_state='deleted' OR work IS NOT NULL))
+    OR work LIKE 'course-delete:%' OR work LIKE 'course-volume-delete:%'
+    OR (jsonb_typeof(funding) <> 'null'
+        AND COALESCE(source,'') NOT IN ('course','personal'));
 ```
 
-4. Any row or error stops the upgrade. If a user asked for the deletion, start the
-   old version again and let it finish. For anything else, ask the developers.
+4. Any row or error stops the upgrade, also if a user asked for the deletion. **Do
+   not start the old version again to finish it:** its sweeps run first, and can
+   queue the deletion of other resources whose funding ended meanwhile. Keep all
+   units stopped, let a developer decide on each row and correct only that one,
+   and run the query again.
 5. Do this on every bay, and record who ran it, when, and that there were 0 rows.
+
+**Never go back to a version without this rule** while a course's VM or volume
+exists: its first sweep would delete the ones that are kept.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.

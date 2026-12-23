@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type { CourseFundingSourceSummary } from "@cocalc/conat/hub/api/compute-funding";
 import FundingHelp from "./compute-funding-help";
+import CourseRetention from "./compute-course-retention";
 
 export function vmFundingAmounts(
   funding: ComputeVmFundingStatus,
@@ -180,6 +181,7 @@ export default function VmFundingStatus({
               : "; its disk uses reserved credit until the reserve ends."}
           </Typography.Text>
         )}
+        <CourseRetention until={funding.retained_until} compact={compact} />
         {stale && (
           <Typography.Text type="warning" role="alert">
             Funding status is out of date.
@@ -268,7 +270,7 @@ export default function VmFundingStatus({
           {funding.storage_funded_until && (
             <Descriptions.Item label="Storage reserve ends">
               <TimeAgo date={new Date(funding.storage_funded_until)} />
-              {" (the VM is kept)"}
+              {" (then CoCalc keeps the VM for a limited time)"}
             </Descriptions.Item>
           )}
           {funding.storage_delete_at && (

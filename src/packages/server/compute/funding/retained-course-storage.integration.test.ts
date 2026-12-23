@@ -662,6 +662,19 @@ it("reports a VM that isn't known to have stopped at its running rate", async ()
     hourly: RUN,
     problems: ["HOLD STILL OPEN", "NOT CONFIRMED AS STOPPED"],
   });
+  // without that rate it isn't the lower one of a stopped VM
+  await getPool().query(
+    "UPDATE compute_vms SET metadata=metadata #- '{billing,running_rates}' WHERE id=$1",
+    [f.id],
+  );
+  expect(await retained(f)).toMatchObject({
+    hourly: 0,
+    problems: [
+      "HOLD STILL OPEN",
+      "NOT CONFIRMED AS STOPPED",
+      expect.stringContaining("COST UNKNOWN"),
+    ],
+  });
 });
 
 it("reports a volume whose creation was never confirmed", async () => {
@@ -732,14 +745,14 @@ it("takes the cost of a kept volume from its confirmed size, from the end of its
     [f.id, JSON.stringify({ size_gb: 2 * size })],
   );
   expect((await retained(f))?.hourly).toBeCloseTo(2 * PROVIDER, 9);
-  // no rate isn't a rate of 0
+  // no rate isn't a rate of 0, and doesn't hide other problems
   await getPool().query(
-    "UPDATE compute_volumes SET metadata=metadata #- '{billing,rate}' WHERE id=$1",
+    "UPDATE compute_volumes SET state='failed',error='lost',metadata=metadata #- '{billing,rate}' WHERE id=$1",
     [f.id],
   );
   expect(await retained(f)).toMatchObject({
     hourly: 0,
-    problems: [expect.stringContaining("COST UNKNOWN")],
+    problems: ["FAILED: lost", expect.stringContaining("COST UNKNOWN")],
   });
 });
 

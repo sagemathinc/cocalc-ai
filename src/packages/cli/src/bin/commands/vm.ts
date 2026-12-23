@@ -1228,7 +1228,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--accept-course-retention",
-      "accept independent billable storage that is kept, but unusable, when course funding ends, and no automatic backup or personal fallback",
+      "accept independent billable storage that is unusable when course funding ends and deleted after a limited time (normally 30 days, with notices), and no automatic backup or personal fallback",
       false,
     )
     .option(
@@ -1244,7 +1244,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         if (fundingSource) {
           if (!opts.acceptCourseRetention)
             throw Error(
-              "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted, and is not deleted when course funding ends.",
+              "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted. When course funding ends it cannot be used, and once the course cannot pay for it, CoCalc keeps it for a limited time (normally 30 days, with notices) and then deletes it.",
             );
           requireSponsoredHomeVolumes(await ctx.hub.compute.getCatalog({}));
         } else if (opts.acceptCourseRetention) {

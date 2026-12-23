@@ -45,6 +45,35 @@ beforeEach(() => {
   ).mockResolvedValue({ sources: [] });
 });
 
+test.each([false, true])(
+  "shows until when CoCalc keeps the disk (compact: %s)",
+  (compact) => {
+    const retained_until = "2026-10-15T12:20:00Z";
+    const { rerender } = render(
+      <VmFundingStatus funding={funding} now={now} compact={compact} />,
+    );
+    expect(screen.queryByText(/CoCalc keeps this disk until/)).toBeNull();
+    rerender(
+      <VmFundingStatus
+        funding={{ ...funding, state: "closed", retained_until }}
+        now={now}
+        compact={compact}
+      />,
+    );
+    // not hidden in the details
+    const summary = screen.getByRole("region", {
+      name: "Course funding summary",
+    });
+    expect(summary).toHaveTextContent(
+      `CoCalc keeps this disk until ${new Date(retained_until).toLocaleString()}, then deletes it.`,
+    );
+    if (!compact)
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /move it to personal funding/,
+      );
+  },
+);
+
 test("shows when personal funding deletes the disk", () => {
   const { storage_funded_until, ...rest } = funding;
   render(

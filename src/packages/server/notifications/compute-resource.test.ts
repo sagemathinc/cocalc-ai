@@ -51,6 +51,48 @@ describe("compute resource notices", () => {
     expect(body).not.toContain("spot price");
   });
 
+  const scheduled = {
+    ...notice,
+    action: "delete" as const,
+    phase: "scheduled" as const,
+    delete_at: "2026-12-05T12:34:56.000Z",
+  };
+
+  it("tells the student and the instructor when a course's disk is deleted", async () => {
+    for (const recipient of ["student", "instructor"] as const)
+      await receiveComputeResourceNotice({ ...scheduled, recipient });
+    const [student, instructor] = createGraph.mock.calls.map(
+      ([arg]: any) => arg.input.payload_json,
+    );
+    for (const { title, body_markdown } of [student, instructor]) {
+      expect(title).toContain("gpu-box");
+      expect(body_markdown).toContain("keeps it until 2026-12-05 12:34 UTC");
+      expect(body_markdown).toContain("add credit to the course allowance");
+    }
+    expect(student.body_markdown).toContain("move it to your own funding");
+    expect(student.action_link).toBe("/hosts?tab=vms");
+    // it isn't in the instructor's list of VMs
+    expect(instructor.action_link).toBeUndefined();
+    expect(instructor.body_markdown).not.toContain("your own funding");
+  });
+
+  it("rejects a scheduled deletion without date or recipient, and these for anything else", async () => {
+    const recipient = "student" as const;
+    for (const bad of [
+      scheduled,
+      { ...scheduled, recipient: "admin" },
+      { ...scheduled, recipient, delete_at: undefined },
+      { ...scheduled, recipient, delete_at: "soon" },
+      { ...scheduled, recipient, action: "stop" },
+      { ...notice, recipient },
+      { ...notice, delete_at: scheduled.delete_at },
+    ])
+      await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
+        "Invalid resource notice",
+      );
+    expect(createGraph).not.toHaveBeenCalled();
+  });
+
   it("rejects unknown reasons and reasons on other actions", async () => {
     for (const bad of [
       { ...notice, reason: "other" },
