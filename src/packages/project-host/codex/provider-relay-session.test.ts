@@ -241,6 +241,23 @@ describe("provider relay sessions on the project-reachable proxy", () => {
     },
   );
 
+  it("asks to reconnect a stored value that cannot be sent as a header", async () => {
+    await withRelay(
+      { credentialValue: () => "Bearer real-token\r\nx-injected: 1" },
+      async ({ session, seen }) => {
+        const refused = await send(
+          session.baseUrl,
+          "/v1/messages",
+          session.token,
+        );
+        expect(refused.status).toBe(403);
+        expect(refused.body).toMatch(/Reconnect it/);
+        expect(refused.body).not.toMatch(/real-token|injected/);
+        expect(seen).toHaveLength(0);
+      },
+    );
+  });
+
   it("does not advise to reconnect after a failed lookup, and recovers", async () => {
     let fail = true;
     await withRelay(

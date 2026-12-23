@@ -234,7 +234,9 @@ export async function forwardProviderRequest({
   const headers = safeHeaders(request.headers, policy.credentialHeader);
   headers.host = policy.upstream.host;
   const value = await policy.credentialValue();
-  if (!value || /[\r\n]/.test(value)) throw Error("Invalid relay credential");
+  // The stored value cannot be sent, and no retry changes it.
+  if (!value || /[\r\n]/.test(value))
+    throw new CredentialRevokedError("Invalid relay credential");
   headers[policy.credentialHeader] = value;
   if (isClosed() || request.destroyed) throw new RelayClosedError();
   const send =

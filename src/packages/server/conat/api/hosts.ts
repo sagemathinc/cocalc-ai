@@ -2668,6 +2668,7 @@ async function assertHostCredentialProjectAccess({
         return reference.owning_bay_id ?? getConfiguredBayId();
       }
     }
+    // Project hosts match this text (credentialLookupError, HUB_REASON_PATTERNS).
     throw new Error("host is not authorized for this credential project");
   }
   return rows[0]?.owning_bay_id ?? getConfiguredBayId();
