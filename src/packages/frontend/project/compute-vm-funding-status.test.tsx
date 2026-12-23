@@ -77,7 +77,7 @@ test("shows resource funding deadlines and preserves the notebook distinction", 
   ).toBeTruthy();
   expect(screen.getByText("Runtime authorized until")).toBeTruthy();
   expect(screen.getByText("Storage reserve ends")).toBeTruthy();
-  expect(screen.getByText(/the VM is kept/)).toBeTruthy();
+  expect(screen.getByText(/the VM is kept for a limited time/)).toBeTruthy();
   expect(screen.queryByText("Storage deletion deadline")).toBeNull();
   expect(screen.getByText("$0.12")).toBeTruthy();
   expect(screen.queryByText("$1.02")).toBeNull();

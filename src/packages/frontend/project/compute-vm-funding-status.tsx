@@ -268,7 +268,7 @@ export default function VmFundingStatus({
           {funding.storage_funded_until && (
             <Descriptions.Item label="Storage reserve ends">
               <TimeAgo date={new Date(funding.storage_funded_until)} />
-              {" (the VM is kept)"}
+              {" (the VM is kept for a limited time)"}
             </Descriptions.Item>
           )}
           {funding.storage_delete_at && (

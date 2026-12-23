@@ -33,7 +33,7 @@ export function VolumeRetentionNotice() {
       showIcon
       type="warning"
       title="Independent home-volume retention"
-      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. The volume is not deleted when course funding ends, but it cannot be used until it has funding again. It stays until you delete it. There is no automatic personal charge or automatic backup."
+      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. The volume is not deleted at once when course funding ends: it is kept for a limited time, but cannot be used until it has funding again. There is no automatic personal charge or automatic backup."
     />
   );
 }
@@ -179,7 +179,8 @@ export default function VolumeFundingStatus({
                     }
                   : {
                       key: "reserve",
-                      label: "Storage reserve ends (the volume is kept)",
+                      label:
+                        "Storage reserve ends (the volume is kept for a limited time)",
                       children: date(funding?.storage_funded_until),
                     },
                 {

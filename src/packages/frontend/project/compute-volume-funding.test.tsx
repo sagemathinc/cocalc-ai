@@ -128,7 +128,9 @@ it("shows independent owner, payer, storage amounts and retention deadlines", ()
   expect(within(section).getAllByText("Course storage")).toHaveLength(2);
   expect(within(section).getByText("Committed to this volume")).toBeVisible();
   expect(
-    within(section).getByText("Storage reserve ends (the volume is kept)"),
+    within(section).getByText(
+      "Storage reserve ends (the volume is kept for a limited time)",
+    ),
   ).toBeVisible();
   expect(within(section).queryByText("Volume deletion deadline")).toBeNull();
   expect(

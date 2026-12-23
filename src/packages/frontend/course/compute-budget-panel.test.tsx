@@ -154,7 +154,7 @@ it("previews by keyboard, focuses the result and requests separate authorization
     ),
   ).toBeInTheDocument();
   expect(retentionPopover).toHaveTextContent(
-    "The stopped VM and its boot disk are kept",
+    "The stopped VM and its boot disk are kept for a limited time",
   );
   expect(retentionPopover).not.toHaveTextContent(/permanently deleted/);
   await user.keyboard("{Escape}");
