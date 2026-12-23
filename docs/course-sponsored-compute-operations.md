@@ -391,9 +391,12 @@ SELECT kind, id, state, desired_state, source, other_source,
    stay only if the developer has decided that it is right.
 5. Install the new version with `upgrade-bay-release.sh` in its full mode, with
    `--skip-host-upgrade`: without that, the script first asks the stopped hubs for
-   the hosts and fails. Upgrade the hosts separately afterwards. `--static-only` and
-   `--scaffold-only` don't install new hub code, so they don't count, although
-   `--static-only` changes `/opt/cocalc/bay/current` too.
+   the hosts and fails. Upgrade the hosts separately afterwards. None of these
+   modes completes this upgrade: `--static-only` doesn't install new hub code.
+   `--scaffold-only` and `--restart-bay-service` do: they switch to the new version
+   without restarting running hubs, and any later restart runs it.
+   `--restart-bay-service` also starts hubs that are stopped. Use these two only
+   after steps 1 to 4.
    - Right before the command, list the hubs once more, and check that none ran
      since the query: `journalctl -u 'cocalc-bay-hub@*' --since '<time of the query>'`
      shows no start. If one ran, start over at step 1.
