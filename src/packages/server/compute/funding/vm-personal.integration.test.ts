@@ -783,6 +783,45 @@ it("hands off the reviewed home disk once, settles its old payer, and retains in
   });
 });
 
+it("switches a VM and home volume kept after course funding ended to personal funding", async () => {
+  const f = await fixtureWithHome();
+  await getPool().query(
+    `UPDATE compute_vms SET state='stopped',desired_state='stopped',stopped_at=NOW(),
+     metadata=jsonb_set(metadata,'{billing,egress}',jsonb_build_object('metered_through_at',$2::text,'total_bytes',0)) WHERE id=$1`,
+    [f.vmId, new Date(Date.now() + 1000).toISOString()],
+  );
+  await elapse([f.payer, f.student], 80 * 60);
+  const vm = (await getComputeVmById(f.vmId))!;
+  await meterCourseVm(vm, false, {
+    bytes: 0,
+    complete_through: vm.metadata.billing.egress.metered_through_at,
+    finalized: false,
+  });
+  await endCourseVolumeService((await getComputeVolumeById(f.volumeId))!);
+  await meterCourseVolume((await getComputeVolumeById(f.volumeId))!);
+  const old = async () =>
+    (
+      await getPool().query(
+        "SELECT state,spent_usd,released_usd FROM compute_funding_reservations WHERE payer_account_id=$1 ORDER BY id",
+        [f.payer],
+      )
+    ).rows;
+  const kept = await old();
+  expect(kept.map((r) => r.state)).toEqual(["settled", "settled"]);
+  await switchVmPersonalFunding(f.opts);
+  await processVmPersonalFundingHandoffs();
+  expect(
+    courseVmBinding((await getComputeVmById(f.vmId))!).source,
+  ).toMatchObject({ kind: "personal" });
+  const volume = (await getComputeVolumeById(f.volumeId))!;
+  expect(courseVolumeBinding(volume).source.kind).toBe("personal");
+  await requireCourseVolumeService(volume, true);
+  // settling the course's part again changes nothing
+  await meterCourseVm((await getComputeVmById(f.vmId))!);
+  await meterCourseVolume(volume);
+  expect(await old()).toEqual(kept);
+});
+
 it("does not cut over while an old home-volume meter is awaiting its payer", async () => {
   const f = await fixtureWithHome();
   await stopForHomeHandoff(f);

@@ -11,11 +11,13 @@ import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import type { ComputeVolumeRow } from "../types";
 import { getComputeVolumeById } from "../volume-db";
 import {
+  fundingEndDeletes,
   normalizeVmFundingSource,
   payerApi,
   requireSponsoredVmAdmission,
 } from "./vm-funding";
 import { fundingConflict } from "./vm-reservations";
+import { recordRetainedCourseStorage } from "./retained-course-storage";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
 
 export const volumeFunding = (v: ComputeVolumeRow) =>
@@ -132,9 +134,16 @@ export function publicVolumeFundingStatus(
       ? volumeFundingDeadline(volume, "authorized_until")
       : undefined,
     stop_at: all.length ? volumeFundingDeadline(volume, "stop_at") : undefined,
-    storage_delete_at: all.length
-      ? volumeFundingDeadline(volume, "storage_delete_at")
-      : undefined,
+    ...(all.length
+      ? {
+          [fundingEndDeletes(all[0])
+            ? ("storage_delete_at" as const)
+            : ("storage_funded_until" as const)]: volumeFundingDeadline(
+            volume,
+            "storage_delete_at",
+          ),
+        }
+      : {}),
     as_of: (volume.billing_updated_at ?? volume.created_at).toISOString(),
   };
 }
@@ -391,6 +400,21 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
       JSON.stringify(commitmentKnown ? moneyToDbString(committed) : null),
     ],
   );
+  // Growth slices can end at different times: the site pays once all have.
+  if (volume.ready_at && volumeFunding(volume).service_ended_at)
+    await recordRetainedCourseStorage({
+      kind: "volume",
+      resource: volume,
+      held_until: new Date(
+        Math.max(
+          ...volumeFundingBindings(volume).map((b) =>
+            Date.parse(b.storage_delete_at),
+          ),
+        ),
+      ),
+      until: end,
+      rate: volume.metadata.billing.rate,
+    });
 }
 
 export async function endCourseVolumeService(
@@ -438,8 +462,9 @@ export async function endCourseVolumeService(
     ],
   );
   if (
+    fundingEndDeletes(courseVolumeBinding(volume)) &&
     new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
-    Date.now()
+      Date.now()
   )
     await getPool().query(
       `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()

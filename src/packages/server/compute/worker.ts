@@ -128,6 +128,7 @@ import {
   enqueueCourseVolumeDeadlines,
   requireCourseVolumeService,
 } from "./funding/volume-funding";
+import { alertRetainedCourseStorage } from "./funding/retained-course-storage";
 import { recordCourseVolumeGrowth } from "./funding/volume-growth";
 import {
   recoverCourseVolumeFunding,
@@ -4300,6 +4301,7 @@ export function startComputeVmWorker(
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
   let giveUpSweepRunning = false;
+  let lastRetainedCourseAlert = 0;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
   let terminalFundingRunning = false;
@@ -4616,6 +4618,12 @@ export function startComputeVmWorker(
         .finally(() => {
           giveUpSweepRunning = false;
         });
+    }
+    if (Date.now() - lastRetainedCourseAlert >= 60 * 60_000) {
+      lastRetainedCourseAlert = Date.now();
+      void alertRetainedCourseStorage().catch((err) =>
+        logger.warn("retained course storage alert failed", { err }),
+      );
     }
     if (!vmFundingRunning) {
       vmFundingRunning = true;

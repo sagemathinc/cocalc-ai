@@ -397,7 +397,8 @@ export async function reserveComputeVmFundingLocal(
         previous.pricing_snapshot.binding.owner_account_id !==
           request.owner_account_id ||
         !previous.pricing_snapshot.meter?.stopped_until ||
-        previous.state !== "settling"
+        // (settled: its hold ended and the course's disk was kept)
+        !["settling", "settled"].includes(previous.state)
       )
         fundingConflict(
           "Sponsored restart requires the preceding stopped reservation.",

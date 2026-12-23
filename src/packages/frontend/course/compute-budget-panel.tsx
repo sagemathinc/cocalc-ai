@@ -726,16 +726,15 @@ export function ComputeBudget({
                     </p>
                     <p>
                       CoCalc stops sponsored compute before it can spend the
-                      storage reserve. The stopped boot disk is then retained
-                      until its displayed deletion deadline, unless the student
-                      deletes it sooner or explicitly switches to their own
-                      funding.
+                      storage reserve. The stopped VM and its boot disk are
+                      kept, unless the student deletes them or set a deletion
+                      deadline. After the 3 days, neither the course nor the
+                      student is charged for the disk.
                     </p>
                     <p style={{ marginBottom: 0 }}>
-                      When retention ends, the VM and its boot-disk software and
-                      data are permanently deleted. Notebooks and saved outputs
-                      in the CoCalc project remain. VM files are not backed up
-                      automatically.
+                      Deleting a VM permanently removes its boot-disk software
+                      and data. Notebooks and saved outputs in the CoCalc
+                      project remain. VM files are not backed up automatically.
                     </p>
                   </div>
                 }

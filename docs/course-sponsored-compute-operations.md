@@ -193,7 +193,8 @@ differ. The existing operation key is preserved across forwarding and retry.
 1. Inspect the pool and student allowance in the course Compute budget view.
 2. Run the payer audit and identify the reservation/resource UUID holding credit.
 3. Inspect the resource on its owning bay, its current provider identity and
-   generation, metering timestamp, financial stop, and storage deletion deadline.
+   generation, metering timestamp, financial stop, and the end of its storage
+   reserve (for personal funding: its storage deletion deadline).
 4. Compare the provider's observed state with the durable operation and billing
    history. Resolve lost replies through the existing worker's idempotent retry
    path, not by creating a replacement VM under the same identity.
@@ -205,6 +206,23 @@ Never repair a discrepancy by deleting a hold, zeroing reservations, editing
 course-file amounts, marking an uncertain operation successful, or billing the
 student instead of the committed payer. Preserve the evidence and investigate
 the originating operation before attempting a correction.
+
+## Course Resources Kept After Funding Ends
+
+The end of course funding stops a VM but never queues the deletion of a course
+VM or volume. The storage reserve pays for the stopped disk until the binding's
+`storage_delete_at` (up to 72 hours). Settlement then releases the rest of the
+hold, so the pool can close, and the site pays: `compute_site_funded_usage` gets
+the disk's cost with the reason `course-funding-ended`, and nothing more is
+charged to the instructor or the student. A daily admin alert lists these
+resources with their monthly cost.
+
+A kept VM without a home volume can start again when its original pool and grant
+have credit and have not ended; the hold of its new run is a normal reservation.
+A closed pool cannot be reopened. The owner can also switch a kept resource to
+personal funding, or delete it. A user's deletion, an explicit VM deletion
+deadline, account or project deletion, and personal funding deadlines still
+delete.
 
 ## Safe Disablement And Rollback
 

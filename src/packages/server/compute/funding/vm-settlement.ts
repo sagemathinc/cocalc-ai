@@ -362,13 +362,14 @@ export async function settleComputeVmFundingLocal(
     const protectedRemaining = toDecimal(binding.protected_usd).minus(
       storage.charged,
     );
+    // A course resource is kept after its hold ends. From then on the site pays
+    // (retained-course-storage.ts), so that storage is not an overrun, and
+    // nothing is left to hold credit for.
+    const holdEnd = new Date(binding.storage_delete_at);
+    const holdEnded = !!pool && !!storageEnd && storageEnd >= holdEnd;
     const overrun =
       !!(runStart && runEnd > row.authorized_until) ||
-      !!(
-        runStart &&
-        storageEnd &&
-        storageEnd > new Date(binding.storage_delete_at)
-      ) ||
+      !!(!pool && runStart && storageEnd && storageEnd > holdEnd) ||
       egressExact.gt(allocatedEgress);
     const platformOverrun = toDecimal(request.hourly_cost_usd)
       .mul(
@@ -380,12 +381,8 @@ export async function settleComputeVmFundingLocal(
       .plus(
         toDecimal(request.storage_hourly_cost_usd)
           .mul(
-            runStart && storageEnd
-              ? Math.max(
-                  0,
-                  storageEnd.valueOf() -
-                    new Date(binding.storage_delete_at).valueOf(),
-                )
+            !pool && runStart && storageEnd
+              ? Math.max(0, storageEnd.valueOf() - holdEnd.valueOf())
               : 0,
           )
           .div(3600_000),
@@ -458,10 +455,14 @@ export async function settleComputeVmFundingLocal(
     // A validated handoff ends network use at the confirmed stop, but bills
     // retained storage until cutover. Its frozen egress snapshot need not cover
     // that later storage-only interval. Deletion still requires its own watermark.
+    // A course's ended hold needs the egress of the finished run.
     const finalized =
-      (opts.deleted === true || !!transferredAt) &&
+      (opts.deleted === true || !!transferredAt || holdEnded) &&
       (!getManagedComputeProviderCapabilities(request.provider).egressBilled ||
         binding.resource_kind === "compute-volume" ||
+        (holdEnded &&
+          completeThrough != null &&
+          new Date(completeThrough) >= runEnd) ||
         (opts.egress_finalized === true &&
           completeThrough != null &&
           new Date(completeThrough) >=

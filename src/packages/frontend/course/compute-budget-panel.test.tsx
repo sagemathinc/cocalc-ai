@@ -153,6 +153,10 @@ it("previews by keyboard, focuses the result and requests separate authorization
         ) === true,
     ),
   ).toBeInTheDocument();
+  expect(retentionPopover).toHaveTextContent(
+    "The stopped VM and its boot disk are kept",
+  );
+  expect(retentionPopover).not.toHaveTextContent(/permanently deleted/);
   await user.keyboard("{Escape}");
 
   expect(screen.getByText(/No credit is allocated yet/i)).toBeVisible();

@@ -356,7 +356,7 @@ describe("isolated financial browser approval", () => {
     );
     expect(await page.locator("body").innerText()).toContain("USD 20.00");
     expect(await page.locator("body").innerText()).toContain(
-      "72-hour retention",
+      "for up to 72 more hours. The disks are not deleted when that ends",
     );
     expect(await page.locator("body").innerText()).toContain(
       "payer accepts the actual finalized GCP egress charge",

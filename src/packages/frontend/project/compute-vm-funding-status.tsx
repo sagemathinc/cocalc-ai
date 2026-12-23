@@ -175,7 +175,9 @@ export default function VmFundingStatus({
                 <TimeAgo date={new Date(funding.stopped_at)} />
               </>
             )}
-            ; retained disks continue to use credit.
+            {personal
+              ? "; retained disks continue to use credit."
+              : "; its disk uses reserved credit until the reserve ends."}
           </Typography.Text>
         )}
         {stale && (
@@ -261,6 +263,12 @@ export default function VmFundingStatus({
             <Descriptions.Item label="Service authorization">
               {Date.parse(funding.stop_at) <= now ? "Ended " : "Renews before "}
               <TimeAgo date={new Date(funding.stop_at)} />
+            </Descriptions.Item>
+          )}
+          {funding.storage_funded_until && (
+            <Descriptions.Item label="Storage reserve ends">
+              <TimeAgo date={new Date(funding.storage_funded_until)} />
+              {" (the VM is kept)"}
             </Descriptions.Item>
           )}
           {funding.storage_delete_at && (

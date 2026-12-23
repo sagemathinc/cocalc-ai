@@ -1228,7 +1228,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--accept-course-retention",
-      "accept independent billable storage, funding/deletion deadlines, bounded cleanup grace and no automatic backup or personal fallback",
+      "accept independent billable storage that is kept, but unusable, when course funding ends, and no automatic backup or personal fallback",
       false,
     )
     .option(
@@ -1244,7 +1244,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         if (fundingSource) {
           if (!opts.acceptCourseRetention)
             throw Error(
-              "Course-funded storage requires --accept-course-retention. The volume keeps its own payer and deletion deadline after its VM stops or is deleted.",
+              "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted, and is not deleted when course funding ends.",
             );
           requireSponsoredHomeVolumes(await ctx.hub.compute.getCatalog({}));
         } else if (opts.acceptCourseRetention) {

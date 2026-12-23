@@ -84,8 +84,8 @@ billing.
 - **Updated** identifies the data timestamp. Delayed or unavailable information
   is not a zero balance or a promise that a VM is free.
 
-The VM's funding details show its authorized runtime and storage deadline.
-Retention and cleanup must also fit the budget, so $3 of credit is not permission
+The VM's funding details show its authorized runtime and the end of its storage
+reserve. That reserve must also fit the budget, so $3 of credit is not permission
 to start an expensive VM with a large disk. Network charges can be additional;
 review the provider-specific quote and disclosed cap.
 
@@ -110,8 +110,15 @@ unbounded charge.
 ## Stop, retain, and delete
 
 **Stopping is not deleting.** A stopped VM can still have billable disks.
-Sponsored storage has a disclosed, funded retention period, initially 72 hours,
-within the allowance. Separately attached home volumes have their own policy;
+The allowance also pays for the disks for up to 72 hours after a VM stops.
+
+**The end of course funding stops a VM but does not delete it.** The VM's disks
+and course-funded home volumes are kept, and after those 72 hours neither the
+course nor the student is charged for them. They are deleted only when you delete
+them, at a deletion deadline you set, or with your account or project. A resource
+that you switched to personal funding follows the deadlines of that agreement.
+
+Separately attached home volumes have their own policy;
 do not assume that deleting a VM also deletes or stops billing its home volume.
 
 | Item | What VM deletion means |
@@ -125,7 +132,7 @@ do not assume that deleting a VM also deletes or stops billing its home volume.
 **There are no automatic VM backups and no automatic file synchronization.**
 Project TimeTravel, snapshots, and backups protect the applicable project files,
 not data stored only on the VM. Copy anything you need to preserve to the project
-or another durable destination before the storage deletion deadline.
+or another durable destination before the VM is deleted.
 
 ## Transfers between instructors
 
