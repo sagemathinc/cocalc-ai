@@ -56,6 +56,7 @@ import {
   moveAcpJobFenceIntent,
   releaseAcpProjectFenceResumes,
   requeueFencedAcpJob,
+  requeueRunningAcpJob,
   resendCanceledAcpJob,
   reprioritizeAcpJobImmediate,
   stopAcpFenceResumesForThread,
@@ -2187,5 +2188,157 @@ describe("acp job queue ordering", () => {
       error: "The manual retry failed without a recoverable condition.",
     });
     expect(listAcpJobsWithRecoveryIntent()).toEqual([]);
+  });
+});
+
+describe("requeuing orphaned running jobs", () => {
+  function runningJob(worker_id = "worker-a") {
+    const job = enqueueAcpJob(
+      makeRequest({
+        userMessageId: "human-requeue",
+        assistantMessageId: "assistant-requeue",
+        assistantDate: "2026-12-22T00:00:00.000Z",
+      }) as any,
+    );
+    claim(job, worker_id);
+    return job;
+  }
+  function claim(
+    job: { project_id: string; path: string; thread_id: string },
+    worker_id: string,
+  ) {
+    const claimed = claimNextQueuedAcpJobForThread({
+      project_id: job.project_id,
+      path: job.path,
+      thread_id: job.thread_id,
+      worker_id,
+    });
+    expect(claimed?.state).toBe("running");
+  }
+  const observe = (op_id: string) => getAcpJobByOpId(op_id)!;
+
+  it("requeues a job at most maxRequeues times, then ends it with a clear error", () => {
+    const job = runningJob();
+    for (let i = 1; i <= 3; i++) {
+      expect(
+        requeueRunningAcpJob({
+          op_id: job.op_id,
+          error: "ACP worker stopped unexpectedly",
+          observed: observe(job.op_id),
+          maxRequeues: 3,
+        }),
+      ).toBe("requeued");
+      const row = getAcpJobByOpId(job.op_id);
+      expect(row?.state).toBe("queued");
+      expect(row?.requeue_count).toBe(i);
+      claim(job, "worker-a");
+    }
+    expect(
+      requeueRunningAcpJob({
+        op_id: job.op_id,
+        error: "ACP worker stopped unexpectedly",
+        observed: observe(job.op_id),
+        maxRequeues: 3,
+      }),
+    ).toBe("terminalized");
+    const row = getAcpJobByOpId(job.op_id);
+    expect(row?.state).toBe("error");
+    expect(row?.finished_at).toEqual(expect.any(Number));
+    expect(row?.error).toBe(
+      "ACP worker stopped unexpectedly; this turn was already restarted 3 times after losing its worker and is not restarted again",
+    );
+    // Durably marked as ended at the cap; a resend clears that and the count.
+    expect(row?.recovery_code).toBe("requeue_cap");
+    const resent = resendCanceledAcpJob({
+      project_id: job.project_id,
+      path: job.path,
+      user_message_id: job.user_message_id,
+      account_id: job.account_id!,
+      thread_id: job.thread_id,
+    });
+    expect(resent).toMatchObject({ state: "queued" });
+    expect(resent?.recovery_code ?? null).toBeNull();
+    expect(resent?.requeue_count ?? null).toBeNull();
+  });
+
+  it("states the real count when the cap is lower than it", () => {
+    const job = runningJob();
+    for (let i = 0; i < 2; i++) {
+      requeueRunningAcpJob({ op_id: job.op_id, observed: observe(job.op_id) });
+      claim(job, "worker-a");
+    }
+    expect(
+      requeueRunningAcpJob({
+        op_id: job.op_id,
+        observed: observe(job.op_id),
+        maxRequeues: 1,
+      }),
+    ).toBe("terminalized");
+    expect(getAcpJobByOpId(job.op_id)?.error).toContain("restarted 2 times");
+  });
+
+  it("does not touch a newer claim than the one it observed", async () => {
+    const job = runningJob("worker-a");
+    const stale = observe(job.op_id);
+    // A peer requeues the job and another worker claims it.
+    expect(requeueRunningAcpJob({ op_id: job.op_id, observed: stale })).toBe(
+      "requeued",
+    );
+    await delay(2);
+    claim(job, "worker-b");
+    const fresh = observe(job.op_id);
+    // The stale pass requeues or ends nothing, even at a cap it has reached.
+    for (const maxRequeues of [3, 0, 1]) {
+      expect(
+        requeueRunningAcpJob({
+          op_id: job.op_id,
+          observed: stale,
+          maxRequeues,
+        }),
+      ).toBe("unchanged");
+    }
+    expect(observe(job.op_id)).toMatchObject({
+      state: "running",
+      worker_id: "worker-b",
+      requeue_count: fresh.requeue_count,
+      started_at: fresh.started_at,
+    });
+  });
+
+  it("does not touch a reclaim by the same worker", async () => {
+    const job = runningJob("worker-a");
+    const stale = observe(job.op_id);
+    requeueRunningAcpJob({ op_id: job.op_id, observed: stale });
+    await delay(2);
+    claim(job, "worker-a");
+    expect(
+      requeueRunningAcpJob({
+        op_id: job.op_id,
+        observed: stale,
+        maxRequeues: 0,
+      }),
+    ).toBe("unchanged");
+    expect(observe(job.op_id).state).toBe("running");
+  });
+
+  it("matches a NULL owner only to NULL", () => {
+    const job = runningJob("worker-a");
+    const observed = { ...observe(job.op_id), worker_id: null };
+    expect(
+      requeueRunningAcpJob({ op_id: job.op_id, observed, maxRequeues: 0 }),
+    ).toBe("unchanged");
+    expect(observe(job.op_id).state).toBe("running");
+  });
+
+  it("with a cap of 0, ends the job at once", () => {
+    const job = runningJob();
+    expect(
+      requeueRunningAcpJob({
+        op_id: job.op_id,
+        observed: observe(job.op_id),
+        maxRequeues: 0,
+      }),
+    ).toBe("terminalized");
+    expect(getAcpJobByOpId(job.op_id)?.state).toBe("error");
   });
 });
