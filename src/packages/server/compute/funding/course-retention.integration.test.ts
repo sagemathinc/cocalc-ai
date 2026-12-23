@@ -1068,9 +1068,13 @@ postgresIt(
         f.id,
       ]);
       swept = sweep();
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      await credit(f, 1000);
-      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+      // (all in this connection: the tests' pool has no other one)
+      for (const table of ["compute_funding_pools", "compute_funding_grants"])
+        await other.query(
+          `UPDATE ${table} SET authorized_usd=authorized_usd+1000 WHERE id=ANY($1::uuid[])`,
+          [[f.source.pool_id, f.source.grant_id]],
+        );
       await other.query("COMMIT");
     } finally {
       other.release();
@@ -1768,6 +1772,11 @@ it("leaves held disks held while it is off, and their decisions waiting", async 
   mockNoticeFails = undefined;
   const { id } = await last(f);
   const before_ = await told(f);
+  // turning it off and on decides nothing
+  await turn("off");
+  await turn("on");
+  await sweep();
+  expect(await rows(f)).toMatchObject([{ id, state: "held" }]);
   await turn("off");
   await sweep();
   expect(await goOn(id)).toBe(1);
@@ -1822,7 +1831,7 @@ it("tells admins if a disk without a rate keeps the others of its pool", async (
   await endHold(g);
   await f.sweep();
   await query(
-    "UPDATE compute_vms SET metadata=metadata #- '{billing,stopped_rate}' WHERE id=$1",
+    "UPDATE compute_vms SET metadata=metadata #- '{billing,stopped_rate,hourly_cost_usd}' WHERE id=$1",
     [g.id],
   );
   await sweep();
