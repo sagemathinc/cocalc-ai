@@ -43,6 +43,16 @@ export async function runWithComputeWorkLease<T>(
   return await storage.run({ ...lease, lost: false, completed: false }, fn);
 }
 
+/** Runs fn outside the current work lease: its resource writes are neither
+ * fenced by the lease nor refused once it is lost. Only for a write that
+ * carries its own fence and records a fact whoever holds the work next needs
+ * (the caller then rethrows a lost lease). */
+export async function withoutComputeWorkLease<T>(
+  fn: () => Promise<T>,
+): Promise<T> {
+  return await storage.exit(fn);
+}
+
 export function requireCurrentComputeWorkLease(): ComputeWorkLease | undefined {
   const lease = storage.getStore();
   if (lease?.lost) throw new ComputeWorkLeaseLostError();

@@ -800,7 +800,7 @@ export async function sendQueuedAcpTurnImmediately({
     state,
     sendMode,
   }: {
-    state?: "queue" | "sending" | "sent";
+    state?: "queue" | "sending" | "sent" | "not-sent";
     sendMode?: "immediate";
   }): void => {
     let next = store.get("acpState") ?? new Map();
@@ -849,8 +849,10 @@ export async function sendQueuedAcpTurnImmediately({
       ...callerContextStamp(actions, threadId),
     });
     if (!result?.ok) {
+      // A turn that recovery ended at its requeue cap is not in the queue:
+      // keep it shown as not sent, so that it can be resent.
       setLocalState({
-        state: "queue",
+        state: result?.reason === "requeue_cap" ? "not-sent" : "queue",
       });
       return false;
     }
