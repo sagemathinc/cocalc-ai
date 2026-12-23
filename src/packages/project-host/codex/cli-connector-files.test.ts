@@ -167,6 +167,73 @@ describe("saying what is going on", () => {
     expect(withToken.stderr).toBe("");
   });
 
+  it("a failure after the token was lost during the turn says that", async () => {
+    const leaseDir = new BeneathDir(dir);
+    const missing = join(dir, "no-such-repo");
+    // The turn began with GitHub, and a renewal could not get its token.
+    await syncCliConnectorTokens(leaseDir, tokens, ["github", "cloudflare"]);
+    await syncCliConnectorTokens(
+      leaseDir,
+      [tokens[1]],
+      ["github", "cloudflare"],
+    );
+    for (const failed of [
+      sh("gh", ["fail"]),
+      sh("git", ["-c", "core.askPass=true", "ls-remote", missing]),
+    ]) {
+      expect(failed.status).not.toBe(0);
+      expect(failed.stderr).toContain("the sign-in was lost during the turn");
+      expect(failed.stderr).not.toContain("not active here");
+    }
+    expect(sh("gh", ["fail"]).stderr).toContain("It may come back");
+    // CoCalc stopped asking: no hope of more tries.
+    await syncCliConnectorTokens(leaseDir, [tokens[1]], ["github"], false);
+    const stopped = sh("gh", ["fail"]).stderr;
+    expect(stopped).toContain("the sign-in was lost during the turn");
+    expect(stopped).toContain("does not come back in this turn");
+    expect(stopped).not.toContain("try again");
+    // Restored: nothing to explain.
+    await syncCliConnectorTokens(leaseDir, tokens, ["github", "cloudflare"]);
+    expect(sh("gh", ["fail"]).stderr).toBe("");
+    // The turn ended: no trace of it is left.
+    await syncCliConnectorTokens(leaseDir, [tokens[1]], ["github"]);
+    await syncCliConnectorTokens(leaseDir, []);
+    expect(await fs.readdir(join(dir, "cli"))).toEqual(["bin"]);
+    expect(sh("gh", ["fail"]).stderr).toContain("not active here");
+  });
+
+  // A directory in the file's place makes both writing and removing it fail.
+  it.each([
+    ["the turn ends", []],
+    ["a renewal fails", ["github", "cloudflare"]],
+  ] as const)(
+    "removes every token when %s, whatever happens to a lost mark",
+    async (_when, expected) => {
+      const leaseDir = new BeneathDir(dir);
+      await syncCliConnectorTokens(leaseDir, tokens);
+      await fs.mkdir(join(dir, "cli", "github-lost"));
+      await syncCliConnectorTokens(leaseDir, [], expected);
+      const left = await fs.readdir(join(dir, "cli"));
+      expect(left).not.toContain("github-token");
+      expect(left).not.toContain("cloudflare-token");
+      // Nor does it keep new tokens from being installed.
+      await syncCliConnectorTokens(leaseDir, tokens, ["github", "cloudflare"]);
+      expect(run("gh")).toContain("gh:gho_test:");
+      expect(run("cf")).toContain("cf:cf_test");
+    },
+  );
+
+  it("tries every token when one cannot be removed, and reports that", async () => {
+    const leaseDir = new BeneathDir(dir);
+    await syncCliConnectorTokens(leaseDir, tokens);
+    await fs.rm(join(dir, "cli", "github-token"));
+    await fs.mkdir(join(dir, "cli", "github-token"));
+    await expect(syncCliConnectorTokens(leaseDir, [])).rejects.toThrow();
+    expect(await fs.readdir(join(dir, "cli"))).not.toContain(
+      "cloudflare-token",
+    );
+  });
+
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);

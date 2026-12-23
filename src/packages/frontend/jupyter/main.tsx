@@ -571,6 +571,7 @@ export const JupyterEditor: React.FC<Props> = React.memo((props: Props) => {
             expected_cell_runtime={expected_cell_runtime}
             usageDisplay={usageDisplay}
             iconsOnly={iconsOnly}
+            vmControlsBelow={(containerWidth ?? 9999) < 1100}
             compact={cellViewMode === "studio"}
             studioLayout={
               cellViewMode === "studio" ? effectiveLayout : undefined

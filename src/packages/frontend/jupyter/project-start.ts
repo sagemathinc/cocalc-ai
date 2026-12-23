@@ -23,7 +23,7 @@ export async function ensureProjectRunningForJupyter({
     getActions: (name: string) => {
       start_project: (
         project_id: string,
-        opts?: { autostart?: boolean },
+        opts?: { autostart?: boolean; waitForStart?: boolean },
       ) => Promise<void> | void;
     };
   };
@@ -66,7 +66,8 @@ export async function ensureProjectRunningForJupyter({
     }
     await redux
       .getActions("projects")
-      .start_project(project_id, { autostart: true });
+      // (throws if the start fails: else this would wait below for good)
+      .start_project(project_id, { autostart: true, waitForStart: true });
     started = true;
   }
   await until(

@@ -70,6 +70,10 @@ import {
   writeFile,
 } from "fs/promises";
 import { isAbsolute, join, posix } from "node:path";
+import {
+  managedVmMarkers,
+  managedVmShortId,
+} from "@cocalc/util/managed-vm-ssh-config";
 import type {
   HostRootfsBuildLogResponse,
   HostRootfsBuildStatusResponse,
@@ -119,7 +123,7 @@ export async function managedVmSshPublicKey(): Promise<string | null> {
 
 function managedVmAlias(vmName: string, vmId: string): string {
   const name = vmName.trim();
-  const shortId = vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
+  const shortId = managedVmShortId(vmId);
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(name) || !/^[a-f0-9]{8}$/.test(shortId)) {
     throw new Error("invalid managed VM identity");
   }
@@ -139,20 +143,13 @@ function hasExactSshHostAlias(content: string, alias: string): boolean {
   });
 }
 
-function managedVmMarkers(vmId: string) {
-  const shortId = vmId.replaceAll("-", "").slice(0, 8).toLowerCase();
-  return {
-    start: `# >>> cocalc managed vm ${shortId} >>>`,
-    end: `# <<< cocalc managed vm ${shortId} <<<`,
-  };
-}
-
 export function updateManagedVmSshConfig(opts: {
   content: string;
   vm_id: string;
   vm_name: string;
   hostname: string;
   enabled: boolean;
+  stopped?: boolean;
 }): { content: string; alias: string } {
   const alias = managedVmAlias(opts.vm_name, opts.vm_id);
   const hostname = opts.hostname.trim().toLowerCase();
@@ -178,9 +175,15 @@ export function updateManagedVmSshConfig(opts: {
       `SSH config already defines Host '${alias}'; rename that entry or choose another VM name`,
     );
   }
+  // A stopped VM has no server, and a resolver may still have its last
+  // address, which may already belong to someone else: ssh reports the stop
+  // instead of connecting anywhere.
+  const stoppedLine = opts.stopped
+    ? `  ProxyCommand sh -c 'echo "cocalc: this VM is not running (stopped, or still starting); start it in CoCalc and wait until it is running, then try again." >&2; exit 255'\n`
+    : "";
   const block = `${markers.start}
 Host ${alias}
-  HostName ${hostname}
+${stoppedLine}  HostName ${hostname}
   User user
   IdentityFile ~/.ssh/id_ed25519
   IdentitiesOnly yes
@@ -206,7 +209,8 @@ async function syncManagedVmSshConfigImpl(opts: {
   vm_name: string;
   hostname: string;
   enabled: boolean;
-}): Promise<{ alias: string; changed: boolean }> {
+  stopped?: boolean;
+}): Promise<{ alias: string; changed: boolean; stopped: boolean }> {
   const sshDir = processPath(".ssh");
   const configPath = processPath(".ssh/config");
   await mkdir(sshDir, { recursive: true, mode: 0o700 });
@@ -216,12 +220,16 @@ async function syncManagedVmSshConfigImpl(opts: {
     throw err;
   });
   const next = updateManagedVmSshConfig({ ...opts, content: current });
-  if (next.content === current) return { alias: next.alias, changed: false };
+  // (what the entry says, not just what was asked for)
+  const stopped = opts.enabled && !!opts.stopped;
+  if (next.content === current) {
+    return { alias: next.alias, changed: false, stopped };
+  }
   const tempPath = `${configPath}.cocalc-vm-${process.pid}-${Date.now()}`;
   await writeFile(tempPath, next.content, { mode: 0o600 });
   await rename(tempPath, configPath);
   await chmod(configPath, 0o600);
-  return { alias: next.alias, changed: true };
+  return { alias: next.alias, changed: true, stopped };
 }
 
 export async function syncManagedVmSshConfig(opts: {
@@ -229,7 +237,8 @@ export async function syncManagedVmSshConfig(opts: {
   vm_name: string;
   hostname: string;
   enabled: boolean;
-}): Promise<{ alias: string; changed: boolean }> {
+  stopped?: boolean;
+}): Promise<{ alias: string; changed: boolean; stopped: boolean }> {
   const mutation = managedVmSshConfigMutation
     .catch(() => undefined)
     .then(() => syncManagedVmSshConfigImpl(opts));
