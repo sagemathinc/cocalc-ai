@@ -10,6 +10,12 @@ export function publicComputeVmMetadata(
     ssh_public_keys: _sshPublicKeys,
     project_ssh_public_keys: _projectSshPublicKeys,
     provider_observation: _providerObservation,
+    // the worker's own bookkeeping (admin alerts with their errors, provider
+    // creates and instances, provider accounts): never shown to clients
+    pending_alerts: _pendingAlerts,
+    delivered_alerts: _deliveredAlerts,
+    provider_create: _providerCreate,
+    conflicting_instances: _conflictingInstances,
     billing,
     runtime,
     ...publicMetadata

@@ -507,6 +507,46 @@ export function gcpInstanceIdForEgress(vm: ComputeVmRow): string | undefined {
   throw new Error(`compute VM '${vm.id}' has no GCP numeric instance id`);
 }
 
+export function gcpCredsProject(creds: any): string | undefined {
+  try {
+    if (creds?.service_account_json) {
+      return JSON.parse(creds.service_account_json).project_id || undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return creds?.project_id || creds?.projectId || undefined;
+}
+
+// A GCP instance's id is its name, unique per zone: it is read in the zone
+// the create was sent to (an aggregated listing could skip an unreachable
+// zone and read as "none"). Only the API's own not-found is "none".
+export async function findGcpInstanceIdByName(
+  name: string,
+  scope: { region: string; zone?: string | null },
+  creds: any,
+): Promise<string | undefined> {
+  // (a create recorded without a zone cannot be looked up: a failure,
+  // which alerts and is retried, never "none")
+  if (!scope.zone) {
+    throw new Error(`a GCP instance lookup of '${name}' needs its zone`);
+  }
+  try {
+    const instance = await gcpProvider.getInstance(
+      { provider: "gcp", instance_id: name, zone: scope.zone } as HostRuntime,
+      creds,
+    );
+    if (!instance) {
+      throw new Error(`GCP returned no instance for '${name}'`);
+    }
+    return name;
+  } catch (err) {
+    const code = (err as any)?.code;
+    if (code === 404 || code === 5) return undefined;
+    throw err;
+  }
+}
+
 async function listGcpInventory(
   opts: ProviderInventoryRequest,
 ): Promise<ProviderInventory | undefined> {
@@ -916,6 +956,11 @@ chmod 0600 /home/user/.ssh/authorized_keys
   setPricingModel: async (runtime, pricingModel, creds) => {
     await gcpProvider.setPricingModel(runtime, pricingModel, creds);
   },
+  findInstanceIdByName: findGcpInstanceIdByName,
+  instanceExists: async (instanceId, scope, creds) =>
+    (await findGcpInstanceIdByName(instanceId, scope, creds)) === instanceId,
+  instanceNamesUniquePer: "zone",
+  scopeAccount: gcpCredsProject,
   ensureSshAccess: ensureGcpSshAccess,
 
   ensurePublicAddress: ensureGcpPublicAddress,
