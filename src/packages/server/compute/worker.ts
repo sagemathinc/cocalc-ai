@@ -1855,7 +1855,7 @@ export async function enforceComputeVolumeFunding({
   }
 }
 
-async function meterComputeVmPublicEgress() {
+export async function meterComputeVmPublicEgress() {
   const watermark = new Date(Date.now() - COMPUTE_EGRESS_FINALIZATION_DELAY_MS);
   const rows = await listComputeVmsForEgressMetering();
   for (const vm of rows) {
@@ -1868,8 +1868,10 @@ async function meterComputeVmPublicEgress() {
     const rawStart =
       vm.metadata?.billing?.egress?.metered_through_at ?? vm.created_at;
     const start = new Date(rawStart);
+    // (nothing is metered after the deletion, also while its cleanup isn't done)
+    const deletedAt = vmDeletedAt(vm);
     const resourceEnd =
-      vm.deleted_at && vm.deleted_at < watermark ? vm.deleted_at : watermark;
+      deletedAt && deletedAt < watermark ? deletedAt : watermark;
     const periodEnd = nextCalendarMonthStartAfter(start);
     const end = resourceEnd < periodEnd ? resourceEnd : periodEnd;
     const finalize =
@@ -5591,13 +5593,19 @@ const runEndsWithDelete = (vm: ComputeVmRow) =>
 
 async function remove(vm: ComputeVmRow) {
   // (an instance whose id was never confirmed is found by name first)
-  vm = await resolveProviderCreate(vm);
+  if (!vmDeletedAt(vm)) vm = await resolveProviderCreate(vm);
   vm =
     (await updateComputeVm(vm.id, {
       state: "deleting",
       desired_state: "deleted",
     })) ?? vm;
-  if (owedStop(vm)) vm = await billWhileDeleting(vm, settleStop);
+  if (vmDeletedAt(vm) && !hasCourseVmFunding(vm)) {
+    // An earlier try deleted it: its billing is closed before any other step,
+    // and without asking the provider again, which may not answer.
+    vm = await billWhileDeleting(vm, closeVmBilling);
+  } else if (owedStop(vm)) {
+    vm = await billWhileDeleting(vm, settleStop);
+  }
   let stoppedAt: Date | undefined;
   if (
     getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete &&
@@ -5648,29 +5656,31 @@ async function remove(vm: ComputeVmRow) {
     false,
     { remove: true, until: Date.now() + REMOVE_SSH_CONFIG_MS },
   );
-  vm = await observeVmPhase(vm, "provider_delete", async () => {
-    try {
-      await deleteProviderComputeVm(vm);
-    } catch (err) {
-      await noteUnconfirmedDelete(vm, err);
-      throw err;
+  // (once: a VM that the provider has deleted has only its cleanup left)
+  if (!vmDeletedAt(vm)) {
+    vm = await observeVmPhase(vm, "provider_delete", async () => {
+      try {
+        await deleteProviderComputeVm(vm);
+      } catch (err) {
+        await noteUnconfirmedDelete(vm, err);
+        throw err;
+      }
+      // (before anything else, also the renewal of the work's lease)
+      const at = new Date().toISOString();
+      const { vm: row } = await updateComputeVmIf(
+        vm.id,
+        (row) => !vmDeletedAt(row),
+        ({ metadata }) => ({
+          metadata: { ...metadata, [PROVIDER_DELETED]: at },
+        }),
+      );
+      return { ...vm, metadata: row?.metadata ?? vm.metadata };
+    });
+    if (!hasCourseVmFunding(vm)) {
+      vm = await billWhileDeleting(vm, closeVmBilling);
     }
-    // (before anything else, also the renewal of the work's lease; repeated
-    // work does not move it)
-    const deletedAt = vmDeletedAt(vm) ?? new Date();
-    const { vm: row } = await updateComputeVmIf(
-      vm.id,
-      (row) => !vmDeletedAt(row),
-      ({ metadata }) => ({
-        metadata: { ...metadata, [PROVIDER_DELETED]: deletedAt.toISOString() },
-      }),
-    );
-    return { ...vm, metadata: row?.metadata ?? vm.metadata };
-  });
-  const deletedAt = vmDeletedAt(vm)!;
-  if (!hasCourseVmFunding(vm)) {
-    vm = await billWhileDeleting(vm, closeVmBilling);
   }
+  const deletedAt = vmDeletedAt(vm)!;
   vm = await releaseVmNetwork(vm);
   if (vm.home_volume_id) {
     const volume = await getComputeVolumeById(vm.home_volume_id);
