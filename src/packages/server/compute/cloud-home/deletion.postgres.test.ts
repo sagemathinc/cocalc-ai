@@ -649,10 +649,18 @@ describe("removing the objects", () => {
       jest.requireActual("./volume-list").listVolumeObjects,
     );
     const home = await deletedHome();
-    const xml = (prefix: string, keys: string[], rest: string) =>
-      `<ListBucketResult><Name>b</Name><Prefix>${encodeURIComponent(prefix)}</Prefix><EncodingType>url</EncodingType>${keys
+    const objects = (keys: string[]) =>
+      keys
         .map((key) => `<Contents><Key>${key}</Key><Size>1</Size></Contents>`)
-        .join("")}${rest}</ListBucketResult>`;
+        .join("");
+    const xml = (
+      prefix: string,
+      token: string,
+      keys: string[],
+      rest: string,
+      maxKeys = "1000",
+    ) =>
+      `<ListBucketResult><Name>b</Name><Prefix>${encodeURIComponent(prefix)}</Prefix><EncodingType>url</EncodingType><MaxKeys>${maxKeys}</MaxKeys><ContinuationToken>${token}</ContinuationToken>${objects(keys)}${rest}</ListBucketResult>`;
     const end = "<IsTruncated>false</IsTruncated>";
     const keys = [
       `vols/${home.id}/HEAD`,
@@ -665,20 +673,18 @@ describe("removing the objects", () => {
       .mockImplementation(async ({ key }: any) => left.delete(key));
     // each prefix has two pages, before the removal and after it
     let requests = 0;
-    let wrong: { at: number; answer: (prefix: string) => string } | undefined;
+    type Answer = (prefix: string, token: string) => string;
+    let wrong: { at: number; answer: Answer } | undefined;
     const answer = (q: URLSearchParams) => {
       const prefix = q.get("prefix")!;
-      const token = q.get("continuation-token");
-      if (requests++ === wrong?.at) return wrong.answer(prefix);
+      const token = q.get("continuation-token") ?? "";
+      if (requests++ === wrong?.at) return wrong.answer(prefix, token);
       const found = [...left].filter((key) => key.startsWith(prefix));
       return token
-        ? xml(
-            prefix,
-            found.slice(1),
-            `<ContinuationToken>${token}</ContinuationToken>${end}`,
-          )
+        ? xml(prefix, token, found.slice(1), end)
         : xml(
             prefix,
+            token,
             found.slice(0, 1),
             "<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>",
           );
@@ -712,24 +718,42 @@ describe("removing the objects", () => {
     };
     try {
       for (let at = 0; at < 8; at++) {
-        for (const answer of [
-          () => "",
-          () => "<html>busy</html>",
-          () => "<Error><Code>InternalError</Code></Error>",
-          (prefix: string) => xml(prefix, [], ""),
-          (prefix: string) => xml(prefix, [], end).slice(0, -5),
-          (prefix: string) =>
-            xml(prefix, [], "<IsTruncated>true</IsTruncated>"),
-          // (the list of a volume that has nothing)
-          () => xml(`vols/${randomUUID()}/`, [], end),
-        ]) {
+        for (const [reason, answer] of [
+          ["well-formed", () => ""],
+          ["it is no list", () => "<html>busy</html>"],
+          ["it is no list", () => "<Error><Code>InternalError</Code></Error>"],
+          [": IsTruncated", (prefix, token) => xml(prefix, token, [], "")],
+          [
+            "well-formed",
+            (prefix, token) => xml(prefix, token, [], end).slice(0, -5),
+          ],
+          [
+            ": NextContinuationToken",
+            (prefix, token) =>
+              xml(prefix, token, [], "<IsTruncated>true</IsTruncated>"),
+          ],
+          // the list of a volume that has nothing
+          [
+            ": Prefix",
+            (_, token) => xml(`vols/${randomUUID()}/`, token, [], end),
+          ],
+          // no keys were asked for, or the only one is where nothing looks for it
+          [": MaxKeys", (prefix, token) => xml(prefix, token, [], end, "0")],
+          [
+            "MaxKeys isn't only text",
+            (prefix, token) =>
+              xml(prefix, token, [], end, `1000${objects([`${prefix}a`])}`),
+          ],
+        ] as [string, Answer][]) {
           wrong = { at, answer };
-          expect(await run()).toMatchObject([
-            {
-              outcome: "failed",
-              error: expect.stringContaining("unusable list"),
-            },
-          ]);
+          const [result] = await run();
+          expect(result).toMatchObject({
+            outcome: "failed",
+            error: expect.stringContaining("unusable list"),
+          });
+          expect(result).toMatchObject({
+            error: expect.stringContaining(reason),
+          });
           expect(requests).toBe(at + 1);
           expect(r2.remove).toHaveBeenCalledTimes(at < 4 ? 0 : 3);
           expect(await row(home.id)).toBeDefined();
@@ -741,7 +765,8 @@ describe("removing the objects", () => {
     } finally {
       request.mockRestore();
     }
-  });
+    // (72 cleanups)
+  }, 60_000);
 
   const actualMint = (id: string, opts = {}) =>
     jest.requireActual("./credentials").mintCloudVolumeCredentials({

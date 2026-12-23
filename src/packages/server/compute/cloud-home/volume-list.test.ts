@@ -9,7 +9,7 @@ jest.mock("@cocalc/backend/r2", () => ({
 }));
 
 import { describeVolumeList } from "./check-volume-list";
-import { listVolumeObjects } from "./volume-list";
+import { listVolumeObjects, UnusableListError } from "./volume-list";
 
 const auth = {
   endpoint: "https://r2.example.com",
@@ -18,6 +18,10 @@ const auth = {
   bucket: "the-bucket",
 };
 const PREFIX = "vols/x y/";
+
+function object(key: string, extra = ""): string {
+  return `<Contents><Key>${PREFIX}${key}</Key><Size>1</Size>${extra}</Contents>`;
+}
 
 /** Written from S3's documentation, not recorded from R2. */
 function page({
@@ -103,76 +107,207 @@ test("all objects of all pages, each asked for with the token before", async () 
   expect(await list()).toEqual([]);
 });
 
-/** Each would pass for "no objects", or for fewer, if it were read leniently. */
-const unusable: [string, string | [number, string]][] = [
-  ["nothing", ""],
-  ["another document", "<html>busy</html>"],
-  ["an error with status 200", "<Error><Code>InternalError</Code></Error>"],
-  ["a list of something else", page().replace(/ListBucket/g, "ListParts")],
-  ["another status", [204, page()]],
-  ["cut off", page().slice(0, -5)],
-  ["cut before the end", page().slice(0, -"</ListBucketResult>".length)],
-  ["a tag that isn't closed", page().replace("</KeyCount>", "")],
-  ["a tag that was never opened", page({ extra: "</Contents>" })],
-  ["tags that cross", page({ extra: "<Contents><Key></Contents></Key>" })],
-  ["text after the end", `${page()}x`],
-  ["two documents", page() + page().slice(page().indexOf("<List"))],
-  ["text between the parts", page({ extra: "x" })],
-  ["a DOCTYPE", page().replace("\n", '<!DOCTYPE x [<!ENTITY a "b">]>')],
-  ["an unknown entity", page({ replace: { Name: "&nbsp;" } })],
-  ["a bare &", page({ replace: { MaxKeys: "a & b" } })],
-  ["CDATA", page({ replace: { NextContinuationToken: "<![CDATA[t]]>" } })],
-  ["another bucket", page({ replace: { Name: "other" } })],
-  ["no bucket", page({ replace: { Name: undefined } })],
-  ["another prefix", page({ replace: { Prefix: "vols/z/" } })],
-  ["no prefix", page({ replace: { Prefix: undefined } })],
-  ["a prefix that can't be decoded", page({ replace: { Prefix: "%" } })],
-  ["no encoding", page({ replace: { EncodingType: undefined } })],
-  ["a page of another list", page({ token: "t9" })],
-  ["the end, and more", page({ replace: { NextContinuationToken: "t" } })],
-  ["more, but no token", page({ replace: { IsTruncated: "true" } })],
-  ["no word about the end", page({ replace: { IsTruncated: undefined } })],
-  ["another word", page({ replace: { IsTruncated: "False" } })],
-  ["two words", page({ extra: "<IsTruncated>false</IsTruncated>" })],
-  ["parts in a part", page({ replace: { IsTruncated: "<a/>false" } })],
-  ["a wrong count", page({ replace: { KeyCount: "1" } })],
-  ["no number as the count", page({ replace: { KeyCount: "" } })],
+/** Each would pass for "no objects", or for fewer, if it were read leniently. As the
+ * only page (`token` is undefined), and as a later one with the right token: so
+ * nothing else is wrong with it. */
+type Body = string | [number, string];
+type Part = Record<string, string | undefined>;
+const unusable: [
+  name: string,
+  reason: string,
+  body: (token?: string) => Body,
+][] = [
+  ["nothing", "well-formed", () => ""],
+  ["another document", "it is no list", () => "<html>busy</html>"],
   [
-    "keys in groups",
-    page({ extra: "<CommonPrefixes><Prefix>v</Prefix></CommonPrefixes>" }),
+    "an error with status 200",
+    "it is no list",
+    () => "<Error><Code>InternalError</Code></Error>",
   ],
-  ["an unknown part", page({ extra: "<Warning/>" })],
-  ["objects a level too deep", page({ extra: "<X><Contents/></X>" })],
+  [
+    "a list of something else",
+    "it is no list",
+    (token) => page({ token }).replace(/ListBucket/g, "ListParts"),
+  ],
+  ["another status", "its status is 204", (token) => [204, page({ token })]],
   ...(
     [
-      ["an object without a key", "<Size>1</Size>"],
-      ["an object with two keys", "<Key>K</Key><Key>K</Key><Size>1</Size>"],
-      ["a key of another prefix", "<Key>vols/z/a</Key><Size>1</Size>"],
-      ["a key that can't be decoded", "<Key>K%</Key><Size>1</Size>"],
-      ["text in an object", "x<Key>K</Key><Size>1</Size>"],
-      ["an object without a size", "<Key>K</Key>"],
-      ["a size that is no number", "<Key>K</Key><Size>1e3</Size>"],
+      ["cut off", (xml) => xml.slice(0, -5)],
+      [
+        "cut before the end",
+        (xml) => xml.slice(0, -"</ListBucketResult>".length),
+      ],
+      ["a tag that isn't closed", (xml) => xml.replace("</KeyCount>", "")],
+      ["text after the end", (xml) => `${xml}x`],
+      ["two documents", (xml) => xml + xml.slice(xml.indexOf("<List"))],
+    ] as [string, (xml: string) => string][]
+  ).map(([name, change]): (typeof unusable)[0] => [
+    name,
+    "well-formed",
+    (token) => change(page({ token })),
+  ]),
+  [
+    "a DOCTYPE",
+    "DOCTYPE",
+    (token) => page({ token }).replace("\n", '<!DOCTYPE x [<!ENTITY a "b">]>'),
+  ],
+  ...(
+    [
+      ["an unknown entity", "well-formed", { Name: "&nbsp;" }],
+      ["a bare &", "well-formed", { MaxKeys: "a & b" }],
+      ["CDATA", "CDATA", { NextContinuationToken: "<![CDATA[t]]>" }],
+      ["another bucket", ": Name", { Name: "other" }],
+      ["no bucket", ": Name", { Name: undefined }],
+      ["another prefix", ": Prefix", { Prefix: "vols/z/" }],
+      ["no prefix", ": Prefix", { Prefix: undefined }],
+      ["a prefix that can't be decoded", ": Prefix", { Prefix: "%" }],
+      ["no encoding", ": EncodingType", { EncodingType: undefined }],
+      [
+        "a page of another list",
+        ": ContinuationToken",
+        { ContinuationToken: "t9" },
+      ],
+      [
+        "the end, and more",
+        "more, although it ends",
+        { NextContinuationToken: "t" },
+      ],
+      [
+        "more, but no token",
+        ": NextContinuationToken",
+        { IsTruncated: "true" },
+      ],
+      ["no word about the end", ": IsTruncated", { IsTruncated: undefined }],
+      ["another word", ": IsTruncated", { IsTruncated: "False" }],
+      [
+        "parts in a part",
+        "IsTruncated isn't only text",
+        { IsTruncated: "<a/>false" },
+      ],
+      ["a wrong count", ": KeyCount", { KeyCount: "1" }],
+      ["no number as the count", ": KeyCount", { KeyCount: "" }],
+      ["asked for no keys", ": MaxKeys", { MaxKeys: "0" }],
+      ["asked for fewer keys", ": MaxKeys", { MaxKeys: "999" }],
+      ["no number of keys", ": MaxKeys", { MaxKeys: "" }],
+      [
+        "an object in the number of keys",
+        "MaxKeys isn't only text",
+        { MaxKeys: `1000${object("a")}`, KeyCount: undefined },
+      ],
+    ] as [string, string, Part][]
+  ).map(([name, reason, replace]): (typeof unusable)[0] => [
+    name,
+    reason,
+    (token) => page({ token, replace }),
+  ]),
+  ...(
+    [
+      ["a tag that was never opened", "well-formed", "</Contents>"],
+      ["tags that cross", "well-formed", "<Contents><Key></Contents></Key>"],
+      ["text between the parts", "an unknown part", "x"],
+      [
+        "keys in groups",
+        "an unknown part",
+        "<CommonPrefixes><Prefix>v</Prefix></CommonPrefixes>",
+      ],
+      ["an unknown part", "an unknown part", "<Warning/>"],
+      [
+        "an object in an unknown part",
+        "an unknown part",
+        `<X>${object("a")}</X>`,
+      ],
+      [
+        "two words",
+        "IsTruncated is there twice",
+        "<IsTruncated>false</IsTruncated>",
+      ],
+      [
+        "two numbers of keys",
+        "MaxKeys is there twice",
+        "<MaxKeys>1000</MaxKeys>",
+      ],
+      [
+        "an object in another one",
+        "an object in another one",
+        object("a", object("b")),
+      ],
+      [
+        "an object deep in another one",
+        "an object in another one",
+        object("a", `<Owner>${object("b")}</Owner>`),
+      ],
+      [
+        "an object without a key",
+        ": Key",
+        "<Contents><Size>1</Size></Contents>",
+      ],
+      [
+        "an object with two keys",
+        ": Key",
+        object("a", "<Key>vols/x y/b</Key>"),
+      ],
+      [
+        "a key of another prefix",
+        ": Key",
+        "<Contents><Key>vols/z/a</Key><Size>1</Size></Contents>",
+      ],
+      [
+        "a key that can't be decoded",
+        ": Key",
+        "<Contents><Key>vols/x y/%</Key><Size>1</Size></Contents>",
+      ],
+      ["text in an object", ": Key", object("a", "x")],
+      [
+        "an object without a size",
+        ": Size",
+        "<Contents><Key>vols/x y/a</Key></Contents>",
+      ],
+      [
+        "a size that is no number",
+        ": Size",
+        "<Contents><Key>vols/x y/a</Key><Size>1e3</Size></Contents>",
+      ],
       [
         "a size that is too large",
-        "<Key>K</Key><Size>99999999999999999</Size>",
+        ": Size",
+        "<Contents><Key>vols/x y/a</Key><Size>99999999999999999</Size></Contents>",
       ],
-    ] as const
-  ).map(([name, entry]): [string, string] => [
+    ] as [string, string, string][]
+  ).map(([name, reason, extra]): (typeof unusable)[0] => [
     name,
-    page({
-      replace: { KeyCount: undefined },
-      extra: `<Contents>${entry.replace(/K/g, (k, i) => (entry[i + 1] === "e" ? k : encodeURIComponent(`${PREFIX}a`)))}</Contents>`,
-    }),
+    reason,
+    (token) => page({ token, replace: { KeyCount: undefined }, extra }),
   ]),
 ];
 
-test.each(unusable)("unusable: %s", async (_name, body) => {
+test.each(unusable)("unusable: %s", async (_name, reason, body) => {
+  const message = async () => {
+    const err = await list().then(
+      () => undefined,
+      (err) => err,
+    );
+    expect(err).toBeInstanceOf(UnusableListError);
+    return err.message;
+  };
   // as the only page
-  answer(body);
-  await expect(list()).rejects.toThrow("unusable list");
+  answer(body());
+  expect(await message()).toContain(reason);
   // as a later one
-  answer(page({ keys: ["a"], next: "t1" }), body);
-  await expect(list()).rejects.toThrow("unusable list");
+  answer(page({ keys: ["a0"], next: "t1" }), body("t1"));
+  expect(await message()).toContain(reason);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+test("more objects than asked for", async () => {
+  const replace = { MaxKeys: "2" };
+  const more = "more objects than asked for";
+  const two = page({ keys: ["a", "b"], replace, next: "t1" });
+  answer(page({ keys: ["a", "b", "c"], replace }));
+  await expect(list({ pageSize: 2 })).rejects.toThrow(more);
+  answer(two, page({ keys: ["c", "d", "e"], replace, token: "t1" }));
+  await expect(list({ pageSize: 2 })).rejects.toThrow(more);
+  answer(two, page({ keys: ["c", "d"], replace, token: "t1" }));
+  expect(await list({ pageSize: 2 })).toHaveLength(4);
 });
 
 test("pages that don't get on, or have a key twice", async () => {
@@ -210,13 +345,15 @@ test("no page is asked for once it is aborted", async () => {
 });
 
 describe("the check for operators", () => {
+  // (as asked for)
+  const replace = { MaxKeys: "2" };
   const describeList = () =>
     describeVolumeList({ auth, prefix: PREFIX, pageSize: 2 });
 
   test("tells the form of a list, and nothing that is in it", async () => {
     answer(
-      page({ keys: ["secret-a", "secret-b"], next: "secret-t" }),
-      page({ keys: ["secret-c"], token: "secret-t" }),
+      page({ keys: ["secret-a", "secret-b"], next: "secret-t", replace }),
+      page({ keys: ["secret-c"], token: "secret-t", replace }),
     );
     const form = await describeList();
     expect(form).toMatchObject({ ok: true, objects: 3 });
@@ -232,7 +369,7 @@ describe("the check for operators", () => {
   test("also of one that is refused, with the reason", async () => {
     answer(
       page({
-        replace: { NextContinuationToken: "" },
+        replace: { ...replace, NextContinuationToken: "" },
         extra: "<Secret-1/><StartAfter/>",
       }),
     );
@@ -247,8 +384,11 @@ describe("the check for operators", () => {
       "(another name)": { present: 1, empty: 1 },
     });
     // one page shows too little
-    answer(page({ keys: ["a"] }));
-    expect(await describeList()).toMatchObject({ ok: false });
+    answer(page({ keys: ["a"], replace }));
+    expect(await describeList()).toMatchObject({
+      ok: false,
+      problem: "it has only one page",
+    });
     send.mockReset().mockRejectedValue(new Error("secret-bucket: refused"));
     expect(await describeList()).toEqual({
       ok: false,
