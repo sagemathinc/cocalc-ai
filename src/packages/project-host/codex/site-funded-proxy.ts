@@ -12,6 +12,7 @@ import {
 import type { ClientRequest } from "node:http";
 import getLogger from "@cocalc/backend/logger";
 import {
+  CredentialAccessError,
   CredentialRevokedError,
   RelayClosedError,
   forwardProviderRequest,
@@ -132,14 +133,15 @@ function jsonResponse(
 }
 
 /**
- * How a relayed request is refused. Only a credential the hub reports as gone
- * is a 403: Claude Code takes that as a failed sign-in and stops. A failed
- * lookup is a 503, which it retries by itself.
+ * How a relayed request is refused. Only the hub's own refusal (the credential
+ * is gone, or not for this project) is a 403: Claude Code takes that as a
+ * failed sign-in and stops. A failed lookup is a 503, which it retries by
+ * itself.
  */
 function relayRefusal(err: unknown): {
   status: number;
   message: string;
-  reason: "revoked" | "lookup-failed" | "relay-closed";
+  reason: "revoked" | "access-denied" | "lookup-failed" | "relay-closed";
 } {
   if (err instanceof CredentialRevokedError)
     return {
@@ -147,6 +149,13 @@ function relayRefusal(err: unknown): {
       message:
         "The credential selected for this chat was revoked or removed. Nothing was sent. Reconnect it, or select another one, in the agent settings.",
       reason: "revoked",
+    };
+  if (err instanceof CredentialAccessError)
+    return {
+      status: 403,
+      message:
+        "This project may not use the credential selected for this chat. Nothing was sent. Select another one in the agent settings.",
+      reason: "access-denied",
     };
   if (err instanceof RelayClosedError)
     return {

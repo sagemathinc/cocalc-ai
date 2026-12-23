@@ -5,7 +5,10 @@
 
 import callHub from "@cocalc/conat/hub/call-hub";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
-import { CredentialRevokedError } from "./credential-http-relay";
+import {
+  CredentialAccessError,
+  CredentialRevokedError,
+} from "./credential-http-relay";
 
 jest.mock("@cocalc/conat/hub/call-hub", () => ({
   __esModule: true,
@@ -72,4 +75,21 @@ test("no hub connection does not count as a revoked credential", async () => {
   expect(err).not.toBeInstanceOf(CredentialRevokedError);
   expect(`${err}`).toMatch("no hub connection");
   expect(mockCallHub).not.toHaveBeenCalled();
+});
+
+test.each([
+  "host is not authorized for this credential project",
+  "Error: host is not authorized for this credential project - callHub: subject='s', name='n', code='unknown'",
+])("the hub refuses the credential to this project: %s", async (text) => {
+  mockCallHub.mockRejectedValueOnce(Error(text));
+  const err = await failure();
+  expect(err).toBeInstanceOf(CredentialAccessError);
+  expect(err).not.toBeInstanceOf(CredentialRevokedError);
+});
+
+test("the refusal's text inside another failure stays a failed lookup", async () => {
+  mockCallHub.mockRejectedValueOnce(
+    Error("timeout: host is not authorized for this credential project"),
+  );
+  expect(await failure()).not.toBeInstanceOf(CredentialAccessError);
 });

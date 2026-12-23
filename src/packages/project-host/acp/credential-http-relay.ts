@@ -77,6 +77,31 @@ export class CredentialRevokedError extends Error {
   }
 }
 
+/**
+ * The hub answered that this project, or its owner in it, may not use the
+ * credential here: its owner left the project, or the project was deleted or is
+ * on another host now. The credential itself may be fine, so reconnecting it
+ * would not help.
+ */
+export class CredentialAccessError extends Error {
+  constructor() {
+    super("This project may not use the credential");
+    this.name = "CredentialAccessError";
+  }
+}
+
+/**
+ * hosts.getExternalCredential throws its refusal, like any failure, so it is
+ * known only by its fixed text (Codex: HUB_REASON_PATTERNS). callHub appends
+ * its own context. Any other error is returned as it is.
+ */
+export function credentialLookupError(err: unknown): unknown {
+  const message = `${(err as any)?.message ?? ""}`.replace(/^(Error:\s*)+/, "");
+  return /^host is not authorized for this credential project\b/.test(message)
+    ? new CredentialAccessError()
+    : err;
+}
+
 /** The relay session ended while a request waited for its credential. */
 export class RelayClosedError extends Error {
   constructor() {
@@ -98,7 +123,8 @@ export interface ProviderRelayPolicy {
   credentialHeader: string;
   /**
    * The credential header's value, revalidated for each request. Throws
-   * CredentialRevokedError when the credential is known to be gone.
+   * CredentialRevokedError when the credential is known to be gone, and
+   * CredentialAccessError when the hub refuses it to this project.
    */
   credentialValue: () => Promise<string> | string;
 }

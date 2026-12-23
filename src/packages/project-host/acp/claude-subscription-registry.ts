@@ -15,7 +15,10 @@ import {
 } from "@cocalc/util/ai/external-credential-profiles";
 import { getMasterConatClient } from "../master-conat-client";
 import { getLocalHostId } from "../sqlite/hosts";
-import { CredentialRevokedError } from "./credential-http-relay";
+import {
+  CredentialRevokedError,
+  credentialLookupError,
+} from "./credential-http-relay";
 import { packClaudeSubscriptionToken } from "./claude-subscription-token";
 
 // Connected Claude subscriptions per account. A token cannot reveal its Claude
@@ -68,6 +71,8 @@ export async function getClaudeSubscriptionCredential(options: {
       },
     ],
     timeout: 15_000,
+  }).catch((err) => {
+    throw credentialLookupError(err);
   });
   if (
     credential?.id !== credentialId ||

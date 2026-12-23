@@ -1,6 +1,9 @@
 import { createServer, request as httpRequest } from "node:http";
 import { connect, type AddressInfo } from "node:net";
-import { CredentialRevokedError } from "../acp/credential-http-relay";
+import {
+  CredentialAccessError,
+  CredentialRevokedError,
+} from "../acp/credential-http-relay";
 import {
   setSiteFundedCodexProxyPortsForTests,
   shutdownSiteFundedCodexProxyForTests,
@@ -200,6 +203,12 @@ describe("provider relay sessions on the project-reachable proxy", () => {
       () => new CredentialRevokedError("internal-detail-xyz"),
       403,
       /revoked or removed.*Reconnect it/,
+    ],
+    [
+      "refused to this project",
+      () => new CredentialAccessError(),
+      403,
+      /may not use the credential.*Select another/,
     ],
     [
       "not looked up (a hub timeout)",
