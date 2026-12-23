@@ -19,7 +19,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
-import { owedStop, unconfirmedStop } from "@cocalc/server/compute/contract";
+import {
+  DELETE_REQUESTED,
+  deleteWaitsForStop,
+  owedStop,
+  unconfirmedStop,
+} from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
   routeComputeOwnerMutation,
@@ -146,6 +151,7 @@ import {
 } from "@cocalc/server/project-host/spend";
 import {
   assertStoppedVmChangeSupported,
+  DELETE_WAITS_FOR_STOP,
   INCOMPLETE_STOP_ERROR,
   pricingModelChangeSupported,
   resolveNewVmBootDiskGb,
@@ -498,6 +504,12 @@ async function publicVmWithTiming(
             !vm.error || vm.error === INCOMPLETE_STOP_ERROR
               ? INCOMPLETE_STOP_ERROR
               : `${INCOMPLETE_STOP_ERROR}. Last error: ${vm.error}`,
+        }
+      : {}),
+    ...(deleteWaitsForStop(vm)
+      ? {
+          delete_waits_for_stop: true,
+          error: `${DELETE_WAITS_FOR_STOP}${vm.error ? `. Last error: ${vm.error}` : ""}`,
         }
       : {}),
     funding_status: publicVmFundingStatus(vm),
@@ -3529,10 +3541,16 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    desired_state: "deleted",
-    state: "deleting",
-  }))!;
+  const { vm: deleting } = await updateComputeVmIf(
+    vm.id,
+    () => true,
+    ({ metadata }) => ({
+      desired_state: "deleted",
+      state: "deleting",
+      metadata: { ...metadata, [DELETE_REQUESTED]: true },
+    }),
+  );
+  const next = deleting!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,

@@ -117,6 +117,8 @@ import {
   stopOrphanProviderComputeInstance,
 } from "./provider";
 import {
+  deletableUnstopped,
+  deleteWaitsForStop,
   isComputeVmV2,
   isComputeVolumeV2,
   owedStop,
@@ -642,9 +644,10 @@ export const STOP_UNCONFIRMED_ALERT_MS = 60 * 60_000;
 // that returned. (A stop after provision failures has its own alert:
 // alertGiveUpStillPending.)
 const canHaveUnconfirmedStop = (vm: ComputeVmRow) =>
-  vm.desired_state === "stopped" &&
-  !vm.deleted_at &&
-  vm.metadata?.provision_failures?.stop_requested !== true;
+  deleteWaitsForStop(vm) ||
+  (vm.desired_state === "stopped" &&
+    !vm.deleted_at &&
+    vm.metadata?.provision_failures?.stop_requested !== true);
 
 const withStopNoted = (vm: ComputeVmRow): ComputeVmRow["metadata"] => ({
   ...(vm.metadata ?? {}),
@@ -705,6 +708,9 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
   }
   if (noted.overdue || !unconfirmedForAnHour(vm)) return vm.metadata;
   const seen = vm.metadata?.provider_observation ?? {};
+  const asked = deleteWaitsForStop(vm)
+    ? "is to be deleted automatically (it expired, or its funding ended). It has a volume that is kept, so it is stopped first, unless a person deletes it,"
+    : "was asked to stop,";
   return withQueuedAlert(
     {
       metadata: {
@@ -717,7 +723,7 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
       "stop_unconfirmed",
       {
         subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
-        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was asked to stop, and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
       },
       `not confirmed since at least ${noted.since}`,
     ),
@@ -5035,9 +5041,11 @@ async function remove(vm: ComputeVmRow) {
       // An instance that can't be stopped can still be deleted: a stop that
       // was tried again to the limit, or for an hour, doesn't hold it up.
       // (The hour is of the stop before, if it was noted; else from now.)
+      // But an automatic delete waits if the VM has a volume that is kept.
       if (
-        !unconfirmedForAnHour(vm) &&
-        incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT
+        !deletableUnstopped(vm) ||
+        (!unconfirmedForAnHour(vm) &&
+          incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT)
       ) {
         await noteUnconfirmedStop(vm);
         throw err;

@@ -982,7 +982,10 @@ export async function enqueueExpiredComputeVms(limit = 100) {
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
          AND expires_at <= NOW()
          AND ${COMPUTE_VM_V2_SQL}
-       ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
+       -- (first those that expired just now, then the tried ones in turn: their
+       -- delete can fail for long)
+       ORDER BY desired_state='deleted', updated_at LIMIT $1
+       FOR UPDATE SKIP LOCKED
      )
      RETURNING id`,
     [limit],
@@ -1091,16 +1094,16 @@ export async function listComputeVmsWithUnfinishedGiveUp() {
   return rows;
 }
 
-/** VMs asked to stop that may not have, or that are noted as such. */
+/** VMs asked to stop that may not have, or that are noted as such, also by
+ * their delete. */
 export async function listComputeVmsWithUnconfirmedStop() {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
       WHERE deleted_at IS NULL
-        AND desired_state='stopped'
         AND ${COMPUTE_VM_V2_SQL}
         AND (
-          state <> 'stopped'
-          OR metadata ? '${UNCONFIRMED_STOP}'
+          (desired_state='stopped' AND state <> 'stopped')
+          OR (desired_state<>'running' AND metadata ? '${UNCONFIRMED_STOP}')
         )`,
   );
   return rows;

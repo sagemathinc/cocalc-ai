@@ -18,6 +18,7 @@ export function publicComputeVmMetadata(
     conflicting_instances: _conflictingInstances,
     pending_stop_settlement: _pendingStopSettlement,
     unconfirmed_stop: _unconfirmedStop,
+    delete_requested: _deleteRequested,
     billing,
     runtime,
     ...publicMetadata

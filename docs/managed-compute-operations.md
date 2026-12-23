@@ -117,8 +117,19 @@ that, and ends the charge. If it stopped earlier, refund the time since, from th
 provider's log. The owner sees that the stop is not confirmed, and can stop the
 VM again (3 more tries) or delete it.
 
-If the provider's stop fails, a delete goes on without it once the tries are used
-up, or an hour after the stop was first seen to fail.
+If the provider's stop fails, a delete that a person asked for goes on without it
+once the tries are used up, or an hour after the stop was first seen to fail (the
+stop is sent once more before). What the VM has not written to its disks yet is
+lost then, also on a home volume that is kept.
+
+A VM that is deleted automatically (it expired, or its funding ended), or whose
+reason isn't known (a delete through an earlier version), goes on in the same way
+only if it has no home volume. With one it waits until its stop works: the stop is
+sent again and again, the alert comes after the hour and says that the VM is to
+be deleted automatically, and the VM is charged meanwhile as described above.
+(If this stop had its alert already, before the delete, there is no second one.)
+Its owner sees that too, and can delete the VM: that goes on at the next try. So
+stop the instance at the provider, or ask the owner.
 
 A stop after provision failures has its own alert, "stop after provision
 failures still unfinished".

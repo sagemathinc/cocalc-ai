@@ -45,6 +45,24 @@ export function unconfirmedStop(
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 
+// metadata key: a person asked for the VM's delete. Without it the VM is deleted
+// automatically (it expired, or its funding ended), or nobody knows why.
+export const DELETE_REQUESTED = "delete_requested";
+
+/** Whether a VM is deleted at last although its provider doesn't stop it. What it
+ * didn't write to its disks is lost then: only if a person asked for the delete,
+ * or if no volume is kept. */
+export const deletableUnstopped = (
+  vm: Pick<ComputeVmRow, "metadata" | "home_volume_id">,
+): boolean => vm.metadata?.[DELETE_REQUESTED] === true || !vm.home_volume_id;
+
+/** An automatic delete that goes on only once the VM's stop works. */
+export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
+  vm.desired_state === "deleted" &&
+  !vm.deleted_at &&
+  !!unconfirmedStop(vm) &&
+  !deletableUnstopped(vm);
+
 // The metadata of a VM that is started: without the note of a stop before, and
 // without the count of its tries. Written together with the start's intent: the
 // next stop, or a delete, has its own time and its own tries.

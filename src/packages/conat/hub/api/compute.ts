@@ -134,6 +134,9 @@ export interface ComputeVm {
   /** asked to stop long ago, but the provider hasn't confirmed it: it can be
    * stopped again */
   stop_unconfirmed?: boolean;
+  /** to be deleted automatically, but the provider hasn't stopped it, and a
+   * volume is kept: it waits, unless someone deletes it */
+  delete_waits_for_stop?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;

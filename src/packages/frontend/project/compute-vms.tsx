@@ -4479,7 +4479,8 @@ export function ProjectComputeVms({
                     {
                       key: "delete",
                       danger: true,
-                      disabled: vm.state === "deleting",
+                      disabled:
+                        vm.state === "deleting" && !vm.delete_waits_for_stop,
                       label: "Delete VM",
                     },
                   ],

@@ -16,10 +16,11 @@ import {
   closeDedicatedHostPurchaseSessionForAccount,
   reconcileDedicatedHostPurchaseSessionForAccount,
 } from "@cocalc/server/project-host/spend";
-import { getVm, stopVm } from "@cocalc/server/conat/api/compute";
+import { deleteVm, getVm, stopVm } from "@cocalc/server/conat/api/compute";
 import { createMonthStatements } from "@cocalc/server/purchases/statements/create-statements";
 import {
   enqueueComputeReconciliation,
+  enqueueExpiredComputeVms,
   getComputeVmById,
   insertComputeInstance,
   nextDeletedComputeVmWithUnclosedBilling,
@@ -49,6 +50,7 @@ import {
   requestScheduledVmState,
 } from "./scheduled-stop";
 import {
+  DELETE_WAITS_FOR_STOP,
   INCOMPLETE_STOP_ERROR,
   INCOMPLETE_STOP_RETRY_LIMIT,
 } from "./provider-change-modes";
@@ -284,6 +286,11 @@ jest.mock("@cocalc/conat/inter-bay/api", () => {
         : actual.createInterBayAccountLocalClient(opts),
   };
 });
+// (the owner's fresh sign-in, for a delete through the API)
+jest.mock("@cocalc/server/conat/api/dangerous-session-auth", () => ({
+  ...jest.requireActual("@cocalc/server/conat/api/dangerous-session-auth"),
+  requireDangerousSessionAuth: async () => {},
+}));
 jest.mock("@cocalc/server/project-host/admission", () =>
   require("./funding/__tests__/policy-source").mockPolicySource(),
 );
@@ -1976,7 +1983,8 @@ describe("a stop that the provider does not confirm", () => {
   // (all that the API's delete writes on the VM)
   const askToDelete = async (vm: ComputeVmRow) =>
     await getPool().query(
-      "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+      `UPDATE compute_vms SET desired_state='deleted', state='deleting',
+       metadata=metadata || '{"delete_requested":true}' WHERE id=$1`,
       [vm.id],
     );
   // how it is not confirmed: the provider's answer, or its stop fails
@@ -2759,6 +2767,142 @@ describe("a stop that the provider does not confirm", () => {
     }
     await work(vm, "reconcile", stoppedAt + HOUR);
     expect(deletesSent).toBe(1);
+  });
+
+  describe("of a VM that is deleted automatically", () => {
+    // (the volume's own row plays no part here)
+    const withVolume = { home_volume_id: randomUUID() };
+    const how = {
+      "it expired": async (vm: ComputeVmRow) => {
+        await getPool().query(
+          "UPDATE compute_vms SET expires_at=NOW() - interval '1 year' WHERE id=$1",
+          [vm.id],
+        );
+        expect(await enqueueExpiredComputeVms()).toBe(1);
+      },
+      // (all that the billing enforcement, or an earlier version, writes)
+      "no reason is known": async (vm: ComputeVmRow) =>
+        await getPool().query(
+          "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+          [vm.id],
+        ),
+    };
+    const refused = async (vm: ComputeVmRow, at: number) => {
+      const sent = stopsSent;
+      await expect(work(vm, "delete", at)).rejects.toThrow(stopFails);
+      await alertUnconfirmedComputeStops();
+      expect(stopsSent).toBe(sent + 1);
+      expect(deletesSent).toBe(0);
+    };
+    const running = { state: "ready", desired_state: "running" } as const;
+
+    it.each(Object.keys(how))(
+      "%s, and has a volume: it waits, with one alert and one time, and its owner sees that; a delete by the owner goes on",
+      async (reason) => {
+        const vm = await runningVm("gcp", { ...running, ...withVolume });
+        const owner = { account_id: vm.owner_account_id, id_or_name: vm.id };
+        answer("an error");
+        await how[reason](vm);
+        await refused(vm, stoppedAt);
+        await refused(vm, stoppedAt + HOUR - 1);
+        expect(await alertsQueued(vm)).toEqual([]);
+        for (const hours of [1, 2, 30]) {
+          if (reason === "it expired") {
+            expect(await enqueueExpiredComputeVms()).toBe(1);
+          }
+          await refused(vm, stoppedAt + hours * HOUR);
+        }
+        expect(await noted(vm)).toEqual({
+          since: new Date(stoppedAt).toISOString(),
+          overdue: true,
+        });
+        const alerts = await alertsQueued(vm);
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].body).toContain("is to be deleted automatically");
+        const seen = await getVm(owner);
+        expect(seen.delete_waits_for_stop).toBe(true);
+        expect(seen.stop_unconfirmed).toBeUndefined();
+        expect(seen.error).toContain(DELETE_WAITS_FOR_STOP);
+        expect(await ledger(vm)).toEqual(open);
+
+        await askToDelete(vm);
+        expect((await getVm(owner)).delete_waits_for_stop).toBeUndefined();
+        if (reason === "it expired") {
+          // (its expiry comes again, and doesn't take the request back)
+          expect(await enqueueExpiredComputeVms()).toBe(1);
+        }
+        const at = stoppedAt + 31 * HOUR;
+        await work(vm, "delete", at);
+        expect(deletesSent).toBe(1);
+        expect((await ledger(vm))[0]).toMatchObject({ from: opened, to: at });
+      },
+    );
+
+    it.each(Object.keys(how))(
+      "%s, and has a volume: deleted as soon as its stop works",
+      async (reason) => {
+        const vm = await runningVm("gcp", { ...running, ...withVolume });
+        answer("still running");
+        await how[reason](vm);
+        await refused(vm, stoppedAt);
+        await refused(vm, stoppedAt + 2 * HOUR);
+        stopFails = undefined;
+        await work(vm, "reconcile", stoppedAt + 3 * HOUR);
+        expect(deletesSent).toBe(1);
+        expect((await getComputeVmById(vm.id))!.state).toBe("deleted");
+      },
+    );
+
+    it.each(Object.keys(how))(
+      "%s, and has no volume: it goes on after the hour",
+      async (reason) => {
+        const vm = await runningVm("gcp", running);
+        answer("still running");
+        await how[reason](vm);
+        await refused(vm, stoppedAt);
+        await refused(vm, stoppedAt + HOUR - 1);
+        await work(vm, "delete", stoppedAt + HOUR);
+        expect(deletesSent).toBe(1);
+        expect(await alertsQueued(vm)).toEqual([]);
+      },
+    );
+
+    it("after all the tries of a stop before: it waits too", async () => {
+      const vm = await runningVm("gcp", withVolume);
+      answer("an error");
+      for (let i = 0; i < 4; i += 1) await look(vm, stoppedAt + i * MINUTE);
+      await how["no reason is known"](vm);
+      await refused(vm, stoppedAt + 5 * MINUTE);
+      await refused(vm, stoppedAt + 2 * HOUR);
+      expect(await alertsQueued(vm)).toHaveLength(1);
+    });
+
+    it("its owner asked for the delete before it expired: that one goes on after the hour", async () => {
+      const vm = await runningVm("gcp", { ...running, ...withVolume });
+      answer("still running");
+      await askToDelete(vm);
+      await refused(vm, stoppedAt);
+      await how["it expired"](vm);
+      await refused(vm, stoppedAt + HOUR - 1);
+      await work(vm, "reconcile", stoppedAt + HOUR);
+      expect(deletesSent).toBe(1);
+    });
+
+    it("the owner's delete, through the API, is what the VM keeps", async () => {
+      const vm = await runningVm("gcp", { ...running, ...withVolume });
+      await how["no reason is known"](vm);
+      const next = await deleteVm({
+        account_id: vm.owner_account_id,
+        id_or_name: vm.id,
+        idempotency_key: randomUUID(),
+      });
+      expect(next).toMatchObject({ state: "deleting" });
+      expect(next.metadata).not.toHaveProperty("delete_requested");
+      expect((await getComputeVmById(vm.id))!.metadata).toEqual({
+        ...vm.metadata,
+        delete_requested: true,
+      });
+    });
   });
 
   // (not an answer: its work fails)
