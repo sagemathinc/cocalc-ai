@@ -793,8 +793,23 @@ it.each([
     expect(await told(f)).toEqual([0, 0]);
     expect(await rows(f)).toHaveLength(1);
 
-    // from then on it is like any other, with all its notices
+    // a decision decides nothing if its period ends before the sweep sees it
     expect(await goOn(id)).toBe(1);
+    await credit(f, 1000);
+    await sweep();
+    await credit(f, 0);
+    await sweep();
+    const next = await last(f);
+    expect(next).toMatchObject({
+      state: "held",
+      hold: "terms",
+      decided_at: null,
+    });
+    expect(next.id).not.toBe(id);
+    expect(await told(f)).toEqual([0, 0]);
+
+    // from then on it is like any other, with all its notices
+    expect(await goOn(next.id)).toBe(1);
     await sweep();
     expect(await told(f)).toEqual([1, 1]);
     // also after it was paid for in between
