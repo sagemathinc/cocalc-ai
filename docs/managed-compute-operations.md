@@ -105,9 +105,9 @@ made and tested first.
    [course-sponsored compute](course-sponsored-compute-operations.md#course-resources-kept-after-funding-ends).
    This also stops volume changes, volume work and the account services. No setting
    does that: the modes of managed compute and its emergency stop don't pause the work
-   on existing volumes. If that upgrade is due too, one stop serves both: do its checks
-   after the stop, with only the database running, and install as in step 6 here, not in
-   the full mode that it names.
+   on existing volumes. If that upgrade is due too, one stop serves both: do its
+   steps 2 to 4 after the stop in step 4 here, with only the database running, and install
+   as in step 6 here, not in the full mode that it names.
 4. On every bay, check that no hub runs, as described there. Then stop the target too:
    `systemctl stop cocalc-bay.target`. While it is active, installing a version starts
    the watchdog, and that starts the hubs. Stopping the watchdog after the installation
