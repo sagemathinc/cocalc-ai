@@ -49,6 +49,7 @@ import {
   INCOMPLETE_STOP_RETRY_LIMIT,
 } from "./provider-change-modes";
 import type { ComputeVmRow } from "./types";
+import { ComputeWorkLeaseLostError } from "./work-lease";
 import {
   alertUnconfirmedComputeStops,
   closeDeletedComputeVmBilling,
@@ -2066,6 +2067,11 @@ describe("a stop that the provider does not confirm", () => {
   it("an ordinary stop, or a VM that isn't asked to stop, or whose stop has its own alert, is not noted", async () => {
     const stopped = await runningVm("gcp");
     await work(stopped, "stop", stoppedAt);
+    // (its stop work was lost: a look finds it running, and stops it)
+    const found = await runningVm("gcp");
+    inspected = "running";
+    await work(found, "reconcile", stoppedAt);
+    inspected = undefined;
     const running = await runningVm("gcp", {
       state: "ready",
       desired_state: "running",
@@ -2084,7 +2090,7 @@ describe("a stop that the provider does not confirm", () => {
       },
     });
     await alertUnconfirmedComputeStops();
-    for (const vm of [stopped, running, gaveUp, observed]) {
+    for (const vm of [stopped, found, running, gaveUp, observed]) {
       expect(await noted(vm)).toBeUndefined();
     }
   });
@@ -2494,6 +2500,22 @@ describe("a stop that the provider does not confirm", () => {
       });
     },
   );
+
+  it("a delete that lost its lease during the stop goes no further, also after the hour", async () => {
+    const vm = await runningVm("gcp");
+    answer("still running");
+    await look(vm, stoppedAt);
+    await askToDelete(vm);
+    stopFails = undefined;
+    afterProviderStop = async () => {
+      throw new ComputeWorkLeaseLostError();
+    };
+    await expect(work(vm, "delete", stoppedAt + HOUR)).rejects.toBeInstanceOf(
+      ComputeWorkLeaseLostError,
+    );
+    expect(instance).toBe("stopped");
+    expect(await getComputeVmById(vm.id)).toMatchObject({ state: "deleting" });
+  });
 
   it("a Nebius VM whose repeated stop worked is looked at once more, and then no longer", async () => {
     const vm = await runningVm("nebius");
