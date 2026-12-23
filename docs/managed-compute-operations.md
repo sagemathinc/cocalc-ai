@@ -5,6 +5,9 @@ instances whose identity it could not confirm. The worker never stops or
 deletes such an instance on a guess; these steps are for the cases it leaves
 to an operator.
 
+It also covers the billing of home volumes: the upgrade that needs all old hubs to
+be stopped, and the alert about a change that isn't billed yet.
+
 ## A create that stays unresolved
 
 Alert: "Managed compute VM create has no confirmed provider instance".
@@ -73,3 +76,109 @@ an instance named like a VM only while that VM is not deleted. Once the VM row
 is deleted (as for any deleted VM), a leftover instance with its name is an
 orphan: the inventory stops it at once and deletes it after the orphan grace
 period (24 hours), and the reminders end with the row.
+
+## Upgrading to versioned volume billing
+
+A home volume's purchase has a version: which rate and funding it is for. The
+account's bay keeps which of them are over in the table `resource_billing_ends`.
+Hubs from before this don't send a version, and bays from before it don't keep
+what is over. **If old and new hubs run side by side, a charge can stay wrong for
+good**, however short the time is:
+
+- An old hub's request to open a purchase arrives late, at a new bay, after a new
+  hub has deleted the volume and closed its billing. Without a version it isn't
+  refused, and a purchase stays open for a volume that no longer exists.
+- A new hub ends a volume's billing on an account at an old bay. The old bay
+  answers nothing, which counts as done, but it hasn't kept what is over. A late
+  request can then open a purchase again.
+
+So no old hub may run once the first new one starts, on any bay:
+
+1. The database schema goes first, on every bay, also for the roles that write
+   there. `upgrade-bay-release.sh` starts the new hubs before it runs the
+   migrations, so the table has to be created before that.
+2. Start no account moves between bays, and wait until none is running. A move
+   expects the new table on both bays.
+3. Run the read-only queries for the time before the upgrade that came with the
+   release. A person looks at each deleted volume whose billing isn't closed.
+4. Stop every hub on **every** bay, as in step 1 of "Upgrading" in
+   [course-sponsored compute](course-sponsored-compute-operations.md). This also
+   stops volume changes, volume work and the account services. No setting does
+   that: the modes of managed compute and its emergency stop don't pause the work
+   on existing volumes. If that upgrade is due too, one stop serves both.
+5. Check on every bay that no hub runs. Then nothing old can still be on its way.
+6. Upgrade every bay. If one can't be upgraded, its hubs stay stopped.
+7. Run the query below. Only then allow account moves again.
+
+Going back to an older version needs the same: stop every hub on every bay before
+the first old one starts. The older version ignores the table, and after going
+forward again what ended meanwhile isn't in it, so run the query then too.
+
+If this stop isn't possible, don't upgrade: a version that works beside the old one
+has to be made and tested first.
+
+This lists open volume purchases on the bay of the accounts:
+
+```sql
+-- volume billing: open purchases
+SELECT id, account_id, description->>'host_id' AS volume_id,
+       description->>'host_bay_id' AS volume_bay, period_start
+  FROM purchases
+ WHERE service='dedicated-host' AND period_end IS NULL
+   AND description->>'resource_kind'='compute-volume'
+ ORDER BY id;
+```
+
+Look each volume up on its own bay. There must be one that isn't deleted, and each
+volume may be in the list only once:
+
+```sql
+-- volume billing: its volume
+SELECT id, state, desired_state, billing_state, funding_mode, deleted_at
+  FROM compute_volumes WHERE id='VOLUME_ID';
+```
+
+A purchase for a deleted volume is a wrong charge. (Within some minutes of a
+deletion it can still be about to be closed; `billing_state` is then not `closed`.)
+Don't edit the purchase: give its id to engineering, who end it at the volume's
+`deleted_at` and correct the account.
+
+## A volume's billing change that isn't applied
+
+Alert: "A compute volume's billing change isn't applied yet".
+
+A new size, rate or funding of a live volume hasn't been billed for over an hour. The
+volume works, and can be deleted, but other changes to it are refused meanwhile.
+Until it succeeds, the old rate goes on, or nothing is charged. It is tried again
+every minute, and then billed from its own start, so nothing is lost by waiting.
+
+1. Find the reason in the log of the hub that runs the compute worker, with the
+   volume's id from the alert.
+2. If the account's bay can't be reached, or another passing error is the reason,
+   fix that. The next try bills the volume.
+3. "the purchase for compute volume '...' was refused: its billing terms are over"
+   means that the account's bay already has an end for these terms, or a purchase
+   for newer ones, although the volume is live. That shouldn't happen, and it
+   doesn't go away by itself. Collect this, read-only, and give it to engineering:
+
+   ```sql
+   -- volume billing: refused, on the volume's bay
+   SELECT id, owner_account_id, owning_bay_id, state, desired_state, funding_mode,
+          billing_state, billing_updated_at, created_at, ready_at, resized_at,
+          metadata->'billing' AS billing
+     FROM compute_volumes WHERE id='VOLUME_ID';
+   ```
+
+   ```sql
+   -- volume billing: refused, on the account's bay
+   SELECT terms_version, updated_at FROM resource_billing_ends
+    WHERE account_id='ACCOUNT_ID' AND resource_id='VOLUME_ID';
+   SELECT id, period_start, period_end, cost_per_hour,
+          description->>'terms_version' AS terms_version
+     FROM purchases
+    WHERE account_id='ACCOUNT_ID' AND tag='dedicated-host:VOLUME_ID' ORDER BY id;
+   ```
+
+   Don't delete the row in `resource_billing_ends`, and don't edit the volume's
+   metadata or a purchase: that row is what keeps an ended volume from being
+   charged again.
