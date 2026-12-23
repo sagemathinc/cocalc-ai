@@ -35,6 +35,18 @@ export function sbCloudBinaryPath(): string {
 export const SB_CLOUD_SHA256 =
   "5112683665b4418ceee3ee0935cb3ef06fadf04d08e94a9f8baa15ecfb0a636c";
 
+/** The one build that may be pinned though it doesn't know the option
+ * `push --fail-on-empty` (it refuses to run with it). */
+const WITHOUT_FAIL_ON_EMPTY =
+  "5112683665b4418ceee3ee0935cb3ef06fadf04d08e94a9f8baa15ecfb0a636c";
+
+/** Whether pushes with this binary pass --fail-on-empty. True for every other
+ * build, so a newly pinned one must know the option: with one that doesn't,
+ * pushes fail instead of running without this protection. */
+export function sbCloudFailsOnEmpty(sha256: string): boolean {
+  return sha256 !== WITHOUT_FAIL_ON_EMPTY;
+}
+
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 /** The pinned sha256: the site setting if set, else SB_CLOUD_SHA256. A
@@ -120,8 +132,12 @@ export function installSbCloudCommands(sha256: string): {
 }
 
 /** Install the pinned sb-cloud on the VM (if it isn't there already).
- * Refuses, before touching the VM, when the hub's binary isn't pinned. */
-export async function ensureSbCloudInstalled(shell: VmShell): Promise<void> {
+ * Refuses, before touching the VM, when the hub's binary isn't pinned. Run
+ * before every push too: the pin may have changed since the last one, and
+ * what this returns is true only of the binary it left on the VM. */
+export async function ensureSbCloudInstalled(
+  shell: VmShell,
+): Promise<{ failOnEmpty: boolean }> {
   const binary = await pinnedSbCloudBinary();
   const cmds = installSbCloudCommands(binary.sha256);
   if ((await shell.run(cmds.check, { timeoutMs: 30_000 })).exit_code !== 0) {
@@ -141,4 +157,5 @@ export async function ensureSbCloudInstalled(shell: VmShell): Promise<void> {
       `could not prepare sb-cloud's state on the VM: ${dirs.stderr.trim().slice(-300)}`,
     );
   }
+  return { failOnEmpty: sbCloudFailsOnEmpty(binary.sha256) };
 }

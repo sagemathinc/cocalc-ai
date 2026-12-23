@@ -10,8 +10,11 @@
 //
 // Safety rules:
 // - never --force (a push from a folder without a completed pull has no base
-//   and exits 3 instead of overwriting HEAD), never --allow-empty, and never
-//   `sync` (it may push as well as pull);
+//   and exits 3 instead of overwriting HEAD), never --delete-gone (it saves
+//   a folder that is gone as an empty one), and never `sync` (it may push as
+//   well as pull);
+// - every push has --fail-on-empty, once the pinned sb-cloud knows it: without
+//   it, an empty folder is saved like any other;
 // - a volume is never pushed before its own pull exited 0, and only after a
 //   check on the VM that the folder is still the restored one (a push can't
 //   be built without that check, see sbCloudPushCommand);
@@ -213,14 +216,28 @@ export function markRestoredCommand(v: RestoredVolume): string {
 /** The shell command that pushes a role's folder. It first checks that the
  * folder is still the one this server restored, and if not exits without
  * running sb-cloud (classifySbCloudResult: "folder-refused"). */
-export function sbCloudPushCommand(opts: SbCloudVolume & RestoredVolume) {
+export function sbCloudPushCommand(
+  opts: SbCloudVolume &
+    RestoredVolume & {
+      /** whether the installed sb-cloud knows --fail-on-empty (what
+       * ensureSbCloudInstalled returns). An sb-cloud that doesn't refuses to
+       * run with it. */
+      failOnEmpty: boolean;
+    },
+): string {
   if (opts.role === "base") {
     throw new Error("a course base volume is read-only: never pushed");
   }
   const folder = guardedFolder(opts);
   return ifMarkedFolderCommand(
     folder,
-    sbCloud(opts, ["push", "--json", "--progress", shellQuote(folder.folder)]),
+    sbCloud(opts, [
+      "push",
+      "--json",
+      "--progress",
+      ...(opts.failOnEmpty ? ["--fail-on-empty"] : []),
+      shellQuote(folder.folder),
+    ]),
   );
 }
 
@@ -250,8 +267,13 @@ export type SbCloudOutcome =
   | { kind: "head-problem" }
   /** the volume exists but didn't open: never a new volume */
   | { kind: "key-problem"; problem: SbCloudKeyProblem }
-  /** sb-cloud refused to save an empty folder over a saved one */
+  /** sb-cloud refused to save a folder that is empty, or gone (possibly
+   * only since the check before the push). HEAD didn't move. */
   | { kind: "empty-folder" }
+  | { kind: "folder-gone" }
+  /** sb-cloud did save an empty folder over a saved one: HEAD moved, to a
+   * version without files. Not a save: a person must look. */
+  | { kind: "emptied"; head?: { generation?: number; snapshot?: string } }
   /** the folder isn't the restored one: sb-cloud didn't run */
   | { kind: "folder-refused"; reason: FolderRefusal }
   | { kind: "credentials-expired" }
@@ -310,9 +332,12 @@ export function classifySbCloudResult(result: {
   const added =
     Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
   // whatever the exit code: a refusal is never a save
-  if (json.refused === "empty-folder") return { kind: "empty-folder" };
+  if (json.refused === "empty-folder" || json.refused === "folder-gone") {
+    return { kind: json.refused };
+  }
   switch (result.exit_code) {
     case SB_CLOUD_EXIT.ok:
+      if (json.emptied === true) return { kind: "emptied", head };
       return added == null ? { kind: "ok", head } : { kind: "ok", head, added };
     case SB_CLOUD_EXIT.stale:
       return { kind: "stale", found: head };

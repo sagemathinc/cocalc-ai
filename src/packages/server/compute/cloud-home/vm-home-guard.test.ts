@@ -85,7 +85,9 @@ const pull = () => sh(sbCloudCommand({ op: "pull", ...volume }));
 const markRestored = (instance = `${VM}:g1`) =>
   sh(markRestoredCommand({ ...volume, instance }));
 const push = (v: Partial<typeof volume> = {}, instance = `${VM}:g1`) =>
-  classifySbCloudResult(sh(sbCloudPushCommand({ ...volume, ...v, instance })));
+  classifySbCloudResult(
+    sh(sbCloudPushCommand({ ...volume, ...v, instance, failOnEmpty: true })),
+  );
 
 function pushes(): number {
   const runs = join(dir, "runs");
@@ -190,7 +192,11 @@ test("a damaged mark, or a check that can't run, refuses", () => {
     expectRefused("not-marked");
   }
   // no python3 at all
-  const command = sbCloudPushCommand({ ...volume, instance: `${VM}:g1` });
+  const command = sbCloudPushCommand({
+    ...volume,
+    instance: `${VM}:g1`,
+    failOnEmpty: true,
+  });
   expectRefused(
     "error",
     classifySbCloudResult(sh(command.replace(/^python3 /, "no-such-python "))),

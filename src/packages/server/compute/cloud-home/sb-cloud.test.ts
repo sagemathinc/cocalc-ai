@@ -38,7 +38,9 @@ function allCommands(keyFile: string | null): string[] {
     ...(["init", "pull", "status", "head"] as const).map((op) =>
       sbCloudCommand({ op, ...v }),
     ),
-    sbCloudPushCommand({ ...v, instance }),
+    ...[true, false].map((failOnEmpty) =>
+      sbCloudPushCommand({ ...v, instance, failOnEmpty }),
+    ),
   ];
 }
 
@@ -52,9 +54,18 @@ describe("sb-cloud commands on a VM", () => {
       expect(cmd).toContain("SBCLOUD_NO_KEY_CACHE=1");
       expect(cmd).toContain("HOME=/var/lib/sb-cloud/home");
       expect(cmd).not.toContain("--force");
-      expect(cmd).not.toContain("--allow-empty");
+      expect(cmd).not.toContain("--delete-gone");
       expect(cmd).not.toMatch(/sb-cloud sync/);
     }
+  });
+
+  it("asks a push to refuse an empty folder, if the installed sb-cloud can", () => {
+    const push = (failOnEmpty: boolean) =>
+      sbCloudPushCommand({ role: "home", instance, failOnEmpty, ...vol });
+    expect(push(true)).toMatch(
+      /push --json --progress --fail-on-empty '\/home\/user'$/,
+    );
+    expect(push(false)).toMatch(/push --json --progress '\/home\/user'$/);
   });
 
   it("records the VM's id as the writer, never the provider hostname", () => {
@@ -91,14 +102,19 @@ describe("sb-cloud commands on a VM", () => {
       "test ! -e /home/user/ckpt && mv /home/user/.ckpt-restoring /home/user/ckpt",
     );
     // pushes push the live directory
-    expect(sbCloudPushCommand({ role: "ckpt", instance, ...vol })).toMatch(
-      /push --json --progress '\/home\/user\/ckpt'$/,
-    );
+    expect(
+      sbCloudPushCommand({
+        role: "ckpt",
+        instance,
+        failOnEmpty: false,
+        ...vol,
+      }),
+    ).toMatch(/push --json --progress '\/home\/user\/ckpt'$/);
   });
 
   it("never pushes a course's read-only base volume, and rejects odd names", () => {
     expect(() =>
-      sbCloudPushCommand({ role: "base", instance, ...vol }),
+      sbCloudPushCommand({ role: "base", instance, failOnEmpty: true, ...vol }),
     ).toThrow("read-only");
     expect(() =>
       sbCloudCommand({
@@ -246,13 +262,24 @@ describe("failures a retry must not hide", () => {
     ).toEqual({ kind: "unknown" });
   });
 
-  it("a refused empty folder is never a save, whatever the exit code", () => {
+  it("a refused folder is never a save, whatever the exit code", () => {
     const head = { generation: 9, snapshot: "ab".repeat(32) };
-    for (const exit_code of [0, 1]) {
-      const outcome = run(exit_code, { refused: "empty-folder", head });
-      expect(outcome).toEqual({ kind: "empty-folder" });
-      expect(pushConfirmed(outcome, 8)).toBe(false);
+    for (const refused of ["empty-folder", "folder-gone"]) {
+      for (const exit_code of [0, 1]) {
+        const outcome = run(exit_code, { refused, head });
+        expect(outcome).toEqual({ kind: refused });
+        expect(pushConfirmed(outcome, 8)).toBe(false);
+      }
     }
+  });
+
+  it("an empty folder saved over a saved one is not a save, though HEAD moved", () => {
+    const head = { generation: 9, snapshot: "ab".repeat(32) };
+    const outcome = run(0, { emptied: true, head });
+    expect(outcome).toEqual({ kind: "emptied", head });
+    expect(pushConfirmed(outcome, 8)).toBe(false);
+    // (control)
+    expect(pushConfirmed(run(0, { emptied: false, head }), 8)).toBe(true);
   });
 
   it("only what may help is tried again, and unfinished key files only a few times", () => {
@@ -263,6 +290,8 @@ describe("failures a retry must not hide", () => {
       { kind: "key-problem", problem: "wrong-password" },
       { kind: "key-problem", problem: "none-opens" },
       { kind: "empty-folder" },
+      { kind: "folder-gone" },
+      { kind: "emptied" },
       { kind: "folder-refused", reason: "missing" },
       { kind: "stale" },
       { kind: "head-problem" },
