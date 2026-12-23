@@ -16,6 +16,7 @@ import {
   closeDedicatedHostPurchaseSessionForAccount,
   reconcileDedicatedHostPurchaseSessionForAccount,
 } from "@cocalc/server/project-host/spend";
+import { getVm, stopVm } from "@cocalc/server/conat/api/compute";
 import { createMonthStatements } from "@cocalc/server/purchases/statements/create-statements";
 import {
   enqueueComputeReconciliation,
@@ -2221,6 +2222,43 @@ describe("a stop that the provider does not confirm", () => {
     ).toHaveLength(1);
     expect(await ledger(vm)).toEqual(open);
   }, 60_000);
+
+  // (the owner's own requests, through the API)
+  it("the owner sees it after the hour, and can stop the VM again", async () => {
+    const vm = await runningVm("gcp");
+    const owner = { account_id: vm.owner_account_id, id_or_name: vm.id };
+    const seen = async () => {
+      const { error, stop_unconfirmed } = await getVm(owner);
+      return { error, stop_unconfirmed };
+    };
+    answer("an error");
+    for (let i = 0; i < 5; i += 1) {
+      await look(vm, stoppedAt + i * MINUTE);
+    }
+    expect(await seen()).toEqual({ error: INCOMPLETE_STOP_ERROR });
+    await look(vm, stoppedAt + HOUR);
+    expect(await seen()).toEqual({
+      error: INCOMPLETE_STOP_ERROR,
+      stop_unconfirmed: true,
+    });
+    // another error, e.g. of the work that failed, is still shown
+    await getPool().query("UPDATE compute_vms SET error=$2 WHERE id=$1", [
+      vm.id,
+      "Error: the work failed",
+    ]);
+    expect((await seen()).error).toBe(
+      `${INCOMPLETE_STOP_ERROR}. Last error: Error: the work failed`,
+    );
+    const next = await stopVm({ ...owner, idempotency_key: randomUUID() });
+    expect(next).toMatchObject({ state: "stopping", stop_unconfirmed: true });
+    stopFails = undefined;
+    await look(vm, stoppedAt + 2 * HOUR);
+    // (until the next look finds it stopped)
+    inspected = undefined;
+    await look(vm, stoppedAt + 2 * HOUR + MINUTE);
+    expect(await seen()).toEqual({ error: null });
+    expect(await ledger(vm)).toEqual(charged(stoppedAt + 2 * HOUR));
+  });
 
   it("clients don't see the note", () => {
     expect(
