@@ -18,7 +18,7 @@ function scheduledDeletion(notice: ComputeResourceNotice, kind: string) {
     return notice.recipient === "instructor"
       ? {
           title: `${kind} of a student will be deleted: ${notice.resource_name}`,
-          body_markdown: `The course funding of a student's ${kind}, "${notice.resource_name}", was never set up completely. ${rest} The student got this notice too. If its data is needed, contact support before then.`,
+          body_markdown: `The course funding of a student's ${kind}, "${notice.resource_name}", was never set up completely. ${rest} CoCalc sends the student this notice too. If its data is needed, contact support before then.`,
         }
       : {
           title: `${kind} will be deleted: ${notice.resource_name}`,
@@ -29,7 +29,7 @@ function scheduledDeletion(notice: ComputeResourceNotice, kind: string) {
   return notice.recipient === "instructor"
     ? {
         title: `${kind} of a student will be deleted: ${notice.resource_name}`,
-        body_markdown: `Your course can no longer pay for the disk of a student's ${kind}, "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it. You are not charged for this time. To keep it, you can ${add}. The student got this notice too, and can move it to personal funding or copy the data out.`,
+        body_markdown: `Your course can no longer pay for the disk of a student's ${kind}, "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it. You are not charged for this time. To keep it, you can ${add}. If the credit covers only some of your course's disks, all of them get this notice: those with the earliest date are deleted first, and then the credit can be enough for the others. CoCalc sends the student this notice too. They can move it to personal funding or copy the data out.`,
       }
     : {
         title: `${kind} will be deleted: ${notice.resource_name}`,

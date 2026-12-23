@@ -119,9 +119,10 @@ CoCalc keeps it for 30 more days (a site can choose from 7 to 365) and then dele
 it, with everything on it. "Can pay" means that the allowance and the course's pool
 are still open and have enough unused credit for the disk for that whole time.
 
-The student and the instructor get a notice when this time starts, 7 days before the
-deletion, and 1 day before it. The funding status of the VM or volume shows the
-date. To keep the data before then:
+CoCalc sends the student and the instructor a notice when this time starts, 7 days
+before the deletion, and 1 day before it. The notices are in CoCalc: CoCalc doesn't
+check that anybody reads them, and an email is not certain to arrive. The funding
+status of the VM or volume always shows the date. To keep the data before then:
 
 - The student can move the VM or volume to personal funding, which has its own
   limit and deadlines. Nothing is ever charged to the student without this.

@@ -13,14 +13,22 @@ import getPool from "@cocalc/database/pool";
 import { before, after } from "@cocalc/server/test";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { getCourseRetentionSettings } from "../config";
+import { effectiveComputeVolumeSizeGb } from "../volume-size";
 import { requestScheduledVmState } from "../scheduled-stop";
 import { handleComputeWork } from "../worker";
+import { requireCourseDiskAdmission } from "./course-disk";
 import { addRetentionDates, sweepCourseRetentions } from "./course-retention";
 import { alertRetainedCourseStorage } from "./retained-course-storage";
 import { publicVmFundingStatus, requireCourseVmService } from "./vm-funding";
 import { prepareCourseVmRestart } from "./vm-restart";
-import { publicVolumeFundingStatus } from "./volume-funding";
-import { reserveCourseVolumeGrowth } from "./volume-growth";
+import {
+  publicVolumeFundingStatus,
+  requireCourseVolumeService,
+} from "./volume-funding";
+import {
+  recordCourseVolumeGrowth,
+  reserveCourseVolumeGrowth,
+} from "./volume-growth";
 import {
   cleanupCourseResources,
   course,
@@ -62,7 +70,6 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
   ...jest.requireActual("@cocalc/database/settings/server-settings"),
   getServerSettings: async () => ({
     compute_vm_course_funding_enabled: true,
-    compute_vm_course_retention_enabled: true,
     ...mockSettings,
   }),
 }));
@@ -146,16 +153,18 @@ const query = async (sql: string, params: any[] = []) =>
   (await getPool().query(sql, params)).rows;
 
 /** What the bay's database says. The cached settings can be behind. */
-const store = (value: "yes" | "no") =>
+const store = (value: string) =>
   query(
     `INSERT INTO server_settings (name,value) VALUES ('compute_vm_course_retention_enabled',$1)
      ON CONFLICT (name) DO UPDATE SET value=$1`,
     [value],
   );
-/** The admin setting for all of this. */
+/** The admin setting for all of this. Each turning on has its own id. */
 const turn = async (to: "on" | "off") => {
-  mockSettings.compute_vm_course_retention_enabled = to === "on";
-  await store(to === "on" ? "yes" : "no");
+  const value = to === "on" ? `yes ${randomUUID()}` : "no";
+  mockSettings.compute_vm_course_retention_enabled = value;
+  await store(value);
+  return value;
 };
 
 type Fixture =
@@ -307,24 +316,30 @@ it("answers without dates until the schema update made the table, for one and fo
     spy.mockImplementation((sql: string, ...args) =>
       query(
         sql.replace(
-          /(SELECT resource_id,.*)compute_course_retentions/s,
+          /(SELECT (id,)?resource_id,.*)compute_course_retentions/s,
           "$1not_made_yet",
         ),
         ...args,
       ),
     );
     expect(await list()).toEqual([undefined, undefined, undefined, undefined]);
+    // the daily alert goes on too, and nothing starts or is deleted
+    expect(await alertBody()).toMatch(
+      new RegExp(`${f.id}.*so far, no deletion date`),
+    );
+    await expect(sweep()).rejects.toMatchObject({ code: "42P01" });
     // any other error is one
     spy.mockImplementation((sql: string, ...args) =>
       query(
         sql.replace(
-          "SELECT resource_id,funding_epoch",
+          /SELECT (id,)?resource_id,(funding_epoch|state)/,
           "SELECT resource_id,no_such_column",
         ),
         ...args,
       ),
     );
     await expect(list()).rejects.toMatchObject({ code: "42703" });
+    await expect(alertBody()).rejects.toMatchObject({ code: "42703" });
   } finally {
     spy.mockRestore();
   }
@@ -425,6 +440,86 @@ it("starts no clock while the course still pays for a growth of the volume", asy
   await pass(f, 1.1 * DAY);
   await sweep();
   expect(await rows(f)).toHaveLength(1);
+});
+
+/** A volume that was to double, and another disk of the same grant: neither has a
+ * hold anymore. */
+async function grown(confirmed: boolean) {
+  const c = await course("60");
+  const [f, other] = [await make("volume", c), await make("vm", c)];
+  // (whole increments of the provider)
+  const size = effectiveComputeVolumeSizeGb("nebius", 1);
+  await query(
+    "UPDATE compute_volumes SET size_gb=$2,desired_size_gb=$2,effective_size_gb=$2 WHERE id=$1",
+    [f.id, size],
+  );
+  const volume: any = await f.read();
+  const wanted = await reserveCourseVolumeGrowth(volume, {
+    operation_id: randomUUID(),
+    expected_funding_version:
+      volume.metadata.billing.course_funding.funding_epoch,
+    size_gb: 2 * size,
+    rate: { hourly_cost_usd: `${2 * STORAGE}`, pricing_snapshot: {} },
+  });
+  expect(wanted).toMatchObject({
+    desired_size_gb: 2 * size,
+    metadata: { billing: { rate: { hourly_cost_usd: `${2 * STORAGE}` } } },
+  });
+  // The resize is sent to the provider.
+  await requireCourseVolumeService(wanted, true);
+  if (confirmed) {
+    await recordCourseVolumeGrowth(wanted, 2 * size);
+    // (as the worker does then)
+    await query(
+      "UPDATE compute_volumes SET size_gb=$2,effective_size_gb=$2,state='ready' WHERE id=$1",
+      [f.id, 2 * size],
+    );
+  }
+  await endHold(other);
+  await f.sweep();
+  return [f, other];
+}
+
+it("asks for credit for the size that a volume has, not for one that it never grew to", async () => {
+  const both = await grown(false);
+  const [f] = both;
+  // enough for the two disks that exist, not for the larger one
+  await credit(f, 2.01 * PERIOD);
+  await days(f, 40, 10);
+  for (const x of both) expect(await rows(x)).toEqual([]);
+
+  // also at the deadline
+  await credit(f, 0);
+  await sweep();
+  await days(f, 29.5, 0.5);
+  for (const x of both) expect(await told(x)).toEqual([3, 3]);
+  await credit(f, 2.01 * PERIOD);
+  await pass(f, 2 * DAY);
+  await sweep();
+  for (const x of both) {
+    await kept(x);
+    expect(await rows(x)).toMatchObject([
+      { state: "ended", reason: "course-funded" },
+    ]);
+  }
+});
+
+it("asks for credit for a larger volume once the provider confirmed it, and needs to delete only one of two disks", async () => {
+  const both = await grown(true);
+  const [f] = both;
+  await credit(f, 2.01 * PERIOD);
+  await sweep();
+  for (const x of both)
+    expect(await rows(x)).toMatchObject([{ state: "active" }]);
+  await days(f, 29.5, 0.5);
+  for (const x of both) await kept(x);
+  await days(f, 1.5, 0.5);
+  // The credit is enough for the one that is left.
+  const states = await Promise.all(both.map(async (x) => await last(x)));
+  expect(states.map(({ reason }) => reason).sort()).toEqual([
+    "course-funded",
+    "retention-expired",
+  ]);
 });
 
 it("starts no clock while the course's credit covers the whole period", async () => {
@@ -877,6 +972,8 @@ it.each([
     "volume",
     "metadata=jsonb_set(metadata,'{billing,course_funding,binding,payer_account_id}',to_jsonb(gen_random_uuid()::text))",
   ],
+  // (it grew after all)
+  ["volume", "metadata=jsonb_set(metadata,'{provider}','{\"size_gb\":1000}')"],
   // it can be attached to a VM that runs
   ["volume", "attachment_state='unknown'"],
 ])("deletes no %s if this changes right before: %s", async (kind, change) => {
@@ -955,6 +1052,37 @@ postgresIt("waits for an admin who is deciding", async () => {
   await kept(f);
   expect((await last(f)).state).toBe("active");
 });
+
+postgresIt(
+  "asks for the course's credit again if it waited for a lock since",
+  async () => {
+    const f = await ended();
+    await sweep();
+    await days(f, 29.5, 0.5);
+    await pass(f, 2 * DAY);
+    const other = await getPool().connect();
+    let swept: Promise<void> | undefined;
+    try {
+      await other.query("BEGIN");
+      await other.query("SELECT 1 FROM compute_vms WHERE id=$1 FOR UPDATE", [
+        f.id,
+      ]);
+      swept = sweep();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await credit(f, 1000);
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await other.query("COMMIT");
+    } finally {
+      other.release();
+    }
+    await swept;
+    await kept(f);
+    expect((await last(f)).state).toBe("active");
+    await sweep();
+    await kept(f);
+    expect(await last(f)).toMatchObject({ reason: "course-funded" });
+  },
+);
 
 postgresIt(
   "doesn't let the VM of a volume start while it deletes the volume",
@@ -1532,10 +1660,6 @@ it("starts a full period with all notices for every disk after it was turned off
   const before_ = [await told(f), await told(g)];
   expect(before_[0]).toEqual([3, 3]);
   for (const x of [f, g]) {
-    expect(await last(x)).toMatchObject({
-      state: "ended",
-      reason: "turned-off",
-    });
     // much later
     await days(x, 100, 20);
     await kept(x);
@@ -1549,6 +1673,11 @@ it("starts a full period with all notices for every disk after it was turned off
 
   await turn("on");
   await sweep();
+  for (const x of [f, g])
+    expect((await rows(x)).at(-2)).toMatchObject({
+      state: "ended",
+      reason: "turned-off",
+    });
   expect(await daysLeft(g)).toBeCloseTo(30, 1);
   await fullPeriod(f, before_[0]);
   // (the same days passed only for f)
@@ -1570,18 +1699,68 @@ it("starts a full period also for a disk that the course could pay for when it w
   await fullPeriod(f, [1, 1]);
 });
 
-it("changes nothing if it is off for less than an hour", async () => {
+it.each([
+  ["was off while no worker ran", 100],
+  ["was off for less than an hour", 0],
+  ["gets another turning on without ever seeing that it was off", undefined],
+])(
+  "starts a full period, also after all notices, if a bay %s",
+  async (_, off) => {
+    const f = await ended("volume");
+    const paused = await ended();
+    await sweep();
+    // (one that has days left, but no open period)
+    await days(paused, 20);
+    await credit(paused, 1000);
+    await sweep();
+    await days(f, 29.5, 0.5);
+    await pass(f, 5 * DAY);
+    const before_ = await told(f);
+    expect(before_).toEqual([3, 3]);
+    if (off != null) {
+      await turn("off");
+      expect(await status(f)).toBeUndefined();
+      expect(await alertBody()).not.toContain("to be deleted 2");
+      await pass(f, off * DAY);
+    }
+    await turn("on");
+    // the old date doesn't count anymore
+    expect(await status(f)).toBeUndefined();
+    expect(await alertBody()).not.toContain("to be deleted 2");
+    await credit(paused, 0);
+    await sweep();
+    await kept(f);
+    expect(await rows(f)).toMatchObject([
+      { state: "ended", reason: "turned-off" },
+      { state: "active" },
+    ]);
+    expect(await status(f)).toBeTruthy();
+    expect(await alertBody()).toContain("to be deleted 2");
+    expect(await daysLeft(paused)).toBeCloseTo(30, 1);
+    await fullPeriod(f, before_);
+  },
+);
+
+it("is off if it was turned on without an id, as by hand in the database", async () => {
   const f = await ended("volume");
+  const g = await ended();
+  await query("UPDATE compute_funding_grants SET state='revoked'");
   await sweep();
-  await days(f, 10);
-  const row = await last(f);
-  await turn("off");
-  expect(await status(f)).toBeUndefined();
-  expect(await alertBody()).not.toContain("to be deleted");
-  await turn("on");
-  expect(await alertBody()).toContain("to be deleted");
-  await sweep();
-  expect(await rows(f)).toEqual([row]);
+  await days(f, 29.5, 0.5);
+  await pass(f, 5 * DAY);
+  await query("DELETE FROM compute_course_retentions WHERE resource_id=$1", [
+    g.id,
+  ]);
+  for (const value of ["yes", "true", "yes 1", "no"]) {
+    mockSettings.compute_vm_course_retention_enabled = value;
+    await store(value);
+    await sweep();
+    await kept(f);
+    expect(await rows(g)).toEqual([]);
+    expect(await status(f)).toBeUndefined();
+    expect(await alertBody()).toContain("NOTHING LIMITS HOW LONG");
+    await expect(requireCourseDiskAdmission()).rejects.toThrow("turned off");
+  }
 });
 
 it("leaves held disks held while it is off, and their decisions waiting", async () => {
@@ -1608,12 +1787,16 @@ it("doesn't delete a disk if it was turned off right before, also if the cached 
   await sweep();
   await days(f, 29.5, 0.5);
   await pass(f, 2 * DAY);
-  mockMeanwhile = () => store("no");
-  await sweep();
-  mockMeanwhile = undefined;
-  await kept(f);
-  expect((await last(f)).state).toBe("active");
-  await store("yes");
+  const now = mockSettings.compute_vm_course_retention_enabled as string;
+  // (or off and on again)
+  for (const value of ["no", `yes ${randomUUID()}`]) {
+    mockMeanwhile = () => store(value);
+    await sweep();
+    mockMeanwhile = undefined;
+    await kept(f);
+    expect((await last(f)).state).toBe("active");
+    await store(now);
+  }
   await sweep();
   await deleted(f);
 });
@@ -1625,9 +1808,30 @@ it("starts nothing by default", async () => {
   );
   const spec = EXTRAS.compute_vm_course_retention_enabled;
   mockSettings.compute_vm_course_retention_enabled = spec.to_val(spec.default);
+  await query(
+    "DELETE FROM server_settings WHERE name='compute_vm_course_retention_enabled'",
+  );
   const f = await ended();
   await sweep();
   expect(await rows(f)).toEqual([]);
+});
+
+it("tells admins if a disk without a rate keeps the others of its pool", async () => {
+  const c = await course();
+  const [f, g] = [await make("volume", c), await make("vm", c)];
+  await endHold(g);
+  await f.sweep();
+  await query(
+    "UPDATE compute_vms SET metadata=metadata #- '{billing,stopped_rate}' WHERE id=$1",
+    [g.id],
+  );
+  await sweep();
+  for (const x of [f, g]) expect(await rows(x)).toEqual([]);
+  expect(await alertBody()).toMatch(
+    new RegExp(
+      `${g.id}.*COST UNKNOWN, so all disks of the same course pool may be kept without a limit`,
+    ),
+  );
 });
 
 it("counts the same credit only once for all disks that are kept", async () => {

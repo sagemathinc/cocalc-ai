@@ -53,7 +53,7 @@ export async function cleanupCourseResources() {
     );
 }
 
-export async function course() {
+export async function course(amount_usd = "20") {
   const payer = randomUUID();
   const student = randomUUID();
   fixtures.add(payer, student);
@@ -76,11 +76,11 @@ export async function course() {
         course_instance_id: randomUUID(),
         currency: "USD",
         lane: "prepaid",
-        amount_usd: "20",
+        amount_usd,
         allow_overcommit: false,
         starts_at: new Date(Date.now() - 1000).toISOString(),
         ends_at: new Date(Date.now() + 86400_000).toISOString(),
-        recipients: [{ beneficiary_account_id: student, amount_usd: "20" }],
+        recipients: [{ beneficiary_account_id: student, amount_usd }],
       },
     }),
   );

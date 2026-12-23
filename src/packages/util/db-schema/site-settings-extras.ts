@@ -33,6 +33,7 @@ import {
   only_cocalc_com,
   only_pos_int,
   parsableJson,
+  course_retention_switch,
   plain_number,
   toFloat,
   to_bool,
@@ -2198,9 +2199,12 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_course_retention_enabled: {
     name: "Managed Compute VMs: Limit How Long Course Disks Are Kept",
-    desc: "Delete a course's stopped VM or unused volume that the course can no longer pay for, some time later and after three notices (next setting). Off: no such deletion, notice or date, and no new course VMs or volumes and no larger course volumes, since the site might have to keep them. Course VMs that exist still restart. Turning it on again starts a new full period with all notices for every such disk. See the runbook before turning it on.",
+    desc: "Delete a course's stopped VM or unused volume that the course can no longer pay for, some time later and after three notices (next setting). Off: no such deletion, notice or date, and no new course VMs or volumes and no larger course volumes, since the site might have to keep them. Course VMs that exist still restart. Each time that you turn it on, a new full period with all notices starts for every such disk. It counts as on only if it was turned on here or with the CLI, not with an environment variable or in the database. See the runbook before turning it on.",
     default: "no",
-    to_val: to_bool,
+    // (the id says which time it was turned on)
+    to_val: (value) =>
+      course_retention_switch(value) ? (value as string) : "no",
+    to_display: (value) => `${value}`,
     valid: only_booleans,
     tags: ["Cloud", "Pay as you Go", "Security"],
     group: "Compute / Managed VMs",
@@ -2208,7 +2212,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_course_retention_days: {
     name: "Managed Compute VMs: Course Disk Retention Days",
-    desc: "The site pays for a course's stopped VM or unused volume for this many days after the course can no longer pay for it, and then deletes it. Student and instructor are told at the start, 7 days before and 1 day before. A whole number from 7 to 365; anything else means 30. A change applies to disks whose time starts after it.",
+    desc: "The site pays for a course's stopped VM or unused volume for this many days after the course can no longer pay for it, and then deletes it. Student and instructor are sent a CoCalc notice at the start, 7 days before and 1 day before; nothing checks that they read it. A whole number from 7 to 365; anything else means 30. A change applies to disks whose time starts after it.",
     default: "30",
     to_val: plain_number,
     valid: (val) => {

@@ -770,6 +770,30 @@ describe("site settings dangerous-session auth", () => {
     expect(bayStateWrites).toHaveLength(2);
   });
 
+  it("gives each turning on of the course disk limit its own id, the same on all bays", async () => {
+    listClusterBayRegistryMock.mockResolvedValue([
+      { bay_id: "seed" },
+      { bay_id: "attached-a" },
+    ]);
+    const remote = jest.fn(async (_opts) => undefined);
+    bayOpsMock.mockReturnValue({ setServerSetting: remote });
+    const { setSiteSettingsOnSeed } = await import("./system");
+    const name = "compute_vm_course_retention_enabled";
+    const save = async (value: string) => {
+      await setSiteSettingsOnSeed({ settings: [{ name, value }] });
+      const stored = dbMock.set_server_setting.mock.calls.at(-1)[0].value;
+      expect(remote.mock.calls.at(-1)![0]).toEqual({ name, value: stored });
+      return stored;
+    };
+    const on = [await save("yes")];
+    expect(await save("no")).toBe("no");
+    // (also if one is saved again, or copied from another time)
+    for (const value of ["yes", "true", on[0]]) on.push(await save(value));
+    for (const value of on)
+      expect(value).toMatch(/^yes [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(new Set(on).size).toBe(4);
+  });
+
   it("replicates the gate only through its own service", async () => {
     listClusterBayRegistryMock = jest.fn(async () => [
       { bay_id: "seed" },

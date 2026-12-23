@@ -1,9 +1,10 @@
 import { SCHEMA } from "./types";
 import "./site-settings";
-import { site_settings_conf } from "./site-defaults";
+import { course_retention_switch, site_settings_conf } from "./site-defaults";
 import { EXTRAS } from "./site-settings-extras";
 
 const queryMock = jest.fn();
+const ID = "6f1c1b0e-5a0e-4f0e-9d3a-0f6a5a1b2c3d";
 
 describe("site_settings admin masking", () => {
   beforeEach(() => {
@@ -17,6 +18,11 @@ describe("site_settings admin masking", () => {
           { name: "stripe_secret_key", value: "sk_test_123", readonly: false },
           { name: "help_email", value: "help@example.com", readonly: false },
           { name: "conat_password", value: "", readonly: false },
+          ...[`yes ${ID}`, "yes", "no"].map((value) => ({
+            name: "compute_vm_course_retention_enabled",
+            value,
+            readonly: false,
+          })),
         ],
       });
     });
@@ -37,6 +43,13 @@ describe("site_settings admin masking", () => {
         },
       );
     });
+
+    // on only with an id, which the page doesn't show
+    expect(
+      result
+        .filter(({ name }) => name === "compute_vm_course_retention_enabled")
+        .map(({ value }) => value),
+    ).toEqual(["yes", "no", "no"]);
 
     const byName = Object.fromEntries(result.map((row) => [row.name, row]));
     expect(byName.stripe_secret_key.value).toBe("");
@@ -59,7 +72,19 @@ describe("how long course disks are kept", () => {
 
   it("is off by default", () => {
     expect(enabled.default).toBe("no");
-    expect(enabled.to_val!(enabled.default)).toBe(false);
+    expect(enabled.to_val!(enabled.default)).toBe("no");
+  });
+
+  it("is on only with the id of that turning on", () => {
+    expect(course_retention_switch(`yes ${ID}`)).toBe(ID);
+    expect(enabled.to_val!(`yes ${ID}`)).toBe(`yes ${ID}`);
+    for (const bad of [
+      ...["yes", "true", "no", "", ID, "yes 1", `no ${ID}`, `yes ${ID} `],
+      ...[true, null, undefined],
+    ]) {
+      expect(course_retention_switch(bad)).toBeUndefined();
+      expect(enabled.to_val!(bad as string)).toBe("no");
+    }
   });
 
   it("takes only plain decimal numbers", () => {

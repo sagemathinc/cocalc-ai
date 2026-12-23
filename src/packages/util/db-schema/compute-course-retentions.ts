@@ -74,6 +74,10 @@ Table({
       pg_check: "CHECK (hold IN ('terms','instructor','undelivered'))",
       desc: "Why it is or was held. terms: its owner didn't accept this rule; instructor: not known who to tell; undelivered: a notice can't be delivered.",
     },
+    switched_on: {
+      type: "uuid",
+      desc: "The id in compute_vm_course_retention_enabled when it started. It counts only while that is the same: each turning on has a new one.",
+    },
     ended_at: { type: "timestamp", desc: "When it became ended or deleted." },
     reason: { type: "string", desc: "Why it has this state." },
     // An admin writes only these two (and the payer_account_id that is missing).

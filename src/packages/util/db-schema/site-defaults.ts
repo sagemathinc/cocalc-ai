@@ -286,6 +286,12 @@ export const only_commercial = (conf): boolean =>
   to_bool(fallback(conf, "commercial"));
 export const to_bool = (val): boolean =>
   val === "true" || val === "yes" || (typeof val === "boolean" && val);
+/** compute_vm_course_retention_enabled is stored as "yes <id>" while it is on. An
+ * admin's save makes a new id each time (setSiteSettingsOnSeed), and every bay gets
+ * it with the value. So a bay can tell that it was off in between, also if it never
+ * saw that. Without an id, e.g. written into the database by hand, it is off. */
+export const course_retention_switch = (value: unknown): string | undefined =>
+  /^yes ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(`${value}`)?.[1];
 export const to_trimmed_str = (val?: string): string => (val ?? "").trim();
 const is_optional_http_url = (val: string): boolean => {
   const trimmed = to_trimmed_str(val);

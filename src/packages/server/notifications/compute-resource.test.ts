@@ -71,6 +71,10 @@ describe("compute resource notices", () => {
     }
     expect(student.body_markdown).toContain("move it to your own funding");
     expect(student.action_link).toBe("/hosts?tab=vms");
+    // nobody chooses which disk goes if the credit is enough for some
+    expect(instructor.body_markdown).toContain(
+      "those with the earliest date are deleted first",
+    );
     // it isn't in the instructor's list of VMs
     expect(instructor.action_link).toBeUndefined();
     expect(instructor.body_markdown).not.toContain("your own funding");

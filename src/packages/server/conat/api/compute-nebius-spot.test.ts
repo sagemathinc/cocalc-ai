@@ -107,7 +107,9 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     project_hosts_nebius_surcharge_percent: 10,
     nebius_spot_headroom_percent: 20,
-    compute_vm_course_retention_enabled: mockRetention,
+    compute_vm_course_retention_enabled: mockRetention
+      ? "yes 00000000-0000-4000-8000-000000000001"
+      : "no",
   }),
 }));
 jest.mock("@cocalc/database/pool", () => ({

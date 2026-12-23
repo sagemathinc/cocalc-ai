@@ -34,7 +34,7 @@ export function VolumeRetentionNotice() {
       showIcon
       type="warning"
       title="Independent home-volume retention"
-      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. After that it cannot be used until it has funding again. If the course cannot pay for it anymore, CoCalc keeps it for a limited time (normally 30 days), tells you at the start, 7 days before and 1 day before, and then deletes it. There is no automatic personal charge or automatic backup."
+      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. After that it cannot be used until it has funding again. If the course cannot pay for it anymore, CoCalc keeps it for a limited time (normally 30 days), sends you a notice at the start, 7 days before and 1 day before, and then deletes it. There is no automatic personal charge or automatic backup."
     />
   );
 }

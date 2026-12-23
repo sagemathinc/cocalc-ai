@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isFederatedProtectedSetting } from "@cocalc/util/ai/federated-connectors";
 import { createInterBayFederatedGateClient } from "@cocalc/conat/inter-bay/federated-gate";
 import {
@@ -940,6 +941,15 @@ function normalizeSiteSettingUpdate({
   return { name: normalizedName, value: `${value ?? ""}` };
 }
 
+/** Each time that an admin turns this on is a new one, also for a bay that never
+ * sees that it was off (course_retention_switch). */
+function newCourseRetentionSwitch(update: SiteSettingUpdate) {
+  return update.name === "compute_vm_course_retention_enabled" &&
+    /^\s*(yes|true)\b/i.test(update.value)
+    ? { ...update, value: `yes ${randomUUID()}` }
+    : update;
+}
+
 function normalizeSiteSettingName(name: string): string {
   const normalizedName = `${name ?? ""}`.trim();
   if (!SITE_SETTING_NAMES.has(normalizedName)) {
@@ -1373,7 +1383,9 @@ export async function setSiteSettingsOnSeed({
       `setSiteSettingsOnSeed must run on seed bay '${seedBayId}', not '${localBayId}'`,
     );
   }
-  const updates = settings.map(normalizeSiteSettingUpdate);
+  const updates = settings
+    .map(normalizeSiteSettingUpdate)
+    .map(newCourseRetentionSwitch);
   // Before anything is applied.
   updates.forEach(({ name }) => assertNotFederatedGate(name));
   await assertSessionLimitSettings(updates);

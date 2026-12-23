@@ -258,7 +258,13 @@ and the grant are active and within their dates, and that they have unreserved
 credit, at the current rates, for a whole retention period: the grant for all disks
 that this bay keeps for it, and the pool for all disks that this bay keeps for the
 pool. So the disks of one grant get the same answer. After one is deleted, the
-credit can be enough for the others.
+credit can be enough for the others. The disks that another bay keeps for the same
+course are not in the sum, so there the same credit can count again. A volume counts
+with the size that the provider confirmed, not with a growth that never happened.
+
+If the rate of one of these disks is missing, nobody can tell if the pool can pay,
+and none of its disks gets a date or is deleted. The daily alert shows that disk with
+`COST UNKNOWN`: correct its `metadata.billing`, or have its owner delete it.
 
 Once the course can't pay, one row in `compute_course_retentions`, on the bay of
 the resource, is one period of time that is left:
@@ -272,10 +278,12 @@ the resource, is one period of time that is left:
 - The disk is deleted 30 days after the row starts. The admin setting _Course Disk
   Retention Days_ (a whole number from 7 to 365) changes this for rows that start
   later. Any other value means 30.
-- The student and the instructor are told at the start, 7 days before and 1 day
-  before. A notice counts when it is stored at the account's home bay, also that of
-  a deleted account. A late one moves the date, so that 7 days or 1 day remain. So
-  after a long outage of the workers nothing is deleted without its notices.
+- The student and the instructor are sent a notice at the start, 7 days before and 1
+  day before. A notice counts as delivered when it is stored in the CoCalc
+  notifications of the account, at its home bay, also for a deleted account. That
+  doesn't mean that anybody read it, or that an email arrived. A late one moves the
+  date, so that 7 days or 1 day remain. So after a long outage of the workers nothing
+  is deleted before its notices were stored.
 - The row ends (`state='ended'`, with the `reason`) if the course can pay again,
   the VM starts, the owner moves the disk to personal funding, or it is deleted.
   If the course could pay for a while and then can't again, the next row gets only
@@ -289,8 +297,8 @@ the resource, is one period of time that is left:
   worker tries every hour and logs `course retention unchanged`.
 
 **Held disks.** A row with `state='held'` waits for an admin, for any length of
-time. The daily alert lists these first, with the id of the row and the cause
-(`hold`):
+time, and the site pays meanwhile. So a person has to follow the daily alert. It
+lists these first, with the id of the row and the cause (`hold`):
 
 - `terms`: nobody accepted this rule when the VM or volume was made: its
   `metadata.billing.course_funding.retention_agreement` isn't version 2. That is
@@ -298,7 +306,7 @@ time. The daily alert lists these first, with the id of the row and the cause
   and every volume with version 1. Tell its owner about the rule first.
 - `instructor`: it isn't known which instructor to tell. It goes on by itself, with a
   full period, when the worker finds the instructor.
-- `undelivered`: a notice can't be delivered for 3 days. The `reason` has the error.
+- `undelivered`: a notice can't be stored for 3 days. The `reason` has the error.
   Fix its cause first, or the next period is held too.
 
 There is one decision, to go on: a new full period starts at the next sweep, within an
@@ -314,7 +322,7 @@ UPDATE compute_course_retentions
 ```
 
 If the instructor isn't known, name them too. The database refuses a decision
-without this. If the course's funding names an instructor, that one is told:
+without this. If the course's funding names an instructor, that one gets the notices:
 
 ```sql
 -- retention: go on, this is the instructor
@@ -332,155 +340,35 @@ disk's terms have to be decided only once.
 **The switch.** While _Limit How Long Course Disks Are Kept_ is off:
 
 - nothing is deleted because its course can't pay, no notice is sent, and no date is
-  shown. The hourly sweep ends every active row (`turned-off`). Held rows stay, and a
-  decision about one waits;
+  shown. Held rows stay, and a decision about one waits;
 - no course VM or volume can be created and no course volume can grow, because the
   site might have to keep each of them without a limit. A course VM that exists can
   still restart: that adds no disk, and the student needs it for their data;
 - the daily alert goes on, and says that nothing limits the cost.
 
-After it is turned on again, every disk that the course can't pay for gets a new full period
-with all three notices. If it was off for less than an hour, the sweep may not have
-seen it, and then nothing changed. Right before a deletion the setting is read from
-the bay's own database, not from a cache. An attached bay gets a change from the seed
-at once, or within some minutes if that failed.
+Turn it on in the admin settings or with the CLI. Each time, the seed stores a new id
+with the value (`yes <id>`) and sends both to all bays, and each row has the id that it
+began under (`switched_on`). A row with another id is over: the next sweep ends it
+(`turned-off`), and a disk that the course can't pay for gets a new full period with all
+three notices, whatever was left before. This doesn't depend on how long the setting was
+off, or on whether a worker or a bay saw that. Saving it as on again also does this.
 
-If the pool or grant has less reserved than its holds (its accounting is wrong),
-settlement still charges all recorded usage, but takes from the reserve only
-what other reservations don't need, and closes the hold at its end. The payer
-audit reports this as `settlement_release_short`; the amounts are in the
-reservation's `pricing_snapshot.meter.release_short`. Any other failure, such as
-missing backing, stays marked until its cause is corrected.
+A value without an id counts as off. So the environment variable for this setting, or
+`yes` written into the database, turns nothing on. Never write an id by hand: with an old
+one, old dates and notices count again.
 
-**Upgrading.** A worker from before this rule may have queued deletions because
-funding ended, and new workers do what is queued. So before the first upgrade to a
-version with this rule, and again if an older version ran since, do this on every
-bay. Run the query of step 3 some days before as well, so that nothing in it is a
-surprise; only the run after the stop counts.
-
-1. Stop everything that runs the old server code, and keep it stopped:
-   - First the watchdog, which restarts stopped hubs:
-     `systemctl stop cocalc-bay-hub-watchdog.timer cocalc-bay-hub-watchdog.service`.
-   - List the hubs: `systemctl list-units --all 'cocalc-bay-hub@*.service'`. An
-     empty list or an error stops the upgrade: something is wrong with the
-     command or the bay. Compare the list with the configured number of workers. A
-     unit left over from an earlier deployment runs old code too.
-   - Stop **every** hub in the list, and any other unit or process that runs
-     CoCalc server code.
-   - List them again: none may be `active`, `activating` or `reloading`. Look for
-     hub processes without a unit too (`pgrep -af bay-hub-worker`, and the hub's
-     own command from `COCALC_BAY_HUB_CMD`).
-
-   Until the new version is installed, don't reboot, and don't start or restart
-   `cocalc-bay.target` or `cocalc-bay-hub-workers.target`: they start the hubs,
-   and the first one the watchdog too.
-
-2. Wait for deletions that the provider is still doing.
-3. Check once more that no hub runs, then run this query on the bay's database. It
-   lists VMs and volumes that aren't deleted yet and
-   - belong to a course and are to be deleted, or have deletion work that isn't
-     done (queued, claimed or failed);
-   - have deletion work from a funding deadline that isn't done, whatever their
-     funding says;
-   - have course funding data without a readable binding, for example because the
-     answer to its reservation was lost, or data that names two kinds of funding.
-
-```sql
-WITH resource AS (
-  SELECT 'vm' AS kind, id, state, desired_state, deleted_at,
-         metadata#>'{billing,course_funding}' AS funding FROM compute_vms
-  UNION ALL
-  SELECT 'volume', id, state, desired_state, deleted_at,
-         metadata#>'{billing,course_funding}' FROM compute_volumes
-), deletion AS (
-  SELECT id AS work_id, resource_id, idempotency_key, state
-    FROM compute_resource_work
-   WHERE state IS DISTINCT FROM 'done' AND action IN ('delete','delete_volume')
-), checked AS (
-  SELECT kind, COALESCE(resource.id, deletion.resource_id) AS id,
-         resource.state, desired_state, funding,
-         funding#>>'{binding,source,kind}' AS source,
-         funding#>>'{source,kind}' AS other_source,
-         work_id, idempotency_key AS work, deletion.state AS work_state
-    FROM resource FULL JOIN deletion ON deletion.resource_id=resource.id
-   WHERE deleted_at IS NULL
-)
-SELECT kind, id, state, desired_state, source, other_source,
-       work_id, work, work_state
-  FROM checked
- WHERE (source='course' AND (desired_state='deleted' OR work_id IS NOT NULL))
-    OR work LIKE 'course-delete:%' OR work LIKE 'course-volume-delete:%'
-    OR (jsonb_typeof(funding) <> 'null'
-        AND COALESCE(source,'') NOT IN ('course','personal'))
-    OR source <> other_source;
-```
-
-4. Any row or error stops the upgrade, also if a user asked for the deletion. A row
-   can be right: a deletion at the deadline of **personal** funding (`source` is
-   `personal`) still happens with this rule. **Do not start the old version again to
-   finish a deletion:** its sweeps run first, and can queue the deletion of other
-   resources whose funding ended meanwhile. Keep everything stopped, let a developer
-   decide on each row and correct only that one, and run the query again. A row may
-   stay only if the developer has decided that it is right.
-5. Install the new version with `upgrade-bay-release.sh` in its full mode, with
-   `--skip-host-upgrade`: without that, the script first asks the stopped hubs for
-   the hosts and fails. Upgrade the hosts separately afterwards. None of these
-   modes completes this upgrade: `--static-only` doesn't install new hub code.
-   `--scaffold-only` and `--restart-bay-service` do: they switch to the new version
-   without restarting running hubs, and any later restart runs it.
-   `--restart-bay-service` also starts hubs that are stopped. Use these two only
-   after steps 1 to 4.
-   - Right before the command, list the hubs once more, and check that none ran
-     since the query: `journalctl -u 'cocalc-bay-hub@*' --since '<time of the query>'`
-     shows no start. If one ran, start over at step 1.
-   - The script switches `/opt/cocalc/bay/current` to the new version and only then
-     starts the hubs and the watchdog, so nothing is started by hand. The new hubs
-     start before the script runs the migrations.
-   - Afterwards check that every hub, also one above the configured number, started
-     after the switch or is stopped:
-     `systemctl show 'cocalc-bay-hub@*.service' -p Id -p ActiveState -p ExecMainStartTimestamp`
-     against `stat -c %y /opt/cocalc/bay/current`.
-
-   If the upgrade is given up before the switch, start the old version as usual. Its
-   deadlines apply again, and the next try starts at step 1.
-
-6. Record who ran the query, when, and that there were 0 rows, or the decision on
-   each row that stayed.
-
-**Never go back to a version without this rule** while a course's VM or volume
-exists: its first sweep would delete the ones that are kept. That includes
-`bay-rollback-full` and `bay-rollback-workers`, whose default is the previous
-version.
-
-**Before a release that has this rule but no limit on how long a disk is kept**, a
-person records for each site, with their name and the time:
-
-- whether course funding is available there: `compute_sponsorship_enabled`,
-  `compute_vm_course_funding_enabled`, and the proof that all bays allow it;
-- by the release coordinator: every migration in the release, and for each whether
-  the new hubs can start before it. If one can't, the release needs its own plan, as
-  the hubs start first here;
-- everything that is still funded this way: course VMs, home volumes with or
-  without a VM, reservations being made, and VMs and volumes that were switched to
-  personal funding.
-
-If nothing is, turn both settings off until the release with the limit runs
-everywhere. If something is, change no setting until a developer has decided on
-each: either setting can stop its renewal, and the deadlines of personal funding,
-and in older versions those of a course, delete.
-
-A kept VM without a home volume can start again when its original pool and grant
-have credit and have not ended; the hold of its new run is a normal reservation.
-A closed pool cannot be reopened. The owner can also switch a kept resource to
-personal funding, or delete it. A user's deletion, an explicit VM deletion
-deadline and personal funding deadlines still delete.
+Right before a deletion the setting is read from the bay's own database, not from a
+cache. An attached bay gets a change from the seed at once, or within some minutes if
+that failed. If it can't be reached for longer, it goes on with what it has.
 
 **Turning course funding on.** Three settings are off by default: _Limit How Long
 Course Disks Are Kept_ (`compute_vm_course_retention_enabled`), _Course Compute: New
 Sponsorship_ (`compute_sponsorship_enabled`) and _Managed Compute VMs: Course Funding_
 (`compute_vm_course_funding_enabled`). In this order:
 
-1. The site's terms say that a disk is deleted after these notices.
+1. The site's terms say that a disk is deleted some time after CoCalc sent these
+   notices. They must not promise that anybody is reached: CoCalc stores each notice in
+   the account's notifications, and doesn't know if it is read or if an email arrives.
 2. A person has decided about every course VM and volume that exists and whose owner
    didn't accept this rule. This lists them on each bay:
 
@@ -507,7 +395,8 @@ Sponsorship_ (`compute_sponsorship_enabled`) and _Managed Compute VMs: Course Fu
 4. No bay can go back to an older version: remove older releases from the candidates
    for a rollback. An older version either deletes at once when funding ends, or never
    deletes, and doesn't know the notices.
-5. Turn on the limit. Without it the server refuses course VMs and volumes.
+5. Turn on the limit, and decide who reads the daily alert. Without the limit the
+   server refuses course VMs and volumes.
 6. Then turn on the other two.
 
 If a bay has to go back to an older version, turn the last two off again first. This

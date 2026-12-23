@@ -5113,13 +5113,20 @@ describe("a course's kept disks when the instructor is on the other bay", () => 
     await turn("yes");
   });
 
+  const SETTING = "compute_vm_course_retention_enabled";
+  /** An admin saves it at the seed, which sends it to the other bay. */
   const turn = async (value) =>
-    await sql(
-      ATTACHED,
-      `INSERT INTO server_settings (name,value) VALUES ('compute_vm_course_retention_enabled',$1)
-       ON CONFLICT (name) DO UPDATE SET value=$1`,
-      [value],
+    await runInBay(
+      cluster,
+      SEED,
+      `return await server("conat/api/system.js").setSiteSettingsOnSeed({ settings: [{ name: ${JSON.stringify(SETTING)}, value: ${JSON.stringify(value)} }] });`,
     );
+  const stored = async (bay) =>
+    (
+      await sql(bay, "SELECT value FROM server_settings WHERE name=$1", [
+        SETTING,
+      ])
+    )[0].value;
 
   after(async () => {
     await turn("no");
@@ -5198,26 +5205,57 @@ describe("a course's kept disks when the instructor is on the other bay", () => 
     await toldBoth(3);
   });
 
-  it("deletes after both got the notices 7 days and 1 day before", async () => {
+  const desired = async () =>
+    (
+      await sql(ATTACHED, "SELECT desired_state FROM compute_vms WHERE id=$1", [
+        id.vm,
+      ])
+    )[0].desired_state;
+
+  it("starts again with all notices if it was turned off and on, also if this bay never saw it off", async () => {
     await pass(6);
     await sweep();
     await toldBoth(4);
-    const deletion = async () =>
-      (
-        await sql(
-          ATTACHED,
-          "SELECT desired_state FROM compute_vms WHERE id=$1",
-          [id.vm],
-        )
-      )[0].desired_state;
-    assert.equal(await deletion(), "stopped");
+    await pass(2);
+    const on = await stored(ATTACHED);
+    assert.match(on, /^yes [0-9a-f-]{36}$/);
+    assert.equal(await stored(SEED), on);
+    await turn("no");
+    assert.deepEqual(
+      [await stored(SEED), await stored(ATTACHED)],
+      ["no", "no"],
+    );
+    // (as if that never came)
+    await sql(ATTACHED, "UPDATE server_settings SET value=$2 WHERE name=$1", [
+      SETTING,
+      on,
+    ]);
+    await turn("yes");
+    const again = await stored(ATTACHED);
+    assert.notEqual(again, on);
+    assert.equal(await stored(SEED), again);
+    // Its date is over and all its notices were sent, but under the old one.
+    await sweep();
+    assert.equal(await desired(), "stopped");
+    assert.deepEqual(
+      (await periods("vm")).map(({ state, reason }) => reason ?? state),
+      ["course-funded", "turned-off", "active"],
+    );
+    await toldBoth(5);
+  });
+
+  it("deletes after both got the notices 7 days and 1 day before", async () => {
+    await pass(23);
+    await sweep();
+    await toldBoth(6);
+    await pass(6);
+    await sweep();
+    await toldBoth(7);
+    assert.equal(await desired(), "stopped");
     await pass(2);
     await sweep();
-    assert.equal(await deletion(), "deleted");
-    assert.deepEqual(
-      (await periods("vm")).map(({ state }) => state),
-      ["ended", "deleted"],
-    );
+    assert.equal(await desired(), "deleted");
+    assert.equal((await periods("vm")).at(-1).state, "deleted");
   });
 });
 
