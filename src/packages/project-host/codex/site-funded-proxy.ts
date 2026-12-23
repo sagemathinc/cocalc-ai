@@ -12,6 +12,8 @@ import {
 import type { ClientRequest } from "node:http";
 import getLogger from "@cocalc/backend/logger";
 import {
+  CredentialRevokedError,
+  RelayClosedError,
   forwardProviderRequest,
   validateProviderRelayPolicy,
   type ProviderRelayPolicy,
@@ -127,6 +129,38 @@ function jsonResponse(
       },
     }),
   );
+}
+
+/**
+ * How a relayed request is refused. Only a credential the hub reports as gone
+ * is a 403: Claude Code takes that as a failed sign-in and stops. A failed
+ * lookup is a 503, which it retries by itself.
+ */
+function relayRefusal(err: unknown): {
+  status: number;
+  message: string;
+  reason: "revoked" | "lookup-failed" | "relay-closed";
+} {
+  if (err instanceof CredentialRevokedError)
+    return {
+      status: 403,
+      message:
+        "The credential selected for this chat was revoked or removed. Nothing was sent. Reconnect it, or select another one, in the agent settings.",
+      reason: "revoked",
+    };
+  if (err instanceof RelayClosedError)
+    return {
+      status: 410,
+      message:
+        "The agent's turn ended before this request was sent. Nothing was sent.",
+      reason: "relay-closed",
+    };
+  return {
+    status: 503,
+    message:
+      "CoCalc could not check the credential selected for this chat just now. Nothing was sent. This is usually temporary: try again in a minute.",
+    reason: "lookup-failed",
+  };
 }
 
 async function readBody(
@@ -459,6 +493,8 @@ export const RELAY_IDLE_MS = 15 * 60_000;
 
 type RelaySession = {
   policy: ProviderRelayPolicy;
+  /** For the log only. */
+  credentialId?: string;
   requests: Set<ClientRequest>;
   closed: boolean;
   suspended: boolean;
@@ -651,6 +687,7 @@ class SiteFundedCodexProxy {
     allowedMethods,
     credentialHeader,
     credentialValue,
+    credentialId,
     tokenPrefix = "",
     allowHttpForTests,
     idleMs = RELAY_IDLE_MS,
@@ -662,6 +699,8 @@ class SiteFundedCodexProxy {
     allowedMethods?: readonly string[];
     credentialHeader: string;
     credentialValue: () => Promise<string> | string;
+    /** Names the credential in the log when it cannot be used. */
+    credentialId?: string;
     /** Prepended to the random token, e.g. so it looks like the provider's. */
     tokenPrefix?: string;
     allowHttpForTests?: boolean;
@@ -696,6 +735,7 @@ class SiteFundedCodexProxy {
         credentialHeader,
         credentialValue,
       },
+      credentialId,
       requests: new Set(),
       closed: false,
       suspended: false,
@@ -872,9 +912,17 @@ class SiteFundedCodexProxy {
           // suspended while the credential was looked up counts as closed
           isClosed: () => relay.closed || relay.suspended,
         });
-      } catch {
+      } catch (err) {
+        // Nothing was sent. The caller sees fixed text only; an error may hold
+        // internal details, so only its kind is logged.
         request.resume();
-        jsonResponse(response, 403, "Credential is unavailable or revoked");
+        const { status, message, reason } = relayRefusal(err);
+        if (reason !== "relay-closed")
+          logger.warn("refused a provider request: no usable credential", {
+            reason,
+            credentialId: relay.credentialId,
+          });
+        jsonResponse(response, status, message);
       }
       return;
     }

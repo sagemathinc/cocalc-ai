@@ -13,6 +13,7 @@ import {
 } from "@cocalc/util/ai/external-credential-profiles";
 import { getMasterConatClient } from "../master-conat-client";
 import { getLocalHostId } from "../sqlite/hosts";
+import { CredentialRevokedError } from "./credential-http-relay";
 
 /**
  * The account's Anthropic API key, resolved now from the hub. It stays on the
@@ -73,7 +74,9 @@ export async function getAnthropicAccountCredential({
     typeof credential?.payload !== "string" ||
     !credential.payload.trim()
   ) {
-    throw Error("Anthropic credential is unavailable or revoked");
+    throw new CredentialRevokedError(
+      "Anthropic credential is unavailable or revoked",
+    );
   }
   return credential.payload.trim();
 }

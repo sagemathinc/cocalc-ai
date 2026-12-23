@@ -65,6 +65,26 @@ function forwardResponse(upstream: IncomingMessage, response: ServerResponse) {
   upstream.pipe(response);
 }
 
+/**
+ * The hub answered, and the credential is not usable: revoked, removed, or no
+ * longer this account's. Any other failure to resolve a credential (a timeout,
+ * a lost hub connection) says nothing about the credential itself.
+ */
+export class CredentialRevokedError extends Error {
+  constructor(message = "Credential is unavailable or revoked") {
+    super(message);
+    this.name = "CredentialRevokedError";
+  }
+}
+
+/** The relay session ended while a request waited for its credential. */
+export class RelayClosedError extends Error {
+  constructor() {
+    super("Relay is closed");
+    this.name = "RelayClosedError";
+  }
+}
+
 export interface ProviderRelayPolicy {
   /** A fixed HTTPS origin (see validateProviderRelayPolicy). */
   upstream: URL;
@@ -76,7 +96,10 @@ export interface ProviderRelayPolicy {
   allowedPaths?: ReadonlySet<string>;
   allowedMethods: ReadonlySet<string>;
   credentialHeader: string;
-  /** The credential header's value, revalidated for each request. */
+  /**
+   * The credential header's value, revalidated for each request. Throws
+   * CredentialRevokedError when the credential is known to be gone.
+   */
   credentialValue: () => Promise<string> | string;
 }
 
@@ -124,7 +147,8 @@ export function validateProviderRelayPolicy(options: {
  * Forward one already-authorized request to the provider with the
  * credential header set, never forwarding the caller's own credentials or
  * hop-by-hop headers. Used by the relay sessions on the project-reachable
- * provider proxy (site-funded-proxy.ts).
+ * provider proxy (site-funded-proxy.ts). Throws, with nothing sent, when the
+ * credential cannot be resolved or the relay closed meanwhile.
  */
 export async function forwardProviderRequest({
   request,
@@ -186,7 +210,7 @@ export async function forwardProviderRequest({
   const value = await policy.credentialValue();
   if (!value || /[\r\n]/.test(value)) throw Error("Invalid relay credential");
   headers[policy.credentialHeader] = value;
-  if (isClosed() || request.destroyed) throw Error("Relay is closed");
+  if (isClosed() || request.destroyed) throw new RelayClosedError();
   const send =
     policy.upstream.protocol === "https:" ? httpsRequest : httpRequest;
   let sent = 0;
