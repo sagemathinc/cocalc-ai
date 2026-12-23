@@ -183,8 +183,8 @@ what a VM reports. The volume's row in the database of the VM's owning bay
 - The limit of 2 places per account holds in each hub process, so two accounts can take
   all 4 places of one. Others then wait, or get `busy`.
 - A run's password and credential are in the hub's private tmpfs until it ends. If they
-  can't be removed then, that is logged, and they stay
-  there until that hub has ended and another one starts.
+  can't be removed then, that is logged, and they stay there until that hub has ended
+  and another one starts.
 
 sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
 in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the
