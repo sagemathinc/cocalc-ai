@@ -2055,8 +2055,18 @@ describe("a stop that the provider does not confirm", () => {
         },
       },
     });
+    // (seen by the observation pass, but not recorded yet)
+    const observed = await runningVm("gcp", {
+      metadata: {
+        provider_observation: {
+          state: "stopped",
+          instance_generation: 1,
+          stopped_at: new Date(stoppedAt).toISOString(),
+        },
+      },
+    });
     await alertUnconfirmedComputeStops();
-    for (const vm of [stopped, running, gaveUp, owed]) {
+    for (const vm of [stopped, running, gaveUp, owed, observed]) {
       expect(await noted(vm)).toBeUndefined();
     }
   });
