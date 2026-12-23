@@ -83,7 +83,7 @@ describeRealPostgres("release approval consume concurrency", () => {
     }
     const { rows } = await getPool().query(
       `SELECT event, count(*)::int AS n FROM release_approval_events
-        WHERE approval_id=$1 GROUP BY event ORDER BY event`,
+        WHERE approval_id=$1 GROUP BY event ORDER BY event COLLATE "C"`,
       [approval_id],
     );
     expect(rows).toEqual([
