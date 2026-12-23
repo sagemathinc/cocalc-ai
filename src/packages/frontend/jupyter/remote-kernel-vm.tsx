@@ -691,7 +691,12 @@ function KernelVmChip({
     // which could start (and charge for) the other one
     return accessProblem ? (
       <KeyboardBoundary style={barStyle}>
-        <Space size={4} wrap role="group" aria-label={`VM ${vmName}`}>
+        <Space
+          size={4}
+          wrap
+          role="group"
+          aria-label={`VM ${vmName ?? "unknown"}`}
+        >
           <Typography.Text type="warning" role="status">
             {accessProblem}
           </Typography.Text>

@@ -594,6 +594,7 @@ describe("JupyterActions run queue cleanup", () => {
     const { actions } = all;
     haltable(actions);
     const { ran, client, gate, gates } = runnable(all);
+    actions.jupyterClient = undefined;
     let connect!: (client: any) => void;
     actions.getJupyterClient = jest.fn(
       () => new Promise((resolve) => (connect = resolve)),
@@ -1090,6 +1091,7 @@ describe("JupyterActions run queue cleanup", () => {
         };
 
         it(`${name} is sent only if the VM is ready, and silently not otherwise`, async () => {
+          jest.mocked(whyNotRunOnKernel).mockClear();
           for (const vm of [
             shows("vm-1", false),
             // the views disagree
@@ -1269,18 +1271,156 @@ describe("JupyterActions run queue cleanup", () => {
       expect(ran).toHaveLength(1);
     });
 
-    it("(control) a run that was never known to be for a VM isn't checked", async () => {
-      for (const viewCloses of [false, true]) {
-        const { actions, ran, open, slow } = setup();
-        const close = open(() => undefined);
-        const done = slow("getJupyterClient");
+    it("is dropped with a message if a collaborator changes the kernel while only it is held", async () => {
+      for (const [change, message] of [
+        [(all: Setup) => syncs(all, "ir"), "kernel was changed"],
+        // (control) what the user did needs none
+        [({ actions }: Setup) => void actions.signal(), undefined],
+      ] as const) {
+        const all = setup();
+        const { actions, ran, said } = all;
+        const { gate, gates } = runnable(all);
+        actions.setRunGate({ kernel: VM, gate, vm: shows("vm-1", false) });
         const run = actions.runCells(["a"]);
         await tick();
-        if (viewCloses) close();
-        done();
+        expect(gates).toHaveLength(1);
+        change(all);
         await run;
-        expect(ran).toHaveLength(1);
+        expect(ran).toEqual([]);
+        if (message) expect(said()).toContain(message);
+        else expect(said()).toBeUndefined();
       }
+    });
+
+    describe("on a remote kernel whose VM no open view knows", () => {
+      const looked = jest.mocked(whyNotRunOnKernel);
+      beforeEach(() => looked.mockReset());
+      afterAll(() => looked.mockReset());
+
+      const views: [string, (all: Setup) => unknown][] = [
+        ["there is none", () => {}],
+        ["it shows another kernel", ({ open }) => open(shows("vm-2"), "ir")],
+        ["it doesn't know", ({ open }) => open(() => undefined)],
+        [
+          "it is closed while it looks",
+          ({ actions }) => {
+            const close = actions.setRunGate({
+              kernel: VM,
+              gate: async () => {
+                close();
+                return false;
+              },
+              vm: () => undefined,
+            });
+          },
+        ],
+        [
+          "it is closed while it connects",
+          (all) => {
+            const { actions, client, open } = all;
+            const close = open(() => undefined);
+            actions.jupyterClient = undefined;
+            actions.getJupyterClient = async () => {
+              close();
+              client.socket.state = "ready";
+              return client;
+            };
+          },
+        ],
+      ];
+      for (const [name, view] of views) {
+        it(`is sent only if a lookup says that it is ready: ${name}`, async () => {
+          for (const [look, times] of [
+            [async () => "it is stopped", 0],
+            [() => Promise.reject(Error("offline")), 0],
+            [async () => undefined, 1],
+          ] as const) {
+            looked.mockReset();
+            looked.mockImplementation(look);
+            const all = setup();
+            const { actions, ran, said } = all;
+            actions.set_error = jest.fn();
+            view(all);
+            const run = actions.runCells(["a"]);
+            if (times === 0) await actions.runCells(["b"]); // (dropped with it)
+            await run;
+            await tick();
+            expect(looked).toHaveBeenCalledTimes(1);
+            expect(looked).toHaveBeenCalledWith("project-1", VM);
+            expect(ran).toHaveLength(times);
+            if (times === 1) continue;
+            expect(said() ?? actions.set_error.mock.lastCall?.[0]).toEqual(
+              await look().catch((err) => err),
+            );
+          }
+        });
+      }
+
+      const meanwhile: [
+        string,
+        (all: Setup) => unknown,
+        { sent: number; looks?: number; says?: string },
+      ][] = [
+        ["nothing happens", () => {}, { sent: 1 }],
+        [
+          "it is interrupted",
+          ({ actions }) => void actions.signal(),
+          { sent: 0 },
+        ],
+        [
+          "the kernel is changed",
+          ({ chooseKernel }) => chooseKernel("python3"),
+          { sent: 0, says: "kernel was changed" },
+        ],
+        [
+          "the connection is lost",
+          ({ client }) => (client.socket.state = "closed"),
+          { sent: 1, looks: 2 },
+        ],
+        [
+          "a view opens whose VM is ready",
+          ({ open }) => open(shows("vm-1")),
+          { sent: 1 },
+        ],
+        [
+          "a view opens whose VM isn't ready",
+          ({ open }) => open(shows("vm-1", false)),
+          { sent: 0, says: "could not be confirmed" },
+        ],
+      ];
+      for (const [name, change, { sent, looks = 1, says }] of meanwhile) {
+        it(`is checked again after the lookup: ${name}`, async () => {
+          const all = setup();
+          const { actions, ran, gate, said } = all;
+          looked.mockImplementationOnce(async () => {
+            await tick();
+            change(all);
+            return undefined;
+          });
+          await actions.runCells(["a"]);
+          expect(ran).toHaveLength(sent);
+          expect(looked).toHaveBeenCalledTimes(looks);
+          // a view that opens is asked, as it may hold the run
+          expect(gate).toHaveBeenCalledTimes(/view opens/.test(name) ? 1 : 0);
+          if (says) expect(said()).toContain(says);
+          else expect(said()).toBeUndefined();
+        });
+      }
+
+      it("(control) isn't looked up for a kernel that isn't remote, or if a view knows", async () => {
+        for (const [kernel, vm] of [
+          ["python3", undefined],
+          [VM, () => null],
+          [VM, shows("vm-1")],
+        ] as const) {
+          const { actions, ran, open, chooseKernel } = setup();
+          chooseKernel(kernel);
+          if (vm) open(vm);
+          await actions.runCells(["a"]);
+          expect(ran).toHaveLength(1);
+        }
+        expect(looked).not.toHaveBeenCalled();
+      });
     });
   });
 

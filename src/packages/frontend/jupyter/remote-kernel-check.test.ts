@@ -209,6 +209,17 @@ describe("code that is run without a notebook", () => {
     expect(ssh).not.toHaveBeenCalled();
   });
 
+  it("does not run a kernel that the project doesn't list, if it has managed VMs", async () => {
+    const said = await why("reflect-unknown");
+    expect(said).toContain("doesn't know the host");
+    expect(said).toContain("code did not run");
+    expect(ssh).not.toHaveBeenCalled();
+    // (controls)
+    expect(await why("reflect-lab")).toBeUndefined();
+    aliases.mockResolvedValue(new Map());
+    expect(await why("reflect-unknown")).toBeUndefined();
+  });
+
   it("gets an answer also if lookups hang", async () => {
     jest.useFakeTimers();
     try {

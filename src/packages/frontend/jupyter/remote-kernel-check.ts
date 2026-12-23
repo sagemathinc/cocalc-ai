@@ -38,7 +38,8 @@ function remoteKernelHost(
 
 /** The VM a reflect kernel runs on, if its host is a managed VM's alias. The
  * problem says why the VM can't be used; there is no VM, only its name, if it
- * can't be told which one the kernel runs on. Neither for any other host. */
+ * can't be told which one the kernel runs on, and not even that if its host isn't
+ * known. None of them for any other host. */
 export function vmForRemoteKernel(
   kernel: string | null | undefined,
   targets: { name: string; host: string }[],
@@ -47,10 +48,18 @@ export function vmForRemoteKernel(
 ): { vm?: ComputeVm; name?: string; problem?: string } {
   if (!kernel?.startsWith("reflect-")) return {};
   const host = remoteKernelHost(kernel, targets);
+  if (!host) {
+    // it could be on any managed VM that the project has an alias of
+    if (aliases.size === 0) return {};
+    return {
+      problem:
+        "This project doesn't know the host of this kernel, so it can't be told whether that is one of its VMs. Set up the kernel again, or choose another one.",
+    };
+  }
   const vm = vms.find((vm) => kernelVmAlias(vm) === host);
   if (!vm) {
     // no VM's alias, or one of a VM that the project had
-    if (!host || !aliases.has(host.toLowerCase())) return {};
+    if (!aliases.has(host.toLowerCase())) return {};
     return {
       name: host,
       problem: `${host}, the VM of this kernel, is no longer available to this project (it was deleted, or the project's access to it was removed).`,

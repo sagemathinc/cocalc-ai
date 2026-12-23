@@ -172,14 +172,30 @@ describe("the VM behind a remote kernel", () => {
 
   it("is the one its alias reaches in the project's SSH config", () => {
     expect(find([vm("ready")]).vm?.id).toBe("vm-1");
-    // (controls) a local kernel, an unknown target, a non-VM host
+    // (controls) a local kernel, a non-VM host
     expect(find([vm("ready")], { kernel: "python3" })).toEqual({});
-    expect(find([vm("ready")], { kernel: "reflect-other" })).toEqual({});
     expect(
       find([vm("ready")], {
         hosts: [{ name: "hs2", host: "user@example.com" }],
       }),
     ).toEqual({});
+  });
+
+  it("isn't known if the project doesn't know the kernel's host, unless it has no managed VMs", () => {
+    // (one without an alias must not match the missing host)
+    const unnamed = { ...vm("ready"), ssh_alias: undefined, name: undefined };
+    for (const hosts of [
+      [],
+      [{ name: "other", host: "hs2" }],
+      [{ name: "hs2", host: undefined as any }],
+    ]) {
+      for (const vms of [[], [vm("ready")], [unnamed]]) {
+        const found = find(vms, { hosts });
+        expect(found.vm).toBeUndefined();
+        expect(found.problem).toContain("doesn't know the host");
+        expect(find(vms, { hosts, known: new Map() })).toEqual({});
+      }
+    }
   });
 
   it("is not guessed when two owners' VMs share the name, whatever the state of their grants", () => {

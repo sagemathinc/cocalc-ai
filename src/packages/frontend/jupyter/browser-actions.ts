@@ -3953,6 +3953,7 @@ export class JupyterActions extends JupyterActions0 {
     if (shown.some((vm) => vm?.id !== run.vmId)) {
       return run.vmId == null ? VM_NOT_CHECKED : VMS_DISAGREE;
     }
+    // not on a managed VM; or no view knows, and the caller looked it up
     if (run.vmId == null) return;
     if (shown.length === 0) {
       return "No open view of this notebook could check the VM of its kernel, so the code did not run. Run it again.";
@@ -4157,13 +4158,13 @@ export class JupyterActions extends JupyterActions0 {
       }
 
       const limit = opts.limit ?? this.getMessageLimit();
-      let gated = false;
+      const gated = kernel.startsWith("reflect-");
       let declined = false;
+      let notReady: string | undefined;
       // Get the run ready, and a connection to send it on. The gate is asked
       // again after connecting took time, so that it can still wait or explain.
       for (;;) {
-        if (run.vmId != null || this.viewsOf(kernel).length > 0) {
-          gated = true;
+        if (gated) {
           this.runDebug("runCells.gate.wait", { runId, kernel });
           let answer: boolean | undefined;
           try {
@@ -4180,7 +4181,18 @@ export class JupyterActions extends JupyterActions0 {
           if (declined || this.whyDropped(run) != null) break;
           if (answer === undefined && run.vmId != null) break; // refused below
           client ??= this.jupyterClient ?? null;
-          if (client?.socket.state === "ready") break;
+          if (client?.socket.state === "ready") {
+            const noViewKnows = () => this.shownVms(kernel).length === 0;
+            if (run.vmId != null || !noViewKnows()) break;
+            // e.g. the views still show another kernel, or are closed, and
+            // whiteboards have none
+            notReady = await whyNotRunOnKernel(this.project_id, kernel);
+            if (this.isClosed()) return;
+            if (notReady != null) break;
+            // (unless the connection or the views changed meanwhile)
+            if (client.socket.state === "ready" && noViewKnows()) break;
+            continue;
+          }
         }
         connecting = true;
         client = await this.getJupyterClient();
@@ -4197,11 +4209,12 @@ export class JupyterActions extends JupyterActions0 {
           }
           return;
         }
-        // (a view may have been opened meanwhile)
-        if (run.vmId == null && this.viewsOf(kernel).length === 0) break;
+        if (!gated) break;
       }
       // From here until it is sent, nothing may be awaited.
-      const refusal = declined ? "" : this.whyNotSend(run);
+      const refusal =
+        this.whyDropped(run) ??
+        (declined ? "" : (notReady ?? this.whyNotSend(run)));
       if (refusal != null || client == null) {
         refuse(refusal ?? "");
         return;

@@ -646,6 +646,53 @@ describe("a kernel that was not on a VM and is set up on one, that is stopped", 
   }
 });
 
+describe("a remote kernel whose VM no open view knows", () => {
+  it("runs nothing on a VM that isn't up, or can't be looked up", async () => {
+    for (const kernel of ["reflect-other", undefined]) {
+      for (const [rows, times] of [
+        [[vm("vm-1", "stopped")], 0],
+        [Error("offline"), 0],
+        [[vm("vm-1")], 1], // (control)
+      ] as const) {
+        project(rows as any);
+        const { actions, run } = notebook();
+        // the header still shows the kernel from before, or there is no view
+        const view =
+          kernel && render(<View actions={actions} kernel={kernel} />);
+        await pass(100);
+        const ran = actions.runCells(["a"]);
+        await pass(1_000);
+        await ran;
+        expect(run).toHaveBeenCalledTimes(times);
+        if (times === 0) expect(refusal(actions)).toContain("did not run");
+        if (view) view.unmount();
+      }
+    }
+  });
+
+  it("runs nothing if the project doesn't list the kernel, but has managed VMs", async () => {
+    for (const [known, times] of [
+      [[], 0],
+      [[{ name: "hs2", host: "lab" }], 1], // (control)
+    ] as const) {
+      jest.mocked(listRemoteKernelTargets).mockResolvedValue(known as any);
+      project([vm("vm-1")]);
+      const { actions, run } = notebook();
+      const view = render(<View actions={actions} />);
+      await pass(100);
+      const ran = actions.runCells(["a"]);
+      await pass(1_000);
+      await ran;
+      expect(run).toHaveBeenCalledTimes(times);
+      if (times === 0) {
+        expect(refusal(actions)).toContain("doesn't know the host");
+        expect(view.container.textContent).toContain("doesn't know the host");
+      } else expect(view.container.textContent).toBe("");
+      view.unmount();
+    }
+  });
+});
+
 describe("code that waits its turn", () => {
   it("runs on that VM also in a view that could not look it up yet", async () => {
     project([vm("vm-1")]);
