@@ -298,3 +298,24 @@ describe("copyR2Object", () => {
     ).rejects.toThrow(/does not exist/);
   });
 });
+
+it("a temporary credential's session token is sent and signed", async () => {
+  const { signR2Request } = await import("./r2");
+  const auth = {
+    endpoint: "https://r2.example.com",
+    accessKey: "ak",
+    secretKey: "sk",
+    bucket: "b",
+  };
+  const sign = (sessionToken?: string) =>
+    signR2Request({
+      auth: { ...auth, sessionToken },
+      method: "GET",
+      payloadSha256: "",
+    }).headers;
+  expect(sign("tok")["x-amz-security-token"]).toBe("tok");
+  expect(sign("tok").authorization).toContain(
+    "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token,",
+  );
+  expect(sign()).not.toHaveProperty("x-amz-security-token");
+});

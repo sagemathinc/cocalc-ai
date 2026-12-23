@@ -23,6 +23,7 @@ import {
 } from "./admin-audit";
 import { deleteClusterAccountDirectoryEntry } from "./cluster-directory";
 import { CLEAR_DELETED_ACCOUNT_FIELDS_SQL } from "./deleted-account-retention";
+import { deleteCloudVolumesOfAccount } from "@cocalc/server/compute/cloud-home/deletion-request";
 import { HOST_MONITORING_API_KEY_CAPABILITY } from "@cocalc/util/api-key-scope";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
@@ -139,6 +140,13 @@ export async function markAccountDeleted(
         home_bay_id: getConfiguredBayId(),
         actor_account_id: context.actor_account_id ?? null,
         reason: "account_deleted",
+      });
+      // ... and the cloud /home of its managed VMs on this bay can't be opened
+      // from this commit on; what is stored of it is removed later.
+      await deleteCloudVolumesOfAccount(db, {
+        account_id,
+        actor_account_id: context.actor_account_id ?? null,
+        initiator: context.initiator,
       });
       // A retry after a partly failed deletion must keep the former email and
       // the original deletion time; the email is already cleared by then.

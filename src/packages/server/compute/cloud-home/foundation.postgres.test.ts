@@ -116,7 +116,20 @@ test("a password is random, stored encrypted, and opens only from its own row", 
 test("the key file is learned from the first command, replaced when another is reported, and kept otherwise", async () => {
   const { id } = await insertVolume(randomUUID());
   const learn = (key_file: string | null, json: object) =>
-    learnCloudVolumeKeyFile({ id, key_file }, { stdout: JSON.stringify(json) });
+    learnCloudVolumeKeyFile(
+      { id, key_file },
+      {
+        stdout: JSON.stringify(json),
+        stdout_cut: false,
+      },
+    );
+  // not before the volume has a save: it would look like one (volume-start.ts)
+  expect(await learn(null, { key_file: KEY_1 })).toBe(KEY_1);
+  expect(await column(id, "key_file")).toBeNull();
+  await getPool().query(
+    "UPDATE compute_cloud_volumes SET head_generation=1 WHERE id=$1",
+    [id],
+  );
   // an sb-cloud that doesn't report it
   expect(await learn(null, { head: null })).toBeNull();
   expect(await column(id, "key_file")).toBeNull();
@@ -138,7 +151,7 @@ test("a key file that can't be stored doesn't fail the command", async () => {
   expect(
     await learnCloudVolumeKeyFile(
       { id: "not-a-uuid", key_file: null },
-      { stdout: JSON.stringify({ key_file: KEY_1 }) },
+      { stdout: JSON.stringify({ key_file: KEY_1 }), stdout_cut: false },
     ),
   ).toBe(KEY_1);
 });

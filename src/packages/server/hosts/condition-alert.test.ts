@@ -14,6 +14,12 @@ jest.mock("@cocalc/server/messages/admin-alert", () => ({
   default: (opts: any) => adminAlert(opts),
 }));
 
+let mockAdmins = ["admin"];
+jest.mock("@cocalc/server/accounts/admins", () => ({
+  __esModule: true,
+  default: async () => mockAdmins,
+}));
+
 const describeDb =
   process.env.COCALC_TEST_USE_PGLITE === "1" ? describe : describe.skip;
 
@@ -36,6 +42,38 @@ describeDb("condition alerts", () => {
     await alert();
     expect(adminAlert).toHaveBeenCalledTimes(2);
     expect(dedup()).toBe(360);
+  });
+
+  test("a required one names its recipients and fails if there is none", async () => {
+    const required = () =>
+      conditionAlert({
+        subject: "Disk",
+        body: "host-1",
+        reminderMinutes: 360,
+        required: true,
+      });
+    await required();
+    expect(adminAlert.mock.calls.at(-1)![0]).toMatchObject({
+      to_ids: ["admin"],
+      errorOnFail: true,
+    });
+    adminAlert.mockRejectedValueOnce(new Error("not written"));
+    await expect(required()).rejects.toThrow("not written");
+    adminAlert.mockClear();
+    mockAdmins = [];
+    try {
+      await expect(required()).rejects.toThrow("no admin to tell");
+      expect(adminAlert).not.toHaveBeenCalled();
+      // the others are as before
+      await alert();
+      expect(adminAlert.mock.calls.at(-1)![0]).toEqual({
+        subject: "Disk",
+        body: "host-1",
+        dedupMinutes: 360,
+      });
+    } finally {
+      mockAdmins = ["admin"];
+    }
   });
 
   test("a recurrence after the condition cleared is not a duplicate", async () => {

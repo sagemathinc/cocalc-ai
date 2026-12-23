@@ -3,8 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// sb-cloud on a managed VM: the commands the worker runs over SSH, and how
-// their results are read. A VM with a cloud /home keeps it in R2 (one
+// sb-cloud on a managed VM: the rules for the commands the worker runs over SSH
+// (built in vm-commands.ts), and how their results are read. A VM with a cloud /home keeps it in R2 (one
 // sb-cloud volume) and its own disk is a working copy: restored at start,
 // pushed on a timer and before the server is deleted.
 //
@@ -22,11 +22,10 @@
 // - a volume that was ever saved, or may have been, is never pushed before its
 //   own pull on this server finished. Only the first save has no pull before it
 //   (there is nothing to pull): only if the hub's own durable record says that
-//   the volume was never saved, after an init that succeeded, and with R2
-//   explicitly reporting no HEAD;
+//   the volume was never saved and no push of it was ever started, after an init
+//   that succeeded, and with R2 explicitly reporting no HEAD;
 // - every push first checks on the VM that the folder is still the one this
-//   server started from (a push can't be built without that check, see
-//   sbCloudPushCommand);
+//   server started from (sbCloudPushCommand puts that check before it);
 // - a commit is confirmed by its HEAD, not only by exit 0, and never by a
 //   snapshot being there: a push that failed can leave one behind;
 // - no failure is ever read as "this volume is new".
@@ -41,18 +40,11 @@
 
 import {
   FOLDER_REFUSED_EXIT,
-  ifMarkedFolderCommand,
-  markFolderCommand,
   parseFolderRefusal,
   type FolderRefusal,
-  type GuardedFolder,
 } from "./vm-home-guard";
-import {
-  parseVmSecretsResult,
-  SB_CLOUD_RUN_DIR,
-  VM_SECRETS_FAILED_EXIT,
-} from "./vm-secrets";
-import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
+import { parseVmSecretsResult, VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
+import { Permits, type Permit } from "./volume-permits";
 
 /** The folder a volume is restored into and pushed from. */
 export const CLOUD_HOME_FOLDER = "/home/user";
@@ -75,32 +67,6 @@ export const SB_CLOUD_EXIT = {
   headProblem: 5,
 } as const;
 
-function safeName(name: string): string {
-  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
-    throw new Error("invalid sb-cloud volume name");
-  }
-  return name;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function roleDir(role: CloudVolumeRole): string {
-  return `${SB_CLOUD_RUN_DIR}/${requireCloudVolumeRole(role)}`;
-}
-
-/** sb-cloud records this instead of the machine's hostname (in HEAD and the
- * snapshots): the VM's id, stable across instances and providers, and
- * nothing identifying a user. */
-export function sbCloudHostId(vmId: string): string {
-  const id = `vm-${vmId}`;
-  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(id)) {
-    throw new Error("invalid VM id for sb-cloud");
-  }
-  return id;
-}
-
 /** A key file's id, as sb-cloud reports it (`key_file`). */
 const KEY_FILE_RE = /^[0-9a-f]{64}$/;
 
@@ -116,123 +82,6 @@ export function sbCloudKeyFileEnv(
   return keyFile && KEY_FILE_RE.test(keyFile)
     ? { SBCLOUD_KEY_FILE: keyFile }
     : {};
-}
-
-/** One volume, as every sb-cloud command on a VM needs it. */
-export interface SbCloudVolume {
-  role: CloudVolumeRole;
-  bucket: string;
-  /** the volume's id */
-  name: string;
-  /** recorded as the writer instead of the hostname */
-  vmId: string;
-  /** the volume's key file, null if not known yet. Required, so that no
-   * caller forgets it. */
-  keyFile: string | null;
-}
-
-/** The environment of every sb-cloud run for a volume: credentials and the
- * password only as files (never argv or env values), no cached master key
- * on disk, state outside /home. */
-function envFor(v: SbCloudVolume): string {
-  const dir = roleDir(v.role);
-  return [
-    `SBCLOUD_HOST=${sbCloudHostId(v.vmId)}`,
-    `HOME=${SB_CLOUD_STATE_HOME}/${v.role}`,
-    `SBCLOUD_CREDS=${dir}/creds`,
-    `SBCLOUD_PASSWORD_FILE=${dir}/password`,
-    `SBCLOUD_BUCKET=${shellQuote(v.bucket)}`,
-    `SBCLOUD_NAME=${shellQuote(safeName(v.name))}`,
-    "SBCLOUD_NO_KEY_CACHE=1",
-    ...Object.entries(sbCloudKeyFileEnv(v.keyFile)).map((e) => e.join("=")),
-  ].join(" ");
-}
-
-function sbCloud(v: SbCloudVolume, args: string[]): string {
-  return `env ${envFor(v)} ${SB_CLOUD_BIN} ${args.join(" ")}`;
-}
-
-/** Where a restore of the role is recorded on the VM (vm-home-guard.ts). */
-function restoreMark(role: CloudVolumeRole): string {
-  return `${SB_CLOUD_STATE_HOME}/restored-${requireCloudVolumeRole(role)}.json`;
-}
-
-/** The shell command (run as the VM user) for one sb-cloud operation. A push
- * has a builder of its own: sbCloudPushCommand. */
-export function sbCloudCommand(
-  opts: SbCloudVolume & {
-    /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
-    op: "init" | "pull" | "status" | "head";
-  },
-): string {
-  switch (opts.op) {
-    case "init":
-      return sbCloud(opts, ["init", "--json"]);
-    case "pull":
-      // An earlier restore's mark goes first: if this pull is interrupted,
-      // the half-restored folder must not pass for a restored one.
-      return `rm -f -- ${shellQuote(restoreMark(opts.role))} && ${sbCloud(
-        opts,
-        ["pull", "--json", "--progress", "--to", shellQuote(CLOUD_HOME_FOLDER)],
-      )}`;
-    case "status":
-      return sbCloud(opts, ["status", "--json", shellQuote(CLOUD_HOME_FOLDER)]);
-    case "head":
-      return sbCloud(opts, ["status", "--json"]);
-  }
-}
-
-/** A restored folder: which volume, on which server. */
-export interface RestoredVolume {
-  role: CloudVolumeRole;
-  /** the volume's id */
-  name: string;
-  vmId: string;
-  /** the VM's server: `<vm id>:g<generation>` */
-  instance: string;
-}
-
-function guardedFolder(v: RestoredVolume): GuardedFolder {
-  if (
-    !v.instance.startsWith(`${v.vmId}:g`) ||
-    !/^\d{1,15}$/.test(v.instance.slice(v.vmId.length + 2))
-  ) {
-    throw new Error("invalid cloud /home VM instance");
-  }
-  return {
-    folder: CLOUD_HOME_FOLDER,
-    mark: restoreMark(v.role),
-    volume: safeName(v.name),
-    instance: v.instance,
-  };
-}
-
-/** Records on the VM that /home/user is the folder this server started from;
- * without it no push runs. Run only once the restore is complete and checked, or
- * for the first save of a volume that was never saved
- * (docs/managed-vm-cloud-home.md: "The first save"). */
-export function markRestoredCommand(v: RestoredVolume): string {
-  return markFolderCommand(guardedFolder(v));
-}
-
-/** The shell command that pushes /home. It first checks that the folder is
- * still the one this server restored, and if not exits without running
- * sb-cloud (classifySbCloudResult: "folder-refused"). */
-export function sbCloudPushCommand(
-  opts: SbCloudVolume & RestoredVolume,
-): string {
-  const folder = guardedFolder(opts);
-  return ifMarkedFolderCommand(
-    folder,
-    sbCloud(opts, [
-      "push",
-      "--json",
-      "--progress",
-      "--fail-on-empty",
-      "--fail-on-skip",
-      shellQuote(folder.folder),
-    ]),
-  );
 }
 
 /** Why the password didn't open the volume (sb-cloud's `key_problem`):
@@ -272,9 +121,10 @@ export type SbCloudOutcome =
   /** sb-cloud doesn't know the arguments (exit 2): the wrong build, or our
    * mistake. Every run would fail the same way. */
   | { kind: "bad-arguments"; message: string }
-  /** Exit 0, but without the result: stdout was cut (VmShellResult), or isn't
-   * sb-cloud's JSON. Never a success, though a push may have saved. Running it
-   * again would print as much again: a person must look. */
+  /** The result is missing: stdout was cut (VmShellResult), whatever the exit
+   * code, or it isn't sb-cloud's JSON though it exited 0. Never a success, though
+   * a push may have saved. Running it again would print as much again: a person
+   * must look. */
   | { kind: "no-result" }
   /** the folder isn't the restored one: sb-cloud didn't run */
   | { kind: "folder-refused"; reason: FolderRefusal }
@@ -288,9 +138,10 @@ export type SbCloudOutcome =
   | { kind: "error"; message: string };
 
 /** What a run printed; `stdout_cut` as in VmShellResult. */
-interface SbCloudStdout {
+export interface SbCloudStdout {
   stdout: string;
-  stdout_cut?: boolean;
+  /** required, so that no way of running it leaves this out */
+  stdout_cut: boolean;
 }
 
 /** sb-cloud's --json result: the last line of its stdout. Undefined if that
@@ -318,13 +169,15 @@ const FAILURE_MARKERS = [
   "refused",
   "head_problem",
   "credentials_refused",
+  // a listing that was cut short
+  "incomplete",
 ];
 
 /** Files of this kind are listed or counted. sb-cloud leaves both out when there
  * are none; anything but an empty list and the number 0 isn't none. */
 function hasFiles(
   json: Record<string, any>,
-  kind: "skipped" | "unreadable",
+  kind: "skipped" | "unreadable" | "stale",
 ): boolean {
   const list = json[kind];
   const total = json[`${kind}_total`];
@@ -354,7 +207,7 @@ function contradiction(
  * command that doesn't say), or if the volume didn't open. */
 export function sbCloudKeyFile(result: SbCloudStdout): string | undefined {
   const json = resultJson(result);
-  if (!json || json.key_problem != null) return undefined;
+  if (!json || json.key_problem !== undefined) return undefined;
   const id = json.key_file;
   return typeof id === "string" && KEY_FILE_RE.test(id) ? id : undefined;
 }
@@ -369,12 +222,21 @@ export function classifySbCloudResult(
       reason: parseFolderRefusal(result.stdout),
     };
   }
-  if (result.exit_code === VM_SECRETS_FAILED_EXIT) {
+  if (result.exit_code === VM_SECRETS_FAILED_EXIT && !result.stdout_cut) {
     const { error } = parseVmSecretsResult(result.stdout);
     return {
       kind: "secrets-not-written",
       message: sanitizeSbCloudText(`${error ?? "unknown error"}`).slice(-1000),
     };
+  }
+  // (these exit codes say enough by themselves, and are never retried either)
+  if (
+    result.stdout_cut &&
+    result.exit_code !== SB_CLOUD_EXIT.usage &&
+    result.exit_code !== SB_CLOUD_EXIT.stale &&
+    result.exit_code !== SB_CLOUD_EXIT.headProblem
+  ) {
+    return { kind: "no-result" };
   }
   const parsed = resultJson(result);
   const json = parsed ?? {};
@@ -392,12 +254,8 @@ export function classifySbCloudResult(
   const dataAdded = json.summary?.data_added;
   const added =
     Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
-  // whatever the exit code: a refusal is never a save
-  if (json.refused === "empty-folder" || json.refused === "folder-gone") {
-    return { kind: json.refused };
-  }
-  const problem = keyProblem(json);
-  if (problem) return { kind: "key-problem", problem };
+  // These two exit codes win over whatever is printed: a person must look, so
+  // nothing may turn them into something that is tried again.
   switch (result.exit_code) {
     case SB_CLOUD_EXIT.stale:
       return { kind: "stale", found: head };
@@ -405,6 +263,14 @@ export function classifySbCloudResult(
       return { kind: "head-problem" };
   }
   if (json.head_problem !== undefined) return { kind: "head-problem" };
+  // whatever the exit code: a refusal is never a save
+  if (json.refused === "empty-folder" || json.refused === "folder-gone") {
+    return { kind: json.refused };
+  }
+  const problem = keyProblem(json);
+  if (problem && result.exit_code !== SB_CLOUD_EXIT.usage) {
+    return { kind: "key-problem", problem };
+  }
   const wrong = contradiction(json);
   if (wrong === "skipped") {
     const total = json.skipped_total;
@@ -436,6 +302,61 @@ export function classifySbCloudResult(
     return { kind: "credentials-expired" };
   }
   return { kind: "error", message };
+}
+
+export type SbCloudRestored = Permit<"restore">;
+
+const restores = new Permits<
+  "restore",
+  { volume_id: string; instance: string; generation: number; snapshot: string }
+>("restore", "no restore was confirmed");
+
+/** For recordCloudVolumeRestore alone. */
+export const useSbCloudRestored = (restored: SbCloudRestored) =>
+  restores.use(restored);
+
+export type SbCloudRestore =
+  /** The folder holds exactly the expected version. Only `restored` lets the
+   * restore be recorded, once. */
+  | { kind: "restored"; restored: SbCloudRestored }
+  /** the pull failed */
+  | { kind: "failed"; outcome: SbCloudOutcome }
+  /** it restored something else, or HEAD moved, or it doesn't say */
+  | { kind: "other-version" }
+  /** some files are from an older version, because the save left them out */
+  | { kind: "stale-files" };
+
+/** Whether a pull of this volume on this server restored `head`, the HEAD that the
+ * hub read in R2 before. The one check before a folder is marked as restored
+ * (markRestoredCommand) and the restore is recorded (recordCloudVolumeRestore). */
+export function confirmSbCloudRestore(
+  result: Parameters<typeof classifySbCloudResult>[0],
+  expected: {
+    volume_id: string;
+    instance: string;
+    head: { generation: number; snapshot: string };
+  },
+): SbCloudRestore {
+  const { volume_id, instance } = expected;
+  const { generation, snapshot } = expected.head;
+  const outcome = classifySbCloudResult(result);
+  if (outcome.kind !== "ok") return { kind: "failed", outcome };
+  const json = resultJson(result) ?? {};
+  // `head` is HEAD at the pull, `restored` the version it put in the folder
+  if (
+    outcome.head?.generation !== generation ||
+    outcome.head.snapshot !== snapshot ||
+    json.restored !== snapshot
+  ) {
+    return { kind: "other-version" };
+  }
+  if (hasFiles(json, "stale") || json.stale_incomplete !== undefined) {
+    return { kind: "stale-files" };
+  }
+  return {
+    kind: "restored",
+    restored: restores.issue({ volume_id, instance, generation, snapshot }),
+  };
 }
 
 /** Attempts in all, the first included, to open a volume whose key files
@@ -474,7 +395,8 @@ export function sbCloudRetryMayHelp(
  * "unknown", never taken as an empty volume. The command may not open the
  * repository, so no answer of it means that the password is right. "none" means
  * only that R2 has no HEAD, whether there is a repository or not: never create
- * one because of it, unless the hub's own record says that nothing was saved. */
+ * one because of it, unless the hub's own record says that nothing was saved
+ * (decideCloudVolumeStart). */
 export function parseSbCloudHead(
   result: SbCloudStdout & { exit_code: number },
 ):
@@ -499,7 +421,9 @@ export function parseSbCloudHead(
 }
 
 /** A push is confirmed only if it reports a HEAD newer than the one the
- * VM restored from (or pushed last). */
+ * VM restored from (or pushed last). sb-cloud makes a new generation with every
+ * push that succeeds, also when no file changed: a success without one isn't a
+ * save. */
 export function pushConfirmed(
   outcome: SbCloudOutcome,
   previousGeneration: number | undefined,

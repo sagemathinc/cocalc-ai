@@ -66,6 +66,7 @@ import {
   unmount as unmountRootFs,
   unmountAll as unmountAllRootFs,
 } from "./rootfs";
+import { assertStopPermitted } from "@cocalc/conat/project/runner/stop-permits";
 import { type ProjectState } from "@cocalc/conat/project/runner/state";
 import { type Configuration } from "@cocalc/conat/project/runner/types";
 import { DEFAULT_PROJECT_IMAGE } from "@cocalc/util/db-schema/defaults";
@@ -271,6 +272,12 @@ export const PROJECT_SECRETS_HOST_ROOT = join(
 );
 
 const projectLifecycleTails = new Map<string, Promise<void>>();
+
+/** Whether a start, stop or other step of this project's container is running
+ * or waiting in this process. */
+export function projectLifecycleBusy(project_id: string): boolean {
+  return projectLifecycleTails.has(project_id);
+}
 
 async function withProjectLifecycleLock<T>(
   project_id: string,
@@ -3263,7 +3270,12 @@ async function startUnlocked(
 
 // projects we are definitely stopping right now
 export const stopping = new Set<string>();
-export async function stop(opts: { project_id?: string; force?: boolean }) {
+export async function stop(opts: {
+  project_id?: string;
+  force?: boolean;
+  /** See conat/project/runner/stop-permits.ts. */
+  permit?: string;
+}) {
   if (!opts.project_id) {
     await stopAll(opts.force);
     return;
@@ -3271,13 +3283,13 @@ export async function stop(opts: { project_id?: string; force?: boolean }) {
   if (!isValidUUID(opts.project_id)) {
     throw Error(`stop: project_id '${opts.project_id}' must be a uuid`);
   }
-  return await withProjectLifecycleLock(
-    opts.project_id,
-    async () =>
-      await stopUnlocked({ project_id: opts.project_id! }).finally(
-        scheduleRuntimeUidCheck,
-      ),
-  );
+  return await withProjectLifecycleLock(opts.project_id, async () => {
+    // under the lock: the caller may have gone on while this waited for it
+    assertStopPermitted(opts);
+    await stopUnlocked({ project_id: opts.project_id! }).finally(
+      scheduleRuntimeUidCheck,
+    );
+  });
 }
 
 async function stopUnlocked({ project_id }: { project_id: string }) {
