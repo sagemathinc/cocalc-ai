@@ -205,8 +205,12 @@ Deleting a VM deletes its drive. This can't be undone: CoCalc destroys the
 drive's key in its live database at once, and removes the stored data afterward.
 **To keep your files, stop the VM instead of deleting it.**
 
-If you can no longer pay for a stopped VM, its drive isn't kept forever. CoCalc
-tells you before it deletes anything.
+If CoCalc deletes the VM, for example at a deletion deadline that you set, the
+drive stays, and you still pay for it, until you delete it yourself.
+
+If nobody pays for a drive any more, it isn't kept forever. CoCalc tells you before
+it deletes anything. For a course that can no longer pay, the drive is kept for 30
+more days, and the student and the instructor are told three times.
 
 ## Is it right for you?
 
