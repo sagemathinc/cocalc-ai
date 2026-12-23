@@ -418,6 +418,51 @@ describe("actual sponsored VM reservation and settlement", () => {
     ).rejects.toThrow(/beneficiary/);
   });
 
+  it.each([true, false])(
+    "deleted just before the time up to which it was metered as running (recorded as deleted: %s)",
+    async (deleted) => {
+      const { request, payer } = await fixture();
+      const binding = await reserveComputeVmFundingLocal(request);
+      await checkComputeVmFundingLocal({
+        account_id: payer,
+        binding,
+        dispatch: true,
+      });
+      const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
+      const running_started_at = ago(600);
+      await getPool().query(
+        "UPDATE compute_funding_reservations SET dispatched_at=$2 WHERE id=$1",
+        [binding.reservation_id, running_started_at],
+      );
+      const base = { account_id: payer, binding, running_started_at };
+      const metered = await settleComputeVmFundingLocal({
+        ...base,
+        meter_as_of: ago(60),
+        running_until: ago(60),
+      });
+      expect(Number(metered.charged_usd)).toBeGreaterThan(0);
+      const end = ago(120);
+      const settled = await settleComputeVmFundingLocal({
+        ...base,
+        meter_as_of: ago(0),
+        running_until: end,
+        stopped_until: end,
+        deleted,
+        public_egress_bytes: 0,
+        egress_complete_through: end,
+        egress_finalized: true,
+      });
+      // nothing posted is reversed; only a deletion ends the hold
+      expect(settled.charged_usd).toBe(metered.charged_usd);
+      expect(Number(settled.committed_usd) === 0).toBe(deleted);
+      const { rows } = await getPool().query(
+        "SELECT state FROM compute_funding_reservations WHERE id=$1",
+        [binding.reservation_id],
+      );
+      expect(rows[0].state).toBe(deleted ? "settled" : "consuming");
+    },
+  );
+
   it("keeps owner access separate, charges course egress overage to the payer, and settles idempotently", async () => {
     const { request, payer, student } = await fixture();
     const binding = await reserveComputeVmFundingLocal(request);

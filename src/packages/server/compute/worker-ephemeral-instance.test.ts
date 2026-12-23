@@ -484,6 +484,22 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       expect(charges).toEqual([expect.objectContaining({ ended_at: asked })]);
     });
 
+    it("a VM marked stopped whose running charge was left open: it ends when that was found, not after the projects were told", async () => {
+      mockGrants = [grant()];
+      vmRow = stoppable({ state: "stopped", billing_state: "running" });
+      observed = { status: "stopped" };
+      const asked = new Date();
+      await work("reconcile");
+      expect(calls).toContain("config stopped");
+      expect(Date.now()).toBeGreaterThan(asked.valueOf() + 30_000);
+      expect(charges).toEqual([
+        expect.objectContaining({
+          billing_state: "stopped",
+          started_at: asked,
+        }),
+      ]);
+    });
+
     it("a delete ends the running charge when the provider stopped, and removes the projects' entries", async () => {
       projectDelayMs = 10_000;
       mockGrants = [grant(), grant(OTHER)];
@@ -492,9 +508,11 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       await work("delete");
       expect(calls).toEqual([
         "provider stop",
+        "billing stopped",
         "config stopped",
         "config stopped",
         "provider delete",
+        "billing stopped",
         "release address",
         "billing stopped",
       ]);
@@ -504,7 +522,12 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       ]);
       expect(vmRow).toMatchObject({ state: "deleted", stopped_at: end });
       expect(instanceUpdates).toContainEqual({ deleted: true, stopped: end });
-      expect(charges).toEqual([expect.objectContaining({ ended_at: end })]);
+      // (the run until the stop; it has no disk that costs anything after it)
+      expect(charges).toEqual([
+        expect.objectContaining({ ended_at: end }),
+        expect.objectContaining({ ended_at: providerDeletedAt }),
+        expect.objectContaining({ ended_at: providerDeletedAt }),
+      ]);
       // the entry that could not be removed is remembered
       expect(mockGrants.map(({ metadata }) => metadata)).toEqual([
         { ssh_config: "none" },
@@ -560,7 +583,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       });
       await work("delete");
       expect(vmRow.stopped_at).toEqual(stopped_at);
-      expect(charges[0].ended_at).toEqual(new Date());
+      expect(charges[0].ended_at).toEqual(providerDeletedAt);
       expect(charges[0].ended_at).toEqual(vmRow.deleted_at);
     });
   });

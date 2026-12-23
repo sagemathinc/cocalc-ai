@@ -1,9 +1,9 @@
 # Managed Compute VM Operations
 
 Runbook for the admin alerts the managed compute worker sends about provider
-instances whose identity it could not confirm. The worker never stops or
-deletes such an instance on a guess; these steps are for the cases it leaves
-to an operator.
+instances whose identity it could not confirm (it never stops or deletes such
+an instance on a guess), and about billing it does not correct on a guess.
+These steps are for the cases it leaves to an operator.
 
 It also covers the billing of home volumes: the upgrade that needs all old hubs to
 be stopped, and the alert about a change that isn't billed yet.
@@ -76,6 +76,97 @@ an instance named like a VM only while that VM is not deleted. Once the VM row
 is deleted (as for any deleted VM), a leftover instance with its name is an
 orphan: the inventory stops it at once and deletes it after the orphan grace
 period (24 hours), and the reminders end with the row.
+
+## A stopped VM that was billed as running
+
+Alert: "Managed compute VM was billed as running while stopped".
+
+Either the VM was stopped by a version of the worker that did not record a stop
+as owed, and its stopped billing failed; or a running charge was opened after
+the VM's instance had already stopped. The worker ends the running charge at the
+time it found this (also if that billing takes several tries), and sends the
+alert once. The running charge from the stop until then is not corrected
+automatically: the alert has both times. Check them against the VM's events and
+the provider's log, then refund that part of the purchase.
+
+## A VM whose stop is not confirmed
+
+Alert: "Managed compute VM's stop is not confirmed".
+
+The VM was asked to stop, and for at least an hour the provider has not confirmed
+that its instance stopped: it answers with an error, or still "stopping", or
+"running", or can't be asked, or its stop fails or is incomplete. The time in the
+alert is when the worker first saw this, normally seconds after the request. For
+a VM that was already stopping when this check was installed it is later than the
+request: see the VM's events.
+
+The worker goes on looking. While the provider says that the instance runs, it
+sends the stop again at every look, at most every 15 seconds. For the other
+answers it sends the stop up to 3 more times ("stopping": only after the hour),
+and none if the provider can't be asked. The alert is sent once per stop,
+however the answers change. The stop is open until the instance is found stopped
+or gone, or the VM is started: a stop that returned without an error is not
+enough. So a VM that has been stopped for long is alerted too if the provider
+answers with an error for an hour.
+
+The VM is charged as running until the provider confirms the stop: the charge is
+not ended automatically without that. (If the provider's stop returned without an
+error, the charge ended then: the alert says how the VM is billed.) A
+course-funded VM, also one that its owner continued on their own money, is charged
+only until it was last seen running, but its reservation is held.
+
+Check the instance at the provider. If it runs, stop it there: the worker finds
+that, and ends the charge. If it stopped earlier, refund the time since, from the
+provider's log. The owner sees that the stop is not confirmed, and can stop the
+VM again (3 more tries) or delete it.
+
+If the provider's stop fails, a delete that a person asked for goes on without it
+once the tries are used up, or an hour after the stop was first seen to fail (the
+stop is sent once more before). What the VM has not written to its disks yet is
+lost then, also on a home volume that is kept.
+
+A VM that is deleted automatically (it expired, or its funding ended), or whose
+reason isn't known (its delete was asked for before the upgrade to this version),
+goes on in the same way only if it has no home volume. With one it waits until its stop works: the stop is
+sent again and again, the alert comes after the hour and says that the VM is to
+be deleted automatically, and the VM is charged meanwhile as described above.
+(If this stop had its alert already, before the delete, there is no second one.)
+Its owner sees that too, and can delete the VM: that goes on at the next try. So
+stop the instance at the provider, or ask the owner.
+
+Once the stop worked, a VM that is being deleted is charged for its disk only, until
+the provider has deleted it. When it has, the charge ends, also if the cleanup after
+that (its address, DNS name, volume) still fails.
+
+If the provider refuses the delete, the worker keeps trying, and the charge goes on.
+There is no alert for admins yet. The VM's owner reads that on the VM page, with what
+is charged, and after about 15 minutes is asked to make a support request. For such a request, look why the
+provider refuses, delete the instance there, and refund what was charged since the
+delete was first refused. (A course's VM that its owner continued on their own money is
+charged to them too, but only within the limit that they approved, and for nothing
+after the end of that funding, `storage_delete_at` in its binding. The notice gives
+that time.) The notice doesn't have the provider's error. These VMs, with
+that time and the last error, are:
+
+```sql
+SELECT id, name, owner_account_id, provider, region, billing_state,
+       metadata->'unconfirmed_delete' AS refused
+  FROM compute_vms
+ WHERE desired_state='deleted' AND deleted_at IS NULL
+   AND metadata ? 'unconfirmed_delete' AND NOT metadata ? 'provider_deleted_at';
+```
+
+A stop after provision failures has its own alert, "stop after provision
+failures still unfinished".
+
+## A deleted VM whose billing can't be closed
+
+Alert: "Managed compute VM is deleted, but its billing can't be closed".
+
+The provider confirmed the deletion at least a day ago, and closing the VM's
+billing still fails, with the error in the alert. It is charged until this is
+solved, and then only until the deletion: the worker keeps trying. Usually the
+owner's home bay can't be reached, or refuses the owner's billing.
 
 ## Upgrading to versioned volume billing
 

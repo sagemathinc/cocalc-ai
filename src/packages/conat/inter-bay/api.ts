@@ -1249,6 +1249,8 @@ export interface AccountLocalCloseDedicatedHostPurchaseSessionRequest {
   account_id: string;
   host_id: string;
   ended_at?: Date | string | number | null;
+  // Leave a purchase that began after ended_at as it is.
+  keep_newer?: boolean;
   // If given, a purchase opened for newer terms than these stays open.
   terms_version?: Date | string | number | null;
   // These terms, and any older ones, are over for this account: no purchase can
@@ -4237,14 +4239,15 @@ export interface InterBayAccountLocalApi
   setBillingProjection: (
     opts: AccountLocalSetBillingProjectionRequest,
   ) => Promise<void>;
-  // False if it was refused for its terms_version. (Bays from before this
-  // result return nothing.)
+  // Both: false if it was refused: it came too late (the ledger has a later
+  // period, or a purchase for newer terms), or its terms are over. Bays from
+  // before this result return nothing, which counts as applied.
   reconcileDedicatedHostPurchaseSession: (
     opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
   ) => Promise<boolean | void>;
   closeDedicatedHostPurchaseSession: (
     opts: AccountLocalCloseDedicatedHostPurchaseSessionRequest,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   recordDedicatedHostMeteredUsage: (
     opts: AccountLocalRecordDedicatedHostMeteredUsageRequest,
   ) => Promise<AccountLocalRecordDedicatedHostMeteredUsageResult>;

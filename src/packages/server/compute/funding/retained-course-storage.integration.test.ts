@@ -772,6 +772,14 @@ it("reports a kept resource until the provider confirms its deletion", async () 
       [f.id],
     );
     expect((await retained(f))?.problems[0]).toBe("DELETION NOT CONFIRMED");
+    if (kind === "vm") {
+      // confirmed, but its cleanup isn't done
+      await getPool().query(
+        `UPDATE compute_vms SET metadata=metadata || jsonb_build_object('provider_deleted_at',NOW()) WHERE id=$1`,
+        [f.id],
+      );
+      expect(await retained(f)).toBeUndefined();
+    }
     await getPool().query(
       `UPDATE ${table} SET state='deleted',deleted_at=clock_timestamp() WHERE id=$1`,
       [f.id],
