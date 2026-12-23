@@ -2482,6 +2482,22 @@ describe("one change at a time while billing is away", () => {
       effective_size_gb: 20,
       state: "resizing",
     });
+    // (not logged as done, nor tried again before the switch is billed)
+    const { rows: done } = await getPool().query(
+      "SELECT 1 FROM compute_resource_events WHERE resource_id=$1 AND action='resize' AND status='success'",
+      [id],
+    );
+    expect(done).toEqual([]);
+    await getPool().query(
+      "DELETE FROM compute_resource_work WHERE resource_id=$1",
+      [id],
+    );
+    await enqueueVolumeBillingFollowUps(id);
+    const { rows: queued } = await getPool().query(
+      "SELECT action FROM compute_resource_work WHERE resource_id=$1",
+      [id],
+    );
+    expect(queued).toEqual([{ action: "funding_transition" }]);
     await runQueued(id);
     expect(await row(id)).toMatchObject({ size_gb: 20, state: "ready" });
     expect((await purchases(id)).map((r) => [r.lane, r.rate])).toEqual([
@@ -2647,6 +2663,8 @@ describe("a larger disk that nobody asks for, and growth that doesn't end", () =
       expect(await row(id)).toMatchObject({
         state: "failed",
         error: expect.stringContaining("quota"),
+        // (what the provider has is still recorded)
+        metadata: { provider: { size_gb: 10 } },
       });
       await retryNow(id);
       expect(await sweep(id)).toEqual(["resize_volume"]);
@@ -2704,6 +2722,11 @@ describe("a larger disk that nobody asks for, and growth that doesn't end", () =
     expect(await runQueued(id)).toEqual(["resize_volume"]);
     expect(await sweep(id)).toEqual([]);
     near(await waits(id), 15, 5);
+    const asked = () =>
+      (inspectProviderComputeVolume as jest.Mock).mock.calls.length;
+    const before = asked();
+    await work(id, "resize_volume");
+    expect(asked()).toBe(before);
   });
 });
 

@@ -4944,11 +4944,11 @@ export function startComputeVmWorker(
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
   let giveUpSweepRunning = false;
-  let deletedVolumeBillingRunning = false;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
   let terminalFundingRunning = false;
   let terminalVolumeFundingRunning = false;
+  let deletedVolumeBillingRunning = false;
   let lastFundingMaintenance = 0;
   let lastVolumeFollowUps = 0;
   let queueSchemaReady = false;
