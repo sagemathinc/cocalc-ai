@@ -342,6 +342,16 @@ test("a problem that was found counts at once, whatever can't be read before or 
       expect(enam.problems).toEqual([]);
     }
   }
+  // one that is gone has no other problems
+  const { [WEUR]: gone, ...others } = r2;
+  r2 = others;
+  expect((await check())[0]).toEqual({
+    region: "weur",
+    bucket: WEUR,
+    problems: ["it doesn't exist"],
+  });
+  r2[WEUR] = gone;
+  await check();
   // the rest of it fails too: still bad
   r2[WEUR] = Object.fromEntries(Object.keys(bad).map((path) => [path, 500]));
   expect((await check())[0].unread).toHaveLength(5);
