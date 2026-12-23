@@ -50,7 +50,7 @@ export async function readProjectDeployPublicKey(
   }
 }
 
-async function readSourceSshConfig(project_id: string): Promise<string> {
+export async function readSourceSshConfig(project_id: string): Promise<string> {
   try {
     return await webapp_client.project_client.read_text_file({
       project_id,

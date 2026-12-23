@@ -342,7 +342,6 @@ describe("cloud /home configuration", () => {
         api_token: "admin-token",
         parent_access_key_id: "vm-home-key",
       },
-      bucketPrefix: "site",
     });
   });
 
@@ -351,7 +350,6 @@ describe("cloud /home configuration", () => {
       "r2_account_id",
       "r2_api_token",
       "managed_vm_home_r2_access_key_id",
-      "r2_bucket_prefix",
     ]) {
       expect(
         cloudHomeConfigFromSettings({ ...settings, [name]: " " }),

@@ -1354,10 +1354,18 @@ async function createProjectBackupOp({
     input: { project_id },
     status: "queued",
   });
+  // The backup is queued in the database; a lost message must not stop the host
+  // operation that waits for it.
   await publishLroSummary({
     scope_type: op.scope_type,
     scope_id: op.scope_id,
     summary: op,
+  }).catch((err) => {
+    logger.warn("failed to publish project backup summary", {
+      op_id: op.op_id,
+      project_id,
+      err: `${err}`,
+    });
   });
   publishLroEvent({
     scope_type: op.scope_type,
