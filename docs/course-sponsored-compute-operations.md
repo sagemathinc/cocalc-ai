@@ -217,10 +217,13 @@ instructor or the student.
 
 **The site's cost is shown, not booked.** There are no rows for it in
 `compute_site_funded_usage` or `purchases`. Once a day, admins get an alert with
-every course VM and volume past the end of its last hold, its estimated cost per
-month and so far, and the total. The estimate uses the confirmed size of a
-volume, never a growth that was only requested. The provider's invoice has the
-exact amounts.
+the course VMs and volumes past the end of a hold, their estimated cost per month
+and so far, and the total. If there are more than 200, the message has the first
+200 and the total of all, and the hub's log has all of them. The estimate uses
+the confirmed size of a volume, never a growth that was only requested. A grown
+volume has a hold for each growth: it is listed when the first of them ends, at
+its whole cost, marked `THE COURSE STILL PAYS FOR A PART` until the last one ends.
+The provider's invoice has the exact amounts.
 
 A resource is listed until the provider confirms its deletion, whether or not
 its settlement works. These problems are marked and listed first:
@@ -229,8 +232,11 @@ its settlement works. These problems are marked and listed first:
 - `HOLD STILL OPEN`: settled, but the instructor's credit is still held, for
   example because the network usage of the last run isn't measured yet.
 - `NOT CONFIRMED AS STOPPED`: priced at its running rate.
-- `CREATION NOT CONFIRMED`: the create was interrupted, so there may be a disk.
-- `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`.
+- `CREATION NOT CONFIRMED`: a VM's create was interrupted, or nothing says what
+  became of it, so there may be a disk; or a volume was never seen ready. This
+  includes volumes that the provider never got a request for.
+- `DELETION HELD`: see below.
+- `DELETION NOT CONFIRMED`, `FAILED`, `COST UNKNOWN`, `FUNDING CAN'T BE READ`.
 
 If no admin can be told, the worker logs an error and tries again after ten
 minutes.
@@ -242,17 +248,27 @@ audit reports this as `settlement_release_short`; the amounts are in the
 reservation's `pricing_snapshot.meter.release_short`. Any other failure, such as
 missing backing, stays marked until its cause is corrected.
 
-A worker from before this rule may have queued deletions because funding ended.
-They are taken back if no worker has begun them and nobody else asked for the
-deletion. During a rolling upgrade, an old worker can still delete until it is
-replaced.
+**Upgrading.** A worker from before this rule may have queued deletions because
+funding ended, and can still run them until it is replaced. So stop the old
+workers of a bay before starting the new ones. The new ones never send such a
+deletion to the provider. When they handle the resource:
+
+- If anything else asked for the deletion (its user, an expiry, other queued
+  work), it goes ahead.
+- If no work of the resource was begun since, the deletion is taken back: the
+  resource is stopped or ready again.
+- Otherwise a worker may have begun it. It is neither finished nor taken back,
+  and listed as `DELETION HELD`. Look at the provider's console. If the disk is
+  there, its user can delete it, or ask for it to be kept.
+
+Both are recorded in `compute_resource_events` with the action `funding_delete`,
+the status `kept` or `held`, and the reason.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
 A closed pool cannot be reopened. The owner can also switch a kept resource to
 personal funding, or delete it. A user's deletion, an explicit VM deletion
-deadline, account or project deletion, and personal funding deadlines still
-delete.
+deadline and personal funding deadlines still delete.
 
 ## Safe Disablement And Rollback
 
