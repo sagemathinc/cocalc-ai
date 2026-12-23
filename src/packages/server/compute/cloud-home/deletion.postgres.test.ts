@@ -713,19 +713,8 @@ describe("removing the objects", () => {
     }
   });
 
-  test("a credential is recorded, for every session, before anyone gets it", async () => {
-    const actual = jest.requireActual("./credentials");
-    const { id } = await makeHome();
-    const minted = async () =>
-      Response.json({
-        success: true,
-        result: {
-          accessKeyId: "ak",
-          secretAccessKey: "sk",
-          sessionToken: "st",
-        },
-      });
-    const opts = {
+  const actualMint = (id: string, opts = {}) =>
+    jest.requireActual("./credentials").mintCloudVolumeCredentials({
       r2: { account_id: "a", api_token: "t", parent_access_key_id: "p" },
       bucket: "b",
       volume_id: id,
@@ -733,25 +722,26 @@ describe("removing the objects", () => {
       vm_id: "",
       reason: "start",
       fetch_impl: async () => {
-        // (not before it exists)
+        // (not recorded before it exists)
         expect(await events(id, "cloud_home_credential_minted")).toEqual([]);
-        return await minted();
+        return Response.json({
+          success: true,
+          result: {
+            accessKeyId: "ak",
+            secretAccessKey: "sk",
+            sessionToken: "st",
+          },
+        });
       },
-    };
-    // the check before anything is removed sees it from another connection, also
-    // if the caller is in a transaction that is rolled back
-    await expect(
-      inTransaction(async () => {
-        const { credential_id, expires_at } =
-          await actual.mintCloudVolumeCredentials(opts);
-        expect(await events(id, "cloud_home_credential_minted")).toMatchObject([
-          { details: { credential_id, expires_at: expires_at.toISOString() } },
-        ]);
-        throw new Error("the caller failed");
-      }),
-    ).rejects.toThrow("the caller failed");
-    expect(await events(id, "cloud_home_credential_minted")).toHaveLength(1);
-    // it waits for that, however long it takes
+      ...opts,
+    });
+
+  test("a credential is recorded before anyone gets it, however long that takes", async () => {
+    const { id } = await makeHome();
+    const { credential_id, expires_at } = await actualMint(id);
+    expect(await events(id, "cloud_home_credential_minted")).toMatchObject([
+      { details: { credential_id, expires_at: expires_at.toISOString() } },
+    ]);
     let recorded = () => {};
     let got = false;
     let minting: Promise<unknown> | undefined;
@@ -760,9 +750,7 @@ describe("removing the objects", () => {
         asked();
         return new Promise<void>((resolve) => (recorded = resolve));
       };
-      minting = actual
-        .mintCloudVolumeCredentials({ ...opts, fetch_impl: minted, audit })
-        .then(() => (got = true));
+      minting = actualMint(randomUUID(), { audit }).then(() => (got = true));
       minting!.catch(reject);
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -770,6 +758,25 @@ describe("removing the objects", () => {
     recorded();
     expect(await minting).toBe(true);
   });
+
+  // The check before anything is removed sees it from another connection.
+  // (PGlite has only one session)
+  postgresTest(
+    "for every session, also if its caller's transaction is rolled back",
+    async () => {
+      const { id } = await makeHome();
+      await expect(
+        inTransaction(async () => {
+          const { credential_id } = await actualMint(id);
+          expect(
+            await events(id, "cloud_home_credential_minted"),
+          ).toMatchObject([{ details: { credential_id } }]);
+          throw new Error("the caller failed");
+        }),
+      ).rejects.toThrow("the caller failed");
+      expect(await events(id, "cloud_home_credential_minted")).toHaveLength(1);
+    },
+  );
 
   test("what counts as the volume's own", () => {
     const id = randomUUID();
