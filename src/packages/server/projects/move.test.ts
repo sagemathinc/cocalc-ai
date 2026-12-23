@@ -1019,6 +1019,7 @@ describe("moveProjectToHost", () => {
     });
     expect(stopProjectOnExplicitHostMock).toHaveBeenCalledWith({
       project_id: PROJECT_ID,
+      caller_timeout_ms: 3 * 60_000,
     });
     expect(deleteProjectDataOnHostMock).toHaveBeenCalledWith({
       project_id: PROJECT_ID,
