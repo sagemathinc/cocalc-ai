@@ -139,6 +139,32 @@ Table({
       desc: "When the final save was last attempted.",
     },
     last_restore_at: { type: "timestamp" },
+    push_started_at: {
+      type: "timestamp",
+      desc: "When a push last started, written before it runs and never cleared. From the first one on, the volume may have been saved: a server no longer starts from an empty folder because R2 has no HEAD.",
+    },
+    init_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How many times creating the repository was permitted: the number of the latest permit. Only that one's init can be recorded.",
+    },
+    head_paused_until: {
+      type: "timestamp",
+      desc: "The hub doesn't open the volume before this to read its HEAD, because the last read used up its time. Null after one that worked.",
+    },
+    head_pauses: {
+      type: "integer",
+      desc: "How many reads of HEAD in a row used up their time: each makes the next pause longer.",
+    },
+    push_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How many pushes were started, set together with push_started_at: the number of the latest. Only that one can be confirmed as a save.",
+    },
+    push_instance: {
+      type: "string",
+      desc: "The VM instance on which the push push_attempt was started.",
+    },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {
       type: "integer",
@@ -153,6 +179,10 @@ Table({
     last_push_error_at: {
       type: "timestamp",
       desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
+    },
+    emptied_at: {
+      type: "timestamp",
+      desc: "When a push saved an empty folder over the last confirmed save (HEAD in R2 then moved to a version without files). Until the next confirmed save, a restore doesn't accept a HEAD newer than head_generation.",
     },
     error: { type: "string", desc: "Last error, for the owner and ops." },
     stored_bytes: {
