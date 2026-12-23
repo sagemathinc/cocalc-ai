@@ -37,6 +37,7 @@ import { prepareCourseVmRestart } from "./vm-restart";
 import { requestScheduledVmState } from "../scheduled-stop";
 import type { VmPersonalFundingTerms } from "@cocalc/util/compute-vm-funding";
 import { elapse, observeRunning } from "./__tests__/elapse";
+import { auditFundingSnapshot } from "./reconciliation";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
 import * as exposure from "./exposure";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
@@ -1302,7 +1303,7 @@ it("renews a personal VM for a day without its hold drifting to the cap", async 
   const read = async () =>
     (
       await getPool().query(
-        `SELECT r.authorized_usd::float8 AS authorized,r.spent_usd::float8 AS spent,r.protected_usd::float8 AS protected,
+        `SELECT r.authorized_until,r.authorized_usd::float8 AS authorized,r.spent_usd::float8 AS spent,r.protected_usd::float8 AS protected,
       h.remaining_usd::float8 AS remaining,c.committed_usd::float8 AS committed,c.spent_usd::float8 AS consent_spent
       FROM compute_funding_reservations r JOIN account_funding_holds h ON h.id=r.personal_hold_id
       JOIN compute_vm_personal_consents c ON c.id=$2 WHERE r.id=$1`,
@@ -1318,6 +1319,16 @@ it("renews a personal VM for a day without its hold drifting to the cap", async 
   expect(held.remaining).toBeCloseTo(held.authorized - held.spent, 9);
   expect(held.committed).toBeCloseTo(held.remaining, 9);
   expect(held.consent_spent).toBeCloseTo(held.spent, 9);
+
+  const audit = async () =>
+    (
+      await auditFundingSnapshot(
+        getPool() as any,
+        f.student,
+        getConfiguredBayId(),
+      )
+    ).findings.map(({ code }) => code);
+  expect(await audit()).toEqual([]);
 
   // 0.05 too much, held everywhere: given back by the next renewal
   const inflate = async (held: string) => {
@@ -1389,7 +1400,21 @@ it("renews a personal VM for a day without its hold drifting to the cap", async 
   const before = await read();
   await serve();
   const kept = await read();
+  // (`serve` moved the old end 10.5 minutes into the past)
+  expect(+kept.authorized_until).toBeGreaterThan(
+    +before.authorized_until - 10.5 * 60_000 + 60_000,
+  );
   expect(kept.authorized).toBe(before.authorized);
+  // an admin can see it
+  expect(await audit()).toEqual(["personal_hold_reservation_mismatch"]);
+  await getPool().query(
+    "UPDATE compute_vm_personal_consents SET committed_usd=committed_usd-0.05 WHERE id=$1",
+    [f.consentId],
+  );
+  expect(await audit()).toEqual([
+    "personal_consent_reservation_mismatch",
+    "personal_hold_reservation_mismatch",
+  ]);
   expect(kept.remaining).toBeCloseTo(
     before.remaining - (kept.spent - before.spent),
     9,

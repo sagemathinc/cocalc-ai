@@ -103,6 +103,14 @@ export async function auditFundingSnapshot(
         FROM compute_funding_grants g JOIN compute_funding_pools p ON p.id=g.pool_id
         LEFT JOIN LATERAL (SELECT COALESCE(SUM(authorized_usd-spent_usd-released_usd),0) AS remaining FROM compute_funding_reservations WHERE grant_id=g.id) r ON true
         WHERE p.payer_account_id=$1 AND g.reserved_usd<>r.remaining
+      UNION ALL SELECT 'personal_hold_reservation_mismatch',r.resource_id::text,'Personal backing differs from what its resource reservation has left.'
+        FROM reservation_totals r JOIN account_funding_holds h ON h.id=r.personal_hold_id
+        WHERE h.remaining_usd<>r.authorized_usd-r.spent_usd-r.released_usd
+      UNION ALL SELECT 'personal_consent_reservation_mismatch',c.id::text,'Personal consent committed credit differs from its resource reservations.'
+        FROM compute_vm_personal_consents c
+        LEFT JOIN LATERAL (SELECT COALESCE(SUM(authorized_usd-spent_usd-released_usd),0) AS remaining FROM reservation_totals
+          WHERE pricing_snapshot#>>'{binding,source,consent_id}'=c.id::text) r ON true
+        WHERE c.payer_account_id=$1 AND c.committed_usd<>r.remaining
       UNION ALL SELECT 'reservation_purchase_mismatch',id::text,'Reservation spending differs from attributed purchases.'
         FROM reservation_totals WHERE spent_usd<>attributed_charged
       UNION ALL SELECT 'purchase_attribution_mismatch',a.purchase_id::text,'Attributed amount or payer differs from the purchase ledger.'

@@ -38,6 +38,7 @@ import {
   requireCourseVolumeService,
   reserveCourseVolume,
 } from "./volume-funding";
+import * as exposure from "./exposure";
 import { elapse, observeRunning } from "./__tests__/elapse";
 import { setPolicy } from "./__tests__/policy-source";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
@@ -411,7 +412,7 @@ it("a grant that can pay for months keeps its disk in service", async () => {
   expect(h.authorized).toBeCloseTo(0.21, 9);
 }, 120_000);
 
-it("an exhausted grant still ends service: the VM stops, and the disk is deleted 72 h later", async () => {
+it("an exhausted grant still ends service: the VM stops, and the disk is kept but no longer held for 72 h later", async () => {
   // 0.02/h: 72 h of storage is 1.45, which leaves about 7 hours of service
   const f = await volumeFixture(0.02, "1.6");
   let ended: number | undefined;
@@ -439,8 +440,10 @@ it("an exhausted grant still ends service: the VM stops, and the disk is deleted
   ).rejects.toThrow(/protected storage/);
   await elapse([f.payer, f.student], 73 * 60);
   await enqueueCourseVolumeDeadlines();
-  expect((await f.read()).desired_state).toBe("deleted");
-  expect(await work(f.id)).toEqual(["delete_volume"]);
+  await meterCourseVolume(await f.read());
+  expect((await f.read()).desired_state).toBe("ready");
+  expect(await work(f.id)).toEqual([]);
+  expect(await budgets(f)).toMatchObject({ left: 0, pool: 0, grant: 0 });
 }, 120_000);
 
 it("refuses a renewal that needs more than the grant has left, and changes nothing", async () => {
@@ -488,6 +491,60 @@ it("adds nothing to a hold that is already too large, and returns the excess", a
   expect(row.left).toBeGreaterThanOrEqual(row.protected);
   expect(row.protected).toBeGreaterThan(0);
 });
+
+it.each([
+  ["as large as needed", 0],
+  ["too large", 6],
+])(
+  "doesn't extend a hold that is already %s when the rollout doesn't admit service",
+  async (_name, excess) => {
+    const f = await volumeFixture(GB_HOUR);
+    await serve(f, 1);
+    if (excess) await inflate(f, excess, excess / 2);
+    await elapse([f.payer, f.student], 10.5);
+    const state = async () =>
+      (
+        await getPool().query(
+          `SELECT to_jsonb(r) AS r,to_jsonb(p) AS p,to_jsonb(g) AS g,
+            v.metadata#>'{billing,course_funding,binding}' AS binding
+            FROM compute_funding_reservations r JOIN compute_funding_pools p ON p.id=r.pool_id
+            JOIN compute_funding_grants g ON g.id=r.grant_id JOIN compute_volumes v ON v.id=r.resource_id
+            WHERE r.resource_id=$1`,
+          [f.id],
+        )
+      ).rows[0];
+    const before = await state();
+    for (const budget of [
+      { limit_usd: "100", expires_at: Date.now() - 1 },
+      { limit_usd: "0" },
+    ]) {
+      const load = jest
+        .spyOn(exposure, "loadFundingExposureBudget")
+        .mockResolvedValue(budget);
+      try {
+        // (what is authorized still runs)
+        await requireCourseVolumeService(await f.read(), false, true);
+        expect(load).toHaveBeenCalledTimes(1);
+      } finally {
+        load.mockRestore();
+      }
+      expect(await state()).toEqual(before);
+    }
+    // admitted again: extended without holding more
+    await requireCourseVolumeService(await f.read(), false, true);
+    const after = await state();
+    expect(Date.parse(after.r.authorized_until)).toBeGreaterThan(
+      Date.parse(before.r.authorized_until),
+    );
+    expect(after.binding.authorized_until).not.toBe(
+      before.binding.authorized_until,
+    );
+    expect(Number(after.r.authorized_usd)).toBeCloseTo(
+      Number(before.r.authorized_usd) - excess,
+      9,
+    );
+  },
+);
 
 it.each(["pool", "grant"] as const)(
   "keeps an excess that the %s doesn't have set aside, and still renews",

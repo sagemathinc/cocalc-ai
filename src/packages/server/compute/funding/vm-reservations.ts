@@ -148,7 +148,9 @@ export function heldForEgress(egress_usd = "0"): string {
  * and consent) still set aside. The excess is given back only if each covers
  * all this reservation has left; then each still covers it afterwards. If one
  * doesn't, their accounting differs (logged, and the reconciliation audit
- * reports it): the excess stays held, and the renewal goes on.
+ * reports it: a grant, a personal hold or a consent that differs from its
+ * reservations, a pool that differs from its grants): the excess stays held,
+ * and the renewal goes on.
  */
 export function renewedVmFundingHold(
   reservation: Pick<
