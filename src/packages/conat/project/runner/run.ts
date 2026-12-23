@@ -7,6 +7,7 @@ Tests are in
 
 */
 
+import { assertStopPermitted } from "./stop-permits";
 import { type Client } from "@cocalc/conat/core/client";
 import state, { type ProjectStatus } from "./state";
 import { until } from "@cocalc/util/async-utils";
@@ -55,6 +56,7 @@ export interface Options {
     localPath: LocalPathFunction;
     sshServers?: SshServersFunction;
     force?: boolean;
+    permit?: string;
   }) => Promise<void>;
 
   // get the status of a project here.
@@ -108,6 +110,8 @@ export interface API {
   stop: (opts?: {
     project_id: string;
     force?: boolean;
+    /** See stop-permits.ts. */
+    permit?: string;
   }) => Promise<ProjectStatus>;
   status: (opts?: { project_id: string }) => Promise<ProjectStatus>;
   move: (opts?: { force?: boolean }) => Promise<void>;
@@ -173,8 +177,10 @@ export async function server(options: Options) {
       return s;
     },
 
-    async stop(opts: { project_id: string; force?: boolean }) {
+    async stop(opts: { project_id: string; force?: boolean; permit?: string }) {
       logger.debug("stop", opts);
+      // before the state changes: it may already be that of the next start
+      assertStopPermitted(opts);
       projects.set(opts.project_id, { server: id, state: "stopping" } as const);
       try {
         await stop({

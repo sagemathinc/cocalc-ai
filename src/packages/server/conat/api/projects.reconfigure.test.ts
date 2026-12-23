@@ -187,6 +187,19 @@ describe("course reconfiguration LRO admission", () => {
     expect(triggerWorkerMock).not.toHaveBeenCalled();
   });
 
+  it.each<[string, () => Promise<void>]>([
+    ["lost", () => Promise.reject(new Error("timeout"))],
+    ["never answered", () => new Promise(() => {})],
+  ])("starts the worker when the first message is %s", async (_, send) => {
+    publishLroSummaryMock = jest.fn(send);
+    const { reconfigureCourseProjects } = await import("./projects");
+    await expect(
+      reconfigureCourseProjects(request(STUDENT_PROJECT_ID)),
+    ).resolves.toMatchObject({ op_id: "op-1" });
+    expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+    expect(triggerWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
   it("recovers assigned project ids without changing desired-state identity", async () => {
     const { reconfigureCourseProjects } = await import("./projects");
     await reconfigureCourseProjects(request());
