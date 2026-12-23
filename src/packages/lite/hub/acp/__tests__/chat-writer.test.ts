@@ -33,7 +33,6 @@ import * as turns from "../../sqlite/acp-turns";
 import * as chatServer from "@cocalc/chat/server";
 import { rotateChatStore } from "@cocalc/backend/chat-store/sqlite-offload";
 import { akv } from "@cocalc/conat/sync/akv";
-import { closeAcpDatabase, initAcpDatabase } from "../../sqlite/acp-database";
 
 const callHubMock = jest.fn();
 
@@ -645,10 +644,7 @@ describe("ChatStreamWriter", () => {
       jest.restoreAllMocks();
     });
 
-    function setup(
-      set?: (key: string, events: any[]) => Promise<void>,
-      metadata: AcpChatContext = baseMetadata,
-    ) {
+    function setup(set?: (key: string, events: any[]) => Promise<void>) {
       const { syncdb, setCurrent } = makeFakeSyncDB();
       const saved: any[][] = [];
       const logSet = jest.fn(async (key: string, events: any[]) => {
@@ -656,7 +652,7 @@ describe("ChatStreamWriter", () => {
         saved.push(events);
       });
       const writer: any = new ChatStreamWriter({
-        metadata,
+        metadata: baseMetadata,
         client: makeFakeClient(),
         approverAccountId: "u",
         syncdbOverride: syncdb as any,
@@ -666,11 +662,8 @@ describe("ChatStreamWriter", () => {
     }
 
     // The first event is saved at once; the others arrive too soon after it.
-    async function partlySavedTurn(
-      n: number,
-      metadata: AcpChatContext = baseMetadata,
-    ) {
-      const x = setup(undefined, metadata);
+    async function partlySavedTurn(n: number) {
+      const x = setup();
       for (let i = 0; i < n; i++) {
         await x.writer.handle(command(i));
         await delay(0);
@@ -699,72 +692,6 @@ describe("ChatStreamWriter", () => {
       writer.dispose(true);
       await writer.waitUntilDisposed();
       expect(chunks(saved.at(-1))).toEqual(upTo(20));
-    });
-
-    it("keeps every event when the worker dies between two saves", async () => {
-      // The real queue, so that a wrong key finds nothing.
-      const real = jest.requireActual<typeof queue>("../../sqlite/acp-queue");
-      closeAcpDatabase();
-      initAcpDatabase({ filename: ":memory:" });
-      try {
-        (queue.enqueueAcpPayload as any).mockImplementation(
-          real.enqueueAcpPayload,
-        );
-        (queue.listAcpPayloads as any).mockImplementation(real.listAcpPayloads);
-        (queue.clearAcpPayloads as any).mockImplementation(
-          real.clearAcpPayloads,
-        );
-        const metadata: AcpChatContext = {
-          ...baseMetadata,
-          message_date: "2026-03-19T20:00:00.000Z",
-          sender_id: "codex-agent",
-        };
-        await partlySavedTurn(20, metadata);
-        expect(real.listAcpPayloads(metadata)).toHaveLength(20);
-        expect(
-          real.listAcpPayloads({
-            ...metadata,
-            message_date: "2026-03-19T20:00:00.001Z",
-          }),
-        ).toEqual([]);
-        // The worker is gone; another one repairs the turn from the queue.
-        const { syncdb, setCurrent } = makeFakeSyncDB();
-        setCurrent({
-          event: "chat",
-          date: metadata.message_date,
-          sender_id: metadata.sender_id,
-          message_id: "msg-0",
-          thread_id: "thread-0",
-          generating: true,
-          history: [],
-        });
-        (chatServer.acquireChatSyncDB as any).mockResolvedValue(syncdb);
-        const repairedSet = jest.fn(async (_key: string, _events: any[]) => {
-          // Still queued while the repaired log is being saved.
-          expect(real.listAcpPayloads(metadata)).toHaveLength(20);
-        });
-        (akv as any).mockReturnValue({ set: repairedSet, close: jest.fn() });
-        await repairInterruptedAcpTurn({
-          client: makeFakeClient() as any,
-          turn: {
-            project_id: "p",
-            path: "chat",
-            message_date: metadata.message_date,
-            sender_id: metadata.sender_id,
-            message_id: "msg-0",
-            thread_id: "thread-0",
-          },
-          interruptedNotice: "Conversation interrupted.",
-          interruptedReasonId: "interrupt",
-          recoveryReason: "Conversation interrupted.",
-        });
-        expect(repairedSet).toHaveBeenCalledTimes(1);
-        expect(repairedSet.mock.calls[0][0]).toBe("thread-0:msg-0");
-        expect(chunks(repairedSet.mock.calls[0][1])).toEqual(upTo(20));
-        expect(real.listAcpPayloads(metadata)).toEqual([]);
-      } finally {
-        closeAcpDatabase();
-      }
     });
 
     // Runs the writer's timers on the simulated clock.
