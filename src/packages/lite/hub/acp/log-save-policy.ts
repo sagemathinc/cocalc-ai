@@ -13,10 +13,12 @@
 // Nothing depends on these saves alone: every event is also queued in the
 // worker's local database until the turn's final save, and clients follow a
 // running turn through its live stream. That stream keeps only the newest
-// events, though, so a save is also due before unsaved events can leave it.
+// events, though, so once much is unsaved a save is due at once, whatever the
+// wait.
 
 export interface LogSaveLimits {
-  // The shortest wait between two saves, counted from the end of the first.
+  // The usual shortest wait between two saves, counted from the end of the
+  // first, and always the shortest one after a failed save.
   minIntervalMs: number;
   // The longest wait, however large the log is.
   maxIntervalMs: number;
@@ -26,7 +28,7 @@ export interface LogSaveLimits {
   slowSaveFactor: number;
   // Save once this much is unsaved. Must be below the live stream's limits.
   maxUnsavedBytes: number;
-  maxUnsavedEvents: number;
+  maxUnsavedMessages: number;
 }
 
 export interface LogSaveState {
@@ -34,11 +36,17 @@ export interface LogSaveState {
   // End of the last save attempt; undefined before the first.
   lastSaveEndedAt?: number;
   lastSaveDurationMs: number;
+  lastSaveFailed: boolean;
   // Size of all events received so far. Text that streams in small pieces is
   // joined in the saved log, so a save can write less than this.
   logBytes: number;
   unsavedBytes: number;
   unsavedEvents: number;
+  // Live stream messages since the last save; one can hold several events.
+  unsavedMessages: number;
+  // Some unsaved events are not in the local database, so that until the next
+  // save this process has the only copy.
+  unsavedOnlyInMemory: boolean;
 }
 
 export function logSaveIntervalMs(
@@ -57,19 +65,23 @@ export function logSaveIntervalMs(
   );
 }
 
-export function isLogSaveDue(
+// Milliseconds until the next save is due, 0 if it is due now, undefined if
+// everything is saved.
+export function logSaveDelayMs(
   state: LogSaveState,
   limits: LogSaveLimits,
-): boolean {
-  if (state.unsavedEvents <= 0) return false;
-  if (state.lastSaveEndedAt == null) return true;
-  const waited = state.now - state.lastSaveEndedAt;
-  if (waited < limits.minIntervalMs) return false;
-  return (
+): number | undefined {
+  if (state.unsavedEvents <= 0) return undefined;
+  if (state.lastSaveEndedAt == null) return 0;
+  const large =
     state.unsavedBytes >= limits.maxUnsavedBytes ||
-    state.unsavedEvents >= limits.maxUnsavedEvents ||
-    waited >= logSaveIntervalMs(state, limits)
-  );
+    state.unsavedMessages >= limits.maxUnsavedMessages;
+  if (large && !state.lastSaveFailed) return 0;
+  const wait =
+    large || state.unsavedOnlyInMemory
+      ? limits.minIntervalMs
+      : logSaveIntervalMs(state, limits);
+  return Math.max(0, state.lastSaveEndedAt + wait - state.now);
 }
 
 // Bytes, not characters: that is what the live stream's limit counts, and

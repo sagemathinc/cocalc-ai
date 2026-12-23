@@ -4,8 +4,8 @@
  */
 
 import {
-  isLogSaveDue,
   jsonBytes,
+  logSaveDelayMs,
   logSaveIntervalMs,
   type LogSaveLimits,
   type LogSaveState,
@@ -20,7 +20,7 @@ const LIMITS: LogSaveLimits = {
   bytesPerSecond: 32 * 1024,
   slowSaveFactor: 20,
   maxUnsavedBytes: LIVE_STREAM_BYTES / 2,
-  maxUnsavedEvents: LIVE_STREAM_EVENTS / 2,
+  maxUnsavedMessages: LIVE_STREAM_EVENTS / 2,
 };
 // The previous rule: every 30 s, counted from the start of a save.
 const EVERY_30S: LogSaveLimits = {
@@ -33,11 +33,16 @@ const state = (x: Partial<LogSaveState> = {}): LogSaveState => ({
   now: 1_000_000,
   lastSaveEndedAt: 1_000_000 - 31_000,
   lastSaveDurationMs: 0,
+  lastSaveFailed: false,
   logBytes: 1000,
   unsavedBytes: 100,
   unsavedEvents: 1,
+  unsavedMessages: 1,
+  unsavedOnlyInMemory: false,
   ...x,
 });
+const isLogSaveDue = (x: LogSaveState, limits: LogSaveLimits): boolean =>
+  logSaveDelayMs(x, limits) === 0;
 
 // Runs a turn on a simulated clock; saves take saveMs.
 function simulate({
@@ -67,9 +72,12 @@ function simulate({
           now,
           lastSaveEndedAt,
           lastSaveDurationMs: saves > 0 ? saveMs : 0,
+          lastSaveFailed: false,
+          unsavedOnlyInMemory: false,
           logBytes: n * eventBytes,
           unsavedBytes: (n - savedEvents) * eventBytes,
           unsavedEvents: n - savedEvents,
+          unsavedMessages: n - savedEvents,
         },
         limits,
       );
@@ -121,8 +129,29 @@ describe("when to save a running turn's activity log", () => {
       isLogSaveDue(state({ ...large, unsavedBytes: 4 * MB }), LIMITS),
     ).toBe(true);
     expect(
-      isLogSaveDue(state({ ...large, unsavedEvents: 2_500 }), LIMITS),
+      isLogSaveDue(state({ ...large, unsavedMessages: 2_500 }), LIMITS),
     ).toBe(true);
+  });
+
+  it("does not wait at all when much is unsaved, except after a failed save", () => {
+    const justSaved = { lastSaveEndedAt: 1_000_000, unsavedBytes: 4 * MB };
+    expect(logSaveDelayMs(state(justSaved), LIMITS)).toBe(0);
+    expect(
+      logSaveDelayMs(state({ ...justSaved, lastSaveFailed: true }), LIMITS),
+    ).toBe(30_000);
+  });
+
+  it("says when the next save is due", () => {
+    expect(logSaveDelayMs(state({ unsavedEvents: 0 }), LIMITS)).toBe(undefined);
+    const x = { lastSaveEndedAt: 1_000_000 - 20_000, logBytes: 4 * MB };
+    expect(logSaveDelayMs(state(x), LIMITS)).toBe(108_000);
+    // The database has no copy of these events: do not wait longer than 30 s.
+    expect(
+      logSaveDelayMs(state({ ...x, unsavedOnlyInMemory: true }), LIMITS),
+    ).toBe(10_000);
+    expect(logSaveDelayMs(state({ ...x, logBytes: 500 * MB }), LIMITS)).toBe(
+      580_000,
+    );
   });
 
   it("counts bytes, not characters", () => {

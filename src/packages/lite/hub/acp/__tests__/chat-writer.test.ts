@@ -33,6 +33,7 @@ import * as turns from "../../sqlite/acp-turns";
 import * as chatServer from "@cocalc/chat/server";
 import { rotateChatStore } from "@cocalc/backend/chat-store/sqlite-offload";
 import { akv } from "@cocalc/conat/sync/akv";
+import { closeAcpDatabase, initAcpDatabase } from "../../sqlite/acp-database";
 
 const callHubMock = jest.fn();
 
@@ -644,7 +645,10 @@ describe("ChatStreamWriter", () => {
       jest.restoreAllMocks();
     });
 
-    function setup(set?: (key: string, events: any[]) => Promise<void>) {
+    function setup(
+      set?: (key: string, events: any[]) => Promise<void>,
+      metadata: AcpChatContext = baseMetadata,
+    ) {
       const { syncdb, setCurrent } = makeFakeSyncDB();
       const saved: any[][] = [];
       const logSet = jest.fn(async (key: string, events: any[]) => {
@@ -652,7 +656,7 @@ describe("ChatStreamWriter", () => {
         saved.push(events);
       });
       const writer: any = new ChatStreamWriter({
-        metadata: baseMetadata,
+        metadata,
         client: makeFakeClient(),
         approverAccountId: "u",
         syncdbOverride: syncdb as any,
@@ -662,8 +666,11 @@ describe("ChatStreamWriter", () => {
     }
 
     // The first event is saved at once; the others arrive too soon after it.
-    async function partlySavedTurn(n: number) {
-      const x = setup();
+    async function partlySavedTurn(
+      n: number,
+      metadata: AcpChatContext = baseMetadata,
+    ) {
+      const x = setup(undefined, metadata);
       for (let i = 0; i < n; i++) {
         await x.writer.handle(command(i));
         await delay(0);
@@ -695,42 +702,220 @@ describe("ChatStreamWriter", () => {
     });
 
     it("keeps every event when the worker dies between two saves", async () => {
-      const queued: AcpStreamMessage[] = [];
-      (queue.enqueueAcpPayload as any).mockImplementation(
-        (_context: any, payload: AcpStreamMessage) => queued.push(payload),
-      );
-      await partlySavedTurn(20);
-      // The worker is gone; another one repairs the turn from the queue.
-      const { syncdb, setCurrent } = makeFakeSyncDB();
-      setCurrent({
-        event: "chat",
-        date: "2026-03-19T20:00:00.000Z",
-        sender_id: "codex-agent",
-        message_id: "msg-0",
-        thread_id: "thread-0",
-        generating: true,
-        history: [],
-      });
-      (chatServer.acquireChatSyncDB as any).mockResolvedValue(syncdb);
-      (queue.listAcpPayloads as any).mockImplementation(() => [...queued]);
-      const repairedSet = jest.fn(async (_key: string, _events: any[]) => {});
-      (akv as any).mockReturnValue({ set: repairedSet, close: jest.fn() });
-      await repairInterruptedAcpTurn({
-        client: makeFakeClient() as any,
-        turn: {
-          project_id: "p",
-          path: "chat",
+      // The real queue, so that a wrong key finds nothing.
+      const real = jest.requireActual<typeof queue>("../../sqlite/acp-queue");
+      closeAcpDatabase();
+      initAcpDatabase({ filename: ":memory:" });
+      try {
+        (queue.enqueueAcpPayload as any).mockImplementation(
+          real.enqueueAcpPayload,
+        );
+        (queue.listAcpPayloads as any).mockImplementation(real.listAcpPayloads);
+        (queue.clearAcpPayloads as any).mockImplementation(
+          real.clearAcpPayloads,
+        );
+        const metadata: AcpChatContext = {
+          ...baseMetadata,
           message_date: "2026-03-19T20:00:00.000Z",
           sender_id: "codex-agent",
+        };
+        await partlySavedTurn(20, metadata);
+        expect(real.listAcpPayloads(metadata)).toHaveLength(20);
+        expect(
+          real.listAcpPayloads({
+            ...metadata,
+            message_date: "2026-03-19T20:00:00.001Z",
+          }),
+        ).toEqual([]);
+        // The worker is gone; another one repairs the turn from the queue.
+        const { syncdb, setCurrent } = makeFakeSyncDB();
+        setCurrent({
+          event: "chat",
+          date: metadata.message_date,
+          sender_id: metadata.sender_id,
           message_id: "msg-0",
           thread_id: "thread-0",
-        },
-        interruptedNotice: "Conversation interrupted.",
-        interruptedReasonId: "interrupt",
-        recoveryReason: "Conversation interrupted.",
+          generating: true,
+          history: [],
+        });
+        (chatServer.acquireChatSyncDB as any).mockResolvedValue(syncdb);
+        const repairedSet = jest.fn(async (_key: string, _events: any[]) => {
+          // Still queued while the repaired log is being saved.
+          expect(real.listAcpPayloads(metadata)).toHaveLength(20);
+        });
+        (akv as any).mockReturnValue({ set: repairedSet, close: jest.fn() });
+        await repairInterruptedAcpTurn({
+          client: makeFakeClient() as any,
+          turn: {
+            project_id: "p",
+            path: "chat",
+            message_date: metadata.message_date,
+            sender_id: metadata.sender_id,
+            message_id: "msg-0",
+            thread_id: "thread-0",
+          },
+          interruptedNotice: "Conversation interrupted.",
+          interruptedReasonId: "interrupt",
+          recoveryReason: "Conversation interrupted.",
+        });
+        expect(repairedSet).toHaveBeenCalledTimes(1);
+        expect(repairedSet.mock.calls[0][0]).toBe("thread-0:msg-0");
+        expect(chunks(repairedSet.mock.calls[0][1])).toEqual(upTo(20));
+        expect(real.listAcpPayloads(metadata)).toEqual([]);
+      } finally {
+        closeAcpDatabase();
+      }
+    });
+
+    // Runs the writer's timers on the simulated clock.
+    function useTimers() {
+      const timers: { at: number; run: () => void }[] = [];
+      const { setTimeout: set, clearTimeout: clear } = global;
+      jest.spyOn(global, "setTimeout").mockImplementation(((
+        run: () => void,
+        ms = 0,
+      ) => {
+        if (ms < 5_000) return set(run, ms);
+        const timer: any = { at: now + ms, run, unref: () => timer };
+        timers.push(timer);
+        return timer;
+      }) as any);
+      jest.spyOn(global, "clearTimeout").mockImplementation(((timer: any) => {
+        const i = timers.indexOf(timer);
+        if (i >= 0) timers.splice(i, 1);
+        else if (timer?.at == null) clear(timer);
+      }) as any);
+      return async (ms: number) => {
+        now += ms;
+        for (const timer of timers.filter(({ at }) => at <= now)) {
+          timers.splice(timers.indexOf(timer), 1);
+          timer.run();
+        }
+        await delay(5);
+      };
+    }
+
+    const bigCommand = (n: number, megabytes: number) =>
+      command(n, megabytes * 1024 * 1024);
+
+    it("saves a log that has gone quiet", async () => {
+      const advance = useTimers();
+      const { saved } = await partlySavedTurn(20);
+      await advance(29_000);
+      expect(saved).toHaveLength(1);
+      await advance(1_000);
+      expect(saved).toHaveLength(2);
+      expect(chunks(saved[1])).toEqual(upTo(20));
+      // Nothing is unsaved now, so nothing is planned.
+      await advance(3_600_000);
+      expect(saved).toHaveLength(2);
+    });
+
+    it("saves a burst that came during a slow save as soon as that ends", async () => {
+      const advance = useTimers();
+      const finish: (() => void)[] = [];
+      const { writer, saved, logSet } = setup(
+        () => new Promise<void>((resolve) => finish.push(resolve)),
+      );
+      await writer.handle(command(0));
+      await waitForCondition(() => finish.length === 1);
+      await advance(10_000);
+      await writer.handle(bigCommand(1, 5));
+      await advance(10_000);
+      expect(logSet).toHaveBeenCalledTimes(1);
+      finish[0]();
+      // Silence from here on.
+      await waitForCondition(() => finish.length === 2);
+      expect(chunks(logSet.mock.calls[1][1])).toEqual([0, 1]);
+      await advance(5_000);
+      await writer.handle(bigCommand(2, 1));
+      finish[1]();
+      await delay(5);
+      expect(saved).toHaveLength(2);
+      expect(logSet).toHaveBeenCalledTimes(2);
+      // At most 10 minutes after the last save, although nothing arrives.
+      await advance(600_000);
+      await waitForCondition(() => finish.length === 3);
+      expect(chunks(logSet.mock.calls[2][1])).toEqual([0, 1, 2]);
+      finish[2]();
+      await delay(5);
+    });
+
+    it("saves 4 MB at once, also right after a save", async () => {
+      useTimers();
+      const { writer, saved } = await partlySavedTurn(2);
+      now += 1_000;
+      await writer.handle(bigCommand(2, 5));
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2]);
+    });
+
+    it("waits after a failed save, however much is unsaved", async () => {
+      const advance = useTimers();
+      let fail = false;
+      const { writer, saved, logSet } = setup(async () => {
+        if (fail) throw Error("no");
       });
-      expect(repairedSet.mock.calls[0][0]).toBe("thread-0:msg-0");
-      expect(chunks(repairedSet.mock.calls[0][1])).toEqual(upTo(20));
+      await writer.handle(command(0));
+      await waitForCondition(() => saved.length === 1);
+      await delay(0);
+      fail = true;
+      await writer.handle(bigCommand(1, 5));
+      await waitForCondition(() => writer.lastLogSaveFailed);
+      await waitForCondition(() => !writer.pendingLogCheckpoint);
+      const tries = logSet.mock.calls.length;
+      fail = false;
+      await advance(29_000);
+      await writer.handle(command(2));
+      await delay(5);
+      expect(logSet).toHaveBeenCalledTimes(tries);
+      await advance(1_000);
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2]);
+    });
+
+    it("waits at most 30 s while the queue has no copy of an event", async () => {
+      const advance = useTimers();
+      const { writer, saved } = await partlySavedTurn(2);
+      await writer.handle(bigCommand(2, 5));
+      await waitForCondition(() => saved.length === 2);
+      await delay(0);
+      // This log is large enough to wait 160 s.
+      (queue.enqueueAcpPayload as any).mockImplementationOnce(() => {
+        throw Error("disk full");
+      });
+      await writer.handle(command(3));
+      await advance(30_000);
+      expect(saved).toHaveLength(3);
+      await writer.handle(command(4));
+      await advance(30_000);
+      expect(saved).toHaveLength(3);
+      await advance(131_000);
+      expect(saved).toHaveLength(4);
+    });
+
+    it("does not save again and again for events the log does not show", async () => {
+      const advance = useTimers();
+      const { writer, saved } = await partlySavedTurn(2);
+      await advance(30_000);
+      expect(saved).toHaveLength(2);
+      await writer.handle({ type: "usage", usage: {}, seq: 2 } as any);
+      expect(writer.logEventCount).toBeGreaterThan(writer.savedLogEventCount);
+      await advance(600_000);
+      expect(writer.logEventCount).toBe(writer.savedLogEventCount);
+      expect(writer.logSaveTimer).toBe(undefined);
+      expect(saved).toHaveLength(2);
+    });
+
+    it("plans no save once it is disposed", async () => {
+      const advance = useTimers();
+      const { writer, saved } = await partlySavedTurn(3);
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      const n = saved.length;
+      expect(writer.logSaveTimer).toBe(undefined);
+      await advance(600_000);
+      expect(saved).toHaveLength(n);
     });
 
     it("waits after a slow save, never overlaps saves, and picks up what arrived meanwhile", async () => {
