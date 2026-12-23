@@ -26,4 +26,29 @@ describe("volumeBillingTermsStart", () => {
       } as any),
     ).toEqual(t1);
   });
+
+  it("growth is charged from when the provider confirmed it, a later repricing from its own time", () => {
+    const start = (resized_at: Date, rate_since: Date) =>
+      volumeBillingTermsStart({
+        ready_at: new Date("2026-11-30T00:00:00Z"),
+        resized_at,
+        metadata: { billing: { rate_since: rate_since.toISOString() } },
+      } as any);
+    expect(start(t1, t0)).toEqual(t1);
+    expect(start(t0, t1)).toEqual(t1);
+  });
+
+  it("a switch with no time of its own: from the last billing update, only while billing is closed or mid-switch", () => {
+    const start = (billing_state: string, funding_since?: string) =>
+      volumeBillingTermsStart({
+        ready_at: t0,
+        billing_updated_at: t1,
+        billing_state,
+        metadata: { billing: { funding_since } },
+      } as any);
+    expect(start("transitioning")).toEqual(t1);
+    expect(start("closed")).toEqual(t1);
+    expect(start("storage")).toEqual(t0);
+    expect(start("transitioning", t0.toISOString())).toEqual(t0);
+  });
 });

@@ -15,10 +15,25 @@
 import type { ComputeVolumeRow } from "./types";
 
 /** Where a purchase for the volume's current terms starts: the latest of
- * ready_at, the last rate change and the last funding switch. */
+ * ready_at, the last rate change, the last growth the provider confirmed and
+ * the last funding switch. */
 export function volumeBillingTermsStart(volume: ComputeVolumeRow): Date {
   const billing = (volume.metadata as any)?.billing;
-  const times = [volume.ready_at, billing?.rate_since, billing?.funding_since]
+  const times = [
+    volume.ready_at,
+    billing?.rate_since,
+    // (growth is written with its rate when it is requested, but the larger
+    //  disk exists, and is charged, only once the provider has grown it)
+    volume.resized_at,
+    billing?.funding_since,
+    // (a switch made before funding_since was kept, whose purchase never
+    //  opened: the old funding was billed up to here)
+    billing?.funding_since == null &&
+    (volume.billing_state === "transitioning" ||
+      volume.billing_state === "closed")
+      ? volume.billing_updated_at
+      : null,
+  ]
     .map((t) => (t == null ? NaN : new Date(t).valueOf()))
     .filter((t) => Number.isFinite(t));
   return times.length ? new Date(Math.max(...times)) : new Date();

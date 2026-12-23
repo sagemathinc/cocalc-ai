@@ -9,7 +9,7 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { withFundingAccountTransaction } from "./backing";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { setPolicy } from "./__tests__/policy-source";
-import { handleComputeWork } from "../worker";
+import { enqueueVolumeBillingFollowUps, handleComputeWork } from "../worker";
 import { getComputeVolumeById, updateComputeVolume } from "../volume-db";
 import {
   ensureProviderComputeVolume,
@@ -276,6 +276,48 @@ it("reserves growth before resize, replays its operation, and starts incremental
     grant_id: f.source.grant_id,
   });
   expect(publicVolumeFundingStatus(grown)!.payer_account_id).toBeUndefined();
+});
+
+it("a course volume that grew keeps to its course funding: no billing follow-up, no terms of its own, no purchase for the student", async () => {
+  const f = await fixture();
+  await work(f.id, "provision_volume");
+  await reserveCourseVolumeGrowth((await getComputeVolumeById(f.id))!, {
+    operation_id: randomUUID(),
+    expected_funding_version: f.epoch,
+    size_gb: 20,
+    rate: { hourly_cost_usd: "0.02", pricing_snapshot: { provider: "gcp" } },
+  });
+  (inspectProviderComputeVolume as jest.Mock).mockResolvedValue({
+    size_gb: 20,
+    users: [],
+  });
+  await work(f.id, "resize_volume");
+  const { billing } = (await getComputeVolumeById(f.id))!.metadata;
+  expect(billing.course_funding.growth[0].started_at).toBeDefined();
+  expect(billing).not.toHaveProperty("rate_since");
+  expect(billing).not.toHaveProperty("funding_since");
+  // (even were its row marked the way an account volume's would be)
+  await getPool().query(
+    `UPDATE compute_volumes SET billing_state='closed',
+       metadata=jsonb_set(metadata,'{billing,rate_since}',to_jsonb(NOW()::timestamptz)) WHERE id=$1`,
+    [f.id],
+  );
+  await enqueueVolumeBillingFollowUps(f.id);
+  expect(
+    (
+      await getPool().query(
+        "SELECT action FROM compute_resource_work WHERE resource_id=$1",
+        [f.id],
+      )
+    ).rows,
+  ).toEqual([]);
+  expect(
+    (
+      await getPool().query("SELECT id FROM purchases WHERE account_id=$1", [
+        f.student,
+      ])
+    ).rows,
+  ).toEqual([]);
 });
 
 it("fences a stale resize after provider success and preserves the successor's deletion", async () => {

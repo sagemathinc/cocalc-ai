@@ -589,7 +589,7 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     hourly_cost_usd: rate.hourly_cost_usd,
     pricing_snapshot: rate.pricing_snapshot,
     // (a purchase for these terms starts when they began: ready_at for the
-    //  first, the change time for any later one, kept across retries)
+    //  first, the time of the change for any later one, kept across retries)
     started_at: volumeBillingTermsStart(volume),
   });
   // (deleted while it was being opened: closed again at once, at its
@@ -786,6 +786,21 @@ async function transitionVmFunding(
     vm,
     vm.desired_state === "running" ? "running" : "stopped",
   );
+}
+
+/** The sweep's periodic record of a site-funded volume's storage, on the row
+ * as it is now. A failure isn't the disk's: the sweep queues it again. */
+async function recordSiteFundedVolumeUsage(volume: ComputeVolumeRow) {
+  if (volume.funding_mode !== "site-funded") return;
+  try {
+    await reconcileVolumeBilling(volume);
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("couldn't record a site-funded volume's usage", {
+      volume_id: volume.id,
+      err: `${err}`,
+    });
+  }
 }
 
 async function transitionVolumeFunding(
@@ -1016,7 +1031,9 @@ export async function enforceComputeVmFunding() {
 //  told)
 const UNAPPLIED_TERMS_ALERT_MS = 60 * 60_000;
 
-export async function enforceComputeVolumeFunding() {
+export async function enforceComputeVolumeFunding({
+  follow_ups = true,
+}: { follow_ups?: boolean } = {}) {
   const [volumes, config] = await Promise.all([
     listComputeVolumesForInventory(),
     getComputeVmConfig(),
@@ -1030,12 +1047,14 @@ export async function enforceComputeVolumeFunding() {
     // (whatever a live volume's billing still owes, queued again here too,
     //  whatever lost its work: a requested switch, billing left mid-switch,
     //  an unapplied rate; an operator is told if one stays for an hour)
-    await enqueueVolumeBillingFollowUps(volume.id).catch((err) =>
-      logger.warn("couldn't queue a volume's billing follow-up", {
-        volume_id: volume.id,
-        err: `${err}`,
-      }),
-    );
+    if (follow_ups) {
+      await enqueueVolumeBillingFollowUps(volume.id).catch((err) =>
+        logger.warn("couldn't queue a volume's billing follow-up", {
+          volume_id: volume.id,
+          err: `${err}`,
+        }),
+      );
+    }
     if (
       volume.ready_at &&
       !volume.deleted_at &&
@@ -1101,7 +1120,15 @@ export async function enforceComputeVolumeFunding() {
         (!volume.billing_updated_at ||
           Date.now() - volume.billing_updated_at.valueOf() >= 5 * 60_000)
       ) {
-        await reconcileVolumeBilling(volume);
+        // (as the volume's own work, so it never runs beside a funding
+        //  switch: from this older row it would close the new purchase and
+        //  record the site's time again)
+        await enqueueComputeWork({
+          resource_kind: "volume",
+          resource_id: volume.id,
+          action: "record_site_usage",
+          idempotency_key: `site-usage:${volume.id}:${Date.now()}`,
+        });
       }
       continue;
     }
@@ -3983,6 +4010,11 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
     size_gb: volume.desired_size_gb,
     effective_size_gb: observed.size_gb,
     ready_at: volume.ready_at ?? new Date(),
+    // (growth found done here, its own work having failed after the provider
+    //  grew the disk: the larger size is charged from now)
+    ...(volume.ready_at && volume.size_gb < volume.desired_size_gb
+      ? { resized_at: new Date() }
+      : {}),
     attachment_state: attachedElsewhere
       ? "unknown"
       : attachedToExpectedVm
@@ -4393,6 +4425,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         return await reconcileVolume(volume);
       case "funding_transition":
         return await transitionVolumeFunding(volume, row.payload?.funding_mode);
+      case "record_site_usage":
+        return await recordSiteFundedVolumeUsage(volume);
       default:
         throw new Error(
           `unsupported compute volume work action '${row.action}'`,
@@ -4664,6 +4698,7 @@ export function startComputeVmWorker(
   let terminalFundingRunning = false;
   let terminalVolumeFundingRunning = false;
   let lastFundingMaintenance = 0;
+  let lastVolumeFollowUps = 0;
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
 
@@ -4838,7 +4873,11 @@ export function startComputeVmWorker(
     }
     if (!volumeFundingRunning) {
       volumeFundingRunning = true;
-      void enforceComputeVolumeFunding()
+      // (work that keeps failing is queued again once a minute, not on every
+      //  pass)
+      const follow_ups = Date.now() - lastVolumeFollowUps >= 60_000;
+      if (follow_ups) lastVolumeFollowUps = Date.now();
+      void enforceComputeVolumeFunding({ follow_ups })
         .catch((err) =>
           logger.warn("volume funding maintenance failed", { err }),
         )
