@@ -1056,8 +1056,8 @@ export async function listComputeVmsWithQueuedAlerts(
 /** The next deleted VM (by id) whose billing is still to be closed. Without
  * one whose work is unfinished (its delete closes it, or repeats), and
  * course-funded ones (settled on their own). One without a billing state can
- * have an open purchase (made just before that write). The partial index compute_vms_deleted_unclosed_billing keeps this
- * proportional to these VMs. */
+ * have an open purchase (made just before that write). The partial index
+ * compute_vms_deleted_unclosed_billing keeps this proportional to these VMs. */
 export async function nextDeletedComputeVmWithUnclosedBilling(
   after = "00000000-0000-0000-0000-000000000000",
 ): Promise<ComputeVmRow | undefined> {

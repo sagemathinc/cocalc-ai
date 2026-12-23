@@ -1155,6 +1155,165 @@ it.each(["gcp", "nebius"] as const)(
   },
 );
 
+// The instance stopped, and before anyone noticed, a new running purchase was
+// opened for that same run: it begins after the real stop.
+describe.each(["gcp", "nebius"] as const)(
+  "%s: a running purchase opened after the real stop",
+  (provider) => {
+    const wantsStop = async (vm: ComputeVmRow) =>
+      await getPool().query(
+        "UPDATE compute_vms SET desired_state='stopped' WHERE id=$1",
+        [vm.id],
+      );
+    const providerStops = (at: number) => {
+      instance = provider === "gcp" ? "stopped" : "missing";
+      lastStopAt = new Date(at).toISOString();
+    };
+    // as the observation pass records it
+    const observed = async (vm: ComputeVmRow, at: number) => {
+      const iso = new Date(at).toISOString();
+      const { instance_generation } = (await getComputeVmById(vm.id))!;
+      await updateComputeVmProviderObservation(vm.id, {
+        state: instance,
+        checked_at: iso,
+        observed_at: iso,
+        instance_generation,
+        stopped_at: iso,
+      });
+    };
+
+    it.each([false, true])(
+      "by a funding switch (stop observed before it: %s): charged until the reconcile that finds the stop",
+      async (seen) => {
+        const vm = await runningVm(provider, {
+          state: "ready",
+          desired_state: "running",
+        });
+        providerStops(stoppedAt);
+        if (seen) await observed(vm, stoppedAt);
+        const switchedAt = stoppedAt + HOUR;
+        setTime(switchedAt);
+        await handleComputeWork({
+          id: randomUUID(),
+          resource_kind: "vm",
+          resource_id: vm.id,
+          action: "funding_transition",
+          idempotency_key: "switch",
+          payload: { funding_mode: "account-postpaid" },
+        } as any);
+        await wantsStop(vm);
+        const foundAt = switchedAt + HOUR;
+        await work(vm, "reconcile", foundAt);
+        expect(await ledger(vm)).toEqual([
+          charged(switchedAt)[0],
+          expect.objectContaining({ from: switchedAt, to: foundAt }),
+          { state: "stopped", from: foundAt, to: null },
+        ]);
+      },
+    );
+
+    // A restarted VM's instance stops, its slow start then opens the purchase
+    // (gcp: once ready; nebius: once created), and the worker is lost before
+    // that is on the VM.
+    async function openedAfterStop() {
+      const vm = await runningVm(provider);
+      await work(vm, "stop", stoppedAt);
+      const startedAt = stoppedAt + HOUR;
+      const ended = startedAt + MINUTE;
+      const openedAt = ended + MINUTE;
+      setTime(startedAt);
+      await start(vm);
+      steps.length = 0;
+      let billing = false;
+      let up = false;
+      onStep = (name) => {
+        if (
+          !up &&
+          (provider === "gcp"
+            ? name === "appendComputeEvent"
+            : instance === "running")
+        ) {
+          up = true;
+          providerStops(ended);
+          setTime(openedAt);
+        }
+        if (billing) {
+          billing = false;
+          lostBefore = steps.length;
+        }
+        billing =
+          up && name === "reconcileDedicatedHostPurchaseSessionForAccount";
+      };
+      await expect(
+        work(vm, provider === "gcp" ? "start" : "reconcile", startedAt),
+      ).rejects.toThrow(WORKER_LOST);
+      onStep = undefined;
+      lostBefore = 0;
+      await observed(vm, ended);
+      await wantsStop(vm);
+      return { vm, openedAt };
+    }
+
+    it("by a start that was lost: reconciling ends the charge", async () => {
+      const { vm, openedAt } = await openedAfterStop();
+      const before = await ledger(vm);
+      const run = before.pop()!;
+      expect(run).toEqual({ state: "running", from: openedAt, to: null });
+      let endedAt = openedAt + HOUR;
+      await work(vm, "reconcile", endedAt);
+      if (provider === "gcp") {
+        // The observed stop is from before this charge, so the ledger refuses
+        // it: the next reconcile ends the charge, with an alert.
+        expect(await ledger(vm)).toEqual([...before, run]);
+        expect(alertsOf((await getComputeVmById(vm.id))!)).toEqual([]);
+        expect(await selectedForReconcile(vm)).toBe(true);
+        endedAt += MINUTE;
+        await work(vm, "reconcile", endedAt);
+      }
+      // (nebius: never ready, so it counts as stopped from when it is found)
+      const alerts = provider === "gcp" ? 1 : 0;
+      const ended = [
+        ...before,
+        expect.objectContaining({ ...run, to: endedAt }),
+        { state: "stopped", from: endedAt, to: null },
+      ];
+      expect(await ledger(vm)).toEqual(ended);
+      const row = (await getComputeVmById(vm.id))!;
+      expect(row).toMatchObject({ state: "stopped", billing_state: "stopped" });
+      expect(alertsOf(row)).toHaveLength(alerts);
+
+      await work(vm, "reconcile", endedAt + HOUR);
+      expect(await ledger(vm)).toEqual(ended);
+      expect(alertsOf((await getComputeVmById(vm.id))!)).toHaveLength(alerts);
+    });
+
+    it("by a start that was lost: a delete ends the charge", async () => {
+      const { vm, openedAt } = await openedAfterStop();
+      const before = await ledger(vm);
+      const run = before.pop()!;
+      const foundAt = openedAt + HOUR;
+      await work(vm, "reconcile", foundAt);
+      await getPool().query(
+        "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
+        [vm.id],
+      );
+      const deletedAt = foundAt + MINUTE;
+      await work(vm, "delete", deletedAt);
+      const rows = await ledger(vm);
+      expect(rows.slice(0, before.length)).toEqual(before);
+      expect(rows[before.length]).toMatchObject({
+        ...run,
+        to: provider === "gcp" ? deletedAt : foundAt,
+      });
+      expect(rows.filter(({ to }) => !to)).toEqual([]);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        state: "deleted",
+        billing_state: "closed",
+      });
+    });
+  },
+);
+
 it.each(["running", "stopped"] as const)(
   "a funding switch of a %s VM that closed the old lane, but could not open the new one: the next reconcile does",
   async (state) => {

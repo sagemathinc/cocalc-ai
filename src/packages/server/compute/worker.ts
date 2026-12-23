@@ -566,9 +566,11 @@ async function settleStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
     { stopped: at },
   );
   // (sponsored VMs are metered from the instance record)
+  // Refused: a running charge was opened after this stop. Recorded as such: if
+  // the VM is not running again, the next pass ends it, with an alert.
   const billed = hasCourseVmFunding(vm)
     ? undefined
-    : await billVm(vm, "stopped", at);
+    : ((await billVm(vm, "stopped", at)) ?? { billing_state: "running" });
   const { vm: settled } = await updateComputeVmIf(
     vm.id,
     (row) => owedStop(row)?.at === owed.at,
@@ -647,6 +649,11 @@ async function reconcileVmBilling(
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm);
     return;
+  }
+  if (billingState === "running" && vm.billing_state === "stopped") {
+    // Not "stopped" from before the charge is opened: if the worker is lost
+    // before the write below, the charge is still found, and ended.
+    vm = (await updateComputeVm(vm.id, { billing_state: "pending" })) ?? vm;
   }
   const billed = await billVm(vm, billingState, startedAt);
   if (billed) await updateComputeVm(vm.id, billed);
