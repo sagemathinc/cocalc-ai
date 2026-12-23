@@ -2119,6 +2119,25 @@ describe("GcpProvider", () => {
     expect(observed).toMatchObject({ size_gb: 50, users: [] });
   });
 
+  it("a disk whose size isn't reported: 0, never the size asked for", async () => {
+    diskGetMock.mockResolvedValueOnce([{ users: [] }]);
+    await expect(
+      new GcpProvider().ensurePersistentDisk(
+        {
+          name: "cocalc-vol-1",
+          zone: "us-central1-a",
+          size_gb: 50,
+          disk_type: "balanced",
+        },
+        {
+          project_id: "compute-prod",
+          client_email: "compute@example.invalid",
+          private_key: "key",
+        },
+      ),
+    ).resolves.toMatchObject({ size_gb: 0 });
+  });
+
   it("treats a concurrent persistent-disk insert as success", async () => {
     diskGetMock
       .mockRejectedValueOnce({ code: 404 })

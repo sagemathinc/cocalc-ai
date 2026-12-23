@@ -41,6 +41,7 @@ export const jupyter = {
   introspect: true,
   complete: true,
   signal: true,
+  haltKernelIf: true,
   getConnectionFile: true,
 
   sendCommMessageToKernel: true,
@@ -139,6 +140,15 @@ export interface Jupyter {
     path: string;
     signal: string;
   }) => Promise<KernelSignalResult | undefined>;
+
+  // Halt the notebook's kernel only if it is still the one with this identity
+  // (from getKernelStatus) and this name: for halting a kernel automatically,
+  // when another client may have started or chosen a different one since.
+  haltKernelIf: (opts: {
+    path: string;
+    identity: string;
+    kernel: string;
+  }) => Promise<{ halted: boolean }>;
 
   apiExecute: (opts: ProjectJupyterApiOptions) => Promise<object[]>;
 
