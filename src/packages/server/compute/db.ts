@@ -983,7 +983,8 @@ export async function enqueueExpiredComputeVms(limit = 100) {
     `UPDATE compute_vms
      SET desired_state='deleted', state='deleting', updated_at=NOW(),
          error='lease expired'
-     WHERE id IN (
+     -- (an array, not IN: that can run the subquery again, past its limit)
+     WHERE id = ANY(ARRAY(
        SELECT id FROM compute_vms
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
          AND expires_at <= NOW()
@@ -992,7 +993,7 @@ export async function enqueueExpiredComputeVms(limit = 100) {
        -- delete can fail for long)
        ORDER BY desired_state='deleted', updated_at LIMIT $1
        FOR UPDATE SKIP LOCKED
-     )
+     ))
      RETURNING id`,
     [limit],
   );

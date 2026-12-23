@@ -126,7 +126,9 @@ import {
   owedStop,
   PENDING_STOP_SETTLEMENT,
   PROVIDER_DELETED,
+  UNCONFIRMED_DELETE,
   UNCONFIRMED_STOP,
+  unconfirmedDelete,
   unconfirmedStop,
   vmDeletedAt,
 } from "./contract";
@@ -5558,11 +5560,34 @@ async function billWhileDeleting(
   return row ? { ...row, public_ip: vm.public_ip } : vm;
 }
 
+/** For its owner: the provider refused the VM's delete, or didn't confirm it. */
+async function noteUnconfirmedDelete(vm: ComputeVmRow, err: unknown) {
+  rethrowLeaseLoss(err);
+  const error = `${(err as Error)?.message ?? err}`.slice(0, 1000);
+  await updateComputeVmIf(
+    vm.id,
+    (row) => row.desired_state === "deleted" && !vmDeletedAt(row),
+    (row) => ({
+      metadata: {
+        ...row.metadata,
+        [UNCONFIRMED_DELETE]: {
+          since: unconfirmedDelete(row)?.since ?? new Date().toISOString(),
+          error,
+        },
+      },
+    }),
+  );
+}
+
 /** Whether a stop just before the VM's delete is to be recorded as the end of its run.
  * Its billing state can be behind (e.g. "pending", if the worker was lost after it
- * opened the charge), but a VM that never got ready was never charged. */
+ * opened the charge). But a VM that never got ready was never charged, and one whose
+ * billing is closed has no charge open: none is begun by its delete. */
 const runEndsWithDelete = (vm: ComputeVmRow) =>
-  stopUnrecorded(vm) && (hasCourseVmFunding(vm) || !!vm.ready_at);
+  stopUnrecorded(vm) &&
+  (hasCourseVmFunding(vm) ||
+    `${vm.billing_state}`.endsWith("running") ||
+    (!!vm.ready_at && vm.billing_state !== "closed"));
 
 async function remove(vm: ComputeVmRow) {
   // (an instance whose id was never confirmed is found by name first)
@@ -5594,6 +5619,7 @@ async function remove(vm: ComputeVmRow) {
           incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT)
       ) {
         await noteUnconfirmedStop(vm);
+        await noteUnconfirmedDelete(vm, err);
         throw err;
       }
       logger.warn("could not stop a managed compute VM; deleting it anyway", {
@@ -5623,7 +5649,12 @@ async function remove(vm: ComputeVmRow) {
     { remove: true, until: Date.now() + REMOVE_SSH_CONFIG_MS },
   );
   vm = await observeVmPhase(vm, "provider_delete", async () => {
-    await deleteProviderComputeVm(vm);
+    try {
+      await deleteProviderComputeVm(vm);
+    } catch (err) {
+      await noteUnconfirmedDelete(vm, err);
+      throw err;
+    }
     // (before anything else, also the renewal of the work's lease; repeated
     // work does not move it)
     const deletedAt = vmDeletedAt(vm) ?? new Date();

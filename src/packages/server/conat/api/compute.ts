@@ -183,6 +183,7 @@ import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
 import { publicComputeVmMetadata } from "@cocalc/server/compute/public";
+import { deleteFailedText } from "@cocalc/server/compute/delete-failed";
 import {
   computeMachineSupportsSpot,
   defaultComputeZone,
@@ -504,6 +505,7 @@ async function publicVmWithTiming(
   ].includes(providerObservation.state)
     ? providerObservation.state
     : undefined;
+  const deleteFailed = deleteFailedText(vm);
   return {
     ...result,
     ...(vm.desired_state === "stopped" && unconfirmedStop(vm)?.overdue
@@ -515,6 +517,7 @@ async function publicVmWithTiming(
               : `${INCOMPLETE_STOP_ERROR}. Last error: ${vm.error}`,
         }
       : {}),
+    ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
     ...(deleteWaitsForStop(vm)
       ? {
           delete_waits_for_stop: true,

@@ -45,6 +45,16 @@ export function unconfirmedStop(
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 
+// metadata key: the VM is to be deleted, and at the last try its provider refused
+// that (or the stop before it), or didn't confirm it. Its owner is told.
+export const UNCONFIRMED_DELETE = "unconfirmed_delete";
+
+export function unconfirmedDelete(
+  vm: Pick<ComputeVmRow, "metadata">,
+): { since: string; error: string } | undefined {
+  return vm.metadata?.[UNCONFIRMED_DELETE];
+}
+
 // metadata key: when the provider's delete of the instance first returned. The VM's
 // billing ends there. Written before the cleanup after it (its address, DNS, volume),
 // which can fail and be tried again for long; deleted_at is written after that.

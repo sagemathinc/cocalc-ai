@@ -137,6 +137,9 @@ export interface ComputeVm {
   /** to be deleted automatically, but the provider hasn't stopped it, and a
    * volume is kept: it waits, unless someone deletes it */
   delete_waits_for_stop?: boolean;
+  /** to be deleted, but at the last try the provider refused, or didn't confirm it:
+   * `error` says so, and what its owner is charged */
+  delete_failed?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;

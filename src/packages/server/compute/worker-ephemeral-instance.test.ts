@@ -508,11 +508,12 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       await work("delete");
       expect(calls).toEqual([
         "provider stop",
+        "billing stopped",
         "config stopped",
         "config stopped",
         "provider delete",
-        "release address",
         "billing stopped",
+        "release address",
         "billing stopped",
       ]);
       expect(sshConfigSyncs.map(({ enabled }) => enabled)).toEqual([
@@ -524,6 +525,7 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       // (the run until the stop; it has no disk that costs anything after it)
       expect(charges).toEqual([
         expect.objectContaining({ ended_at: end }),
+        expect.objectContaining({ ended_at: providerDeletedAt }),
         expect.objectContaining({ ended_at: providerDeletedAt }),
       ]);
       // the entry that could not be removed is remembered

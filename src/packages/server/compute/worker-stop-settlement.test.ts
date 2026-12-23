@@ -3009,7 +3009,10 @@ describe("a stop that the provider does not confirm", () => {
         answer("an error");
         await how[reason](vm);
         await refused(vm, stoppedAt);
-        expect((await getVm(owner)).delete_waits_for_stop).toBe(true);
+        const waits = await getVm(owner);
+        expect(waits.delete_waits_for_stop).toBe(true);
+        expect(waits.delete_failed).toBeUndefined();
+        expect(waits.error).toContain("support request");
         const refusal = stopFails;
         stopFails = undefined;
         duringDelete = () => {
@@ -3020,7 +3023,9 @@ describe("a stop that the provider does not confirm", () => {
           await expect(work(vm, "delete", at)).rejects.toThrow("not deleted");
           await alertUnconfirmedComputeStops();
           expect(await noted(vm)).toBeUndefined();
-          expect((await getVm(owner)).delete_waits_for_stop).toBeUndefined();
+          const seen = await getVm(owner);
+          expect(seen.delete_waits_for_stop).toBeUndefined();
+          expect(seen.delete_failed).toBe(true);
           expect(await alertsQueued(vm)).toEqual([]);
           expect(await ledger(vm)).toEqual(charged(works));
         }
@@ -3580,7 +3585,7 @@ describe("a deleted VM whose billing was not closed", () => {
     },
   );
 
-  it.each([null, "pending", "transitioning", "closed"])(
+  it.each([null, "pending", "transitioning"])(
     "an open purchase of a VM whose billing state says %s: the run ends at the stop, the disk at the slow delete",
     async (billing_state) => {
       const vm = await runningVm("gcp", { desired_state: "running" });
@@ -3613,6 +3618,16 @@ describe("a deleted VM whose billing was not closed", () => {
     duringDelete = () => setTime(deletedAt + DAY);
     await remove(vm);
     expect(await ledger(vm)).toEqual([charged(deletedAt)[0]]);
+  });
+
+  it("one whose billing is closed: its delete begins no charge", async () => {
+    const vm = await runningVm("gcp", {
+      desired_state: "running",
+      billing_state: "closed",
+    });
+    duringDelete = () => setTime(deletedAt + DAY);
+    await remove(vm);
+    expect(await billed(vm)).toMatchObject({ ledger: [], state: "closed" });
   });
 
   it("a VM that never got ready is charged nothing, also if it has a disk", async () => {
@@ -3694,6 +3709,80 @@ describe("a deleted VM whose billing was not closed", () => {
       expect(stopsSent).toBe(1);
     },
   );
+
+  describe("what the owner reads while the provider doesn't delete the VM", () => {
+    const seen = async (vm: ComputeVmRow) => {
+      const { delete_failed, error, metadata } = await getVm({
+        account_id: vm.owner_account_id,
+        id_or_name: vm.id,
+      });
+      expect(metadata).not.toHaveProperty("unconfirmed_delete");
+      return { delete_failed, error };
+    };
+    const ready = { state: "ready", desired_state: "running" } as const;
+    const refuse = (vm: ComputeVmRow, at?: number) =>
+      expect(remove(vm, at)).rejects.toThrow("the disk is locked");
+    beforeEach(() => {
+      duringDelete = () => {
+        throw new Error("the disk is locked");
+      };
+    });
+
+    it("that it isn't deleted, that its disk is charged, and to ask support for a refund; not once it is deleted", async () => {
+      const vm = await runningVm("gcp", ready);
+      await refuse(vm);
+      const told = {
+        delete_failed: true,
+        error:
+          "The cloud provider has not deleted this VM yet. CoCalc keeps trying. You are charged for its disk until it is gone. Please make a support request, so that a person can look into it and refund it. Last error: the disk is locked",
+      };
+      expect(await seen(vm)).toEqual(told);
+      const { since } = (await getComputeVmById(vm.id))!.metadata
+        .unconfirmed_delete;
+      // (also while the next try is going on)
+      duringDelete = () => {
+        throw new Error("the disk is still locked");
+      };
+      let during: unknown;
+      afterProviderStop = async () => (during = await seen(vm));
+      await expect(remove(vm, deletedAt + DAY)).rejects.toThrow("still locked");
+      expect(during).toEqual(told);
+      expect((await seen(vm)).error).toContain("the disk is still locked");
+      expect(
+        (await getComputeVmById(vm.id))!.metadata.unconfirmed_delete.since,
+      ).toBe(since);
+      // deleted, but its cleanup fails
+      duringDelete = undefined;
+      onStep = (name) => {
+        if (name === "release address") throw new Error("no address service");
+      };
+      await expect(remove(vm, deletedAt + 2 * DAY)).rejects.toThrow();
+      expect((await seen(vm)).delete_failed).toBeUndefined();
+    });
+
+    it("its stop is refused too: that it is charged as running", async () => {
+      const vm = await runningVm("gcp", ready);
+      stopFails = "no answer";
+      await expect(remove(vm)).rejects.toThrow("no answer");
+      const { delete_failed, error } = await seen(vm);
+      expect(delete_failed).toBe(true);
+      expect(error).toContain("charged for it as running until it stops");
+      expect(error).toContain("refund it. Last error: no answer");
+    });
+
+    it.each([
+      ["site-funded", { funding_mode: "site-funded" }],
+      ["never ready", { ready_at: null, billing_state: "pending" }],
+    ] as const)("%s: nothing about charges or a refund", async (_, fields) => {
+      const vm = await runningVm("gcp", { ...ready, ...fields } as any);
+      await refuse(vm);
+      expect(await seen(vm)).toEqual({
+        delete_failed: true,
+        error:
+          "The cloud provider has not deleted this VM yet. CoCalc keeps trying. Please make a support request, so that a person can look into it. Last error: the disk is locked",
+      });
+    });
+  });
 
   it("a stop that was owed already is settled although the delete's own stop fails", async () => {
     const vm = await runningVm("gcp");
