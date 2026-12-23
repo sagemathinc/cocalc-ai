@@ -16,7 +16,7 @@
 // row, so volumes.ts repeats it on the locked row before it permits a repository to
 // be created (startCloudVolumeInit) and before it records anything.
 
-import type { HubHead, HubHeadUnknownReason } from "./hub-head";
+import type { HubHead, HubHeadUnknown } from "./hub-head";
 
 /** What the hub's record says about a volume. null: it isn't so; undefined: not
  * known, so nothing is decided. */
@@ -54,9 +54,8 @@ export type CloudVolumeStart =
   /** the repository exists and nothing was ever saved: an empty folder */
   | { kind: "empty" }
   | { kind: "restore"; head: { generation: number; snapshot: string } }
-  /** R2 couldn't be read: nothing is known yet. Ask again or alert, as
-   * hubHeadRetryMayHelp says. */
-  | { kind: "unknown"; reason: HubHeadUnknownReason }
+  /** R2 couldn't be read: nothing is known yet */
+  | HubHeadUnknown
   | { kind: "problem"; problem: CloudVolumeStartProblem };
 
 const RECORD: (keyof CloudVolumeRecord)[] = [
@@ -99,7 +98,7 @@ export function decideCloudVolumeStart(
   if (volume.state !== "new" && volume.state !== "ready") {
     return problem("not-usable");
   }
-  if (r2.kind === "unknown") return { kind: "unknown", reason: r2.reason };
+  if (r2.kind === "unknown") return r2;
   if (r2.kind === "none") {
     if (!neverSaved(volume)) return problem("no-head");
     return { kind: volume.state === "ready" ? "empty" : "init" };

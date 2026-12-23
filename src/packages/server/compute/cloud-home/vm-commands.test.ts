@@ -54,10 +54,13 @@ async function makeVolume(state: "new" | "ready", keyFile: string | null) {
 }
 type Volume = Awaited<ReturnType<typeof makeVolume>>;
 
-const initOf = async (v: Volume) =>
-  (await startCloudVolumeInit(v.name, v.instance, async () => ({
+const initOf = async (v: Volume) => {
+  const start = await startCloudVolumeInit(v.name, v.instance, async () => ({
     kind: "none",
-  })))!;
+  }));
+  if (start.kind !== "permitted") throw new Error(start.kind);
+  return start.init;
+};
 const pushOf = async (v: Volume) =>
   (await startCloudVolumeSave(v.name, v.instance))!;
 

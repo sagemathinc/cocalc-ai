@@ -52,6 +52,7 @@ const run = (
 ) =>
   spawnHubSbCloud({
     kind: "head",
+    owner: "someone",
     command: ["/bin/sh", "-c", script],
     env,
     timeoutMs: 20_000,
@@ -217,7 +218,7 @@ test("a run dies with a hub that is killed and can't clean up", async () => {
 test("only so many run at a time; the others wait, for a limited time", async () => {
   // each run counts how many run with it
   const script = `touch ${dir}/run-$$; ls ${dir} | grep -c run-; sleep 0.5; rm ${dir}/run-$$`;
-  const two = { ...limits, concurrent: 2 };
+  const two = { ...limits, concurrent: 2, perOwner: 2 };
   const results = await Promise.all(
     [1, 2, 3, 4, 5].map(() => run(script, { limits: two })),
   );
@@ -245,6 +246,42 @@ test("only so many run at a time; the others wait, for a limited time", async ()
     stdout: "ran\n",
     stdout_cut: false,
   });
+});
+
+test("one owner's runs leave places for the others, who don't wait behind them", async () => {
+  // as in production: one account can't take all
+  expect(limits.perOwner).toBeLessThan(limits.concurrent);
+  const three = { ...limits, concurrent: 3, perOwner: 2, maxWaitMs: 1000 };
+  const abort = new AbortController();
+  const hang = (owner: string) =>
+    run("exec sleep 60", { owner, limits: three, signal: abort.signal });
+  const hanging = [hang("a"), hang("a")];
+  await sleep(300);
+  // (its third waits, and then gives up)
+  const third = run("echo a", { owner: "a", limits: three });
+  for (const owner of ["b", "c"]) {
+    expect(await run(`echo ${owner}`, { owner, limits: three })).toMatchObject({
+      stdout: `${owner}\n`,
+    });
+  }
+  expect(await third).toEqual({ kind: "busy" });
+  // the limit for all still counts
+  hanging.push(hang("b"));
+  await sleep(300);
+  expect(await run("true", { owner: "c", limits: three })).toEqual({
+    kind: "busy",
+  });
+  // and each place is given back to the one who waits for it
+  const waiting = ["a", "b", "c"].map((owner) =>
+    run(`echo ${owner}`, { owner, limits: { ...three, maxWaitMs: 15_000 } }),
+  );
+  abort.abort();
+  await Promise.all(hanging);
+  expect(await Promise.all(waiting)).toMatchObject([
+    { stdout: "a\n" },
+    { stdout: "b\n" },
+    { stdout: "c\n" },
+  ]);
 });
 
 test("a command that can't start gives its place back", async () => {

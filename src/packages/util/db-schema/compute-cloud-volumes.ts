@@ -143,6 +143,19 @@ Table({
       type: "timestamp",
       desc: "When a push last started, written before it runs and never cleared. From the first one on, the volume may have been saved: a server no longer starts from an empty folder because R2 has no HEAD.",
     },
+    init_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How many times creating the repository was permitted: the number of the latest permit. Only that one's init can be recorded.",
+    },
+    head_paused_until: {
+      type: "timestamp",
+      desc: "The hub doesn't open the volume before this to read its HEAD, because the last read used up its time. Null after one that worked.",
+    },
+    head_pauses: {
+      type: "integer",
+      desc: "How many reads of HEAD in a row used up their time: each makes the next pause longer.",
+    },
     push_attempt: {
       type: "integer",
       pg_type: "BIGINT",

@@ -9,8 +9,8 @@
 //   directory on tmpfs, never to disk, argv or the environment. Without a
 //   private tmpfs nothing runs. The directory is removed after the run; those
 //   left by a hub that crashed are swept (sweepStaleHubRunDirs).
-// - Only a few runs of a kind at a time (HUB_RUN_KINDS), in this process; the
-//   others wait, for a limited time.
+// - Only a few runs of a kind at a time (HUB_RUN_KINDS), in this process, and fewer
+//   of volumes of the same owner; the others wait, for a limited time.
 // - Each run has limits on CPU time, address space and file size.
 // - A run that is aborted or takes too long is killed with everything it
 //   started, and its place is given to the next run only once all of that is
@@ -51,6 +51,8 @@ const logger = getLogger("server:compute:cloud-home:hub-run");
 export interface HubRunLimits {
   /** runs at the same time in this process */
   concurrent: number;
+  /** of them, for volumes of one owner */
+  perOwner: number;
   /** a run waits this long for its turn */
   maxWaitMs: number;
   cpuSeconds: number;
@@ -64,6 +66,8 @@ export const HUB_RUN_KINDS = {
   /** reading a volume's HEAD (hub-head.ts) */
   head: {
     concurrent: 4,
+    // one account's volumes, however slow, leave places for the others
+    perOwner: 2,
     maxWaitMs: 5 * 60_000,
     // Enough for about a hundred key files, over a second each. A VM's user can
     // add any number, and costly ones, and sb-cloud has no option to try only
@@ -391,42 +395,62 @@ function track(child: ChildProcess): Process {
 
 // ---- taking turns
 
+interface Waiting {
+  owner: string;
+  limits: HubRunLimits;
+  start: () => void;
+}
 interface Turns {
-  active: number;
-  waiting: (() => void)[];
+  /** the owner of each run */
+  running: string[];
+  waiting: Waiting[];
 }
 const turns = new Map<HubRunKind, Turns>();
 
 /** Waits for a turn. False if there was none in time. */
 async function takeTurn(
   kind: HubRunKind,
-  { concurrent, maxWaitMs }: HubRunLimits,
+  owner: string,
+  limits: HubRunLimits,
 ): Promise<boolean> {
-  let t = turns.get(kind);
-  if (!t) turns.set(kind, (t = { active: 0, waiting: [] }));
-  if (t.active < concurrent) {
-    t.active += 1;
-    return true;
-  }
-  const { waiting } = t;
+  const t = turns.get(kind) ?? { running: [], waiting: [] };
+  turns.set(kind, t);
   return await new Promise<boolean>((resolve) => {
-    const next = () => {
-      clearTimeout(timer);
-      resolve(true); // (the turn is handed over: `active` stays)
-    };
     const timer = setTimeout(() => {
-      waiting.splice(waiting.indexOf(next), 1);
+      t.waiting.splice(t.waiting.indexOf(turn), 1);
       resolve(false);
-    }, maxWaitMs);
-    waiting.push(next);
+    }, limits.maxWaitMs);
+    const turn: Waiting = {
+      owner,
+      limits,
+      start: () => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+    };
+    t.waiting.push(turn);
+    startWaiting(t);
   });
 }
 
-function endTurn(kind: HubRunKind) {
+/** The first ones that may, not only the first: an owner that has all of its places
+ * holds up nobody else. */
+function startWaiting(t: Turns) {
+  t.waiting = t.waiting.filter(({ owner, limits, start }) => {
+    const own = t.running.filter((other) => other === owner).length;
+    if (t.running.length >= limits.concurrent || own >= limits.perOwner) {
+      return true;
+    }
+    t.running.push(owner);
+    start();
+    return false;
+  });
+}
+
+function endTurn(kind: HubRunKind, owner: string) {
   const t = turns.get(kind)!;
-  const next = t.waiting.shift();
-  if (next) next();
-  else t.active -= 1;
+  t.running.splice(t.running.indexOf(owner), 1);
+  startWaiting(t);
 }
 
 // ---- running
@@ -457,6 +481,7 @@ const MAX_STDOUT = 16 * 1024 * 1024;
  * stderr is read and dropped. Throws if it can't be started. */
 export async function spawnHubSbCloud({
   kind,
+  owner,
   command,
   env,
   timeoutMs,
@@ -464,6 +489,8 @@ export async function spawnHubSbCloud({
   limits = HUB_RUN_KINDS[kind],
 }: {
   kind: HubRunKind;
+  /** the account whose volume it is */
+  owner: string;
   /** the binary and its arguments */
   command: string[];
   env: Record<string, string>;
@@ -477,11 +504,11 @@ export async function spawnHubSbCloud({
     sandbox: hubSbCloudSandbox(),
     ...wrapperTools(),
   });
-  if (!(await takeTurn(kind, limits))) return { kind: "busy" };
+  if (!(await takeTurn(kind, owner, limits))) return { kind: "busy" };
   let child: ChildProcess;
   try {
     if (signal?.aborted) {
-      endTurn(kind);
+      endTurn(kind, owner);
       return { kind: "aborted", stdout_cut: false };
     }
     // detached: a process group of its own
@@ -495,7 +522,7 @@ export async function spawnHubSbCloud({
       child.once("error", reject);
     });
   } catch (err) {
-    endTurn(kind);
+    endTurn(kind, owner);
     throw err;
   }
   child.on("error", () => {});
@@ -544,7 +571,7 @@ export async function spawnHubSbCloud({
   child.stdout!.destroy();
   child.stderr!.destroy();
   if (gone) {
-    endTurn(kind);
+    endTurn(kind, owner);
   } else {
     logger.error(
       "cloud /home: a killed sb-cloud is still there; keeping its place until it is gone",
@@ -552,7 +579,7 @@ export async function spawnHubSbCloud({
     );
     void (async () => {
       while (!(await killRun(root, known, 60_000)));
-      endTurn(kind);
+      endTurn(kind, owner);
     })();
   }
   if (typeof ended === "string") return { kind: ended, stdout_cut };
@@ -565,6 +592,7 @@ export async function spawnHubSbCloud({
 }
 
 export interface HubSbCloudVolume extends CloudVolumeKeys {
+  owner_account_id: string;
   bucket: string;
 }
 
@@ -613,6 +641,7 @@ export async function runHubSbCloud({
     await writeFile(password, await getCloudVolumePassword(volume), secret);
     const result = await spawnRun({
       kind,
+      owner: volume.owner_account_id,
       command: [binary, ...args],
       env: {
         PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -631,6 +660,12 @@ export async function runHubSbCloud({
     if (result.kind === "exited") await learnCloudVolumeKeyFile(volume, result);
     return result;
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // (not an error of the run: what it said counts)
+    await rm(dir, { recursive: true, force: true }).catch((err) =>
+      logger.error(
+        "cloud /home: could not remove the secrets of a run; they stay until another hub starts",
+        { dir, err: `${(err as Error)?.message ?? err}` },
+      ),
+    );
   }
 }

@@ -4,7 +4,7 @@
  */
 
 // The rules that protect a saved /home, on a real database with the real
-// schema. Only the hub's reading of R2 is a double.
+// schema. Only the hub's reading of R2 is a double, or just its sb-cloud process.
 
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,7 +16,14 @@ import {
   ComputeWorkLeaseLostError,
   runWithComputeWorkLease,
 } from "../work-lease";
-import type { HubHead } from "./hub-head";
+import { cloudHomeConfigFromSettings } from "./config";
+import {
+  hubHeadRetryMayHelp,
+  readCloudVolumeHeadOnHub,
+  type HubHead,
+  type HubHeadVolume,
+} from "./hub-head";
+import type { HubSbCloudResult } from "./hub-run";
 import { confirmSbCloudRestore, type SbCloudRestored } from "./sb-cloud";
 import { sbCloudInitCommand, sbCloudPushCommand } from "./vm-commands";
 import { getCloudVolumePassword } from "./volume-keys";
@@ -62,6 +69,9 @@ const B = "bb".repeat(32);
 const C = "cc".repeat(32);
 const NONE: HubHead = { kind: "none" };
 const OPENING: HubHead = { kind: "unknown", reason: "opening" };
+const AGAIN = { kind: "decide-again" };
+const RECORDED = { kind: "recorded" };
+const notRecorded = (reason: string) => ({ kind: "not-recorded", reason });
 const at = (generation: number, snapshot: string) => ({ generation, snapshot });
 const r2At = (generation: number, snapshot: string): HubHead => ({
   kind: "head",
@@ -100,12 +110,19 @@ const NOBODY_ASKS = async (): Promise<HubHead> => {
   throw new Error("R2 was asked");
 };
 
+async function permittedInit(id: string, i: string, readHead = hubReads(NONE)) {
+  const start = await startCloudVolumeInit(id, i, readHead);
+  if (start.kind !== "permitted") throw new Error(start.kind);
+  return start.init;
+}
 /** Permitted, and the command built. */
 async function init(id: string, i: string): Promise<CloudVolumeInit> {
-  const permit = (await startCloudVolumeInit(id, i, hubReads(NONE)))!;
+  const permit = await permittedInit(id, i);
   sbCloudInitCommand(permit);
   return permit;
 }
+const initialized = (init: CloudVolumeInit, r2: HubHead = NONE) =>
+  recordCloudVolumeInitialized(init, hubReads(r2));
 const emptyStart = (id: string, i: string, r2: HubHead = NONE) =>
   recordCloudVolumeEmptyStart(id, i, hubReads(r2));
 
@@ -140,8 +157,8 @@ async function restored(): Promise<{ v: CloudVolume; vm: string; i1: string }> {
   const { id: vm } = await makeVm();
   const { id } = await ensure(vm);
   const i1 = instance(vm);
-  expect(await recordCloudVolumeInitialized(await init(id, i1))).toBe(true);
-  expect(await emptyStart(id, i1)).toBe("recorded");
+  expect(await initialized(await init(id, i1))).toEqual(RECORDED);
+  expect(await emptyStart(id, i1)).toEqual(RECORDED);
   return { v: await now(vm), vm, i1 };
 }
 async function now(vm_id: string): Promise<CloudVolume> {
@@ -395,17 +412,16 @@ describe("creating the repository", () => {
     const i1 = instance(vm);
     const start = (r2: HubHead, i = i1) =>
       startCloudVolumeInit(id, i, hubReads(r2));
-    expect(await start(r2At(1, A))).toBeUndefined();
-    expect(await start(OPENING)).toBeUndefined();
-    expect(await start(NONE, instance(vm, 2))).toBeUndefined();
+    expect(await start(r2At(1, A))).toEqual(AGAIN);
+    expect(await start(NONE, instance(vm, 2))).toEqual(AGAIN);
     // another VM's volume
     const other = instance((await makeVm()).id);
-    expect(await startCloudVolumeInit(id, other, NOBODY_ASKS)).toBeUndefined();
+    expect(await startCloudVolumeInit(id, other, NOBODY_ASKS)).toEqual(AGAIN);
     const { id: vm2 } = await makeVm();
     await ensure(vm2);
-    expect(
-      await startCloudVolumeInit(id, instance(vm2), NOBODY_ASKS),
-    ).toBeUndefined();
+    expect(await startCloudVolumeInit(id, instance(vm2), NOBODY_ASKS)).toEqual(
+      AGAIN,
+    );
     // any trace of an earlier save, also one that comes while R2 is read
     const db = getPool();
     for (const [trace, none] of [
@@ -421,22 +437,25 @@ describe("creating the repository", () => {
           await set(trace);
           return NONE;
         }),
-      ).toBeUndefined();
-      expect(await start(NONE)).toBeUndefined();
+      ).toEqual(AGAIN);
+      expect(await start(NONE)).toEqual(AGAIN);
       await set(none);
     }
     // meant to be deleted
     await setVm(vm, "desired_state='deleted'");
-    expect(await start(NONE)).toBeUndefined();
+    expect(await start(NONE)).toEqual(AGAIN);
+    // (nor is a HEAD that can't be read then a reason for an alert)
+    expect(await start(OPENING)).toEqual(AGAIN);
     await setVm(vm, "desired_state='running'");
-    expect((await now(vm)).state).toBe("new");
-    expect(await start(NONE)).toBeDefined();
+    expect(await now(vm)).toMatchObject({ state: "new", init_attempt: 0 });
+    expect(await start(NONE)).toMatchObject({ kind: "permitted" });
+    expect(await now(vm)).toMatchObject({ state: "new", init_attempt: 1 });
   });
 
   test("its command names the volume as it is in the database, whatever the caller has", async () => {
     const { id: vm } = await makeVm();
     const v = await ensure(vm);
-    const permit = (await startCloudVolumeInit(
+    const start = await startCloudVolumeInit(
       v.id,
       instance(vm),
       async (row) => {
@@ -444,7 +463,9 @@ describe("creating the repository", () => {
         row.bucket = "elsewhere";
         return NONE;
       },
-    ))!;
+    );
+    if (start.kind !== "permitted") throw new Error(start.kind);
+    const permit = start.init;
     v.bucket = "elsewhere";
     const command = sbCloudInitCommand(permit);
     expect(command).toContain("SBCLOUD_BUCKET='test-bucket'");
@@ -455,14 +476,16 @@ describe("creating the repository", () => {
     const { id: vm } = await makeVm();
     const { id } = await ensure(vm);
     const i1 = instance(vm);
-    const permit = (await startCloudVolumeInit(id, i1, hubReads(NONE)))!;
+    const permit = await permittedInit(id, i1);
     for (const other of [
       permit,
       { ...permit },
       { id, vm_id: vm, instance: i1 },
       undefined,
     ] as any[]) {
-      expect(await recordCloudVolumeInitialized(other)).toBe(false);
+      expect(await recordCloudVolumeInitialized(other, NOBODY_ASKS)).toEqual(
+        AGAIN,
+      );
     }
     sbCloudInitCommand(permit);
     const set = (what: string) =>
@@ -470,15 +493,22 @@ describe("creating the repository", () => {
         id,
       ]);
     await set("push_started_at=NOW()");
-    expect(await recordCloudVolumeInitialized(permit)).toBe(false);
+    expect(await initialized(permit)).toEqual(AGAIN);
     await set("push_started_at=NULL");
     await setVm(vm, "instance_generation=2");
-    expect(await recordCloudVolumeInitialized(permit)).toBe(false);
+    expect(await initialized(permit)).toEqual(AGAIN);
+    expect(await initialized(permit, OPENING)).toEqual(AGAIN);
     await setVm(vm, "instance_generation=1");
+    // the hub looks in R2 itself, now
+    expect(await initialized(permit, r2At(1, A))).toEqual(AGAIN);
+    expect(await initialized(permit, OPENING)).toEqual(OPENING);
     expect((await now(vm)).state).toBe("new");
-    expect(await recordCloudVolumeInitialized(permit)).toBe(true);
+    // (it can be repeated until R2 answers)
+    expect(await initialized(permit)).toEqual(RECORDED);
     expect((await now(vm)).state).toBe("ready");
-    expect(await recordCloudVolumeInitialized(permit)).toBe(false);
+    expect(await recordCloudVolumeInitialized(permit, NOBODY_ASKS)).toEqual(
+      AGAIN,
+    );
   });
 
   test("may be repeated after a crash before it was recorded, not after", async () => {
@@ -490,12 +520,39 @@ describe("creating the repository", () => {
     const again = await init(id, instance(vm));
     await setVm(vm, "instance_generation=2");
     const next = await init(id, instance(vm, 2));
-    expect(await recordCloudVolumeInitialized(again)).toBe(false);
-    expect(await recordCloudVolumeInitialized(next)).toBe(true);
+    expect(await recordCloudVolumeInitialized(again, NOBODY_ASKS)).toEqual(
+      AGAIN,
+    );
+    expect(await initialized(next)).toEqual(RECORDED);
     // the volume isn't new any more: R2 isn't even asked
     expect(
       await startCloudVolumeInit(id, instance(vm, 2), NOBODY_ASKS),
-    ).toBeUndefined();
+    ).toEqual(AGAIN);
+  });
+
+  test("a permit is of one init: a later one replaces it, also on the same server and while R2 is read", async () => {
+    const { id: vm } = await makeVm();
+    const { id } = await ensure(vm);
+    const i1 = instance(vm);
+    const first = await init(id, i1);
+    const second = await init(id, i1);
+    expect(await now(vm)).toMatchObject({ state: "new", init_attempt: 2 });
+    expect(await recordCloudVolumeInitialized(first, NOBODY_ASKS)).toEqual(
+      AGAIN,
+    );
+    let third: CloudVolumeInit;
+    for (const r2 of [NONE, OPENING]) {
+      const latest = r2 === NONE ? second : third!;
+      expect(
+        await recordCloudVolumeInitialized(latest, async () => {
+          third = await init(id, i1);
+          return r2;
+        }),
+      ).toEqual(AGAIN);
+    }
+    expect((await now(vm)).state).toBe("new");
+    expect(await initialized(third!)).toEqual(RECORDED);
+    expect(await now(vm)).toMatchObject({ state: "ready", init_attempt: 4 });
   });
 });
 
@@ -511,12 +568,12 @@ describe("the first save, when the hub dies on the way", () => {
     // (R2 looks the same whether init ran or not)
     const permit = await init(id, instance(vm));
     expect(await decide(vm, NONE)).toBe("init");
-    expect(await recordCloudVolumeInitialized(permit)).toBe(true);
+    expect(await initialized(permit)).toEqual(RECORDED);
     expect(await decide(vm, NONE)).toBe("empty");
     // no push without the server's start having been recorded
     expect(await startCloudVolumeSave(id, instance(vm))).toBeUndefined();
     expect((await now(vm)).push_started_at).toBeNull();
-    expect(await emptyStart(id, instance(vm))).toBe("recorded");
+    expect(await emptyStart(id, instance(vm))).toEqual(RECORDED);
     // the server is lost before any push: the next one also starts empty
     await setVm(vm, "instance_generation=2");
     expect(await decide(vm, NONE)).toBe("empty");
@@ -609,21 +666,21 @@ describe("the first save, when the hub dies on the way", () => {
     const i2 = instance(vm, 2);
     // R2 has none: it may have been there, so a person must look
     expect(await decide(vm, NONE)).toBe("no-head");
-    expect(await emptyStart(v.id, i2)).toBe("no-head");
-    expect(await startCloudVolumeInit(v.id, i2, NOBODY_ASKS)).toBeUndefined();
-    expect(await emptyStart(v.id, i2, OPENING)).toBe("unconfirmed");
+    expect(await emptyStart(v.id, i2)).toEqual(notRecorded("no-head"));
+    expect(await startCloudVolumeInit(v.id, i2, NOBODY_ASKS)).toEqual(AGAIN);
+    expect(await emptyStart(v.id, i2, OPENING)).toEqual(OPENING);
     // R2 has it: restored like any save, and only then may it be pushed
     expect(await decide(vm, r2At(1, A))).toBe("restore");
-    expect(await emptyStart(v.id, i2, r2At(1, A))).toBe("head-mismatch");
+    expect(await emptyStart(v.id, i2, r2At(1, A))).toEqual(
+      notRecorded("head-mismatch"),
+    );
     expect(await startCloudVolumeSave(v.id, i2)).toBeUndefined();
     expect(
-      await recordCloudVolumeRestore({
-        id: v.id,
-        instance: i2,
-        r2: r2At(1, A),
-        restored: pulled(v.id, i2, at(1, A)),
-      }),
-    ).toBe("recorded");
+      await recordCloudVolumeRestore(
+        { id: v.id, instance: i2, restored: pulled(v.id, i2, at(1, A)) },
+        hubReads(r2At(1, A)),
+      ),
+    ).toEqual(RECORDED);
     expect(await now(vm)).toMatchObject({
       head_generation: 1,
       head_snapshot: A,
@@ -659,24 +716,24 @@ describe("recording a restore", () => {
   ) => {
     const i = instance(vm, generation);
     return restored
-      ? recordCloudVolumeRestore({
-          id,
-          instance: i,
-          r2,
-          restored: pulled(id, i, restored),
-        })
+      ? recordCloudVolumeRestore(
+          { id, instance: i, restored: pulled(id, i, restored) },
+          hubReads(r2),
+        )
       : emptyStart(id, i, r2);
   };
 
   test("needs a repository, and of a VM's own volume", async () => {
     const { id: vm } = await makeVm();
     const { id } = await ensure(vm);
-    expect(await restore(vm, id, NONE, null)).toBe("not-ready");
+    expect(await restore(vm, id, NONE, null)).toEqual(notRecorded("not-ready"));
     const other = await restored();
-    expect(await restore(vm, other.v.id, NONE, null)).toBe("not-ready");
+    expect(await emptyStart(other.v.id, instance(vm))).toEqual(
+      notRecorded("not-ready"),
+    );
     // a server that says it restored something, though nothing was ever saved
-    expect(await restore(other.vm, other.v.id, NONE, at(1, A))).toBe(
-      "head-mismatch",
+    expect(await restore(other.vm, other.v.id, NONE, at(1, A))).toEqual(
+      notRecorded("head-mismatch"),
     );
   });
 
@@ -686,7 +743,10 @@ describe("recording a restore", () => {
     const i2 = instance(vm, 2);
     const before = await raw(v.id);
     const record = (restored: any, id = v.id, i = i2) =>
-      recordCloudVolumeRestore({ id, instance: i, r2: r2At(5, A), restored });
+      recordCloudVolumeRestore(
+        { id, instance: i, restored },
+        hubReads(r2At(5, A)),
+      );
     const good = pulled(v.id, i2, at(5, A));
     for (const other of [undefined, null, at(5, A), { ...good }]) {
       await expect(record(other)).rejects.toThrow("no restore was confirmed");
@@ -698,7 +758,7 @@ describe("recording a restore", () => {
       await expect(record(other)).rejects.toThrow("another volume or server");
     }
     expect(await raw(v.id)).toEqual(before);
-    expect(await record(good)).toBe("recorded");
+    expect(await record(good)).toEqual(RECORDED);
     await expect(record(good)).rejects.toThrow("used already");
   });
 
@@ -716,19 +776,27 @@ describe("recording a restore", () => {
       [r2At(5, A), at(5, B), "head-mismatch"],
       [r2At(5, A), null, "head-mismatch"],
       // nothing known yet
-      [OPENING, at(5, A), "unconfirmed"],
+      [OPENING, at(5, A), "opening"],
+      [OPENING, null, "opening"],
     ];
-    for (const [r2, restored, expected] of wrong) {
-      expect(await restore(vm, v.id, r2, restored, 2)).toBe(expected);
+    for (const [r2, restored, reason] of wrong) {
+      expect(await restore(vm, v.id, r2, restored, 2)).toEqual(
+        reason === "opening" ? OPENING : notRecorded(reason),
+      );
     }
     // the server it had before
-    expect(await restore(vm, v.id, r2At(5, A), at(5, A), 1)).toBe("superseded");
+    const superseded = notRecorded("superseded");
+    expect(await restore(vm, v.id, r2At(5, A), at(5, A), 1)).toEqual(
+      superseded,
+    );
     // (also when what it read is old by now: no reason for an alert)
-    expect(await restore(vm, v.id, r2At(4, B), at(4, B), 1)).toBe("superseded");
+    for (const r2 of [r2At(4, B), OPENING]) {
+      expect(await restore(vm, v.id, r2, at(4, B), 1)).toEqual(superseded);
+    }
     expect(await raw(v.id)).toEqual(before);
     expect(serverMaySaveCloudVolume(v, i1)).toBe(true);
 
-    expect(await restore(vm, v.id, r2At(5, A), at(5, A), 2)).toBe("recorded");
+    expect(await restore(vm, v.id, r2At(5, A), at(5, A), 2)).toEqual(RECORDED);
     const i2 = instance(vm, 2);
     const after = await now(vm);
     expect(after).toMatchObject({
@@ -744,7 +812,7 @@ describe("recording a restore", () => {
   test("a save that was pushed but never confirmed is restored, and counts then", async () => {
     const { v, vm } = await saved();
     await setVm(vm, "instance_generation=2");
-    expect(await restore(vm, v.id, r2At(6, B), at(6, B), 2)).toBe("recorded");
+    expect(await restore(vm, v.id, r2At(6, B), at(6, B), 2)).toEqual(RECORDED);
     expect(await now(vm)).toMatchObject({
       head_generation: 6,
       head_snapshot: B,
@@ -761,10 +829,12 @@ describe("recording a restore", () => {
       error: expect.stringContaining("empty"),
     });
     await setVm(vm, "instance_generation=2");
-    expect(await restore(vm, v.id, r2At(6, B), at(6, B), 2)).toBe("emptied");
+    expect(await restore(vm, v.id, r2At(6, B), at(6, B), 2)).toEqual(
+      notRecorded("emptied"),
+    );
     expect((await now(vm)).restored_instance).toBe(i1);
     // R2 put back to the last good save
-    expect(await restore(vm, v.id, r2At(5, A), at(5, A), 2)).toBe("recorded");
+    expect(await restore(vm, v.id, r2At(5, A), at(5, A), 2)).toEqual(RECORDED);
   });
 
   test("failures are counted until a restore works, and their text has no secrets", async () => {
@@ -851,13 +921,11 @@ describe("confirming a save", () => {
     await setVm(vm, "instance_generation=2");
     const i2 = instance(vm, 2);
     expect(
-      await recordCloudVolumeRestore({
-        id: v.id,
-        instance: i2,
-        r2: r2At(5, A),
-        restored: pulled(v.id, i2, at(5, A)),
-      }),
-    ).toBe("recorded");
+      await recordCloudVolumeRestore(
+        { id: v.id, instance: i2, restored: pulled(v.id, i2, at(5, A)) },
+        hubReads(r2At(5, A)),
+      ),
+    ).toEqual(RECORDED);
     // all that the row says: g2 may save, and a push was started
     const row = await now(vm);
     expect(row).toMatchObject({
@@ -951,10 +1019,8 @@ describe("confirming a save", () => {
       "no-result",
       "failed",
     ] as const) {
-      expect(await save(start, at(6, B), { kind: "unknown", reason })).toEqual({
-        kind: "unconfirmed",
-        reason,
-      });
+      const unknown = { kind: "unknown", reason } as const;
+      expect(await save(start, at(6, B), unknown)).toEqual(unknown);
     }
     // no error, no failure time, no new save time: nothing at all
     expect(await raw(v.id)).toEqual(before);
@@ -1039,6 +1105,164 @@ describe("confirming a save", () => {
   });
 });
 
+describe("a HEAD that the hub itself can't read", () => {
+  /** the real reading, with a double only for the sb-cloud process */
+  const hubRuns = (result: HubSbCloudResult) => (volume: HubHeadVolume) =>
+    readCloudVolumeHeadOnHub(volume, {
+      config: async () =>
+        cloudHomeConfigFromSettings({
+          r2_account_id: "acct",
+          r2_api_token: "t",
+          r2_bucket_prefix: "x",
+          managed_vm_home_r2_access_key_id: "parent",
+        }),
+      binary: async () => "/opt/sb-cloud",
+      mint: (async () => ({
+        access_key_id: "AK",
+        secret_access_key: "SK",
+        session_token: "ST",
+        expires_at: new Date(Date.now() + 30 * 60_000),
+        permission: "object-read-only",
+      })) as any,
+      retire: async () => {},
+      spawnRun: async () => result,
+    });
+  const exited = (exit_code: number, json?: unknown): HubSbCloudResult => ({
+    kind: "exited",
+    exit_code,
+    stdout: json ? JSON.stringify(json) : "",
+    stdout_cut: false,
+  });
+  beforeAll(() => {
+    process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
+  });
+  afterAll(() => {
+    delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+  });
+
+  /** each of them reads HEAD, and must say why it couldn't */
+  const reads: [
+    string,
+    () => Promise<{
+      vm: string;
+      record: (r: ReturnType<typeof hubRuns>) => Promise<any>;
+      done: string;
+    }>,
+  ][] = [
+    [
+      "startCloudVolumeInit",
+      async () => {
+        const { id: vm } = await makeVm();
+        const { id } = await ensure(vm);
+        const record = (r) => startCloudVolumeInit(id, instance(vm), r);
+        return { vm, record, done: "permitted" };
+      },
+    ],
+    [
+      "recordCloudVolumeInitialized",
+      async () => {
+        const { id: vm } = await makeVm();
+        const permit = await init((await ensure(vm)).id, instance(vm));
+        const record = (r) => recordCloudVolumeInitialized(permit, r);
+        return { vm, record, done: "recorded" };
+      },
+    ],
+    [
+      "recordCloudVolumeEmptyStart",
+      async () => {
+        const { v, vm, i1 } = await restored();
+        const record = (r) => recordCloudVolumeEmptyStart(v.id, i1, r);
+        return { vm, record, done: "recorded" };
+      },
+    ],
+    [
+      "recordCloudVolumeRestore",
+      async () => {
+        const { v, vm, i1 } = await saved();
+        const record = (r) =>
+          recordCloudVolumeRestore(
+            // (used up each time)
+            { id: v.id, instance: i1, restored: pulled(v.id, i1, at(5, A)) },
+            r,
+          );
+        return { vm, record, done: "recorded" };
+      },
+    ],
+    [
+      "confirmCloudVolumeSave",
+      async () => {
+        const { v, vm, i1 } = await saved();
+        const start = await push(v.id, i1);
+        const record = (r) => save(start, at(6, B), r);
+        return { vm, record, done: "saved" };
+      },
+    ],
+  ];
+
+  test.each(reads)(
+    "%s says why, so that its caller asks again or alerts",
+    async (name, make) => {
+      const { vm, record, done } = await make();
+      const { id } = await now(vm);
+      const before = await raw(id);
+      const ask = async (result: HubSbCloudResult) => {
+        const r = await record(hubRuns(result));
+        expect(r.kind).toBe("unknown");
+        const { reason, problem } = r;
+        return [reason, problem, hubHeadRetryMayHelp(reason, 1)];
+      };
+      const endPause = () =>
+        getPool().query(
+          `UPDATE compute_cloud_volumes
+            SET head_paused_until=NULL, head_pauses=NULL WHERE id=$1`,
+          [id],
+        );
+      // a person must look
+      for (const [result, reason, problem] of [
+        [{ kind: "timeout", stdout_cut: true }, "no-result"],
+        [{ ...exited(-1), stdout_cut: true }, "no-result"],
+        [exited(2), "no-result"],
+        [exited(5), "head-problem"],
+        [exited(1, { key_problem: "none-opens" }), "key-problem", "none-opens"],
+      ] as [HubSbCloudResult, string, string?][]) {
+        expect(await ask(result)).toEqual([reason, problem, false]);
+        await endPause();
+      }
+      // it may pass
+      expect(await ask({ kind: "busy" })).toEqual(["busy", undefined, true]);
+      expect(await ask(exited(1))).toEqual(["failed", undefined, true]);
+      expect(await ask({ kind: "timeout", stdout_cut: false })).toEqual([
+        "opening",
+        undefined,
+        true,
+      ]);
+      // the next one says until when to wait; nothing is run before
+      const paused = await record(hubRuns(exited(0, { head: null })));
+      expect(paused).toEqual({
+        kind: "unknown",
+        reason: "paused",
+        paused_until: (await raw(id)).head_paused_until,
+      });
+      expect(paused.paused_until.valueOf()).toBeGreaterThan(Date.now());
+      expect(hubHeadRetryMayHelp(paused.reason, 100)).toBe(true);
+      await endPause();
+      // nothing of all this was recorded
+      expect(await raw(id)).toEqual({
+        ...before,
+        head_paused_until: null,
+        head_pauses: null,
+      });
+      // (control) the same call, once HEAD can be read
+      const head =
+        {
+          recordCloudVolumeRestore: at(5, A),
+          confirmCloudVolumeSave: at(6, B),
+        }[name] ?? null;
+      expect((await record(hubRuns(exited(0, { head })))).kind).toBe(done);
+    },
+  );
+});
+
 test("a server lets go only of its own hold, also once it was replaced", async () => {
   const { vm, i1 } = await saved();
   await setVm(vm, "instance_generation=2");
@@ -1090,17 +1314,15 @@ test("a worker that lost its lease writes nothing, whatever it records", async (
           hubReads(NONE),
         ),
     ],
-    ["initialized", () => recordCloudVolumeInitialized(permit)],
+    ["initialized", () => initialized(permit)],
     ["empty start", () => emptyStart(unsaved.v.id, unsaved.i1)],
     [
       "restore",
       () =>
-        recordCloudVolumeRestore({
-          id: v.id,
-          instance: i1,
-          r2: r2At(5, A),
-          restored: pulled(v.id, i1, at(5, A)),
-        }),
+        recordCloudVolumeRestore(
+          { id: v.id, instance: i1, restored: pulled(v.id, i1, at(5, A)) },
+          hubReads(r2At(5, A)),
+        ),
     ],
     ["restore failed", () => recordCloudVolumeRestoreFailure(v.id, i1, "x")],
     ["save", () => save(start, at(6, B), r2At(6, B))],
