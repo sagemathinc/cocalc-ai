@@ -138,12 +138,36 @@ test("a bucket that is as required takes new volumes, once checked", async () =>
 test("rules that do no harm, or are disabled, or left out", async () => {
   const expire = { condition: { type: "Age", maxAge: 60 } };
   r2[WEUR]["/lock"] = {
-    rules: [{ id: "l", enabled: false, condition: { type: "Indefinite" } }],
+    rules: [
+      { type: "Indefinite" },
+      { type: "Age", maxAgeSeconds: 60 },
+      { type: "Date", date: "2030-01-01T00:00:00.5+01:00" },
+    ].flatMap((condition, i) => [
+      { id: `l${i}`, enabled: false, condition },
+      { id: `p${i}`, enabled: false, condition, prefix: "vols/" },
+    ]),
   };
   r2[WEUR]["/lifecycle"].rules.push(
-    { id: "off", enabled: false, deleteObjectsTransition: expire },
-    { id: "nothing", enabled: true, storageClassTransitions: [] },
-    { id: "new", enabled: true, conditions: {}, somethingNew: null },
+    ...[
+      { enabled: false, deleteObjectsTransition: expire },
+      {
+        enabled: false,
+        deleteObjectsTransition: {
+          condition: { type: "Date", date: "2030-01-01T00:00:00Z" },
+        },
+        storageClassTransitions: [
+          { ...expire, storageClass: "InfrequentAccess" },
+        ],
+      },
+      { storageClassTransitions: [] },
+      { abortMultipartUploadsTransition: {} },
+      { conditions: { prefix: "vols/" }, somethingNew: null },
+    ].map((rule, i) => ({
+      id: `r${i}`,
+      enabled: true,
+      conditions: { prefix: "" },
+      ...rule,
+    })),
   );
   r2[WEUR]["/domains/custom"] = { domains: [{ domain: "x", enabled: false }] };
   expect(await problems()).toEqual([]);
@@ -206,7 +230,12 @@ const wrong: [string, string, any, RegExp][] = [
   [
     "locked",
     "/lock",
-    lifecycle({ id: "l", enabled: true, prefix: "lock/", condition }),
+    lifecycle({
+      id: "l",
+      enabled: true,
+      prefix: "lock/",
+      condition: { type: "Age", maxAgeSeconds: 60 },
+    }),
     /lock rule/,
   ],
   ["public on r2.dev", "/domains/managed", { enabled: true }, /r2\.dev/],
@@ -285,6 +314,29 @@ test.each(wrong)("a bucket %s is refused", async (_, path, reply, reason) => {
   expect((await place()).bucket).toBe(WEUR);
 });
 
+/** conditions in another form than documented; `age` is the name of its seconds */
+const oddConditions = (age: string) => [
+  42,
+  null,
+  "Age",
+  [],
+  {},
+  { type: "Age" },
+  { type: "Age", [age]: "604800" },
+  { type: "Age", [age]: 0.5 },
+  { type: "Age", [age]: -1 },
+  { type: "Age", [age]: null },
+  { type: "age", [age]: 60 },
+  { [age]: 60 },
+  { type: "Date" },
+  { type: "Date", date: 5 },
+  { type: "Date", date: "soon" },
+  { type: "Date", date: "2030" },
+  { type: "Date", date: "2030-01-01T00:00:00" },
+  { type: "Date", date: "2030-13-01T00:00:00Z" },
+  { type: "Forever" },
+];
+
 /** a harmless lifecycle rule, but for one part in another form than documented */
 const oddRules = [
   { id: undefined },
@@ -293,9 +345,11 @@ const oddRules = [
   { enabled: undefined },
   { enabled: "no" },
   { enabled: null },
+  { conditions: undefined },
   { conditions: 5 },
   { conditions: null },
   { conditions: [] },
+  { conditions: {} },
   { conditions: { prefix: 42 } },
   { conditions: { prefix: null } },
   { conditions: { prefix: [""] } },
@@ -309,13 +363,56 @@ const oddRules = [
   { storageClassTransitions: null },
   { storageClassTransitions: [42] },
   { storageClassTransitions: [[]] },
+  ...[
+    ...oddConditions("maxAge"),
+    { type: "Date", date: "2030-01-01T00:00:00Z" },
+    { type: "Indefinite" },
+  ].map((condition) => ({
+    abortMultipartUploadsTransition: { condition },
+  })),
   // also one that is off
-  { enabled: false, deleteObjectsTransition: [] },
   { enabled: false, conditions: { prefix: 42 } },
+  { enabled: false, deleteObjectsTransition: [] },
+  ...[...oddConditions("maxAge"), { type: "Indefinite" }].flatMap(
+    (condition) => [
+      { enabled: false, deleteObjectsTransition: { condition } },
+      {
+        enabled: false,
+        storageClassTransitions: [
+          { condition, storageClass: "InfrequentAccess" },
+        ],
+      },
+    ],
+  ),
+  ...[
+    { condition },
+    { storageClass: "InfrequentAccess" },
+    { condition, storageClass: 5 },
+    { condition, storageClass: "Standard" },
+  ].map((transition) => ({
+    enabled: false,
+    storageClassTransitions: [transition],
+  })),
 ].map((odd) => ({
   id: "x",
   enabled: true,
   conditions: { prefix: "" },
+  ...odd,
+}));
+
+/** the same for a lock rule that is off (one that is on is a problem anyway) */
+const oddLocks = [
+  { id: undefined },
+  { id: 5 },
+  { prefix: 42 },
+  { prefix: null },
+  { condition: undefined },
+  ...oddConditions("maxAgeSeconds").map((condition) => ({ condition })),
+  { condition: { type: "Age", maxAge: 60 } },
+].map((odd) => ({
+  id: "l",
+  enabled: false,
+  condition: { type: "Indefinite" },
   ...odd,
 }));
 
@@ -337,6 +434,10 @@ const unusable: [string, () => any][] = [
   ]),
   ...oddRules.map((rule): [string, () => any] => [
     "/lifecycle",
+    () => lifecycle(rule),
+  ]),
+  ...oddLocks.map((rule): [string, () => any] => [
+    "/lock",
     () => lifecycle(rule),
   ]),
   ["", () => 500],
@@ -409,9 +510,14 @@ test("a problem that was found counts at once, whatever can't be read before or 
     "/lifecycle": lifecycle({
       id: "x",
       enabled: true,
+      conditions: { prefix: "" },
       deleteObjectsTransition: { condition },
     }),
-    "/lock": lifecycle({ id: "l", enabled: true }),
+    "/lock": lifecycle({
+      id: "l",
+      enabled: true,
+      condition: { type: "Indefinite" },
+    }),
     "/domains/managed": { enabled: true },
     "/domains/custom": { domains: [{ enabled: true }] },
   };
@@ -523,6 +629,28 @@ test("one check at a time: what a slow one sees last isn't lost to a later one",
   r2[WEUR] = good(WEUR, "weur");
   mockSettings.managed_vm_home_buckets = `weur=${WEUR}`;
   expect(await check()).toHaveLength(1);
+  expect((await place()).bucket).toBe(WEUR);
+});
+
+test("a check that lost its lock doesn't replace a newer result", async () => {
+  let stored = false;
+  await checkCloudHomeBuckets({
+    fetch_impl: (async (url: string, init: RequestInit) => {
+      if (!stored) {
+        stored = true;
+        await getPool().query(
+          `INSERT INTO compute_cloud_volume_buckets
+             (bucket, account_id, region, problems, checked_at)
+           VALUES ($1, 'acct', 'weur', '["newer"]', NOW() + interval '1 second')`,
+          [WEUR],
+        );
+      }
+      return await fetch_impl(url, init);
+    }) as typeof fetch,
+  });
+  await refused(/newer/);
+  await getPool().query("DELETE FROM compute_cloud_volume_buckets");
+  await check();
   expect((await place()).bucket).toBe(WEUR);
 });
 
