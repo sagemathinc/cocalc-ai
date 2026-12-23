@@ -110,9 +110,11 @@ python3 -m venv ~/venv
 ~/venv/bin/pip install torch transformers
 ~~~
 
-**Use a startup script** for anything that must go elsewhere. If
-\`~/.cocalc/vm-startup.sh\` exists, it runs at every start, once
-\`/home/user\` has been restored:
+**Use the startup script** for anything that must go elsewhere. It works like the
+startup script of a CoCalc project, at the same place:
+\`~/.local/share/cocalc/startup.sh\`. It runs at every start, once
+\`/home/user\` has been restored. Write it in the form when you create the VM, or
+edit the file later. For example:
 
 ~~~sh
 #!/usr/bin/env bash
@@ -121,10 +123,12 @@ sudo apt-get update
 sudo apt-get install -y ffmpeg graphviz
 ~~~
 
-It runs as \`user\`, who can use \`sudo\`. Its output goes to
-\`~/.cocalc/vm-startup.log\`, and the VM page shows whether it is running, done,
-or failed. A failing script doesn't stop the VM from starting. Write it so that it
-can run any number of times. As it is in your home, it moves with your drive.
+It runs as \`user\`, who can use \`sudo\`. Its output goes to \`startup.log\` and
+\`startup.err\` beside it, and the VM page shows whether it is running, done, or
+failed. The VM can be used while it runs, so software that it installs may take a
+moment to appear, and a failing script doesn't stop the VM from starting. Write it
+so that it can run any number of times. As it is in your home, it moves with your
+drive.
 
 We don't save the whole system disk. That would make every start slower and tie
 the drive to one kind of machine: a system set up for one provider's GPU
