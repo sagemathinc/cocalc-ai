@@ -78,8 +78,9 @@ period (24 hours), and the reminders end with the row.
 
 Alert: "Managed compute VM was billed as running while stopped".
 
-The VM was stopped by a version of the worker that did not record a stop as
-owed, and its stopped billing failed. The worker ends the running charge at the
+Either the VM was stopped by a version of the worker that did not record a stop
+as owed, and its stopped billing failed; or a running charge was opened after
+the VM's instance had already stopped. The worker ends the running charge at the
 time it found this (also if that billing takes several tries), and sends the
 alert once. The running charge from the stop until then is not corrected
 automatically: the alert has both times. Check them against the VM's events and
