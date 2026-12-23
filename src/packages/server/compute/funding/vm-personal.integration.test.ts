@@ -81,7 +81,10 @@ jest.mock("./approvals", () => ({
   })),
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({ compute_vm_course_funding_enabled: true }),
+  getServerSettings: async () => ({
+    compute_vm_course_funding_enabled: true,
+    compute_vm_course_retention_enabled: true,
+  }),
 }));
 jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => ({

@@ -97,6 +97,7 @@ import {
   type VolumeCreateCliValues,
 } from "./compute-vms-cli";
 import {
+  acceptedCourseRetention,
   createVmWithHomeVolume,
   grantAdditionalVmProjectAccess,
   prepareCourseFundedVmValues,
@@ -3802,7 +3803,9 @@ export function ProjectComputeVms({
           provider: values.provider,
           funding_mode: values.funding_mode,
           funding_source: values.funding_source,
-          accept_course_retention: values.accept_course_retention,
+          accept_course_retention: acceptedCourseRetention(
+            values.accept_course_retention,
+          ),
           region: values.region,
           zone: values.zone,
           size_gb: values.size_gb,

@@ -248,13 +248,20 @@ minutes.
 
 ### How long they are kept
 
+The admin setting _Limit How Long Course Disks Are Kept_
+(`compute_vm_course_retention_enabled`, off by default) switches this on. See "The
+switch" below for what it does while it is off.
+
 If the course can still pay for the disk, the site keeps it without a time limit
 (it doesn't charge the course for this time yet). "Can pay" means that the pool
-and the grant are active and within their dates, and that each has unreserved
-credit for this disk, at its current rate, for the whole retention period.
+and the grant are active and within their dates, and that they have unreserved
+credit, at the current rates, for a whole retention period: the grant for all disks
+that this bay keeps for it, and the pool for all disks that this bay keeps for the
+pool. So the disks of one grant get the same answer. After one is deleted, the
+credit can be enough for the others.
 
 Once the course can't pay, one row in `compute_course_retentions`, on the bay of
-the resource, records the time that is left:
+the resource, is one period of time that is left:
 
 - A disk with `NO RESERVATION` gets such a row too, from the first time that the
   worker sees it, but not in the first hour after its creation. The worker asks the
@@ -263,54 +270,80 @@ the resource, records the time that is left:
   ask support for the data: a restart and personal funding need a reservation. The
   first statement below gives support more time.
 - The disk is deleted 30 days after the row starts. The admin setting _Course Disk
-  Retention Days_ (7 to 365) changes this for rows that start later. Any other
-  value means 30.
+  Retention Days_ (a whole number from 7 to 365) changes this for rows that start
+  later. Any other value means 30.
 - The student and the instructor are told at the start, 7 days before and 1 day
-  before. A notice counts when it is stored at the account's home bay. A late one
-  moves the date, so that 7 days or 1 day remain. So after a long outage of the
-  workers nothing is deleted without its notices.
+  before. A notice counts when it is stored at the account's home bay, also that of
+  a deleted account. A late one moves the date, so that 7 days or 1 day remain. So
+  after a long outage of the workers nothing is deleted without its notices.
 - The row ends (`state='ended'`, with the `reason`) if the course can pay again,
   the VM starts, the owner moves the disk to personal funding, or it is deleted.
   If the course could pay for a while and then can't again, the next row gets only
-  the days that were left, but at least 7. A new full period needs a new hold,
-  such as that of a restart.
+  the days that were left, but at least 7. A restart, and everything in the next
+  paragraphs, gives a full period again. A row's own period never starts again:
+  there is always a new row, with all three notices.
 - The deletion is what the owner's own would be. Its event in
   `compute_resource_events` has the reason `retention-expired`. A volume attached
   to a stopped VM waits until the VM's own time is over.
 - If the resource or the course's credit can't be read, nothing changes. The
   worker tries every hour and logs `course retention unchanged`.
 
-If a notice can't be delivered for 3 days, or the instructor of a disk without a
-reservation isn't known, the row is `held`: the disk is not deleted before an admin
-decides, and the daily alert lists it first with the id of the row and the reason.
-Decide on the database of that bay, and fill in your own account id. To keep the
-disk for more days (all three notices are sent again):
+**Held disks.** A row with `state='held'` waits for an admin, for any length of
+time. The daily alert lists these first, with the id of the row and the cause
+(`hold`):
+
+- `terms`: nobody accepted this rule when the VM or volume was made: its
+  `metadata.billing.course_funding.retention_agreement` isn't version 2. That is
+  every course VM from before this rule, whose owner was told that it isn't deleted,
+  and every volume with version 1. Tell its owner about the rule first.
+- `instructor`: it isn't known which instructor to tell. It goes on by itself, with a
+  full period, when the worker finds the instructor.
+- `undelivered`: a notice can't be delivered for 3 days. The `reason` has the error.
+  Fix its cause first, or the next period is held too.
+
+There is one decision, to go on: a new full period starts at the next sweep, within an
+hour, with all three notices to both. No statement deletes a disk at once. If one has
+to go sooner, its owner deletes it. On the database of that bay, fill in your own
+account id:
 
 ```sql
--- retention: keep
+-- retention: go on
 UPDATE compute_course_retentions
-   SET state='active', delete_at=NOW() + interval '30 days', notices='{}',
-       reason='admin-keep', actor_account_id='YOUR_ACCOUNT_ID'
+   SET decided_by='YOUR_ACCOUNT_ID', decided_at=NOW()
  WHERE id='RETENTION_ID' AND state IN ('active','held');
 ```
 
-To delete it at the next sweep, within an hour, without the missing notices:
+If the instructor isn't known, name them too. The database refuses a decision
+without this. If the course's funding names an instructor, that one is told:
 
 ```sql
--- retention: delete
+-- retention: go on, this is the instructor
 UPDATE compute_course_retentions
-   SET state='active', reason='admin-delete', actor_account_id='YOUR_ACCOUNT_ID'
+   SET decided_by='YOUR_ACCOUNT_ID', decided_at=NOW(),
+       payer_account_id='INSTRUCTOR_ACCOUNT_ID'
  WHERE id='RETENTION_ID' AND state='held';
 ```
 
-A volume whose owner accepted version 1 of the retention agreement
-(`metadata.billing.course_funding.retention_agreement`) starts as `held` too,
-without any notice: that version didn't say when a volume is deleted. So such a
-volume is never deleted by the rule alone. Tell its owner about the rule, and then
-use the first statement, which sends all notices.
+Each must report `UPDATE 1`. They only record the decision, for this row and so for
+this period. The sweep does the rest, and nothing if the row ended before it: a
+decision never counts for a later period. Write nothing else to this table. A
+disk's terms have to be decided only once.
 
-Each must report `UPDATE 1`. Even then nothing is deleted if the course can pay
-again, or the VM was started or moved to personal funding.
+**The switch.** While _Limit How Long Course Disks Are Kept_ is off:
+
+- nothing is deleted because its course can't pay, no notice is sent, and no date is
+  shown. The hourly sweep ends every active row (`turned-off`). Held rows stay, and a
+  decision about one waits;
+- no course VM or volume can be created and no course volume can grow, because the
+  site might have to keep each of them without a limit. A course VM that exists can
+  still restart: that adds no disk, and the student needs it for their data;
+- the daily alert goes on, and says that nothing limits the cost.
+
+After it is turned on again, every disk that the course can't pay for gets a new full period
+with all three notices. If it was off for less than an hour, the sweep may not have
+seen it, and then nothing changed. Right before a deletion the setting is read from
+the bay's own database, not from a cache. An attached bay gets a change from the seed
+at once, or within some minutes if that failed.
 
 If the pool or grant has less reserved than its holds (its accounting is wrong),
 settlement still charges all recorded usage, but takes from the reserve only
@@ -442,21 +475,45 @@ A closed pool cannot be reopened. The owner can also switch a kept resource to
 personal funding, or delete it. A user's deletion, an explicit VM deletion
 deadline and personal funding deadlines still delete.
 
-**Turning course funding on.** _Course Compute: New Sponsorship_
-(`compute_sponsorship_enabled`) and _Managed Compute VMs: Course Funding_
-(`compute_vm_course_funding_enabled`) stay off until
+**Turning course funding on.** Three settings are off by default: _Limit How Long
+Course Disks Are Kept_ (`compute_vm_course_retention_enabled`), _Course Compute: New
+Sponsorship_ (`compute_sponsorship_enabled`) and _Managed Compute VMs: Course Funding_
+(`compute_vm_course_funding_enabled`). In this order:
 
-1. every hub and worker of every bay runs a version with this retention rule, and
-   the check above had 0 rows on every bay;
-2. no bay can go back to an older version: remove older releases from the
-   candidates for a rollback. An older version either deletes at once when funding
-   ends, or never deletes, and doesn't know the notices;
-3. the site's terms say that a disk is deleted after these notices.
+1. The site's terms say that a disk is deleted after these notices.
+2. A person has decided about every course VM and volume that exists and whose owner
+   didn't accept this rule. This lists them on each bay:
 
-Then turn both on. If a bay has to go back to an older version, turn both off
-again first. This refuses new allowances, VMs and volumes, and running course VMs
-stop when what is already reserved for them ends. It doesn't stop the retention of
-what exists.
+   ```sql
+   -- retention: not accepted
+   SELECT kind, id, owner_account_id, name FROM (
+     SELECT 'vm' AS kind, id, owner_account_id, name, deleted_at,
+            metadata#>'{billing,course_funding}' AS funding FROM compute_vms
+     UNION ALL
+     SELECT 'volume', id, owner_account_id, name, deleted_at,
+            metadata#>'{billing,course_funding}' FROM compute_volumes
+   ) resource
+    WHERE deleted_at IS NULL
+      AND COALESCE(funding#>>'{binding,source,kind}', funding#>>'{source,kind}')='course'
+      AND COALESCE(funding#>>'{retention_agreement,version}','0')::int < 2;
+   ```
+
+   Tell the owner about the rule, or have them delete it or move it to personal
+   funding. One that stays is held (`terms`) once the course can't pay for it, and
+   goes on only after the first statement above.
+
+3. Every hub and worker of every bay runs a version with this retention rule, and the
+   check above had 0 rows on every bay.
+4. No bay can go back to an older version: remove older releases from the candidates
+   for a rollback. An older version either deletes at once when funding ends, or never
+   deletes, and doesn't know the notices.
+5. Turn on the limit. Without it the server refuses course VMs and volumes.
+6. Then turn on the other two.
+
+If a bay has to go back to an older version, turn the last two off again first. This
+refuses new allowances, VMs and volumes, and running course VMs stop when what is
+already reserved for them ends. It doesn't stop the retention of what exists: that is
+the first setting.
 
 ## Safe Disablement And Rollback
 

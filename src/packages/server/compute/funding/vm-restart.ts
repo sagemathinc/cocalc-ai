@@ -300,6 +300,7 @@ export async function applyPreparedCourseRestart(
         source: binding.source,
         binding,
         funding_epoch: binding.funding_epoch,
+        retention_agreement: current.retention_agreement,
         history,
       }),
       JSON.stringify({

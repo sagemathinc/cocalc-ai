@@ -42,12 +42,17 @@ export async function getComputeVmFallbackDecisionLocal(
     };
     const { storage_usd } = opts;
     if (storage_usd != null) {
-      decision.storage_covered = [pool, grant].every(
-        (b) =>
+      decision.storage_covered = (
+        [
+          [pool, storage_usd.pool],
+          [grant, storage_usd.grant],
+        ] as const
+      ).every(
+        ([b, usd]) =>
           ["active", "scheduled"].includes(b.state) &&
           b.starts_at <= now &&
           b.ends_at > now &&
-          toDecimal(fundingBudgetSummary(b).available_usd).gte(storage_usd),
+          toDecimal(fundingBudgetSummary(b).available_usd).gte(usd),
       );
       return decision;
     }

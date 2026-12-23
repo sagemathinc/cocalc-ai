@@ -146,11 +146,12 @@ export interface CheckComputeVmFundingRequest {
   renew_until?: string;
 }
 
-/** Only reads. storage_usd: can the course pay this much for a kept disk? */
+/** Only reads. storage_usd: can the course pay this much for the disks that are
+ * kept, for those of the whole pool and for those of this grant? */
 export type ReadComputeVmFundingRequest = Pick<
   CheckComputeVmFundingRequest,
   "account_id" | "binding"
-> & { storage_usd?: string };
+> & { storage_usd?: { pool: string; grant: string } };
 
 export interface ComputeVmFallbackDecision {
   reason: VmPersonalFallbackReason | null;

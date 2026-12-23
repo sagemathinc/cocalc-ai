@@ -53,7 +53,13 @@ export interface RetainedCourseResource {
    * it can't be read */
   funding_epoch?: string;
   /** how long it is kept (course-retention) */
-  retention?: { id: string; state: string; delete_at: Date; reason?: string };
+  retention?: {
+    id: string;
+    state: string;
+    delete_at: Date;
+    hold?: string;
+    reason?: string;
+  };
   /** what an admin has to look at */
   problems: string[];
 }
@@ -118,8 +124,8 @@ function retainedVolume(volume: ComputeVolumeRow): Kept {
 }
 
 /** Is it certain that the provider has made it? */
-export const surelyExists = (kind: RetainedCourseResource["kind"], row: any) =>
-  kind === "VM" ? vmHasBootStorage(row) : row.ready_at != null;
+export const surelyExists = (kind: "vm" | "volume", row: any): boolean =>
+  kind === "vm" ? vmHasBootStorage(row) : row.ready_at != null;
 
 /** When the holds for a course's stopped storage end. A growth that the provider
  * never confirmed pays for nothing. */
@@ -150,8 +156,8 @@ function retained(
   // Its reservation was never made, or the answer was lost, so nothing meters it.
   const unbound = !funding.binding;
   const created = row.created_at.valueOf();
-  if (unbound && (now - created < RESERVING_MS || !surelyExists(kind, row)))
-    return;
+  const exists = surelyExists(kind === "VM" ? "vm" : "volume", row);
+  if (unbound && (now - created < RESERVING_MS || !exists)) return;
   const paid = unbound ? [created] : reserveEnds(funding);
   const since = Math.min(...paid);
   if (now < since) return;
@@ -210,7 +216,7 @@ export async function listRetainedCourseStorage(): Promise<
   const retentions = new Map(
     (
       await getPool().query(
-        `SELECT id,resource_id,state,delete_at,reason FROM compute_course_retentions
+        `SELECT id,resource_id,state,delete_at,hold,reason FROM compute_course_retentions
          WHERE owning_bay_id=$1 AND state IN ('active','held')`,
         [getConfiguredBayId()],
       )
@@ -264,7 +270,7 @@ export async function alertRetainedCourseStorage(): Promise<void> {
     throw new Error(
       `no admin to tell about ${resources.length} course VMs and volumes the site pays for`,
     );
-  const { alert_usd } = await getCourseRetentionSettings();
+  const { enabled, alert_usd } = await getCourseRetentionSettings();
   const now = Date.now();
   const soFar = (r: RetainedCourseResource) =>
     r.since
@@ -284,11 +290,13 @@ export async function alertRetainedCourseStorage(): Promise<void> {
       b.hourly.cmp(a.hourly),
   );
   const kept = ({ retention }: RetainedCourseResource) =>
-    !retention
-      ? "no deletion date (the course can pay, or its time hasn't started)"
-      : retention.state === "held"
-        ? `HELD, YOU HAVE TO DECIDE (retention ${retention.id}): ${retention.reason}`
-        : `to be deleted ${retention.delete_at.toISOString()}`;
+    retention?.state === "held"
+      ? `HELD, YOU HAVE TO DECIDE (retention ${retention.id}, ${retention.hold}): ${retention.reason}`
+      : !enabled
+        ? "no deletion date"
+        : retention
+          ? `to be deleted ${retention.delete_at.toISOString()}`
+          : "no deletion date (the course can pay, or its time hasn't started)";
   const problems = resources.filter((r) => r.problems.length).length;
   const listed = resources.slice(0, ALERT_MAX_LISTED);
   if (resources.length > listed.length)
@@ -296,7 +304,7 @@ export async function alertRetainedCourseStorage(): Promise<void> {
   await adminAlert({
     subject: `Course VMs and volumes without funding (bay ${getConfiguredBayId()})`,
     body: [
-      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. Nobody else is charged. A disk that its course can't pay for is deleted at the date shown, after three notices to the student and the instructor. One marked HELD, listed first, is not deleted before an admin decides, because a notice could not be delivered: see "Course Resources Kept After Funding Ends" in docs/course-sponsored-compute-operations.md. The cost is not booked anywhere. "So far" is today's full monthly cost for all the time since the first hold ended, so it is too high for a volume that grew or was partly paid by the course. A cost that is unknown counts as 0.`,
+      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. Nobody else is charged. ${enabled ? "A disk that its course can't pay for is deleted at the date shown, after three notices to the student and the instructor." : "NOTHING LIMITS HOW LONG: the admin setting that deletes such disks after some time and three notices is off."} One marked HELD, listed first, is not deleted before an admin decides: see "Course Resources Kept After Funding Ends" in docs/course-sponsored-compute-operations.md. The cost is not booked anywhere. "So far" is today's full monthly cost for all the time since the first hold ended, so it is too high for a volume that grew or was partly paid by the course. A cost that is unknown counts as 0.`,
       ...(problems
         ? [
             "",

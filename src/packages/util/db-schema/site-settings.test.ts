@@ -48,6 +48,50 @@ describe("site_settings admin masking", () => {
   });
 });
 
+describe("how long course disks are kept", () => {
+  const {
+    compute_vm_course_retention_enabled: enabled,
+    compute_vm_course_retention_days: days,
+    compute_vm_course_retention_alert_usd: usd,
+  } = EXTRAS;
+  const valid = ({ valid }: (typeof EXTRAS)[keyof typeof EXTRAS], value) =>
+    (valid as (value) => boolean)(value);
+
+  it("is off by default", () => {
+    expect(enabled.default).toBe("no");
+    expect(enabled.to_val!(enabled.default)).toBe(false);
+  });
+
+  it("takes only plain decimal numbers", () => {
+    for (const good of ["7", "30", " 365 ", 30]) {
+      expect(valid(days, good)).toBe(true);
+      expect(days.to_val!(good as string)).toBe(Number(good));
+    }
+    for (const bad of [
+      ...[
+        "",
+        "6",
+        "366",
+        "7.5",
+        "-30",
+        "+30",
+        "0x7",
+        "0b111",
+        "1e1",
+        "30 days",
+      ],
+      ...[[7], ["30"], true, null, undefined, {}, NaN, Infinity],
+    ])
+      expect(valid(days, bad)).toBe(false);
+    for (const good of ["25", "0.5", 2.5]) expect(valid(usd, good)).toBe(true);
+    for (const bad of ["", "0", "0x19", [25], "1e2", "25 USD", ".5", null])
+      expect(valid(usd, bad)).toBe(false);
+    for (const { to_val } of [days, usd])
+      for (const bad of ["0x7", [7], "7 days", "1e1"])
+        expect(to_val!(bad as string)).toBeNaN();
+  });
+});
+
 describe("dangerous project-host provider settings", () => {
   it("keeps self-host creation visibly opt-in", () => {
     const setting = site_settings_conf.project_hosts_self_host_alpha_enabled;

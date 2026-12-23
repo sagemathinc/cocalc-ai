@@ -45,7 +45,10 @@ jest.mock("@cocalc/server/project-host/admission", () =>
   require("./__tests__/policy-source").mockPolicySource(),
 );
 jest.mock("@cocalc/database/settings/server-settings", () => ({
-  getServerSettings: async () => ({ compute_vm_course_funding_enabled: true }),
+  getServerSettings: async () => ({
+    compute_vm_course_funding_enabled: true,
+    compute_vm_course_retention_enabled: true,
+  }),
 }));
 jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => ({

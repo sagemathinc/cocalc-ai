@@ -184,6 +184,8 @@ A course-funded creation includes all three identifiers: **--funding-payer**,
 **--funding-pool**, and **--funding-grant**. Keep those together; omitting the
 source is not an instruction to spend the course allowance. The server checks
 the beneficiary, available backing, and current policy again at admission.
+With them, **--accept-course-retention** accepts how long CoCalc keeps the disk
+once the course can no longer pay for it.
 
 For account-authenticated personal-funding changes, use **vm personal-funding**
 to preview and propose bounded terms, inspect status, or cancel consent. An

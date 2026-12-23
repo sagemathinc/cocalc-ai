@@ -8,21 +8,30 @@
 // the disk is kept for a number of days, the student and the instructor are told
 // three times, and then it is deleted the way its owner would delete it.
 //
-// Each such time is one row in compute_course_retentions, and everything here
+// Each such period is one row in compute_course_retentions, and everything here
 // follows from that row and the resource. What can't be read (the resource, the
 // course's funding at the payer's bay) throws, and then nothing starts, advances
 // or is deleted.
+//
+// A row's period never starts again. An admin's decision, another instructor or
+// turning the feature on again ends the row and makes a new one, with all
+// notices. So nothing that was sent or decided for an older period can count for a
+// newer one. Only the sweep changes a row, except for the columns in which an admin
+// records a decision.
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { v5 as uuidv5 } from "uuid";
 import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { COURSE_VOLUME_RETENTION_AGREEMENT } from "@cocalc/util/compute-volume-funding";
+import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
+import { to_bool } from "@cocalc/util/db-schema/site-defaults";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import { getCourseRetentionSettings } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
+import { acceptedCourseRetention } from "./course-disk";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
 import { sendComputeResourceNotice } from "./resource-notices";
 import {
@@ -41,7 +50,7 @@ type Kind = "vm" | "volume";
 const TABLES = { vm: "compute_vms", volume: "compute_volumes" } as const;
 
 const DAY_MS = 24 * 60 * 60_000;
-// Sent in this order. After it is delivered, at least so many days remain.
+// Sent in this order. At least so many days pass after it is delivered.
 const NOTICES = [
   { name: "start", days: 0 },
   { name: "week", days: 7 },
@@ -51,13 +60,17 @@ const NOTICES = [
 const MIN_DAYS = 7;
 const GIVE_UP_NOTICE_MS = 3 * DAY_MS;
 
+/** What an admin has to decide about: its owner didn't accept this rule, it isn't
+ * known which instructor to tell, or a notice can't be delivered. */
+type Hold = "terms" | "instructor" | "undelivered";
+
 interface Retention {
   id: string;
   resource_kind: Kind;
   resource_id: string;
   funding_epoch: string;
   owner_account_id: string;
-  /** null if it was never found out */
+  /** null if it isn't known: then it is held */
   payer_account_id: string | null;
   days: number;
   delete_at: Date;
@@ -70,16 +83,18 @@ interface Retention {
     };
   };
   state: "active" | "held";
+  hold: Hold | null;
   reason: string | null;
-  actor_account_id: string | null;
+  /** an admin decided to go on, with a new full period */
+  decided_at: Date | null;
   now: Date;
 }
 
 type Resource = (ComputeVmRow | ComputeVolumeRow) & {
   /** it runs, or is attached to a VM that does */
   in_use: boolean;
-  /** its owner is switching it to personal funding, or the VM that it is
-   * attached to has to be deleted first */
+  /** its owner is switching it to personal funding, it isn't known if it is
+   * attached, or the VM that it is attached to has to be deleted first */
   busy: boolean;
 };
 
@@ -93,25 +108,33 @@ const SWITCHING = (vm: string) =>
     OR EXISTS (SELECT 1 FROM compute_resource_work w WHERE w.resource_id=${vm}
       AND w.action='personal_funding_handoff' AND w.payload->'result' IS NULL))`;
 
+const RESOURCE = {
+  vm: `SELECT r.*,${RUNS("r")} AS in_use,${SWITCHING("r.id")} AS busy
+    FROM compute_vms r`,
+  volume: `SELECT r.*,(vm.id IS NOT NULL AND ${RUNS("vm")}) AS in_use,
+      (r.attachment_state='unknown' OR ${SWITCHING("vm.id")} OR vm.desired_state='deleted' OR EXISTS (
+        SELECT 1 FROM compute_course_retentions o WHERE o.resource_id=vm.id AND o.state IN ('active','held'))
+      ) IS TRUE AS busy
+    FROM compute_volumes r LEFT JOIN compute_vms vm ON vm.id=r.attached_vm_id AND vm.deleted_at IS NULL`,
+};
+
 async function readResource(
   db: Db,
   kind: Kind,
   id: string,
-  lock = false,
 ): Promise<Resource | undefined> {
-  const { rows } = await db.query(
-    (kind === "vm"
-      ? `SELECT r.*,${RUNS("r")} AS in_use,${SWITCHING("r.id")} AS busy
-         FROM compute_vms r WHERE r.id=$1`
-      : `SELECT r.*,(vm.id IS NOT NULL AND ${RUNS("vm")}) AS in_use,
-           (${SWITCHING("vm.id")} OR vm.desired_state='deleted' OR EXISTS (
-             SELECT 1 FROM compute_course_retentions o WHERE o.resource_id=vm.id AND o.state IN ('active','held'))
-           ) IS TRUE AS busy
-         FROM compute_volumes r LEFT JOIN compute_vms vm ON vm.id=r.attached_vm_id AND vm.deleted_at IS NULL
-         WHERE r.id=$1`) + (lock ? " FOR UPDATE OF r" : ""),
-    [id],
-  );
-  return rows[0];
+  return (await db.query(`${RESOURCE[kind]} WHERE r.id=$1`, [id])).rows[0];
+}
+
+/** With the VM that a volume is attached to: it can't start meanwhile either. */
+async function lockResource(db: Db, kind: Kind, id: string) {
+  await db.query(`SELECT 1 FROM ${TABLES[kind]} WHERE id=$1 FOR UPDATE`, [id]);
+  if (kind === "volume")
+    await db.query(
+      `SELECT 1 FROM compute_vms WHERE id=(SELECT attached_vm_id FROM compute_volumes WHERE id=$1) FOR SHARE`,
+      [id],
+    );
+  return await readResource(db, kind, id);
 }
 
 async function readOpen(
@@ -127,6 +150,9 @@ async function readOpen(
   return rows[0];
 }
 
+const epochOf = ({ id, metadata }: Resource): string =>
+  metadata.billing.course_funding.funding_epoch ?? id;
+
 /** Why the site doesn't keep it for this course funding (anymore), if so. */
 function endReason(
   resource: Resource | undefined,
@@ -137,7 +163,7 @@ function endReason(
   const funding = resource.metadata.billing.course_funding;
   if ((funding?.binding ?? funding)?.source?.kind !== "course")
     return "other-funding";
-  if ((funding.funding_epoch ?? resource.id) !== epoch) return "restarted";
+  if (epochOf(resource) !== epoch) return "restarted";
   if (resource.in_use) return "in-use";
   // A growth has its own hold, and a lost reservation can be found while its hold
   // is still open.
@@ -145,76 +171,133 @@ function endReason(
     return "course-funded";
 }
 
-/** Does the credit that the course has left cover this disk for `days`? */
+/** Whom the course's credit is asked from, and what for. */
+function charge(kind: Kind, { metadata }: Resource) {
+  const { course_funding, stopped_rate, rate } = metadata.billing;
+  return {
+    binding: course_funding.binding,
+    hourly_cost_usd: (kind === "vm" ? stopped_rate : rate).hourly_cost_usd,
+  };
+}
+
+/** Does the credit that the course has left cover this disk for `days`, together
+ * with the others that this bay keeps? Otherwise the same credit would count for
+ * each of them. So the answer is the same for all disks of a grant. */
 async function courseCanPay(
   kind: Kind,
   resource: Resource,
   days: number,
 ): Promise<boolean> {
-  const { billing } = resource.metadata;
   // (nothing can be charged to a course without a reservation)
-  if (!billing.course_funding.binding) return false;
-  const [binding, rate] =
+  if (!charge(kind, resource).binding) return false;
+  const binding =
     kind === "vm"
-      ? [courseVmBinding(resource as ComputeVmRow), billing.stopped_rate]
-      : [courseVolumeBinding(resource as ComputeVolumeRow), billing.rate];
+      ? courseVmBinding(resource as ComputeVmRow)
+      : courseVolumeBinding(resource as ComputeVolumeRow);
+  const { pool_id, grant_id } = binding.source as CourseVmFundingSource;
+  let pool = toDecimal(0);
+  let grant = toDecimal(0);
+  for (const other of ["vm", "volume"] as const) {
+    const { rows } = await getPool().query<Resource>(
+      `${RESOURCE[other]} WHERE r.owning_bay_id=$1 AND r.deleted_at IS NULL
+         AND r.metadata#>>'{billing,course_funding,binding,source,pool_id}'=$2`,
+      [getConfiguredBayId(), pool_id],
+    );
+    for (const r of rows) {
+      if (!surelyExists(other, r) || endReason(r, epochOf(r))) continue;
+      const cost = toDecimal(charge(other, r).hourly_cost_usd).mul(24 * days);
+      pool = pool.plus(cost);
+      if (
+        r.metadata.billing.course_funding.binding.source.grant_id === grant_id
+      )
+        grant = grant.plus(cost);
+    }
+  }
   const { payer_account_id: account_id } = binding;
   const { storage_covered } = await (
     await payerApi(account_id)
   ).getComputeVmFallbackDecision({
     account_id,
     binding,
-    storage_usd: moneyToDbString(
-      toDecimal(rate.hourly_cost_usd).mul(24 * days),
-    ),
+    storage_usd: { pool: moneyToDbString(pool), grant: moneyToDbString(grant) },
   });
   if (typeof storage_covered !== "boolean")
     throw new Error("the payer's bay can't tell if the course can pay");
   return storage_covered;
 }
 
-/** A course that could pay in between, without paying for a new hold, only
- * stopped the clock: the days that were left then are left now.
- *
- * Someone who creates a course volume accepts how long it is kept. If the
- * version that they accepted didn't say it, the row starts as held. So does one
- * without a known instructor, who can't be told. */
-async function start(kind: Kind, resource: Resource, days: number) {
-  const { binding, source, retention_agreement, funding_epoch } =
-    resource.metadata.billing.course_funding;
-  const payer =
+/** Undefined if it isn't known, neither from its funding nor from an admin. */
+async function findInstructor({
+  id,
+  metadata,
+}: Resource): Promise<string | undefined> {
+  const { binding, source } = metadata.billing.course_funding;
+  return (
     (binding ?? source).payer_account_id ??
     (
       await getPool().query(
-        "SELECT payer_account_id FROM compute_funding_pools WHERE id=$1",
-        [source.pool_id],
+        `SELECT COALESCE((SELECT payer_account_id FROM compute_funding_pools WHERE id=$1),
+           (SELECT payer_account_id FROM compute_course_retentions WHERE resource_id=$2 ORDER BY started_at DESC LIMIT 1)) AS id`,
+        [source.pool_id, id],
       )
-    ).rows[0]?.payer_account_id;
-  const undecided =
-    kind === "volume" &&
-    !(retention_agreement?.version >= COURSE_VOLUME_RETENTION_AGREEMENT)
-      ? `its owner accepted version ${retention_agreement?.version ?? "(none)"} of the retention agreement, which doesn't say when it is deleted`
-      : !payer
-        ? "its instructor isn't known"
-        : null;
+    ).rows[0].id ??
+    undefined
+  );
+}
+
+/** Its owner accepted this rule when they made it, or an admin decided about that
+ * once: then the owner got the notices of that period. */
+async function knowsTerms({ id, metadata }: Resource): Promise<boolean> {
+  return (
+    acceptedCourseRetention(metadata.billing.course_funding) ||
+    (
+      await getPool().query(
+        "SELECT 1 FROM compute_course_retentions WHERE resource_id=$1 AND hold='terms' AND reason='decided'",
+        [id],
+      )
+    ).rows.length > 0
+  );
+}
+
+/** A full period, except if the last one was only interrupted, because the course
+ * could pay or the volume was used in between: then the days that were left then
+ * are left now. */
+async function start(
+  kind: Kind,
+  resource: Resource,
+  instructor: string | undefined,
+  days: number,
+) {
+  const [hold, why]: [Hold | null, string | null] = !(await knowsTerms(
+    resource,
+  ))
+    ? [
+        "terms",
+        "its owner didn't accept that it is deleted some time after its course can't pay for it",
+      ]
+    : !instructor
+      ? ["instructor", "its instructor isn't known"]
+      : [null, null];
   await getPool().query(
     `INSERT INTO compute_course_retentions
-       (id,owning_bay_id,resource_kind,resource_id,funding_epoch,owner_account_id,payer_account_id,days,started_at,delete_at,notices,state,reason)
+       (id,owning_bay_id,resource_kind,resource_id,funding_epoch,owner_account_id,payer_account_id,days,started_at,delete_at,notices,state,hold,reason)
      SELECT $1,$2,$3,$4,$5,$6,$7,$8::integer,clock_timestamp(),clock_timestamp()+GREATEST(make_interval(days=>$9::integer),
-         COALESCE((SELECT delete_at-ended_at FROM compute_course_retentions WHERE resource_id=$4 AND funding_epoch=$5
-            ORDER BY started_at DESC LIMIT 1),make_interval(days=>$8::integer))),'{}',$10,$11`,
+         COALESCE((SELECT CASE WHEN hold IS NULL AND reason IN ('course-funded','in-use') THEN delete_at-ended_at END
+            FROM compute_course_retentions WHERE resource_id=$4 AND funding_epoch=$5
+            ORDER BY started_at DESC LIMIT 1),make_interval(days=>$8::integer))),'{}',$10,$11,$12`,
     [
       randomUUID(),
       resource.owning_bay_id,
       kind,
       resource.id,
-      funding_epoch ?? resource.id,
+      epochOf(resource),
       resource.owner_account_id,
-      payer,
+      instructor,
       days,
       MIN_DAYS,
-      undecided ? "held" : "active",
-      undecided,
+      hold ? "held" : "active",
+      hold,
+      why,
     ],
   );
 }
@@ -240,13 +323,18 @@ async function sendDueNotice(retention: Retention, resource: Resource) {
   );
   if (!sending) return;
   const { id: notice_id, sent_at } = sending.notices[notice.name]!;
+  // (only if this notice of this period is still the one that is being sent)
+  const record = async (change: string, params: unknown[]) =>
+    await getPool().query(
+      `UPDATE compute_course_retentions SET ${change}
+       WHERE id=$1 AND state='active' AND notices#>>ARRAY[$2::text,'id']=$3`,
+      [id, notice.name, notice_id, ...params],
+    );
   const { owner_account_id: student, payer_account_id: instructor } = sending;
   try {
     for (const [account_id, recipient] of [
       [student, "student"],
-      ...(!instructor || instructor === student
-        ? []
-        : [[instructor, "instructor"]]),
+      ...(instructor === student ? [] : [[instructor, "instructor"]]),
     ] as [string, "student" | "instructor"][])
       await sendComputeResourceNotice({
         id: uuidv5(recipient, notice_id),
@@ -268,46 +356,54 @@ async function sendDueNotice(retention: Retention, resource: Resource) {
       err,
     });
     if (now.valueOf() - Date.parse(sent_at) >= GIVE_UP_NOTICE_MS)
-      await getPool().query(
-        "UPDATE compute_course_retentions SET state='held',reason=$2 WHERE id=$1 AND state='active'",
-        [
-          id,
-          `the "${notice.name}" notice can't be delivered since ${sent_at}: ${err}`,
-        ],
-      );
+      await record("state='held',hold='undelivered',reason=$4", [
+        `the "${notice.name}" notice can't be delivered since ${sent_at}: ${err}`,
+      ]);
     return;
   }
-  await getPool().query(
-    `UPDATE compute_course_retentions SET notices=jsonb_set(notices,ARRAY[$2::text,'delivered_at'],to_jsonb(clock_timestamp()))
-     WHERE id=$1 AND state='active'`,
-    [id, notice.name],
+  await record(
+    "notices=jsonb_set(notices,ARRAY[$2::text,'delivered_at'],to_jsonb(clock_timestamp()))",
+    [],
   );
 }
 
-const deletionDecided = ({ reason, actor_account_id }: Retention) =>
-  reason === "admin-delete" && actor_account_id != null;
+const isDue = ({ state, decided_at, notices, delete_at, now }: Retention) =>
+  state === "active" &&
+  !decided_at &&
+  now >= delete_at &&
+  NOTICES.every(
+    ({ name, days }) =>
+      now.valueOf() - Date.parse(notices[name]?.delivered_at ?? "") >=
+      days * DAY_MS,
+  );
 
-function isDue(retention: Retention): boolean {
-  const { state, notices, delete_at, now } = retention;
-  if (state !== "active") return false;
-  if (deletionDecided(retention)) return true;
-  // the last of the three
-  const told = Date.parse(notices.day?.delivered_at ?? "");
-  return now.valueOf() - told >= DAY_MS && now >= delete_at;
+/** Not the cached setting: this bay's own, as it is when the disk is deleted. */
+async function isTurnedOn(db: Db): Promise<boolean> {
+  const { rows } = await db.query(
+    "SELECT value FROM server_settings WHERE name='compute_vm_course_retention_enabled'",
+  );
+  return to_bool(rows[0]?.value);
 }
 
-/** What an owner's deletion does, all in one transaction. */
-async function deleteIfDue(kind: Kind, id: string) {
+/** What an owner's deletion does, all in one transaction. `asked` is what the
+ * course couldn't pay for. */
+async function deleteIfDue(
+  kind: Kind,
+  id: string,
+  asked: ReturnType<typeof charge>,
+) {
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
     const retention = await readOpen(client, id, true);
-    const resource = await readResource(client, kind, id, true);
+    const resource = await lockResource(client, kind, id);
     if (
       !retention ||
       !isDue(retention) ||
       endReason(resource, retention.funding_epoch) ||
-      resource!.busy
+      resource!.busy ||
+      !isDeepStrictEqual(charge(kind, resource!), asked) ||
+      !(await isTurnedOn(client))
     ) {
       await client.query("ROLLBACK");
       return;
@@ -317,20 +413,15 @@ async function deleteIfDue(kind: Kind, id: string) {
       [id],
     );
     const key = `retention-expired:${retention.id}`;
-    const actor = deletionDecided(retention)
-      ? retention.actor_account_id
-      : null;
     await client.query(
-      `INSERT INTO compute_resource_events (id,resource_kind,resource_id,owner_account_id,project_id,actor_account_id,actor_kind,action,idempotency_key,old_state,new_state,status,details,created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'delete',$8,$9,'deleting','requested',$10,NOW())`,
+      `INSERT INTO compute_resource_events (id,resource_kind,resource_id,owner_account_id,project_id,actor_kind,action,idempotency_key,old_state,new_state,status,details,created_at)
+       VALUES ($1,$2,$3,$4,$5,'system','delete',$6,$7,'deleting','requested',$8,NOW())`,
       [
         randomUUID(),
         kind,
         id,
         resource!.owner_account_id,
         resource!.project_id ?? null,
-        actor,
-        actor ? "human" : "system",
         key,
         resource!.state,
         { reason: "retention-expired", retention_id: retention.id },
@@ -361,12 +452,22 @@ async function deleteIfDue(kind: Kind, id: string) {
   }
 }
 
+async function end(retention: Retention, reason: string) {
+  await getPool().query(
+    `UPDATE compute_course_retentions SET state='ended',ended_at=clock_timestamp(),reason=$2
+     WHERE id=$1 AND state IN ('active','held')`,
+    [retention.id, reason],
+  );
+  logger.info("the period of a course's disk ended", { reason, retention });
+}
+
 async function sweepResource(
   kind: Kind,
   id: string,
   funding_epoch: string | undefined,
-  days: number,
 ) {
+  const { enabled, days } = await getCourseRetentionSettings();
+  if (!enabled) return;
   let retention = await readOpen(getPool(), id);
   const epoch = retention?.funding_epoch ?? funding_epoch;
   if (!epoch) return;
@@ -386,28 +487,25 @@ async function sweepResource(
   if (!ended && (await courseCanPay(kind, resource!, retention?.days ?? days)))
     ended = "course-funded";
   if (ended) {
-    if (retention) {
-      await getPool().query(
-        `UPDATE compute_course_retentions SET state='ended',ended_at=clock_timestamp(),reason=$2,actor_account_id=NULL
-         WHERE id=$1 AND state IN ('active','held')`,
-        [retention.id, ended],
-      );
-      logger.info("a course's disk isn't to be deleted anymore", {
-        ended,
-        retention,
-      });
-    }
+    if (retention) await end(retention, ended);
     return;
   }
-  if (!retention) {
-    // only what surely exists
-    if (!surelyExists(kind === "vm" ? "VM" : "Volume", resource)) return;
-    await start(kind, resource!, days);
+  // only what surely exists
+  if (!surelyExists(kind, resource)) return;
+  const instructor = await findInstructor(resource!);
+  const again = retention?.decided_at
+    ? "decided"
+    : retention && (retention.payer_account_id ?? undefined) !== instructor
+      ? "instructor-found"
+      : undefined;
+  if (again) await end(retention!, again);
+  if (!retention || again) {
+    await start(kind, resource!, instructor, days);
     retention = (await readOpen(getPool(), id))!;
   }
   // (these two do nothing for a held one)
-  if (!deletionDecided(retention)) await sendDueNotice(retention, resource!);
-  await deleteIfDue(kind, id);
+  await sendDueNotice(retention, resource!);
+  await deleteIfDue(kind, id, charge(kind, resource!));
 }
 
 /** Each resource under its meter lock, so that no other worker, settlement or
@@ -415,7 +513,16 @@ async function sweepResource(
  * bay, so the course's credit is read right before the deletion's transaction,
  * not in it. */
 export async function sweepCourseRetentions(): Promise<void> {
-  const { days } = await getCourseRetentionSettings();
+  if (!(await getCourseRetentionSettings()).enabled) {
+    // What was running or interrupted is over, so no days of it are left for later.
+    // Held ones, and what was decided about them, wait.
+    await getPool().query(
+      `UPDATE compute_course_retentions SET state='ended',ended_at=COALESCE(ended_at,clock_timestamp()),reason='turned-off'
+       WHERE owning_bay_id=$1 AND (state='active' OR reason IN ('course-funded','in-use'))`,
+      [getConfiguredBayId()],
+    );
+    return;
+  }
   const found = new Map<string, { kind: Kind; funding_epoch?: string }>();
   const { rows } = await getPool().query(
     `SELECT resource_id,resource_kind FROM compute_course_retentions
@@ -432,7 +539,7 @@ export async function sweepCourseRetentions(): Promise<void> {
       await withFundingResourceMeterLock(
         kind,
         id,
-        () => sweepResource(kind, id, funding_epoch, days),
+        () => sweepResource(kind, id, funding_epoch),
         { retryContention: true },
       );
     } catch (err) {
@@ -462,7 +569,7 @@ export async function addRetentionDates(
       s?.source.kind === "course" &&
       !(Date.parse(s.storage_funded_until ?? "") > Date.now()),
   );
-  if (!ended.length) return;
+  if (!ended.length || !(await getCourseRetentionSettings()).enabled) return;
   const { rows } = await getPool()
     .query(
       `SELECT resource_id,funding_epoch,delete_at FROM compute_course_retentions

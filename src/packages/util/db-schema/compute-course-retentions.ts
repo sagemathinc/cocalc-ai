@@ -22,7 +22,7 @@ Table({
   fields: {
     id: {
       type: "uuid",
-      desc: "One time in which a course can't pay for a disk that is kept.",
+      desc: "One period in which a course can't pay for a disk that is kept. Whatever starts the period again makes a new row.",
     },
     owning_bay_id: { type: "string", desc: "Bay of the resource." },
     resource_kind: { type: "string", desc: "vm or volume." },
@@ -46,11 +46,25 @@ Table({
     state: {
       type: "string",
       not_null: true,
-      pg_check: "CHECK (state IN ('active','held','ended','deleted'))",
-      desc: "held: a notice can't be delivered, an admin has to decide.",
+      pg_check:
+        "CHECK (state IN ('active','held','ended','deleted')) CHECK (state<>'active' OR (payer_account_id IS NOT NULL AND hold IS NULL)) CHECK (state<>'held' OR hold IS NOT NULL)",
+      desc: "held: not deleted before an admin decides.",
+    },
+    hold: {
+      type: "string",
+      pg_check: "CHECK (hold IN ('terms','instructor','undelivered'))",
+      desc: "Why it is or was held. terms: its owner didn't accept this rule; instructor: not known who to tell; undelivered: a notice can't be delivered.",
     },
     ended_at: { type: "timestamp", desc: "When it became ended or deleted." },
     reason: { type: "string", desc: "Why it has this state." },
-    actor_account_id: { type: "uuid", desc: "The admin who decided, if any." },
+    // An admin writes only these two (and the payer_account_id that is missing).
+    // The sweep does the rest.
+    decided_at: {
+      type: "timestamp",
+      pg_check:
+        "CHECK ((decided_at IS NULL)=(decided_by IS NULL)) CHECK (decided_at IS NULL OR payer_account_id IS NOT NULL OR hold IS DISTINCT FROM 'instructor')",
+      desc: "When an admin decided to go on with a new full period.",
+    },
+    decided_by: { type: "uuid", desc: "That admin." },
   },
 });

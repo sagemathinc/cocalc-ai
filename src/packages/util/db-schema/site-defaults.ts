@@ -335,6 +335,14 @@ export const only_session_days = (val) =>
   only_pos_int(val) &&
   to_int(val) <= SESSION_LIMIT_MAX_DAYS;
 
+// A plain decimal number like 30 or 2.5; NaN for anything else, also for what
+// Number or parseInt would accept, such as "0x7", "7e1", "7 days" or [7].
+export const plain_number = (val): number =>
+  ["number", "string"].includes(typeof val) &&
+  /^\s*\d+(\.\d+)?\s*$/.test(`${val}`)
+    ? Number(val)
+    : NaN;
+
 // Why these session settings cannot be saved together, if they cannot.
 export function sessionLimitSettingsError(settings: {
   session_idle_timeout_days?: string;

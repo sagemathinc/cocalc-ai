@@ -117,7 +117,11 @@ export async function vmFixture(
       provider,
       {
         billing: {
-          course_funding: { source: c.source, funding_epoch: randomUUID() },
+          course_funding: {
+            source: c.source,
+            funding_epoch: randomUUID(),
+            retention_agreement: { version: 2 },
+          },
           running_rates: {
             on_demand: { hourly_cost_usd: `${RUN}`, pricing_snapshot: {} },
           },
