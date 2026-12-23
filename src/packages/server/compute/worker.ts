@@ -2028,7 +2028,8 @@ async function inspectAndRecordProviderComputeVm(vm: ComputeVmRow) {
   const checkedAt = new Date().toISOString();
   try {
     const observed = await inspectProviderComputeVm(vm);
-    const observedAt = new Date().toISOString();
+    const answeredAt = new Date();
+    const observedAt = answeredAt.toISOString();
     const updated = await updateComputeVmProviderObservation(vm.id, {
       state: observed.status,
       checked_at: checkedAt,
@@ -2051,7 +2052,7 @@ async function inspectAndRecordProviderComputeVm(vm: ComputeVmRow) {
     });
     if (updated) vm.metadata = updated.metadata;
     if (instanceExists(observed.status)) await recordBootStorage(vm);
-    return observed;
+    return { ...observed, answeredAt };
   } catch (err) {
     rethrowLeaseLoss(err);
     const updated = await updateComputeVmProviderObservation(vm.id, {
@@ -5262,7 +5263,7 @@ async function reconcile(vm: ComputeVmRow) {
     );
   }
   const observed = await inspectAndRecordProviderComputeVm(vm);
-  const observedAt = new Date();
+  const observedAt = observed.answeredAt;
   if (vm.desired_state === "stopped") {
     if (observed.status === "stopping") return;
     if (giveUpUnfinished) {

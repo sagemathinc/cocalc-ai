@@ -3120,7 +3120,6 @@ async function setVmMachineTypeLocal(opts: {
     throw new Error("stop the VM before changing its machine type");
   }
   if (vm.machine_type === opts.machine_type) return await publicVm(vm);
-  if (owedStop(vm)) throw new Error(STOP_NOT_SETTLED);
   assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
