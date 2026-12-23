@@ -13,6 +13,7 @@ import {
   enqueueComputeEmergencyStops,
   enqueueExpiredComputeVms,
   enqueueComputeReconciliation,
+  listDeletedVmsWithProjectSshConfig,
   finishComputeWork,
   heartbeatComputeWork,
   insertComputeInstance,
@@ -35,6 +36,12 @@ import type { ComputeVmRow } from "./types";
 import type { ComputeVolumeRow } from "./types";
 import {
   beginComputeVolumeFundingTransition,
+  healComputeVolumeEqualModePending,
+  dropComputeVolumeFundingSwitch,
+  startComputeVolumeFundingSwitch,
+  markComputeVolumeTermsApplied,
+  recordComputeVolumeFundingSwitch,
+  requestComputeVolumeSize,
   getComputeVolumeById,
   insertComputeVolume,
   enqueueComputeVolumeReconciliation,
@@ -302,7 +309,9 @@ describe("compute VM durable state", () => {
     ).resolves.toMatchObject({ id: vm.id });
     await expect(
       listProjectComputeVms({ project_id: project }),
-    ).resolves.toEqual([expect.objectContaining({ id: vm.id })]);
+    ).resolves.toEqual([
+      expect.objectContaining({ id: vm.id, project_access_state: "pending" }),
+    ]);
     await expect(activeComputeVmProjectKeys(vm.id)).resolves.toEqual([key]);
 
     const revoked = await revokeComputeVmProjectAccess({
@@ -998,6 +1007,117 @@ describe("compute VM durable state", () => {
     expect(work.rows).toEqual([]);
   });
 
+  it("reconciles a stopped Nebius VM until its projects are known to have been told", async () => {
+    const owner = randomUUID();
+    const project = randomUUID();
+    const vm = await insertComputeVm(
+      vmInput({ provider: "nebius", owner_account_id: owner }),
+    );
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped', desired_state='stopped' WHERE id=$1",
+      [vm.id],
+    );
+    await grantComputeVmProjectAccess({
+      owner_account_id: owner,
+      vm_id: vm.id,
+      project_id: project,
+      ssh_public_key: "ssh-ed25519 AAAAPROJECT project",
+      created_by_account_id: owner,
+    });
+    const told = async (
+      ssh_config: "stopped" | "unknown",
+      sync_failed = false,
+    ) =>
+      await updateComputeVmProjectAccessState({
+        vm_id: vm.id,
+        project_id: project,
+        state: "ready",
+        ssh_config,
+        sync_failed,
+      });
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    // failed: again once its backoff has passed
+    await told("unknown", true);
+    const failed = await told("unknown", true);
+    expect(failed?.metadata).toEqual({
+      sync_failures: 2,
+      ssh_config: "unknown",
+    });
+    expect(await enqueueComputeReconciliation()).toBe(0);
+    const ago = async (seconds: number) =>
+      await getPool().query(
+        `UPDATE compute_vm_project_access
+            SET updated_at=NOW() - $2 * INTERVAL '1 second' WHERE vm_id=$1`,
+        [vm.id, seconds],
+      );
+    await ago(110);
+    expect(await enqueueComputeReconciliation()).toBe(0);
+    await ago(130);
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    // not for ever: only for a day after the stop
+    const stopped = async (hours: number) =>
+      await getPool().query(
+        "UPDATE compute_vms SET stopped_at=NOW() - $2 * INTERVAL '1 hour' WHERE id=$1",
+        [vm.id, hours],
+      );
+    await getPool().query("DELETE FROM compute_resource_work");
+    await stopped(25);
+    expect(await enqueueComputeReconciliation()).toBe(0);
+    await stopped(23);
+    expect(await enqueueComputeReconciliation()).toBe(1);
+    // confirmed
+    expect((await told("stopped"))?.metadata).toEqual({
+      ssh_config: "stopped",
+    });
+    expect(await enqueueComputeReconciliation()).toBe(0);
+  });
+
+  it("lists deleted VMs whose entry is still in a project's SSH config, when they are due", async () => {
+    const owner = randomUUID();
+    const project = randomUUID();
+    const vm = await insertComputeVm(vmInput({ owner_account_id: owner }));
+    await grantComputeVmProjectAccess({
+      owner_account_id: owner,
+      vm_id: vm.id,
+      project_id: project,
+      ssh_public_key: "ssh-ed25519 AAAAPROJECT project",
+      created_by_account_id: owner,
+    });
+    const said = async (
+      ssh_config: "stopped" | "unknown" | "none",
+      sync_failed = false,
+    ) =>
+      await updateComputeVmProjectAccessState({
+        vm_id: vm.id,
+        project_id: project,
+        state: "ready",
+        ssh_config,
+        sync_failed,
+      });
+    const due = async () =>
+      (await listDeletedVmsWithProjectSshConfig()).map(({ id }) => id);
+    await said("stopped");
+    expect(await due()).toEqual([]); // not deleted
+    const deleted = async (days: number) =>
+      await getPool().query(
+        "UPDATE compute_vms SET deleted_at=NOW() - $2 * INTERVAL '1 day' WHERE id=$1",
+        [vm.id, days],
+      );
+    await deleted(1);
+    expect(await due()).toEqual([vm.id]);
+    await said("unknown", true); // failed just now: backs off
+    expect(await due()).toEqual([]);
+    await getPool().query(
+      "UPDATE compute_vm_project_access SET updated_at=NOW() - INTERVAL '2 minutes'",
+    );
+    expect(await due()).toEqual([vm.id]);
+    await deleted(8);
+    expect(await due()).toEqual([]); // given up
+    await deleted(1);
+    await said("none");
+    expect(await due()).toEqual([]); // removed
+  });
+
   it("reconciles a stopped Nebius VM whose stop after provision failures is unfinished", async () => {
     const vm = await insertComputeVm(vmInput({ provider: "nebius" }));
     await getPool().query(
@@ -1105,13 +1225,327 @@ describe("compute volume durable state", () => {
   });
 });
 
+/** A rate at the volume's current size, by its own writer. */
+async function setRate(id: string, rate: Record<string, any>) {
+  const { size_gb } = (await getComputeVolumeById(id))!;
+  await requestComputeVolumeSize(id, { size_gb, rate });
+}
+
+describe("one funding switch at a time", () => {
+  it("a switch to another target while one is pending: refused, nothing written; the same target is accepted", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await updateComputeVolume(volume.id, {
+      metadata: { billing: { rate: { hourly_cost_usd: "1" } } },
+    });
+    expect(
+      await beginComputeVolumeFundingTransition(volume.id, "account-postpaid"),
+    ).toBeTruthy();
+    const before = await getComputeVolumeById(volume.id);
+    await expect(
+      beginComputeVolumeFundingTransition(volume.id, "account-prepaid"),
+    ).resolves.toBeUndefined();
+    const after = await getComputeVolumeById(volume.id);
+    expect(after?.metadata).toEqual(before?.metadata);
+    expect(after?.metadata?.billing?.pending_funding_mode).toBe(
+      "account-postpaid",
+    );
+    await expect(
+      beginComputeVolumeFundingTransition(volume.id, "account-postpaid"),
+    ).resolves.toBeTruthy();
+  });
+});
+
+describe("the writers of a volume's billing terms, on the stored row", () => {
+  async function pendingVolume(pending: string) {
+    const volume = await insertComputeVolume(volumeInput());
+    await updateComputeVolume(volume.id, {
+      metadata: { billing: { rate: { hourly_cost_usd: "1" } } },
+    });
+    await beginComputeVolumeFundingTransition(volume.id, pending);
+    return volume;
+  }
+
+  it("a failed switch drops only its own pending target", async () => {
+    const volume = await pendingVolume("account-postpaid");
+    await dropComputeVolumeFundingSwitch(volume.id, "account-prepaid");
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing
+        ?.pending_funding_mode,
+    ).toBe("account-postpaid");
+    await dropComputeVolumeFundingSwitch(volume.id, "account-postpaid");
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing
+        ?.pending_funding_mode,
+    ).toBeNull();
+  });
+
+  it("a switch's time is stored only for the pending target of a live volume", async () => {
+    const volume = await pendingVolume("account-postpaid");
+    const time = async () =>
+      (await getComputeVolumeById(volume.id))?.metadata?.billing?.switch_at;
+    expect(
+      await startComputeVolumeFundingSwitch(volume.id, "site-funded"),
+    ).toBeUndefined();
+    await updateComputeVolume(volume.id, { desired_state: "deleted" });
+    expect(
+      await startComputeVolumeFundingSwitch(volume.id, "account-postpaid"),
+    ).toBeUndefined();
+    expect(await time()).toBeUndefined();
+    await updateComputeVolume(volume.id, { desired_state: "ready" });
+    const at = await startComputeVolumeFundingSwitch(
+      volume.id,
+      "account-postpaid",
+    );
+    expect(await time()).toBe(at?.toISOString());
+  });
+
+  it("a switch dropped after its time was stored: an account's funding has new terms since then, still to be billed; the site's, and a deleted volume, are as before", async () => {
+    for (const [patch, resumed] of [
+      [{ billing_state: "storage" }, true],
+      [
+        { billing_state: "site-funded-storage", funding_mode: "site-funded" },
+        false,
+      ],
+      [{ billing_state: "closed", deleted_at: new Date() }, false],
+    ] as const) {
+      const volume = await pendingVolume("account-postpaid");
+      const at = await startComputeVolumeFundingSwitch(
+        volume.id,
+        "account-postpaid",
+      );
+      await updateComputeVolume(volume.id, patch);
+      const before = (await getComputeVolumeById(volume.id))!;
+      const dropped = await dropComputeVolumeFundingSwitch(
+        volume.id,
+        "account-postpaid",
+      );
+      expect(await getComputeVolumeById(volume.id)).toEqual(dropped);
+      if ("deleted_at" in patch) expect(dropped).toEqual(before);
+      else
+        expect(dropped.metadata.billing).toEqual({
+          rate: before.metadata.billing.rate,
+          pending_funding_mode: null,
+          pending_since: null,
+          ...(resumed ? { funding_since: at?.toISOString() } : {}),
+        });
+      expect(dropped.billing_state).toBe(
+        resumed ? "transitioning" : patch.billing_state,
+      );
+    }
+  });
+
+  it("a switch is recorded only for the pending target", async () => {
+    const volume = await pendingVolume("account-postpaid");
+    const other = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      "account-prepaid",
+      new Date(),
+    );
+    expect(other.switched).toBe(false);
+    expect(other.volume.funding_mode).toBe("account-prepaid");
+    expect(other.volume.metadata?.billing?.pending_funding_mode).toBe(
+      "account-postpaid",
+    );
+    const same = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      "account-postpaid",
+      new Date(),
+    );
+    expect(same.switched).toBe(true);
+    expect(same.volume.funding_mode).toBe("account-postpaid");
+    expect(same.volume.metadata?.billing?.pending_funding_mode).toBeNull();
+  });
+
+  it("terms are marked applied only for the rate still stored", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await setRate(volume.id, {
+      hourly_cost_usd: "0.36",
+      pricing_snapshot: { version: 1 },
+    });
+    const first = (await getComputeVolumeById(volume.id))!.metadata.billing
+      .rate_since;
+    await setRate(volume.id, {
+      hourly_cost_usd: "0.72",
+      pricing_snapshot: { version: 1 },
+    });
+    // (a reconcile that billed the first rate: not the stored one any more)
+    await markComputeVolumeTermsApplied(volume.id, `${first}`);
+    expect(
+      (await getComputeVolumeById(volume.id))!.metadata.billing
+        .rate_applied_since,
+    ).toBeUndefined();
+  });
+});
+
+describe("a switch started or dropped by a stale work attempt", () => {
+  it("is refused when the work's lease has passed to another attempt", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
+    const workId = randomUUID();
+    // (the work is now held by another worker's newer attempt)
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'funding_transition',$3,'{}','in_progress',2,'worker-2',NOW(),NOW(),NOW())`,
+      [workId, volume.id, `stale:${workId}`],
+    );
+    await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () =>
+        await expect(
+          dropComputeVolumeFundingSwitch(volume.id, "account-postpaid"),
+        ).rejects.toThrow(ComputeWorkLeaseLostError),
+    );
+    // (nor does it set the switch's time)
+    await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () =>
+        await expect(
+          startComputeVolumeFundingSwitch(volume.id, "account-postpaid"),
+        ).rejects.toThrow(ComputeWorkLeaseLostError),
+    );
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing?.switch_at,
+    ).toBeUndefined();
+    expect(
+      (await getComputeVolumeById(volume.id))?.metadata?.billing
+        ?.pending_funding_mode,
+    ).toBe("account-postpaid");
+  });
+});
+
+describe("a funding switch on a volume deleted meanwhile", () => {
+  it.each([
+    ["deleted (deleted_at set)", { deleted_at: new Date() }],
+    ["being deleted (desired_state 'deleted')", { desired_state: "deleted" }],
+  ])(
+    "a volume %s, with its target pending: not switched, and the row unchanged",
+    async (_what, patch) => {
+      const volume = await insertComputeVolume(volumeInput());
+      await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
+      await updateComputeVolume(volume.id, patch as any);
+      const before = (await getComputeVolumeById(volume.id))!;
+      const result = await recordComputeVolumeFundingSwitch(
+        volume.id,
+        "account-postpaid",
+        new Date(),
+      );
+      expect(result.switched).toBe(false);
+      expect(result.volume.funding_mode).toBe("account-prepaid");
+      expect(new Date(result.volume.updated_at).valueOf()).toBe(
+        new Date(before.updated_at).valueOf(),
+      );
+    },
+  );
+
+  it("a target superseded meanwhile: not switched, and the row unchanged", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
+    const before = (await getComputeVolumeById(volume.id))!;
+    const result = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      "site-funded",
+      new Date(),
+    );
+    expect(result.switched).toBe(false);
+    expect(new Date(result.volume.updated_at).valueOf()).toBe(
+      new Date(before.updated_at).valueOf(),
+    );
+  });
+});
+
+describe("a volume's billing terms belong to their own writers", () => {
+  it("a snapshot write never sets them, even on a row that has none yet", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await updateComputeVolume(volume.id, {
+      metadata: {
+        billing: {
+          rate: { hourly_cost_usd: "9" },
+          requested: { size_gb: 20, rate: { hourly_cost_usd: "9" } },
+          past_rates: [],
+          rate_since: "2026-01-01T00:00:00Z",
+          rate_applied_since: "2026-01-01T00:00:00Z",
+          funding_since: "2026-01-01T00:00:00Z",
+          pending_funding_mode: "account-postpaid",
+          pending_since: "2026-01-01T00:00:00Z",
+          other: "kept",
+        },
+      },
+    });
+    const billing = (await getComputeVolumeById(volume.id))!.metadata.billing;
+    expect(billing).toEqual({ other: "kept" });
+  });
+
+  it("a stale snapshot write keeps the stored pending request and its stamp", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    const stale = (await getComputeVolumeById(volume.id))!;
+    await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
+    const marked = (await getComputeVolumeById(volume.id))!.metadata.billing;
+    expect(marked.pending_since).toBeTruthy();
+    await updateComputeVolume(volume.id, { metadata: stale.metadata });
+    const after = (await getComputeVolumeById(volume.id))!.metadata.billing;
+    expect(after.pending_funding_mode).toBe("account-postpaid");
+    expect(after.pending_since).toBe(marked.pending_since);
+  });
+
+  it("the equal-mode heal is refused from a stale work attempt", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{billing}',jsonb_build_object('pending_funding_mode','account-prepaid')) WHERE id=$1",
+      [volume.id],
+    );
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1,'volume',$2,'funding_transition',$3,'{}','in_progress',2,'worker-2',NOW(),NOW(),NOW())`,
+      [workId, volume.id, `stale-heal:${workId}`],
+    );
+    await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () => await healComputeVolumeEqualModePending(volume.id),
+    );
+    expect(
+      (await getComputeVolumeById(volume.id))!.metadata.billing
+        .pending_funding_mode,
+    ).toBe("account-prepaid");
+  });
+});
+
+describe("a funding switch recorded after its volume was deleted", () => {
+  it("isn't recorded (switched: false), whatever is pending", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    await beginComputeVolumeFundingTransition(volume.id, "account-postpaid");
+    // (deleted after the old funding was closed, before the switch's write)
+    await updateComputeVolume(volume.id, {
+      desired_state: "deleted",
+      deleted_at: new Date(),
+    });
+    const result = await recordComputeVolumeFundingSwitch(
+      volume.id,
+      "account-postpaid",
+      new Date(),
+    );
+    expect(result.switched).toBe(false);
+    expect(result.volume.funding_mode).toBe("account-prepaid");
+  });
+});
+
+describe("a compute volume's billing metadata", () => {
+  it("must be an object: an array is refused, and nothing is written", async () => {
+    const volume = await insertComputeVolume(volumeInput());
+    const before = (await getComputeVolumeById(volume.id))!.metadata;
+    await expect(
+      updateComputeVolume(volume.id, { metadata: { billing: [] } as any }),
+    ).rejects.toThrow("must be an object");
+    expect((await getComputeVolumeById(volume.id))!.metadata).toEqual(before);
+  });
+});
+
 describe("a funding switch begins only on a live volume", () => {
   async function volumeWith(patch: Partial<ComputeVolumeRow>) {
     const volume = await insertComputeVolume(volumeInput());
-    await updateComputeVolume(volume.id, {
-      ...patch,
-      metadata: { billing: { rate: { hourly_cost_usd: "1" } } },
-    });
+    // (the rate is a server-owned term: written by its own writer)
+    await setRate(volume.id, { hourly_cost_usd: "1" });
+    await updateComputeVolume(volume.id, patch);
     return volume;
   }
 
@@ -1124,7 +1558,9 @@ describe("a funding switch begins only on a live volume", () => {
     expect(next?.billing_state).toBe("transitioning");
     expect(next?.metadata?.billing).toEqual({
       rate: { hourly_cost_usd: "1" },
+      rate_since: expect.any(String),
       pending_funding_mode: "account-postpaid",
+      pending_since: expect.any(String),
     });
   });
 

@@ -303,10 +303,11 @@ function vmStoredStoppedPriceEstimate(
   ]);
 }
 
-function providerErrorSummary(error: string): string {
+export function providerErrorSummary(error: string): string {
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
   }
+  if (/no capacity/i.test(error)) return "No capacity for this machine";
   if (/QUOTA/i.test(error)) return "Provider quota exhausted";
   return "Provider operation failed";
 }
