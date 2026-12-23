@@ -47,6 +47,10 @@ jest.mock("./provider", () => ({
     providerStopped = Date.now();
   },
   deleteProviderComputeVm: async () => {},
+  inspectProviderComputeVm: async () => {
+    providerStopped = Date.now();
+    return { status: "stopped" };
+  },
   detachNebiusComputeVmForIntentionalStop: async () => {},
   releaseProviderComputePublicAddress: async () => {},
 }));
@@ -94,7 +98,10 @@ async function grant(vm: ComputeVmRow) {
   return project_id;
 }
 
-const work = async (vm: ComputeVmRow, action: "stop" | "delete") =>
+const work = async (
+  vm: ComputeVmRow,
+  action: "stop" | "delete" | "reconcile",
+) =>
   await handleComputeWork({
     id: randomUUID(),
     resource_kind: "vm",
@@ -242,4 +249,27 @@ it("a site-funded run is recorded until its provider stopped, whatever the fundi
     usage_kind: "running",
     ended_at: stopped.stopped_at,
   });
+});
+
+it("a run whose stop was interrupted is recorded until it was seen stopped, however long the projects take", async () => {
+  const vm = await insertVm({
+    funding_mode: "site-funded",
+    state: "stopping",
+    desired_state: "stopped",
+    billing_state: "site-funded-running",
+    billing_updated_at: new Date(Date.now() - 10 * MINUTE),
+  });
+  await grant(vm);
+  askProject = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  };
+  await work(vm, "reconcile");
+  expect(asked).toHaveLength(1);
+  const stopped = (await getComputeVmById(vm.id))!;
+  expect(stopped).toMatchObject({
+    state: "stopped",
+    billing_state: "site-funded-stopped",
+  });
+  expect(stopped.stopped_at!.valueOf() - providerStopped!).toBeLessThan(100);
+  expect(stopped.billing_updated_at).toEqual(stopped.stopped_at);
 });
