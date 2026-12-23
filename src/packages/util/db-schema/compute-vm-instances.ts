@@ -49,5 +49,9 @@ Table({
     deleted_at: { type: "timestamp", desc: "Provider deletion observation." },
     terminal_reason: { type: "string", desc: "Why the generation ended." },
     diagnostics: { type: "map", desc: "Bounded provider diagnostics." },
+    ssh_host_key: {
+      type: "string",
+      desc: "known_hosts lines of the instance's SSH host key (public), recorded no later than the first connection that may carry secrets and required on every later one.",
+    },
   },
 });
