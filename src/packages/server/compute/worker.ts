@@ -749,8 +749,6 @@ async function closeVolumeBilling(
     // (what is still owed is charged first, from its own start: the time
     //  until `at` isn't left at the old rate, or uncharged)
     await openVolumePurchase(volume);
-    await updateComputeVolume(volume.id, { billing_state: "storage" });
-    await markVolumeTermsApplied(volume);
   }
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,

@@ -499,6 +499,7 @@ export async function requestComputeVolumeSize(
     const pending = pendingComputeVolumeGrowth(volume);
     const size_gb = cancels ? volume.size_gb : opts.size_gb;
     const billing: Record<string, any> = {};
+    let monthly: ReturnType<typeof monthlyCost>;
     if (size_gb > volume.size_gb) {
       billing.requested = {
         size_gb,
@@ -513,10 +514,12 @@ export async function requestComputeVolumeSize(
         billing.requested = { size_gb, rate, since };
       }
       // (the same rate is stored too: its provider cost may differ. Growth is
-      //  cancelled even if a new rate has to wait)
+      //  cancelled even if a new rate isn't taken now: the stored one stays)
       if (sameRate) billing.rate = opts.rate;
       else if (!owed)
         Object.assign(billing, rateTakingEffect(volume, opts.rate, now));
+      else
+        monthly = monthlyCost(volume, size_gb, volume.metadata?.billing?.rate);
     }
     await writeVolumeSizeTerms(
       client,
@@ -528,6 +531,7 @@ export async function requestComputeVolumeSize(
       id,
       {
         ...opts.updates,
+        ...monthly,
         // (until its work has grown the disk, or settled a cancellation)
         ...(billing.requested ? { state: "resizing" } : {}),
       },

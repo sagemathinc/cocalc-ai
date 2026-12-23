@@ -47,6 +47,8 @@ import {
 } from "@cocalc/server/conat/api/compute";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 
+jest.setTimeout(60_000);
+
 jest.mock("@cocalc/server/project-host/admission", () => ({
   ...require("./__tests__/policy-source").mockPolicySource(),
   // (the owner may resize: admission isn't what is tested here)
@@ -2331,7 +2333,10 @@ describe("one change at a time while billing is away", () => {
     await expect(
       ask(id, owner, 10, rate("0.18"), { funding_mode: "site-funded" }),
     ).rejects.toThrow(OWED);
-    await expect(request(id, owner, "site-funded")).rejects.toThrow(OWED);
+    // (exactly this: refused before anything is authorized)
+    await expect(request(id, owner, "site-funded")).rejects.toEqual(
+      new Error(OWED),
+    );
     // (also in the writes themselves: the request read an older row)
     await expect(
       requestComputeVolumeSize(id, { size_gb: 20, rate: rate("0.36") }),
@@ -2407,6 +2412,9 @@ describe("one change at a time while billing is away", () => {
     await pass(id, 2);
     await expect(ask(id, owner, 20, rate("0.72"))).rejects.toThrow(OWED);
     await expect(request(id, owner, "site-funded")).rejects.toThrow(OWED);
+    expect(
+      await beginComputeVolumeFundingTransition(id, "site-funded"),
+    ).toBeUndefined();
     await remove(id);
     await pass(id, 1);
     billingUp();
@@ -2483,6 +2491,28 @@ describe("one change at a time while billing is away", () => {
     ]);
     // (the disk was enlarged once)
     expect(resizeProviderComputeVolume).toHaveBeenCalledTimes(1);
+  });
+
+  it("growth cancelled at a new price while a switch waits: cancelled, and the price stays as it was", async () => {
+    const { id, owner } = await volume("account-prepaid", new Date());
+    await reconcile(id, "account-prepaid");
+    await pass(id, 4);
+    refuseGrowth();
+    await ask(id, owner, 20, rate("0.72"));
+    await request(id, owner, "account-postpaid");
+    await ask(id, owner, 10, rate("0.5"), {
+      funding_mode: "account-postpaid",
+    });
+    const cancelled = await row(id);
+    expect(cancelled.metadata.billing.rate.hourly_cost_usd).toBe("0.36");
+    expect(Number(cancelled.authorized_monthly_cost)).toBeCloseTo(0.36 * 730);
+    expect(Number(cancelled.monthly_price_per_gb)).toBeCloseTo(0.036 * 730);
+    await runQueued(id);
+    expect((await row(id)).metadata.billing.requested).toBeUndefined();
+    expect((await purchases(id)).map((r) => [r.lane, r.rate])).toEqual([
+      ["prepaid", 0.36],
+      ["credit", 0.36],
+    ]);
   });
 
   it("a rate and a switch both owed (requested under an earlier version): the rate is charged until the switch", async () => {
