@@ -210,7 +210,7 @@ describe("an incomplete provider stop", () => {
     await work("reconcile");
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
     expect(vmRow.state).toBe("stopped");
-    expect(vmRow.error).toMatch(/may still be billed in full/);
+    expect(vmRow.error).toMatch(/has not confirmed that this VM stopped/);
 
     // later reconciles neither stop again nor rewrite the error
     updateComputeVm.mockClear();

@@ -131,6 +131,9 @@ export interface ComputeVm {
   provider_observed_at?: string | Date | null;
   provider_checked_at?: string | Date | null;
   provider_observation_error?: string | null;
+  /** asked to stop long ago, but the provider hasn't confirmed it: it can be
+   * stopped again */
+  stop_unconfirmed?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;

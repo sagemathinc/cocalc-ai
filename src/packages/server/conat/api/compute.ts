@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
-import { owedStop } from "@cocalc/server/compute/contract";
+import { owedStop, unconfirmedStop } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
   routeComputeOwnerMutation,
@@ -146,6 +146,7 @@ import {
 } from "@cocalc/server/project-host/spend";
 import {
   assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
   pricingModelChangeSupported,
   resolveNewVmBootDiskGb,
 } from "@cocalc/server/compute/provider-change-modes";
@@ -490,6 +491,15 @@ async function publicVmWithTiming(
     : undefined;
   return {
     ...result,
+    ...(vm.desired_state === "stopped" && unconfirmedStop(vm)?.overdue
+      ? {
+          stop_unconfirmed: true,
+          error:
+            !vm.error || vm.error === INCOMPLETE_STOP_ERROR
+              ? INCOMPLETE_STOP_ERROR
+              : `${INCOMPLETE_STOP_ERROR}. Last error: ${vm.error}`,
+        }
+      : {}),
     funding_status: publicVmFundingStatus(vm),
     operating_system: vm.operating_system ?? "linux",
     operating_system_version: vm.operating_system_version ?? "ubuntu-24.04",

@@ -21,7 +21,8 @@ export default function VmPowerControls({
   if (!accountMode && (!accountId || vm.owner_account_id !== accountId))
     return null;
   const running = vm.desired_state === "running" && vm.state !== "stopped";
-  return running ? (
+  const again = !!vm.stop_unconfirmed;
+  const stop = (
     <Popconfirm
       title={`Stop ${vm.name}?`}
       description="Compute and Windows license charges stop, but persistent disk charges continue."
@@ -33,14 +34,18 @@ export default function VmPowerControls({
         size="small"
         icon={<PauseOutlined aria-hidden />}
         disabled={
-          !!disabledReason || ["stopping", "deleting"].includes(vm.state)
+          !!disabledReason ||
+          vm.state === "deleting" ||
+          (vm.state === "stopping" && !again)
         }
         title={disabledReason}
       >
-        Stop
+        {again ? "Stop again" : "Stop"}
       </Button>
     </Popconfirm>
-  ) : (
+  );
+  if (running) return stop;
+  const start = (
     <Button
       size="small"
       icon={<CaretRightOutlined aria-hidden />}
@@ -53,5 +58,14 @@ export default function VmPowerControls({
     >
       Start
     </Button>
+  );
+  // (asked to stop, but the provider hasn't confirmed it)
+  return again ? (
+    <>
+      {stop}
+      {start}
+    </>
+  ) : (
+    start
   );
 }

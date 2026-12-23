@@ -32,6 +32,18 @@ export function owedStop(
   return vm.metadata?.[PENDING_STOP_SETTLEMENT];
 }
 
+// metadata key: the VM was asked to stop, and nothing confirms yet that it did.
+// `since` is when that was first seen, one time for the whole stop, whatever the
+// provider answers meanwhile; `overdue` once admins are told. Kept by the
+// worker's maintenance pass (alertUnconfirmedComputeStops); a new start removes it.
+export const UNCONFIRMED_STOP = "unconfirmed_stop";
+
+export function unconfirmedStop(
+  vm: Pick<ComputeVmRow, "metadata">,
+): { since: string; overdue?: boolean } | undefined {
+  return vm.metadata?.[UNCONFIRMED_STOP];
+}
+
 export function isComputeVmV2(
   vm: Partial<ComputeVmRow> | undefined,
 ): vm is ComputeVmRow {

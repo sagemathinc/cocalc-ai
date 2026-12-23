@@ -86,6 +86,26 @@ alert once. The running charge from the stop until then is not corrected
 automatically: the alert has both times. Check them against the VM's events and
 the provider's log, then refund that part of the purchase.
 
+## A VM whose stop is not confirmed
+
+Alert: "Managed compute VM's stop is not confirmed".
+
+The VM was asked to stop an hour ago, and the provider has not confirmed that
+its instance stopped: it answers with an error, or still "stopping", or can't be
+asked, or its stop fails or is incomplete. The worker sent the stop again up to
+3 times, and goes on looking. The alert is sent once per stop, however the
+answers change.
+
+The VM is charged as running until the provider confirms the stop: the charge is
+not ended automatically without that. A course-funded VM is charged only until
+it was last seen running, but its reservation is held. Check the instance at the provider. If it runs, stop it there: the worker
+finds that, and ends the charge. If it stopped earlier, refund the time since,
+from the provider's log. The owner sees that the stop is not confirmed, and can
+stop the VM again (3 more tries) or delete it.
+
+A stop after provision failures has its own alert, "stop after provision
+failures still unfinished".
+
 ## A deleted VM whose billing can't be closed
 
 Alert: "Managed compute VM is deleted, but its billing can't be closed".

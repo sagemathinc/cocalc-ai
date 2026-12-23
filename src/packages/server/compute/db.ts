@@ -6,7 +6,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
-import { COMPUTE_VM_V2_SQL } from "./contract";
+import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
   ComputeVmInstanceTimingRow,
@@ -1079,6 +1079,22 @@ export async function nextDeletedComputeVmWithUnclosedBilling(
 
 /** VMs with a stop after provision failures still unfinished (marked):
  * meant to stay stopped, not deleted. */
+/** VMs asked to stop that may not have, or that are noted as such. */
+export async function listComputeVmsWithUnconfirmedStop() {
+  const { rows } = await pool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms
+      WHERE deleted_at IS NULL
+        AND desired_state='stopped'
+        AND ${COMPUTE_VM_V2_SQL}
+        AND (
+          state <> 'stopped'
+          OR COALESCE(metadata#>>'{provider_observation,incomplete_stop_attempts}', '0') <> '0'
+          OR metadata ? '${UNCONFIRMED_STOP}'
+        )`,
+  );
+  return rows;
+}
+
 export async function listComputeVmsWithUnfinishedGiveUp() {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
@@ -1109,6 +1125,8 @@ export async function enqueueComputeReconciliation(limit = 100) {
          OR COALESCE(billing_state, '') IN
               ('running', 'site-funded-running', 'transitioning', 'closed')
          OR metadata ? 'pending_stop_settlement'
+         -- and one whose stop was sent again, until a look confirms it
+         OR COALESCE(metadata#>>'{provider_observation,incomplete_stop_attempts}', '0') <> '0'
        )
      ORDER BY updated_at ASC LIMIT $1`,
     [

@@ -40,6 +40,7 @@ import {
   insertComputeInstance,
   listComputeVmsForBillingEnforcement,
   listComputeVmsWithQueuedAlerts,
+  listComputeVmsWithUnconfirmedStop,
   listComputeVmsWithUnfinishedGiveUp,
   listComputeVmsForEgressMetering,
   listComputeVmsForInventory,
@@ -120,6 +121,8 @@ import {
   isComputeVolumeV2,
   owedStop,
   PENDING_STOP_SETTLEMENT,
+  UNCONFIRMED_STOP,
+  unconfirmedStop,
 } from "./contract";
 import { getComputeProviderAdapter } from "./providers";
 import { isComputeCapacityError } from "./providers/types";
@@ -629,6 +632,78 @@ function stopUnrecorded(vm: ComputeVmRow): boolean {
   );
 }
 
+export const STOP_UNCONFIRMED_ALERT_MS = 60 * 60_000;
+
+// Asked to stop, and nothing confirms yet that it did, whatever the reason: the
+// provider answers with an error, or still "stopping", or can't be asked, or its
+// stop fails or is incomplete. (A stop after provision failures has its own
+// alert: alertGiveUpStillPending.)
+const stopIsUnconfirmed = (vm: ComputeVmRow) =>
+  vm.desired_state === "stopped" &&
+  !vm.deleted_at &&
+  vm.metadata?.provision_failures?.stop_requested !== true &&
+  (incompleteStopAttempts(vm) > 0 ||
+    (stopUnrecorded(vm) && !owedStop(vm) && !observedStopAt(vm)));
+
+/** The VM's metadata with its unconfirmed stop noted, with the time it was first
+ * seen; and once that is an hour ago, with the alert for admins, once per stop. */
+function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
+  const noted = unconfirmedStop(vm);
+  const { [UNCONFIRMED_STOP]: _noted, ...metadata } = vm.metadata ?? {};
+  if (!stopIsUnconfirmed(vm)) {
+    // (otherwise it was just asked for again: still the same stop)
+    const confirmed =
+      vm.state === "stopped" || !!owedStop(vm) || !!observedStopAt(vm);
+    return noted && confirmed ? metadata : vm.metadata;
+  }
+  if (!noted) {
+    return { ...metadata, [UNCONFIRMED_STOP]: { since: new Date() } };
+  }
+  if (
+    noted.overdue ||
+    Date.now() - Date.parse(noted.since) < STOP_UNCONFIRMED_ALERT_MS
+  ) {
+    return vm.metadata;
+  }
+  const seen = vm.metadata?.provider_observation ?? {};
+  return withQueuedAlert(
+    {
+      metadata: {
+        ...metadata,
+        [UNCONFIRMED_STOP]: { ...noted, overdue: true },
+      },
+    },
+    computeAlert(
+      vm,
+      "stop_unconfirmed",
+      {
+        subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was asked to stop at ${noted.since}, and the provider has not confirmed it. It may still run. ${hasCourseVmFunding(vm) ? "It is course-funded: charged only until it was last seen running, but its reservation is held" : "It is still charged as before the stop, and that is not ended automatically"}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+      },
+      `asked to stop at ${noted.since}`,
+    ),
+  );
+}
+
+/** The maintenance pass's check of all VMs that were asked to stop: apart from
+ * their work, which can fail or hang at any point. */
+export async function alertUnconfirmedComputeStops() {
+  for (const { id } of await listComputeVmsWithUnconfirmedStop()) {
+    try {
+      await updateComputeVmIf(
+        id,
+        (row) => withUnconfirmedStop(row) !== row.metadata,
+        (row) => ({ metadata: withUnconfirmedStop(row) }),
+      );
+    } catch (err) {
+      logger.warn("could not check a VM's unconfirmed stop; retried", {
+        vm: id.slice(0, 8),
+        err: `${err}`.slice(0, 300),
+      });
+    }
+  }
+}
+
 async function reconcileVmBilling(
   vm: ComputeVmRow,
   billingState: "running" | "stopped",
@@ -961,17 +1036,27 @@ async function transitionVmFunding(
   if (vm.desired_state === "stopped" && vm.state !== "stopped") {
     // a stop that is not finished (e.g. its worker was lost): the switch
     // comes after it, so the run is charged until its end, on the old lane
-    await reconcile(vm);
+    let failed: unknown;
+    try {
+      await reconcile(vm);
+    } catch (err) {
+      rethrowLeaseLoss(err);
+      failed = err;
+    }
     const current = await getComputeVmById(vm.id);
-    if (!current || goingAway(current)) return;
+    if (!current || goingAway(current)) {
+      if (failed) throw failed;
+      return;
+    }
     vm = current;
     // (a VM is only marked stopped once its stop is confirmed and billed)
     if (
-      vm.desired_state === "stopped" &&
-      (vm.state !== "stopped" || owedStop(vm))
+      failed ||
+      (vm.desired_state === "stopped" &&
+        (vm.state !== "stopped" || owedStop(vm)))
     ) {
       throw new RetryableComputeWorkError(
-        "the funding switch waits until the VM has stopped",
+        `the funding switch waits until the VM has stopped${failed ? `: ${failed}` : ""}`,
         new Date(Date.now() + FUNDING_SWITCH_RECHECK_MS),
         null,
       );
@@ -4908,7 +4993,21 @@ async function remove(vm: ComputeVmRow) {
     desired_state: "deleted",
   });
   if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
-    await stopProviderComputeVm(vm);
+    try {
+      await stopProviderComputeVm(vm);
+    } catch (err) {
+      // An instance that can't be stopped can still be deleted: a stop that
+      // was tried again to the limit, or for an hour, doesn't hold it up.
+      if (
+        !unconfirmedStop(vm)?.overdue &&
+        incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT
+      )
+        throw err;
+      logger.warn("could not stop a managed compute VM; deleting it anyway", {
+        vm: vm.id.slice(0, 8),
+        err: `${err}`.slice(0, 300),
+      });
+    }
     await renewCurrentComputeWorkLease();
   }
   vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);
@@ -5312,7 +5411,7 @@ async function reconcile(vm: ComputeVmRow) {
   const observed = await inspectAndRecordProviderComputeVm(vm);
   const observedAt = observed.answeredAt;
   if (vm.desired_state === "stopped") {
-    if (observed.status === "stopping") return;
+    if (observed.status === "stopping" && !unconfirmedStop(vm)?.overdue) return;
     if (giveUpUnfinished) {
       // a stop after provision failures whose provider stop failed: finish
       // it, with its reason (the failed work replaced the VM's error)
@@ -5331,17 +5430,17 @@ async function reconcile(vm: ComputeVmRow) {
     if (observed.status === "running" || observed.status === "starting") {
       return await stop(vm);
     }
-    if (providerStopIncomplete(observed.instance)) {
-      return await retryIncompleteStop(vm);
-    }
     if (
-      observed.status !== "missing" &&
-      !confirmsStop(vm, observed) &&
-      stopUnrecorded(vm) &&
-      !observedStopAt(vm)
+      observed.status === "stopping" ||
+      providerStopIncomplete(observed.instance) ||
+      (observed.status !== "missing" &&
+        !confirmsStop(vm, observed) &&
+        stopUnrecorded(vm) &&
+        !observedStopAt(vm))
     ) {
-      // (an error, or a state that isn't known: looked at again)
-      return;
+      // Not a stop: incomplete, or stuck, or an error or a state that isn't
+      // known. It is sent again, a few times.
+      return await retryIncompleteStop(vm);
     }
     if (incompleteStopAttempts(vm)) {
       await updateComputeVmProviderObservation(vm.id, {
@@ -5764,6 +5863,7 @@ export function startComputeVmWorker(
   let vmFundingRunning = false;
   let deletedBillingRunning = false;
   let giveUpSweepRunning = false;
+  let unconfirmedStopsRunning = false;
   // (first after 10 minutes: after a long outage nothing is settled yet)
   let nextRetainedCourseAlert = Date.now() + 10 * 60_000;
   let alertDeliveryRunning = false;
@@ -6085,6 +6185,16 @@ export function startComputeVmWorker(
         )
         .finally(() => {
           alertDeliveryRunning = false;
+        });
+    }
+    if (!unconfirmedStopsRunning) {
+      unconfirmedStopsRunning = true;
+      void alertUnconfirmedComputeStops()
+        .catch((err) =>
+          logger.warn("the check of unconfirmed stops failed", { err }),
+        )
+        .finally(() => {
+          unconfirmedStopsRunning = false;
         });
     }
     if (!giveUpSweepRunning) {

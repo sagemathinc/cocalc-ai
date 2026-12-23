@@ -64,3 +64,38 @@ test("project SSH access alone does not show owner controls", () => {
   );
   expect(screen.queryByRole("button")).toBeNull();
 });
+
+test("a VM whose stop is not confirmed can be stopped again by keyboard, also while stopping", async () => {
+  const user = userEvent.setup();
+  const onStop = jest.fn();
+  render(
+    <VmPowerControls
+      vm={{ ...vm, state: "stopping", stop_unconfirmed: true }}
+      accountId="student"
+      accountMode={false}
+      onStart={jest.fn()}
+      onStop={onStop}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+  await user.tab();
+  expect(screen.getByRole("button", { name: /Stop again/ })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  const confirm = await screen.findByRole("button", { name: "Stop VM" });
+  confirm.focus();
+  await user.keyboard("{Enter}");
+  expect(onStop).toHaveBeenCalledTimes(1);
+});
+
+test("a VM that is stopping as usual can't be stopped again", () => {
+  render(
+    <VmPowerControls
+      vm={{ ...vm, state: "stopping" }}
+      accountId="student"
+      accountMode={false}
+      onStart={jest.fn()}
+      onStop={jest.fn()}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: /Stop/ })).toBeNull();
+});
