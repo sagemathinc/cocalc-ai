@@ -1554,7 +1554,15 @@ describe("initCodexProjectRunner", () => {
           expect(r.waiting()).toEqual([ms]);
           r.fire();
         }
-        await waitFor(() => r.waiting().length === 0);
+        // The last failure is settled too, and no further retry waits.
+        await Promise.allSettled(
+          hubApi.agent.beginCliConnectorTurn.mock.results.map(
+            ({ value }) => value,
+          ),
+        );
+        await waitFor(() => present(cliFile(t, "github-lost")));
+        expect(r.asked()).toBe(5);
+        expect(r.waiting()).toEqual([]);
         // The regular renewal goes on, and a success starts over at 5 seconds.
         hubApi.agent.beginCliConnectorTurn.mockResolvedValueOnce([githubToken]);
         r.renew();
