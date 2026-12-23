@@ -11,6 +11,7 @@ import https from "node:https";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { trimTrailingSlashes } from "@cocalc/util/linear-text";
+import { readR2ListPages } from "./r2-list";
 
 const REQUEST_MAX_ATTEMPTS = 4;
 const REQUEST_RETRY_BASE_DELAY_MS = 1000;
@@ -860,22 +861,10 @@ function extractXmlTag(xml: string, tag: string): string | null {
   return match ? decodeXmlEntity(match[1]) : null;
 }
 
-function extractXmlTags(xml: string, tag: string): string[] {
-  const matches = xml.matchAll(
-    new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "g"),
-  );
-  const values: string[] = [];
-  for (const match of matches) {
-    if (match[1] != null) {
-      values.push(decodeXmlEntity(match[1]));
-    }
-  }
-  return values;
-}
-
 /**
  * Object keys under prefix, in key order. With limit, at most that many: the
- * listing stops there instead of reading every page.
+ * listing stops there instead of reading every page. An answer that isn't a
+ * whole list is an error (r2-list.ts), so an empty result means no objects.
  */
 export async function listR2ObjectKeys({
   auth,
@@ -887,10 +876,8 @@ export async function listR2ObjectKeys({
   limit?: number;
 }): Promise<string[]> {
   const keys: string[] = [];
-  let continuationToken: string | undefined;
-  while (true) {
-    const remaining = limit == null ? undefined : limit - keys.length;
-    if (remaining != null && remaining <= 0) return keys;
+  if (limit != null && limit <= 0) return keys;
+  const getPage = async (token: string | undefined) => {
     const response = await sendR2Request({
       auth,
       method: "GET",
@@ -899,12 +886,10 @@ export async function listR2ObjectKeys({
         "list-type": "2",
         "encoding-type": "url",
         ...(prefix ? { prefix } : {}),
-        ...(remaining != null
-          ? { "max-keys": `${Math.min(1000, remaining)}` }
+        ...(limit != null
+          ? { "max-keys": `${Math.min(1000, limit - keys.length)}` }
           : {}),
-        ...(continuationToken
-          ? { "continuation-token": continuationToken }
-          : {}),
+        ...(token ? { "continuation-token": token } : {}),
       },
       payloadSha256: sha256Hex(""),
       label: `R2 LIST ${prefix ?? ""}`,
@@ -912,22 +897,15 @@ export async function listR2ObjectKeys({
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw createHttpStatusError(response.statusCode, response.body);
     }
-    const xml = response.body.toString("utf8");
-    keys.push(
-      ...extractXmlTags(xml, "Key")
-        .map((key) => decodeURIComponent(key))
-        .slice(0, remaining),
-    );
-    const isTruncated = extractXmlTag(xml, "IsTruncated") === "true";
-    if (!isTruncated) {
-      return keys;
-    }
-    continuationToken =
-      extractXmlTag(xml, "NextContinuationToken") ?? undefined;
-    if (!continuationToken) {
-      throw new Error("R2 object list truncated without continuation token");
+    return response.body.toString("utf8");
+  };
+  for await (const objects of readR2ListPages(getPage, prefix)) {
+    for (const { key } of objects) {
+      keys.push(key);
+      if (keys.length === limit) return keys;
     }
   }
+  return keys;
 }
 
 export type R2ObjectListEntry = {
