@@ -5,6 +5,7 @@
 
 import { project_api } from "../../frame-editors/generic/client";
 import { redux } from "../../app-framework";
+import { whyNotRunOnKernel } from "../remote-kernel-check";
 import { create_autograde_ipynb } from "./autograde";
 import type {
   NBGraderAPIOptions,
@@ -61,8 +62,19 @@ export async function jupyter_run_notebook(
     .start_project(project_id, { autostart: true });
   // log("project_api");
   const api = await project_api(project_id);
+  // (the last thing before the send)
+  const refused = await whyNotRunOnKernel(project_id, kernelOf(opts.ipynb));
+  if (refused) throw Error(refused);
   // log("jupyter_run_notebook");
   const result = await api.jupyter_run_notebook(opts);
   // log("got " + result);
   return result;
+}
+
+function kernelOf(ipynb: string): string | undefined {
+  try {
+    return JSON.parse(ipynb)?.metadata?.kernelspec?.name;
+  } catch {
+    // the project says what is wrong with it
+  }
 }

@@ -33,6 +33,7 @@ import {
 const kinds = {
   startVm: "vm",
   stopVm: "vm",
+  extendVmAutoStop: "vm",
   deleteVm: "vm",
   setVmTtl: "vm",
   setVmFundingMode: "vm",
@@ -138,6 +139,8 @@ export async function computeOwnerMutationOnBay(
         return api.startVm(request.opts);
       case "stopVm":
         return api.stopVm(request.opts);
+      case "extendVmAutoStop":
+        return api.extendVmAutoStop(request.opts);
       case "deleteVm":
         return api.deleteVm(request.opts);
       case "setVmTtl":
