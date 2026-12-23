@@ -651,13 +651,42 @@ const withStopNoted = (vm: ComputeVmRow): ComputeVmRow["metadata"] => ({
   [UNCONFIRMED_STOP]: { since: new Date() },
 });
 
-async function noteUnconfirmedStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
+/** For the locked row: whether the VM is still asked for what it was when `vm`
+ * was read: the same stop (it was not started, nor stopped again), or a delete. */
+const sameRequest = (vm: ComputeVmRow, row: ComputeVmRow) =>
+  row.desired_state === vm.desired_state &&
+  (row.desired_state === "deleted" ||
+    ((row.stop_generation ?? 0) === (vm.stop_generation ?? 0) &&
+      row.instance_generation === vm.instance_generation));
+
+/** The VM with its unconfirmed stop noted. Nothing, and no note, if something
+ * else was asked for meanwhile: that has its own work. */
+async function noteUnconfirmedStop(
+  vm: ComputeVmRow,
+): Promise<ComputeVmRow | undefined> {
   const { vm: row } = await updateComputeVmIf(
     vm.id,
-    (row) => !unconfirmedStop(row),
+    (row) => sameRequest(vm, row) && !unconfirmedStop(row),
     (row) => ({ metadata: withStopNoted(row) }),
   );
-  return row ?? vm;
+  return row && sameRequest(vm, row) ? row : undefined;
+}
+
+/** For a VM meant to run: nothing is left of a stop before. The request to start
+ * it clears that already, but not one through an API of an earlier version. */
+async function withoutEarlierStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  if (!unconfirmedStop(vm) && !incompleteStopAttempts(vm)) return vm;
+  const { vm: row, applied } = await updateComputeVmIf(
+    vm.id,
+    (row) => row.desired_state === "running",
+    ({ metadata }) => {
+      const { [UNCONFIRMED_STOP]: _note, ...rest } = metadata ?? {};
+      const { incomplete_stop_attempts: _tries, ...observation } =
+        rest.provider_observation ?? {};
+      return { metadata: { ...rest, provider_observation: observation } };
+    },
+  );
+  return applied ? row! : vm;
 }
 
 const unconfirmedForAnHour = (vm: ComputeVmRow) =>
@@ -4603,12 +4632,7 @@ async function start(vm: ComputeVmRow) {
     }
     return await reconcile(current);
   }
-  if (incompleteStopAttempts(vm)) {
-    // a new run; its next stop gets the full number of retries
-    await updateComputeVmProviderObservation(vm.id, {
-      incomplete_stop_attempts: 0,
-    });
-  }
+  vm = await withoutEarlierStop(vm);
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
   // (a stop still owed is of the run before this one)
@@ -4998,10 +5022,11 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
 async function remove(vm: ComputeVmRow) {
   // (an instance whose id was never confirmed is found by name first)
   vm = await resolveProviderCreate(vm);
-  await updateComputeVm(vm.id, {
-    state: "deleting",
-    desired_state: "deleted",
-  });
+  vm =
+    (await updateComputeVm(vm.id, {
+      state: "deleting",
+      desired_state: "deleted",
+    })) ?? vm;
   if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
     try {
       await stopProviderComputeVm(vm);
@@ -5375,16 +5400,31 @@ async function retryIncompleteStop(vm: ComputeVmRow) {
         provider: vm.provider,
         attempts: INCOMPLETE_STOP_RETRY_LIMIT,
       });
-      await updateComputeVm(vm.id, { error: decision.error });
+      await updateComputeVmIf(
+        vm.id,
+        (row) => sameRequest(vm, row),
+        () => ({ error: decision.error }),
+      );
     }
     // (a stop that returned ended the run, whatever the instance does now)
     await settleStop(vm);
     return;
   }
-  await updateComputeVmProviderObservation(vm.id, {
-    incomplete_stop_attempts: decision.attempt,
-  });
-  await stop(vm);
+  const { vm: counted, applied } = await updateComputeVmIf(
+    vm.id,
+    (row) => sameRequest(vm, row),
+    ({ metadata }) => ({
+      metadata: {
+        ...metadata,
+        provider_observation: {
+          ...metadata?.provider_observation,
+          incomplete_stop_attempts: decision.attempt,
+        },
+      },
+    }),
+  );
+  // (something else was asked for since the look: that has its own work)
+  if (applied) await stop(counted!);
 }
 
 async function reconcile(vm: ComputeVmRow) {
@@ -5424,6 +5464,7 @@ async function reconcile(vm: ComputeVmRow) {
       vm.error ?? failures.last_error,
     );
   }
+  if (vm.desired_state === "running") vm = await withoutEarlierStop(vm);
   const observed = await inspectAndRecordProviderComputeVm(vm);
   const observedAt = observed.answeredAt;
   if (vm.desired_state === "stopped") {
@@ -5437,7 +5478,9 @@ async function reconcile(vm: ComputeVmRow) {
       !(runs && vm.state !== "stopped") &&
       canHaveUnconfirmedStop(vm)
     ) {
-      vm = await noteUnconfirmedStop(vm);
+      const noted = await noteUnconfirmedStop(vm);
+      if (!noted) return;
+      vm = noted;
     }
     if (observed.status === "stopping" && !unconfirmedForAnHour(vm)) return;
     if (giveUpUnfinished) {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
+import { COMPUTE_VM_V2_SQL, STARTED_VM_METADATA_SQL } from "./contract";
 import type { ComputeVmRow } from "./types";
 import { applyPreparedCourseRestart } from "./funding/vm-restart";
 import type { PreparedCourseRestart } from "./funding/vm-restart";
@@ -164,7 +164,7 @@ export async function requestScheduledVmState(opts: {
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
        stop_after_minutes=$5, stop_generation=$6, error=NULL,
        metadata=CASE WHEN $7::boolean
-         THEN (COALESCE(metadata, '{}'::jsonb) - 'provision_failures' - $9::text)
+         THEN ((${STARTED_VM_METADATA_SQL}) - 'provision_failures')
               || jsonb_build_object($8::text, true)
          WHEN $2='stopped'
          THEN jsonb_set(metadata, '{provider_observation,incomplete_stop_attempts}', '0')
@@ -180,7 +180,6 @@ export async function requestScheduledVmState(opts: {
         schedule.stop_generation,
         newStart,
         START_AWAITING_READY,
-        UNCONFIRMED_STOP,
       ],
     );
     await client.query(

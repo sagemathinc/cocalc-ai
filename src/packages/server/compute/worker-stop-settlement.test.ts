@@ -43,7 +43,11 @@ import {
   ensureComputeScheduledStopSchema,
   ensureComputeWorkQueueSchema,
 } from "./schema";
-import { requestScheduledVmState } from "./scheduled-stop";
+import { enqueuePersonalTransition } from "./funding/vm-personal-cutover";
+import {
+  enqueueScheduledComputeStops,
+  requestScheduledVmState,
+} from "./scheduled-stop";
 import {
   INCOMPLETE_STOP_ERROR,
   INCOMPLETE_STOP_RETRY_LIMIT,
@@ -83,6 +87,9 @@ let stopIncomplete = false;
 // every stop sent to the provider, and what they throw, if they fail
 let stopsSent = 0;
 let stopFails: string | undefined;
+let deletesSent = 0;
+// before each write to the locked VM, until it returns true
+let beforeLockedWrite: (() => Promise<unknown>) | undefined;
 // admin alerts that were delivered, and whether sending fails
 const sentAlerts: { subject: string; body: string }[] = [];
 let alertsFail = false;
@@ -118,6 +125,11 @@ jest.mock("./db", () => {
           const late = beforeInstanceUpdate;
           beforeInstanceUpdate = undefined;
           await late?.();
+        }
+        if (name === "updateComputeVmIf" && beforeLockedWrite) {
+          const run = beforeLockedWrite;
+          beforeLockedWrite = undefined;
+          if (!(await run())) beforeLockedWrite = run;
         }
         return await actual[name](...args);
       },
@@ -197,6 +209,7 @@ jest.mock("./provider", () => ({
     return { instance_id: "stop-instance", public_ip: "192.0.2.9" };
   },
   deleteProviderComputeVm: async () => {
+    deletesSent += 1;
     instance = "missing";
   },
   releaseProviderComputePublicAddress: async () => mockStep("release address"),
@@ -323,6 +336,8 @@ beforeEach(async () => {
   stopIncomplete = false;
   stopsSent = 0;
   stopFails = undefined;
+  deletesSent = 0;
+  beforeLockedWrite = undefined;
   sentAlerts.length = 0;
   alertsFail = false;
   steps.length = 0;
@@ -2546,6 +2561,230 @@ describe("a stop that the provider does not confirm", () => {
     expect(instance).toBe("stopped");
     expect(await getComputeVmById(vm.id)).toMatchObject({ state: "deleting" });
   });
+
+  describe("and the VM is started again", () => {
+    const tries = async (vm: ComputeVmRow) =>
+      (await getComputeVmById(vm.id))!.metadata.provider_observation
+        ?.incomplete_stop_attempts;
+    const nothingLeft = async (vm: ComputeVmRow) => {
+      expect(await noted(vm)).toBeUndefined();
+      expect(await tries(vm)).toBeUndefined();
+    };
+    // (all its repeated stops failed)
+    async function gaveUp() {
+      const vm = await runningVm("gcp", {
+        public_address_id: "addr-1",
+        dns_state: "ready",
+      });
+      answer("an error");
+      for (let i = 0; i < 4; i += 1) await look(vm, stoppedAt + i * MINUTE);
+      expect(stopsSent).toBe(3);
+      expect(await tries(vm)).toBe(3);
+      expect(await noted(vm)).toBeDefined();
+      return vm;
+    }
+    // a delete, whose stop is refused, has the whole hour and all its tries
+    async function deleteWaits(vm: ComputeVmRow, at: number) {
+      answer("still running");
+      await askToDelete(vm);
+      for (const later of [0, HOUR - 1]) {
+        await expect(work(vm, "delete", at + later)).rejects.toThrow(stopFails);
+        await alertUnconfirmedComputeStops();
+        expect(deletesSent).toBe(0);
+        expect(await noted(vm)).toEqual({ since: new Date(at).toISOString() });
+      }
+      expect((await getComputeVmById(vm.id))!.state).toBe("deleting");
+      expect(await alertsQueued(vm)).toEqual([]);
+      await work(vm, "delete", at + HOUR);
+      expect(deletesSent).toBe(1);
+      expect((await getComputeVmById(vm.id))!.state).toBe("deleted");
+    }
+
+    it.each([
+      ["a look finds it running already", true],
+      ["before any look", false],
+    ] as const)(
+      "after its last try, and is deleted (%s): the refused stop holds the delete up as if it was the first",
+      async (_, looked) => {
+        const vm = await gaveUp();
+        const again = stoppedAt + 10 * MINUTE;
+        setTime(again);
+        await start(vm);
+        await nothingLeft(vm);
+        if (looked) {
+          inspected = "running";
+          await work(vm, "reconcile", again);
+          expect((await getComputeVmById(vm.id))!.state).toBe("ready");
+          await nothingLeft(vm);
+        }
+        await deleteWaits(vm, again + MINUTE);
+      },
+    );
+
+    it("after its last try: a scheduled stop has all its tries", async () => {
+      const vm = await gaveUp();
+      const again = stoppedAt + 10 * MINUTE;
+      setTime(again);
+      await start(vm);
+      inspected = "running";
+      await work(vm, "reconcile", again);
+      await getPool().query(
+        "UPDATE compute_vms SET stop_at=NOW() WHERE id=$1",
+        [vm.id],
+      );
+      expect(await enqueueScheduledComputeStops(100, vm.id)).toBe(1);
+      answer("an error");
+      const sent = stopsSent;
+      for (let i = 1; i <= 5; i += 1) await look(vm, again + i * MINUTE);
+      expect(stopsSent).toBe(sent + 3);
+      expect(await noted(vm)).toEqual({
+        since: new Date(again + MINUTE).toISOString(),
+      });
+    });
+
+    it.each(["an error", "a state that isn't known", 'still "stopping"'])(
+      "while the provider is asked, which answers %s: no stop is sent, nor noted, and a later delete has its own time",
+      async (how) => {
+        const vm = await runningVm("gcp");
+        answer(how);
+        duringInspection = () => start(vm);
+        await work(vm, "reconcile", stoppedAt);
+        expect(stopsSent).toBe(0);
+        await nothingLeft(vm);
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          desired_state: "running",
+          state: "starting",
+          error: null,
+        });
+        await deleteWaits(vm, stoppedAt + 48 * HOUR);
+      },
+    );
+
+    it.each([
+      ["another try is counted", 2],
+      ["the last one is given up", 4],
+    ])(
+      "just before %s: nothing of the stop is written after it, and none is sent",
+      async (_, looks) => {
+        const vm = await runningVm("gcp");
+        answer("an error");
+        for (let i = 0; i < looks - 1; i += 1) {
+          await look(vm, stoppedAt + i * MINUTE);
+        }
+        const sent = stopsSent;
+        // (after the look's own check of the note)
+        let writes = 0;
+        const { metadata } = (await getComputeVmById(vm.id))!;
+        expect(metadata.unconfirmed_stop).toBeDefined();
+        duringInspection = () => {
+          beforeLockedWrite = async () => {
+            writes += 1;
+            if (writes < lockedWritesBefore) return false;
+            await start(vm);
+            return true;
+          };
+        };
+        const lockedWritesBefore = 2;
+        await work(vm, "reconcile", stoppedAt + looks * MINUTE);
+        expect(beforeLockedWrite).toBeUndefined();
+        expect(stopsSent).toBe(sent);
+        await nothingLeft(vm);
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          desired_state: "running",
+          error: null,
+        });
+      },
+    );
+
+    it("by the end of a course's part: nothing is left either", async () => {
+      const vm = await gaveUp();
+      const client = await getPool().connect();
+      try {
+        await enqueuePersonalTransition(client, vm.id, "stop", "e", "o");
+        expect(await noted(vm)).toBeDefined();
+        await enqueuePersonalTransition(client, vm.id, "start", "e", "o");
+      } finally {
+        client.release();
+      }
+      await nothingLeft(vm);
+    });
+
+    // (its API changes only what the VM is meant to do)
+    it.each(["reconcile", "start"])(
+      "by an earlier version: cleared by its first work (%s)",
+      async (action) => {
+        const vm = await gaveUp();
+        await getPool().query(
+          "UPDATE compute_vms SET desired_state='running', state='starting' WHERE id=$1",
+          [vm.id],
+        );
+        inspected = "running";
+        const again = stoppedAt + 10 * MINUTE;
+        await work(vm, action, again);
+        await nothingLeft(vm);
+        await deleteWaits(vm, again + MINUTE);
+      },
+    );
+  });
+
+  it("asked to stop again while the provider is asked: all its tries are still sent", async () => {
+    const vm = await runningVm("gcp");
+    answer("an error");
+    for (let i = 0; i < 2; i += 1) await look(vm, stoppedAt + i * MINUTE);
+    duringInspection = () => askToStop(vm, stoppedAt + 2 * MINUTE);
+    await look(vm, stoppedAt + 2 * MINUTE);
+    expect(stopsSent).toBe(2);
+    for (let i = 3; i <= 8; i += 1) await look(vm, stoppedAt + i * MINUTE);
+    expect(stopsSent).toBe(5);
+    expect(await noted(vm)).toEqual({
+      since: new Date(stoppedAt).toISOString(),
+    });
+  });
+
+  it("a VM that expires while it runs, with a stop that fails: noted, and deleted after an hour", async () => {
+    const vm = await runningVm("gcp", {
+      state: "ready",
+      desired_state: "running",
+      expires_at: new Date(stoppedAt),
+    });
+    answer("still running");
+    for (const at of [stoppedAt, stoppedAt + HOUR - 1]) {
+      await expect(work(vm, "reconcile", at)).rejects.toThrow(stopFails);
+      expect(await noted(vm)).toEqual({
+        since: new Date(stoppedAt).toISOString(),
+      });
+      expect(deletesSent).toBe(0);
+    }
+    await work(vm, "reconcile", stoppedAt + HOUR);
+    expect(deletesSent).toBe(1);
+  });
+
+  // (not an answer: its work fails)
+  it("a VM that has been stopped for long, and a check that fails once: failed until the next look, which leaves the error", async () => {
+    const vm = await runningVm("gcp");
+    await work(vm, "stop", stoppedAt);
+    await look(vm, stoppedAt + MINUTE);
+    const sent = stopsSent;
+    answer("no answer");
+    setTime(stoppedAt + 24 * HOUR);
+    await workerLoop(vm);
+    const failed = {
+      state: "failed",
+      error: expect.stringContaining("the provider can't be asked"),
+    };
+    expect(await getComputeVmById(vm.id)).toMatchObject(failed);
+    expect(await noted(vm)).toBeUndefined();
+    confirm(stoppedAt);
+    await look(vm, stoppedAt + 24 * HOUR + MINUTE);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      ...failed,
+      state: "stopped",
+    });
+    expect(await noted(vm)).toBeUndefined();
+    expect(stopsSent).toBe(sent);
+    expect(await alertsQueued(vm)).toEqual([]);
+    await expectSettled(vm, stoppedAt);
+  }, 60_000);
 
   it("a Nebius VM whose repeated stop worked is looked at once more, and then no longer", async () => {
     const vm = await runningVm("nebius");

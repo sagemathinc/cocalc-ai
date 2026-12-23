@@ -184,7 +184,9 @@ describe("an incomplete provider stop", () => {
       observedStopped({ provider_stop_incomplete: true }),
     );
     await expect(work("reconcile")).rejects.toThrow(STOP_REACHED);
-    expect(observations).toContainEqual({ incomplete_stop_attempts: 1 });
+    expect(vmRow.metadata.provider_observation.incomplete_stop_attempts).toBe(
+      1,
+    );
     expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
   });
 

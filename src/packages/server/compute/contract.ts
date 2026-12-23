@@ -36,7 +36,7 @@ export function owedStop(
 // `since` is when that was first seen, one time for the whole stop, whatever the
 // provider answers meanwhile; `overdue` once admins are told. Also begun by a
 // delete whose stop fails. Removed only when the provider answers that the
-// instance is stopped or gone, and by a new start.
+// instance is stopped or gone, and by the request for a new start.
 export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(
@@ -44,6 +44,14 @@ export function unconfirmedStop(
 ): { since: string; overdue?: boolean } | undefined {
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
+
+// The metadata of a VM that is started: without the note of a stop before, and
+// without the count of its tries. Written together with the start's intent: the
+// next stop, or a delete, has its own time and its own tries.
+export const STARTED_VM_METADATA_SQL = `
+  (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}')
+    #- '{provider_observation,incomplete_stop_attempts}'
+`;
 
 export function isComputeVmV2(
   vm: Partial<ComputeVmRow> | undefined,
