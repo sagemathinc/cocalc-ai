@@ -389,10 +389,25 @@ SELECT kind, id, state, desired_state, source, other_source,
    resources whose funding ended meanwhile. Keep everything stopped, let a developer
    decide on each row and correct only that one, and run the query again. A row may
    stay only if the developer has decided that it is right.
-5. Install the new version. Before any hub starts, check again that none ran since
-   the query, and that `/opt/cocalc/bay/current` is the new version. If old code did
-   run, start over at step 1. Start the watchdog only when all hubs run the new
-   version.
+5. Install the new version with `upgrade-bay-release.sh` in its full mode, with
+   `--skip-host-upgrade`: without that, the script first asks the stopped hubs for
+   the hosts and fails. Upgrade the hosts separately afterwards. `--static-only` and
+   `--scaffold-only` don't install new hub code, so they don't count, although
+   `--static-only` changes `/opt/cocalc/bay/current` too.
+   - Right before the command, list the hubs once more, and check that none ran
+     since the query: `journalctl -u 'cocalc-bay-hub@*' --since '<time of the query>'`
+     shows no start. If one ran, start over at step 1.
+   - The script switches `/opt/cocalc/bay/current` to the new version and only then
+     starts the hubs and the watchdog, so nothing is started by hand. The new hubs
+     start before the script runs the migrations.
+   - Afterwards check that every hub, also one above the configured number, started
+     after the switch or is stopped:
+     `systemctl show 'cocalc-bay-hub@*.service' -p Id -p ActiveState -p ExecMainStartTimestamp`
+     against `stat -c %y /opt/cocalc/bay/current`.
+
+   If the upgrade is given up before the switch, start the old version as usual. Its
+   deadlines apply again, and the next try starts at step 1.
+
 6. Record who ran the query, when, and that there were 0 rows, or the decision on
    each row that stayed.
 
@@ -406,6 +421,9 @@ person records for each site, with their name and the time:
 
 - whether course funding is available there: `compute_sponsorship_enabled`,
   `compute_vm_course_funding_enabled`, and the proof that all bays allow it;
+- by the release coordinator: every migration in the release, and for each whether
+  the new hubs can start before it. If one can't, the release needs its own plan, as
+  the hubs start first here;
 - everything that is still funded this way: course VMs, home volumes with or
   without a VM, reservations being made, and VMs and volumes that were switched to
   personal funding.
@@ -438,6 +456,9 @@ stop when what is already reserved for them ends. It doesn't stop the retention 
 what exists.
 
 ## Safe Disablement And Rollback
+
+**Never roll back to a version whose funding deadlines delete** while a course's VM or
+volume exists: it would delete the ones that are kept. See "Upgrading" above.
 
 Disable new sponsorship before a rollback. Do not roll back to an old worker
 which interprets VM ownership as financial responsibility. Keep all financial

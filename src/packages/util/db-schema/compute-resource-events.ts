@@ -13,7 +13,10 @@ Table({
   },
   fields: {
     id: { type: "uuid", desc: "Audit event identifier." },
-    resource_kind: { type: "string", desc: "vm or volume." },
+    resource_kind: {
+      type: "string",
+      desc: "vm, volume, or cloud_volume (a cloud /home volume; resource_id is its compute_cloud_volumes id).",
+    },
     resource_id: { type: "uuid", desc: "Logical resource identifier." },
     owner_account_id: { type: "uuid", desc: "Resource owner." },
     project_id: { type: "uuid", desc: "Attached project when applicable." },

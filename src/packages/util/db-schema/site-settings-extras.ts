@@ -294,6 +294,8 @@ export type SiteSettingsExtrasKeys =
   | "r2_access_key_id"
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
+  | "managed_vm_home_r2_access_key_id"
+  | "managed_vm_home_sb_cloud_sha256"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1651,6 +1653,30 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 60,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_r2_access_key_id: {
+    name: "Managed VM /home: R2 Access Key ID",
+    desc: "In development: not used yet. Access key ID of an R2 API token used only for managed VM cloud /home: Object Read & Write, limited to the VM /home buckets. The hub mints short-lived credentials limited to one volume from it with the R2 API token above; it never needs this token's secret. Rolling the token in Cloudflare revokes every credential minted from it within seconds.",
+    default: "",
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 62,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_sb_cloud_sha256: {
+    name: "Managed VM /home: sb-cloud sha256",
+    desc: "In development: not used yet. sha256 of the sb-cloud binary the hub may install on managed VMs (64 hex digits). Empty: the pin built into this CoCalc version. Nothing is installed when the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) doesn't match. Set it only after checking the new binary's sha256 against its release.",
+    default: "",
+    valid: (val) =>
+      !`${val ?? ""}`.trim() || /^[0-9a-fA-F]{64}$/.test(`${val}`.trim()),
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 65,
     show: cloudflare_self_mode,
     hidden: true,
   },
