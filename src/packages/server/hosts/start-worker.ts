@@ -17,7 +17,8 @@ import {
 } from "@cocalc/server/lro/lro-db";
 import { waitForDurableLroCompletion } from "@cocalc/server/lro/wait";
 import { getEffectiveParallelOpsLimit } from "@cocalc/server/lro/worker-config";
-import { publishLroEvent, publishLroSummary } from "@cocalc/server/lro/stream";
+import { publishStoredLroSummary } from "@cocalc/server/lro/publish-stored";
+import { publishLroEvent } from "@cocalc/server/lro/stream";
 import {
   deleteHostInternal,
   drainHostInternal,
@@ -170,12 +171,9 @@ class HostOpCanceledError extends Error {
 let running = false;
 let inFlight = 0;
 
+// Never rejects, so a lost message does not change how an operation ends.
 function publishSummary(summary: LroSummary) {
-  return publishLroSummary({
-    scope_type: summary.scope_type,
-    scope_id: summary.scope_id,
-    summary,
-  });
+  return publishStoredLroSummary(summary);
 }
 
 function resolveProgress(step: string, progress?: number): number | undefined {
@@ -1354,19 +1352,9 @@ async function createProjectBackupOp({
     input: { project_id },
     status: "queued",
   });
-  // The backup is queued in the database; a lost message must not stop the host
-  // operation that waits for it.
-  await publishLroSummary({
-    scope_type: op.scope_type,
-    scope_id: op.scope_id,
-    summary: op,
-  }).catch((err) => {
-    logger.warn("failed to publish project backup summary", {
-      op_id: op.op_id,
-      project_id,
-      err: `${err}`,
-    });
-  });
+  // Not awaited: the backup is queued in the database, and the host operation
+  // waits for that, not for this message.
+  void publishStoredLroSummary(op);
   publishLroEvent({
     scope_type: op.scope_type,
     scope_id: op.scope_id,
@@ -3542,6 +3530,13 @@ export function startHostLroWorker({
             if (updated) {
               await publishSummary(updated);
             }
+          })
+          .catch((err) => {
+            logger.warn("unable to store host op failure", {
+              op_id: claimed.op_id,
+              kind: claimed.kind,
+              err: `${err}`,
+            });
           })
           .finally(() => {
             inFlight = Math.max(0, inFlight - 1);

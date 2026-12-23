@@ -4,10 +4,11 @@
  */
 
 // A funding switch that runs while a stop after provision failures still
-// owes its stopped billing: the switch closes the old lane, and the stop's
-// billing retry opens the new lane from the retry's own time, as on main
-// (never backdated), so no two purchases overlap and the new lane never
-// bills before it was chosen. Real worker queue (work rows queued, claimed
+// owes its stopped billing: the switch first settles that stop on the old
+// lane, from the stop's own time, then closes that lane. If the new lane's
+// purchase fails, its retry opens it from the retry's own time (never
+// backdated), so no two purchases overlap and the new lane never bills
+// before it was chosen. Real worker queue (work rows queued, claimed
 // and finished by the real worker), real work handler, real purchase ledger
 // read back, on a real database with an advancing clock; only the provider
 // (and project access) is faked.
@@ -356,8 +357,7 @@ function expectNoOverlap(rows: Awaited<ReturnType<typeof ledger>>) {
 
 async function requestFundingSwitch(vm: ComputeVmRow, mode: string) {
   await getPool().query(
-    `UPDATE compute_vms SET billing_state='transitioning',
-       metadata=jsonb_set(metadata,'{billing,pending_funding_mode}',to_jsonb($2::text))
+    `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,pending_funding_mode}',to_jsonb($2::text))
      WHERE id=$1`,
     [vm.id, mode],
   );
@@ -403,8 +403,9 @@ postgresIt(
         ?.stop_requested,
     ).toBe(true);
 
-    // an hour later the owner switches to postpaid: the switch closes the
-    // prepaid lane now, and its own stopped billing on postpaid fails
+    // an hour later the owner switches to postpaid: the switch settles the
+    // stop on the prepaid lane and closes that now, and its own stopped
+    // billing on postpaid fails
     jest.setSystemTime(switchAt);
     await requestFundingSwitch(vm, "account-postpaid");
     creditLaneUnavailable = true;
@@ -417,13 +418,14 @@ postgresIt(
     expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
       "account-postpaid",
     );
-    expect(await ledger(vm)).toEqual([
-      { state: "running", lane: "prepaid", from: opened, to: switchAt },
-    ]);
+    const prepaid = [
+      { state: "running", lane: "prepaid", from: opened, to: stopConfirmed },
+      { state: "stopped", lane: "prepaid", from: stopConfirmed, to: switchAt },
+    ];
+    expect(await ledger(vm)).toEqual(prepaid);
 
     // reconcile finishes the give-up: postpaid is billed as stopped from
-    // the retry (as on main), after the switch closed prepaid; prepaid
-    // stays billed as running until the switch, as on main
+    // the retry, after the switch closed prepaid
     jest.setSystemTime(recoveredAt);
     expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
     const after = (await getComputeVmById(vm.id))!;
@@ -431,11 +433,11 @@ postgresIt(
     expect(after).toMatchObject({ state: "stopped", billing_state: "stopped" });
     const rows = await ledger(vm);
     expect(rows).toEqual([
-      { state: "running", lane: "prepaid", from: opened, to: switchAt },
+      ...prepaid,
       { state: "stopped", lane: "credit", from: recoveredAt, to: null },
     ]);
     expectNoOverlap(rows);
-    expect(rows[1].from).toBeGreaterThanOrEqual(switchAt);
+    expect(rows[2].from).toBeGreaterThanOrEqual(switchAt);
   },
   60_000,
 );
@@ -530,9 +532,10 @@ postgresIt(
     expect((await getComputeVmById(vm.id))!.funding_mode).toBe(
       "account-prepaid",
     );
-    // (one interval, whose kind follows main's site-funded rules)
+    // (the first one's kind follows main's site-funded rules)
     expect(await siteUsage(vm)).toEqual([
-      { kind: expect.any(String), from: opened, to: switchAt },
+      { kind: expect.any(String), from: opened, to: stopConfirmed },
+      { kind: "stopped", from: stopConfirmed, to: switchAt },
     ]);
     expect(await ledger(vm)).toEqual([]);
 
@@ -601,11 +604,10 @@ postgresIt(
   60_000,
 );
 
-// Known residual, as on main (a ledger with receipts closes it): a give-up
-// after an accepted create (billed as running from the create) whose stopped
-// billing fails stays billed as running until the retry that succeeds.
+// A give-up after an accepted create (billed as running from the create)
+// whose stopped billing fails: the retry bills it as stopped from the stop.
 postgresIt(
-  "(known residual) a give-up after an accepted create stays billed running until its billing retry",
+  "a give-up after an accepted create is billed as stopped from its stop by the billing retry",
   async () => {
     const base = Date.now() - 6 * HOUR;
     const [created, stopConfirmed, retriedAt] = [
@@ -622,11 +624,9 @@ postgresIt(
     });
     jest.setSystemTime(retriedAt);
     expect(await runQueued(vm, "reconcile")).toMatchObject({ state: "done" });
-    // running from the create to the retry: stopConfirmed..retriedAt is
-    // billed as running
     expect(await ledger(vm)).toEqual([
-      { state: "running", lane: "prepaid", from: created, to: retriedAt },
-      { state: "stopped", lane: "prepaid", from: retriedAt, to: null },
+      { state: "running", lane: "prepaid", from: created, to: stopConfirmed },
+      { state: "stopped", lane: "prepaid", from: stopConfirmed, to: null },
     ]);
   },
   60_000,
@@ -647,7 +647,7 @@ async function runWorkerUntil(done: () => Promise<boolean>) {
 // An eligible marked give-up (its stopped billing failed) recovers whenever
 // the worker's own reconciliation next reaches it, however late: there is no
 // finite bound (the scan is every 15 s, of the 100 least recently updated
-// VMs), and its open purchase is closed then.
+// VMs), and its open purchase is closed as of the stop.
 describe.each(["gcp", "nebius"] as const)("%s", (provider) => {
   postgresIt(
     "a give-up whose billing failed is recovered by the worker's own reconciliation, days later",
@@ -675,10 +675,9 @@ describe.each(["gcp", "nebius"] as const)("%s", (provider) => {
         async () =>
           !(await getComputeVmById(vm.id))!.metadata?.provision_failures,
       );
-      // running until the recovery (the known residual), stopped from then
       expect(await ledger(vm)).toEqual([
-        { state: "running", lane: "prepaid", from: created, to: recoveredAt },
-        { state: "stopped", lane: "prepaid", from: recoveredAt, to: null },
+        { state: "running", lane: "prepaid", from: created, to: stopConfirmed },
+        { state: "stopped", lane: "prepaid", from: stopConfirmed, to: null },
       ]);
     },
     60_000,
@@ -833,12 +832,11 @@ postgresIt(
   60_000,
 );
 
-// Known residual: a new owner start clears a give-up's marker (with its
-// failure count), so a stopped billing still owed by that give-up is not
-// made, and its age alert can no longer fire; billing follows the new
-// start from then.
+// A new owner start clears a give-up's marker (with its failure count), so
+// its age alert can no longer fire. The stop stays owed: the new run's
+// billing settles it first.
 postgresIt(
-  "(known residual) an owner's new start drops a give-up's owed stopped billing",
+  "an owner's new start keeps a give-up's stop owed",
   async () => {
     const base = Date.now() - 6 * HOUR;
     const [created, stopConfirmed, startedAt] = [
@@ -867,11 +865,13 @@ postgresIt(
     const started = (await getComputeVmById(vm.id))!;
     expect(started.desired_state).toBe("running");
     expect(started.metadata?.provision_failures).toBeUndefined();
-    // the running purchase from the create stays open: the stop was never
-    // billed
     expect(await ledger(vm)).toEqual([
       { state: "running", lane: "prepaid", from: created, to: null },
     ]);
+    expect(started.metadata?.pending_stop_settlement).toEqual({
+      at: new Date(stopConfirmed).toISOString(),
+      instance_generation: 1,
+    });
   },
   60_000,
 );
@@ -992,15 +992,15 @@ describe("a give-up of a generation with no boot storage", () => {
         error: expect.stringContaining("purchases unavailable"),
       });
       expect(marked.metadata?.provision_failures?.stop_requested).toBe(true);
-      const retriedAt = givenUpAt + HOUR / 2;
-      jest.setSystemTime(retriedAt);
+      jest.setSystemTime(givenUpAt + HOUR / 2);
       expect(await runQueued(vm, "reconcile")).toMatchObject({
         state: "done",
       });
-      return { vm, billedAt: retriedAt };
+    } else {
+      expect(giveUp).toMatchObject({ state: "done" });
     }
-    expect(giveUp).toMatchObject({ state: "done" });
-    return { vm, billedAt: givenUpAt };
+    // (an instance that never was has no earlier stop)
+    return { vm, stoppedAt: givenUpAt };
   }
 
   for (const firstBillingFails of [true, false]) {
@@ -1023,13 +1023,13 @@ describe("a give-up of a generation with no boot storage", () => {
   postgresIt(
     "closes a running charge already open (e.g. a switch while meant to run), and opens nothing",
     async () => {
-      const { vm, billedAt } = await noCreateGiveUp({
+      const { vm, stoppedAt } = await noCreateGiveUp({
         firstBillingFails: true,
         openRunningPurchase: true,
       });
       const base = (await ledger(vm))[0].from;
       expect(await ledger(vm)).toEqual([
-        { state: "running", lane: "prepaid", from: base, to: billedAt },
+        { state: "running", lane: "prepaid", from: base, to: stoppedAt },
       ]);
     },
     60_000,
@@ -1068,8 +1068,7 @@ describe.each([
           state: "failed",
           error: expect.stringContaining("purchases unavailable"),
         });
-        const retriedAt = givenUpAt + HOUR / 2;
-        jest.setSystemTime(retriedAt);
+        jest.setSystemTime(givenUpAt + HOUR / 2);
         expect(await runQueued(vm, "reconcile")).toMatchObject({
           state: "done",
         });
@@ -1083,12 +1082,12 @@ describe.each([
                   state: "running",
                   lane: "prepaid",
                   from: base,
-                  to: retriedAt,
+                  to: givenUpAt,
                 },
                 {
                   state: "stopped",
                   lane: "prepaid",
-                  from: retriedAt,
+                  from: givenUpAt,
                   to: null,
                 },
               ]
@@ -1097,7 +1096,7 @@ describe.each([
                   state: "running",
                   lane: "prepaid",
                   from: base,
-                  to: retriedAt,
+                  to: givenUpAt,
                 },
               ],
         );
@@ -1143,8 +1142,8 @@ postgresIt(
         !(await getComputeVmById(vm.id))!.metadata?.provision_failures,
     );
     expect(await ledger(vm)).toEqual([
-      { state: "running", lane: "prepaid", from: base, to: base + 2 * HOUR },
-      { state: "stopped", lane: "prepaid", from: base + 2 * HOUR, to: null },
+      { state: "running", lane: "prepaid", from: base, to: base + HOUR },
+      { state: "stopped", lane: "prepaid", from: base + HOUR, to: null },
     ]);
   },
   60_000,

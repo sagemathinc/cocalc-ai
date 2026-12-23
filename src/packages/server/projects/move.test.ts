@@ -12,6 +12,7 @@ let startProjectOnHostMock: jest.Mock;
 let stopProjectOnHostMock: jest.Mock;
 let startProjectLroMock: jest.Mock;
 let createBackupLroMock: jest.Mock;
+let getLroClientMock: jest.Mock;
 let getLroStreamMock: jest.Mock;
 let waitForLroCompletionMock: jest.Mock;
 let getLroMock: jest.Mock;
@@ -98,6 +99,10 @@ jest.mock("@cocalc/server/conat/route-client", () => ({
     getExplicitProjectRoutedClientMock(...args),
 }));
 
+jest.mock("@cocalc/server/lro/route", () => ({
+  getLroClient: (...args: any[]) => getLroClientMock(...args),
+}));
+
 jest.mock("@cocalc/conat/lro/client", () => ({
   get: (...args: any[]) => getLroStreamMock(...args),
   waitForCompletion: (...args: any[]) => waitForLroCompletionMock(...args),
@@ -151,6 +156,8 @@ jest.mock("./move-guard", () => ({
   releaseProjectMoveGuard: (...args: any[]) =>
     releaseProjectMoveGuardMock(...args),
 }));
+
+const ROUTED_LRO_CLIENT = { id: "routed-lro-client" };
 
 describe("moveProjectToHost", () => {
   const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
@@ -287,6 +294,7 @@ describe("moveProjectToHost", () => {
       scope_type: "project",
       scope_id: PROJECT_ID,
     }));
+    getLroClientMock = jest.fn(async () => ROUTED_LRO_CLIENT);
     getLroStreamMock = jest.fn(async () => {
       throw new Error("test lro stream unavailable");
     });
@@ -2185,71 +2193,100 @@ describe("moveProjectToHost", () => {
     expect(createBackupLroMock).toHaveBeenCalledTimes(2);
   });
 
-  it("falls back to db polling when child lro stream init hangs", async () => {
-    process.env.COCALC_MOVE_CHILD_LRO_STREAM_OPEN_TIMEOUT_MS = "1";
-    queryMock = jest.fn(async (sql: string) => {
-      if (
-        sql.includes("COALESCE(projects.owning_bay_id, $2)") &&
-        sql.includes("COALESCE(project_hosts.bay_id, $2)")
-      ) {
-        return {
-          rows: [
-            {
-              project_id: PROJECT_ID,
-              host_id: SOURCE_HOST_ID,
-              region: "wnam",
-              project_state: "running",
-              provisioned: true,
-              last_backup: null,
-              last_edited: null,
-              project_owning_bay_id: "bay-0",
-              host_bay_id: "bay-0",
-            },
-          ],
-        };
+  it.each([
+    ["stream init", false],
+    ["route lookup", true],
+  ])(
+    "falls back to db polling when child lro %s hangs",
+    async (_, lookupHangs) => {
+      process.env.COCALC_MOVE_CHILD_LRO_STREAM_OPEN_TIMEOUT_MS = "1";
+      queryMock = jest.fn(async (sql: string) => {
+        if (
+          sql.includes("COALESCE(projects.owning_bay_id, $2)") &&
+          sql.includes("COALESCE(project_hosts.bay_id, $2)")
+        ) {
+          return {
+            rows: [
+              {
+                project_id: PROJECT_ID,
+                host_id: SOURCE_HOST_ID,
+                region: "wnam",
+                project_state: "running",
+                provisioned: true,
+                last_backup: null,
+                last_edited: null,
+                project_owning_bay_id: "bay-0",
+                host_bay_id: "bay-0",
+              },
+            ],
+          };
+        }
+        if (
+          sql.includes(
+            "SELECT status, deleted, last_seen, name FROM project_hosts",
+          )
+        ) {
+          return {
+            rows: [
+              {
+                status: "running",
+                deleted: null,
+                last_seen: new Date(),
+                name: SOURCE_HOST_NAME,
+              },
+            ],
+          };
+        }
+        throw new Error(`unexpected query: ${sql}`);
+      });
+      getLroStreamMock = jest.fn(() => new Promise(() => {}));
+      const lookups: ((client: any) => void)[] = [];
+      if (lookupHangs) {
+        getLroClientMock = jest.fn(
+          () => new Promise((resolve) => lookups.push(resolve)),
+        );
       }
-      if (
-        sql.includes(
-          "SELECT status, deleted, last_seen, name FROM project_hosts",
-        )
-      ) {
-        return {
-          rows: [
-            {
-              status: "running",
-              deleted: null,
-              last_seen: new Date(),
-              name: SOURCE_HOST_NAME,
-            },
-          ],
-        };
+
+      try {
+        const { moveProjectToHost } = await import("./move");
+        await expect(
+          moveProjectToHost({
+            project_id: PROJECT_ID,
+            dest_host_id: DEST_HOST_ID,
+            account_id: "account-id",
+            allow_offline: true,
+            start_dest: false,
+          }),
+        ).resolves.toBeUndefined();
+      } finally {
+        delete process.env.COCALC_MOVE_CHILD_LRO_STREAM_OPEN_TIMEOUT_MS;
       }
-      throw new Error(`unexpected query: ${sql}`);
-    });
-    getLroStreamMock = jest.fn(() => new Promise(() => {}));
 
-    try {
-      const { moveProjectToHost } = await import("./move");
-      await expect(
-        moveProjectToHost({
-          project_id: PROJECT_ID,
-          dest_host_id: DEST_HOST_ID,
-          account_id: "account-id",
-          allow_offline: true,
-          start_dest: false,
-        }),
-      ).resolves.toBeUndefined();
-    } finally {
-      delete process.env.COCALC_MOVE_CHILD_LRO_STREAM_OPEN_TIMEOUT_MS;
-    }
-
-    expect(getLroMock).toHaveBeenCalledWith(
-      "55555555-5555-4555-8555-555555555555",
-    );
-    expect(savePlacementMock).toHaveBeenCalledWith(PROJECT_ID, {
-      host_id: DEST_HOST_ID,
-    });
-  });
+      expect(getLroMock).toHaveBeenCalledWith(
+        "55555555-5555-4555-8555-555555555555",
+      );
+      expect(savePlacementMock).toHaveBeenCalledWith(PROJECT_ID, {
+        host_id: DEST_HOST_ID,
+      });
+      expect(getLroClientMock).toHaveBeenCalledWith({
+        scope_type: "project",
+        scope_id: PROJECT_ID,
+      });
+      if (lookupHangs) {
+        // a route that is found too late opens nothing
+        lookups.forEach((found) => found(ROUTED_LRO_CLIENT));
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(getLroStreamMock).not.toHaveBeenCalled();
+      } else {
+        expect(getLroStreamMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            client: ROUTED_LRO_CLIENT,
+            bootstrapRetry: false,
+          }),
+        );
+      }
+    },
+  );
 
   it("cancels the final backup child when the parent move is canceled", async () => {
     process.env.COCALC_MOVE_CHILD_LRO_POLL_INTERVAL_MS = "1";

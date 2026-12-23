@@ -179,6 +179,7 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import VmDeleteFailed from "./compute-vm-delete-failed";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
 import FundingHelp from "./compute-funding-help";
@@ -311,6 +312,9 @@ export function providerErrorSummary(error: string): string {
   if (/QUOTA/i.test(error)) return "Provider quota exhausted";
   return "Provider operation failed";
 }
+
+const errorSummary = (vm: ComputeVm) =>
+  vm.delete_failed ? "Not deleted yet" : providerErrorSummary(vm.error ?? "");
 
 export function vmSpotRecoverySummary(vm: ComputeVm): string | undefined {
   if (vm.desired_pricing_model !== "spot") return;
@@ -4036,7 +4040,7 @@ export function ProjectComputeVms({
             {state === "failed" && vm.error && (
               <Popover
                 trigger="click"
-                title={providerErrorSummary(vm.error)}
+                title={errorSummary(vm)}
                 content={
                   <Space
                     direction="vertical"
@@ -4071,7 +4075,7 @@ export function ProjectComputeVms({
                     textAlign: "left",
                   }}
                 >
-                  {providerErrorSummary(vm.error)}
+                  {errorSummary(vm)}
                 </Button>
               </Popover>
             )}
@@ -4480,7 +4484,8 @@ export function ProjectComputeVms({
                     {
                       key: "delete",
                       danger: true,
-                      disabled: vm.state === "deleting",
+                      disabled:
+                        vm.state === "deleting" && !vm.delete_waits_for_stop,
                       label: "Delete VM",
                     },
                   ],
@@ -4810,6 +4815,11 @@ export function ProjectComputeVms({
           style={{ marginBottom: 12 }}
         />
       )}
+      <VmDeleteFailed
+        vms={rows}
+        accountId={accountId}
+        accountMode={accountMode}
+      />
       {agentGrants
         .filter(
           (grant) =>
