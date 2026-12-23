@@ -5104,6 +5104,21 @@ describe("hosts browser fresh auth gating", () => {
     );
   });
 
+  it("queues a host stop even if its status message is lost", async () => {
+    const { publishLroSummary } = await import("@cocalc/server/lro/stream");
+    jest.mocked(publishLroSummary).mockRejectedValueOnce(new Error("timeout"));
+    const { stopHost } = await import("./hosts");
+    createLroMock.mockClear();
+    await expect(
+      stopHost({
+        account_id: ACCOUNT_ID,
+        session_hash: "session-hash",
+        id: HOST_ID,
+      }),
+    ).resolves.toMatchObject({ kind: "host-stop" });
+    expect(createLroMock).toHaveBeenCalledTimes(1);
+  });
+
   it("requires fresh auth before queueing host drain", async () => {
     requireFreshAuthForSessionHashMock = jest.fn(async () => {
       throw Object.assign(new Error("fresh auth is required"), {

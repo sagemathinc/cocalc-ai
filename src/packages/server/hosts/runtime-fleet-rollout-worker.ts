@@ -43,7 +43,8 @@ import {
   touchLro,
   updateLro,
 } from "@cocalc/server/lro/lro-db";
-import { publishLroEvent, publishLroSummary } from "@cocalc/server/lro/stream";
+import { publishStoredLroSummary } from "@cocalc/server/lro/publish-stored";
+import { publishLroEvent } from "@cocalc/server/lro/stream";
 
 const logger = getLogger("server:hosts:runtime-fleet-rollout-worker");
 const KIND = "host-runtime-fleet-rollout";
@@ -958,12 +959,7 @@ async function handleRollout(op: LroSummary): Promise<void> {
       progress_summary,
       error: null,
     });
-    if (updated)
-      await publishLroSummary({
-        scope_type: updated.scope_type,
-        scope_id: updated.scope_id,
-        summary: updated,
-      });
+    await publishStoredLroSummary(updated);
     await publishLroEvent({
       scope_type: op.scope_type,
       scope_id: op.scope_id,
@@ -1149,12 +1145,7 @@ async function handleRollout(op: LroSummary): Promise<void> {
       result,
       error: null,
     });
-    if (updated)
-      await publishLroSummary({
-        scope_type: updated.scope_type,
-        scope_id: updated.scope_id,
-        summary: updated,
-      });
+    await publishStoredLroSummary(updated);
   } catch (err) {
     const latest = await getLro(op.op_id);
     const canceled = latest?.status === "canceled";
@@ -1177,12 +1168,7 @@ async function handleRollout(op: LroSummary): Promise<void> {
       },
       error: `${err instanceof Error ? err.message : err}`,
     });
-    if (updated)
-      await publishLroSummary({
-        scope_type: updated.scope_type,
-        scope_id: updated.scope_id,
-        summary: updated,
-      });
+    await publishStoredLroSummary(updated);
   } finally {
     clearInterval(heartbeat);
   }
@@ -1226,12 +1212,13 @@ export function startHostRuntimeFleetRolloutWorker({
             status: "failed",
             error: `${err}`,
           });
-          if (updated)
-            await publishLroSummary({
-              scope_type: updated.scope_type,
-              scope_id: updated.scope_id,
-              summary: updated,
-            });
+          await publishStoredLroSummary(updated);
+        })
+        .catch((err) => {
+          logger.error("unable to store fleet rollout failure", {
+            op_id: op.op_id,
+            err: `${err}`,
+          });
         })
         .finally(() => {
           inFlight = false;

@@ -185,7 +185,8 @@ import {
   listLro,
   updateLro,
 } from "@cocalc/server/lro/lro-db";
-import { publishLroEvent, publishLroSummary } from "@cocalc/server/lro/stream";
+import { publishStoredLroSummary } from "@cocalc/server/lro/publish-stored";
+import { publishLroEvent } from "@cocalc/server/lro/stream";
 import { lroStreamName } from "@cocalc/conat/lro/names";
 import { DEFAULT_PROJECT_IMAGE } from "@cocalc/util/db-schema/defaults";
 import { SERVICE as PERSIST_SERVICE } from "@cocalc/conat/persist/util";
@@ -7151,11 +7152,7 @@ async function createHostLroUnlocked({
     dedupe_key,
     status: "queued",
   });
-  await publishLroSummary({
-    scope_type: op.scope_type,
-    scope_id: op.scope_id,
-    summary: op,
-  });
+  await publishStoredLroSummary(op);
   publishLroEvent({
     scope_type: op.scope_type,
     scope_id: op.scope_id,
@@ -7245,13 +7242,7 @@ async function cancelHostOpsPreemptedByDestructiveAction(host_id: string) {
       error:
         "canceled because a destructive host operation was requested for this host",
     });
-    if (updated) {
-      await publishLroSummary({
-        scope_type: updated.scope_type,
-        scope_id: updated.scope_id,
-        summary: updated,
-      });
-    }
+    await publishStoredLroSummary(updated);
   }
 }
 
@@ -9586,11 +9577,7 @@ export async function rolloutHostRuntimeFleet({
     })}`,
     status: "queued",
   });
-  await publishLroSummary({
-    scope_type: op.scope_type,
-    scope_id: op.scope_id,
-    summary: op,
-  });
+  await publishStoredLroSummary(op);
   await publishLroEvent({
     scope_type: op.scope_type,
     scope_id: op.scope_id,
