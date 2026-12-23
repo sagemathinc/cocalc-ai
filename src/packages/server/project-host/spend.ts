@@ -856,7 +856,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
 }): Promise<boolean> {
-  const periodStart =
+  let periodStart =
     started_at == null
       ? new Date()
       : new Date(started_at as string | number | Date);
@@ -895,19 +895,23 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   // A VM's stops can be settled late, by several workers, or by a call that
   // was delayed on its way here: one whose period would begin before what the
   // ledger already has (a close, or a newer run) came too late, and changes
-  // nothing. Decided here, under the account's lock, and nowhere else.
-  if (resource_kind === "compute-vm" && started_at != null) {
+  // nothing. Decided here, under the account's lock, and nowhere else. (One
+  // without a start begins now, or where the ledger ends if that is later.)
+  if (resource_kind === "compute-vm") {
     const reach = await dedicatedHostPurchasesReach({
       account_id,
       host_id,
       client,
     });
-    if (reach && periodStart < reach) return false;
+    if (reach && periodStart < reach) {
+      if (started_at != null) return false;
+      periodStart = reach;
+    }
   }
   await closeDedicatedHostPurchaseSessionUnlocked({
     account_id,
     host_id,
-    ended_at: started_at ?? null,
+    ended_at: periodStart,
     client,
   });
   const description: DedicatedHostPurchase = {

@@ -1104,8 +1104,10 @@ export async function enqueueComputeReconciliation(limit = 100) {
          -- except a stop after provision failures that is not finished
          -- (still marked): it is reconciled, so that it finishes
          OR COALESCE(metadata->'provision_failures'->>'stop_requested', '') = 'true'
-         -- and one with a running charge, or a stop, still to settle
-         OR COALESCE(billing_state, '') IN ('running', 'site-funded-running')
+         -- and one with a running charge, or a stop, still to settle, or
+         -- with nothing billed (a funding switch that was interrupted)
+         OR COALESCE(billing_state, '') IN
+              ('running', 'site-funded-running', 'transitioning', 'closed')
          OR metadata ? 'pending_stop_settlement'
        )
      ORDER BY updated_at ASC LIMIT $1`,
