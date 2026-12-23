@@ -958,6 +958,50 @@ describe("ChatStreamWriter", () => {
       expect(saved).toHaveLength(4);
     });
 
+    it.each([
+      ["a large event", [0, 1, 2]],
+      ["a late flush", [0, 1]],
+    ])(
+      "still saves after 30 s when %s reaches a limit",
+      async (how, expected) => {
+        const advance = useTimers();
+        const finish: (() => void)[] = [];
+        const { writer, saved, logSet } = setup(
+          () => new Promise<void>((resolve) => finish.push(resolve)),
+        );
+        await writer.handle(command(0));
+        await waitForCondition(() => finish.length === 1);
+        await advance(90_000);
+        finish[0]();
+        await waitForCondition(() => saved.length === 1);
+        await delay(5);
+        (queue.enqueueAcpPayload as any).mockImplementationOnce(() => {
+          throw Error("disk full");
+        });
+        await writer.handle(command(1));
+        await advance(10_000);
+        if (how === "a large event") {
+          await writer.handle(bigCommand(2, 5));
+        } else {
+          // One message below the limit; the next is counted when it is flushed.
+          writer.liveLogMessages = writer.savedLiveLogMessages + 2_499;
+          writer.publishLiveLog(command(1));
+          await writer.waitForLiveLogFlush();
+          expect(
+            writer.liveLogMessages - writer.savedLiveLogMessages,
+          ).toBeGreaterThanOrEqual(2_500);
+        }
+        // Silence from here on.
+        await advance(19_000);
+        expect(logSet).toHaveBeenCalledTimes(1);
+        await advance(1_000);
+        await waitForCondition(() => finish.length === 2);
+        expect(chunks(logSet.mock.calls[1][1])).toEqual(expected);
+        finish[1]();
+        await waitForCondition(() => saved.length === 2);
+      },
+    );
+
     it("does not save again and again for events the log does not show", async () => {
       const advance = useTimers();
       const { writer, saved } = await partlySavedTurn(2);

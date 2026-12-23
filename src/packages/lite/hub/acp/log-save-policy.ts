@@ -15,7 +15,10 @@
 // fails, or the project's queue is emptied because the project stopped), and
 // clients follow a running turn through its live stream. That stream keeps
 // only the newest events, though, so once much is unsaved the wait is only as
-// long as the last save took. That way saves take at most about half the time.
+// long as the last save took, at most maxIntervalMs. While saves take about
+// equally long, one turn then spends at most about half its time saving,
+// unless saves take longer than maxIntervalMs or events are only in memory.
+// Turns do not know of each other: nothing here limits the whole host.
 
 export interface LogSaveLimits {
   // The usual shortest wait between two saves, counted from the end of the
@@ -78,11 +81,12 @@ export function logSaveDelayMs(
     state.unsavedBytes >= limits.maxUnsavedBytes ||
     state.unsavedMessages >= limits.maxUnsavedMessages;
   let wait = logSaveIntervalMs(state, limits);
-  if (large && !state.lastSaveFailed) {
-    wait = Math.min(wait, state.lastSaveDurationMs);
-  } else if (large || state.unsavedOnlyInMemory) {
-    wait = limits.minIntervalMs;
+  if (large) {
+    // A failed save can take minutes too, with its retries.
+    const least = state.lastSaveFailed ? limits.minIntervalMs : 0;
+    wait = Math.min(wait, Math.max(least, state.lastSaveDurationMs));
   }
+  if (state.unsavedOnlyInMemory) wait = Math.min(wait, limits.minIntervalMs);
   return Math.max(0, state.lastSaveEndedAt + wait - state.now);
 }
 

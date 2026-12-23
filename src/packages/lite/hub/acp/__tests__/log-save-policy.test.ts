@@ -146,7 +146,42 @@ describe("when to save a running turn's activity log", () => {
     expect(
       logSaveDelayMs(state({ ...justSaved, lastSaveFailed: true }), LIMITS),
     ).toBe(30_000);
+    // A failed save that took longer than that waits as long as it took.
+    expect(
+      logSaveDelayMs(
+        state({
+          ...justSaved,
+          lastSaveFailed: true,
+          lastSaveDurationMs: 120_000,
+        }),
+        LIMITS,
+      ),
+    ).toBe(120_000);
   });
+
+  it.each([
+    ["bytes", { unsavedBytes: 4 * MB }],
+    ["messages", { unsavedMessages: 2_500 }],
+  ])(
+    "does not wait longer for an event only in memory when many %s are unsaved",
+    (_, much) => {
+      const x = {
+        ...much,
+        logBytes: 100 * MB,
+        lastSaveEndedAt: 1_000_000 - 10_000,
+        unsavedOnlyInMemory: true,
+      };
+      const delay = (y: Partial<LogSaveState>) =>
+        logSaveDelayMs(state({ ...x, ...y }), LIMITS);
+      expect(delay({ lastSaveDurationMs: 90_000 })).toBe(20_000);
+      // An earlier deadline stays, and so does the pause after a failed save.
+      expect(delay({ lastSaveDurationMs: 15_000 })).toBe(5_000);
+      expect(delay({ lastSaveFailed: true })).toBe(20_000);
+      expect(delay({ lastSaveFailed: true, lastSaveDurationMs: 90_000 })).toBe(
+        20_000,
+      );
+    },
+  );
 
   it("says when the next save is due", () => {
     expect(logSaveDelayMs(state({ unsavedEvents: 0 }), LIMITS)).toBe(undefined);
