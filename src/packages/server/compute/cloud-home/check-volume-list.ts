@@ -5,7 +5,7 @@
 
 // For an operator, before anything deletes volumes: does R2 really answer in the form
 // that volume-list.ts requires? Lists one existing prefix, in small pages, with the
-// site's backup key, and prints only the form of the answers: no names, keys, tokens
+// site's R2 settings, and prints only the form of the answers: no names, keys, tokens
 // or credentials. It changes nothing. On a hub, in its environment:
 //
 //   node dist/compute/cloud-home/check-volume-list.js <bucket> <prefix> [page size]

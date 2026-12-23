@@ -108,16 +108,33 @@ export interface VolumeObject {
   size: number;
 }
 
+/** Every part is there at most once and is only text, also one that isn't used
+ * here. Only the objects have parts of their own, and are directly in the list. So
+ * no object can be anywhere that isn't looked at. */
+function checkShape(root: XmlElement): void {
+  const seen = new Set<string>();
+  for (const { name, children } of root.children) {
+    if (name === "Contents") continue;
+    if (seen.has(name)) bad(`${name} is there twice`);
+    if (children.length) bad(`${name} isn't only text`);
+    seen.add(name);
+  }
+  const hasObjects = ({ children }: XmlElement): boolean =>
+    children.some((child) => child.name === "Contents" || hasObjects(child));
+  if (root.children.some(hasObjects)) bad("an object in another one");
+}
+
 /** One page, if it answers this request. `next`: the token of the next page;
  * undefined: this was the last one. */
 export function readListPage(
   root: XmlElement,
-  asked: { bucket: string; prefix: string; token?: string },
+  asked: { bucket: string; prefix: string; pageSize: number; token?: string },
 ): { objects: VolumeObject[]; next?: string } {
   if (root.name !== "ListBucketResult") bad("it is no list");
   if (root.text.trim() || root.children.some(({ name }) => !PARTS.has(name))) {
     bad("an unknown part");
   }
+  checkShape(root);
   if (only(root, "Name") !== asked.bucket) bad("Name");
   if (only(root, "EncodingType") !== "url") bad("EncodingType");
   const prefix = only(root, "Prefix");
@@ -127,6 +144,10 @@ export function readListPage(
   if ((only(root, "ContinuationToken") || undefined) !== asked.token) {
     bad("ContinuationToken");
   }
+  const maxKeys = only(root, "MaxKeys");
+  if (maxKeys != null && wholeNumber(maxKeys, "MaxKeys") !== asked.pageSize) {
+    bad("MaxKeys");
+  }
   const objects = root.children
     .filter(({ name }) => name === "Contents")
     .map((entry) => {
@@ -134,6 +155,7 @@ export function readListPage(
       if (entry.text.trim() || !key.startsWith(asked.prefix)) bad("Key");
       return { key, size: wholeNumber(only(entry, "Size"), "Size") };
     });
+  if (objects.length > asked.pageSize) bad("more objects than asked for");
   const count = only(root, "KeyCount");
   if (count != null && wholeNumber(count, "KeyCount") !== objects.length) {
     bad("KeyCount");
@@ -189,6 +211,7 @@ export async function listVolumeObjects({
     const { objects, next } = readListPage(root, {
       bucket: auth.bucket,
       prefix,
+      pageSize,
       token,
     });
     for (const object of objects) {
