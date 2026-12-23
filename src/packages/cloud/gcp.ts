@@ -2794,7 +2794,12 @@ export class GcpProvider implements CloudProvider {
       zone: runtime.zone,
       instance: runtime.instance_id,
     });
-    if (!instance) return undefined;
+    if (!instance) {
+      if (opts?.strict) {
+        throw new Error(`GCP returned no instance '${runtime.instance_id}'`);
+      }
+      return undefined;
+    }
     const public_ip =
       instance?.networkInterfaces?.[0]?.accessConfigs?.[0]?.natIP ?? undefined;
     const private_ip = instance?.networkInterfaces?.[0]?.networkIP ?? undefined;

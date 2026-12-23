@@ -8,6 +8,10 @@
 // file must not branch on provider ids.
 
 import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
+import {
+  hasNotFoundCode,
+  providerErrorCodes,
+} from "@cocalc/cloud/provider-errors";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -25,7 +29,8 @@ import {
 import {
   getComputeProviderAdapter,
   listComputeProviderAdapters,
-  type ManagedComputeCloud,
+  type ManagedComputeInstanceStatus,
+  type ManagedComputeProviderAdapter,
   type OrphanProviderResource,
   type ProviderInventoryAddress,
   type ProviderInventoryDisk,
@@ -50,82 +55,59 @@ export {
 
 const execFileAsync = promisify(execFile);
 
-/** What the provider answered: HTTP status or gRPC code, also from the JSON that
- * Google puts in the text. Empty if there is none. */
-function providerErrorCodes(err: unknown): number[] {
-  const { code, status, statusCode, response } = (err ?? {}) as any;
-  const codes = [code, status, statusCode, response?.status]
-    .map(Number)
-    .filter((n) => n > 0);
-  if (codes.length) return codes;
-  const json = /"code":\s*(\d+)/.exec(`${err}`);
-  return json ? [Number(json[1])] : [];
-}
-
-/** The provider's code says that what was asked for doesn't exist: HTTP 404 or
- * gRPC 5, and no other code beside it. */
-export function hasNotFoundCode(err: unknown): boolean {
-  const codes = providerErrorCodes(err);
-  return codes.length > 0 && codes.every((n) => n === 404 || n === 5);
-}
-
 /** As hasNotFoundCode, or, without any code, by the text, as for a Google operation
  * that failed. That can be about something else than the VM: whether the VM exists
  * is a matter of hasNotFoundCode. */
 export function isProviderNotFound(err: unknown): boolean {
   if (providerErrorCodes(err).length) return hasNotFoundCode(err);
-  return /not found|NOT_FOUND|\bcode\W{0,3}(404|5)\b/i.test(`${err}`);
+  return /not found|NOT_FOUND|\bstatus code 404\b/i.test(`${err}`);
 }
 
-/** The instance, or undefined only if the provider answers that it doesn't exist. */
-async function getExistingInstance(
-  cloud: ManagedComputeCloud,
+/** The instance and its status, both from the same answer of the provider. It is
+ * missing only if the provider answers that it doesn't exist. Anything that isn't
+ * clear throws, also a state that the adapter doesn't know. */
+async function readInstance(
+  adapter: ManagedComputeProviderAdapter,
   runtime: HostRuntime,
   creds: any,
-): Promise<RemoteInstance | undefined> {
+): Promise<
+  | { status: "missing"; instance: undefined }
+  | { status: ManagedComputeInstanceStatus; instance: RemoteInstance }
+> {
+  let instance: RemoteInstance | undefined;
   try {
-    return await cloud.getInstance(runtime, creds, { strict: true });
+    instance = await adapter.cloud.getInstance(runtime, creds, {
+      strict: true,
+    });
   } catch (err) {
-    if (hasNotFoundCode(err)) return;
-    throw err;
+    if (!hasNotFoundCode(err)) throw err;
   }
+  if (!instance) return { status: "missing", instance: undefined };
+  const status = adapter.instanceStatus(instance);
+  if (!status) {
+    throw new Error(
+      `${adapter.capabilities.label} reports the unknown state '${instance.status ?? ""}' of instance '${instance.instance_id}'`,
+    );
+  }
+  return { status, instance };
 }
 
-/** Stop the instance. If the provider refuses, its instance is looked at once: only
- * one that is gone or has stopped needs no stop, whatever the refusal says. */
+/** Stop the instance. If that fails, the instance is read once: only one that is
+ * missing or has stopped needs no stop, whatever the error says. */
 async function stopInstance(
-  cloud: ManagedComputeCloud,
+  adapter: ManagedComputeProviderAdapter,
   runtime: HostRuntime,
   creds: any,
 ): Promise<void> {
   try {
-    await cloud.stopHost(runtime, creds);
+    await adapter.cloud.stopHost(runtime, creds);
   } catch (err) {
-    let instance: RemoteInstance | undefined;
-    try {
-      instance = await getExistingInstance(cloud, runtime, creds);
-    } catch {
-      throw err;
-    }
-    if (instance && !/^(STOPPED|TERMINATED)$/.test(providerState(instance))) {
-      throw err;
-    }
+    const status = await readInstance(adapter, runtime, creds).then(
+      ({ status }) => status,
+      () => undefined,
+    );
+    if (status !== "missing" && status !== "stopped") throw err;
   }
-}
-
-function providerState(instance: RemoteInstance): string {
-  return `${instance.metadata?.provider_state ?? instance.status ?? ""}`.toUpperCase();
-}
-
-export function providerComputeStatusWithPresence(
-  status: "starting" | "running" | "stopped" | "error",
-  instance: RemoteInstance | undefined,
-): "missing" | "starting" | "running" | "stopping" | "stopped" | "error" {
-  if (!instance) return "missing";
-  if (/^(STOPPING|DELETING)$/.test(providerState(instance))) {
-    return "stopping";
-  }
-  return status;
 }
 
 export function providerComputeSshHost(
@@ -526,6 +508,7 @@ export function providerInstanceIdIsProvisional(
 }
 
 export function runtimeFor(vm: ComputeVmRow): HostRuntime {
+  const adapter = getComputeProviderAdapter(vm.provider);
   return {
     provider: vm.provider,
     instance_id: vm.provider_instance_id,
@@ -533,7 +516,9 @@ export function runtimeFor(vm: ComputeVmRow): HostRuntime {
     private_ip: vm.metadata?.runtime?.private_ip,
     internal_hostname: vm.metadata?.runtime?.internal_hostname,
     ssh_user: vm.ssh_user,
-    zone: vm.zone ?? vm.region,
+    // (a region instead of a zone that is needed would find no instance)
+    zone:
+      vm.zone ?? (adapter.capabilities.supportsZones ? undefined : vm.region),
     metadata: {
       ...(vm.metadata?.runtime ?? {}),
       boot_disk_name: vm.boot_disk_id,
@@ -545,7 +530,7 @@ export function runtimeFor(vm: ComputeVmRow): HostRuntime {
       ssh_user: vm.ssh_user,
       public_address_id: vm.public_address_id,
       provisional_instance_id: providerInstanceIdIsProvisional(vm),
-      ...getComputeProviderAdapter(vm.provider).runtimeMetadata(vm),
+      ...adapter.runtimeMetadata(vm),
     },
   };
 }
@@ -685,8 +670,8 @@ export async function stopOrphanProviderComputeInstance(
 ): Promise<void> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
-  const provider = getComputeProviderAdapter(resource.provider).cloud;
-  await stopInstance(provider, orphanRuntime(resource), creds);
+  const adapter = getComputeProviderAdapter(resource.provider);
+  await stopInstance(adapter, orphanRuntime(resource), creds);
 }
 
 export async function deleteOrphanProviderComputeInstance(
@@ -900,8 +885,8 @@ Write-Output "rdp-ready"`;
 
 export async function stopProviderComputeVm(vm: ComputeVmRow) {
   const { creds } = await context(vm.provider, vm.region);
-  const { cloud } = getComputeProviderAdapter(vm.provider);
-  await stopInstance(cloud, runtimeFor(vm), creds);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  await stopInstance(adapter, runtimeFor(vm), creds);
 }
 
 /** Providers whose intentional stop does not keep the instance delete it
@@ -1013,22 +998,19 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
   }
   const { config, creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
-  const selectedProvider = adapter.cloud;
-  const runtime = runtimeFor(vm);
-  // Only this makes the VM missing, not a status that can't be read or something
-  // else that doesn't exist, like its subnetwork.
-  const instance = await getExistingInstance(selectedProvider, runtime, creds);
-  // Some provider adapters historically map an absent instance to stopped.
-  // The worker must recreate an instance that was intentionally deleted for
-  // an immutable pricing-model change, not start its stale provider ID.
-  if (!instance) return { status: "missing" as const, instance: undefined };
-  const status = await selectedProvider.getStatus(runtime, creds);
+  // Only this makes the VM missing, not something else that doesn't exist, like its
+  // subnetwork. The worker must recreate an instance that was intentionally deleted
+  // for an immutable pricing-model change, not start its stale provider ID.
+  const observed = await readInstance(adapter, runtimeFor(vm), creds);
+  if (!observed.instance) return observed;
   const subnetwork = await adapter.resolveSubnetwork(vm);
-  await adapter.assertInstanceSecurity(vm, instance, config, subnetwork);
-  return {
-    status: providerComputeStatusWithPresence(status, instance),
-    instance,
-  };
+  await adapter.assertInstanceSecurity(
+    vm,
+    observed.instance,
+    config,
+    subnetwork,
+  );
+  return observed;
 }
 
 /** The VM's instance name at the provider (fixed when the VM is created, and

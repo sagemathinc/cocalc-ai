@@ -5,6 +5,7 @@ import type {
   HostSpec,
   RemoteInstance,
 } from "../types";
+import { hasNotFoundCode } from "../provider-errors";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_OFFERED,
@@ -438,12 +439,6 @@ function isAlreadyExistsError(err: unknown): boolean {
     code === "ALREADY_EXISTS" ||
     code === 6
   );
-}
-
-/** The API's own status, whatever the text says. */
-function hasNotFoundCode(err: unknown): boolean {
-  const code = (err as any)?.code;
-  return code === 5 || code === "NOT_FOUND";
 }
 
 function isNotFoundError(err: unknown): boolean {

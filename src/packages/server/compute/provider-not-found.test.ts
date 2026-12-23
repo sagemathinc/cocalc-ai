@@ -130,6 +130,7 @@ const stops = async (provider: Provider) => {
 describe("isProviderNotFound", () => {
   it.each<[string, Error]>([
     ["gRPC", error("the instance is gone", { code: 5 })],
+    ["gRPC, by its name", error("x", { code: "NOT_FOUND" })],
     ["HTTP", error("no such VM", { response: { status: 404 } })],
     ["HTTP, statusCode", error("no such VM", { statusCode: 404 })],
     ["both", error("no such VM", { code: 5, response: { status: 404 } })],
@@ -147,6 +148,11 @@ describe("isProviderNotFound", () => {
     ["503 of a proxy", error("503: upstream not found", { status: 503 })],
     ["statusCode", error("upstream not found", { statusCode: 503 })],
     ["JSON", error('{"error": {"code": 503, "message": "not found"}}')],
+    [
+      "JSON inside a text",
+      error('proxy failed {"detail": {"code": 5}, "error": {"code": 503}}'),
+    ],
+    ["JSON of something else", error('{"detail": {"code": 5}}')],
     ["5 and 503", error("not found", { code: 5, response: { status: 503 } })],
     ["503 and 5", error("not found", { code: 503, status: 5 })],
     ["no permission", error("not found, or no access", { code: 7 })],
@@ -170,7 +176,32 @@ const unknown: [string, Error][] = [
     error("invalid_grant: account not found", { code: "400", status: 400 }),
   ],
   ["without a code", error("getaddrinfo: host not found")],
+  ["5 and 503", error("x", { code: 5, response: { status: 503 } })],
+  ["404 and 503", error("x", { code: 404, statusCode: 503 })],
+  [
+    "a code inside a text",
+    error('proxy failed {"detail": {"code": 5}, "error": {"code": 503}}'),
+  ],
 ];
+
+// answers that aren't an instance in a state that is known
+const UNCLEAR = {
+  gcp: [
+    [undefined],
+    [],
+    ...["", "UNKNOWN", "UNDEFINED_STATUS", "REPAIRING", "SUSPENDED"].map(
+      (status) => [{ name: "id-own", status }],
+    ),
+    [{ name: "id-own" }],
+  ],
+  nebius: [
+    undefined,
+    {},
+    { status: {} },
+    { status: { state: { name: "UNSPECIFIED" } } },
+    { status: { state: { name: "SOMETHING_NEW" } } },
+  ],
+};
 
 describe.each(both)("%s", (provider) => {
   const { api, instance, stopped } = PROVIDERS[provider];
@@ -193,10 +224,15 @@ describe.each(both)("%s", (provider) => {
       ["a connection that broke", error("terminated")],
       ["a server error", error("not running", { response: { status: 503 } })],
       ["not found, another code", error("route not found", { code: 14 })],
+      ["5 and 503", error("x", { code: 5, response: { status: 503 } })],
     ])("only the instance counts: %s", async (_, err) => {
       api.stop.mockRejectedValue(err);
-      for (const state of ["RUNNING", "STOPPING", "UNKNOWN"]) {
-        api.get.mockResolvedValue(instance(state));
+      for (const answer of [
+        instance("RUNNING"),
+        instance("STOPPING"),
+        ...UNCLEAR[provider],
+      ]) {
+        api.get.mockResolvedValue(answer);
         expect(await stops(provider)).toBe(err);
       }
       for (const [, failed] of unknown) {
@@ -258,19 +294,26 @@ describe.each(both)("%s", (provider) => {
       });
     });
 
-    // two answers that contradict each other
-    it("isn't missing or stopped if only its status can't be read", async () => {
-      const err = error("route not found", { code: 14 });
-      api.get
-        .mockResolvedValueOnce(instance("RUNNING"))
-        .mockRejectedValueOnce(err);
-      await expect(inspectProviderComputeVm(vm)).rejects.toBe(err);
+    it("isn't known if the state isn't clear", async () => {
+      for (const answer of UNCLEAR[provider]) {
+        api.get.mockResolvedValue(answer);
+        await expect(inspectProviderComputeVm(vm)).rejects.toThrow();
+      }
+    });
 
-      const { cloud } = getComputeProviderAdapter(provider);
-      const gone = error("x", { code: 5 });
-      jest.spyOn(cloud, "getStatus").mockRejectedValue(gone);
-      api.get.mockResolvedValue(instance("RUNNING"));
-      await expect(inspectProviderComputeVm(vm)).rejects.toBe(gone);
+    // Two answers can contradict each other: the VM and its state come from one.
+    it("is judged by one answer", async () => {
+      for (const next of [
+        () => api.get.mockRejectedValueOnce(error("x", { code: 5 })),
+        () => api.get.mockRejectedValueOnce(error("x", { code: 14 })),
+        () => api.get.mockResolvedValueOnce(instance("STOPPING")),
+        () => api.get.mockResolvedValueOnce(UNCLEAR[provider][0]),
+      ]) {
+        api.get.mockReset().mockResolvedValueOnce(instance("RUNNING"));
+        next();
+        expect((await inspectProviderComputeVm(vm)).status).toBe("running");
+        expect(api.get).toHaveBeenCalledTimes(1);
+      }
     });
 
     it("isn't missing if its network is", async () => {
@@ -307,8 +350,20 @@ it("a Google operation that fails without a code: the VM may run", async () => {
   expect(await stops("gcp")).toBe("stopped");
 });
 
-it("a leftover at Google whose zone isn't known isn't gone", async () => {
-  await expect(stopLeftover("gcp", null)).rejects.toThrow(
-    "gcp.stopHost requires zone",
-  );
+it("a VM at Google whose zone isn't known isn't gone", async () => {
+  gcp.get.mockRejectedValue(error("x", { code: 5 }));
+  const vm = { ...vmAt("gcp"), zone: null };
+  const refused = "gcp.stopHost requires zone";
+  await expect(stopLeftover("gcp", null)).rejects.toThrow(refused);
+  await expect(stopProviderComputeVm(vm)).rejects.toThrow(refused);
+  await expect(inspectProviderComputeVm(vm)).rejects.toThrow("requires zone");
+  expect(gcp.get).not.toHaveBeenCalled();
+});
+
+it("a VM at Nebius that is in an error state hasn't stopped", async () => {
+  const refused = error("not running", { code: 9 });
+  nebius.stop.mockRejectedValue(refused);
+  nebius.get.mockResolvedValue(PROVIDERS.nebius.instance("ERROR"));
+  expect(await stops("nebius")).toBe(refused);
+  expect((await inspectProviderComputeVm(vmAt("nebius"))).status).toBe("error");
 });
