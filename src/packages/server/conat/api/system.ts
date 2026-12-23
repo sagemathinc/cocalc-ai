@@ -1,4 +1,3 @@
-import { liveVoice as liveVoiceLocal } from "@cocalc/server/ai/live-voice";
 import { isFederatedProtectedSetting } from "@cocalc/util/ai/federated-connectors";
 import { createInterBayFederatedGateClient } from "@cocalc/conat/inter-bay/federated-gate";
 import {
@@ -8035,7 +8034,8 @@ export async function getSiteFundedClaudeAvailability({
   if (!(limit("5h") > 0 && limit("7d") > 0)) {
     return {
       available: false,
-      reason: "Your CoCalc membership does not include AI usage.",
+      reason:
+        "Your CoCalc membership does not include AI usage for Claude Code. Claude Code uses your own Claude subscription or API key.",
     };
   }
   return { available: true };
@@ -9443,12 +9443,4 @@ export async function clearProviderSetupChallenge({
     throw Error("must be an admin");
   }
   return await clearProviderSetupChallenge0({ account_id, id });
-}
-
-export async function liveVoice(opts: Parameters<typeof liveVoiceLocal>[0]) {
-  if (!opts.account_id) throw Error("must be signed in");
-  const client = await getChatSpeechHomeClient(opts.account_id);
-  return client
-    ? await client.liveVoice({ ...opts, account_id: opts.account_id })
-    : await liveVoiceLocal(opts);
 }

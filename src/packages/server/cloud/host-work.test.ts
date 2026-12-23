@@ -4211,3 +4211,69 @@ describe("a restart the provider refuses (Nebius Spot while it is off)", () => {
     expect(p.restartHost).not.toHaveBeenCalled();
   });
 });
+
+describe("work queued for a Hyperstack project host (turned off in this version)", () => {
+  const hostId = "7d3c1f0e-5a6b-4c2d-9e8f-0a1b2c3d4e5f";
+  const seed = async (runtime: boolean) =>
+    await upsertProjectHost({
+      id: hostId,
+      name: "Hyperstack host",
+      region: "CANADA-1",
+      status: "running",
+      public_url: "https://hs.example.test",
+      internal_url: "https://hs.example.test",
+      ssh_server: "192.0.2.20:2222",
+      metadata: {
+        owner: "acct-owner",
+        machine: { cloud: "hyperstack", machine_type: "n1-cpu-small" },
+        ...(runtime
+          ? {
+              runtime: {
+                provider: "hyperstack",
+                instance_id: "1234",
+                public_ip: "192.0.2.20",
+                metadata: { data_volume_id: 42 },
+              },
+            }
+          : {}),
+      },
+    });
+  const snapshot = async () =>
+    (
+      await getPool().query(
+        `SELECT status, public_url, internal_url, ssh_server, last_seen, metadata
+           FROM project_hosts WHERE id=$1`,
+        [hostId],
+      )
+    ).rows[0];
+
+  it.each([
+    ["stop", true],
+    ["stop", false],
+    ["start", true],
+    ["delete", true],
+    ["delete", false],
+    ["provision", false],
+  ] as const)(
+    "%s (runtime id: %s): refused before anything is changed; no provider call, no cleanup, no state or error write",
+    async (action, runtime) => {
+      await seed(runtime);
+      const before = await snapshot();
+      getProviderContextMock.mockClear();
+      removeHostSshKnownHostAliasMock.mockClear();
+      const { cloudHostHandlers } = await import("./host-work");
+      const handler = (cloudHostHandlers as any)[action];
+      await expect(
+        handler({
+          id: `hs-${action}`,
+          vm_id: hostId,
+          action,
+          payload: { provider: "hyperstack" },
+        }),
+      ).rejects.toThrow(/Hyperstack project hosts are turned off/);
+      expect(getProviderContextMock).not.toHaveBeenCalled();
+      expect(removeHostSshKnownHostAliasMock).not.toHaveBeenCalled();
+      expect(await snapshot()).toEqual(before);
+    },
+  );
+});

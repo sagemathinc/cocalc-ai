@@ -19,6 +19,7 @@ import {
   writeHarnessCredentialSelection,
 } from "../harness-credential-selection";
 import {
+  catalogRevisionMatches,
   claudeCredentialTrustWarning,
   HarnessRuntimeSummary,
   HarnessRuntimeControl,
@@ -158,7 +159,7 @@ test("qualified Claude profiles contain only trusted catalog identity", () => {
     version: 2,
     kind: "acp",
     id: "claude-code",
-    revision: "0.113.0",
+    revision: "0.119.0",
     cwd: "/home/user",
     executionPolicy: "full-access",
     credentialMode: "project-managed",
@@ -546,7 +547,9 @@ test("Claude speed uses compact Standard/Fast buttons and keeps refresh beside m
   expect(screen.queryByText("Credentials")).toBeNull();
   expect(screen.queryByText("Launch policy")).toBeNull();
   expect(
-    screen.getByText("Claude integration version (ACP adapter)"),
+    screen.getByText(
+      "Claude integration version (ACP adapter, this app's pin)",
+    ),
   ).toBeTruthy();
 });
 
@@ -1232,4 +1235,251 @@ test("a stored CoCalc Membership choice shows as selected", async () => {
     list.mockRestore();
     getStore.mockRestore();
   }
+});
+
+describe("model catalogs across a release rollout", () => {
+  const claudeProfile = () =>
+    qualifiedHarnessRuntime("claude-code", "/home/user").profile;
+  const pin = () => claudeProfile().revision;
+
+  test("a custom profile needs its exact revision", () => {
+    const { profile } = customRuntime(draft, "/home/user");
+    expect(catalogRevisionMatches(profile, draft.revision, false)).toBe(true);
+    expect(catalogRevisionMatches(profile, "0.99.0", true)).toBe(false);
+  });
+
+  test("a qualified profile accepts its pin, a newer host pin, and a live superseded one", () => {
+    const profile = claudeProfile();
+    expect(catalogRevisionMatches(profile, pin(), false)).toBe(true);
+    // A host ahead of this client: its catalog describes what it runs.
+    expect(catalogRevisionMatches(profile, "99.0.0", false)).toBe(true);
+    // Stored catalogs count only from a strictly newer release, so a pin
+    // this client never listed as superseded (e.g. 0.79.0) is still older.
+    expect(catalogRevisionMatches(profile, "0.79.0", false)).toBe(false);
+    expect(catalogRevisionMatches(profile, "0.0.1", false)).toBe(false);
+    expect(catalogRevisionMatches(profile, "99.0.0-rc.1", false)).toBe(false);
+    // A host behind this client: only a catalog it reported live counts.
+    expect(catalogRevisionMatches(profile, "0.93.0", false)).toBe(false);
+    expect(catalogRevisionMatches(profile, "0.93.0", true)).toBe(true);
+    for (const live of [false, true]) {
+      expect(catalogRevisionMatches(profile, "old", live)).toBe(false);
+      expect(catalogRevisionMatches(profile, undefined, live)).toBe(false);
+    }
+  });
+
+  test("a reported catalog from a newer host pin offers its models", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    render(
+      <HarnessRuntimeControl
+        compact
+        runtime={runtime}
+        reported={{
+          profile: { ...runtime.profile, revision: "99.0.0" },
+          controls: claudeControls,
+        }}
+        onSettings={jest.fn()}
+      />,
+    );
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+  });
+
+  test("a stale catalog from a superseded pin is replaced by live discovery", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    const older = { ...runtime.profile, revision: "0.93.0" };
+    const onDiscover = jest.fn(async () => ({
+      profile: older,
+      controls: claudeControls,
+    }));
+    render(
+      <HarnessRuntimeControl
+        compact
+        runtime={runtime}
+        reported={{ profile: older, controls: claudeControls }}
+        onSettings={jest.fn()}
+        onDiscover={onDiscover}
+      />,
+    );
+    // The stored catalog is not used; the host is asked, and its live
+    // answer is, though the host still runs the older pin.
+    await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+  });
+});
+
+describe("the picker recovers when a turn reports another pin", () => {
+  const older = () => ({
+    ...qualifiedHarnessRuntime("claude-code", "/home/user").profile,
+    revision: "0.93.0",
+  });
+
+  test("a live catalog from an unknown newer pin is used without a stored one", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    const onDiscover = jest.fn(async () => ({
+      profile: { ...runtime.profile, revision: "99.0.0" },
+      controls: claudeControls,
+    }));
+    render(
+      <HarnessRuntimeControl
+        compact
+        runtime={runtime}
+        onSettings={jest.fn()}
+        onDiscover={onDiscover}
+      />,
+    );
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+    expect(onDiscover).toHaveBeenCalledTimes(1);
+  });
+
+  test("an older report after a turn rediscovers once the composer is idle", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    const onDiscover = jest.fn(async () => ({
+      profile: older(),
+      controls: claudeControls,
+    }));
+    const props = { compact: true, runtime, onSettings: jest.fn() };
+    const { rerender } = render(
+      <HarnessRuntimeControl {...props} onDiscover={onDiscover} />,
+    );
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+    expect(onDiscover).toHaveBeenCalledTimes(1);
+    // A turn runs (no discovery meanwhile) and reports the host's catalog.
+    const reported = { profile: older(), controls: claudeControls };
+    rerender(<HarnessRuntimeControl {...props} reported={reported} />);
+    // Idle again: the stored older catalog is not used, the host is asked.
+    rerender(
+      <HarnessRuntimeControl
+        {...props}
+        reported={reported}
+        onDiscover={onDiscover}
+      />,
+    );
+    await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+    // The same report again does not ask again.
+    rerender(
+      <HarnessRuntimeControl
+        {...props}
+        reported={{ ...reported }}
+        onDiscover={onDiscover}
+      />,
+    );
+    expect(onDiscover).toHaveBeenCalledTimes(2);
+  });
+
+  test("rediscovery after changed reports is rate limited, then resumes", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    let now = 1_000_000;
+    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const onDiscover = jest
+        .fn()
+        .mockResolvedValueOnce({ profile: older(), controls: claudeControls })
+        .mockRejectedValue(Error("Discovery unavailable"));
+      const props = {
+        compact: true,
+        runtime,
+        onSettings: jest.fn(),
+        onDiscover,
+      };
+      const { rerender } = render(<HarnessRuntimeControl {...props} />);
+      await screen.findByRole("combobox", { name: "Claude Code Model" });
+      let i = 0;
+      const report = async () => {
+        i++;
+        const controls = {
+          ...claudeControls,
+          configOptions: claudeControls.configOptions.map((option) =>
+            option.id === "effort"
+              ? { ...option, currentValue: i % 2 ? "high" : "default" }
+              : { ...option, name: `${option.name} ${i}` },
+          ),
+        };
+        rerender(
+          <HarnessRuntimeControl
+            {...props}
+            reported={{ profile: older(), controls }}
+          />,
+        );
+        await act(async () => {});
+      };
+      // A stream of changed reports: one initial discovery plus at most 3
+      // automatic rediscoveries within the window.
+      for (let n = 0; n < 6; n++) await report();
+      await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(4));
+      // The user can still retry by hand.
+      await userEvent.setup().click(
+        await screen.findByRole("button", {
+          name: "Model unavailable - retry",
+        }),
+      );
+      await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(5));
+      // After the window, automatic recovery resumes for a new report.
+      now += 61_000;
+      onDiscover.mockResolvedValueOnce({
+        profile: older(),
+        controls: claudeControls,
+      });
+      await report();
+      await waitFor(() => expect(onDiscover).toHaveBeenCalledTimes(6));
+      expect(
+        await screen.findByRole("combobox", { name: "Claude Code Model" }),
+      ).toBeTruthy();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("a changed report at this client's pin is used directly", async () => {
+    const runtime = qualifiedHarnessRuntime("claude-code", "/home/user");
+    const onDiscover = jest.fn(async () => ({
+      profile: runtime.profile,
+      controls: claudeControls,
+    }));
+    const props = {
+      compact: true,
+      runtime,
+      onSettings: jest.fn(),
+      onDiscover,
+    };
+    const { rerender } = render(<HarnessRuntimeControl {...props} />);
+    await screen.findByRole("combobox", { name: "Claude Code Model" });
+    const controls = {
+      ...claudeControls,
+      configOptions: claudeControls.configOptions.map((option) =>
+        option.id === "model"
+          ? {
+              ...option,
+              options: option.options.map((choice) =>
+                choice.value === "opus"
+                  ? { ...choice, name: "Opus 5.6" }
+                  : choice,
+              ),
+            }
+          : option,
+      ),
+    };
+    expect(screen.queryAllByText("Opus 5.6")).toHaveLength(0);
+    rerender(
+      <HarnessRuntimeControl
+        {...props}
+        reported={{ profile: runtime.profile, controls }}
+      />,
+    );
+    expect(
+      screen.getByRole("combobox", { name: "Claude Code Model" }),
+    ).toBeTruthy();
+    // The new report's catalog is shown, not the earlier discovery's.
+    expect(screen.getAllByText("Opus 5.6").length).toBeGreaterThan(0);
+    expect(onDiscover).toHaveBeenCalledTimes(1);
+  });
 });

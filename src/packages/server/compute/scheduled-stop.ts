@@ -8,6 +8,13 @@ import type { PreparedCourseRestart } from "./funding/vm-restart";
 
 export const DEFAULT_STOP_AFTER_MINUTES = 360;
 
+/** VM metadata key: a new start has not become ready yet. While it is set,
+ * a failed bring-up counts toward the provision failure limit; the worker
+ * clears it when the VM is ready. If the VM is stopped first, the mark
+ * stays, which is harmless: nothing counts failures of a VM that is not
+ * meant to run, and the next new start sets it anyway. */
+export const START_AWAITING_READY = "start_awaiting_ready";
+
 export function scheduledStopLockKey(id: string) {
   return `compute-scheduled-stop:${id}`;
 }
@@ -147,9 +154,20 @@ export async function requestScheduledVmState(opts: {
           ? vm.state
           : "starting"
         : "stopping";
+    // A new start (not a replay, which returned above, and not a repeated
+    // start of a VM already meant to run) gets a fresh set of provisioning
+    // attempts, and is marked as awaiting readiness, in the same write that
+    // begins it.
+    const newStart =
+      opts.desired_state === "running" && vm.desired_state !== "running";
     const updated = await client.query<ComputeVmRow>(
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
-       stop_after_minutes=$5, stop_generation=$6, error=NULL, updated_at=NOW()
+       stop_after_minutes=$5, stop_generation=$6, error=NULL,
+       metadata=CASE WHEN $7::boolean
+         THEN (COALESCE(metadata, '{}'::jsonb) - 'provision_failures')
+              || jsonb_build_object($8::text, true)
+         ELSE metadata END,
+       updated_at=NOW()
        WHERE id=$1 RETURNING *`,
       [
         vm.id,
@@ -158,6 +176,8 @@ export async function requestScheduledVmState(opts: {
         schedule.stop_at,
         schedule.stop_after_minutes,
         schedule.stop_generation,
+        newStart,
+        START_AWAITING_READY,
       ],
     );
     await client.query(

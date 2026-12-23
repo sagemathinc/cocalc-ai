@@ -546,10 +546,16 @@ async function removeHostSshAuthorizedKey(public_key: string) {
 function runtimeLogPath(source?: HostRuntimeLogSource): string {
   const dataDir = dirname(DEFAULT_RUNTIME_LOG_PATH);
   switch (source) {
+    case "project-host-stdio":
+      return `${DEFAULT_RUNTIME_LOG_PATH}.stdio`;
     case "conat-router":
       return join(dataDir, "conat-router.log");
+    case "conat-router-stdio":
+      return join(dataDir, "conat-router.log.stdio");
     case "conat-persist":
       return join(dataDir, "conat-persist.log");
+    case "conat-persist-stdio":
+      return join(dataDir, "conat-persist.log.stdio");
     case "host-agent":
       return join(dataDir, "host-agent.log");
     case "acp-worker":
@@ -1546,6 +1552,7 @@ export async function startMasterRegistration({
           pid: Number.isInteger(body.pid) ? body.pid : undefined,
           activity: body.activity,
           event_loop: body.event_loop,
+          process: body.process,
         };
       } catch (err) {
         return {

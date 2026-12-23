@@ -19,6 +19,7 @@ import type {
   LegacyMigrationAdminReplayPublicPathsOptions,
   LegacyMigrationAdminReplayRestoredPublicPathsOptions,
   LegacyMigrationAdminUnlinkLegacyAccountOptions,
+  LegacyMigrationAdminEraseLegacyAccountOptions,
   LegacyMigrationApplyFinancialOptions,
   LegacyMigrationConfigureFinancialRenewalOptions,
   LegacyMigrationFinancialPreviewOptions,
@@ -272,6 +273,23 @@ export async function adminUnlinkLegacyAccount(
   return isSeedBay()
     ? await localLegacyMigration.adminUnlinkLegacyAccount(opts)
     : await getSeedLegacyMigrationClient().legacyMigrationAdminUnlinkLegacyAccount(
+        opts,
+      );
+}
+
+// Erasing a legacy account's personal data is irreversible: fresh admin auth,
+// on the seed bay (the legacy migration dataset is seed-global).
+export async function adminEraseLegacyAccount(
+  opts: LegacyMigrationAdminEraseLegacyAccountOptions,
+) {
+  await requireFreshAdminAccount({
+    account_id: opts?.account_id,
+    browser_id: opts?.browser_id,
+    session_hash: opts?.session_hash,
+  });
+  return isSeedBay()
+    ? await localLegacyMigration.adminEraseLegacyAccount(opts)
+    : await getSeedLegacyMigrationClient().legacyMigrationAdminEraseLegacyAccount(
         opts,
       );
 }

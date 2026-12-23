@@ -78,9 +78,8 @@ import {
   membershipPriceDisplay,
   membershipStoreDescription,
   membershipStoreHighlights,
-  membershipTiersIncludeAi,
+  getPublicPricingAiAlert,
   membershipTrialLabel,
-  PUBLIC_PRICING_INCLUDED_AI_ALERT,
   PUBLIC_PRICING_NO_TIERS,
   PUBLIC_PRICING_ORGANIZATION_LICENSING,
   PUBLIC_PRICING_PLUS_TEAMS_TITLE,
@@ -392,6 +391,8 @@ export interface PublicRoutePrerenderData {
   // Membership tiers from the tier API's source. Only store-visible tiers are
   // rendered.
   pricingTiers?: readonly PublicPricingTier[];
+  // Whether the site funds AI (site-funded Codex on).
+  pricingIncludedAi?: boolean;
 }
 
 // One tier as the pricing page's tier card shows it, with both billing
@@ -436,6 +437,7 @@ function renderPricing(
   basePath: string,
   config: PublicRouteMetadataConfig,
   pricingTiers?: readonly PublicPricingTier[],
+  includedAi = false,
 ): string {
   const isPlusProduct = config.cocalc_product === "plus";
   const tiers =
@@ -445,10 +447,9 @@ function renderPricing(
   const introduction = isPlusProduct
     ? getPublicPlusPricingIntro()
     : "The membership options on this page apply to the hosted service on this site. For local, single-VM, and customer-operated paths, continue through the relevant product or contact page.";
-  const aiAlert =
-    tiers != null && membershipTiersIncludeAi(tiers)
-      ? `\n  <p>${htmlEscape(PUBLIC_PRICING_INCLUDED_AI_ALERT)}</p>`
-      : "";
+  const aiAlertText =
+    tiers == null ? undefined : getPublicPricingAiAlert(tiers, includedAi);
+  const aiAlert = aiAlertText ? `\n  <p>${htmlEscape(aiAlertText)}</p>` : "";
   const hostedAction = isPlusProduct
     ? ""
     : publicLink(basePath, "auth/sign-up", "Create account for hosted CoCalc");
@@ -1013,7 +1014,12 @@ export function renderPublicRoutePrerender(
     return renderProducts(route, basePath, resolvedConfig);
   }
   if (route.section === "pricing") {
-    return renderPricing(basePath, resolvedConfig, data.pricingTiers);
+    return renderPricing(
+      basePath,
+      resolvedConfig,
+      data.pricingTiers,
+      data.pricingIncludedAi === true,
+    );
   }
   if (route.section === "guides") {
     return renderGuides(basePath, resolvedConfig);

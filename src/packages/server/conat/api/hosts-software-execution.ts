@@ -81,16 +81,18 @@ export type HostSoftwareRolloutProgressUpdate = {
   rollout_elapsed_ms?: number;
 };
 
-const RUNTIME_LOG_SOURCE_BY_COMPONENT: Partial<
+// A component's debug log, then its stdout/stderr file, which holds a crash
+// trace when the component exits before becoming healthy.
+const RUNTIME_LOG_SOURCES_BY_COMPONENT: Partial<
   Record<
     HostManagedComponentRolloutRequest["components"][number],
-    HostRuntimeLogSource
+    HostRuntimeLogSource[]
   >
 > = {
-  "project-host": "project-host",
-  "conat-router": "conat-router",
-  "conat-persist": "conat-persist",
-  "acp-worker": "acp-worker",
+  "project-host": ["project-host", "project-host-stdio"],
+  "conat-router": ["conat-router", "conat-router-stdio"],
+  "conat-persist": ["conat-persist", "conat-persist-stdio"],
+  "acp-worker": ["acp-worker"],
 };
 
 function uniqueRuntimeLogSourcesForComponents(
@@ -98,8 +100,9 @@ function uniqueRuntimeLogSourcesForComponents(
 ): HostRuntimeLogSource[] {
   const requested = new Set<HostRuntimeLogSource>(["supervision-events"]);
   for (const component of components) {
-    const source = RUNTIME_LOG_SOURCE_BY_COMPONENT[component];
-    if (source) requested.add(source);
+    for (const source of RUNTIME_LOG_SOURCES_BY_COMPONENT[component] ?? []) {
+      requested.add(source);
+    }
   }
   return [...requested];
 }

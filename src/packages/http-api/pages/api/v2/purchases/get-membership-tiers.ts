@@ -5,6 +5,8 @@ Return membership tier configuration for the store UI.
 import getAccountId from "@cocalc/http-api/lib/account/get-account";
 import userIsInGroup from "@cocalc/server/accounts/is-in-group";
 import { getSeedMembershipTiers } from "@cocalc/server/membership/tiers";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import { isIncludedAiEnabled } from "@cocalc/util/ai/included-ai";
 import { buildMembershipTierPresentation } from "@cocalc/util/membership-tier-presentation";
 
 export default async function handle(req, res) {
@@ -30,10 +32,14 @@ async function get(req) {
             tier.team_visible ||
             tier.course_store_visible,
         );
+  // AI is presented as included only while the site funds it.
+  const includedAi = isIncludedAiEnabled(
+    (await getServerSettings()).site_funded_codex_enabled,
+  );
   return {
     tiers: visibleTiers.map((tier) => ({
       ...tier,
-      presentation: buildMembershipTierPresentation(tier),
+      presentation: buildMembershipTierPresentation(tier, { includedAi }),
     })),
   };
 }

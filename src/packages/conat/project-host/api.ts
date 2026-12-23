@@ -216,8 +216,12 @@ export interface HostPodmanSnapshotResponse {
 
 export const HOST_RUNTIME_LOG_SOURCES = [
   "project-host",
+  // stdout/stderr (crash traces) of the components whose debug log rotates
+  "project-host-stdio",
   "conat-router",
+  "conat-router-stdio",
   "conat-persist",
+  "conat-persist-stdio",
   "host-agent",
   "acp-worker",
   "cloudflared",
@@ -598,6 +602,8 @@ export interface ProjectHostOriginHealth {
   pid?: number;
   activity?: Record<string, any>;
   event_loop?: Record<string, any>;
+  // Live memory and CPU of the project-host app process.
+  process?: Record<string, any>;
   error?: string;
 }
 

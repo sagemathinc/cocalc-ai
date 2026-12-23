@@ -62,6 +62,7 @@ import { startHostIntegrityAlerts } from "@cocalc/server/hosts/host-integrity-he
 import { startGlobalConfigMirrorRepairMaintenance } from "@cocalc/server/global-config-mirror-maintenance";
 import { startAiSessionReconciliationMaintenance } from "@cocalc/server/ai/acp-sessions";
 import { startSiteFundedCodexMaintenance } from "@cocalc/server/ai/site-funded-codex-maintenance";
+import { startHyperstackSpendMonitor } from "@cocalc/server/cloud/hyperstack-spend-monitor";
 import startPurchasesMaintenanceLoop from "@cocalc/server/purchases/maintenance";
 import { startBillingAuthorityService } from "@cocalc/server/purchases/billing-authority/service";
 import { startLroExpirationMaintenance } from "@cocalc/server/lro/expiration-maintenance";
@@ -205,6 +206,7 @@ export function startConatApiBackgroundWorkers(): void {
   startAiSessionReconciliationMaintenance();
   if (isPrimaryBayWorker()) {
     startSiteFundedCodexMaintenance();
+    startHyperstackSpendMonitor();
     startFrontendAssetHealthMaintenance();
     startCommercialReceivablesMaintenance();
     startCrmOutreachWorker();

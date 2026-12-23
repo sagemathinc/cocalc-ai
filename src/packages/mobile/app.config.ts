@@ -2,7 +2,7 @@ import type { ExpoConfig, ConfigContext } from "expo/config";
 
 const isProduction = process.env.COCALC_MOBILE_VARIANT === "production";
 const microphonePermission =
-  "Allow CoCalc to record dictation and talk with your agents.";
+  "Allow CoCalc to record dictation for your message drafts.";
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
@@ -27,10 +27,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     },
   },
   android: {
-    permissions: [
-      "android.permission.MODIFY_AUDIO_SETTINGS",
-      "android.permission.BLUETOOTH",
-    ],
     package: isProduction
       ? "com.sagemath.cocalc.mobile"
       : "com.sagemath.cocalc.mobile.dev",

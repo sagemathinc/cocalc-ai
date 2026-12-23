@@ -1,7 +1,3 @@
-import type {
-  LiveVoiceRequest,
-  LiveVoiceResult,
-} from "@cocalc/conat/hub/api/live-voice";
 /*
  *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
  *  License: MS-RSL – see LICENSE.md for details
@@ -171,6 +167,8 @@ import type {
   LegacyMigrationAdminReplayRestoredPublicPathsResponse,
   LegacyMigrationAdminUnlinkLegacyAccountOptions,
   LegacyMigrationAdminUnlinkLegacyAccountResponse,
+  LegacyMigrationAdminEraseLegacyAccountOptions,
+  LegacyMigrationAdminEraseLegacyAccountResponse,
   LegacyMigrationConfigureFinancialRenewalHomeBayOptions,
   LegacyMigrationConfigureFinancialRenewalResponse,
   LegacyMigrationFinancialMembershipGrantHomeBayOptions,
@@ -2444,7 +2442,6 @@ export interface BayOpsReserveSiteFundedSpeechRequest {
   requestId: string;
   accountId: string;
   reservedMicrousd: number;
-  persistent?: boolean;
 }
 
 export interface BayOpsFinishSiteFundedSpeechRequest {
@@ -2780,7 +2777,6 @@ export type AccountLocalMethod =
   | "list-project-summaries"
   | "start-codex-fresh-auth"
   | "get-codex-fresh-auth-status"
-  | "live-voice"
   | "get-chat-speech-capabilities"
   | "transcribe-chat-audio"
   | "synthesize-chat-speech"
@@ -2898,6 +2894,7 @@ export type AccountLocalMethod =
   | "legacy-migration-admin-list-legacy-account-links"
   | "legacy-migration-admin-link-legacy-account"
   | "legacy-migration-admin-unlink-legacy-account"
+  | "legacy-migration-admin-erase-legacy-account"
   | "legacy-migration-admin-list-linked-legacy-projects"
   | "legacy-migration-admin-replay-public-paths"
   | "legacy-migration-admin-replay-restored-public-paths"
@@ -4170,9 +4167,6 @@ export interface InterBayAccountLocalApi
   getCodexFreshAuthStatus: (
     opts: AccountLocalCodexFreshAuthStatusRequest,
   ) => Promise<AccountLocalCodexFreshAuthStatusResult>;
-  liveVoice: (
-    opts: LiveVoiceRequest & { account_id: string },
-  ) => Promise<LiveVoiceResult>;
   getChatSpeechCapabilities: (
     opts: AccountLocalChatSpeechCapabilitiesRequest,
   ) => Promise<ChatSpeechCapabilities>;
@@ -4518,6 +4512,9 @@ export interface InterBayAccountLocalApi
   legacyMigrationAdminUnlinkLegacyAccount: (
     opts: LegacyMigrationAdminUnlinkLegacyAccountOptions,
   ) => Promise<LegacyMigrationAdminUnlinkLegacyAccountResponse>;
+  legacyMigrationAdminEraseLegacyAccount: (
+    opts: LegacyMigrationAdminEraseLegacyAccountOptions,
+  ) => Promise<LegacyMigrationAdminEraseLegacyAccountResponse>;
   legacyMigrationAdminListLinkedLegacyProjects: (
     opts: LegacyMigrationAdminLinkedProjectsOptions,
   ) => Promise<LegacyMigrationAdminLinkedProjectsResponse>;
@@ -6837,15 +6834,6 @@ export function createInterBayAccountLocalClient({
       method: "get-codex-fresh-auth-status",
     }),
   });
-  const liveVoiceClient = createServiceClient<
-    Pick<InterBayAccountLocalApi, "liveVoice">
-  >({
-    ...serviceClientOptions({
-      client,
-      timeout: Math.max(timeout ?? 0, 60_000),
-    }),
-    subject: accountLocalSubject({ dest_bay, method: "live-voice" }),
-  });
   const getChatSpeechCapabilitiesClient = createServiceClient<
     Pick<InterBayAccountLocalApi, "getChatSpeechCapabilities">
   >({
@@ -7926,6 +7914,15 @@ export function createInterBayAccountLocalClient({
       method: "legacy-migration-admin-unlink-legacy-account",
     }),
   });
+  const legacyMigrationAdminEraseLegacyAccountClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "legacyMigrationAdminEraseLegacyAccount">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "legacy-migration-admin-erase-legacy-account",
+    }),
+  });
   const legacyMigrationAdminListLinkedLegacyProjectsClient =
     createServiceClient<
       Pick<
@@ -8241,7 +8238,6 @@ export function createInterBayAccountLocalClient({
       await startCodexFreshAuthClient.startCodexFreshAuth(opts),
     getCodexFreshAuthStatus: async (opts) =>
       await getCodexFreshAuthStatusClient.getCodexFreshAuthStatus(opts),
-    liveVoice: async (opts) => await liveVoiceClient.liveVoice(opts),
     getChatSpeechCapabilities: async (opts) =>
       await getChatSpeechCapabilitiesClient.getChatSpeechCapabilities(opts),
     transcribeChatAudio: async (opts) =>
@@ -8580,6 +8576,10 @@ export function createInterBayAccountLocalClient({
       ),
     legacyMigrationAdminUnlinkLegacyAccount: async (opts) =>
       await legacyMigrationAdminUnlinkLegacyAccountClient.legacyMigrationAdminUnlinkLegacyAccount(
+        opts,
+      ),
+    legacyMigrationAdminEraseLegacyAccount: async (opts) =>
+      await legacyMigrationAdminEraseLegacyAccountClient.legacyMigrationAdminEraseLegacyAccount(
         opts,
       ),
     legacyMigrationAdminListLinkedLegacyProjects: async (opts) =>
@@ -9035,12 +9035,6 @@ export function createInterBayAccountLocalHandler({
         getCodexFreshAuthStatus: async (opts) =>
           await impl.getCodexFreshAuthStatus(opts),
       },
-    }),
-    createServiceHandler<Pick<InterBayAccountLocalApi, "liveVoice">>({
-      ...options,
-      service: "inter-bay-account-local",
-      subject: accountLocalSubject({ dest_bay: bay_id, method: "live-voice" }),
-      impl: { liveVoice: async (opts) => await impl.liveVoice(opts) },
     }),
     createServiceHandler<
       Pick<InterBayAccountLocalApi, "getChatSpeechCapabilities">
@@ -10669,6 +10663,20 @@ export function createInterBayAccountLocalHandler({
       impl: {
         legacyMigrationAdminUnlinkLegacyAccount: async (opts) =>
           await impl.legacyMigrationAdminUnlinkLegacyAccount(opts),
+      },
+    }),
+    createServiceHandler<
+      Pick<InterBayAccountLocalApi, "legacyMigrationAdminEraseLegacyAccount">
+    >({
+      ...options,
+      service: "inter-bay-account-local",
+      subject: accountLocalSubject({
+        dest_bay: bay_id,
+        method: "legacy-migration-admin-erase-legacy-account",
+      }),
+      impl: {
+        legacyMigrationAdminEraseLegacyAccount: async (opts) =>
+          await impl.legacyMigrationAdminEraseLegacyAccount(opts),
       },
     }),
     createServiceHandler<

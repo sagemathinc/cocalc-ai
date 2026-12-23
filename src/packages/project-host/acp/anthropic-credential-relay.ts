@@ -37,11 +37,17 @@ export async function getAnthropicAccountCredential({
   }
   const client = getMasterConatClient();
   const host_id = getLocalHostId();
-  if (!client || !host_id) {
+  // Say which part is missing: this process may have no hub connection (not
+  // set up, or already closed while the ACP worker stops) even though the
+  // host itself is connected.
+  if (!client)
     throw Error(
-      "Anthropic credentials are unavailable while the host is disconnected",
+      "Anthropic credentials are unavailable: this ACP worker has no hub connection",
     );
-  }
+  if (!host_id)
+    throw Error(
+      "Anthropic credentials are unavailable: this host's id is not known",
+    );
   const credential = await callHub({
     client,
     host_id,

@@ -62,6 +62,13 @@ import {
   LEGACY_SOURCE_PROJECT_LABEL,
 } from "@cocalc/util/legacy-migration";
 import { assertValidSnapshotName } from "@cocalc/util/snapshot-name";
+import {
+  auditText,
+  canonicalEmailSql as comparableEmailSql,
+  isErasedLegacyAccountIdSql,
+  lockLegacyMigrationWriter,
+  withLegacyMigrationWriterLock,
+} from "./erase-account";
 import type {
   LegacyMigrationApplyFinancialHomeBayOptions,
   LegacyMigrationApplyFinancialHomeBayResponse,
@@ -150,6 +157,8 @@ const LEGACY_STRIPE_UPGRADE_PLAN_IDS = new Set([
 const LEGACY_MIGRATION_MEMBERSHIP_GRANT_DAYS = 30;
 
 const logger = getLogger("server:legacy-migration");
+
+export { adminEraseLegacyAccount } from "./erase-account";
 
 const ACCOUNT_VERIFIED_EMAILS_JSON =
   "CASE WHEN jsonb_typeof(email_address_verified)='object' THEN email_address_verified ELSE '{}'::jsonb END";
@@ -1410,7 +1419,13 @@ async function unverifiedLegacyEmailMatches(account_id: string): Promise<{
   };
 }
 
-async function ensureVerifiedEmailLinks(account_id: string): Promise<void> {
+// With client: that transaction already holds the writer lock (taking it
+// again on a second connection could wait behind a queued erasure, which
+// itself waits for client: a hang until the statement timeout).
+export async function ensureVerifiedEmailLinks(
+  account_id: string,
+  client?: PoolClient,
+): Promise<void> {
   const emails = await verifiedAccountEmails(account_id);
   if (emails.length === 0) return;
   const gmailCanonicalEmails = Array.from(
@@ -1421,8 +1436,10 @@ async function ensureVerifiedEmailLinks(account_id: string): Promise<void> {
     ),
   );
   await ensureLegacyMigrationLookupIndexes();
-  await getPool().query(
-    `
+  // under the writer lock: an erased account (no email) never matches
+  const link = async (client: PoolClient) => {
+    await client.query(
+      `
     WITH matches AS (
       SELECT legacy_account_id,
              email_address,
@@ -1471,8 +1488,14 @@ async function ensureVerifiedEmailLinks(account_id: string): Promise<void> {
     ON CONFLICT (legacy_account_id, account_id)
     DO NOTHING
     `,
-    [account_id, emails, gmailCanonicalEmails],
-  );
+      [account_id, emails, gmailCanonicalEmails],
+    );
+  };
+  if (client != null) {
+    await link(client);
+  } else {
+    await withLegacyMigrationWriterLock(link);
+  }
 }
 
 async function legacyAccounts(
@@ -2074,6 +2097,16 @@ export async function adminLinkLegacyAccount({
   };
   const client = await getTransactionClient();
   try {
+    await lockLegacyMigrationWriter(client);
+    const erased = await client.query(
+      `SELECT ${isErasedLegacyAccountIdSql("$1")} AS erased`,
+      [legacyAccountId],
+    );
+    if (erased.rows[0]?.erased) {
+      throw new Error(
+        `legacy account ${legacyAccountId} was erased and cannot be linked`,
+      );
+    }
     await client.query(
       `
       INSERT INTO legacy_migration_account_links
@@ -2153,6 +2186,16 @@ export async function adminUnlinkLegacyAccount({
   const auditReason = requireAuditReason(reason);
   const client = await getTransactionClient();
   try {
+    await lockLegacyMigrationWriter(client);
+    // the event's free text stays with an erased account's history
+    const erased = await client.query(
+      `SELECT ${isErasedLegacyAccountIdSql("$1")} AS erased`,
+      [legacyAccountId],
+    );
+    if (erased.rows[0]?.erased) {
+      auditText(auditReason, "reason", 500);
+      auditText(support_reference, "support_reference", 200);
+    }
     const existing = await client.query<{
       claim_method: string | null;
       metadata: Record<string, any> | null;
@@ -2664,6 +2707,34 @@ async function membershipPlans(): Promise<LegacyMigrationMembershipPlan[]> {
     }));
 }
 
+// SQL true when a stripe_subscriptions raw record (alias raw) is attributed
+// to a legacy account (alias legacy). Attribution refuses conflicting
+// customer ids and unsupported addresses.
+function stripeSubscriptionAttributedSql(raw: string, legacy: string): string {
+  const metadata = `${raw}.payload->>'account_id_metadata'`;
+  const customer = `${raw}.payload->>'stripe_customer_id'`;
+  const recordEmail = comparableEmailSql(`${raw}.payload->>'customer_email'`);
+  const accountEmail = comparableEmailSql(`${legacy}.email_address`);
+  return `(
+    (COALESCE(${metadata}, '') = '' OR ${metadata} = ${legacy}.legacy_account_id)
+    AND (
+      (COALESCE(${legacy}.stripe_customer_id, '') <> ''
+       AND ${customer} = ${legacy}.stripe_customer_id)
+      OR (
+        ${recordEmail} IS NOT NULL
+        AND ${recordEmail} = ${accountEmail}
+        AND (COALESCE(${customer}, '') = ''
+             OR ${customer} = ${legacy}.stripe_customer_id
+             OR (COALESCE(${legacy}.stripe_customer_id, '') = ''
+                 AND NOT EXISTS (
+                   SELECT 1 FROM legacy_migration_accounts other_customer
+                    WHERE other_customer.legacy_account_id <> ${legacy}.legacy_account_id
+                      AND other_customer.stripe_customer_id = ${customer})))
+      )
+    )
+  )`;
+}
+
 function canonicalEmailSql(expression: string): string {
   return `
     CASE
@@ -2678,8 +2749,11 @@ export async function ensureVerifiedEmailLinksForAllAccounts(): Promise<number> 
   await ensureLegacyMigrationFinancialSchema();
   const legacyCanonical = canonicalEmailSql("lower(legacy.email_address)");
   const currentCanonical = canonicalEmailSql("current_emails.email");
-  const { rowCount } = await getPool().query(
-    `
+  // Under the writer lock: an erasure running now commits first, and an
+  // erased account (no email address) matches nothing.
+  const rowCount = await withLegacyMigrationWriterLock(async (client) => {
+    const result = await client.query(
+      `
     WITH current_emails AS (
       SELECT account_id, lower(email_address) AS email
         FROM accounts
@@ -2741,7 +2815,9 @@ export async function ensureVerifiedEmailLinksForAllAccounts(): Promise<number> 
     ON CONFLICT (legacy_account_id, account_id)
     DO UPDATE SET updated=NOW()
     `,
-  );
+    );
+    return result.rowCount;
+  });
   return rowCount ?? 0;
 }
 
@@ -2827,11 +2903,14 @@ async function currentStripeCustomerId(
   return clean(rows[0]?.stripe_customer_id) ?? null;
 }
 
-async function financialRowsForAccount(
+// A client passed in must be a transaction holding the legacy migration
+// writer lock (lockLegacyMigrationWriter): the links are written on it.
+export async function financialRowsForAccount(
   account_id: string,
   client?: PoolClient,
 ): Promise<LegacyMigrationFinancialAccount[]> {
-  await ensureVerifiedEmailLinks(account_id);
+  // on the caller's locked transaction, when there is one
+  await ensureVerifiedEmailLinks(account_id, client);
   await ensureLegacyMigrationFinancialSchema();
   const { rows } = await (client ?? getPool()).query<
     LegacyAccountRow & {
@@ -2899,19 +2978,7 @@ async function financialRowsForAccount(
           ON accounts.legacy_account_id=linked.legacy_account_id
         JOIN legacy_migration_raw_records raw
           ON raw.source='stripe_subscriptions'
-         AND (
-           (
-             COALESCE(accounts.stripe_customer_id, '') <> ''
-             AND raw.payload->>'stripe_customer_id'=accounts.stripe_customer_id
-           )
-           OR lower(raw.payload->>'customer_email')=lower(accounts.email_address)
-           OR (
-             split_part(lower(accounts.email_address), '@', 2) IN ('gmail.com', 'googlemail.com')
-             AND split_part(lower(raw.payload->>'customer_email'), '@', 2) IN ('gmail.com', 'googlemail.com')
-             AND replace(split_part(split_part(lower(raw.payload->>'customer_email'), '@', 1), '+', 1), '.', '')
-                 = replace(split_part(split_part(lower(accounts.email_address), '@', 1), '+', 1), '.', '')
-           )
-         )
+         AND ${stripeSubscriptionAttributedSql("raw", "accounts")}
        WHERE raw.payload->>'status' IN ('active', 'trialing', 'canceled')
        GROUP BY accounts.legacy_account_id
     ),
@@ -3033,9 +3100,18 @@ async function financialRowsForAccount(
       display_name: row.display_name ?? null,
       stripe_customer_id:
         clean(row.stripe_customer_id) ??
+        // customer-id adoption requires account metadata (and a
+        // well-formed customer id)
         stripeSubscriptionPayloads
+          .filter(
+            (payload) =>
+              clean(payload.account_id_metadata) === row.legacy_account_id,
+          )
           .map((payload) => clean(payload.stripe_customer_id))
-          .find((value): value is string => !!value) ??
+          .find(
+            (value): value is string =>
+              !!value && /^cus_[A-Za-z0-9]+$/.test(value),
+          ) ??
         null,
       balance: toMoneyNumber(row.balance),
       balance_credit_amount,
@@ -3329,6 +3405,7 @@ async function claimPendingFinancialAccounts({
            NOW()
       FROM input
      WHERE COALESCE(legacy_account_id, '') <> ''
+       AND NOT ${isErasedLegacyAccountIdSql("input.legacy_account_id")}
     ON CONFLICT (legacy_account_id) DO NOTHING
     RETURNING legacy_account_id
     `,
@@ -3728,6 +3805,8 @@ export async function applyFinancialMigration({
 
   const client = await getTransactionClient();
   try {
+    // before reading: an erasure running now finishes first
+    await lockLegacyMigrationWriter(client);
     const rows = await financialRowsForAccount(account_id, client);
     const claimed = await claimPendingFinancialAccounts({
       account_id,
@@ -3856,19 +3935,7 @@ export async function financialMigrationCandidateAccountIds({
                   )
                OR (
                     raw.source='stripe_subscriptions'
-                    AND (
-                      (
-                        COALESCE(legacy.stripe_customer_id, '') <> ''
-                        AND raw.payload->>'stripe_customer_id'=legacy.stripe_customer_id
-                      )
-                      OR lower(raw.payload->>'customer_email')=lower(legacy.email_address)
-                      OR (
-                        split_part(lower(legacy.email_address), '@', 2) IN ('gmail.com', 'googlemail.com')
-                        AND split_part(lower(raw.payload->>'customer_email'), '@', 2) IN ('gmail.com', 'googlemail.com')
-                        AND replace(split_part(split_part(lower(raw.payload->>'customer_email'), '@', 1), '+', 1), '.', '')
-                            = replace(split_part(split_part(lower(legacy.email_address), '@', 1), '+', 1), '.', '')
-                      )
-                    )
+                    AND ${stripeSubscriptionAttributedSql("raw", "legacy")}
                   )
          )
        )

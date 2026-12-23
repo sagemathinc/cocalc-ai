@@ -132,7 +132,7 @@ test("a Claude (ACP harness) agent's fresh conversation keeps its runtime, not i
       version: 2,
       kind: "acp",
       id: "claude-code",
-      revision: "0.113.0",
+      revision: "0.119.0",
       cwd: "/work",
       executionPolicy: "full-access",
       credentialMode: "project-managed",

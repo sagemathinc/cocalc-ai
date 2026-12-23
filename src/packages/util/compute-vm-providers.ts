@@ -16,6 +16,17 @@ export const MANAGED_COMPUTE_PROVIDER_IDS = ["gcp", "nebius"] as const;
 export type ManagedComputeProviderId =
   (typeof MANAGED_COMPUTE_PROVIDER_IDS)[number];
 
+/** "in-place": the provider changes the stopped instance.
+ * "replace-instance": the next start provisions a new instance; disks and
+ *   address are kept. Requires stopKeepsInstance false: nothing deletes a
+ *   kept instance when the change is made, so a start would boot the old
+ *   machine or pricing while billing the new one.
+ * "unsupported": the API rejects the change. */
+export type ComputeProviderChangeMode =
+  | "in-place"
+  | "replace-instance"
+  | "unsupported";
+
 export interface ManagedComputeProviderCapabilities {
   /** Short name used in messages, e.g. "zone is required for GCP managed compute". */
   label: string;
@@ -54,11 +65,17 @@ export interface ManagedComputeProviderCapabilities {
    * deleted while its disks and address are kept, and the next start
    * provisions a new instance. */
   stopKeepsInstance: boolean;
-  /** The pricing model can be changed on the stopped instance. When false,
-   * the instance is replaced (disks and address are kept). */
-  pricingModelChangeInPlace: boolean;
-  /** A stopped instance's machine type can be changed in place. */
-  machineTypeChangeInPlace: boolean;
+  /** How a stopped VM's pricing model is changed; see ComputeProviderChangeMode. */
+  pricingModelChange: ComputeProviderChangeMode;
+  /** How a stopped VM's machine type is changed; see ComputeProviderChangeMode. */
+  machineTypeChange: ComputeProviderChangeMode;
+  /** The boot disk is part of the machine type (e.g. a flavor's root disk):
+   * its size comes from the machine, not from the request, so the site's
+   * max_boot_disk_gb limit does not apply to it. */
+  bootDiskFixedByMachine: boolean;
+  /** Deleting a VM first stops its instance. False when a stop is slow or
+   * changes billing in a way a delete does not need (e.g. a hibernate). */
+  stopBeforeDelete: boolean;
   /** "metadata": managed SSH keys are kept in instance metadata and the
    * startup script. "ssh": the controller pushes keys over SSH; a VM that
    * lost them is repaired by replacing its instance. */
@@ -66,6 +83,30 @@ export interface ManagedComputeProviderCapabilities {
   /** Until the provider assigns an instance id, the instance name is stored
    * as a provisional id. */
   provisionalInstanceIds: boolean;
+  /** "required": every VM has a /home volume (its stop deletes the instance
+   * and the boot disk, so nothing else persists). "optional": a VM may run
+   * without one. */
+  homeVolume: "optional" | "required";
+  /** How the /home volume reaches a new instance. "in-spec": it is part of
+   * the instance spec and the bootstrap mounts it at a fixed device path.
+   * "after-create": it is attached once the instance runs; the attach
+   * reports its device path, and the worker mounts /home over SSH. */
+  homeVolumeAttach: "in-spec" | "after-create";
+  /** Whether volumes can be enlarged: "online" (attached or not),
+   * "offline" (only while detached or the VM is stopped), "unsupported". */
+  volumeResize: "online" | "offline" | "unsupported";
+  /** Machine changes on a stopped VM: "same-gpu" keeps the GPU type and
+   * count; "any-machine-in-region" allows any machine in the VM's region (a
+   * stopped VM has no instance, and its /home volume is regional). */
+  stoppedMachineChange: "same-gpu" | "any-machine-in-region";
+  /** A stopped VM still has (and bills) its boot disk. False when a stop
+   * deletes the boot disk with the instance: a stopped VM then costs only
+   * its /home volume, billed as a volume. */
+  stoppedVmKeepsBootDisk: boolean;
+  /** The SSH identity the worker uses to reach the VM. "bay": the bay's
+   * host-owner key. "per-vm": a key pair per VM, stored encrypted in the
+   * owning bay's database (server/compute/vm-ssh-identity.ts). */
+  controllerSshIdentity: "bay" | "per-vm";
 }
 
 export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
@@ -86,10 +127,18 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     windowsSupported: true,
     publicAddressModel: "reserved-attach",
     stopKeepsInstance: true,
-    pricingModelChangeInPlace: true,
-    machineTypeChangeInPlace: true,
+    pricingModelChange: "in-place",
+    machineTypeChange: "in-place",
+    bootDiskFixedByMachine: false,
+    stopBeforeDelete: true,
     sshKeySync: "metadata",
     provisionalInstanceIds: false,
+    homeVolume: "optional",
+    homeVolumeAttach: "in-spec",
+    volumeResize: "online",
+    stoppedMachineChange: "same-gpu",
+    stoppedVmKeepsBootDisk: true,
+    controllerSshIdentity: "bay",
   },
   nebius: {
     label: "Nebius",
@@ -107,10 +156,19 @@ export const MANAGED_COMPUTE_PROVIDER_CAPABILITIES: Readonly<
     windowsSupported: false,
     publicAddressModel: "instance-spec",
     stopKeepsInstance: false,
-    pricingModelChangeInPlace: false,
-    machineTypeChangeInPlace: false,
+    pricingModelChange: "replace-instance",
+    // a stale preset is detected at start and the instance replaced
+    machineTypeChange: "replace-instance",
+    bootDiskFixedByMachine: false,
+    stopBeforeDelete: true,
     sshKeySync: "ssh",
     provisionalInstanceIds: true,
+    homeVolume: "optional",
+    homeVolumeAttach: "in-spec",
+    volumeResize: "online",
+    stoppedMachineChange: "same-gpu",
+    stoppedVmKeepsBootDisk: true,
+    controllerSshIdentity: "bay",
   },
 };
 

@@ -1,4 +1,3 @@
-import { liveVoice as liveVoiceLocal } from "@cocalc/server/ai/live-voice";
 /*
  *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
  *  License: MS-RSL – see LICENSE.md for details
@@ -1470,7 +1469,6 @@ async function startAccountLocalService(): Promise<void> {
         project_id,
         challenge_id,
       }),
-    liveVoice: async (opts) => await liveVoiceLocal(opts),
     getChatSpeechCapabilities: async (opts) =>
       await getChatSpeechCapabilitiesLocal(opts),
     transcribeChatAudio: async (opts) => await transcribeChatAudioLocal(opts),
@@ -2299,6 +2297,8 @@ async function startAccountLocalService(): Promise<void> {
       await legacyMigration.adminLinkLegacyAccount(opts),
     legacyMigrationAdminUnlinkLegacyAccount: async (opts) =>
       await legacyMigration.adminUnlinkLegacyAccount(opts),
+    legacyMigrationAdminEraseLegacyAccount: async (opts) =>
+      await legacyMigration.adminEraseLegacyAccount(opts),
     legacyMigrationAdminListLinkedLegacyProjects: async (opts) =>
       await legacyMigration.adminListLinkedLegacyProjects(opts),
     legacyMigrationAdminReplayPublicPaths: async (opts) =>

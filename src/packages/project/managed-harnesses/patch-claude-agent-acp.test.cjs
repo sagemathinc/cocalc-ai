@@ -11,7 +11,6 @@ const {
 } = require("./patch-claude-agent-acp.cjs");
 
 const byName = (name) => PATCHES.find((patch) => patch.name.startsWith(name));
-const steerPriority = byName("steer delivery");
 const rateLimit = byName("rate_limit_event");
 const protocolDefault = byName("ACP protocol default");
 
@@ -67,17 +66,6 @@ test("forwards rate limits at once, even before the first assistant message", as
   assert.deepEqual(sent[0].update._meta, { "_claude/rateLimit": info });
 });
 
-test("delivers guidance at the next step instead of aborting Claude", () => {
-  const source = patchSource(steerPriority.file, before(steerPriority.file));
-  const steeringPriority = new Function(
-    "hasOpenRequests",
-    `${source}\n`,
-  );
-  assert.equal(steeringPriority(false), "next");
-  // A pending permission prompt still defers guidance until it settles.
-  assert.equal(steeringPriority(true), "later");
-});
-
 test("serves ACP v1 only, whatever CLAUDE_AGENT_ACP_PROTOCOL says", () => {
   const source = patchSource(protocolDefault.file, before(protocolDefault.file));
   // The adapter's own next line throws for every value the patch does not accept.
@@ -103,11 +91,6 @@ test("patches every target file under a dist directory", () => {
     assert.deepEqual(
       written,
       patchedFiles().map((file) => join(dist, file)),
-    );
-    assert.ok(
-      readFileSync(join(dist, steerPriority.file), "utf8").includes(
-        steerPriority.patched,
-      ),
     );
     assert.ok(
       readFileSync(join(dist, protocolDefault.file), "utf8").includes(

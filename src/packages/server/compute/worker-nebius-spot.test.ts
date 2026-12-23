@@ -11,6 +11,10 @@ const updateComputeInstance = jest.fn(async () => undefined);
 const appendComputeEvent = jest.fn(async () => undefined);
 const enqueueComputeWork = jest.fn(async () => undefined);
 
+// any query a mock below misses fails, instead of reaching real SQL
+jest.mock("@cocalc/database/pool", () =>
+  require("@cocalc/server/test/unmocked-sql").unmockedSqlPoolModule(),
+);
 jest.mock("./db", () => ({
   ...jest.requireActual("./db"),
   updateComputeVm: (...args: any[]) => (updateComputeVm as any)(...args),

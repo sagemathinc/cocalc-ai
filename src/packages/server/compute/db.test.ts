@@ -66,6 +66,8 @@ const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
 beforeAll(async () => await before({ noConat: true }), 15_000);
 afterAll(after);
 
+// (six commits: a shared test database's WAL flush can stall for seconds,
+// beyond jest's default 5 s for a hook)
 beforeEach(async () => {
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_resource_events");
@@ -73,7 +75,7 @@ beforeEach(async () => {
   await getPool().query("DELETE FROM compute_vm_project_access");
   await getPool().query("DELETE FROM compute_vms");
   await getPool().query("DELETE FROM compute_volumes");
-});
+}, 30_000);
 
 function vmInput(
   overrides: Partial<ComputeVmRow> = {},
@@ -999,6 +1001,17 @@ describe("compute VM durable state", () => {
       [vm.id],
     );
     expect(work.rows).toEqual([]);
+  });
+
+  it("reconciles a stopped Nebius VM whose stop after provision failures is unfinished", async () => {
+    const vm = await insertComputeVm(vmInput({ provider: "nebius" }));
+    await getPool().query(
+      `UPDATE compute_vms SET state='stopped', desired_state='stopped',
+         metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb), '{provision_failures}', $2::jsonb)
+       WHERE id=$1`,
+      [vm.id, { count: 3, stop_requested: true }],
+    );
+    expect(await enqueueComputeReconciliation()).toBe(1);
   });
 
   it("turns running leases into durable emergency-stop reconciliation", async () => {

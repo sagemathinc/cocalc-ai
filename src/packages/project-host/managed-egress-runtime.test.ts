@@ -32,7 +32,7 @@ describe("project-host managed egress runtime", () => {
   });
 
   it("disables managed egress tracking on non-gcp providers", () => {
-    process.env.COCALC_PROJECT_HOST_CLOUD_PROVIDER = "hyperstack";
+    process.env.COCALC_PROJECT_HOST_CLOUD_PROVIDER = "nebius";
     expect(getProjectHostManagedEgressMode()).toBe("off");
   });
 

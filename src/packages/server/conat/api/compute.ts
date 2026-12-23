@@ -8,6 +8,7 @@ import {
   NEBIUS_SPOT_UNAVAILABLE_MESSAGE,
 } from "@cocalc/util/consts/nebius-spot";
 import {
+  findManagedComputeProviderCapabilities,
   getManagedComputeProviderCapabilities,
   isManagedComputeProviderId,
   MANAGED_COMPUTE_PROVIDER_IDS,
@@ -86,6 +87,7 @@ import {
   removeComputeVmSshPublicKey,
   resolveOwnedComputeVm,
   updateComputeVm,
+  updateComputeVmIf,
 } from "@cocalc/server/compute/db";
 import type {
   ComputeVmInstanceTimingRow,
@@ -139,7 +141,15 @@ import {
 } from "@cocalc/server/compute/volume-size";
 import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-host/admission";
 import type { DedicatedHostFundingMode } from "@cocalc/server/project-host/admission";
-import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
+import {
+  estimateDedicatedHostRate,
+  zeroDedicatedHostRate,
+} from "@cocalc/server/project-host/spend";
+import {
+  assertStoppedVmChangeSupported,
+  pricingModelChangeSupported,
+  resolveNewVmBootDiskGb,
+} from "@cocalc/server/compute/provider-change-modes";
 import {
   assertNebiusSpotFundingAllowed,
   nebiusSpotRunningRate,
@@ -365,14 +375,23 @@ function normalizeIdempotencyKey(value: string) {
   return key;
 }
 
+/** Egress is free for this VM: its provider doesn't bill egress, or the
+ * site pays. An unknown provider (an old or foreign row) is shown as
+ * billed, so one such row never fails a whole VM list. */
+function egressIsFree(vm: ComputeVmRow): boolean {
+  const capabilities = findManagedComputeProviderCapabilities(vm.provider);
+  return (
+    (capabilities != null && !capabilities.egressBilled) ||
+    vm.funding_mode === "site-funded"
+  );
+}
+
 function cachedEgressSummary(vm: ComputeVmRow) {
   const egress = vm.metadata?.billing?.egress ?? {};
   const updatedAt = egress.metered_through_at ?? null;
   const stale =
     !updatedAt || Date.now() - new Date(updatedAt).valueOf() > 20 * 60_000;
-  const free =
-    !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
-    vm.funding_mode === "site-funded";
+  const free = egressIsFree(vm);
   return {
     current_month_bytes: Number(
       egress.current_month_bytes ?? egress.total_bytes ?? 0,
@@ -414,9 +433,7 @@ async function egressSummary(vm: ComputeVmRow) {
     );
     const row = rows[0] ?? {};
     const completeThrough = row.complete_through ?? null;
-    const free =
-      !getManagedComputeProviderCapabilities(vm.provider).egressBilled ||
-      vm.funding_mode === "site-funded";
+    const free = egressIsFree(vm);
     return {
       current_month_bytes: Number(row.month_bytes ?? 0),
       current_month_cost_usd: free ? "0" : `${row.month_cost ?? "0"}`,
@@ -962,6 +979,22 @@ export async function getCatalog(opts: {
   };
 }
 
+// A stopped VM's own rate: its boot disk, or nothing when the provider's
+// stop deletes the boot disk with the instance. A /home volume is billed
+// separately, as a volume, so it is never counted here.
+async function estimateStoppedVmRate(
+  input: Parameters<typeof estimateDedicatedHostRate>[0],
+) {
+  if (
+    !getManagedComputeProviderCapabilities(
+      input.provider as ManagedComputeProviderId,
+    ).stoppedVmKeepsBootDisk
+  ) {
+    return zeroDedicatedHostRate(input);
+  }
+  return await estimateDedicatedHostRate(input);
+}
+
 export async function createVm(
   opts: CreateComputeVmRequest & { agent_auth?: ComputeAgentAuth },
 ) {
@@ -1051,6 +1084,11 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
+  if (!homeVolume && capabilities.homeVolume === "required") {
+    throw new Error(
+      `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`,
+    );
+  }
   if (homeVolume && homeVolume.provider !== provider) {
     throw new Error("home volume and VM must use the same provider");
   }
@@ -1150,20 +1188,14 @@ export async function createVm(
       `ttl_minutes must be an integer from 5 to ${config.max_ttl_minutes}`,
     );
   }
-  const bootDiskGb = Number(
-    opts.boot_disk_gb ?? (operatingSystem === "windows" ? 80 : 20),
-  );
-  const minimumBootDiskGb =
-    operatingSystem === "windows" ? 50 : machine.minimum_boot_disk_gb;
-  if (
-    !Number.isInteger(bootDiskGb) ||
-    bootDiskGb < minimumBootDiskGb ||
-    bootDiskGb > config.max_boot_disk_gb
-  ) {
-    throw new Error(
-      `boot_disk_gb must be an integer from ${minimumBootDiskGb} to ${config.max_boot_disk_gb} for ${machine.machine_type}`,
-    );
-  }
+  const bootDiskGb = resolveNewVmBootDiskGb({
+    requested: opts.boot_disk_gb,
+    operating_system: operatingSystem,
+    machine_type: machine.machine_type,
+    minimum_boot_disk_gb: machine.minimum_boot_disk_gb,
+    max_boot_disk_gb: config.max_boot_disk_gb,
+    boot_disk_fixed_by_machine: capabilities.bootDiskFixedByMachine,
+  });
   const rateInput = {
     provider,
     region,
@@ -1188,7 +1220,7 @@ export async function createVm(
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateDedicatedHostRate({
+      estimateStoppedVmRate({
         ...rateInput,
         pricing_model: pricingModel,
         billing_state: "stopped",
@@ -1203,8 +1235,11 @@ export async function createVm(
       `pricing is unavailable for ${machine.machine_type} in ${region}`,
     );
   }
+  // The fallback changes the pricing model of a running VM's instance.
   const allowOnDemandFallback =
-    pricingModel === "spot" && opts.allow_on_demand_fallback === true;
+    pricingModel === "spot" &&
+    opts.allow_on_demand_fallback === true &&
+    pricingModelChangeSupported(provider, capabilities);
   const authorizedFallbackHours = allowOnDemandFallback ? 24 : 0;
   const id = randomUUID();
   const settings = await getServerSettings();
@@ -1706,6 +1741,14 @@ async function resizeVolumeLocal(opts: {
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   const volume = await resolveOwnedVolume(accountId, opts.id_or_name);
+  if (
+    getManagedComputeProviderCapabilities(volume.provider).volumeResize ===
+    "unsupported"
+  ) {
+    throw new Error(
+      `${getManagedComputeProviderCapabilities(volume.provider).label} volumes can't be enlarged; create a new volume and copy your data`,
+    );
+  }
   const { actorKind } = resolveComputeActor(opts, volume.project_id ?? "");
   if (
     hasCourseVolumeFunding(volume) &&
@@ -2810,6 +2853,8 @@ async function startVmLocal(opts: {
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
+  // (a new start's fresh set of provisioning attempts is part of its write,
+  // in requestScheduledVmState)
   return await requestState({ ...opts, desired_state: "running" });
 }
 
@@ -3020,16 +3065,38 @@ async function setVmFundingModeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    billing_state: "transitioning",
-    metadata: {
-      ...vm.metadata,
-      billing: {
-        ...vm.metadata?.billing,
-        pending_funding_mode: fundingMode,
-      },
+  // Only the pending switch, patched on the row as it is now (locked): the
+  // worker's writes while this request was authorized (e.g. readiness, which
+  // clears the start's mark and failure count, or a stop after provision
+  // failures, which sets its mark) are kept, never replaced with the copy
+  // read before them.
+  let conflictingMode: string | undefined;
+  const pending = await updateComputeVmIf(
+    vm.id,
+    (row) => {
+      const current = row.metadata?.billing?.pending_funding_mode;
+      conflictingMode =
+        current && current !== fundingMode ? current : undefined;
+      return !conflictingMode;
     },
-  }))!;
+    (row) => ({
+      billing_state: "transitioning",
+      metadata: {
+        ...(row.metadata ?? {}),
+        billing: {
+          ...(row.metadata?.billing ?? {}),
+          pending_funding_mode: fundingMode,
+        },
+      },
+    }),
+  );
+  if (!pending.vm) throw new Error(`compute VM '${opts.id_or_name}' not found`);
+  if (!pending.applied) {
+    throw new Error(
+      `compute VM funding transition to '${conflictingMode}' is already pending`,
+    );
+  }
+  const next = pending.vm;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3050,6 +3117,9 @@ async function setVmFundingModeLocal(opts: {
   return publicVm(next);
 }
 
+const vmIsStopped = (vm: ComputeVmRow) =>
+  vm.state === "stopped" && vm.desired_state === "stopped";
+
 async function setVmMachineTypeLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3067,6 +3137,7 @@ async function setVmMachineTypeLocal(opts: {
     throw new Error("stop the VM before changing its machine type");
   }
   if (vm.machine_type === opts.machine_type) return await publicVm(vm);
+  assertStoppedVmChangeSupported(vm.provider, "machine type");
   const machine = await getComputeMachine({
     account_id: accountId,
     provider: vm.provider,
@@ -3083,9 +3154,13 @@ async function setVmMachineTypeLocal(opts: {
       `machine '${machine.machine_type}' has architecture ${machine.architecture}, not ${vm.architecture}`,
     );
   }
+  const capabilities = getManagedComputeProviderCapabilities(vm.provider);
+  // A provider whose stopped VMs have no instance can take any machine in
+  // the VM's region; others keep the GPU configuration.
   if (
-    (machine.gpu_type ?? null) !== (vm.gpu_type ?? null) ||
-    Number(machine.gpu_count) !== Number(vm.gpu_count)
+    capabilities.stoppedMachineChange === "same-gpu" &&
+    ((machine.gpu_type ?? null) !== (vm.gpu_type ?? null) ||
+      Number(machine.gpu_count) !== Number(vm.gpu_count))
   ) {
     throw new Error(
       "changing GPU type or count is not supported; select a machine with the same GPU configuration",
@@ -3107,7 +3182,14 @@ async function setVmMachineTypeLocal(opts: {
       : COMPUTE_MACHINE_CATALOGS[vm.provider].minimumBootDiskGbForMachineChange(
           machine,
         );
-  if (vm.boot_disk_gb < minimumBootDiskGb) {
+  // a machine-fixed boot disk follows the machine
+  const bootDiskGb = capabilities.bootDiskFixedByMachine
+    ? machine.minimum_boot_disk_gb
+    : vm.boot_disk_gb;
+  if (
+    !capabilities.bootDiskFixedByMachine &&
+    vm.boot_disk_gb < minimumBootDiskGb
+  ) {
     throw new Error(
       `the existing ${vm.boot_disk_gb} GB boot disk is too small for ${machine.machine_type}; ${minimumBootDiskGb} GB is required`,
     );
@@ -3128,7 +3210,7 @@ async function setVmMachineTypeLocal(opts: {
     provider_platform: machine.provider_spec?.platform,
     gpu_type: machine.gpu_type ?? undefined,
     gpu_count: machine.gpu_count,
-    disk_gb: vm.boot_disk_gb,
+    disk_gb: bootDiskGb,
     disk_type: defaultComputeVolumeDiskType(vm.provider),
     operating_system: vm.operating_system,
   } as const;
@@ -3144,7 +3226,7 @@ async function setVmMachineTypeLocal(opts: {
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateDedicatedHostRate({
+      estimateStoppedVmRate({
         ...rateInput,
         pricing_model: vm.desired_pricing_model,
         billing_state: "stopped",
@@ -3219,36 +3301,49 @@ async function setVmMachineTypeLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    machine_type: machine.machine_type,
-    cpu: machine.cpu,
-    ram_gb: machine.ram_gb,
-    gpu_type: machine.gpu_type,
-    gpu_count: machine.gpu_count,
-    provider_spec: {
-      ...machine.provider_spec,
-      operating_system: vm.operating_system,
-      operating_system_version: vm.operating_system_version,
-    },
-    os_license_hourly_price: `${osLicenseHourlyPrice}`,
-    spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-    on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
-    metadata: {
-      ...vm.metadata,
-      machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
-      billing: {
-        ...vm.metadata?.billing,
-        spot_supported: spotSupported,
-        running_rates: {
-          spot: spotRate,
-          on_demand: onDemandRate,
-        },
-        stopped_rate: stoppedRate,
-        // a cap from the previous machine no longer matches the Spot rate
-        nebius_spot: nebiusSpot,
+  // Only while the VM is still stopped (a start may have been requested
+  // while this request was authorized and priced), and with only this
+  // change's metadata keys patched on the row as it is now (locked): never a
+  // copy read before the worker's writes, such as readiness clearing the
+  // start's mark and failure count.
+  const { vm: next, applied } = await updateComputeVmIf(
+    vm.id,
+    vmIsStopped,
+    (row) => ({
+      machine_type: machine.machine_type,
+      boot_disk_gb: bootDiskGb,
+      cpu: machine.cpu,
+      ram_gb: machine.ram_gb,
+      gpu_type: machine.gpu_type,
+      gpu_count: machine.gpu_count,
+      provider_spec: {
+        ...machine.provider_spec,
+        operating_system: vm.operating_system,
+        operating_system_version: vm.operating_system_version,
       },
-    },
-  }))!;
+      os_license_hourly_price: `${osLicenseHourlyPrice}`,
+      spot_hourly_price: `${spotRate.hourly_cost_usd}`,
+      on_demand_hourly_price: `${onDemandRate.hourly_cost_usd}`,
+      metadata: {
+        ...(row.metadata ?? {}),
+        machine: { cpu: machine.cpu, ram_gb: machine.ram_gb },
+        billing: {
+          ...(row.metadata?.billing ?? {}),
+          spot_supported: spotSupported,
+          running_rates: {
+            spot: spotRate,
+            on_demand: onDemandRate,
+          },
+          stopped_rate: stoppedRate,
+          // a cap from the previous machine no longer matches the Spot rate
+          nebius_spot: nebiusSpot,
+        },
+      },
+    }),
+  );
+  if (!applied || !next) {
+    throw new Error("stop the VM before changing its machine type");
+  }
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3289,6 +3384,7 @@ async function setVmPricingModelLocal(opts: {
   if (vm.desired_pricing_model === opts.pricing_model) {
     return await publicVm(vm);
   }
+  assertStoppedVmChangeSupported(vm.provider, "pricing model");
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
@@ -3305,7 +3401,11 @@ async function setVmPricingModelLocal(opts: {
   // Switching a stopped Nebius VM to Spot sets a new cap and Spot rate from a
   // live quote (#684); the stored Spot rate may be the daily catalog's.
   let nebiusSpotUpdate:
-    | { spot_hourly_price: string; metadata: ComputeVmRow["metadata"] }
+    | {
+        spot_hourly_price: string;
+        spot_rate: ReturnType<typeof rateWithProviderCost>;
+        nebius_spot: NebiusSpotBilling;
+      }
     | undefined;
   if (
     opts.pricing_model === "spot" &&
@@ -3336,17 +3436,8 @@ async function setVmPricingModelLocal(opts: {
     const spotRate = rateWithProviderCost(vm.provider, priced.rate, settings);
     nebiusSpotUpdate = {
       spot_hourly_price: `${spotRate.hourly_cost_usd}`,
-      metadata: {
-        ...vm.metadata,
-        billing: {
-          ...vm.metadata?.billing,
-          running_rates: {
-            ...vm.metadata?.billing?.running_rates,
-            spot: spotRate,
-          },
-          nebius_spot: priced.spot,
-        },
-      },
+      spot_rate: spotRate,
+      nebius_spot: priced.spot,
     };
   }
   const hourlyRate = Number(
@@ -3373,13 +3464,37 @@ async function setVmPricingModelLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    ...(nebiusSpotUpdate ?? {}),
-    desired_pricing_model: opts.pricing_model,
-    effective_pricing_model: opts.pricing_model,
-    spot_recovery_state: { phase: "idle" },
-    error: null,
-  }))!;
+  // Only while the VM is still stopped, with only the Spot rate and cap
+  // patched on the row as it is now (locked): see setVmMachineTypeLocal.
+  const { vm: next, applied } = await updateComputeVmIf(
+    vm.id,
+    vmIsStopped,
+    (row) => ({
+      ...(nebiusSpotUpdate
+        ? {
+            spot_hourly_price: nebiusSpotUpdate.spot_hourly_price,
+            metadata: {
+              ...(row.metadata ?? {}),
+              billing: {
+                ...(row.metadata?.billing ?? {}),
+                running_rates: {
+                  ...(row.metadata?.billing?.running_rates ?? {}),
+                  spot: nebiusSpotUpdate.spot_rate,
+                },
+                nebius_spot: nebiusSpotUpdate.nebius_spot,
+              },
+            },
+          }
+        : {}),
+      desired_pricing_model: opts.pricing_model,
+      effective_pricing_model: opts.pricing_model,
+      spot_recovery_state: { phase: "idle" },
+      error: null,
+    }),
+  );
+  if (!applied || !next) {
+    throw new Error("stop the VM before changing its pricing model");
+  }
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
