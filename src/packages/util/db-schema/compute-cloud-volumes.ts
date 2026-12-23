@@ -160,6 +160,15 @@ Table({
       type: "timestamp",
       desc: "When a push last started, written before it runs and never cleared. From the first one on, the volume may have been saved: a server no longer starts from an empty folder because R2 has no HEAD.",
     },
+    push_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How many pushes were started, set together with push_started_at: the number of the latest. Only that one can be confirmed as a save.",
+    },
+    push_instance: {
+      type: "string",
+      desc: "The VM instance on which the push push_attempt was started.",
+    },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {
       type: "integer",

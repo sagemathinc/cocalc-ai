@@ -3,8 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// sb-cloud on a managed VM: the commands the worker runs over SSH, and how
-// their results are read. A VM with a cloud /home keeps it in R2 (one
+// sb-cloud on a managed VM: the rules for the commands the worker runs over SSH
+// (built in vm-commands.ts), and how their results are read. A VM with a cloud /home keeps it in R2 (one
 // sb-cloud volume) and its own disk is a working copy: restored at start,
 // pushed on a timer and before the server is deleted.
 //
@@ -25,8 +25,7 @@
 //   the volume was never saved and no push of it was ever started, after an init
 //   that succeeded, and with R2 explicitly reporting no HEAD;
 // - every push first checks on the VM that the folder is still the one this
-//   server started from (a push can't be built without that check, see
-//   sbCloudPushCommand);
+//   server started from (sbCloudPushCommand puts that check before it);
 // - a commit is confirmed by its HEAD, not only by exit 0, and never by a
 //   snapshot being there: a push that failed can leave one behind;
 // - no failure is ever read as "this volume is new".
@@ -41,24 +40,11 @@
 
 import {
   FOLDER_REFUSED_EXIT,
-  ifMarkedFolderCommand,
-  markFolderCommand,
   parseFolderRefusal,
   type FolderRefusal,
-  type GuardedFolder,
 } from "./vm-home-guard";
-import {
-  parseVmSecretsResult,
-  SB_CLOUD_RUN_DIR,
-  VM_SECRETS_FAILED_EXIT,
-} from "./vm-secrets";
-import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
-import {
-  requireCloudVolumeInit,
-  requireCloudVolumePushStart,
-  type CloudVolumeInit,
-  type CloudVolumePushStart,
-} from "./volume-start";
+import { parseVmSecretsResult, VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
+import { Permits, type Permit } from "./volume-permits";
 
 /** The folder a volume is restored into and pushed from. */
 export const CLOUD_HOME_FOLDER = "/home/user";
@@ -81,32 +67,6 @@ export const SB_CLOUD_EXIT = {
   headProblem: 5,
 } as const;
 
-function safeName(name: string): string {
-  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
-    throw new Error("invalid sb-cloud volume name");
-  }
-  return name;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function roleDir(role: CloudVolumeRole): string {
-  return `${SB_CLOUD_RUN_DIR}/${requireCloudVolumeRole(role)}`;
-}
-
-/** sb-cloud records this instead of the machine's hostname (in HEAD and the
- * snapshots): the VM's id, stable across instances and providers, and
- * nothing identifying a user. */
-export function sbCloudHostId(vmId: string): string {
-  const id = `vm-${vmId}`;
-  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(id)) {
-    throw new Error("invalid VM id for sb-cloud");
-  }
-  return id;
-}
-
 /** A key file's id, as sb-cloud reports it (`key_file`). */
 const KEY_FILE_RE = /^[0-9a-f]{64}$/;
 
@@ -122,137 +82,6 @@ export function sbCloudKeyFileEnv(
   return keyFile && KEY_FILE_RE.test(keyFile)
     ? { SBCLOUD_KEY_FILE: keyFile }
     : {};
-}
-
-/** One volume, as every sb-cloud command on a VM needs it. */
-export interface SbCloudVolume {
-  role: CloudVolumeRole;
-  bucket: string;
-  /** the volume's id */
-  name: string;
-  /** recorded as the writer instead of the hostname */
-  vmId: string;
-  /** the volume's key file, null if not known yet. Required, so that no
-   * caller forgets it. */
-  keyFile: string | null;
-}
-
-/** The environment of every sb-cloud run for a volume: credentials and the
- * password only as files (never argv or env values), no cached master key
- * on disk, state outside /home. */
-function envFor(v: SbCloudVolume): string {
-  const dir = roleDir(v.role);
-  return [
-    `SBCLOUD_HOST=${sbCloudHostId(v.vmId)}`,
-    `HOME=${SB_CLOUD_STATE_HOME}/${v.role}`,
-    `SBCLOUD_CREDS=${dir}/creds`,
-    `SBCLOUD_PASSWORD_FILE=${dir}/password`,
-    `SBCLOUD_BUCKET=${shellQuote(v.bucket)}`,
-    `SBCLOUD_NAME=${shellQuote(safeName(v.name))}`,
-    "SBCLOUD_NO_KEY_CACHE=1",
-    ...Object.entries(sbCloudKeyFileEnv(v.keyFile)).map((e) => e.join("=")),
-  ].join(" ");
-}
-
-function sbCloud(v: SbCloudVolume, args: string[]): string {
-  return `env ${envFor(v)} ${SB_CLOUD_BIN} ${args.join(" ")}`;
-}
-
-/** Where a restore of the role is recorded on the VM (vm-home-guard.ts). */
-function restoreMark(role: CloudVolumeRole): string {
-  return `${SB_CLOUD_STATE_HOME}/restored-${requireCloudVolumeRole(role)}.json`;
-}
-
-/** The shell command (run as the VM user) for one sb-cloud operation. A push
- * has a builder of its own: sbCloudPushCommand. */
-export function sbCloudCommand(
-  opts: SbCloudVolume &
-    (
-      | {
-          /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
-          op: "pull" | "status" | "head";
-        }
-      | {
-          op: "init";
-          /** the decision to create it (decideCloudVolumeStart) */
-          init: CloudVolumeInit;
-        }
-    ),
-): string {
-  switch (opts.op) {
-    case "init":
-      requireCloudVolumeInit(opts.init, opts.name);
-      return sbCloud(opts, ["init", "--json"]);
-    case "pull":
-      // An earlier restore's mark goes first: if this pull is interrupted,
-      // the half-restored folder must not pass for a restored one.
-      return `rm -f -- ${shellQuote(restoreMark(opts.role))} && ${sbCloud(
-        opts,
-        ["pull", "--json", "--progress", "--to", shellQuote(CLOUD_HOME_FOLDER)],
-      )}`;
-    case "status":
-      return sbCloud(opts, ["status", "--json", shellQuote(CLOUD_HOME_FOLDER)]);
-    case "head":
-      return sbCloud(opts, ["status", "--json"]);
-  }
-}
-
-/** A restored folder: which volume, on which server. */
-export interface RestoredVolume {
-  role: CloudVolumeRole;
-  /** the volume's id */
-  name: string;
-  vmId: string;
-  /** the VM's server: `<vm id>:g<generation>` */
-  instance: string;
-}
-
-function guardedFolder(v: RestoredVolume): GuardedFolder {
-  if (
-    !v.instance.startsWith(`${v.vmId}:g`) ||
-    !/^\d{1,15}$/.test(v.instance.slice(v.vmId.length + 2))
-  ) {
-    throw new Error("invalid cloud /home VM instance");
-  }
-  return {
-    folder: CLOUD_HOME_FOLDER,
-    mark: restoreMark(v.role),
-    volume: safeName(v.name),
-    instance: v.instance,
-  };
-}
-
-/** Records on the VM that /home/user is the folder this server started from;
- * without it no push runs. Run only once the restore is complete and checked, or
- * for the first save of a volume that was never saved
- * (docs/managed-vm-cloud-home.md: "The first save"). */
-export function markRestoredCommand(v: RestoredVolume): string {
-  return markFolderCommand(guardedFolder(v));
-}
-
-/** The shell command that pushes /home. It first checks that the folder is
- * still the one this server restored, and if not exits without running
- * sb-cloud (classifySbCloudResult: "folder-refused"). */
-export function sbCloudPushCommand(
-  opts: SbCloudVolume &
-    RestoredVolume & {
-      /** the record that this push starts (startCloudVolumeSave) */
-      start: CloudVolumePushStart;
-    },
-): string {
-  const folder = guardedFolder(opts);
-  requireCloudVolumePushStart(opts.start, opts.name, opts.instance);
-  return ifMarkedFolderCommand(
-    folder,
-    sbCloud(opts, [
-      "push",
-      "--json",
-      "--progress",
-      "--fail-on-empty",
-      "--fail-on-skip",
-      shellQuote(folder.folder),
-    ]),
-  );
 }
 
 /** Why the password didn't open the volume (sb-cloud's `key_problem`):
@@ -425,12 +254,8 @@ export function classifySbCloudResult(
   const dataAdded = json.summary?.data_added;
   const added =
     Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
-  // whatever the exit code: a refusal is never a save
-  if (json.refused === "empty-folder" || json.refused === "folder-gone") {
-    return { kind: json.refused };
-  }
-  const problem = keyProblem(json);
-  if (problem) return { kind: "key-problem", problem };
+  // These two exit codes win over whatever is printed: a person must look, so
+  // nothing may turn them into something that is tried again.
   switch (result.exit_code) {
     case SB_CLOUD_EXIT.stale:
       return { kind: "stale", found: head };
@@ -438,6 +263,14 @@ export function classifySbCloudResult(
       return { kind: "head-problem" };
   }
   if (json.head_problem !== undefined) return { kind: "head-problem" };
+  // whatever the exit code: a refusal is never a save
+  if (json.refused === "empty-folder" || json.refused === "folder-gone") {
+    return { kind: json.refused };
+  }
+  const problem = keyProblem(json);
+  if (problem && result.exit_code !== SB_CLOUD_EXIT.usage) {
+    return { kind: "key-problem", problem };
+  }
   const wrong = contradiction(json);
   if (wrong === "skipped") {
     const total = json.skipped_total;
@@ -471,9 +304,21 @@ export function classifySbCloudResult(
   return { kind: "error", message };
 }
 
+export type SbCloudRestored = Permit<"restore">;
+
+const restores = new Permits<
+  "restore",
+  { volume_id: string; instance: string; generation: number; snapshot: string }
+>("restore", "no restore was confirmed");
+
+/** For recordCloudVolumeRestore alone. */
+export const useSbCloudRestored = (restored: SbCloudRestored) =>
+  restores.use(restored);
+
 export type SbCloudRestore =
-  /** the folder holds exactly the expected version */
-  | { kind: "restored"; head: { generation: number; snapshot: string } }
+  /** The folder holds exactly the expected version. Only `restored` lets the
+   * restore be recorded, once. */
+  | { kind: "restored"; restored: SbCloudRestored }
   /** the pull failed */
   | { kind: "failed"; outcome: SbCloudOutcome }
   /** it restored something else, or HEAD moved, or it doesn't say */
@@ -481,29 +326,37 @@ export type SbCloudRestore =
   /** some files are from an older version, because the save left them out */
   | { kind: "stale-files" };
 
-/** Whether a pull restored `expected`, the HEAD that the hub read in R2 before.
- * The one check before a folder is marked as restored (markRestoredCommand) and
- * the restore is recorded (recordCloudVolumeRestore), with `head`. */
+/** Whether a pull of this volume on this server restored `head`, the HEAD that the
+ * hub read in R2 before. The one check before a folder is marked as restored
+ * (markRestoredCommand) and the restore is recorded (recordCloudVolumeRestore). */
 export function confirmSbCloudRestore(
   result: Parameters<typeof classifySbCloudResult>[0],
-  expected: { generation: number; snapshot: string },
+  expected: {
+    volume_id: string;
+    instance: string;
+    head: { generation: number; snapshot: string };
+  },
 ): SbCloudRestore {
+  const { volume_id, instance } = expected;
+  const { generation, snapshot } = expected.head;
   const outcome = classifySbCloudResult(result);
   if (outcome.kind !== "ok") return { kind: "failed", outcome };
   const json = resultJson(result) ?? {};
   // `head` is HEAD at the pull, `restored` the version it put in the folder
   if (
-    outcome.head?.generation !== expected.generation ||
-    outcome.head.snapshot !== expected.snapshot ||
-    json.restored !== expected.snapshot
+    outcome.head?.generation !== generation ||
+    outcome.head.snapshot !== snapshot ||
+    json.restored !== snapshot
   ) {
     return { kind: "other-version" };
   }
   if (hasFiles(json, "stale") || json.stale_incomplete !== undefined) {
     return { kind: "stale-files" };
   }
-  const { generation, snapshot } = expected;
-  return { kind: "restored", head: { generation, snapshot } };
+  return {
+    kind: "restored",
+    restored: restores.issue({ volume_id, instance, generation, snapshot }),
+  };
 }
 
 /** Attempts in all, the first included, to open a volume whose key files
@@ -568,7 +421,9 @@ export function parseSbCloudHead(
 }
 
 /** A push is confirmed only if it reports a HEAD newer than the one the
- * VM restored from (or pushed last). */
+ * VM restored from (or pushed last). sb-cloud makes a new generation with every
+ * push that succeeds, also when no file changed: a success without one isn't a
+ * save. */
 export function pushConfirmed(
   outcome: SbCloudOutcome,
   previousGeneration: number | undefined,

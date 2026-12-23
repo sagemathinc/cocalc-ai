@@ -4,11 +4,9 @@
  */
 
 import {
-  CLOUD_HOME_FOLDER,
   classifySbCloudResult as classify,
   confirmSbCloudRestore,
   describeSbCloudProgress,
-  markRestoredCommand,
   NOT_ALL_TRIED_MAX_ATTEMPTS,
   parseSbCloudHead as parseHead,
   parseSbCloudProgress,
@@ -16,21 +14,14 @@ import {
   quiesceUserCommand,
   RETRY_MAX_ATTEMPTS,
   sanitizeSbCloudText,
-  sbCloudCommand,
   sbCloudKeyFile as keyFileOf,
   sbCloudKeyFileEnv,
-  sbCloudPushCommand,
   sbCloudRetryMayHelp,
+  useSbCloudRestored,
   type SbCloudOutcome,
 } from "./sb-cloud";
 import { FOLDER_REFUSED_EXIT } from "./vm-home-guard";
 import { VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
-import {
-  cloudVolumePushStarted,
-  decideCloudVolumeStart,
-  type CloudVolumeInit,
-} from "./volume-start";
-
 // (nothing was cut, unless a test says so)
 type Printed<T> = Omit<T, "stdout_cut"> & { stdout_cut?: boolean };
 const classifySbCloudResult = (r: Printed<Parameters<typeof classify>[0]>) =>
@@ -40,176 +31,9 @@ const parseSbCloudHead = (r: Printed<Parameters<typeof parseHead>[0]>) =>
 const sbCloudKeyFile = (r: Printed<Parameters<typeof keyFileOf>[0]>) =>
   keyFileOf({ stdout_cut: false, ...r });
 
-const VM = "227ea2aa-d229-41cb-8830-8f4f35379c5a";
 const KEY_FILE = "0123456789abcdef".repeat(4);
-const vol = {
-  bucket: "cocalc-home",
-  name: "vol-1",
-  vmId: VM,
-  keyFile: null,
-};
-const instance = `${VM}:g3`;
-const start = cloudVolumePushStarted({
-  id: vol.name,
-  push_started_at: new Date(),
-  restored_instance: instance,
-});
 
-/** the decision that a volume's repository is to be created */
-function initOf(id: string): CloudVolumeInit {
-  const start = decideCloudVolumeStart(
-    {
-      id,
-      state: "new",
-      head_generation: null,
-      head_snapshot: null,
-      key_file: null,
-      push_started_at: null,
-      last_push_at: null,
-      emptied_at: null,
-    },
-    { kind: "none" },
-  );
-  if (start.kind !== "init") throw new Error("not init");
-  return start;
-}
-
-/** every command sb-cloud runs with on a VM */
-function allCommands(keyFile: string | null): string[] {
-  const v = { ...vol, keyFile, role: "home" as const };
-  return [
-    sbCloudCommand({ op: "init", init: initOf(vol.name), ...v }),
-    ...(["pull", "status", "head"] as const).map((op) =>
-      sbCloudCommand({ op, ...v }),
-    ),
-    sbCloudPushCommand({ ...v, instance, start }),
-  ];
-}
-
-describe("sb-cloud commands on a VM", () => {
-  it("pass secrets only as files, keep state off /home, and never force anything", () => {
-    for (const cmd of allCommands(null)) {
-      expect(cmd).toContain("SBCLOUD_CREDS=/dev/shm/sb-cloud/home/creds");
-      expect(cmd).toContain(
-        "SBCLOUD_PASSWORD_FILE=/dev/shm/sb-cloud/home/password",
-      );
-      expect(cmd).toContain("SBCLOUD_NO_KEY_CACHE=1");
-      // sb-cloud's state: the same for every command, never inside /home
-      const homes = [...cmd.matchAll(/(?:^| )HOME=(\S+)/g)].map((m) => m[1]);
-      expect(homes).toEqual(["/var/lib/sb-cloud/home"]);
-      expect(`${homes[0]}/`.startsWith(`${CLOUD_HOME_FOLDER}/`)).toBe(false);
-      expect(cmd).not.toContain("--force");
-      expect(cmd).not.toContain("--delete-gone");
-      expect(cmd).not.toMatch(/sb-cloud sync/);
-    }
-  });
-
-  it("makes every push refuse an empty folder and skipped files", () => {
-    expect(
-      sbCloudPushCommand({ role: "home", instance, ...vol, start }),
-    ).toMatch(
-      / push --json --progress --fail-on-empty --fail-on-skip '\/home\/user'$/,
-    );
-  });
-
-  it("records the VM's id as the writer, never the provider hostname", () => {
-    for (const cmd of allCommands(null)) {
-      expect(cmd).toContain(`SBCLOUD_HOST=vm-${VM} `);
-    }
-    expect(() =>
-      sbCloudCommand({ op: "pull", role: "home", ...vol, vmId: "a/b" }),
-    ).toThrow("invalid VM id");
-  });
-
-  it("create a repository only as decided for this very volume", () => {
-    const init = (init: CloudVolumeInit) => () =>
-      sbCloudCommand({ op: "init", init, role: "home", ...vol });
-    expect(init(initOf(vol.name))()).toMatch(/ init --json$/);
-    for (const other of [
-      initOf("vol-2"),
-      // not from decideCloudVolumeStart
-      { kind: "init" as const, volume_id: vol.name },
-      { ...initOf(vol.name) },
-      undefined as any,
-    ]) {
-      expect(init(other)).toThrow("was not decided");
-    }
-  });
-
-  it("push only what was recorded as started, for this volume and server", () => {
-    const push = (s: typeof start) => () =>
-      sbCloudPushCommand({ ...vol, role: "home", instance, start: s });
-    expect(push(start)()).toContain(" push --json ");
-    const row = {
-      id: vol.name,
-      push_started_at: new Date(),
-      restored_instance: instance,
-    };
-    for (const other of [
-      cloudVolumePushStarted({ ...row, id: "vol-2" }),
-      cloudVolumePushStarted({ ...row, restored_instance: `${VM}:g2` }),
-      // not from the record
-      { volume_id: vol.name, instance },
-      { ...start },
-      undefined as any,
-    ]) {
-      expect(push(other)).toThrow("no push was recorded as started");
-    }
-    for (const missing of [
-      { ...row, push_started_at: null },
-      { ...row, restored_instance: null },
-    ]) {
-      expect(() => cloudVolumePushStarted(missing)).toThrow("no push");
-    }
-  });
-
-  it("name the key file to open with on every run, once it is known", () => {
-    for (const cmd of allCommands(KEY_FILE)) {
-      expect(cmd).toContain(` SBCLOUD_KEY_FILE=${KEY_FILE} `);
-    }
-    for (const cmd of allCommands(null)) {
-      expect(cmd).not.toContain("SBCLOUD_KEY_FILE");
-    }
-    // only a hint: a malformed one is left out, since sb-cloud would refuse
-    // to run at all (and it is never put into a shell command)
-    for (const bad of ["", "abc", KEY_FILE.toUpperCase(), `${KEY_FILE};x`]) {
-      expect(sbCloudKeyFileEnv(bad)).toEqual({});
-    }
-  });
-
-  it("restores into the very folder that is pushed later, never renaming it", () => {
-    const pull = sbCloudCommand({ op: "pull", role: "home", ...vol });
-    expect(pull).toMatch(/ pull --json --progress --to '\/home\/user'$/);
-    expect(pull).not.toMatch(/\bmv\b/);
-    expect(sbCloudCommand({ op: "status", role: "home", ...vol })).toMatch(
-      / status --json '\/home\/user'$/,
-    );
-  });
-
-  it("refuses any role but home, and odd names", () => {
-    for (const role of ["ckpt", "base", "", "../x"] as any[]) {
-      for (const command of [
-        () =>
-          sbCloudCommand({ op: "init", init: initOf(vol.name), role, ...vol }),
-        ...(["pull", "status", "head"] as const).map(
-          (op) => () => sbCloudCommand({ op, role, ...vol }),
-        ),
-        () => sbCloudPushCommand({ role, instance, start, ...vol }),
-        () => markRestoredCommand({ role, name: vol.name, vmId: VM, instance }),
-      ]) {
-        expect(command).toThrow("unsupported cloud volume role");
-      }
-    }
-    expect(() =>
-      sbCloudCommand({
-        op: "pull",
-        role: "home",
-        ...vol,
-        name: "x; rm -rf /",
-      }),
-    ).toThrow("invalid sb-cloud volume name");
-  });
-
+describe("sb-cloud's results", () => {
   it("takes a push's new data from its summary, never the bytes it read", () => {
     const head =
       '"head":{"generation":9,"snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}';
@@ -290,6 +114,19 @@ describe("sb-cloud commands on a VM", () => {
 describe("the volume's key file", () => {
   const out = (o: object) => ({ stdout: JSON.stringify(o) });
 
+  it("is passed on only if well-formed: sb-cloud would refuse to run at all", () => {
+    expect(sbCloudKeyFileEnv(KEY_FILE)).toEqual({ SBCLOUD_KEY_FILE: KEY_FILE });
+    for (const bad of [
+      null,
+      "",
+      "abc",
+      KEY_FILE.toUpperCase(),
+      `${KEY_FILE};x`,
+    ]) {
+      expect(sbCloudKeyFileEnv(bad)).toEqual({});
+    }
+  });
+
   it("is learned from a command that opened the volume, and only a well-formed one", () => {
     expect(sbCloudKeyFile(out({ key_file: KEY_FILE }))).toBe(KEY_FILE);
     // also when the command then failed: the volume did open
@@ -330,12 +167,23 @@ describe("failures a retry must not hide", () => {
     for (const problem of ["wrong-password", "none-opens", "not-all-tried"]) {
       const json = { error: "can't open", key_problem: problem, head: null };
       // (stderr that would otherwise read as an expired credential)
-      for (const exit_code of [0, 1, 3, 5]) {
+      for (const exit_code of [0, 1]) {
         expect(run(exit_code, json, "the token expired")).toEqual({
           kind: "key-problem",
           problem,
         });
       }
+      // (these are never tried again, so nothing printed may turn them into that)
+      for (const [exit_code, kind] of [
+        [2, "bad-arguments"],
+        [3, "stale"],
+        [5, "head-problem"],
+      ] as const) {
+        const outcome = run(exit_code, json, "the token expired");
+        expect(outcome.kind).toBe(kind);
+        expect(sbCloudRetryMayHelp(outcome, 1)).toBe(false);
+      }
+      expect(run(1, { ...json, head_problem: "x" }).kind).toBe("head-problem");
       for (const exit_code of [0, 1]) {
         expect(
           parseSbCloudHead({ exit_code, stdout: JSON.stringify(json) }),
@@ -661,16 +509,23 @@ describe("confirming a restore", () => {
         stderr: "",
         ...r,
       },
-      head,
+      { volume_id: "vol-1", instance: "vm:g3", head },
     );
   const good = { head, restored: head.snapshot };
 
   it("needs the expected version, as HEAD and as what was restored", () => {
-    // (HEAD has more fields; only these two are kept)
-    expect(confirm({ ...good, head: { ...head, host: "x" } })).toEqual({
-      kind: "restored",
-      head,
+    const r = confirm({ ...good, head: { ...head, host: "x" } });
+    if (r.kind !== "restored") throw new Error(r.kind);
+    // what it confirms is kept inside, for this volume and server, and used once
+    expect(() => useSbCloudRestored({ ...r.restored })).toThrow(
+      "no restore was confirmed",
+    );
+    expect(useSbCloudRestored(r.restored)).toEqual({
+      volume_id: "vol-1",
+      instance: "vm:g3",
+      ...head,
     });
+    expect(() => useSbCloudRestored(r.restored)).toThrow("used already");
     for (const json of [
       { head },
       { restored: head.snapshot },
@@ -718,17 +573,6 @@ describe("confirming a restore", () => {
   });
 });
 
-describe("marking a restored folder", () => {
-  it("needs a server of this very VM", () => {
-    const mark = (i: string) => () =>
-      markRestoredCommand({ role: "home", name: "v", vmId: VM, instance: i });
-    expect(mark(instance)()).toContain(`'${instance}'`);
-    for (const bad of ["", VM, `${VM}:g`, `${VM}:gx`, `other:g3`]) {
-      expect(mark(bad)).toThrow("invalid cloud /home VM instance");
-    }
-  });
-});
-
 describe("the HEAD in R2 (sb-cloud status --json)", () => {
   const snapshot = "ab".repeat(32);
   it("is 'none' only when R2 says so; anything unclear is 'unknown'", () => {
@@ -750,9 +594,6 @@ describe("the HEAD in R2 (sb-cloud status --json)", () => {
     ]) {
       expect(parseSbCloudHead(r)).toEqual({ kind: "unknown" });
     }
-    expect(sbCloudCommand({ op: "head", role: "home", ...vol })).toMatch(
-      /sb-cloud status --json$/,
-    );
   });
 });
 

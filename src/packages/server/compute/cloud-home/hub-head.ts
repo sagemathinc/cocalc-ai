@@ -11,8 +11,12 @@
 // It never guesses: "none" only when sb-cloud says so. Even that doesn't mean
 // that nothing was saved: only decideCloudVolumeStart (volume-start.ts) may
 // conclude that. Everything else that isn't a HEAD is "unknown", with the reason. In
-// particular a volume with many key files can take minutes to open the first
-// time; running out of time then says nothing about the volume or its saves.
+// particular a volume with many key files takes long to open when its own isn't
+// known; running out of time then says nothing about the volume or its saves.
+//
+// Such a volume must not keep the hub from the others: a run has little time and
+// CPU time, a volume has only one run at a time, and one that used them up isn't
+// opened again for a while (longer each time).
 //
 // The credential is reused (in memory) while it has enough time left, instead
 // of one per save; it is retired (logged) when replaced.
@@ -26,6 +30,7 @@ import {
 } from "./credentials";
 import {
   HUB_RUN_KINDS,
+  hubSbCloudSandbox,
   runHubSbCloud,
   type HubSbCloudVolume,
   type spawnHubSbCloud,
@@ -36,6 +41,8 @@ import {
   parseSbCloudHead,
   RETRY_MAX_ATTEMPTS,
   sanitizeSbCloudText,
+  SB_CLOUD_EXIT,
+  sbCloudRetryMayHelp,
   type SbCloudKeyProblem,
 } from "./sb-cloud";
 import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./sb-cloud-binary";
@@ -44,8 +51,13 @@ import type { CloudVolumeRole } from "./volume-role";
 const logger = getLogger("server:compute:cloud-home:hub-head");
 
 /** Opening tries the volume's key files one by one, over a second each, when
- * its key file isn't known (or was replaced). With it, seconds. */
-const HEAD_TIMEOUT_MS = 10 * 60_000;
+ * its key file isn't known (or was replaced). With it, seconds. (A little more
+ * than the run's CPU time, so that a slow network isn't what ends it.) */
+const HEAD_TIMEOUT_MS = 3 * 60_000;
+/** A volume whose run used up its time isn't opened again before this, doubled
+ * each time. */
+const PAUSE_MS = 10 * 60_000;
+const MAX_PAUSE_MS = 6 * 60 * 60_000;
 /** what a run may need of its credential's life */
 const HEAD_CREDENTIAL_MIN_MS =
   HUB_RUN_KINDS.head.maxWaitMs + HEAD_TIMEOUT_MS + 60_000;
@@ -61,22 +73,28 @@ export type HubHead =
   | {
       kind: "unknown";
       /**
-       * - opening: it takes longer than one run may.
-       * - busy: the hub had no turn for it in time.
+       * - opening: it takes more time or CPU time than one run may (or something
+       *   else killed the run).
+       * - paused: "opening" lately, so nothing was run. Ask again after
+       *   `paused_until`.
+       * - busy: the hub had no turn for it in time, or is reading it already.
        * - key-problem: the password doesn't open the volume. Alert.
        * - head-problem: HEAD is there but broken (exit 5). Alert: only a
        *   person may repair it (sb-cloud repair-head).
-       * - no-result: the output was cut, or isn't sb-cloud's. Alert: the next
-       *   run would print the same.
+       * - no-result: the output was cut (also of a run that was then killed), or
+       *   isn't what sb-cloud prints for this, or it doesn't know our arguments
+       *   (exit 2). Alert: the next run would do the same.
        * - failed: anything else. May last, also because the password is wrong:
        *   an sb-cloud without key_problem doesn't say so.
        */
       reason: HubHeadUnknownReason;
       problem?: SbCloudKeyProblem;
+      paused_until?: Date;
     };
 
 export type HubHeadUnknownReason =
   | "opening"
+  | "paused"
   | "busy"
   | "key-problem"
   | "head-problem"
@@ -93,6 +111,7 @@ export function hubHeadRetryMayHelp(
   switch (reason) {
     case "opening":
       return attempts < NOT_ALL_TRIED_MAX_ATTEMPTS;
+    case "paused":
     case "busy":
     case "failed":
       return attempts < RETRY_MAX_ATTEMPTS;
@@ -121,6 +140,8 @@ export interface HubHeadDeps {
 const defaultDeps: HubHeadDeps = {
   config: getCloudHomeConfig,
   binary: async () => {
+    // (before a credential is made)
+    hubSbCloudSandbox();
     await pinnedSbCloudBinary();
     return sbCloudBinaryPath();
   },
@@ -128,61 +149,112 @@ const defaultDeps: HubHeadDeps = {
   retire: retireCloudVolumeCredentials,
 };
 
+/** volumes being read now */
+const reading = new Set<string>();
+/** Volumes that used up a run lately. In this process only: a restart of the hub
+ * forgets them. */
+const paused = new Map<string, { runs: number; until: number }>();
+
+function pause(volume_id: string) {
+  const runs = (paused.get(volume_id)?.runs ?? 0) + 1;
+  const ms = Math.min(PAUSE_MS * 2 ** (runs - 1), MAX_PAUSE_MS);
+  paused.set(volume_id, { runs, until: Date.now() + ms });
+}
+
 /** The volume's HEAD in R2, as the hub reads it. Never throws. */
 export async function readCloudVolumeHeadOnHub(
   volume: HubHeadVolume,
   overrides: Partial<HubHeadDeps> = {},
 ): Promise<HubHead> {
-  const deps = { ...defaultDeps, ...overrides };
+  const { id } = volume;
+  const until = paused.get(id)?.until ?? 0;
+  if (until > Date.now()) {
+    return {
+      kind: "unknown",
+      reason: "paused",
+      paused_until: new Date(until),
+    };
+  }
+  if (reading.has(id)) return { kind: "unknown", reason: "busy" };
+  reading.add(id);
   try {
-    const config = await deps.config();
-    if (!config) throw new Error("cloud /home isn't configured on this site");
-    const binary = await deps.binary();
-    const result = await runHubSbCloud({
-      kind: "head",
-      volume,
-      args: ["status", "--json"],
-      binary,
-      account_id: config.r2.account_id,
-      credentials: await headCredential(volume, config, deps),
-      timeoutMs: HEAD_TIMEOUT_MS,
-      spawnRun: deps.spawnRun,
-    });
-    if (result.kind === "timeout") {
-      return { kind: "unknown", reason: "opening" };
-    }
-    if (result.kind === "busy") return { kind: "unknown", reason: "busy" };
-    if (result.kind === "aborted") return { kind: "unknown", reason: "failed" };
-    const head = parseSbCloudHead(result);
-    if (head.kind !== "unknown") return head;
-    const outcome = classifySbCloudResult({ ...result, stderr: "" });
-    if (outcome.kind === "key-problem") {
-      const { problem } = outcome;
-      return problem === "not-all-tried"
-        ? { kind: "unknown", reason: "opening", problem }
-        : { kind: "unknown", reason: "key-problem", problem };
-    }
-    if (outcome.kind === "head-problem") {
-      logger.error("cloud /home: a volume's HEAD in R2 is broken", {
-        volume_id: volume.id,
-      });
-      return { kind: "unknown", reason: "head-problem" };
-    }
-    if (outcome.kind === "no-result") {
-      return { kind: "unknown", reason: "no-result" };
-    }
-    // it may be the credential's fault: the next read mints a new one
-    await retireHeadCredential(volume, deps);
-    return { kind: "unknown", reason: "failed" };
+    return await readHead(volume, { ...defaultDeps, ...overrides });
   } catch (err) {
     logger.warn("cloud /home: the hub could not read a volume's HEAD", {
-      volume_id: volume.id,
+      volume_id: id,
       err: sanitizeSbCloudText(`${(err as Error)?.message ?? err}`).slice(
         0,
         300,
       ),
     });
     return { kind: "unknown", reason: "failed" };
+  } finally {
+    reading.delete(id);
+  }
+}
+
+async function readHead(
+  volume: HubHeadVolume,
+  deps: HubHeadDeps,
+): Promise<HubHead> {
+  const unknown = (
+    reason: HubHeadUnknownReason,
+    problem?: SbCloudKeyProblem,
+  ): HubHead => ({ kind: "unknown", reason, ...(problem && { problem }) });
+  const config = await deps.config();
+  if (!config) throw new Error("cloud /home isn't configured on this site");
+  const binary = await deps.binary();
+  const result = await runHubSbCloud({
+    kind: "head",
+    volume,
+    args: ["status", "--json"],
+    binary,
+    account_id: config.r2.account_id,
+    credentials: await headCredential(volume, config, deps),
+    timeoutMs: HEAD_TIMEOUT_MS,
+    spawnRun: deps.spawnRun,
+  });
+  if (result.kind === "busy") return unknown("busy");
+  const usedUp =
+    result.kind === "timeout" ||
+    (result.kind === "exited" &&
+      (result.exit_code < 0 || result.exit_code > 128));
+  if (usedUp) pause(volume.id);
+  // What a person must look at comes first, so that nothing else makes it look
+  // like something that may pass: a broken HEAD, whatever was printed; then output
+  // that was cut, however the run ended.
+  if (
+    result.kind === "exited" &&
+    result.exit_code === SB_CLOUD_EXIT.headProblem
+  ) {
+    return headProblem();
+  }
+  if (result.stdout_cut) return unknown("no-result");
+  if (usedUp) return unknown("opening");
+  if (result.kind !== "exited") return unknown("failed"); // (aborted)
+  const head = parseSbCloudHead(result);
+  if (head.kind !== "unknown") {
+    paused.delete(volume.id);
+    return head;
+  }
+  const outcome = classifySbCloudResult({ ...result, stderr: "" });
+  if (outcome.kind === "head-problem") return headProblem();
+  if (outcome.kind === "key-problem") {
+    const { problem } = outcome;
+    if (problem !== "not-all-tried") return unknown("key-problem", problem);
+    pause(volume.id);
+    return unknown("opening", problem);
+  }
+  if (!sbCloudRetryMayHelp(outcome, 0)) return unknown("no-result");
+  // it may be the credential's fault: the next read mints a new one
+  await retireHeadCredential(volume, deps);
+  return unknown("failed");
+
+  function headProblem(): HubHead {
+    logger.error("cloud /home: a volume's HEAD in R2 is broken", {
+      volume_id: volume.id,
+    });
+    return unknown("head-problem");
   }
 }
 
@@ -193,8 +265,9 @@ const headCredentials = new Map<
 >();
 
 /** Tests only. */
-export function resetHubHeadCredentials(): void {
+export function resetHubHeads(): void {
   headCredentials.clear();
+  paused.clear();
 }
 
 async function headCredential(

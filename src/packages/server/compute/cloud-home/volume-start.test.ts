@@ -3,11 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import {
-  decideCloudVolumeStart,
-  requireCloudVolumeInit,
-  type CloudVolumeRecord,
-} from "./volume-start";
+import { decideCloudVolumeStart, type CloudVolumeRecord } from "./volume-start";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);
@@ -40,15 +36,23 @@ function decide(...args: Parameters<typeof decideCloudVolumeStart>) {
   return start.kind === "restore" ? start.head : start.kind;
 }
 
-test("record says new, no HEAD in R2: create the repository, for this volume only", () => {
-  const start = decideCloudVolumeStart(created, none);
-  expect(start).toEqual({ kind: "init", volume_id: "vol-1" });
-  if (start.kind !== "init") throw new Error();
-  expect(() => requireCloudVolumeInit(start, "vol-1")).not.toThrow();
-  expect(() => requireCloudVolumeInit(start, "vol-2")).toThrow("not decided");
-  expect(() => requireCloudVolumeInit({ ...start }, "vol-1")).toThrow(
-    "not decided",
-  );
+test("record says new, no HEAD in R2: create the repository", () => {
+  expect(decide(created, none)).toBe("init");
+});
+
+test("a field that is missing isn't taken for 'nothing there'", () => {
+  for (const volume of [created, initialized, saved]) {
+    for (const field of Object.keys(volume)) {
+      for (const r2 of [none, head(4, A)]) {
+        const { [field]: _, ...rest } = volume as any;
+        for (const partial of [rest, { ...rest, [field]: undefined }]) {
+          expect(() => decide(partial, r2)).toThrow(
+            `its record lacks ${field}`,
+          );
+        }
+      }
+    }
+  }
 });
 
 test("record says saved, no HEAD in R2: never a new repository, never an empty folder", () => {
@@ -95,6 +99,7 @@ test("a saved volume restores its last save or a newer one, never less", () => {
 test("an unread HEAD decides nothing; a volume being deleted isn't used", () => {
   for (const reason of [
     "opening",
+    "paused",
     "busy",
     "key-problem",
     "head-problem",
