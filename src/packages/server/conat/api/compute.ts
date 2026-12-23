@@ -43,6 +43,7 @@ import {
 } from "@cocalc/server/compute/funding/vm-funding";
 import {
   createStopSchedule,
+  extendScheduledVmStop,
   requestScheduledVmState,
   startStopSchedule,
 } from "@cocalc/server/compute/scheduled-stop";
@@ -2845,6 +2846,43 @@ async function stopVmLocal(opts: {
   return await requestState({ ...opts, desired_state: "stopped" });
 }
 
+async function extendVmAutoStopLocal(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  id_or_name: string;
+  extend_minutes: number;
+  stop_generation: number;
+  idempotency_key: string;
+}) {
+  const accountId = requireAccount(opts.account_id);
+  requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
+  const vm = await resolveOwned(accountId, opts.id_or_name);
+  // the checks of a start (it costs as much), before the lock re-reads the VM
+  if (hasCourseVmFunding(vm)) await requireCourseVmService(vm);
+  else
+    await requireComputeFunding({
+      account_id: accountId,
+      action: "start",
+      funding_mode: vm.funding_mode,
+      provider: vm.provider,
+    });
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  return await publicVm(
+    await extendScheduledVmStop({
+      vm_id: vm.id,
+      owner_account_id: accountId,
+      extend_minutes: opts.extend_minutes,
+      stop_generation: opts.stop_generation,
+      idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+    }),
+  );
+}
+
 async function setVmTtlLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3539,6 +3577,14 @@ export async function startVm(opts: Parameters<typeof startVmLocal>[0]) {
 }
 export async function stopVm(opts: Parameters<typeof stopVmLocal>[0]) {
   return (await routeComputeOwnerMutation("stopVm", opts)) ?? stopVmLocal(opts);
+}
+export async function extendVmAutoStop(
+  opts: Parameters<typeof extendVmAutoStopLocal>[0],
+) {
+  return (
+    (await routeComputeOwnerMutation("extendVmAutoStop", opts)) ??
+    extendVmAutoStopLocal(opts)
+  );
 }
 export async function deleteVm(opts: Parameters<typeof deleteVmLocal>[0]) {
   return (
