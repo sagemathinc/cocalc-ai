@@ -1307,6 +1307,43 @@ it("renews a personal VM for a day without its hold drifting to the cap", async 
   expect(returned.remaining).toBeGreaterThanOrEqual(returned.protected);
   expect(returned.committed).toBeCloseTo(returned.remaining, 9);
 
+  // The rollout no longer admits service: no extension, though this renewal
+  // would hold less, and no money moves. (What is authorized still runs.)
+  await inflate("0.05");
+  await elapse([f.payer, f.student], 10.5);
+  hours += 10.5 / 60;
+  await observeRunning(f.vmId);
+  const state = async () =>
+    (
+      await getPool().query(
+        `SELECT to_jsonb(r) AS r,to_jsonb(h) AS h,to_jsonb(c) AS c
+          FROM compute_funding_reservations r JOIN account_funding_holds h ON h.id=r.personal_hold_id
+          JOIN compute_vm_personal_consents c ON c.id=$2 WHERE r.id=$1`,
+        [id, f.consentId],
+      )
+    ).rows[0];
+  const unchanged = await state();
+  for (const budget of [
+    { limit_usd: "100", expires_at: Date.now() - 1 },
+    { limit_usd: "0" },
+  ]) {
+    const load = jest
+      .spyOn(exposure, "loadFundingExposureBudget")
+      .mockResolvedValue(budget);
+    try {
+      vm = (await getComputeVmById(f.vmId))!;
+      await requireCourseVmService(vm, false, true);
+      expect(load).toHaveBeenCalledTimes(1);
+    } finally {
+      load.mockRestore();
+    }
+    expect(await state()).toEqual(unchanged);
+  }
+  // admitted again: extended, and the excess returned
+  await requireCourseVmService((await getComputeVmById(f.vmId))!, false, true);
+  await meterCourseVm((await getComputeVmById(f.vmId))!);
+  expect((await read()).authorized).toBeLessThan(0.05 * (hours + 0.34) + 0.75);
+
   // held by the reservation, but not by the account's hold: kept, and the
   // renewal goes on
   await inflate("0");

@@ -653,6 +653,61 @@ describe("what is charged doesn't depend on how much is held", () => {
   }, 180_000);
 });
 
+describe("an egress allowance with a fraction of a cent", () => {
+  const allowance = process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD;
+  beforeAll(() => {
+    process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD = "1.009";
+  });
+  afterAll(() => {
+    if (allowance == null)
+      delete process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD;
+    else process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD = allowance;
+  });
+
+  // `exact`: as held before allowances were held in whole cents
+  it.each([
+    ["from the start", false],
+    ["of a reservation that held it exactly", true],
+  ])(
+    "is held in whole cents %s: nearly all of it can be charged after a renewal",
+    async (_name, exact) => {
+      const f = await vmFixture(0.033, 0.01, "10", "gcp");
+      const first = await reservation(f);
+      // 25 minutes at 0.033/h, 72.5 h at 0.01/h, and the allowance
+      expect(Number(first.authorized_usd)).toBeCloseTo(0.02 + 0.73 + 1.01, 9);
+      expect(Number(first.pricing_snapshot.binding.egress_usd)).toBe(1.009);
+      if (exact) await inflate(f, -0.001, 0);
+      const meter = async (bytes: number) => {
+        await observeRunning(f.id);
+        await meterCourseVm(await f.read(), false, {
+          bytes,
+          complete_through: new Date().toISOString(),
+          finalized: false,
+        });
+      };
+      await elapse([f.payer, f.student], 15.5);
+      await meter(1000);
+      expect(await enforceCourseVmFunding(await f.read())).toBeUndefined();
+      const renewed = await reservation(f);
+      expect(+renewed.authorized_until).toBeGreaterThan(
+        +first.authorized_until - 15.5 * 60_000,
+      );
+      expect(Number(renewed.authorized_usd)).toBeCloseTo(0.02 + 0.73 + 1.01, 9);
+      // the limit on egress itself is unchanged
+      expect(Number(renewed.pricing_snapshot.binding.egress_usd)).toBe(1.009);
+
+      // 1.0089 of egress and 0.0165 of run, before the next renewal
+      await elapse([f.payer, f.student], 14.5);
+      await meter(10_089_000_000);
+      const h = await held(f);
+      expect(h.spent).toBeCloseTo(1.03, 9);
+      const row = await budgets(f);
+      expect(row.left).toBeCloseTo(0.73, 9);
+      expect(row.left).toBeGreaterThanOrEqual(row.protected);
+    },
+  );
+});
+
 describe("the hold of a renewed reservation", () => {
   const at = (hours: number) =>
     new Date(Date.UTC(2026, 0, 1) + hours * 3600_000);

@@ -36,6 +36,9 @@ import {
   assertComputeFundingServicePolicy,
   getComputeFundingPolicyInTransaction,
 } from "./policy";
+import { getLogger } from "@cocalc/backend/logger";
+
+const logger = getLogger("compute:funding:vm-reservations");
 
 export const VM_FUNDING_RUN_MS = 15 * 60_000;
 export const VM_FUNDING_MARGIN_MS = 5 * 60_000;
@@ -119,6 +122,13 @@ export function quoteVmFunding(opts: {
   };
 }
 
+/** What to hold for an egress allowance: whole cents, as a charge is the run,
+ * storage and egress rounded together to a cent. (The allowance itself, which
+ * limits what egress may cost, is not rounded.) */
+export function heldForEgress(egress_usd = "0"): string {
+  return moneyToDbString(moneyRound2Up(egress_usd));
+}
+
 /** What a reservation renewed to `until` has to hold, from its start: not a
  * slice added to what it holds, whose rounding up to a cent would add up over
  * the renewals.
@@ -127,7 +137,7 @@ export function quoteVmFunding(opts: {
  * - The protected storage, from the end of the run to 72 hours after `until`,
  *   at the stopped rate. The run can't end before the last metered time
  *   (settlement ignores an older one), so storage before it isn't held again.
- * - The egress allowance, unchanged.
+ * - The egress allowance, in whole cents.
  * Settlement limits the run to authorized - protected - egress and storage to
  * protected; each part covers its own. `change_usd` is the change of the
  * authorized amount: negative when more is held than this needs, as after
@@ -137,12 +147,13 @@ export function quoteVmFunding(opts: {
  * `backing`: what the rows this reservation draws on (pool and grant, or hold
  * and consent) still set aside. The excess is given back only if each covers
  * all this reservation has left; then each still covers it afterwards. If one
- * doesn't, their accounting differs (the reconciliation audit reports it): the
- * excess stays held, and the renewal goes on.
+ * doesn't, their accounting differs (logged, and the reconciliation audit
+ * reports it): the excess stays held, and the renewal goes on.
  */
 export function renewedVmFundingHold(
   reservation: Pick<
     VmFundingReservation,
+    | "id"
     | "authorized_usd"
     | "spent_usd"
     | "released_usd"
@@ -172,7 +183,7 @@ export function renewedVmFundingHold(
     request.storage_hourly_cost_usd,
     until.valueOf() - ranUntil + VM_FUNDING_STORAGE_MS + VM_FUNDING_MARGIN_MS,
   );
-  const need = run.plus(storage).plus(binding.egress_usd ?? 0);
+  const need = run.plus(storage).plus(heldForEgress(binding.egress_usd));
   const owed = storage
     .plus(reservation.spent_usd)
     .plus(reservation.released_usd);
@@ -183,8 +194,14 @@ export function renewedVmFundingHold(
   if (
     authorized.lt(reservation.authorized_usd) &&
     backing.some((usd) => left.gt(usd))
-  )
+  ) {
+    logger.warn("a funding reservation has more left than its budgets hold", {
+      reservation: reservation.id,
+      left: left.toString(),
+      backing,
+    });
     authorized = toDecimal(reservation.authorized_usd);
+  }
   return {
     authorized_usd: moneyToDbString(authorized),
     protected_usd: moneyToDbString(storage),
@@ -439,7 +456,7 @@ export async function reserveComputeVmFundingLocal(
       ...baseQuote,
       egress_usd: egressUsd,
       authorized_usd: moneyToDbString(
-        toDecimal(baseQuote.authorized_usd).plus(egressUsd),
+        toDecimal(baseQuote.authorized_usd).plus(heldForEgress(egressUsd)),
       ),
     };
     await assertFundingExposureAvailable(

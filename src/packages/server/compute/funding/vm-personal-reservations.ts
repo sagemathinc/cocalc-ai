@@ -26,6 +26,7 @@ import {
 import {
   fundingConflict,
   fundingEvent,
+  heldForEgress,
   quoteVmFundingAdmission,
   renewedVmFundingHold,
   VM_FUNDING_MARGIN_MS,
@@ -216,7 +217,9 @@ async function reservePersonalResourceInTransaction(
           positive: true,
         })
       : "0";
-  const amount = moneyToDbString(toDecimal(quote.authorized_usd).plus(egress));
+  const amount = moneyToDbString(
+    toDecimal(quote.authorized_usd).plus(heldForEgress(egress)),
+  );
   if (
     toDecimal(amount)
       .plus(consent.spent_usd)
@@ -468,8 +471,13 @@ export async function checkPersonalVmFunding(
           authorized_until: until.toISOString(),
           already_reserved: !grows,
         });
-        if (grows)
-          await assertFundingExposureAvailable(client, exposureBudget!, change);
+        // (also with nothing more to hold: it checks, under its lock, that the
+        // rollout still admits service)
+        await assertFundingExposureAvailable(
+          client,
+          exposureBudget!,
+          grows ? change : "0",
+        );
         await client.query(
           "UPDATE account_funding_holds SET authorized_usd=authorized_usd+$2,remaining_usd=remaining_usd+$2,updated_at=clock_timestamp() WHERE id=$1",
           [hold_id, change],
