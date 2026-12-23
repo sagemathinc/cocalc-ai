@@ -11,8 +11,13 @@
 // - one volume per VM, of its whole /home;
 // - what a server starts from is decided in one place (volume-start.ts), and
 //   again on the locked row before it is recorded;
+// - creating a repository is permitted only on the locked row of a volume that was
+//   never saved, after the hub itself read in R2 that there is no HEAD
+//   (startCloudVolumeInit);
 // - that a push starts is recorded before it runs (startCloudVolumeSave), so a
-//   first save whose end the hub never learned isn't taken for none;
+//   first save whose end the hub never learned isn't taken for none. Only the
+//   latest push that started, on the server it started on, can be confirmed;
+// - the permits for these commands are issued here alone (volume-permits.ts);
 // - a save counts only once the hub itself has read its HEAD back from R2;
 //   what the VM reports is never enough. confirmCloudVolumeSave is the only
 //   way to record one;
@@ -38,13 +43,17 @@ import {
   type HubHeadUnknownReason,
   type HubHeadVolume,
 } from "./hub-head";
-import { sanitizeSbCloudText } from "./sb-cloud";
-import { newCloudVolumePassword } from "./volume-keys";
-import { requireCloudVolumeRole } from "./volume-role";
 import {
-  cloudVolumePushStarted,
+  sanitizeSbCloudText,
+  useSbCloudRestored,
+  type SbCloudRestored,
+} from "./sb-cloud";
+import { newCloudVolumePassword } from "./volume-keys";
+import { Permits, type Permit } from "./volume-permits";
+import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
+import {
   decideCloudVolumeStart,
-  type CloudVolumePushStart,
+  type CloudVolumeStart,
   type CloudVolumeStartProblem,
 } from "./volume-start";
 
@@ -66,6 +75,10 @@ export interface CloudVolume extends HubHeadVolume {
   released_instance: string | null;
   last_restore_at: Date | null;
   push_started_at: Date | null;
+  /** pushes started so far: the number of the latest */
+  push_attempt: number;
+  /** the server it started on */
+  push_instance: string | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
   restore_failures: number;
@@ -81,7 +94,7 @@ export interface CloudVolume extends HubHeadVolume {
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   region, key_file, state, head_snapshot, head_generation, restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
-  restore_failed_instance, restore_failed_at, restore_failures, last_push_at,
+  push_attempt, push_instance, restore_failed_instance, restore_failed_at, restore_failures, last_push_at,
   last_push_bytes, last_push_ms, last_push_error_at, emptied_at,
   pushed_bytes_since_measured, error`;
 
@@ -95,6 +108,7 @@ function fromRow(row: any): CloudVolume {
     last_push_bytes: int(row.last_push_bytes),
     last_push_ms: int(row.last_push_ms),
     pushed_bytes_since_measured: int(row.pushed_bytes_since_measured),
+    push_attempt: Number(row.push_attempt ?? 0),
     restore_failures: Number(row.restore_failures ?? 0),
   };
 }
@@ -124,6 +138,54 @@ export function parseCloudHomeInstance(instance: string): {
   const m = /^([0-9a-f-]{36}):g(\d{1,15})$/.exec(instance);
   if (!m) throw new Error("invalid cloud /home VM instance");
   return { vm_id: m[1], generation: Number(m[2]) };
+}
+
+// ---- permits
+
+/** What a command for a volume needs to know, for one server. */
+export interface PermittedVolume {
+  /** the volume's */
+  id: string;
+  vm_id: string;
+  role: CloudVolumeRole;
+  bucket: string;
+  key_file: string | null;
+  instance: string;
+}
+
+interface PushStart extends PermittedVolume {
+  /** the volume's push_attempt */
+  attempt: number;
+  /** the last save the hub had confirmed when it started */
+  head_generation: number | null;
+  head_snapshot: string | null;
+}
+
+export type CloudVolumeInit = Permit<"init">;
+export type CloudVolumePushStart = Permit<"push">;
+
+const inits = new Permits<"init", PermittedVolume>(
+  "init",
+  "creating a repository wasn't permitted",
+);
+const pushStarts = new Permits<"push", PushStart>(
+  "push",
+  "no push was recorded as started",
+);
+
+/** For the commands alone (vm-commands.ts): each builds one command, then the
+ * permit is used up. */
+export const useCloudVolumeInit = (
+  init: CloudVolumeInit,
+): Readonly<PermittedVolume> => inits.use(init);
+export const useCloudVolumePushStart = (
+  start: CloudVolumePushStart,
+): Readonly<PermittedVolume> => pushStarts.use(start);
+
+function permitted(volume: CloudVolume, instance: string): PermittedVolume {
+  const { id, role, bucket, key_file } = volume;
+  const { vm_id } = parseCloudHomeInstance(instance);
+  return { id, vm_id, role, bucket, key_file, instance };
 }
 
 // ---- writes
@@ -266,18 +328,26 @@ export async function ensureCloudVolume({
     ]);
     const { rows: vms } = await client.query(
       `SELECT vm.owner_account_id, vm.owning_bay_id, vm.desired_state,
-              vm.deleted_at, vm.instance_generation,
-              EXISTS (SELECT 1 FROM accounts a
-                       WHERE a.account_id=vm.owner_account_id
-                         AND a.deleted IS TRUE) AS account_deleted
-         FROM compute_vms vm WHERE vm.id=$1 FOR UPDATE OF vm`,
+              vm.deleted_at, vm.instance_generation
+         FROM compute_vms vm WHERE vm.id=$1 FOR UPDATE`,
       [vm_id],
     );
     const vm = vms[0];
     if (!vm || vm.deleted_at || vm.desired_state === "deleted") {
       throw new CloudVolumeRefusedError("the VM is deleted");
     }
-    if (vm.account_deleted) {
+    // Only now, in a statement of its own: the one above would show the account
+    // as it was before it waited for the VM's row, which an account's deletion
+    // must hold when it deletes the account's volumes. Without a lock on the
+    // account, so that no worker waits for one while it holds a VM's row.
+    const { rows: accounts } = await client.query(
+      "SELECT deleted FROM accounts WHERE account_id=$1",
+      [vm.owner_account_id],
+    );
+    if (!accounts[0]) {
+      throw new CloudVolumeRefusedError("the VM's account isn't known here");
+    }
+    if (accounts[0].deleted) {
       throw new CloudVolumeRefusedError("the VM's account is deleted");
     }
     if (
@@ -332,18 +402,55 @@ export async function ensureCloudVolume({
   }
 }
 
-/** The volume's repository was created (`sb-cloud init` succeeded). `r2` is
- * the HEAD the hub read before. False if creating it is no longer right for
- * the volume as it is now, or the VM has moved on. */
-export async function recordCloudVolumeInitialized(
+/** Reads a volume's HEAD in R2 on the hub itself. Another one only in tests. */
+type ReadHead = (volume: HubHeadVolume) => Promise<HubHead>;
+
+async function volumeOfServer(
   id: string,
   instance: string,
-  r2: HubHead,
-): Promise<boolean> {
-  const { applied } = await updateCloudVolumeIf(
+): Promise<CloudVolume | undefined> {
+  const volume = await getVmCloudVolume(parseCloudHomeInstance(instance).vm_id);
+  return volume?.id === id ? volume : undefined;
+}
+
+/** Permits this server to create the volume's repository, once: the hub reads in
+ * R2 that there is no HEAD, and then the locked row must still say that the volume
+ * is new and was never saved. Undefined if not: decide again what the server
+ * starts from (decideCloudVolumeStart).
+ * If the hub dies before recordCloudVolumeInitialized, or `sb-cloud init` fails,
+ * this may simply be called again: init leaves an existing repository alone. */
+export async function startCloudVolumeInit(
+  id: string,
+  instance: string,
+  readHead: ReadHead = readCloudVolumeHeadOnHub,
+): Promise<CloudVolumeInit | undefined> {
+  const found = await volumeOfServer(id, instance);
+  // (not worth asking R2)
+  if (found?.state !== "new") return undefined;
+  const r2 = await readHead(found);
+  const { volume, applied } = await updateCloudVolumeIf(
     { id, instance },
+    (v, vm) => vm.wanted && decideCloudVolumeStart(v, r2).kind === "init",
+    () => ({}),
+  );
+  return applied && volume
+    ? inits.issue(permitted(volume, instance))
+    : undefined;
+}
+
+/** `sb-cloud init` succeeded, with the command built from `init`. False if it
+ * wasn't, or if creating it is no longer right for the volume as it is now, or the
+ * VM has moved on. */
+export async function recordCloudVolumeInitialized(
+  init: CloudVolumeInit,
+): Promise<boolean> {
+  const created = inits.afterUse(init);
+  if (!created) return false;
+  const { applied } = await updateCloudVolumeIf(
+    created,
     (volume, vm) =>
-      vm.wanted && decideCloudVolumeStart(volume, r2).kind === "init",
+      vm.wanted &&
+      decideCloudVolumeStart(volume, { kind: "none" }).kind === "init",
     () => ({ state: "ready", error: null }),
   );
   return applied;
@@ -370,14 +477,14 @@ export type RestoreResult =
   | "superseded"
   /** the hub couldn't read HEAD in R2: nothing is known yet */
   | "unconfirmed"
-  /** the VM didn't restore what R2 has */
+  /** what R2 has isn't what the VM restored, or started without */
   | "head-mismatch"
   | CloudVolumeStartProblem;
 
 /** The restore of the volume on this server is complete: it may save from now
- * on. `r2` is the HEAD the hub read in R2 before the restore; `restored` what
- * the VM restored, as confirmSbCloudRestore says (null: nothing, for a volume
- * never saved). */
+ * on. `r2` is the HEAD the hub read in R2 before the restore; `restored` is from
+ * confirmSbCloudRestore, for this volume and server, and used up here (to record
+ * it again, confirm the same result again). */
 export async function recordCloudVolumeRestore({
   id,
   instance,
@@ -387,8 +494,42 @@ export async function recordCloudVolumeRestore({
   id: string;
   instance: string;
   r2: HubHead;
-  restored: ReportedHead | null;
+  restored: SbCloudRestored;
 }): Promise<RestoreResult> {
+  const what = useSbCloudRestored(restored);
+  if (what.volume_id !== id || what.instance !== instance) {
+    throw new Error("cloud volume: a restore of another volume or server");
+  }
+  return await recordServerStart(
+    { id, instance },
+    r2,
+    (start) => start.kind === "restore" && sameHead(what, start.head),
+  );
+}
+
+/** This server started with an empty /home, because nothing was ever saved: it may
+ * save from now on. The hub reads in R2 once more that there is no HEAD, and the
+ * locked row must say that the volume was never saved. */
+export async function recordCloudVolumeEmptyStart(
+  id: string,
+  instance: string,
+  readHead: ReadHead = readCloudVolumeHeadOnHub,
+): Promise<RestoreResult> {
+  const found = await volumeOfServer(id, instance);
+  if (!found) return "not-ready";
+  return await recordServerStart(
+    { id, instance },
+    await readHead(found),
+    (start) => start.kind === "empty",
+  );
+}
+
+async function recordServerStart(
+  { id, instance }: { id: string; instance: string },
+  r2: HubHead,
+  /** whether the server has what it is to start from */
+  matches: (start: CloudVolumeStart) => boolean,
+): Promise<RestoreResult> {
   const check = (volume: CloudVolume, vm: VmNow): RestoreResult => {
     // (first: an old server's stale HEAD is no reason for an alert)
     if (!vm.wanted) return "superseded";
@@ -400,15 +541,8 @@ export async function recordCloudVolumeRestore({
         return start.problem;
       case "init":
         return "not-ready";
-      case "empty":
-        if (restored) return "head-mismatch";
-        break;
-      case "restore":
-        if (!restored || !sameHead(restored, start.head)) {
-          return "head-mismatch";
-        }
     }
-    return "recorded";
+    return matches(start) ? "recorded" : "head-mismatch";
   };
   const { volume, vm, applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -468,19 +602,21 @@ function mayWrite(volume: CloudVolume, vm: VmNow, instance: string): boolean {
 }
 
 export type SaveResult =
-  | { kind: "saved"; /** nothing had changed */ unchanged: boolean }
+  | { kind: "saved" }
   /** The hub couldn't read HEAD in R2 yet: neither a save nor a failed one,
-   * and nothing was recorded. If hubHeadRetryMayHelp allows it, confirm again,
-   * or push again, which finds nothing to do and reports the same HEAD. If
-   * not, alert. */
+   * and nothing was recorded. If hubHeadRetryMayHelp allows it, confirm again
+   * with the same start. If that is gone (the hub was restarted), start another
+   * push: it saves the same files again as a newer HEAD. If it doesn't, alert. */
   | { kind: "unconfirmed"; reason: HubHeadUnknownReason }
   | {
       kind: "not-saved";
       /**
-       * - not-started: startCloudVolumeSave wasn't called before it
+       * - not-started: `start` isn't from startCloudVolumeSave, no push was built
+       *   from it, or another push started since
        * - no-head: the VM reported none
        * - head-mismatch: R2 has another HEAD than the VM reported
-       * - head-moved: it isn't on top of the save the hub confirmed last
+       * - head-moved: it isn't newer than the save the hub had confirmed when the
+       *   push started, or another one was confirmed since
        */
       reason:
         | "not-restored"
@@ -490,91 +626,109 @@ export type SaveResult =
         | "head-moved";
     };
 
-/** Before every push, also the first: records that one starts. `start` is what
- * sbCloudPushCommand needs to build the push, so none can run before the record
- * is committed; confirmCloudVolumeSave needs `volume` after it. Undefined if this
- * server may not save it (now). */
+/** Before every push, also the first and a repeated one: records that one starts,
+ * from this server, and gives it a number. The result is the only thing that
+ * sbCloudPushCommand builds a push from (one), and confirmCloudVolumeSave confirms
+ * it with. Undefined if this server may not save the volume (now).
+ * It doesn't stop an earlier push that still runs: that is up to the caller. */
 export async function startCloudVolumeSave(
   id: string,
   instance: string,
-): Promise<{ volume: CloudVolume; start: CloudVolumePushStart } | undefined> {
+): Promise<CloudVolumePushStart | undefined> {
   const { volume, applied } = await updateCloudVolumeIf(
     { id, instance },
     (v, vm) => mayWrite(v, vm, instance),
-    () => ({ push_started_at: NOW }),
+    ({ push_attempt }) => ({
+      push_started_at: NOW,
+      push_attempt: push_attempt + 1,
+      push_instance: instance,
+    }),
   );
+  // (committed by now)
   return applied && volume
-    ? { volume, start: cloudVolumePushStarted(volume) }
+    ? pushStarts.issue({
+        ...permitted(volume, instance),
+        attempt: volume.push_attempt,
+        head_generation: volume.head_generation,
+        head_snapshot: volume.head_snapshot,
+      })
     : undefined;
 }
 
-/** A push from this server succeeded, as the VM reports it: record it as a
- * save, but only if the hub itself reads the same HEAD in R2. */
+/** The push built from `start` succeeded, as the VM reports it: record it as a
+ * save, but only if the hub itself reads the same HEAD in R2. May be repeated with
+ * the same `start`: it is recorded once. */
 export async function confirmCloudVolumeSave(
-  /** as startCloudVolumeSave returned it before the push */
-  volume: CloudVolume,
+  start: CloudVolumePushStart,
   {
-    instance,
     reported,
     bytes_added,
     duration_ms,
   }: {
-    instance: string;
     reported: ReportedHead | undefined;
     bytes_added: number;
     duration_ms: number;
   },
-  readHead: (
-    volume: HubHeadVolume,
-  ) => Promise<HubHead> = readCloudVolumeHeadOnHub,
+  readHead: ReadHead = readCloudVolumeHeadOnHub,
 ): Promise<SaveResult> {
-  if (!serverMaySaveCloudVolume(volume, instance)) {
-    return { kind: "not-saved", reason: "not-restored" };
+  const notSaved = (
+    reason: Extract<SaveResult, { kind: "not-saved" }>["reason"],
+  ): SaveResult => ({ kind: "not-saved", reason });
+  const push = pushStarts.afterUse(start);
+  if (!push) return notSaved("not-started");
+  const { id, instance } = push;
+  const isLatest = (v: CloudVolume) =>
+    v.push_attempt === push.attempt && v.push_instance === instance;
+  const found = await volumeOfServer(id, instance);
+  if (!found || !serverMaySaveCloudVolume(found, instance)) {
+    return notSaved("not-restored");
   }
-  if (!volume.push_started_at) {
-    return { kind: "not-saved", reason: "not-started" };
-  }
+  if (!isLatest(found)) return notSaved("not-started");
   if (reported?.generation == null || !reported.snapshot) {
-    return { kind: "not-saved", reason: "no-head" };
+    return notSaved("no-head");
   }
-  const r2 = await readHead(volume);
+  const r2 = await readHead(found);
   if (r2.kind === "unknown") return { kind: "unconfirmed", reason: r2.reason };
   if (r2.kind === "none" || !sameHead(reported, r2)) {
-    return { kind: "not-saved", reason: "head-mismatch" };
+    return notSaved("head-mismatch");
   }
-  const base = {
-    generation: volume.head_generation,
-    snapshot: volume.head_snapshot,
-  };
-  const unchanged = sameHead(r2, base);
-  const onTop = (v: CloudVolume) =>
-    // the hub's last save is still the one this push started from
-    v.head_generation === base.generation &&
-    v.head_snapshot === base.snapshot &&
-    (unchanged || base.generation == null || r2.generation > base.generation);
+  // (every push that succeeds makes a new generation, see pushConfirmed)
+  if (push.head_generation != null && r2.generation <= push.head_generation) {
+    return notSaved("head-moved");
+  }
   const written = await updateCloudVolumeIf(
-    { id: volume.id, instance },
-    (v, vm) => mayWrite(v, vm, instance) && onTop(v),
+    { id, instance },
+    (v, vm) =>
+      mayWrite(v, vm, instance) &&
+      isLatest(v) &&
+      // the hub's last save is still the one this push started from
+      v.head_generation === push.head_generation &&
+      v.head_snapshot === push.head_snapshot,
     (v) => ({
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,
-      last_push_bytes: unchanged ? 0 : bytes_added,
+      last_push_bytes: bytes_added,
       last_push_ms: Math.max(0, Math.round(duration_ms)),
       pushed_bytes_since_measured:
-        (v.pushed_bytes_since_measured ?? 0) + (unchanged ? 0 : bytes_added),
+        (v.pushed_bytes_since_measured ?? 0) + bytes_added,
       emptied_at: null,
       error: null,
     }),
   );
-  if (written.applied) return { kind: "saved", unchanged };
-  return {
-    kind: "not-saved",
-    reason:
-      written.volume && mayWrite(written.volume, written.vm, instance)
-        ? "head-moved"
-        : "not-restored",
-  };
+  const { volume, vm, applied } = written;
+  if (applied) return { kind: "saved" };
+  if (!volume || !mayWrite(volume, vm, instance)) {
+    return notSaved("not-restored");
+  }
+  if (!isLatest(volume)) return notSaved("not-started");
+  // this very push was recorded before, and the caller didn't learn it
+  return sameHead(r2, {
+    generation: volume.head_generation,
+    snapshot: volume.head_snapshot,
+  })
+    ? { kind: "saved" }
+    : notSaved("head-moved");
 }
 
 /** A push from this server failed. Not for one that is only unconfirmed. */

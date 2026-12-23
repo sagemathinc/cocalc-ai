@@ -21,11 +21,13 @@
 //   of argv put before the binary (e.g. bwrap with --die-with-parent). An
 //   environment variable, never a site setting: it is a command line the hub
 //   runs. Without one the hub refuses to run sb-cloud, except in development
-//   (COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1).
+//   (COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1, refused with NODE_ENV=production).
+//   startHubSbCloudRunner checks all this before the first run.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import {
+  access,
   lstat,
   mkdir,
   mkdtemp,
@@ -34,7 +36,7 @@ import {
   statfs,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import { sbCloudKeyFileEnv } from "./sb-cloud";
 import { sbCloudCredsFile } from "./vm-secrets";
@@ -63,8 +65,10 @@ export const HUB_RUN_KINDS = {
   head: {
     concurrent: 4,
     maxWaitMs: 5 * 60_000,
-    // trying many key files is all CPU time, possibly on several cores
-    cpuSeconds: 60 * 60,
+    // Enough for about a hundred key files, over a second each. A VM's user can
+    // add any number, and costly ones, and sb-cloud has no option to try only
+    // some. (With the volume's key file known, one.)
+    cpuSeconds: 2 * 60,
     addressSpaceBytes: 4 * 1024 ** 3,
     fileSizeBytes: 64 * 1024 ** 2,
   },
@@ -132,7 +136,7 @@ function processExists(pid: number): boolean {
 }
 
 /** Remove the run directories of hubs that are gone (a crash, or killed
- * before the cleanup). Run when the worker starts. Assumes that hubs sharing
+ * before the cleanup). Assumes that hubs sharing
  * the directory see each other's pids. Returns how many it removed. */
 export async function sweepStaleHubRunDirs(root?: string): Promise<number> {
   const dir = root ?? (await hubSecretsDir());
@@ -175,10 +179,15 @@ export function hubSbCloudSandbox(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const prefix = sandboxPrefix(env.COCALC_SB_CLOUD_SANDBOX);
-  if (
-    !prefix.length &&
-    `${env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED ?? ""}`.trim() !== "1"
-  ) {
+  const unsandboxed =
+    `${env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED ?? ""}`.trim() === "1";
+  if (unsandboxed && env.NODE_ENV === "production") {
+    // (also if there is a sandbox: whoever loses that setting later loses it)
+    throw new Error(
+      "COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1 is for development only: a hub in production doesn't run sb-cloud with it",
+    );
+  }
+  if (!prefix.length && !unsandboxed) {
     throw new Error(
       "The hub runs sb-cloud only inside a sandbox, because sb-cloud parses data a VM can write: set COCALC_SB_CLOUD_SANDBOX. For development only, COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1 runs it without one.",
     );
@@ -213,6 +222,25 @@ function wrapperTools(): { setpriv: string; prlimit: string } {
     );
   }
   return (tools = { setpriv, prlimit });
+}
+
+/** Before a hub's first run, when its worker starts: throws unless sb-cloud could
+ * run here at all, as configured (a sandbox that exists, the tools, a place for the
+ * secrets), and removes what an earlier hub left behind. */
+export async function startHubSbCloudRunner(): Promise<void> {
+  const [program] = hubSbCloudSandbox();
+  if (program != null) {
+    try {
+      if (!isAbsolute(program)) throw new Error("not an absolute path");
+      await access(program, constants.X_OK);
+    } catch (err) {
+      throw new Error(
+        `COCALC_SB_CLOUD_SANDBOX: can't run ${program}: ${(err as Error).message}`,
+      );
+    }
+  }
+  wrapperTools();
+  await sweepStaleHubRunDirs();
 }
 
 /** The argv of one run: dies with the hub, limits, sandbox, binary. */
@@ -404,7 +432,8 @@ function endTurn(kind: HubRunKind) {
 // ---- running
 
 export type HubSbCloudResult =
-  /** it ended by itself (exit_code -1: by a signal, e.g. a limit) */
+  /** it ended by itself (exit_code -1: by a signal, e.g. a limit; a sandbox may
+   * say 128 + the signal instead) */
   | {
       kind: "exited";
       exit_code: number;
@@ -412,10 +441,9 @@ export type HubSbCloudResult =
       /** longer than is kept (MAX_STDOUT): never a whole result */
       stdout_cut: boolean;
     }
-  /** killed: it took longer than its timeout */
-  | { kind: "timeout" }
-  /** killed: the caller's signal */
-  | { kind: "aborted" }
+  /** killed: it took longer than its timeout, or the caller's signal.
+   * (stdout_cut: it had printed too much already, and would again) */
+  | { kind: "timeout" | "aborted"; stdout_cut: boolean }
   /** never started: no turn in time */
   | { kind: "busy" };
 
@@ -454,7 +482,7 @@ export async function spawnHubSbCloud({
   try {
     if (signal?.aborted) {
       endTurn(kind);
-      return { kind: "aborted" };
+      return { kind: "aborted", stdout_cut: false };
     }
     // detached: a process group of its own
     child = spawn(file, args, {
@@ -527,7 +555,7 @@ export async function spawnHubSbCloud({
       endTurn(kind);
     })();
   }
-  if (typeof ended === "string") return { kind: ended };
+  if (typeof ended === "string") return { kind: ended, stdout_cut };
   return {
     kind: "exited",
     exit_code: ended,
@@ -566,6 +594,8 @@ export async function runHubSbCloud({
   signal?: AbortSignal;
   spawnRun?: typeof spawnHubSbCloud;
 }): Promise<HubSbCloudResult> {
+  // (before any secret is written)
+  hubSbCloudSandbox();
   const dir = await mkdtemp(
     join(await hubSecretsDir(), `cocalc-sb-cloud-${kind}-${process.pid}-`),
   );

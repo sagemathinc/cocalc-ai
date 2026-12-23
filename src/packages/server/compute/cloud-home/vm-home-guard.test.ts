@@ -5,9 +5,11 @@
 
 // Runs the real commands a VM gets (restore, mark, push), with the VM's paths
 // replaced by ones in a temporary directory and a fake sb-cloud that records
-// each run: a push must reach sb-cloud only from the restored folder.
+// each run: a push must reach sb-cloud only from the restored folder. (Each push
+// has its record on a real database: none can be built without.)
 
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   cpSync,
@@ -23,20 +25,26 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { after, before, getPool } from "@cocalc/server/test";
+import { classifySbCloudResult } from "./sb-cloud";
 import {
-  classifySbCloudResult,
   markRestoredCommand,
   sbCloudCommand,
   sbCloudPushCommand,
-} from "./sb-cloud";
+} from "./vm-commands";
 import { markFolderCommand } from "./vm-home-guard";
-import { cloudVolumePushStarted } from "./volume-start";
+import { startCloudVolumeSave } from "./volumes";
 
-const VM = "11111111-2222-4333-8444-555555555555";
+beforeAll(async () => {
+  await before({ noConat: true });
+}, 60_000);
+afterAll(after);
+
+const VM = randomUUID();
 const volume = {
   role: "home" as const,
   bucket: "b",
-  name: "vol-1",
+  name: randomUUID(),
   vmId: VM,
   keyFile: null,
 };
@@ -90,17 +98,29 @@ function sh(command: string) {
 const pull = () => sh(sbCloudCommand({ op: "pull", ...volume }));
 const markRestored = (instance = `${VM}:g1`) =>
   sh(markRestoredCommand({ ...volume, instance }));
-const pushCommand = (v: typeof volume & { instance: string }) =>
-  sbCloudPushCommand({
-    ...v,
-    start: cloudVolumePushStarted({
-      id: v.name,
-      push_started_at: new Date(),
-      restored_instance: v.instance,
-    }),
-  });
-const push = (v: Partial<typeof volume> = {}, instance = `${VM}:g1`) =>
-  classifySbCloudResult(sh(pushCommand({ ...volume, ...v, instance })));
+/** the VM's present server and volume, which has restored it */
+async function pushCommand(name = volume.name, generation = 1) {
+  const db = getPool();
+  await db.query("DELETE FROM compute_cloud_volumes WHERE vm_id=$1", [VM]);
+  await db.query("DELETE FROM compute_vms WHERE id=$1", [VM]);
+  await db.query(
+    `INSERT INTO compute_vms
+       (id, owner_account_id, owning_bay_id, desired_state, instance_generation)
+     VALUES ($1, $1, 'bay-0', 'running', $2)`,
+    [VM, generation],
+  );
+  const instance = `${VM}:g${generation}`;
+  await db.query(
+    `INSERT INTO compute_cloud_volumes
+       (id, vm_id, owner_account_id, owning_bay_id, role, bucket, region, state,
+        restored_instance)
+     VALUES ($1, $2, $2, 'bay-0', 'home', 'b', 'enam', 'ready', $3)`,
+    [name, VM, instance],
+  );
+  return sbCloudPushCommand((await startCloudVolumeSave(name, instance))!);
+}
+const push = async (...args: Parameters<typeof pushCommand>) =>
+  classifySbCloudResult(sh(await pushCommand(...args)));
 
 function pushes(): number {
   const runs = join(dir, "runs");
@@ -111,8 +131,8 @@ function pushes(): number {
 }
 
 /** The push is refused for this reason, without running sb-cloud. */
-function expectRefused(reason: string, outcome = push()) {
-  expect(outcome).toEqual({ kind: "folder-refused", reason });
+async function expectRefused(reason: string, outcome = push()) {
+  expect(await outcome).toEqual({ kind: "folder-refused", reason });
   expect(pushes()).toBe(0);
 }
 
@@ -125,45 +145,45 @@ function restore() {
   });
 }
 
-test("the restored folder is pushed, again and again, and nothing is added to it", () => {
+test("the restored folder is pushed, again and again, and nothing is added to it", async () => {
   restore();
-  expect(push()).toEqual({ kind: "ok", head: HEAD });
+  expect(await push()).toEqual({ kind: "ok", head: HEAD });
   // the user's own changes don't matter, deleting everything but one included
   writeFileSync(join(home, "new"), "");
   rmSync(join(home, "thesis.tex"));
-  expect(push()).toEqual({ kind: "ok", head: HEAD });
+  expect(await push()).toEqual({ kind: "ok", head: HEAD });
   expect(pushes()).toBe(2);
   expect(readdirSync(home)).toEqual(["new"]);
 });
 
-test("nothing is pushed before this server's restore is complete", () => {
-  expectRefused("not-marked");
+test("nothing is pushed before this server's restore is complete", async () => {
+  await expectRefused("not-marked");
   restore();
   // a later restore that fails halfway takes the earlier mark with it
   writeFileSync(join(dir, "fail-pull"), "");
   expect(pull().exit_code).toBe(1);
-  expectRefused("not-marked");
+  await expectRefused("not-marked");
 });
 
-test("a mark of another server or volume doesn't count", () => {
+test("a mark of another server or volume doesn't count", async () => {
   restore();
-  expectRefused("other-restore", push({}, `${VM}:g2`));
-  expectRefused("other-restore", push({ name: "vol-2" }));
+  await expectRefused("other-restore", push(volume.name, 2));
+  await expectRefused("other-restore", push(randomUUID()));
 });
 
-test("a missing folder is not pushed", () => {
+test("a missing folder is not pushed", async () => {
   restore();
   renameSync(home, join(dir, "elsewhere"));
-  expectRefused("missing");
+  await expectRefused("missing");
 });
 
-test("an emptied folder is not pushed", () => {
+test("an emptied folder is not pushed", async () => {
   restore();
   rmSync(join(home, "thesis.tex"));
-  expectRefused("empty");
+  await expectRefused("empty");
 });
 
-test("another folder at the same path is not pushed, not even with a copy of the files", () => {
+test("another folder at the same path is not pushed, not even with a copy of the files", async () => {
   restore();
   // what an unmounted /home shows: the directory below it, maybe with a
   // stray file
@@ -171,51 +191,52 @@ test("another folder at the same path is not pushed, not even with a copy of the
   renameSync(home, restored);
   mkdirSync(home);
   writeFileSync(join(home, "stray"), "");
-  expectRefused("other-folder");
+  await expectRefused("other-folder");
   rmSync(home, { recursive: true });
   cpSync(restored, home, { recursive: true });
-  expectRefused("other-folder");
+  await expectRefused("other-folder");
   // a symlink, even to the restored folder
   rmSync(home, { recursive: true });
   symlinkSync(restored, home);
-  expectRefused("not-a-folder");
+  await expectRefused("not-a-folder");
   // (control) the folder itself, back in place
   rmSync(home);
   renameSync(restored, home);
-  expect(push().kind).toBe("ok");
+  expect((await push()).kind).toBe("ok");
 });
 
-test("filesystem, inode and creation time must each match", () => {
+test("filesystem, inode and creation time must each match", async () => {
   restore();
   const good = JSON.parse(readFileSync(mark, "utf8"));
-  const withMark = (change: object) => {
+  const withMark = async (change: object) => {
     writeFileSync(mark, JSON.stringify({ ...good, ...change }));
-    return push();
+    return await push();
   };
-  expectRefused("other-folder", withMark({ filesystem: "0" }));
-  expectRefused("other-folder", withMark({ inode: good.inode + 1 }));
+  await expectRefused("other-folder", withMark({ filesystem: "0" }));
+  await expectRefused("other-folder", withMark({ inode: good.inode + 1 }));
   if (good.born) {
     // the inode number, reused by a folder made later
-    expectRefused("other-folder", withMark({ born: good.born - 60 }));
+    await expectRefused("other-folder", withMark({ born: good.born - 60 }));
   }
   // a filesystem that doesn't know creation times
-  expect(withMark({ born: 0 }).kind).toBe("ok");
+  expect((await withMark({ born: 0 })).kind).toBe("ok");
 });
 
-test("a damaged mark, or a check that can't run, refuses", () => {
+test("a damaged mark, or a check that can't run, refuses", async () => {
   restore();
   for (const text of ["", "null", "[]", '{"volume": ']) {
     writeFileSync(mark, text);
-    expectRefused("not-marked");
+    await expectRefused("not-marked");
   }
   // no python3 at all
-  const command = pushCommand({
-    ...volume,
-    instance: `${VM}:g1`,
-  });
-  expectRefused(
+  const command = await pushCommand();
+  await expectRefused(
     "error",
-    classifySbCloudResult(sh(command.replace(/^python3 /, "no-such-python "))),
+    Promise.resolve(
+      classifySbCloudResult(
+        sh(command.replace(/^python3 /, "no-such-python ")),
+      ),
+    ),
   );
 });
 

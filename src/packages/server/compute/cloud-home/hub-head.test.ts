@@ -7,15 +7,25 @@
 // credential, secrets only in private files that are gone afterwards, the key
 // file passed and learned, and what each answer means.
 
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { cloudHomeConfigFromSettings } from "./config";
 import {
   hubHeadRetryMayHelp,
   readCloudVolumeHeadOnHub,
-  resetHubHeadCredentials,
+  resetHubHeads,
 } from "./hub-head";
 import type { HubHeadDeps } from "./hub-head";
-import type { HubSbCloudResult } from "./hub-run";
+import { spawnHubSbCloud, type HubSbCloudResult } from "./hub-run";
 
 const mockLearned: any[] = [];
 jest.mock("./volume-keys", () => ({
@@ -48,24 +58,27 @@ let seen: any;
 let parent: string;
 let ttlMs: number;
 beforeEach(() => {
-  resetHubHeadCredentials();
+  process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
+  resetHubHeads();
   mockLearned.length = 0;
   seen = { runs: [], mints: [], retired: [] };
   parent = "parent-1";
   ttlMs = 30 * 60_000;
 });
-afterEach(() => jest.useRealTimers());
+afterEach(() => {
+  jest.useRealTimers();
+  delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+});
 
 function deps(answer: HubSbCloudResult | Error): Partial<HubHeadDeps> {
   return {
-    config: async () => ({
-      r2: {
-        account_id: "acct",
-        api_token: "t",
-        parent_access_key_id: parent,
-      },
-      bucketPrefix: "x",
-    }),
+    config: async () =>
+      cloudHomeConfigFromSettings({
+        r2_account_id: "acct",
+        r2_api_token: "t",
+        r2_bucket_prefix: "x",
+        managed_vm_home_r2_access_key_id: parent,
+      }),
     binary: async () => "/opt/sb-cloud",
     mint: (async (opts: any) => {
       seen.mints.push(opts);
@@ -151,22 +164,23 @@ test("passes the known key file; removes the secrets also when the run fails", a
 });
 
 test("a slow open is 'still opening', never an empty volume or a failure", async () => {
-  // room for hundreds of key files at over a second each
+  // (time for all the CPU time a run has)
   await read(NONE);
-  expect(seen.runs[0].timeoutMs).toBeGreaterThanOrEqual(10 * 60_000);
-  expect(await read({ kind: "timeout" })).toEqual({
-    kind: "unknown",
-    reason: "opening",
-  });
-  expect(
-    await read(exited(1, { head: null, key_problem: "not-all-tried" })),
-  ).toEqual({
-    kind: "unknown",
-    reason: "opening",
-    problem: "not-all-tried",
-  });
-  // the credential isn't to blame, and kept for the next try
-  expect(seen.mints).toHaveLength(1);
+  expect(seen.runs[0].timeoutMs).toBeGreaterThan(2 * 60_000);
+  const opening = { kind: "unknown", reason: "opening" };
+  for (const [answer, problem] of [
+    [{ kind: "timeout", stdout_cut: false }],
+    // killed by a limit; what a sandbox makes of that
+    [exited(-1, "")],
+    [exited(137, "")],
+    [exited(1, { head: null, key_problem: "not-all-tried" }), "not-all-tried"],
+  ] as [HubSbCloudResult, string?][]) {
+    resetHubHeads();
+    expect(await read(answer)).toEqual(
+      problem ? { ...opening, problem } : opening,
+    );
+  }
+  // the credential isn't to blame
   expect(seen.retired).toEqual([]);
 });
 
@@ -174,22 +188,16 @@ test("only an explicit null is 'none'; anything else is unknown, with the reason
   expect(await read(NONE)).toEqual({ kind: "none" });
   const cases: [HubSbCloudResult, object][] = [
     [exited(1, { head: null }), { reason: "failed" }],
-    [exited(0, { head: { generation: 1 } }), { reason: "failed" }],
-    [exited(0, {}), { reason: "failed" }],
+    [exited(0, { head: null, error: "x" }), { reason: "failed" }],
+    // not what sb-cloud prints for this
+    [exited(0, { head: { generation: 1 } }), { reason: "no-result" }],
+    [exited(0, {}), { reason: "no-result" }],
     [exited(0, "not json"), { reason: "no-result" }],
-    [exited(-1, ""), { reason: "failed" }],
-    // against itself, or cut
-    [exited(0, { head: null, skipped_total: 1 }), { reason: "failed" }],
-    [exited(0, { head: null, emptied: true }), { reason: "failed" }],
-    [
-      { ...exited(0, { head: null }), stdout_cut: true } as HubSbCloudResult,
-      { reason: "no-result" },
-    ],
-    [
-      { ...exited(1, { error: "x" }), stdout_cut: true } as HubSbCloudResult,
-      { reason: "no-result" },
-    ],
-    [{ kind: "aborted" }, { reason: "failed" }],
+    [exited(0, { head: null, skipped_total: 1 }), { reason: "no-result" }],
+    [exited(0, { head: null, emptied: true }), { reason: "no-result" }],
+    [exited(2, ""), { reason: "no-result" }],
+    [exited(3, { head: null }), { reason: "no-result" }],
+    [{ kind: "aborted", stdout_cut: false }, { reason: "failed" }],
     [{ kind: "busy" }, { reason: "busy" }],
     ...(["wrong-password", "none-opens"] as const).map(
       (problem): [HubSbCloudResult, object] => [
@@ -203,15 +211,164 @@ test("only an explicit null is 'none'; anything else is unknown, with the reason
   }
 });
 
-test("a broken HEAD is a reason of its own, whatever else is printed", async () => {
-  const broken = { kind: "unknown", reason: "head-problem" };
+/** what a read of this answer says, and whether it is ever tried again */
+async function readAndRetry(answer: HubSbCloudResult) {
+  resetHubHeads();
+  const head = await read(answer);
+  if (head.kind !== "unknown") throw new Error(head.kind);
+  return [head.reason, hubHeadRetryMayHelp(head.reason, 1)];
+}
+
+test("a broken HEAD is a reason of its own, whatever else is printed, or cut", async () => {
   const head = { generation: 7, snapshot: SNAPSHOT };
-  for (const json of [{ head }, { head: null }, { error: "x" }, ""]) {
-    expect(await read(exited(5, json))).toEqual(broken);
+  for (const json of [
+    { head },
+    { head: null },
+    { error: "x" },
+    { head, key_problem: "not-all-tried" },
+    { head: null, refused: "empty-folder" },
+    "",
+  ]) {
+    for (const stdout_cut of [false, true]) {
+      const answer = { ...exited(5, json), stdout_cut } as HubSbCloudResult;
+      expect(await readAndRetry(answer)).toEqual(["head-problem", false]);
+    }
   }
+  // also if only the output says so
+  expect(
+    await readAndRetry(
+      exited(1, { head_problem: "x", key_problem: "not-all-tried" }),
+    ),
+  ).toEqual(["head-problem", false]);
   // not the credential's fault
-  expect(seen.mints).toHaveLength(1);
   expect(seen.retired).toEqual([]);
+});
+
+test("output that was cut is never asked for again, however the run ended", async () => {
+  for (const exit_code of [0, 1, 2, 3, 4, 99, -1, 137]) {
+    for (const json of [
+      { head: null },
+      { head: { generation: 7, snapshot: SNAPSHOT } },
+      { error: "x", key_problem: "not-all-tried" },
+    ]) {
+      const answer = { ...exited(exit_code, json), stdout_cut: true };
+      expect([
+        exit_code,
+        ...(await readAndRetry(answer as HubSbCloudResult)),
+      ]).toEqual([exit_code, "no-result", false]);
+    }
+  }
+  for (const kind of ["timeout", "aborted"] as const) {
+    expect(await readAndRetry({ kind, stdout_cut: true })).toEqual([
+      "no-result",
+      false,
+    ]);
+  }
+  // (nor is a run that sb-cloud's arguments don't fit)
+  expect(await readAndRetry(exited(2, ""))).toEqual(["no-result", false]);
+});
+
+test("(real processes) too much output, then no end: not retried", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hub-head-test-"));
+  try {
+    const binary = join(dir, "sb-cloud");
+    const head = async (script: string, timeoutMs: number) => {
+      writeFileSync(binary, `#!/bin/sh\n${script}\n`);
+      chmodSync(binary, 0o755);
+      resetHubHeads();
+      return await readCloudVolumeHeadOnHub(volume, {
+        ...deps(NONE),
+        binary: async () => binary,
+        spawnRun: (opts) => spawnHubSbCloud({ ...opts, timeoutMs }),
+      });
+    };
+    const flood = "head -c 17000000 /dev/zero";
+    expect(await head(`${flood}; exec sleep 60`, 3000)).toEqual({
+      kind: "unknown",
+      reason: "no-result",
+    });
+    expect(await head(`${flood}; exit 3`, 20_000)).toEqual({
+      kind: "unknown",
+      reason: "no-result",
+    });
+    expect(await head(`${flood}; exit 5`, 20_000)).toEqual({
+      kind: "unknown",
+      reason: "head-problem",
+    });
+    // (control)
+    expect(await head("exec sleep 60", 1000)).toEqual({
+      kind: "unknown",
+      reason: "opening",
+    });
+    expect(await head(`echo '{"head": null}'`, 20_000)).toEqual({
+      kind: "none",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("a volume that uses up its runs is left alone for a while, longer each time", async () => {
+  jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+  const later = (ms: number) => jest.setSystemTime(Date.now() + ms);
+  const MIN = 60_000;
+  const kill = exited(-1, "");
+  for (const minutes of [10, 20, 40, 80, 160, 320, 360, 360]) {
+    expect(await read(kill)).toMatchObject({ reason: "opening" });
+    const runs = seen.runs.length;
+    const until = new Date(Date.now() + minutes * MIN);
+    later(minutes * MIN - 1);
+    expect(await read(NONE)).toEqual({
+      kind: "unknown",
+      reason: "paused",
+      paused_until: until,
+    });
+    expect(seen.runs).toHaveLength(runs);
+    // the others aren't held up
+    const other = { ...volume, id: "0f8a2c1e-3333-4333-8333-333333333333" };
+    expect(await read(NONE, other)).toEqual({ kind: "none" });
+    later(1);
+  }
+  // once it opens, it starts again from the shortest
+  expect(await read(NONE)).toEqual({ kind: "none" });
+  await read(kill);
+  later(10 * MIN);
+  expect(await read(NONE)).toEqual({ kind: "none" });
+});
+
+test("a volume has only one run at a time, so it can't take every turn", async () => {
+  let finish = () => {};
+  const running = readCloudVolumeHeadOnHub(volume, {
+    ...deps(NONE),
+    spawnRun: () =>
+      new Promise((resolve) => {
+        finish = () => resolve(NONE);
+      }),
+  });
+  expect(await read(NONE)).toEqual({ kind: "unknown", reason: "busy" });
+  expect(seen.runs).toEqual([]);
+  while (true) {
+    finish();
+    const done = await Promise.race([
+      running,
+      new Promise((resolve) => setTimeout(resolve, 20)),
+    ]);
+    if (done) break;
+  }
+  expect(await running).toEqual({ kind: "none" });
+  expect(await read(NONE)).toEqual({ kind: "none" });
+});
+
+test("without a sandbox no credential is made and no secret written", async () => {
+  delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+  const { binary: _, ...rest } = deps(NONE);
+  expect(await readCloudVolumeHeadOnHub(volume, rest)).toEqual({
+    kind: "unknown",
+    reason: "failed",
+  });
+  expect(seen.mints).toEqual([]);
+  expect(await read(NONE)).toEqual({ kind: "unknown", reason: "failed" });
+  expect(seen.runs).toEqual([]);
 });
 
 test("every retry of a read has a limit; what would only fail again is never retried", () => {
@@ -219,6 +376,7 @@ test("every retry of a read has a limit; what would only fail again is never ret
     [1, 2, 3, 4, 5, 6, 100].filter((n) => hubHeadRetryMayHelp(reason, n));
   expect(allowed("opening")).toEqual([1, 2]);
   expect(allowed("busy")).toEqual([1, 2, 3, 4]);
+  expect(allowed("paused")).toEqual([1, 2, 3, 4]);
   expect(allowed("failed")).toEqual([1, 2, 3, 4]);
   expect(allowed("key-problem")).toEqual([]);
   expect(allowed("head-problem")).toEqual([]);
@@ -229,8 +387,8 @@ test("a credential is reused while it outlasts a run, and retired when replaced"
   jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
   for (let i = 0; i < 3; i++) await read(NONE);
   expect(seen.mints).toHaveLength(1);
-  // 15 minutes left: too little for a run that waits 5 and takes 10
-  jest.setSystemTime(Date.now() + 15 * 60_000);
+  // 8 minutes left: too little for a run that waits 5 and takes 3
+  jest.setSystemTime(Date.now() + 22 * 60_000);
   await read(NONE);
   expect(seen.mints).toHaveLength(2);
   expect(seen.retired).toEqual([

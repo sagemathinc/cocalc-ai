@@ -26,6 +26,7 @@ import {
   hubSbCloudSandbox,
   hubSecretsDir,
   spawnHubSbCloud,
+  startHubSbCloudRunner,
   sweepStaleHubRunDirs,
 } from "./hub-run";
 
@@ -126,7 +127,7 @@ test("a run that takes too long is gone when the call returns, with what it star
      wait`,
     { timeoutMs: 1500 },
   );
-  expect(r).toEqual({ kind: "timeout" });
+  expect(r).toEqual({ kind: "timeout", stdout_cut: false });
   expect(Date.now() - started).toBeLessThan(15_000);
   for (const name of ["1", "2", "3"]) {
     const pid = Number(readFileSync(join(dir, name), "utf8"));
@@ -142,12 +143,37 @@ test("an aborted run is gone too; one aborted before it started never runs", asy
   });
   await waitFor(() => existsSync(join(dir, "pid")));
   abort.abort();
-  expect(await r).toEqual({ kind: "aborted" });
+  expect(await r).toEqual({ kind: "aborted", stdout_cut: false });
   expect(running(Number(readFileSync(join(dir, "pid"), "utf8")))).toBe(false);
   expect(await run(`touch ${dir}/ran`, { signal: abort.signal })).toEqual({
     kind: "aborted",
+    stdout_cut: false,
   });
   expect(existsSync(join(dir, "ran"))).toBe(false);
+});
+
+test("one that had printed too much before it was killed still says so", async () => {
+  const flood = `head -c 17000000 /dev/zero; touch ${dir}/printed; exec sleep 60`;
+  expect(await run(flood, { timeoutMs: 3000 })).toEqual({
+    kind: "timeout",
+    stdout_cut: true,
+  });
+  rmSync(join(dir, "printed"));
+  const abort = new AbortController();
+  const r = run(flood, { signal: abort.signal });
+  await waitFor(() => existsSync(join(dir, "printed")));
+  await sleep(500);
+  abort.abort();
+  expect(await r).toEqual({ kind: "aborted", stdout_cut: true });
+});
+
+test("a run that uses up its CPU time is killed", async () => {
+  const r = await run("while :; do :; done", {
+    limits: { ...limits, cpuSeconds: 1 },
+  });
+  expect(r).toMatchObject({ kind: "exited", exit_code: -1 });
+  // trying key files is CPU time: a volume can't have an hour of it
+  expect(limits.cpuSeconds).toBeLessThanOrEqual(120);
 });
 
 test("what a run leaves behind is killed, and doesn't hold up its result", async () => {
@@ -242,15 +268,54 @@ test("the hub runs sb-cloud only in a sandbox, except in development", async () 
   for (const bad of ["bwrap --x", "[]", "[1]", '{"a":1}', '[""]']) {
     expect(() => sandbox(bad)).toThrow(/COCALC_SB_CLOUD_SANDBOX/);
   }
-  expect(hubSbCloudSandbox({ COCALC_SB_CLOUD_ALLOW_UNSANDBOXED: "1" })).toEqual(
-    [],
-  );
+  const dev = { COCALC_SB_CLOUD_ALLOW_UNSANDBOXED: "1" };
+  expect(hubSbCloudSandbox(dev)).toEqual([]);
+  // never in production, not even beside a sandbox
+  for (const COCALC_SB_CLOUD_SANDBOX of [undefined, '["/bin/wrap"]']) {
+    expect(() =>
+      hubSbCloudSandbox({
+        ...dev,
+        COCALC_SB_CLOUD_SANDBOX,
+        NODE_ENV: "production",
+      }),
+    ).toThrow(/development only/);
+  }
   // no run without either, and the sandbox goes before the command
   delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
   await expect(run(`touch ${dir}/ran`)).rejects.toThrow(/sandbox/);
   expect(existsSync(join(dir, "ran"))).toBe(false);
   process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify(["/usr/bin/env", "A=1"]);
   expect(await run("echo $A")).toMatchObject({ stdout: "1\n" });
+});
+
+test("a hub that couldn't run it learns that when it starts", async () => {
+  const runtime = mkdtempSync(join("/dev/shm", "hub-run-test-"));
+  const before = process.env.XDG_RUNTIME_DIR;
+  process.env.XDG_RUNTIME_DIR = runtime;
+  try {
+    const stale = join(runtime, "cocalc-sb-cloud-head-999999999-abcdef");
+    mkdirSync(stale);
+    const start = async (sandbox?: string) => {
+      if (sandbox == null) delete process.env.COCALC_SB_CLOUD_SANDBOX;
+      else process.env.COCALC_SB_CLOUD_SANDBOX = JSON.stringify([sandbox]);
+      await startHubSbCloudRunner();
+    };
+    delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+    await expect(start()).rejects.toThrow(/only inside a sandbox/);
+    await expect(start(join(dir, "none"))).rejects.toThrow(/can't run/);
+    // (found by its path alone, or not executable)
+    await expect(start("env")).rejects.toThrow(/not an absolute path/);
+    await expect(start("/etc/passwd")).rejects.toThrow(/can't run/);
+    expect(existsSync(stale)).toBe(true);
+    await start("/usr/bin/env");
+    expect(existsSync(stale)).toBe(false);
+    process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
+    await start();
+  } finally {
+    rmSync(runtime, { recursive: true, force: true });
+    if (before == null) delete process.env.XDG_RUNTIME_DIR;
+    else process.env.XDG_RUNTIME_DIR = before;
+  }
 });
 
 describe("the hub's directory for secrets", () => {
