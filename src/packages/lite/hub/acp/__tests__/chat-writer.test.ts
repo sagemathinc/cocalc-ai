@@ -668,6 +668,26 @@ describe("ChatStreamWriter", () => {
       await disposing;
     });
 
+    it("saves early once 4 MB of non-ASCII text is unsaved", async () => {
+      const { writer, saved } = await partlySavedTurn(2);
+      await delay(0);
+      now += 31_000;
+      // 1.5 million characters, 4.5 MB: too many unsaved bytes to wait.
+      await writer.handle({
+        ...command(2),
+        event: {
+          type: "terminal",
+          terminalId: "t",
+          phase: "data",
+          chunk: `2:${"漢".repeat(1_500_000)}`,
+        },
+      } as any);
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2]);
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+    });
+
     it("does not write an unchanged log again", async () => {
       const { writer, saved } = await partlySavedTurn(3);
       await writer.handle({

@@ -34,7 +34,8 @@ export interface LogSaveState {
   // End of the last save attempt; undefined before the first.
   lastSaveEndedAt?: number;
   lastSaveDurationMs: number;
-  // Size of the whole log now, i.e., what a save would write.
+  // Size of all events received so far. Text that streams in small pieces is
+  // joined in the saved log, so a save can write less than this.
   logBytes: number;
   unsavedBytes: number;
   unsavedEvents: number;
@@ -69,4 +70,14 @@ export function isLogSaveDue(
     state.unsavedEvents >= limits.maxUnsavedEvents ||
     waited >= logSaveIntervalMs(state, limits)
   );
+}
+
+// Bytes, not characters: that is what the live stream's limit counts, and
+// they differ up to threefold for, e.g., Chinese or Japanese text.
+export function jsonBytes(payload: unknown): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(payload) ?? "");
+  } catch {
+    return 0;
+  }
 }

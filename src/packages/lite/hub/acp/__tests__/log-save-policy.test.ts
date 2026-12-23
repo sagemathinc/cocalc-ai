@@ -5,6 +5,7 @@
 
 import {
   isLogSaveDue,
+  jsonBytes,
   logSaveIntervalMs,
   type LogSaveLimits,
   type LogSaveState,
@@ -122,6 +123,15 @@ describe("when to save a running turn's activity log", () => {
     expect(
       isLogSaveDue(state({ ...large, unsavedEvents: 2_500 }), LIMITS),
     ).toBe(true);
+  });
+
+  it("counts bytes, not characters", () => {
+    expect(jsonBytes("abc")).toBe(5);
+    expect(jsonBytes("漢字")).toBe(8);
+    expect(jsonBytes(undefined)).toBe(0);
+    const cyclic: any = {};
+    cyclic.self = cyclic;
+    expect(jsonBytes(cyclic)).toBe(0);
   });
 
   // Work per event, not wall-clock time: 10,000 events of 4 KB in 3.5 h.

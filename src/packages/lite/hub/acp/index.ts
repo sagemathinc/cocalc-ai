@@ -169,7 +169,7 @@ import {
   resolveInlineCodeLinks,
   type InlineCodeLink,
 } from "./inline-code-links";
-import { isLogSaveDue, type LogSaveLimits } from "./log-save-policy";
+import { isLogSaveDue, jsonBytes, type LogSaveLimits } from "./log-save-policy";
 import {
   applyQueuedUserMessageEditToRequest,
   getLatestQueuedUserMessageContent,
@@ -1428,15 +1428,6 @@ function jobStillLikelyOwnedByLiveWorker({
       Number(started_at ?? 0),
     ),
   });
-}
-
-// The length of a payload's JSON, used only to decide when to save the log.
-function approximateJsonBytes(payload: unknown): number {
-  try {
-    return JSON.stringify(payload)?.length ?? 0;
-  } catch {
-    return 0;
-  }
 }
 
 function envNumber(name: string, fallback: number): number {
@@ -3515,7 +3506,7 @@ export class ChatStreamWriter {
     if ((payload.seq ?? -1) >= this.seq) {
       this.seq = (payload.seq ?? -1) + 1;
     }
-    this.logBytes += approximateJsonBytes(payload);
+    this.logBytes += jsonBytes(payload);
     this.logEventCount += 1;
     if (persist) {
       try {
