@@ -9,6 +9,7 @@
 //
 // - A day's record is written before that day begins, and never changed. So neither
 //   a new size nor a new price changes anything for time that has passed.
+// - Without a price (storage-price.ts) sizes are measured, but no day is recorded.
 // - A day without a record isn't billed. No size is ever assumed: a volume that
 //   couldn't be measured keeps its last size, with the time of it, is tried again
 //   after an hour, and alerts.
@@ -36,7 +37,7 @@ const MEASURE_MS = 5 * 60_000;
 const CLAIM_MS = 60 * 60_000;
 /** After 12 hours of failures: a volume is measured at the same time each day. */
 const ALERT_AFTER_MS = 36 * 60 * 60_000;
-export const METER_ALERT_SUBJECT = "Cloud /home storage isn't measured";
+export const METER_ALERT_SUBJECT = "Cloud /home storage isn't metered";
 /** So close to midnight, the day that begins counts as begun. */
 const MIDNIGHT_MARGIN_MS = 60_000;
 
@@ -88,7 +89,7 @@ async function record(volume: Claim, bytes: number): Promise<void> {
       day: records[0].day,
       billed: Number(records[0].billed_bytes),
     };
-    if (!last || last.day < day) {
+    if (usd_per_gb_month && (!last || last.day < day)) {
       await client.query(
         `INSERT INTO compute_cloud_volume_storage_days
            (volume_id, day, owner_account_id, measured_bytes, measured_at,
@@ -195,18 +196,19 @@ export async function runCloudStorageMeter({
   return done;
 }
 
-/** Alerts while a volume of this bay has no recent size. A task of its own, so that
- * a meter that hangs or doesn't run is noticed too. Throws if nobody can be told.
- * Returns how many there are. */
-export async function alertUnmeasuredCloudVolumes(): Promise<number> {
+/** Alerts while this bay has saved volumes and there is no price, or while one of them
+ * has no recent size. A task of its own, so that a meter that hangs or doesn't run is
+ * noticed too. Throws if nobody can be told. Returns how many volumes it is about. */
+export async function alertUnmeteredCloudVolumes(): Promise<number> {
+  const price = await getCloudHomeUsdPerGbMonth();
   const { rows } = await getPool().query<{ id: string }>(
     // (one that was never measured counts once it was tried)
     `SELECT id FROM compute_cloud_volumes
-      WHERE ${MEASURED} AND measure_next_at IS NOT NULL
+      WHERE ${MEASURED} AND ($3 OR (measure_next_at IS NOT NULL
         AND COALESCE(stored_bytes_at, created_at)
-            < NOW() - $2 * interval '1 millisecond'
+            < NOW() - $2 * interval '1 millisecond'))
       ORDER BY id`,
-    [getConfiguredBayId(), ALERT_AFTER_MS],
+    [getConfiguredBayId(), ALERT_AFTER_MS, !price],
   );
   if (!rows.length) {
     await conditionCleared(METER_ALERT_SUBJECT);
@@ -215,7 +217,10 @@ export async function alertUnmeasuredCloudVolumes(): Promise<number> {
   await conditionAlert({
     subject: METER_ALERT_SUBJECT,
     body: [
-      `${rows.length} cloud /home volume(s) have no recent size. A day after one without a measurement isn't billed, and never will be.`,
+      price
+        ? `${rows.length} cloud /home volume(s) have no recent size.`
+        : `There are ${rows.length} cloud /home volume(s), but the site setting managed_vm_home_usd_per_gb_month has no valid price.`,
+      "A day that isn't recorded on the day before isn't billed, and never will be.",
       "",
       ...rows.slice(0, 20).map(({ id }) => `- ${id}`),
       "",

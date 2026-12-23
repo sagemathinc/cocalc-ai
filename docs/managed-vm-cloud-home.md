@@ -313,20 +313,26 @@ records what the next day costs, one row per volume and UTC day in
   each can be one purchase.
 - **The price** is the site setting `managed_vm_home_usd_per_gb_month`. Only
   `getCloudHomeUsdPerGbMonth` reads it; whatever charges, estimates or shows it asks
-  there, and a client gets it from the hub. If it is empty or invalid, the default
-  applies, never 0.
+  there, and a client gets it from the hub. It has no default. While it is empty or
+  invalid there is no price: sizes are measured, but no day is recorded, so nothing is
+  billed for that time, also not later. That alerts if there are volumes.
 - **Nothing is retroactive.** A day's row is written before the day begins and never
   changed. It keeps its size and price. A new price counts from the first day that
   has no row yet.
 - **A day without a row isn't billed**, now or later. If a volume can't be measured,
   its last size and the time of it stay, `measure_error` says why, and it is tried
-  again after an hour. `alertUnmeasuredCloudVolumes` alerts once the last size is 36
+  again after an hour. `alertUnmeteredCloudVolumes` alerts once the last size is 36
   hours old.
 
 `getCloudVolumeStorageBilling` is the one place that says what a volume costs in an
 interval. It leaves out the time before the volume's `charge_from`, which nothing sets
 yet, after its deletion was requested, and after its VM was deleted: nothing can attach
 a /home that stayed. Whether the VM runs makes no difference, as for a disk.
+
+An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, with
+"Show hidden") or with
+`cocalc admin settings set managed_vm_home_usd_per_gb_month --value-file <file>`. It
+goes to every bay.
 
 Before anything is charged, every bay must run the meter several times an hour, and
 the alert as a task of its own.

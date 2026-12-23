@@ -39,10 +39,7 @@ import {
   to_int,
   to_trimmed_str,
 } from "./site-defaults";
-import {
-  DEFAULT_CLOUD_HOME_USD_PER_GB_MONTH,
-  isCloudHomePrice,
-} from "../consts/cloud-home-price";
+import { isCloudHomePrice } from "../consts/cloud-home-price";
 
 // A spend limit is a non-negative amount; empty (or 0) disables it.
 const hyperstackSpendLimitValid = (value): boolean =>
@@ -1706,9 +1703,9 @@ export const EXTRAS: SettingsExtras = {
   },
   managed_vm_home_usd_per_gb_month: {
     name: "Managed VM /home: storage price (USD per GB-month)",
-    desc: "In development: not used yet. What 1 GB (10^9 bytes) of a cloud /home costs for a month of 730 hours. Its size is what is stored: compressed and encrypted, with its history. A change applies from tomorrow or the day after (a day's price is recorded on the day before), never to time that has passed. If it is empty or invalid, the default applies.",
-    default: DEFAULT_CLOUD_HOME_USD_PER_GB_MONTH,
-    valid: isCloudHomePrice,
+    desc: "In development: not used yet. What 1 GB (10^9 bytes) of a cloud /home costs for a month of 730 hours. Its size is what is stored: compressed and encrypted, with its history. A change applies from tomorrow or the day after (a day's price is recorded on the day before), never to time that has passed. More than 0, with at most 6 decimals. Empty (or invalid): there is no price, and storage isn't billed, also not later.",
+    default: "",
+    valid: (val) => !`${val ?? ""}`.trim() || isCloudHomePrice(val),
     tags: ["Backups", "Cloudflare"],
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",

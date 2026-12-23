@@ -28,14 +28,14 @@ test("the price is what the setting says, exactly", () => {
   expect(to_val).toBeUndefined();
 });
 
-test("an empty or invalid setting means the default, never 0", () => {
-  const price = EXTRAS.managed_vm_home_usd_per_gb_month.default;
-  expect(Number(price)).toBe(0.05);
+test("an empty or invalid setting is no price: there is no default, and no 0", () => {
+  expect(EXTRAS.managed_vm_home_usd_per_gb_month.default).toBe("");
+  // (it may be left empty)
+  for (const value of [undefined, null, "", " "]) {
+    expect(cloudHomePriceFromSetting(value)).toBeUndefined();
+    expect((valid as typeof isCloudHomePrice)(value)).toBe(true);
+  }
   for (const value of [
-    undefined,
-    null,
-    "",
-    " ",
     "0",
     "0.00",
     "-1",
@@ -53,7 +53,7 @@ test("an empty or invalid setting means the default, never 0", () => {
     "99999",
     {},
   ]) {
-    expect(cloudHomePriceFromSetting(value)).toBe(price);
+    expect(cloudHomePriceFromSetting(value)).toBeUndefined();
     expect((valid as typeof isCloudHomePrice)(value)).toBe(false);
   }
 });

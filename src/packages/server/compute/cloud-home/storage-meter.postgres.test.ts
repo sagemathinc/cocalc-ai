@@ -31,7 +31,7 @@ import { after, before, getPool } from "@cocalc/server/test";
 import { cloudHomeUsdPerHour } from "@cocalc/util/consts/cloud-home-price";
 import { getCloudVolumeStorageBilling } from "./storage-billing";
 import {
-  alertUnmeasuredCloudVolumes,
+  alertUnmeteredCloudVolumes,
   METER_ALERT_SUBJECT,
   runCloudStorageMeter,
 } from "./storage-meter";
@@ -73,7 +73,7 @@ beforeEach(async () => {
   await query("DELETE FROM messages");
   await query("DELETE FROM admin_alert_state");
   await resetTestMessages();
-  await setPrice();
+  await setPrice("0.05");
   send.mockReset();
   retire.mockClear();
   mint.mockReset().mockResolvedValue({
@@ -296,17 +296,39 @@ describe("the meter", () => {
     await due(id);
     await run(3 * GB);
     expect((await records(id)).map(({ price }) => price)).toEqual([0.08, 0.02]);
-    // an invalid price is the default, and never 0
-    for (const value of ["0", "", "free"]) {
+  });
+
+  test("without a price it measures, but records no day, and says so", async () => {
+    const { id } = await makeVolume();
+    for (const value of [undefined, "", "0", "free"]) {
       await setPrice(value);
-      expect(await getCloudHomeUsdPerGbMonth()).toBe("0.05");
+      expect(await getCloudHomeUsdPerGbMonth()).toBeUndefined();
+      await due(id);
+      expect(await run(GB)).toEqual([{ id, bytes: GB }]);
     }
+    expect((await row(id)).stored_bytes).toBe(`${GB}`);
+    expect(await records(id)).toEqual([]);
+    expect(await alertUnmeteredCloudVolumes()).toBe(1);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0].body).toContain("no valid price");
+    // a price that comes later counts only from then on
+    await setPrice("0.03");
+    expect(await alertUnmeteredCloudVolumes()).toBe(0);
     await nextDay(id);
     await due(id);
-    await run(3 * GB);
-    expect((await records(id)).map(({ price }) => price)).toEqual([
-      0.08, 0.02, 0.05,
+    await run(GB);
+    expect((await records(id)).map(({ day, price }) => [day, price])).toEqual([
+      [dayOf(Date.now() + 60_000) + 1, 0.03],
     ]);
+    // one that is taken away ends the records, and changes none
+    await setPrice();
+    await nextDay(id);
+    await due(id);
+    await run(GB);
+    expect((await records(id)).map(({ price }) => price)).toEqual([0.03]);
+    // without volumes there is nothing to say
+    await query("DELETE FROM compute_cloud_volumes");
+    expect(await alertUnmeteredCloudVolumes()).toBe(0);
   });
 
   test("only of volumes that were saved, are kept, and belong to this bay", async () => {
@@ -424,31 +446,31 @@ describe("the meter", () => {
     const { id } = await makeVolume();
     // never tried: it may just have had its first save
     await setVolume(id, "created_at=NOW() - interval '9 days'");
-    expect(await alertUnmeasuredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toBe(0);
     const fails = async () => Promise.reject(new Error("no"));
     await run(fails);
     // nobody to tell: that isn't taken for done
     await query("UPDATE accounts SET groups=NULL WHERE account_id=$1", [ADMIN]);
-    await expect(alertUnmeasuredCloudVolumes()).rejects.toThrow();
+    await expect(alertUnmeteredCloudVolumes()).rejects.toThrow();
     await query("UPDATE accounts SET groups='{admin}' WHERE account_id=$1", [
       ADMIN,
     ]);
-    expect(await alertUnmeasuredCloudVolumes()).toBe(1);
+    expect(await alertUnmeteredCloudVolumes()).toBe(1);
     expect(alerts()).toHaveLength(1);
     expect(alerts()[0].body).toContain(id);
     // (once a day)
-    await alertUnmeasuredCloudVolumes();
+    await alertUnmeteredCloudVolumes();
     expect(alerts()).toHaveLength(1);
     await due(id);
     await run(GB);
-    expect(await alertUnmeasuredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toBe(0);
     // also if nothing runs the meter
     await setVolume(id, "stored_bytes_at=NOW() - interval '35 hours'");
-    expect(await alertUnmeasuredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toBe(0);
     await setVolume(id, "stored_bytes_at=NOW() - interval '37 hours'");
-    expect(await alertUnmeasuredCloudVolumes()).toBe(1);
+    expect(await alertUnmeteredCloudVolumes()).toBe(1);
     await setVolume(id, DELETING);
-    expect(await alertUnmeasuredCloudVolumes()).toBe(0);
+    expect(await alertUnmeteredCloudVolumes()).toBe(0);
   });
 });
 
