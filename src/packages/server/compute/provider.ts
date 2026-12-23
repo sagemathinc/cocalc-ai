@@ -49,8 +49,14 @@ export {
 
 const execFileAsync = promisify(execFile);
 
+/** The provider says that it doesn't exist (HTTP 404, gRPC 5). A temporary error
+ * (500, 503, ...) says nothing about that, and a number in a name isn't a code. */
 export function isProviderNotFound(err: unknown): boolean {
-  return /not found|was not found|code.?5|404/i.test(`${err}`);
+  const { code, status, response } = (err ?? {}) as any;
+  const codes = [code, status, response?.status].map(Number);
+  if (codes.some((n) => n === 404 || n === 5)) return true;
+  if (codes.some((n) => n >= 500)) return false;
+  return /not found|NOT_FOUND|\bcode\W{0,3}(404|5)\b/i.test(`${err}`);
 }
 
 export function providerComputeStatusWithPresence(
@@ -989,7 +995,7 @@ export async function inspectProviderComputeVm(vm: ComputeVmRow) {
     await adapter.assertInstanceSecurity(vm, instance, config, subnetwork);
     return { status: observedStatus, instance };
   } catch (err) {
-    if (/not found|was not found|code.?5/i.test(`${err}`)) {
+    if (isProviderNotFound(err)) {
       return { status: "missing" as const, instance: undefined };
     }
     throw err;
