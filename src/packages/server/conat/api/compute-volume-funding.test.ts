@@ -157,7 +157,7 @@ it.each([false, undefined])(
   async (accept) => {
     await expect(
       api.createVolume({ ...request, accept_course_retention: accept }),
-    ).rejects.toThrow(/independent funded retention/);
+    ).rejects.toThrow(/independent course-funded storage policy/);
     expect(insertComputeVolume).not.toHaveBeenCalled();
   },
 );

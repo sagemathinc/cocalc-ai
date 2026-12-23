@@ -8,7 +8,7 @@ import type { ComputeVmFundingSource } from "./compute-vm-funding";
 // Public projection only. The volume owning bay and payer home authorize all
 // mutations; attaching to a VM never changes this independent funding policy.
 // createVolume.funding_source selects this volume's independent source.
-// createVm.home_volume attaches without transferring payer or deletion policy.
+// createVm.home_volume attaches without transferring its payer.
 // resizeVolume pins expected_funding_version and idempotency_key; added storage
 // is reserved before growth. Protected storage cannot attach or grow. Personal
 // extension requires separate approval, never setVolumeFundingMode.
@@ -27,7 +27,10 @@ export interface ComputeVolumeFundingStatus {
   protected_storage_usd?: string;
   authorized_until?: string;
   stop_at?: string;
+  /** personal funding: when the volume is deleted */
   storage_delete_at?: string;
+  /** course funding: the end of the storage reserve; the volume is kept */
+  storage_funded_until?: string;
 }
 
 export const SPONSORED_VOLUME_UNSUPPORTED =
