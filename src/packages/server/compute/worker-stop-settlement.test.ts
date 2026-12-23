@@ -2678,6 +2678,7 @@ describe("a stop that the provider does not confirm", () => {
     });
     expect(await ledger(vm)).toEqual([
       expect.objectContaining({ from: opened, to: at }),
+      { state: "stopped", from: at, to: at },
     ]);
   });
 
