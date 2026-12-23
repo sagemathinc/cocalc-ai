@@ -285,4 +285,59 @@ describe("project host runtime deployments", () => {
       }),
     ]);
   });
+
+  it("promotes nothing when the caller's part of the transaction fails", async () => {
+    const promote = (inTransaction: () => Promise<void>) =>
+      promoteProjectHostRuntimeDeployments({
+        host_ids: [],
+        requested_by: "acct-global",
+        deployments: [
+          {
+            target_type: "artifact",
+            target: "project-host",
+            desired_version: "project-host-v2",
+          },
+        ],
+        inTransaction,
+      });
+    await expect(
+      promote(async () => {
+        throw new Error("canceled");
+      }),
+    ).rejects.toThrow("canceled");
+    expect(
+      await listProjectHostRuntimeDeployments({ scope_type: "global" }),
+    ).toEqual([]);
+
+    await promote(async () => {});
+    expect(
+      await listProjectHostRuntimeDeployments({ scope_type: "global" }),
+    ).toHaveLength(1);
+  });
+
+  it("undoes the caller's part when the promotion fails", async () => {
+    await expect(
+      promoteProjectHostRuntimeDeployments({
+        host_ids: ["not-a-uuid"],
+        requested_by: "acct-global",
+        deployments: [
+          {
+            target_type: "artifact",
+            target: "project-host",
+            desired_version: "project-host-v2",
+          },
+        ],
+        inTransaction: async (client) => {
+          await client.query(
+            `INSERT INTO project_host_runtime_deployments
+               (scope_type, scope_id, target_type, target, desired_version, requested_by)
+             VALUES ('global', 'global', 'component', 'acp-worker', 'v1', 'x')`,
+          );
+        },
+      }),
+    ).rejects.toThrow("uuid");
+    expect(
+      await listProjectHostRuntimeDeployments({ scope_type: "global" }),
+    ).toEqual([]);
+  });
 });

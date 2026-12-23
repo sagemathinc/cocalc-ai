@@ -52,6 +52,7 @@ import {
   type ProjectBackupPurgeResult,
 } from "./backup-purge";
 import { getLro, updateLro } from "@cocalc/server/lro/lro-db";
+import { getLroClient } from "@cocalc/server/lro/route";
 import {
   acquireProjectMoveGuard,
   heartbeatProjectMoveGuard,
@@ -604,7 +605,10 @@ async function cleanupDestinationOnFailure(
     host_id: context.dest_host_id,
     timeout: MOVE_STOP_PROJECT_TIMEOUT_MS,
   });
-  await client.stopProject({ project_id: context.project_id });
+  await client.stopProject({
+    project_id: context.project_id,
+    caller_timeout_ms: MOVE_STOP_PROJECT_TIMEOUT_MS,
+  });
   progress({
     step: "cleanup-dest",
     message: "destination runtime stopped",
@@ -1194,15 +1198,29 @@ async function openChildLroStreamWithTimeout({
 }): Promise<Awaited<ReturnType<typeof getLroStream>> | undefined> {
   let timedOut = false;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const streamPromise = getLroStream({
-    op_id,
-    scope_type,
-    scope_id,
-    client: conat(),
-  })
+  const open = async () => {
+    // The one connection on which the child's messages are sent (see
+    // getLroClient). The time limit below covers looking up the route, too.
+    const client = await getLroClient({
+      scope_type,
+      scope_id: scope_id ?? "",
+    });
+    if (timedOut) {
+      return undefined;
+    }
+    return await getLroStream({
+      op_id,
+      scope_type,
+      scope_id,
+      client,
+      // If this fails, the database is polled; don't retry forever.
+      bootstrapRetry: false,
+    });
+  };
+  const streamPromise = open()
     .then((stream) => {
       if (timedOut) {
-        stream.close();
+        stream?.close();
         return undefined;
       }
       return stream;
