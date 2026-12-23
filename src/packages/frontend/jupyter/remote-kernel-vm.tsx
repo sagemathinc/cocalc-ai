@@ -53,7 +53,7 @@ import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { withTimeout } from "@cocalc/util/async-utils";
 import { uuid } from "@cocalc/util/misc";
-import type { RunIntent, ShownVm } from "./browser-actions";
+import type { KernelVmView, ShownVm } from "./browser-actions";
 import {
   kernelRegistration,
   kernelVmReady,
@@ -74,8 +74,6 @@ import {
 
 const REFRESH_MS = 15_000;
 const STARTING_REFRESH_MS = 5_000;
-// how long a run waits for the first look at the kernel's VM
-const FIRST_LOAD_WAIT_MS = 10_000;
 // how long a VM that came up gets to answer SSH before the user is asked
 // whether the held run should keep waiting
 const SSH_WAIT_MS = 4 * 60_000;
@@ -113,21 +111,9 @@ export interface RemoteKernelVmActions {
   }) => Promise<boolean | undefined>;
   /** "" clears the notebook's kernel error banner */
   set_kernel_error?: (error: string) => void;
-  /** hold cell runs until the gate resolves (true: run, false: drop); the
-   * signal aborts when the run is dropped while it waits;
-   * errorExplained: a failed run needs no generic error message;
-   * vm: what is known now about the VM of a kernel (null: it isn't on one);
-   * look: bring that up to date */
-  setRunGate?: (
-    gate: (
-      kernel: string,
-      signal: AbortSignal,
-      run: RunIntent,
-    ) => Promise<boolean>,
-    errorExplained?: (kernel: string) => Promise<boolean>,
-    vm?: (kernel: string) => ShownVm | null | undefined,
-    look?: () => Promise<unknown>,
-  ) => () => void;
+  /** hold cell runs until this view's gate resolves (true: run, false: drop);
+   * the run's signal aborts when it is dropped while it waits */
+  setRunGate?: (view: KernelVmView) => () => void;
 }
 
 const STATE_COLOR: Record<string, string | undefined> = {
@@ -190,7 +176,6 @@ function KernelVmChip({
   const [{ vm, name: vmName, problem: accessProblem }, setBound] = useState<
     Omit<KernelVmLook, "at">
   >({});
-  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [askToStart, setAskToStart] = useState(false);
@@ -232,8 +217,8 @@ function KernelVmChip({
   const dismissed = useRef(new Set<string>());
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const state = vm ? remoteKernelVmState(vm) : undefined;
-  const latest = useRef({ vm, state, loaded, connecting });
-  latest.current = { vm, state, loaded, connecting };
+  const latest = useRef({ vm, state, connecting });
+  latest.current = { vm, state, connecting };
 
   /** Let the held runs go ahead or drop them: all, or those of some VMs. */
   const releaseRuns = (run: boolean, which = (_vmId: string) => true) => {
@@ -266,9 +251,11 @@ function KernelVmChip({
     const live = withKernel
       ? await actions?.getLiveKernelIdentity?.()
       : undefined;
-    const look = await lookAtKernelVm(project_id, kernel, {
-      registration: kernelRegistration(project_id, { again }),
-    });
+    const look = await lookAtKernelVm(
+      project_id,
+      kernel,
+      kernelRegistration(project_id, { again }),
+    );
     const down = look.vm && remoteKernelVmState(look.vm) !== "running";
     return { ...look, oldKernel: (down && live) || undefined };
   };
@@ -300,12 +287,13 @@ function KernelVmChip({
     }
     return recentLook(); // (or a newer look that was faster)
   };
-  /** What is known right now, not waiting for React: see ShownVm. */
-  const shownVm = (runKernel: string): ShownVm | null | undefined => {
+  const lookIfNotRecent = async () => recentLook() ?? (await lookAgain());
+  /** What is known right now, not waiting for React: see ShownVm. The kernel may
+   * have been set up on a VM since an older look said that it isn't on one. */
+  const shownVm = (): ShownVm | null | undefined => {
     const look = lastLook.current;
-    if (runKernel !== kernel || look == null) return;
-    const id = look.vm?.id;
-    if (id == null) return look.problem ? undefined : null;
+    const id = look?.vm?.id;
+    if (id == null) return recentLook() && !look?.problem ? null : undefined;
     return { id, ready: kernelVmReady(look, answered.current) };
   };
   const oldKernel = oldKernelOf(actions, kernel);
@@ -340,7 +328,6 @@ function KernelVmChip({
 
   const opened = useRef(false); // the first look is done
   useEffect(() => {
-    setLoaded(false);
     let active = true;
     const load = async () => {
       try {
@@ -352,11 +339,8 @@ function KernelVmChip({
         opened.current = true;
         if (!active || !show(look)) return;
         if (look.found.oldKernel) oldKernel.identity = look.found.oldKernel;
-        setLoaded(true);
       } catch {
-        // tried again on the next refresh; runs don't wait for that: without
-        // VMs here, it would never come
-        if (active) setLoaded(true);
+        // tried again on the next refresh, and before a run
       }
     };
     void load();
@@ -376,38 +360,27 @@ function KernelVmChip({
   useEffect(() => {
     if (!actions?.setRunGate) return;
     let removed = false;
-    const removeGate = actions.setRunGate(
-      async (runKernel, signal, run) => {
-        if (runKernel !== kernel) {
-          if (run.vmId == null) return true;
-          // (this view is behind: it can't speak for that VM)
-          actions.set_kernel_error?.(VM_UNKNOWN_MESSAGE);
-          return false;
+    const removeGate = actions.setRunGate({
+      kernel,
+      gate: async (run) => {
+        const { signal } = run;
+        let found = await lookIfNotRecent();
+        // (if it wasn't known yet when the code was run)
+        run.vmId ??= found?.vm?.id;
+        let restart = false;
+        if (latest.current.connecting === "old kernel") {
+          // (the user may have restarted the kernel just now)
+          restart = (await isOldKernelGone()) !== true;
+          found = await lookIfNotRecent();
         }
-        if (run.vmId == null) {
-          // (not known yet when the code was run)
-          const deadline = Date.now() + FIRST_LOAD_WAIT_MS;
-          while (
-            !latest.current.loaded &&
-            !removed &&
-            !signal.aborted &&
-            Date.now() < deadline
-          ) {
-            await new Promise((resolve) => setTimeout(resolve, 200));
-          }
-          run.vmId = lastLook.current?.vm?.id;
-        }
-        // (the user may have restarted the kernel just now)
-        const restart =
-          latest.current.connecting === "old kernel" &&
-          (await isOldKernelGone()) !== true;
-        const found =
-          run.vmId == null
-            ? lastLook.current
-            : (recentLook() ?? (await lookAgain()));
         if (removed || signal.aborted) return false;
         const { vm, problem: accessProblem } = found ?? {};
-        if (run.vmId != null && !accessProblem && vm?.id !== run.vmId) {
+        if (accessProblem) {
+          // the VM can't be used, or it isn't known which one this would be
+          explainRefusal(accessRefusal(accessProblem));
+          return false;
+        }
+        if (!found || vm?.id !== run.vmId) {
           refusal.current = false;
           actions.set_kernel_error?.(
             !found
@@ -418,17 +391,12 @@ function KernelVmChip({
           );
           return false;
         }
-        if (accessProblem) {
-          // the VM can't be used, or it isn't known which one this would be
-          explainRefusal(accessRefusal(accessProblem));
-          return false;
-        }
         if (!vm) return true; // not on a VM
         if (restart && latest.current.connecting === "old kernel") {
           explainRefusal(OLD_KERNEL_MESSAGE);
           return false;
         }
-        if (shownVm(kernel)?.ready) return true;
+        if (shownVm()?.ready) return true;
         if (keyRefused.current === vm.id) setTryKeyAgain((n) => n + 1);
         return await new Promise<boolean>((resolve) => {
           const cancel = () => {
@@ -450,12 +418,11 @@ function KernelVmChip({
           signal.addEventListener("abort", cancel);
         });
       },
-      async (runKernel) => {
+      errorExplained: async () => {
         // A run that failed because the VM stopped (or is not reachable yet)
         // is explained here (the chip and its dialog), not by the raw SSH
         // errors. Look now: the regular refresh may not have seen it yet.
         // (A remote kernel on another host has no VM to explain anything.)
-        if (runKernel !== kernel) return false;
         const { vm, state, connecting } = latest.current;
         if (
           vm &&
@@ -471,9 +438,9 @@ function KernelVmChip({
           return false;
         }
       },
-      shownVm,
-      async () => recentLook() ?? (await lookAgain()),
-    );
+      vm: shownVm,
+      look: lookIfNotRecent,
+    });
     return () => {
       removed = true;
       removeGate();

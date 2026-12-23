@@ -35,6 +35,8 @@ import { JupyterActions } from "../browser-actions";
 import { NBGraderActions } from "../nbgrader/actions";
 import { whyNotRunOnKernel } from "../remote-kernel-check";
 
+const VM = "reflect-vm"; // the kernel
+
 describe("JupyterActions run queue cleanup", () => {
   it("finishes an empty cell after it is queued behind another run", async () => {
     const actions: any = new JupyterActions("jupyter-run-queue-test", {
@@ -108,7 +110,7 @@ describe("JupyterActions run queue cleanup", () => {
       getStore: jest.fn(() => undefined),
       removeActions: jest.fn(),
     } as any);
-    let kernel: string | undefined = "reflect-vm";
+    let kernel: string | undefined = VM;
     let state = fromJS({
       cells: {
         a: { id: "a", cell_type: "code", input: "1+1", state: "done", pos: 0 },
@@ -122,7 +124,9 @@ describe("JupyterActions run queue cleanup", () => {
       },
     };
     actions.runDebug = jest.fn();
-    actions.set_kernel_error = jest.fn();
+    actions.set_kernel_error = jest.fn((kernel_error: string) => {
+      state = state.merge({ kernel_error });
+    });
     actions.set_local_runtime_cell_state = jest.fn(
       (id: string, patch: object) => {
         state = state.mergeIn(["cells", id], patch);
@@ -151,16 +155,16 @@ describe("JupyterActions run queue cleanup", () => {
     const { actions, state } = gateActions();
     let open: (run: boolean) => void = () => {};
     const gate = jest.fn(
-      (_kernel: string) => new Promise<boolean>((resolve) => (open = resolve)),
+      (_run: object) => new Promise<boolean>((resolve) => (open = resolve)),
     );
-    actions.setRunGate(gate);
+    actions.setRunGate({ kernel: VM, gate });
     const run = actions.runCells(["a"]);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(gate).toHaveBeenCalledWith(
-      "reflect-vm",
-      expect.any(AbortSignal),
-      expect.objectContaining({ kernel: "reflect-vm", vmId: undefined }),
-    );
+    expect(gate).toHaveBeenCalledWith({
+      kernel: VM,
+      vmId: undefined,
+      signal: expect.any(AbortSignal),
+    });
     // waiting: the cell shows as queued and nothing ran yet
     expect(state().get("pendingCells").has("a")).toBe(true);
     expect(actions.getJupyterClient).not.toHaveBeenCalled();
@@ -171,7 +175,7 @@ describe("JupyterActions run queue cleanup", () => {
 
   it("drops a run (and the runs queued behind it) when the gate declines", async () => {
     const { actions, state } = gateActions();
-    const remove = actions.setRunGate(async () => false);
+    const remove = actions.setRunGate({ kernel: VM, gate: async () => false });
     actions.runQueue.push([["a"], {}]);
     await actions.runCells(["a"]);
     expect(actions.getJupyterClient).not.toHaveBeenCalled();
@@ -186,8 +190,11 @@ describe("JupyterActions run queue cleanup", () => {
   it("does not run cells when the gate itself fails, and shows why", async () => {
     const { actions, state } = gateActions();
     actions.set_error = jest.fn();
-    actions.setRunGate(async () => {
-      throw Error("gate failed");
+    actions.setRunGate({
+      kernel: VM,
+      gate: async () => {
+        throw Error("gate failed");
+      },
     });
     actions.runQueue.push([["a"], {}]);
     await actions.runCells(["a"]);
@@ -211,7 +218,11 @@ describe("JupyterActions run queue cleanup", () => {
       }));
       actions.set_error = jest.fn();
       const errorExplained = jest.fn(async () => explained);
-      actions.setRunGate(async () => true, errorExplained);
+      actions.setRunGate({
+        kernel: VM,
+        gate: async () => true,
+        errorExplained,
+      });
       await actions.runCells(["a"]);
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(errorExplained).toHaveBeenCalled();
@@ -231,9 +242,16 @@ describe("JupyterActions run queue cleanup", () => {
     }));
     actions.set_error = jest.fn();
     const errorExplained = jest.fn(async () => true);
-    actions.setRunGate(async () => true, errorExplained);
+    actions.setRunGate({ kernel: VM, gate: async () => true, errorExplained });
+    const ofOther = jest.fn(async () => true);
+    actions.setRunGate({
+      kernel: "reflect-other",
+      gate: async () => true,
+      errorExplained: ofOther,
+    });
     await actions.runCells(["a"]);
-    expect(errorExplained).toHaveBeenCalledWith("reflect-vm");
+    expect(errorExplained).toHaveBeenCalledTimes(1);
+    expect(ofOther).not.toHaveBeenCalled();
   });
 
   /** a kernel that a signal stops, and whose notebook has cells a, b and c */
@@ -278,7 +296,7 @@ describe("JupyterActions run queue cleanup", () => {
     actions.jupyterClient = client; // (connected before)
     const gates: { open: (run: boolean) => void; signal: AbortSignal }[] = [];
     const gate = jest.fn(
-      (_kernel: string, signal: AbortSignal) =>
+      ({ signal }: { signal: AbortSignal }) =>
         new Promise<boolean>((resolve) => {
           gates.push({ open: resolve, signal });
           signal.addEventListener("abort", () => resolve(false));
@@ -293,7 +311,7 @@ describe("JupyterActions run queue cleanup", () => {
     const { actions, state } = all;
     haltable(actions);
     const { ran, gate, gates } = runnable(all);
-    const remove = actions.setRunGate(gate);
+    const remove = actions.setRunGate({ kernel: VM, gate });
     const held = actions.runCells(["a"]);
     await actions.runCells(["b"]);
     await tick();
@@ -303,7 +321,7 @@ describe("JupyterActions run queue cleanup", () => {
       return { halted: true };
     });
     project.conatApi = () => ({ jupyter: { haltKernelIf } });
-    const meant = { identity: "kernel-1", kernel: "reflect-vm" };
+    const meant = { identity: "kernel-1", kernel: VM };
     await expect(actions.endKernelIf(meant)).resolves.toBe(true);
     expect(haltKernelIf).toHaveBeenCalledWith({
       path: "notebook.ipynb",
@@ -328,7 +346,7 @@ describe("JupyterActions run queue cleanup", () => {
     haltable(actions);
     actions.clear_all_cell_run_state = jest.fn();
     const signal = jest.fn();
-    const meant = { identity: "kernel-1", kernel: "reflect-vm" };
+    const meant = { identity: "kernel-1", kernel: VM };
     project.conatApi = () => ({
       jupyter: { signal, haltKernelIf: async () => ({ halted: false }) },
     });
@@ -377,7 +395,7 @@ describe("JupyterActions run queue cleanup", () => {
           signal: () => new Promise((resolve) => (answer = resolve)),
         },
       });
-      actions.setRunGate(gate);
+      actions.setRunGate({ kernel: VM, gate });
       const held = actions.runCells(["a"]);
       await actions.runCells(["b"]);
       await tick();
@@ -406,7 +424,7 @@ describe("JupyterActions run queue cleanup", () => {
       const { actions, state } = all;
       haltable(actions);
       const { client } = runnable(all);
-      if (gated) actions.setRunGate(async () => true);
+      if (gated) actions.setRunGate({ kernel: VM, gate: async () => true });
       const ran: string[] = [];
       const finish: (() => void)[] = [];
       client.run = async (cells: any) => {
@@ -439,6 +457,75 @@ describe("JupyterActions run queue cleanup", () => {
       finish[1]();
       await tick();
       expect(ran).toEqual(["a", "c"]);
+    });
+  }
+
+  // the way that the last run ends, if not quietly
+  const badEnds: [
+    string,
+    (a: { actions: any; fail: any; error: any }) => void,
+  ][] = [
+    ["reports the error to its cell", ({ error }) => error()],
+    ["throws", ({ fail }) => fail(Error("KeyboardInterrupt"))],
+    [
+      "is lost with the project's runtime",
+      ({ actions, fail }) => {
+        const client = actions.jupyterClient;
+        client.close = () => {
+          client.socket.state = "closed";
+          fail(Error("closed"));
+        };
+        actions.handleProjectRuntimeChange({
+          id: "r",
+          reason: "project_runtime_changed",
+        });
+      },
+    ],
+  ];
+  for (const [how, end] of badEnds) {
+    it(`an interrupted run that ${how} takes only what was queued before the interrupt with it`, async () => {
+      for (const interrupted of [true, false]) {
+        const all = gateActions();
+        const { actions, state } = all;
+        haltable(actions);
+        const { client } = runnable(all);
+        actions.getOutputHandler = () => ({ process() {}, done() {} });
+        project.conatApi = () => ({ jupyter: { signal: async () => ({}) } });
+        const ran: string[] = [];
+        let fail!: (err: Error) => void;
+        let send!: (mesgs: object[]) => void;
+        client.run = async (cells: any, { run_id }: any = {}) => {
+          ran.push(...cells.map(({ id }) => id));
+          if (ran.length > 1) return (async function* () {})();
+          const message = new Promise<object[]>((resolve, reject) => {
+            fail = reject;
+            send = (mesgs) =>
+              resolve(mesgs.map((mesg) => ({ ...mesg, run_id })));
+          });
+          return (async function* () {
+            yield await message;
+          })();
+        };
+        const streaming = actions.runCells(["a"]);
+        await tick();
+        await actions.runCells(["b"]);
+        if (interrupted) {
+          const signalled = actions.signal();
+          await actions.runCells(["c"]);
+          await signalled;
+          expect(state().get("pendingCells").toArray()).toEqual(["c"]);
+        }
+        const error = () =>
+          send([{ id: "a", msg_type: "error", content: { evalue: "" } }]);
+        end({ actions, fail, error });
+        await streaming;
+        await tick();
+        await tick();
+        expect(ran).toEqual(interrupted ? ["a", "c"] : ["a"]);
+        expect(actions.runQueue).toHaveLength(0);
+        expect(actions.runningNow).toBe(false);
+        expect(state().get("pendingCells").size).toBe(0);
+      }
     });
   }
 
@@ -486,7 +573,7 @@ describe("JupyterActions run queue cleanup", () => {
       actions.getJupyterClient = jest.fn(
         () => new Promise((resolve) => (connect = resolve)),
       );
-      actions.setRunGate(gate);
+      actions.setRunGate({ kernel: VM, gate });
       const held = actions.runCells(["a"]);
       await actions.runCells(["b"]);
       await tick();
@@ -513,7 +600,7 @@ describe("JupyterActions run queue cleanup", () => {
     );
     const run = actions.runCells(["a"]);
     await tick();
-    actions.setRunGate(gate);
+    actions.setRunGate({ kernel: VM, gate });
     connect(client);
     await tick();
     expect(ran).toEqual([]);
@@ -524,11 +611,9 @@ describe("JupyterActions run queue cleanup", () => {
 
   // Whatever the gates say: they all let every run pass here.
   describe("a run made for a VM, with gates that decline nothing", () => {
-    const VM = "reflect-vm";
     const shows =
-      (id: string, ready = true, of = VM) =>
-      (kernel: string) =>
-        kernel === of ? { id, ready } : undefined;
+      (id: string, ready = true) =>
+      () => ({ id, ready });
 
     function setup() {
       const all = gateActions();
@@ -536,9 +621,9 @@ describe("JupyterActions run queue cleanup", () => {
       haltable(actions);
       const { ran, client } = runnable(all);
       project.conatApi = () => ({ jupyter: { signal: async () => ({}) } });
-      const gate = jest.fn(async () => true);
-      const open = (vm: (kernel: string) => any) =>
-        actions.setRunGate(gate, undefined, vm);
+      const gate = jest.fn(async (_run: object) => true);
+      const open = (vm: () => any, kernel = VM) =>
+        actions.setRunGate({ kernel, gate, vm });
       // the project starts, or the connection to it is made, when told to
       const slow = (what: "waitUntilProjectIsRunning" | "getJupyterClient") => {
         let done!: () => void;
@@ -552,7 +637,7 @@ describe("JupyterActions run queue cleanup", () => {
         return done;
       };
       const said = () => actions.set_kernel_error.mock.lastCall?.[0];
-      return { ...all, ran, gate, open, slow, said };
+      return { ...all, ran, client, gate, open, slow, said };
     }
     type Setup = ReturnType<typeof setup>;
 
@@ -569,7 +654,7 @@ describe("JupyterActions run queue cleanup", () => {
       [
         "the kernel becomes that of another VM",
         ({ chooseKernel, open }) => {
-          open(shows("vm-2", true, "reflect-2"));
+          open(shows("vm-2"), "reflect-2");
           chooseKernel("reflect-2");
         },
         "kernel was changed",
@@ -577,7 +662,7 @@ describe("JupyterActions run queue cleanup", () => {
       [
         "the kernel becomes another one on the same VM",
         ({ chooseKernel, open }) => {
-          open(shows("vm-1", true, "reflect-2"));
+          open(shows("vm-1"), "reflect-2");
           chooseKernel("reflect-2");
         },
         "kernel was changed",
@@ -587,7 +672,7 @@ describe("JupyterActions run queue cleanup", () => {
         "only a view of another kernel is left",
         ({ open }, close) => {
           close();
-          open(shows("vm-1", true, "reflect-2"));
+          open(shows("vm-1"), "reflect-2");
         },
         "No open view",
       ],
@@ -620,6 +705,127 @@ describe("JupyterActions run queue cleanup", () => {
         undefined,
       ],
     ];
+    /** a collaborator's change of the kernel, as it comes from the synced file */
+    function syncs({ actions, chooseKernel }: Setup, kernel: string) {
+      Object.assign(actions.store, {
+        get_kernel_info: () => undefined,
+        emit: () => {},
+      });
+      actions.syncdb.get_one = () => fromJS({ type: "settings", kernel });
+      actions.setState = (patch: any) => {
+        if ("kernel" in patch) chooseKernel(patch.kernel);
+      };
+      actions.set_cm_options = actions.check_select_kernel = () => {};
+      actions.get_runtime_setting = () => undefined;
+      actions.__syncdb_change(fromJS([{ type: "settings" }]));
+    }
+
+    it("is dropped if a collaborator changes the kernel, also if it is changed back at once", async () => {
+      for (const kernel of [VM, "python3"]) {
+        for (const back of [true, false]) {
+          for (const during of [
+            "waitUntilProjectIsRunning",
+            "getJupyterClient",
+            "another run",
+          ] as const) {
+            const all = setup();
+            const { actions, ran, open, slow, said, client } = all;
+            all.chooseKernel(kernel);
+            if (kernel === VM) open(shows("vm-1"));
+            let done!: () => void;
+            if (during === "another run") {
+              const running = new Promise<void>((resolve) => (done = resolve));
+              client.run = async (cells: any) => {
+                ran.push(...cells.map(({ id }) => [id]));
+                return (async function* () {
+                  await running;
+                })();
+              };
+            } else done = slow(during);
+            const run = actions.runCells(["a"]);
+            await tick();
+            await actions.runCells(["b"]);
+            syncs(all, "ir");
+            if (back) syncs(all, kernel);
+            done();
+            await run;
+            await tick();
+            expect(ran.map(([id]) => id)).toEqual(
+              during === "another run" ? ["a"] : [],
+            );
+            expect(said()).toContain("kernel was changed");
+            if (!back) continue;
+            // (control) what is run after that, and other changes of the settings
+            actions.runCells(["c"]);
+            syncs(all, kernel);
+            await tick();
+            await tick();
+            expect(ran.at(-1)[0]).toBe("c");
+          }
+        }
+      }
+    });
+
+    describe("that wasn't known yet when the user ran the code", () => {
+      const all = (actions: any) => actions.restartThenRunAll(true);
+      const some = (actions: any) => actions.runCells(["a"]);
+      for (const [what, start] of [
+        ["a run", some],
+        ["restart and run all", all],
+      ] as const) {
+        const begin = () => {
+          const all = setup();
+          const { actions } = all;
+          actions.store.get_cell_list = () => fromJS(["a", "b", "c"]);
+          let id: string | undefined;
+          let ready = false;
+          const older = jest.fn(async () => (ready = true));
+          actions.setRunGate({
+            kernel: VM,
+            gate: older,
+            vm: () => (id ? { id, ready } : undefined),
+          });
+          const learn = () => (id = "vm-1");
+          return { ...all, older, learn };
+        };
+
+        it(`goes to the gate of the view that knows it by then: ${what}`, async () => {
+          const { actions, ran, gate, open, slow, older, learn } = begin();
+          open(() => undefined);
+          open(shows("vm-2"), "reflect-2");
+          const done = slow("waitUntilProjectIsRunning");
+          const run = start(actions);
+          await tick();
+          learn();
+          done();
+          await run;
+          expect(older).toHaveBeenCalledTimes(1);
+          expect(older).toHaveBeenCalledWith(
+            expect.objectContaining({ vmId: "vm-1" }),
+          );
+          expect(gate).not.toHaveBeenCalled();
+          expect(ran.length).toBeGreaterThan(0);
+        });
+
+        it(`is not sent if a view knows it only after another one let it pass: ${what}`, async () => {
+          const { actions, ran, said, older, learn } = begin();
+          const newest = jest.fn(async () => {
+            learn();
+            return true;
+          });
+          for (const vm of [() => undefined, () => null]) {
+            actions.setRunGate({ kernel: VM, gate: newest, vm });
+          }
+          await start(actions);
+          expect(newest).toHaveBeenCalledTimes(1);
+          expect(older).not.toHaveBeenCalled();
+          expect(ran).toEqual([]);
+          expect(said()).toContain("could not be confirmed");
+          expect(actions.runQueue).toHaveLength(0);
+        });
+      }
+    });
+
     for (const during of [
       "waitUntilProjectIsRunning",
       "getJupyterClient",
@@ -673,6 +879,22 @@ describe("JupyterActions run queue cleanup", () => {
       "waitUntilProjectIsRunning",
       "getJupyterClient",
     ] as const) {
+      it(`takes nothing with it that was queued after it was interrupted during ${during}`, async () => {
+        const { actions, ran, open, slow, said } = setup();
+        open(shows("vm-1"));
+        const done = slow(during);
+        const run = actions.runCells(["a"]);
+        await actions.runCells(["b"]);
+        await tick();
+        void actions.signal();
+        await actions.runCells(["c"]);
+        done();
+        await run;
+        await tick();
+        expect(ran.map(([id]) => id)).toEqual(["c"]);
+        expect(said()).toBeUndefined();
+      });
+
       it(`is dropped as well if it isn't known yet to be for a VM: ${during}`, async () => {
         for (const [change, message] of [
           [({ actions }: Setup) => actions.signal(), undefined],
@@ -734,16 +956,39 @@ describe("JupyterActions run queue cleanup", () => {
             }
             expect(said()).toContain(message);
             expect(actions.runQueue).toHaveLength(0);
-            // over once code runs again
+            // over once code runs again, unless it says something else by then
+            const other = "the kernel ran out of memory";
+            if (vm == null) actions.set_kernel_error(other);
             actions[during] = before;
             await actions.runCells(["a"]);
             expect(ran).toHaveLength(1);
-            expect(said()).toBe("");
+            expect(said()).toBe(vm == null ? other : "");
+            actions.set_kernel_error(other);
+            await actions.runCells(["a"]);
+            expect(said()).toBe(other);
             close?.();
           }
         }
       });
     }
+
+    it("says what the error is if it isn't one of the connection", async () => {
+      const { actions, ran, said } = setup();
+      actions.ensureKernelForRun = async () => {
+        throw Error("no such kernel");
+      };
+      actions.waitUntilProjectIsRunning = async () => {
+        actions.jupyterClient = undefined;
+      };
+      const kernel = actions.store.get;
+      actions.store.get = (key: string) =>
+        key === "kernel" ? undefined : kernel(key);
+      await actions.runCells(["a"]);
+      expect(ran).toEqual([]);
+      expect(said()).toContain("did not run");
+      expect(said()).toContain("no such kernel");
+      expect(said()).not.toContain("connection");
+    });
 
     describe("when the kernel is restarted first, to run all cells", () => {
       const ways: [string, (actions: any) => Promise<void>][] = [
@@ -848,7 +1093,7 @@ describe("JupyterActions run queue cleanup", () => {
           for (const vm of [
             shows("vm-1", false),
             // the views disagree
-            (kernel: string) => shows("vm-2")(kernel),
+            shows("vm-2"),
           ]) {
             const { sent, result, open, said, setState } = asks();
             open(shows("vm-1", false));
@@ -872,15 +1117,73 @@ describe("JupyterActions run queue cleanup", () => {
             const { actions, sent, result } = asks();
             let ready = false;
             const look = jest.fn(async () => (ready = nowReady));
-            actions.setRunGate(
-              async () => true,
-              undefined,
-              (kernel: string) => shows("vm-1", ready)(kernel),
+            actions.setRunGate({
+              kernel: VM,
+              gate: async () => true,
+              vm: () => ({ id: "vm-1", ready }),
               look,
-            );
+            });
             await result();
             expect(look).toHaveBeenCalledTimes(1);
             expect(sent).toHaveBeenCalledTimes(nowReady ? 1 : 0);
+          }
+        });
+
+        it(`${name} is for the kernel of when it is sent, unless that changed or it was cancelled`, async () => {
+          for (const [first, change, looked, times] of [
+            // it may start only a kernel that was looked at
+            ["python3", ({ chooseKernel }) => chooseKernel(VM), 0, 0],
+            [undefined, ({ chooseKernel }) => chooseKernel(VM), 1, 0],
+            [undefined, ({ chooseKernel }) => chooseKernel("ir"), 0, 1],
+            ["python3", ({ actions }) => void actions.signal(), 0, 0],
+            [VM, ({ actions }) => void actions.signal(), 0, 0],
+            ["python3", () => {}, 0, 1],
+          ] as [string | undefined, (all: any) => void, number, number][]) {
+            jest.mocked(whyNotRunOnKernel).mockClear();
+            jest.mocked(whyNotRunOnKernel).mockResolvedValue("it is stopped");
+            const all = asks();
+            const { actions, chooseKernel, sent, result } = all;
+            chooseKernel(first);
+            const api = await actions.jupyterApi();
+            let answer!: () => void;
+            actions.jupyterApi = () =>
+              new Promise((resolve) => (answer = () => resolve(api)));
+            const asking = result();
+            change(all);
+            answer();
+            if (times === 0) expect(await asking).toBe(refused);
+            else await asking;
+            expect(sent).toHaveBeenCalledTimes(times);
+            expect(whyNotRunOnKernel).toHaveBeenCalledTimes(looked);
+          }
+          // the same while the VM is looked at
+          for (const change of [
+            ({ chooseKernel }) => chooseKernel("python3"),
+            ({ actions }) => void actions.signal(),
+          ]) {
+            const all = asks();
+            jest.mocked(whyNotRunOnKernel).mockImplementation(async () => {
+              change(all);
+              return undefined;
+            });
+            expect(await all.result()).toBe(refused);
+            expect(all.sent).not.toHaveBeenCalled();
+          }
+          jest.mocked(whyNotRunOnKernel).mockReset();
+        });
+
+        it(`${name} goes to a VM that a view finds only now, if that is ready`, async () => {
+          for (const ready of [true, false]) {
+            const { actions, sent, result } = asks();
+            let vm: any = undefined;
+            actions.setRunGate({
+              kernel: VM,
+              gate: async () => true,
+              vm: () => vm,
+              look: async () => (vm = { id: "vm-1", ready }),
+            });
+            await result();
+            expect(sent).toHaveBeenCalledTimes(ready ? 1 : 0);
           }
         });
 
@@ -909,17 +1212,18 @@ describe("JupyterActions run queue cleanup", () => {
     });
 
     it("goes to the newest view that knows the VM", async () => {
-      const behind: [string, (kernel: string) => any][] = [
-        ["shows another kernel", shows("vm-2", true, "reflect-2")],
-        ["has not looked yet", () => undefined],
+      const behind = [
+        // it shows another kernel, or has not looked yet
+        { kernel: "reflect-2", vm: shows("vm-2") },
+        { kernel: VM, vm: () => undefined },
       ];
-      for (const [, vm] of behind) {
+      for (const view of behind) {
         const { actions, ran, gate, open } = setup();
         const oldest = jest.fn(async () => true);
-        actions.setRunGate(oldest, undefined, shows("vm-1"));
+        actions.setRunGate({ kernel: VM, gate: oldest, vm: shows("vm-1") });
         open(shows("vm-1"));
         const declines = jest.fn(async () => false);
-        actions.setRunGate(declines, undefined, vm);
+        actions.setRunGate({ ...view, gate: declines });
         await actions.runCells(["a"]);
         expect(ran).toHaveLength(1);
         expect(gate).toHaveBeenCalledTimes(1);
@@ -930,7 +1234,11 @@ describe("JupyterActions run queue cleanup", () => {
       const { actions, ran, gate, open } = setup();
       open(shows("vm-1"));
       const declines = jest.fn(async () => false);
-      actions.setRunGate(declines, undefined, shows("vm-1", false));
+      actions.setRunGate({
+        kernel: VM,
+        gate: declines,
+        vm: shows("vm-1", false),
+      });
       await actions.runCells(["a"]);
       expect(ran).toEqual([]);
       expect(declines).toHaveBeenCalledTimes(1);
@@ -981,7 +1289,7 @@ describe("JupyterActions run queue cleanup", () => {
     const { actions } = all;
     haltable(actions);
     const { ran, gate, gates } = runnable(all);
-    actions.setRunGate(gate);
+    actions.setRunGate({ kernel: VM, gate });
     const held = actions.runCells(["a", "b", "c"]);
     await tick();
     const cell = (id: string, extra: object) => ({
@@ -1009,8 +1317,8 @@ describe("JupyterActions run queue cleanup", () => {
       const { actions } = all;
       const { ran, gate, gates } = runnable(all);
       const other = jest.fn(gate);
-      const removeOther = actions.setRunGate(other);
-      const removeNewest = actions.setRunGate(gate);
+      const removeOther = actions.setRunGate({ kernel: VM, gate: other });
+      const removeNewest = actions.setRunGate({ kernel: VM, gate });
       const held = actions.runCells(["a"]);
       await tick();
       expect(other).not.toHaveBeenCalled();
@@ -1031,16 +1339,20 @@ describe("JupyterActions run queue cleanup", () => {
         const all = gateActions();
         const { actions, chooseKernel } = all;
         const { ran, gate, gates } = runnable(all);
-        const remove = actions.setRunGate(gate, undefined, () => ({
-          id: "vm-1",
-          ready: false,
-        }));
+        const remove = actions.setRunGate({
+          kernel: VM,
+          gate,
+          vm: () => ({ id: "vm-1", ready: false }),
+        });
         const held = actions.runCells(["a"]);
         await tick();
         remove();
         if (another) {
           chooseKernel("reflect-other");
-          actions.setRunGate(async () => true);
+          actions.setRunGate({
+            kernel: "reflect-other",
+            gate: async () => true,
+          });
         }
         gates[0].open(false);
         await held;

@@ -82,7 +82,7 @@ const vm = (id: string, state = "ready", start = 1) => ({
 function project(
   rows: ReturnType<typeof vm>[] | Error,
   short: string | undefined = rows instanceof Error
-    ? undefined
+    ? "vm1"
     : rows[0]?.id.replace("-", ""),
 ) {
   if (rows instanceof Error) {
@@ -535,6 +535,115 @@ describe("a newer view that is behind", () => {
     expect(run).not.toHaveBeenCalled();
     expect(refusal(actions)).toContain("did not run");
   });
+});
+
+describe("a VM that wasn't known when the user ran the code", () => {
+  it("is waited for, whichever view knows it by the time that the project is up", async () => {
+    for (const newest of ["another kernel", "failed", "pending"]) {
+      const lookups: ((rows: any) => void)[] = [];
+      project([vm("vm-1", "stopped")]);
+      jest
+        .mocked(listKernelVms)
+        .mockImplementation(
+          () => new Promise((resolve) => lookups.push(resolve)),
+        );
+      const { actions, run } = notebook();
+      const older = render(<View actions={actions} />);
+      await pass(100);
+      if (newest === "failed") {
+        jest.mocked(listKernelVms).mockRejectedValueOnce(Error("offline"));
+      }
+      const newer = render(
+        <View
+          actions={actions}
+          kernel={newest === "another kernel" ? "reflect-other" : KERNEL}
+        />,
+      );
+      await pass(100);
+      let up!: () => void;
+      actions.waitUntilProjectIsRunning = () =>
+        new Promise<void>((resolve) => (up = resolve));
+      const ran = actions.runCells(["a"]);
+      await pass(100);
+      lookups[0]([vm("vm-1", "stopped")]);
+      await pass(100);
+      expect(older.container.textContent).toContain("VM stopped");
+      expect(newer.container.textContent).toBe("");
+      up();
+      await pass(1_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(older.container.textContent).toContain("a run is waiting");
+      project([vm("vm-1")]);
+      for (let i = 0; i < 8; i++) await pass(1_000);
+      await ran;
+      expect(run).toHaveBeenCalledTimes(1);
+      older.unmount();
+      newer.unmount();
+    }
+  });
+});
+
+describe("a kernel that was not on a VM and is set up on one, that is stopped", () => {
+  const setup = async () => {
+    registered("lab");
+    project([vm("vm-1", "stopped")]);
+    const { actions, run } = notebook();
+    const view = render(<View actions={actions} />);
+    await pass(1_000);
+    actions.waitUntilProjectIsRunning = async () => {};
+    const api = {
+      complete: jest.fn(async () => ({ status: "error" })),
+      introspect: jest.fn(async () => ({ status: "error" })),
+      getConnectionFile: jest.fn(async () => "file"),
+    };
+    Object.assign(actions, {
+      jupyterApi: async () => api,
+      setState: jest.fn(),
+      getFrameActions: () => undefined,
+    });
+    return { actions, run, view, api };
+  };
+
+  it("runs nothing there until that VM is up", async () => {
+    const { actions, run, view } = await setup();
+    // (control)
+    void actions.runCells(["a"]);
+    await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    registered("hs2");
+    await pass(25_000);
+    void actions.runCells(["b"]);
+    await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(view.container.textContent).toContain("a run is waiting");
+    project([vm("vm-1")]);
+    for (let i = 0; i < 8; i++) await pass(1_000);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  const requests: [string, (actions: any) => Promise<any>][] = [
+    ["complete", (actions) => actions.complete("x", 1, "a")],
+    ["introspect", (actions) => actions.introspect("x", 0)],
+    ["getConnectionFile", (actions) => actions.getConnectionFile()],
+  ];
+  for (const [name, ask] of requests) {
+    it(`does not start it there: ${name}`, async () => {
+      const { actions, api } = await setup();
+      void ask(actions).catch(() => {});
+      await pass(1_000);
+      expect(api[name]).toHaveBeenCalledTimes(1); // (control)
+      registered("hs2");
+      await pass(25_000);
+      void ask(actions).catch(() => {});
+      await pass(1_000);
+      expect(api[name]).toHaveBeenCalledTimes(1);
+      project([vm("vm-1")]);
+      for (let i = 0; i < 18; i++) await pass(1_000);
+      void ask(actions).catch(() => {});
+      await pass(1_000);
+      expect(api[name]).toHaveBeenCalledTimes(2);
+    });
+  }
 });
 
 describe("code that waits its turn", () => {

@@ -129,6 +129,11 @@ describe("code that is run without a notebook", () => {
       }
       expect(await why()).toContain("could not be confirmed");
     }
+    // nor if it can't be told whether it was started again
+    for (const ready_at of [undefined, null, "?"]) {
+      vms.mockResolvedValue([vm({ ready_at })]);
+      expect(await why()).toContain("could not be confirmed");
+    }
   });
 
   it("does not run if the VM can't be looked up, before or after", async () => {
@@ -150,8 +155,8 @@ describe("code that is run without a notebook", () => {
         [LOOKUP_VALID_MS - 1_000, true],
         [LOOKUP_VALID_MS + 1_000, false],
       ] as const) {
-        const known = [vm()];
-        vms
+        const known = new Map([["hs2", "vm1"]]);
+        aliases
           .mockResolvedValueOnce(known)
           .mockImplementationOnce(
             async () =>
@@ -184,6 +189,16 @@ describe("code that is run without a notebook", () => {
     expect(ssh).not.toHaveBeenCalled();
     vms.mockRejectedValue(Error("offline"));
     expect(await why("reflect-lab")).toBeUndefined();
+    expect(await why("reflect-unknown")).toContain("could not be looked up");
+    jest.useFakeTimers();
+    try {
+      vms.mockImplementation(never);
+      const said = why("reflect-lab");
+      await jest.advanceTimersByTimeAsync(LOOKUP_VALID_MS - 1_000);
+      expect(await said).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
     // a project without managed VMs, whatever its reflect says
     aliases.mockResolvedValue(new Map());
     targets.mockRejectedValue(Error("too old"));

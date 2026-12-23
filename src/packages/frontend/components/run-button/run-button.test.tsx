@@ -106,6 +106,8 @@ function vmIs(state: string) {
       id: "vm-1",
       name: "hs2",
       ssh_alias: "hs2",
+      instance_generation: 1,
+      ready_at: "2026-01-01T00:00:00Z",
       state,
       desired_state: state === "ready" ? "running" : "stopped",
     },

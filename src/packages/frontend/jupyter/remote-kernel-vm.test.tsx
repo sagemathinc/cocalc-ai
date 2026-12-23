@@ -17,6 +17,7 @@ import { isInsideKeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { FrameContext } from "@cocalc/frontend/frame-editors/frame-tree/frame-context";
 import userEvent from "@testing-library/user-event";
 import { vmForRemoteKernel } from "./remote-kernel-check";
+import type { KernelVmView, RunIntent } from "./browser-actions";
 import RemoteKernelVm from "./remote-kernel-vm";
 import {
   listKernelVms,
@@ -76,6 +77,8 @@ const vm = (state: string) =>
     owner_account_id: "me",
     ssh_alias: "hs2",
     public_hostname: "vm-0123.example.com",
+    instance_generation: 1,
+    ready_at: "2026-01-01T00:00:00Z",
     state,
     desired_state: state === "ready" ? "running" : "stopped",
   }) as any;
@@ -522,60 +525,41 @@ it("a start from the stopped dialog does not then ask about the same run while s
 });
 
 describe("the run gate", () => {
+  /** what the notebook would know of the view */
+  const viewOf = (actions: any): Required<KernelVmView> =>
+    actions.setRunGate.mock.lastCall[0];
+  const runOn = (signal = new AbortController().signal): RunIntent => ({
+    kernel: "reflect-hs2",
+    signal,
+  });
+
   function gated(initial: any) {
     (listKernelVms as jest.Mock).mockResolvedValue([initial]);
-    let gate:
-      | ((kernel: string, signal: AbortSignal, run: object) => Promise<boolean>)
-      | undefined;
-    let explained: ((kernel: string) => Promise<boolean>) | undefined;
-    const actions = {
-      ...kernelActions(),
-      setRunGate: jest.fn((g, e, _vm) => {
-        gate = g;
-        explained = e;
-        return () => {
-          if (gate === g) gate = undefined;
-        };
-      }),
-    };
+    const actions = { ...kernelActions(), setRunGate: jest.fn(() => () => {}) };
     const view = render(
       <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />,
     );
     return {
       actions,
       view,
-      run: (kernel = "reflect-hs2", signal = new AbortController().signal) =>
-        gate!(kernel, signal, {}),
-      explains: (kernel = "reflect-hs2") => explained!(kernel),
+      run: (signal?: AbortSignal) => viewOf(actions).gate(runOn(signal)),
+      explains: () => viewOf(actions).errorExplained(),
     };
   }
 
-  it("lets runs through at once while the VM runs, and for other kernels", async () => {
-    const { run } = gated(vm("ready"));
+  it("lets runs through at once while the VM runs", async () => {
+    const { actions, run } = gated(vm("ready"));
     await screen.findByText("VM running");
     await expect(run()).resolves.toBe(true);
-    await expect(run("python3")).resolves.toBe(true);
-  });
-
-  it("lets no run made for a VM through for another kernel", async () => {
-    const { actions } = gated(vm("ready"));
-    await screen.findByText("VM running");
-    const [gate, , shown] = actions.setRunGate.mock.lastCall!;
-    const { signal } = new AbortController();
-    const run = { kernel: "reflect-2", vmId: "vm-1" };
-    await expect(gate("reflect-2", signal, run)).resolves.toBe(false);
-    expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
-      expect.stringContaining("did not run"),
-    );
-    expect(shown("reflect-2")).toBeUndefined();
-    expect(shown("reflect-hs2")).toEqual({ id: "vm-1", ready: true });
+    expect(viewOf(actions).kernel).toBe("reflect-hs2");
+    expect(viewOf(actions).vm()).toEqual({ id: "vm-1", ready: true });
   });
 
   it("says that a VM is ready only while all of that is so", async () => {
     jest.useFakeTimers();
     try {
       const { actions } = gated(vm("ready"));
-      const shown = () => actions.setRunGate.mock.lastCall![2]("reflect-hs2");
+      const shown = () => viewOf(actions).vm();
       const ready = { id: "vm-1", ready: true };
       const notReady = { id: "vm-1", ready: false };
       await pass(100);
@@ -624,7 +608,7 @@ describe("the run gate", () => {
       });
       expect(shown()).toEqual(notReady);
       expect(listRemoteKernelTargets).toHaveBeenCalledTimes(read);
-      const look = actions.setRunGate.mock.lastCall![3];
+      const { look } = viewOf(actions);
       await act(async () => {
         void look();
         await jest.advanceTimersByTimeAsync(10);
@@ -658,10 +642,10 @@ describe("the run gate", () => {
     ] as const) {
       const { actions } = gated(vm("ready"));
       set();
-      const [, , shown, look] = actions.setRunGate.mock.lastCall!;
-      expect(shown("reflect-hs2")).toBeUndefined(); // (not looked yet)
+      const { vm: shown, look } = viewOf(actions);
+      expect(shown()).toBeUndefined(); // (not looked yet)
       await act(async () => void (await look()));
-      expect(shown("reflect-hs2")).toBe(expected);
+      expect(shown()).toBe(expected);
       cleanup();
       (listRemoteKernelTargets as jest.Mock).mockResolvedValue(targets);
       (listKernelVmAliases as jest.Mock).mockResolvedValue(aliases);
@@ -674,10 +658,9 @@ describe("the run gate", () => {
     const { signal } = new AbortController();
     const added = jest.spyOn(signal, "addEventListener");
     const removed = jest.spyOn(signal, "removeEventListener");
-    const gate = actions.setRunGate.mock.lastCall![0];
     let passed: Promise<boolean>;
     act(() => {
-      passed = gate("reflect-hs2", signal, { kernel: "reflect-hs2", signal });
+      passed = viewOf(actions).gate({ kernel: "reflect-hs2", signal });
     });
     await screen.findByText(/a run is waiting/);
     cleanup();
@@ -923,7 +906,7 @@ describe("the run gate", () => {
     const { run } = gated(vm("stopped"));
     await screen.findByText("VM stopped");
     const held = new AbortController();
-    const result = run("reflect-hs2", held.signal);
+    const result = run(held.signal);
     await screen.findByRole("dialog", { name: "hs2 is stopped" });
     act(() => held.abort());
     await expect(result).resolves.toBe(false);
@@ -1094,9 +1077,7 @@ describe("the run gate", () => {
         />,
       );
       await screen.findByText(/restart the kernel/);
-      const gate = actions.setRunGate.mock.lastCall![0];
-      const { signal } = new AbortController();
-      expect(await settled(gate("reflect-hs2", signal, {}))).toBe(false);
+      expect(await settled(viewOf(actions).gate(runOn()))).toBe(false);
     });
 
     it("asks about the kernel for the VM as it was when the code was run", async () => {
@@ -1106,13 +1087,8 @@ describe("the run gate", () => {
         actions.project.getLiveKernelIdentity.mockReturnValue(
           new Promise((resolve) => (answer = resolve)),
         );
-        const note: { vmId?: string } = {};
-        const { signal } = new AbortController();
-        const result = actions.setRunGate.mock.lastCall![0](
-          "reflect-hs2",
-          signal,
-          note,
-        );
+        const note = runOn();
+        const result = viewOf(actions).gate(note);
         await pass(100);
         // meanwhile the name becomes that of another VM, which is ready
         (listKernelVms as jest.Mock).mockResolvedValue([
@@ -1437,14 +1413,7 @@ describe("the run gate", () => {
     const { run, view } = gated(vm("stopped"));
     await screen.findByText("VM stopped");
     view.unmount();
-    let gate: any;
-    const actions = {
-      ...kernelActions(),
-      setRunGate: (g) => {
-        gate = g;
-        return () => {};
-      },
-    };
+    const actions = { ...kernelActions(), setRunGate: jest.fn(() => () => {}) };
     const ui = (isVisible: boolean) => (
       <Frame isVisible={isVisible}>
         <RemoteKernelVm project_id="p" kernel="reflect-hs2" actions={actions} />
@@ -1452,7 +1421,7 @@ describe("the run gate", () => {
     );
     const hidden = renderBare(ui(false));
     await screen.findByText("VM stopped");
-    void gate("reflect-hs2", new AbortController().signal, {});
+    void viewOf(actions).gate(runOn());
     await screen.findByText(/a run is waiting/);
     expect(screen.queryByRole("dialog")).toBeNull();
     hidden.rerender(ui(true));
@@ -1470,29 +1439,82 @@ describe("the run gate", () => {
     await expect(explains()).resolves.toBe(false);
   });
 
-  it("does not hold runs when the VMs can't be listed", async () => {
-    (listKernelVms as jest.Mock).mockRejectedValue(Error("no VMs here"));
-    let gate: any;
-    render(
-      <RemoteKernelVm
-        project_id="p"
-        kernel="reflect-hs2"
-        actions={
-          {
-            ...kernelActions(),
-            setRunGate: (g) => {
-              gate = g;
-              return () => {};
-            },
-          } as any
-        }
-      />,
-    );
-    const started = Date.now();
-    await expect(
-      gate("reflect-hs2", new AbortController().signal, {}),
-    ).resolves.toBe(true);
-    expect(Date.now() - started).toBeLessThan(5_000);
+  it("runs on a host that is no managed VM when the VMs can't be listed, but not if that can't be told", async () => {
+    for (const [host, known, passes] of [
+      ["lab", aliases, true],
+      ["hs2", new Map(), true],
+      ["hs2", aliases, false],
+    ] as const) {
+      (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
+        { name: "hs2", host },
+      ]);
+      (listKernelVmAliases as jest.Mock).mockResolvedValue(known);
+      const { actions, run } = gated(vm("ready"));
+      (listKernelVms as jest.Mock).mockRejectedValue(Error("offline"));
+      cleanup();
+      render(
+        <RemoteKernelVm
+          project_id="p"
+          kernel="reflect-hs2"
+          actions={actions}
+        />,
+      );
+      await expect(run()).resolves.toBe(passes);
+      if (passes) expect(actions.set_kernel_error).not.toHaveBeenCalled();
+      else {
+        expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
+          expect.stringContaining("could not be looked up"),
+        );
+      }
+      cleanup();
+    }
+  });
+
+  it("goes by an answer that it isn't on a VM only for a while", async () => {
+    jest.useFakeTimers();
+    try {
+      (listRemoteKernelTargets as jest.Mock).mockResolvedValue([
+        { name: "hs2", host: "lab" },
+      ]);
+      const { actions, run } = gated(vm("stopped"));
+      const read = () =>
+        (listRemoteKernelTargets as jest.Mock).mock.calls.length;
+      await pass(1_000);
+      expect(viewOf(actions).vm()).toBeNull();
+      const before = read();
+      expect(await settled(run())).toBe(true);
+      expect(read()).toBe(before);
+      // set up on a VM since, e.g. in another browser
+      (listRemoteKernelTargets as jest.Mock).mockResolvedValue(targets);
+      await pass(25_000);
+      expect(viewOf(actions).vm()).toBeUndefined();
+      const run2 = runOn();
+      expect(await settled(viewOf(actions).gate(run2))).toBeUndefined();
+      expect(run2.vmId).toBe("vm-1");
+      expect(read()).toBe(before + 1);
+      await screen.findByRole("dialog", { name: "hs2 is stopped" });
+    } finally {
+      await realTimers();
+    }
+  });
+
+  it("never takes a VM for ready if its start can't be told from another", async () => {
+    jest.useFakeTimers();
+    try {
+      for (const ready_at of [undefined, null, "?", "2026-01-01T00:00:00Z"]) {
+        const { actions } = gated({ ...vm("ready"), ready_at });
+        await pass(1_000);
+        await pass(6_000);
+        expect(checkVmSsh).toHaveBeenCalled();
+        expect(viewOf(actions).vm()).toEqual({
+          id: "vm-1",
+          ready: ready_at === "2026-01-01T00:00:00Z",
+        });
+        cleanup();
+      }
+    } finally {
+      await realTimers();
+    }
   });
 
   it("does not take another kernel's running VM for this one coming up", async () => {
@@ -1525,7 +1547,6 @@ describe("the run gate", () => {
     await screen.findByText(/VM running/);
     // (control) still running: a real error, shown as usual
     await expect(explains()).resolves.toBe(false);
-    await expect(explains("python3")).resolves.toBe(false);
     // stopped meanwhile, before the regular refresh noticed
     (listKernelVms as jest.Mock).mockResolvedValue([
       { ...vm("stopping"), desired_state: "stopped" },

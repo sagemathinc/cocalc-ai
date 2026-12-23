@@ -25,6 +25,9 @@ import {
 // strength of it: all of it, the kernel's registration as well as the VM, from
 // when it was asked for.
 export const LOOKUP_VALID_MS = 20_000;
+// How long the VMs may take to be listed: less, so that a lookup can still count
+// if the project alone tells that the kernel isn't on one.
+const LIST_VMS_MS = LOOKUP_VALID_MS / 2;
 
 function remoteKernelHost(
   kernel: string,
@@ -74,11 +77,12 @@ export function remoteKernelVmState(
 
 /** Tells the starts of a VM apart. A start sets ready_at, also if it starts the
  * same provider instance again (whose running_at stays as it was then); a new
- * instance has another generation. */
+ * instance has another generation. Without ready_at, that can't be told. */
 export function vmStart(
   vm: Pick<ComputeVm, "id" | "instance_generation" | "ready_at">,
-): string {
+): string | undefined {
   const readyAt = new Date(vm.ready_at ?? NaN).valueOf();
+  if (Number.isNaN(readyAt)) return;
   return `${vm.id}/${vm.instance_generation}/${readyAt}`;
 }
 
@@ -116,28 +120,32 @@ export function kernelRegistration(
   return asked;
 }
 
-interface ProjectSide {
-  registration?: Registration;
-  aliases?: ReturnType<typeof listKernelVmAliases>;
-}
-
-/** Look up the VM of a remote kernel, reading all of it now unless given a part.
- * Throws if any part fails. */
+/** Look up the VM of a remote kernel, reading its registration again, too, unless
+ * given.
+ * Throws if any part fails, unless the project alone says that the kernel isn't
+ * on a managed VM: its SSH config has no such host. */
 export async function lookAtKernelVm(
   project_id: string,
   kernel: string,
-  {
-    registration = kernelRegistration(project_id, { again: true }),
-    aliases = listKernelVmAliases(project_id),
-  }: ProjectSide = {},
+  registration = kernelRegistration(project_id, { again: true }),
 ): Promise<KernelVmLook> {
   const at = Math.min(Date.now(), registration.at);
-  const [found, vms, known] = await Promise.all([
-    registration.targets,
-    listKernelVms(project_id),
-    aliases,
-  ]);
-  return { ...vmForRemoteKernel(kernel, found, vms, known), at };
+  const aliases = listKernelVmAliases(project_id);
+  try {
+    const [found, vms, known] = await Promise.all([
+      registration.targets,
+      withTimeout(listKernelVms(project_id), LIST_VMS_MS),
+      aliases,
+    ]);
+    return { ...vmForRemoteKernel(kernel, found, vms, known), at };
+  } catch (err) {
+    const known = await aliases;
+    if (known.size > 0) {
+      const host = remoteKernelHost(kernel, await registration.targets);
+      if (!host || known.has(host.toLowerCase())) throw err;
+    }
+    return { at };
+  }
 }
 
 export function lookIsRecent(look: KernelVmLook | undefined): boolean {
@@ -156,6 +164,7 @@ export function kernelVmReady(
     lookIsRecent(look) &&
     !look.problem &&
     remoteKernelVmState(look.vm) === "running" &&
+    answered != null &&
     answered === vmStart(look.vm)
   );
 }
@@ -175,22 +184,15 @@ export async function whyNotRunOnKernel(
   kernel: string | null | undefined,
 ): Promise<string | undefined> {
   if (!kernel?.startsWith("reflect-")) return;
-  const lookNow = async (side?: ProjectSide) =>
-    await withTimeout(
-      lookAtKernelVm(project_id, kernel, side),
-      LOOKUP_VALID_MS,
-    );
+  const lookNow = async () =>
+    await withTimeout(lookAtKernelVm(project_id, kernel), LOOKUP_VALID_MS);
   const notLookedUp = (err: unknown) =>
     `The VM of this kernel could not be looked up, ${NOT_RUN} (${err instanceof Error ? err.message : err})`;
-  const side = {
-    registration: kernelRegistration(project_id, { again: true }),
-    aliases: listKernelVmAliases(project_id),
-  };
   let look: KernelVmLook;
   try {
-    look = await lookNow(side);
+    look = await lookNow();
   } catch (err) {
-    return (await isOnOtherHost(kernel, side)) ? undefined : notLookedUp(err);
+    return notLookedUp(err);
   }
   const { vm, problem } = look;
   if (problem) return `${problem} So the code did not run.`;
@@ -215,24 +217,5 @@ export async function whyNotRunOnKernel(
   }
   if (!kernelVmReady(look, vmStart(vm))) {
     return `It could not be confirmed that the VM of this kernel is ready, ${NOT_RUN}`;
-  }
-}
-
-/** Whether the project alone says that a kernel isn't on a managed VM, e.g. when
- * the VMs can't be listed: its SSH config has no such host. */
-async function isOnOtherHost(
-  kernel: string,
-  { registration, aliases }: Required<ProjectSide>,
-): Promise<boolean> {
-  const answer = async () => {
-    const known = await aliases;
-    if (known.size === 0) return true;
-    const host = remoteKernelHost(kernel, await registration.targets);
-    return host != null && !known.has(host.toLowerCase());
-  };
-  try {
-    return await withTimeout(answer(), 1_000); // (they had their time)
-  } catch {
-    return false;
   }
 }
