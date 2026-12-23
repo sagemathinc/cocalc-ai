@@ -276,10 +276,12 @@ The credential for the hub's own reading of HEAD (`verify`) is always read-only.
 
 A volume is treated like a persistent disk. It is deleted only if its owner deletes
 the VM together with its /home, or deletes the /home that a deleted VM left, or if
-the owner's account is deleted. **Never because funding ended or is missing**, for a
-course or anyone else, and never because the system deletes the VM. The table
+the owner's account is deleted. **Not because funding ended or is missing**, for a
+course or anyone else, and not because the system deletes the VM. The table
 refuses a deletion without a reason of these three, a time and, except for an
-account that the system deletes, a person.
+account that the system deletes, a person. If disks get a rule that ends their
+storage after a time and notices, a volume needs the same rule and a reason of its
+own.
 
 Whether /home goes with the VM is one argument of `decideCloudHomeOfDeletedVm`
 (`delete_home`). If it stays, nothing changes for the volume: it remains its

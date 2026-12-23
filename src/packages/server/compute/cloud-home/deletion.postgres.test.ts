@@ -151,11 +151,15 @@ async function makeHome(owner?: string): Promise<Home> {
   const { id } = await ensure(vm.instance);
   const { instance } = vm;
   const empty = async () => ({ kind: "none" }) as const;
-  const init = (await startCloudVolumeInit(id, instance, empty))!;
-  sbCloudInitCommand(init);
-  expect(await recordCloudVolumeInitialized(init)).toBe(true);
-  expect(await recordCloudVolumeEmptyStart(id, instance, empty)).toBe(
-    "recorded",
+  const start = await startCloudVolumeInit(id, instance, empty);
+  if (start.kind !== "permitted") throw new Error(start.kind);
+  sbCloudInitCommand(start.init);
+  const recorded = { kind: "recorded" };
+  expect(await recordCloudVolumeInitialized(start.init, empty)).toEqual(
+    recorded,
+  );
+  expect(await recordCloudVolumeEmptyStart(id, instance, empty)).toEqual(
+    recorded,
   );
   return { ...vm, id };
 }
@@ -712,6 +716,15 @@ describe("removing the objects", () => {
   test("a credential is recorded, for every session, before anyone gets it", async () => {
     const actual = jest.requireActual("./credentials");
     const { id } = await makeHome();
+    const minted = async () =>
+      Response.json({
+        success: true,
+        result: {
+          accessKeyId: "ak",
+          secretAccessKey: "sk",
+          sessionToken: "st",
+        },
+      });
     const opts = {
       r2: { account_id: "a", api_token: "t", parent_access_key_id: "p" },
       bucket: "b",
@@ -722,17 +735,7 @@ describe("removing the objects", () => {
       fetch_impl: async () => {
         // (not before it exists)
         expect(await events(id, "cloud_home_credential_minted")).toEqual([]);
-        return new Response(
-          JSON.stringify({
-            success: true,
-            result: {
-              accessKeyId: "ak",
-              secretAccessKey: "sk",
-              sessionToken: "st",
-            },
-          }),
-          { status: 200 },
-        );
+        return await minted();
       },
     };
     // the check before anything is removed sees it from another connection, also
@@ -748,6 +751,24 @@ describe("removing the objects", () => {
       }),
     ).rejects.toThrow("the caller failed");
     expect(await events(id, "cloud_home_credential_minted")).toHaveLength(1);
+    // it waits for that, however long it takes
+    let recorded = () => {};
+    let got = false;
+    let minting: Promise<unknown> | undefined;
+    await new Promise<void>((asked, reject) => {
+      const audit = () => {
+        asked();
+        return new Promise<void>((resolve) => (recorded = resolve));
+      };
+      minting = actual
+        .mintCloudVolumeCredentials({ ...opts, fetch_impl: minted, audit })
+        .then(() => (got = true));
+      minting!.catch(reject);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(got).toBe(false);
+    recorded();
+    expect(await minting).toBe(true);
   });
 
   test("what counts as the volume's own", () => {
@@ -1132,9 +1153,15 @@ describe("a hub that dies, and failures", () => {
     ]);
     await untouched();
     expect(storage.size).toBe(0);
-    // the next one's own
+    // the next one has its own, not that of the one before
     await makeDue(home.id);
-    expect(await cleanUp()).toMatchObject([{ outcome: "purged" }]);
+    const list = async (prefix: string) => {
+      const { cleanup_claim } = await row(home.id);
+      expect(cleanup_claim).toBeTruthy();
+      expect(cleanup_claim).not.toBe(other.claim);
+      return await memory.list(prefix);
+    };
+    expect(await cleanUp({ list })).toMatchObject([{ outcome: "purged" }]);
   });
 
   test("no claim is left when a try ends", async () => {

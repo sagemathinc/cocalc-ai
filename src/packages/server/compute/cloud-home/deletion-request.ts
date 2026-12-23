@@ -12,9 +12,10 @@
 // - its owner deletes the VM together with its /home,
 // - its owner deletes the /home of a VM that is already deleted, or
 // - the owner's account is deleted.
-// Never because funding ended or is missing, a course's included, and never
-// because the system deletes the VM. There is no reason for that, here or in the
-// table (compute_cloud_volumes_deletion_request).
+// Not because funding ended or is missing, a course's included, and not because the
+// system deletes the VM. There is no reason for that, here or in the table
+// (compute_cloud_volumes_deletion_request): a rule that ends the storage of a disk
+// after its notices would need one of its own for a volume, in both places.
 //
 // The bay that owns the VM is authoritative: call these only there.
 //
