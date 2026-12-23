@@ -290,11 +290,9 @@ function isDue(retention: Retention): boolean {
   const { state, notices, delete_at, now } = retention;
   if (state !== "active") return false;
   if (deletionDecided(retention)) return true;
-  return (
-    NOTICES.every(({ name }) => notices[name]?.delivered_at) &&
-    now.valueOf() - Date.parse(notices.day!.delivered_at!) >= DAY_MS &&
-    now >= delete_at
-  );
+  // the last of the three
+  const told = Date.parse(notices.day?.delivered_at ?? "");
+  return now.valueOf() - told >= DAY_MS && now >= delete_at;
 }
 
 /** What an owner's deletion does, all in one transaction. */
@@ -406,7 +404,7 @@ async function sweepResource(
     await start(kind, resource!, days);
     retention = (await readOpen(getPool(), id))!;
   }
-  if (retention.state === "held") return;
+  // (these two do nothing for a held one)
   if (!deletionDecided(retention)) await sendDueNotice(retention, resource!);
   await deleteIfDue(kind, id);
 }

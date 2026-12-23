@@ -40,6 +40,8 @@ let mockNoticeFails:
   | undefined;
 // How the payer's bay answers if the course can pay.
 let mockPayer: "ok" | "down" | "old" = "ok";
+// Runs while it is asked if the course can pay.
+let mockMeanwhile: (() => Promise<unknown>) | undefined;
 // How it answers if there is a reservation whose reply was lost.
 let mockLookup: "ok" | "down" | "none" = "ok";
 
@@ -89,6 +91,7 @@ jest.mock("./vm-lookup", () => ({
 jest.mock("./vm-fallback-reason", () => ({
   getComputeVmFallbackDecisionLocal: async (opts) => {
     if (mockPayer === "down") throw new Error("payer bay down");
+    await mockMeanwhile?.();
     const decision = await jest
       .requireActual("./vm-fallback-reason")
       .getComputeVmFallbackDecisionLocal(opts);
@@ -123,6 +126,7 @@ afterEach(async () => {
   mockNoticeFails = undefined;
   mockPayer = "ok";
   mockLookup = "ok";
+  mockMeanwhile = undefined;
   mockDeleted.length = 0;
   for (const key in mockSettings) delete mockSettings[key];
   await cleanupCourseResources();
@@ -467,7 +471,7 @@ it("moves the date if the notice 7 days or 1 day before is late", async () => {
   await deleted(f);
 });
 
-it("needs a full day after the last notice, whatever the date says", async () => {
+it("needs a full day after the last notice, and the date", async () => {
   const f = await ended();
   await sweep();
   await days(f, 29.5, 0.5);
@@ -479,6 +483,16 @@ it("needs a full day after the last notice, whatever the date says", async () =>
   await sweep();
   await kept(f);
   await pass(f, 24 * HOUR);
+  // and not before the date, if an admin moved it
+  const move = (by: string) =>
+    query(
+      "UPDATE compute_course_retentions SET delete_at=NOW()+$2::interval WHERE resource_id=$1",
+      [f.id, by],
+    );
+  await move("1 hour");
+  await sweep();
+  await kept(f);
+  await move("0");
   await sweep();
   await deleted(f);
 });
@@ -642,6 +656,52 @@ it.each([1, undefined])(
     expect(await told(f)).toEqual([3, 3]);
   },
 );
+
+it.each([
+  "desired_state='running'",
+  "stopped_at=NULL",
+  "metadata=jsonb_set(metadata,'{billing,course_funding,funding_epoch}',to_jsonb(gen_random_uuid()::text))",
+  "metadata=jsonb_set(metadata,'{billing,course_funding,binding,source}','{\"kind\":\"personal\"}')",
+  "desired_state='deleted'",
+])("deletes nothing if this changes right before: %s", async (change) => {
+  const f = await ended();
+  await sweep();
+  await days(f, 29.5, 0.5);
+  await pass(f, 2 * DAY);
+  mockMeanwhile = () =>
+    query(`UPDATE compute_vms SET ${change} WHERE id=$1`, [f.id]);
+  await sweep();
+  mockMeanwhile = undefined;
+  expect((await last(f)).state).toBe("active");
+  const { work, events } = await deletionOf(f);
+  expect([work, events]).toEqual([[], []]);
+});
+
+// (PGlite has only one connection)
+const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
+postgresIt("waits for an admin who is deciding to keep it", async () => {
+  const f = await ended();
+  await sweep();
+  await days(f, 29.5, 0.5);
+  await pass(f, 2 * DAY);
+  const admin = await getPool().connect();
+  let swept: Promise<void> | undefined;
+  try {
+    await admin.query("BEGIN");
+    await admin.query(
+      "UPDATE compute_course_retentions SET delete_at=NOW()+interval '9 days' WHERE resource_id=$1",
+      [f.id],
+    );
+    swept = sweep();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await admin.query("COMMIT");
+  } finally {
+    admin.release();
+  }
+  await swept;
+  await kept(f);
+  expect((await last(f)).state).toBe("active");
+});
 
 it("does everything once with several workers", async () => {
   const f = await ended();
