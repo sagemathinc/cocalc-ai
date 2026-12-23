@@ -204,13 +204,20 @@ GCP_BALANCED_BTRFS_HEADROOM_PERCENT = 90
 # the storage admission gate. Maintenance keeps its device-request budget:
 # its low ceiling is deliberate and its throttle stall is not host pressure.
 BLK_THROTTLE_IOPS_PREMERGE_PERCENT = 400
-# Scopes that keep their device-request IOPS budget. Pending review: adding
-# "lifecycle-pool" keeps the pool's protect-mode IOPS caps as they were.
-BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance",)
-# Pending review: when True, no scaled IOPS limit exceeds the device's own
-# physical IOPS, so one project cannot be granted more than the disk can do
-# (unmerged random I/O at the scaled limit would otherwise saturate it).
-CAP_SCALED_IOPS_AT_PHYSICAL = False
+# Scopes that keep their device-request IOPS budget: maintenance (above), and
+# the pool's protect-mode caps (lifecycle-pool), so protect stays exactly as
+# tight as it was before the bio conversion.
+BLK_THROTTLE_IOPS_PREMERGE_EXCLUDED_SCOPES = ("maintenance", "lifecycle-pool")
+# No scaled IOPS limit exceeds the device's own physical IOPS, so one project
+# cannot be granted more than the disk can do (unmerged random I/O at the
+# scaled limit would otherwise saturate it). The cap also bounds the bio
+# conversion: a limit at the device's IOPS, in bios, admits merge-heavy small
+# I/O (about 4:1) at a quarter of that in device requests. On a 750 GiB
+# balanced disk, pool's 7500 bios are about 1875 requests against its 3750
+# device-request budget, and premium's about 1875 against 2812. That is still
+# about twice what such I/O got before the conversion. For large sequential
+# I/O the bps limits bind first.
+CAP_SCALED_IOPS_AT_PHYSICAL = True
 CLASSES = ("standard", "member", "premium")
 SCOPES = ("pool", "lifecycle-pool", "maintenance", "startup", *CLASSES)
 METRICS = ("rbps", "wbps", "riops", "wiops")
