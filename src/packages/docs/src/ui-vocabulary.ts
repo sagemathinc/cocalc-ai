@@ -1296,7 +1296,7 @@ export const UI_VOCABULARY: readonly UiVocabularyEntry[] = [
     [
       ["connect", "Connect", "> Connect <"],
       ["manage-account-vms", "Manage account VMs", "> Manage account VMs <"],
-      ["stop", "Stop", "> Stop <"],
+      ["stop", "Stop", '? "Stop again" : "Stop"'],
       ["start", "Start", "> Start <"],
       ["manage", "Manage", ">Manage<"],
       [

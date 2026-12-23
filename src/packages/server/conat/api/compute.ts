@@ -19,6 +19,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
+import {
+  DELETE_REQUESTED,
+  owedStop,
+  unconfirmedStop,
+} from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
   routeComputeOwnerMutation,
@@ -154,6 +159,7 @@ import {
 } from "@cocalc/server/project-host/spend";
 import {
   assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
   pricingModelChangeSupported,
   resolveNewVmBootDiskGb,
 } from "@cocalc/server/compute/provider-change-modes";
@@ -175,6 +181,11 @@ import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
 import { publicComputeVmMetadata } from "@cocalc/server/compute/public";
+import {
+  deleteFailedText,
+  deleteNeedsSupport,
+  deleteWaitsText,
+} from "@cocalc/server/compute/delete-failed";
 import {
   computeMachineSupportsSpot,
   defaultComputeZone,
@@ -496,8 +507,23 @@ async function publicVmWithTiming(
   ].includes(providerObservation.state)
     ? providerObservation.state
     : undefined;
+  const ranAt = currentInstanceTiming?.running_at;
+  const deleteFailed = deleteFailedText(vm, ranAt);
+  const deleteWaits = deleteWaitsText(vm, ranAt);
   return {
     ...result,
+    ...(vm.desired_state === "stopped" && unconfirmedStop(vm)?.overdue
+      ? {
+          stop_unconfirmed: true,
+          error:
+            !vm.error || vm.error === INCOMPLETE_STOP_ERROR
+              ? INCOMPLETE_STOP_ERROR
+              : `${INCOMPLETE_STOP_ERROR}. Last error: ${vm.error}`,
+        }
+      : {}),
+    ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
+    ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
+    ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
     funding_status: publicVmFundingStatus(vm),
     operating_system: vm.operating_system ?? "linux",
     operating_system_version: vm.operating_system_version ?? "ubuntu-24.04",
@@ -3121,8 +3147,8 @@ async function setVmFundingModeLocal(opts: {
         current && current !== fundingMode ? current : undefined;
       return !conflictingMode;
     },
+    // (not the billing state: until the worker switches, it is what is charged)
     (row) => ({
-      billing_state: "transitioning",
       metadata: {
         ...(row.metadata ?? {}),
         billing: {
@@ -3158,6 +3184,10 @@ async function setVmFundingModeLocal(opts: {
   });
   return publicVm(next);
 }
+
+// (it is billed at the prices the VM had then)
+const STOP_NOT_SETTLED =
+  "the VM's last stop is still being billed; try again in a minute";
 
 const vmIsStopped = (vm: ComputeVmRow) =>
   vm.state === "stopped" && vm.desired_state === "stopped";
@@ -3350,7 +3380,7 @@ async function setVmMachineTypeLocal(opts: {
   // start's mark and failure count.
   const { vm: next, applied } = await updateComputeVmIf(
     vm.id,
-    vmIsStopped,
+    (row) => vmIsStopped(row) && !owedStop(row),
     (row) => ({
       machine_type: machine.machine_type,
       boot_disk_gb: bootDiskGb,
@@ -3384,7 +3414,11 @@ async function setVmMachineTypeLocal(opts: {
     }),
   );
   if (!applied || !next) {
-    throw new Error("stop the VM before changing its machine type");
+    throw new Error(
+      next && owedStop(next)
+        ? STOP_NOT_SETTLED
+        : "stop the VM before changing its machine type",
+    );
   }
   await appendComputeEvent({
     vm: next,
@@ -3574,10 +3608,16 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    desired_state: "deleted",
-    state: "deleting",
-  }))!;
+  const { vm: deleting } = await updateComputeVmIf(
+    vm.id,
+    () => true,
+    ({ metadata }) => ({
+      desired_state: "deleted",
+      state: "deleting",
+      metadata: { ...metadata, [DELETE_REQUESTED]: true },
+    }),
+  );
+  const next = deleting!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,

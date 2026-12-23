@@ -19,6 +19,84 @@ export const COMPUTE_VOLUME_V2_SQL = `
   AND funding_mode IN ('site-funded', 'account-prepaid', 'account-postpaid')
 `;
 
+// metadata key: a stop that is owed. When the run of `instance_generation`
+// ended (`at`), from when the VM must be billed as stopped and its instance
+// record closed. Written once, as soon as the stop is known, before anything
+// that can fail or take long, and removed only when both are done (the
+// worker's settleStop), however late and by whichever work comes next.
+export const PENDING_STOP_SETTLEMENT = "pending_stop_settlement";
+
+export function owedStop(
+  vm: Pick<ComputeVmRow, "metadata">,
+): { at: string; instance_generation: number } | undefined {
+  return vm.metadata?.[PENDING_STOP_SETTLEMENT];
+}
+
+// metadata key: the VM was asked to stop, and nothing confirms yet that it did.
+// `since` is when that was first seen, one time for the whole stop, whatever the
+// provider answers meanwhile; `overdue` once admins are told. Also begun by a
+// delete whose stop fails. Removed only when the provider answers that the
+// instance is stopped or gone, by a delete whose stop returned, and by the
+// request for a new start.
+export const UNCONFIRMED_STOP = "unconfirmed_stop";
+
+export function unconfirmedStop(
+  vm: Pick<ComputeVmRow, "metadata">,
+): { since: string; overdue?: boolean } | undefined {
+  return vm.metadata?.[UNCONFIRMED_STOP];
+}
+
+// metadata key: the VM is to be deleted, and at the last try its provider refused
+// that (or the stop before it), or didn't confirm it. Its owner is told. `since` is
+// the first time, and stays over all tries. Removed by the request for a new start: a
+// delete after that begins anew.
+export const UNCONFIRMED_DELETE = "unconfirmed_delete";
+
+export function unconfirmedDelete(
+  vm: Pick<ComputeVmRow, "metadata">,
+): { since: string; error: string } | undefined {
+  return vm.metadata?.[UNCONFIRMED_DELETE];
+}
+
+// metadata key: when the provider's delete of the instance first returned. The VM's
+// billing ends there. Written before the cleanup after it (its address, DNS, volume),
+// which can fail and be tried again for long; deleted_at is written after that.
+export const PROVIDER_DELETED = "provider_deleted_at";
+
+/** When the VM was deleted at the provider, also while its cleanup isn't done. */
+export function vmDeletedAt(
+  vm: Pick<ComputeVmRow, "metadata" | "deleted_at">,
+): Date | undefined {
+  const at = vm.metadata?.[PROVIDER_DELETED];
+  return vm.deleted_at ?? (at ? new Date(at) : undefined);
+}
+
+// metadata key: a person asked for the VM's delete. Without it the VM is deleted
+// automatically (it expired, or its funding ended), or nobody knows why.
+export const DELETE_REQUESTED = "delete_requested";
+
+/** Whether a VM is deleted at last although its provider doesn't stop it. What it
+ * didn't write to its disks is lost then: only if a person asked for the delete,
+ * or if no volume is kept. */
+export const deletableUnstopped = (
+  vm: Pick<ComputeVmRow, "metadata" | "home_volume_id">,
+): boolean => vm.metadata?.[DELETE_REQUESTED] === true || !vm.home_volume_id;
+
+/** An automatic delete that goes on only once the VM's stop works. */
+export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
+  vm.desired_state === "deleted" &&
+  !vm.deleted_at &&
+  !!unconfirmedStop(vm) &&
+  !deletableUnstopped(vm);
+
+// The metadata of a VM that is started: without the notes of a stop, and of a delete,
+// before, and without the count of the stop's tries. Written together with the start's
+// intent: the next stop, or a delete, has its own time and its own tries.
+export const STARTED_VM_METADATA_SQL = `
+  (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}')
+    #- '{provider_observation,incomplete_stop_attempts}'
+`;
+
 export function isComputeVmV2(
   vm: Partial<ComputeVmRow> | undefined,
 ): vm is ComputeVmRow {

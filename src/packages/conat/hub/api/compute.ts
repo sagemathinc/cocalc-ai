@@ -131,6 +131,17 @@ export interface ComputeVm {
   provider_observed_at?: string | Date | null;
   provider_checked_at?: string | Date | null;
   provider_observation_error?: string | null;
+  /** asked to stop long ago, but the provider hasn't confirmed it: it can be
+   * stopped again */
+  stop_unconfirmed?: boolean;
+  /** to be deleted automatically, but the provider hasn't stopped it, and a
+   * volume is kept: it waits, unless someone deletes it */
+  delete_waits_for_stop?: boolean;
+  /** to be deleted, but at the last try the provider refused, or didn't confirm it:
+   * `error` says so, and what its owner is charged */
+  delete_failed?: boolean;
+  /** ... for so long that its owner is asked to make a support request */
+  delete_needs_support?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;

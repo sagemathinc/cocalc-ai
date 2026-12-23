@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { COMPUTE_VM_V2_SQL } from "./contract";
+import { COMPUTE_VM_V2_SQL, STARTED_VM_METADATA_SQL } from "./contract";
 import type { ComputeVmRow } from "./types";
 import { applyPreparedCourseRestart } from "./funding/vm-restart";
 import type { PreparedCourseRestart } from "./funding/vm-restart";
@@ -157,15 +157,17 @@ export async function requestScheduledVmState(opts: {
     // A new start (not a replay, which returned above, and not a repeated
     // start of a VM already meant to run) gets a fresh set of provisioning
     // attempts, and is marked as awaiting readiness, in the same write that
-    // begins it.
+    // begins it. A stop asked for again is sent to the provider again.
     const newStart =
       opts.desired_state === "running" && vm.desired_state !== "running";
     const updated = await client.query<ComputeVmRow>(
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
        stop_after_minutes=$5, stop_generation=$6, error=NULL,
        metadata=CASE WHEN $7::boolean
-         THEN (COALESCE(metadata, '{}'::jsonb) - 'provision_failures')
+         THEN ((${STARTED_VM_METADATA_SQL}) - 'provision_failures')
               || jsonb_build_object($8::text, true)
+         WHEN $2='stopped'
+         THEN jsonb_set(metadata, '{provider_observation,incomplete_stop_attempts}', '0')
          ELSE metadata END,
        updated_at=NOW()
        WHERE id=$1 RETURNING *`,

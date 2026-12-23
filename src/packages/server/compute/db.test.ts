@@ -915,6 +915,37 @@ describe("compute VM durable state", () => {
     expect(work.rows).toEqual([{ action: "delete", state: "queued" }]);
   });
 
+  it("takes expired VMs in turn: ones whose delete fails don't hold up the others", async () => {
+    const expired = async (minutes: number) =>
+      (
+        await insertComputeVm(
+          vmInput({ expires_at: new Date(Date.now() - minutes * 60_000) }),
+        )
+      ).id;
+    // (one at a time, whose delete then fails)
+    const next = async () => {
+      expect(await enqueueExpiredComputeVms(1)).toBe(1);
+      const { rows } = await getPool().query(
+        "UPDATE compute_resource_work SET state='failed' WHERE state='queued' RETURNING resource_id",
+      );
+      expect(rows).toHaveLength(1);
+      await updateComputeVm(rows[0].resource_id, { state: "failed" });
+      return rows[0].resource_id;
+    };
+    const oldest = await expired(60);
+    expect([await next(), await next()]).toEqual([oldest, oldest]);
+    const [second, third] = [await expired(30), await expired(10)];
+    expect(new Set([await next(), await next()])).toEqual(
+      new Set([second, third]),
+    );
+    const all = [oldest, second, third].sort();
+    for (let i = 0; i < 2; i += 1) {
+      expect([await next(), await next(), await next()].sort()).toEqual(all);
+    }
+    await updateComputeVm(second, { state: "deleted", deleted_at: new Date() });
+    expect([await next(), await next()].sort()).toEqual([oldest, third].sort());
+  });
+
   it("updates egress without replacing concurrent billing metadata", async () => {
     const vm = await insertComputeVm(
       vmInput({

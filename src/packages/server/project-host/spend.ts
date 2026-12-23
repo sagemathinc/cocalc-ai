@@ -828,10 +828,11 @@ async function closeDedicatedHostPurchaseSessionUnlocked({
   account_id,
   host_id,
   ended_at,
+  keep_newer,
   client,
 }: AccountLocalCloseDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
-}): Promise<void> {
+}): Promise<boolean> {
   const now = ended_at == null ? new Date() : new Date(ended_at as any);
   while (true) {
     const open = await listOpenDedicatedHostPurchasesLocal({
@@ -841,7 +842,10 @@ async function closeDedicatedHostPurchaseSessionUnlocked({
     });
     const newest = open[0];
     if (!newest) {
-      return;
+      return true;
+    }
+    if (keep_newer && new Date(newest.period_start ?? 0) > now) {
+      return false;
     }
     if (
       newest.description?.funding_lane === "credit" &&
@@ -881,7 +885,7 @@ async function closeDedicatedHostPurchaseSessionUnlocked({
         client,
       });
     }
-    return;
+    return true;
   }
 }
 
@@ -889,19 +893,41 @@ export async function closeDedicatedHostPurchaseSessionLocal(
   opts: AccountLocalCloseDedicatedHostPurchaseSessionRequest & {
     client?: PoolClient;
   },
-): Promise<void> {
-  await withDedicatedHostPurchaseMutation({
+): Promise<boolean> {
+  return await withDedicatedHostPurchaseMutation({
     ...opts,
     fn: async (client) => {
-      if (await hasPurchaseForNewerTermsLocal({ ...opts, client })) return;
-      await closeDedicatedHostPurchaseSessionUnlocked({
+      if (await hasPurchaseForNewerTermsLocal({ ...opts, client }))
+        return false;
+      const applied = await closeDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,
       });
-      if (opts.terms_ended)
+      // (refused: nothing ended)
+      if (applied && opts.terms_ended)
         await endResourceBillingTermsLocal({ ...opts, client });
+      return applied;
     },
   });
+}
+
+/** Up to when the ledger already has periods of this resource, open ones by
+ * their start. */
+async function dedicatedHostPurchasesReach({
+  account_id,
+  host_id,
+  client,
+}: {
+  account_id: string;
+  host_id: string;
+  client: PoolClient;
+}): Promise<Date | null> {
+  const { rows } = await client.query<{ reach: Date | null }>(
+    `SELECT MAX(GREATEST(period_start, period_end)) AS reach
+       FROM purchases WHERE account_id=$1 AND service=$2 AND tag=$3`,
+    [account_id, "dedicated-host", purchaseTag(host_id)],
+  );
+  return rows[0]?.reach == null ? null : new Date(rows[0].reach);
 }
 
 async function reconcileDedicatedHostPurchaseSessionUnlocked({
@@ -923,7 +949,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
   client,
 }: AccountLocalReconcileDedicatedHostPurchaseSessionRequest & {
   client: PoolClient;
-}): Promise<void> {
+}): Promise<boolean> {
   let periodStart =
     started_at == null
       ? new Date()
@@ -966,7 +992,21 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
         client,
       });
     }
-    return;
+    return true;
+  }
+  // A VM's stops can be settled late, by several workers, or by a call that
+  // was delayed on its way here: one whose period would begin before what the
+  // ledger already has (a close, or a newer run) came too late, and changes
+  // nothing. Decided here, under the account's lock, and nowhere else, and
+  // before the start is moved below, which would make a late one valid. (One
+  // without a start is never too late.)
+  if (resource_kind === "compute-vm" && started_at != null) {
+    const reach = await dedicatedHostPurchasesReach({
+      account_id,
+      host_id,
+      client,
+    });
+    if (reach && periodStart < reach) return false;
   }
   // (the purchase replaced ends, and the new one starts, at the change; never
   //  before the open purchase began, nor before any earlier purchase for
@@ -1032,6 +1072,7 @@ async function reconcileDedicatedHostPurchaseSessionUnlocked({
       client,
     });
   }
+  return true;
 }
 
 /** False if it was refused: these terms are over, or there is a purchase for
@@ -1063,15 +1104,17 @@ export async function reconcileDedicatedHostPurchaseSessionLocal(
         (await resourceBillingTermsEndedLocal({ ...opts, client }))
       )
         return false;
-      await reconcileDedicatedHostPurchaseSessionUnlocked({
+      return await reconcileDedicatedHostPurchaseSessionUnlocked({
         ...opts,
         client,
       });
-      return true;
     },
   });
 }
 
+/** False if it was refused, and changed nothing: these terms are over, there is
+ * a purchase for newer ones, or a VM's period came too late (the ledger already
+ * has later ones). */
 export async function reconcileDedicatedHostPurchaseSessionForAccount(
   opts: AccountLocalReconcileDedicatedHostPurchaseSessionRequest,
 ): Promise<boolean> {
@@ -1091,9 +1134,10 @@ export async function reconcileDedicatedHostPurchaseSessionForAccount(
   return applied !== false;
 }
 
+/** False if a newer purchase was left open (keep_newer, or terms_version). */
 export async function closeDedicatedHostPurchaseSessionForAccount(
   opts: AccountLocalCloseDedicatedHostPurchaseSessionRequest,
-): Promise<void> {
+): Promise<boolean> {
   const location = await resolveAccountHomeBay({
     account_id: opts.account_id,
     user_account_id: opts.account_id,
@@ -1101,13 +1145,13 @@ export async function closeDedicatedHostPurchaseSessionForAccount(
   const home_bay_id =
     `${location.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
   if (home_bay_id === getConfiguredBayId()) {
-    await closeDedicatedHostPurchaseSessionLocal(opts);
-    return;
+    return await closeDedicatedHostPurchaseSessionLocal(opts);
   }
-  await createInterBayAccountLocalClient({
+  const applied = await createInterBayAccountLocalClient({
     client: getInterBayFabricClient(),
     dest_bay: home_bay_id,
   }).closeDedicatedHostPurchaseSession(opts);
+  return applied !== false;
 }
 
 export async function recordDedicatedHostMeteredUsageLocal(
