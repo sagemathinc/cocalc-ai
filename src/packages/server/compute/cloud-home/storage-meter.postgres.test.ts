@@ -466,6 +466,10 @@ describe("the meter", () => {
     await due(id);
     await run(GB);
     expect(await alertUnmeteredCloudVolumes()).toBe(0);
+    // (so that the next time counts as a new one)
+    expect(await query("SELECT active FROM admin_alert_state")).toEqual([
+      { active: false },
+    ]);
     // also if nothing runs the meter
     await setVolume(id, "stored_bytes_at=NOW() - interval '35 hours'");
     expect(await alertUnmeteredCloudVolumes()).toBe(0);
