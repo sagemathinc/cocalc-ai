@@ -12,6 +12,7 @@
 import { isEmpty } from "lodash";
 
 import { hasSiteFundedCodexPrice } from "@cocalc/util/ai/site-funded-codex-prices";
+import { parseCloudHomeBuckets } from "@cocalc/util/consts/cloud-home-buckets";
 import { EMAIL_LANE_BACKENDS } from "@cocalc/util/notification-email";
 import { scannerImageDigest } from "@cocalc/util/rootfs-scan";
 import { isValidSagebrushOriginsSetting } from "@cocalc/util/sagebrush-project-origin";
@@ -297,6 +298,7 @@ export type SiteSettingsExtrasKeys =
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
   | "managed_vm_home_r2_access_key_id"
+  | "managed_vm_home_buckets"
   | "managed_vm_home_sb_cloud_sha256"
   | "blob_storage_heading"
   | "blob_storage_backend"
@@ -1667,6 +1669,25 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 62,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_buckets: {
+    name: "Managed VM /home: R2 buckets",
+    desc: "In development: not used yet. The buckets for managed VM cloud /home, as region=bucket, separated by commas, at most one per region (wnam, enam, weur, eeur, apac, oc), e.g. weur=example-vmhome-weur. Create them in Cloudflare first, in these locations: private, without lock rules, and without lifecycle rules that delete or move objects. CoCalc only checks them. A new /home goes to the listed bucket nearest to its VM and stays there: removing a bucket from this list only stops new ones.",
+    default: "",
+    valid: (val) => {
+      try {
+        parseCloudHomeBuckets(val);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 63,
     show: cloudflare_self_mode,
     hidden: true,
   },

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { COMPUTE_VM_V2_SQL } from "./contract";
+import { COMPUTE_VM_V2_SQL, STARTED_VM_METADATA_SQL } from "./contract";
 import type { ComputeVmRow } from "./types";
 import { applyPreparedCourseRestart } from "./funding/vm-restart";
 import type { PreparedCourseRestart } from "./funding/vm-restart";
@@ -157,15 +157,17 @@ export async function requestScheduledVmState(opts: {
     // A new start (not a replay, which returned above, and not a repeated
     // start of a VM already meant to run) gets a fresh set of provisioning
     // attempts, and is marked as awaiting readiness, in the same write that
-    // begins it.
+    // begins it. A stop asked for again is sent to the provider again.
     const newStart =
       opts.desired_state === "running" && vm.desired_state !== "running";
     const updated = await client.query<ComputeVmRow>(
       `UPDATE compute_vms SET desired_state=$2, state=$3, stop_at=$4,
        stop_after_minutes=$5, stop_generation=$6, error=NULL,
        metadata=CASE WHEN $7::boolean
-         THEN (COALESCE(metadata, '{}'::jsonb) - 'provision_failures')
+         THEN ((${STARTED_VM_METADATA_SQL}) - 'provision_failures')
               || jsonb_build_object($8::text, true)
+         WHEN $2='stopped'
+         THEN jsonb_set(metadata, '{provider_observation,incomplete_stop_attempts}', '0')
          ELSE metadata END,
        updated_at=NOW()
        WHERE id=$1 RETURNING *`,
@@ -202,6 +204,92 @@ export async function requestScheduledVmState(opts: {
       `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
        VALUES ($1,'vm',$2,'reconcile',$3,'{}','queued',0,NOW(),NOW())`,
       [randomUUID(), vm.id, opts.idempotency_key],
+    );
+    await client.query("COMMIT");
+    return updated.rows[0];
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Move a running VM's auto-stop later, from where it is now. Under the row
+ * lock, so it can neither start a VM that stopped meanwhile nor undo another
+ * extension. The saved stop_after_minutes, for later starts, stays. */
+export async function extendScheduledVmStop(opts: {
+  vm_id: string;
+  owner_account_id: string;
+  extend_minutes: number;
+  /** the VM's stop_generation that the caller saw */
+  stop_generation: number;
+  idempotency_key: string;
+}): Promise<ComputeVmRow> {
+  if (
+    !Number.isSafeInteger(opts.extend_minutes) ||
+    opts.extend_minutes < 1 ||
+    opts.extend_minutes > 24 * 60
+  ) {
+    throw new Error("extend_minutes must be a whole number from 1 to 1440");
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      scheduledStopLockKey(opts.vm_id),
+    ]);
+    const { rows } = await client.query<ComputeVmRow>(
+      `SELECT * FROM compute_vms
+        WHERE id=$1 AND owner_account_id=$2 AND owning_bay_id=$3 FOR UPDATE`,
+      [opts.vm_id, opts.owner_account_id, getConfiguredBayId()],
+    );
+    const vm = rows[0];
+    if (!vm || vm.deleted_at || vm.desired_state === "deleted")
+      throw new Error("compute VM is deleted or belongs to another bay");
+    const replay = await client.query(
+      `SELECT 1 FROM compute_resource_events WHERE resource_id=$1 AND action='extend-auto-stop' AND idempotency_key=$2 LIMIT 1`,
+      [vm.id, opts.idempotency_key],
+    );
+    if (replay.rows.length) {
+      await client.query("COMMIT");
+      return vm;
+    }
+    const now = Date.now();
+    if (
+      vm.desired_state !== "running" ||
+      (vm.stop_at && vm.stop_at.valueOf() <= now) ||
+      (vm.expires_at && vm.expires_at.valueOf() <= now)
+    ) {
+      throw new Error(
+        `${vm.name} is no longer running, so its auto-stop was not extended`,
+      );
+    }
+    if ((vm.stop_generation ?? 0) !== opts.stop_generation) {
+      throw new Error(
+        `${vm.name} was started again or its auto-stop was changed meanwhile, so it was not extended; check it and try again`,
+      );
+    }
+    if (!vm.stop_at) throw new Error(`${vm.name} has no auto-stop to extend`);
+    const stop_at = new Date(
+      vm.stop_at.valueOf() + opts.extend_minutes * 60_000,
+    );
+    const updated = await client.query<ComputeVmRow>(
+      "UPDATE compute_vms SET stop_at=$2, updated_at=NOW() WHERE id=$1 RETURNING *",
+      [vm.id, stop_at],
+    );
+    await client.query(
+      `INSERT INTO compute_resource_events (id,resource_kind,resource_id,owner_account_id,project_id,actor_account_id,actor_kind,action,idempotency_key,old_state,new_state,status,details,created_at)
+       VALUES ($1,'vm',$2,$3,$4,$3,'human','extend-auto-stop',$5,$6,$6,'success',$7,NOW())`,
+      [
+        randomUUID(),
+        vm.id,
+        vm.owner_account_id,
+        vm.project_id ?? null,
+        opts.idempotency_key,
+        vm.state,
+        { old_stop_at: vm.stop_at, stop_at },
+      ],
     );
     await client.query("COMMIT");
     return updated.rows[0];

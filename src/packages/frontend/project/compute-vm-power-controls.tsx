@@ -21,10 +21,15 @@ export default function VmPowerControls({
   if (!accountMode && (!accountId || vm.owner_account_id !== accountId))
     return null;
   const running = vm.desired_state === "running" && vm.state !== "stopped";
-  return running ? (
+  const again = !!vm.stop_unconfirmed;
+  const stop = (
     <Popconfirm
-      title={`Stop ${vm.name}?`}
-      description="Compute and Windows license charges stop, but persistent disk charges continue."
+      title={again ? `Stop ${vm.name} again?` : `Stop ${vm.name}?`}
+      description={
+        again
+          ? "The provider has not confirmed that this VM stopped, so it may still be charged as running. This sends the stop again. Persistent disk charges continue."
+          : "Compute and Windows license charges stop, but persistent disk charges continue."
+      }
       okText="Stop VM"
       cancelText="Keep running"
       onConfirm={onStop}
@@ -33,14 +38,18 @@ export default function VmPowerControls({
         size="small"
         icon={<PauseOutlined aria-hidden />}
         disabled={
-          !!disabledReason || ["stopping", "deleting"].includes(vm.state)
+          !!disabledReason ||
+          vm.state === "deleting" ||
+          (vm.state === "stopping" && !again)
         }
         title={disabledReason}
       >
-        Stop
+        {again ? "Stop again" : "Stop"}
       </Button>
     </Popconfirm>
-  ) : (
+  );
+  if (running) return stop;
+  const start = (
     <Button
       size="small"
       icon={<CaretRightOutlined aria-hidden />}
@@ -53,5 +62,14 @@ export default function VmPowerControls({
     >
       Start
     </Button>
+  );
+  // (asked to stop, but the provider hasn't confirmed it)
+  return again ? (
+    <>
+      {stop}
+      {start}
+    </>
+  ) : (
+    start
   );
 }

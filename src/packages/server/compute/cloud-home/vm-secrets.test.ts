@@ -237,6 +237,7 @@ maybe(
       classifySbCloudResult({
         exit_code: r.status!,
         stdout: r.stdout,
+        stdout_cut: false,
         stderr: r.stderr,
       }),
     ).toMatchObject({

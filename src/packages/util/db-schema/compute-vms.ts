@@ -28,6 +28,12 @@ Table({
         name: "compute_vms_queued_alerts",
         query: "(id) WHERE metadata ? 'pending_alerts'",
       },
+      // the maintenance pass's deleted VMs whose billing is not closed
+      {
+        name: "compute_vms_deleted_unclosed_billing",
+        query:
+          "(id) WHERE deleted_at IS NOT NULL AND billing_state IS DISTINCT FROM 'closed'",
+      },
     ],
   },
   fields: {

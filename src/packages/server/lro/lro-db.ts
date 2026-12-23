@@ -326,6 +326,7 @@ export async function updateLro({
   dismissed_at,
   dismissed_by,
   if_status,
+  client,
 }: {
   op_id: string;
   status?: LroStatus;
@@ -337,6 +338,8 @@ export async function updateLro({
   dismissed_at?: Date | null;
   dismissed_by?: string | null;
   if_status?: LroStatus[];
+  // To make the update part of this client's transaction.
+  client?: PoolClient;
 }): Promise<LroSummary | undefined> {
   await ensureLroSchema();
   const sets: string[] = [];
@@ -391,7 +394,7 @@ export async function updateLro({
     values.push(if_status);
     where += ` AND status=ANY($${values.length}::text[])`;
   }
-  const { rows } = await pool().query(
+  const { rows } = await (client ?? pool()).query(
     `UPDATE long_running_operations SET ${sets.join(", ")} WHERE ${where} RETURNING *`,
     values,
   );

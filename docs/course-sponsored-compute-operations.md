@@ -382,6 +382,12 @@ version with this rule, and again if an older version ran since, do this on ever
 bay. Run the query of step 3 some days before as well, so that nothing in it is a
 surprise; only the run after the stop counts.
 
+**If the upgrade to versioned volume billing is due too, start with
+[its steps](managed-compute-operations.md#upgrading-to-versioned-volume-billing)**,
+which stop every bay at once. Do steps 2 to 4 here after the stop in its step 4, and
+install as in its step 6. **Never use the full mode of step 5 then:** it starts the
+hubs before the migrations, and that upgrade needs its table before any hub starts.
+
 1. Stop everything that runs the old server code, and keep it stopped:
    - First the watchdog, which restarts stopped hubs:
      `systemctl stop cocalc-bay-hub-watchdog.timer cocalc-bay-hub-watchdog.service`.
@@ -446,7 +452,8 @@ SELECT kind, id, state, desired_state, source, other_source,
    resources whose funding ended meanwhile. Keep everything stopped, let a developer
    decide on each row and correct only that one, and run the query again. A row may
    stay only if the developer has decided that it is right.
-5. Install the new version with `upgrade-bay-release.sh` in its full mode, with
+5. (Not if both upgrades are due, see above.) Install the new version with
+   `upgrade-bay-release.sh` in its full mode, with
    `--skip-host-upgrade`: without that, the script first asks the stopped hubs for
    the hosts and fails. Upgrade the hosts separately afterwards. None of these
    modes completes this upgrade: `--static-only` doesn't install new hub code.

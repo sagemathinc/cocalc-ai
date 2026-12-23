@@ -419,6 +419,17 @@ it("rejects incomplete home funding instead of treating it as an ordinary person
   ).rejects.toThrow("Home volume funding is unknown");
 });
 
+it("doesn't review a home disk whose growth was cancelled but may still have happened", async () => {
+  const f = await fixtureWithPersonalHome();
+  await getPool().query(
+    "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,requested}',$2::jsonb) WHERE id=$1",
+    [f.volumeId, { size_gb: 20, rate: { hourly_cost_usd: "0.02" } }],
+  );
+  await expect(
+    previewVmPersonalFunding({ account_id: f.student, terms: f.terms }),
+  ).rejects.toThrow("wait for storage work");
+});
+
 it("does not apply an approved handoff after independent home funding changes", async () => {
   const f = await fixtureWithPersonalHome();
   await switchVmPersonalFunding(f.opts);

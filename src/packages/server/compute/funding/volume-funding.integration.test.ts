@@ -9,7 +9,7 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { withFundingAccountTransaction } from "./backing";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { setPolicy } from "./__tests__/policy-source";
-import { handleComputeWork } from "../worker";
+import { enqueueVolumeBillingFollowUps, handleComputeWork } from "../worker";
 import { getComputeVolumeById, updateComputeVolume } from "../volume-db";
 import {
   ensureProviderComputeVolume,
@@ -29,7 +29,10 @@ import {
   publicVolumeFundingStatus,
   enqueueCourseVolumeDeadlines,
 } from "./volume-funding";
-import { reserveCourseVolumeGrowth } from "./volume-growth";
+import {
+  recordCourseVolumeGrowth,
+  reserveCourseVolumeGrowth,
+} from "./volume-growth";
 import {
   recoverCourseVolumeFunding,
   recoverTerminalCourseVolumeFunding,
@@ -62,6 +65,9 @@ jest.mock("../provider", () => ({
   resizeProviderComputeVolume: jest.fn(),
   deleteProviderComputeVolume: jest.fn(),
   detachProviderComputeHomeVolume: jest.fn(),
+  ensureProviderComputePublicAddress: jest.fn(async () => {
+    throw new Error("no address yet");
+  }),
 }));
 const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
 const fixtures = fundingResourceFixtures();
@@ -282,6 +288,48 @@ it("reserves growth before resize, replays its operation, and starts incremental
   expect(publicVolumeFundingStatus(grown)!.payer_account_id).toBeUndefined();
 });
 
+it("a course volume that grew keeps to its course funding: no billing follow-up, no terms of its own, no purchase for the student", async () => {
+  const f = await fixture();
+  await work(f.id, "provision_volume");
+  await reserveCourseVolumeGrowth((await getComputeVolumeById(f.id))!, {
+    operation_id: randomUUID(),
+    expected_funding_version: f.epoch,
+    size_gb: 20,
+    rate: { hourly_cost_usd: "0.02", pricing_snapshot: { provider: "gcp" } },
+  });
+  (inspectProviderComputeVolume as jest.Mock).mockResolvedValue({
+    size_gb: 20,
+    users: [],
+  });
+  await work(f.id, "resize_volume");
+  const { billing } = (await getComputeVolumeById(f.id))!.metadata;
+  expect(billing.course_funding.growth[0].started_at).toBeDefined();
+  expect(billing).not.toHaveProperty("rate_since");
+  expect(billing).not.toHaveProperty("funding_since");
+  // (even were its row marked the way an account volume's would be)
+  await getPool().query(
+    `UPDATE compute_volumes SET billing_state='closed',
+       metadata=jsonb_set(metadata,'{billing,rate_since}',to_jsonb(NOW()::timestamptz)) WHERE id=$1`,
+    [f.id],
+  );
+  await enqueueVolumeBillingFollowUps(f.id);
+  expect(
+    (
+      await getPool().query(
+        "SELECT action FROM compute_resource_work WHERE resource_id=$1",
+        [f.id],
+      )
+    ).rows,
+  ).toEqual([]);
+  expect(
+    (
+      await getPool().query("SELECT id FROM purchases WHERE account_id=$1", [
+        f.student,
+      ])
+    ).rows,
+  ).toEqual([]);
+});
+
 it("fences a stale resize after provider success and preserves the successor's deletion", async () => {
   const f = await fixture();
   await work(f.id, "provision_volume");
@@ -341,6 +389,128 @@ it("fences a stale resize after provider success and preserves the successor's d
   expect(
     volume.metadata.billing.course_funding.growth[0].started_at,
   ).toBeUndefined();
+});
+
+it("growth still pending when a VM's provisioning looks at the disk: it starts only once the disk has grown", async () => {
+  const f = await fixture();
+  await work(f.id, "provision_volume");
+  await reserveCourseVolumeGrowth((await getComputeVolumeById(f.id))!, {
+    operation_id: randomUUID(),
+    expected_funding_version: f.epoch,
+    size_gb: 20,
+    rate: { hourly_cost_usd: "0.02", pricing_snapshot: { provider: "gcp" } },
+  });
+  const vmId = randomUUID();
+  await getPool().query(
+    `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,provider,region,zone,machine_type,desired_pricing_model,effective_pricing_model,instance_generation,state,desired_state,stop_generation,billing_state,home_volume_id,metadata)
+     VALUES ($1::uuid,$2,$3,'vm','vm-' || $1::uuid::text || '.example',2,'account-prepaid','gcp','us-central1','us-central1-a','e2-small','on_demand','on_demand',1,'requested','running',0,'pending',$4,'{}')`,
+    [vmId, f.student, getConfiguredBayId(), f.id],
+  );
+  // (the VM itself isn't created: only its look at the disk matters here)
+  const provision = async () =>
+    await expect(
+      handleComputeWork({
+        resource_kind: "vm",
+        resource_id: vmId,
+        action: "provision",
+        payload: {},
+      } as any),
+    ).rejects.toThrow("no address yet");
+  await provision();
+  let volume = (await getComputeVolumeById(f.id))!;
+  expect(volume).toMatchObject({ size_gb: 10, desired_size_gb: 20 });
+  expect(
+    volume.metadata.billing.course_funding.growth[0].started_at,
+  ).toBeUndefined();
+  (inspectProviderComputeVolume as jest.Mock).mockResolvedValue({
+    size_gb: 20,
+    users: [],
+  });
+  await provision();
+  volume = (await getComputeVolumeById(f.id))!;
+  expect(volume).toMatchObject({ size_gb: 20, desired_size_gb: 20 });
+  expect(
+    volume.metadata.billing.course_funding.growth[0].started_at,
+  ).toBeTruthy();
+  // (a course volume's times are its slices', not rate_since)
+  expect(volume.metadata.billing.rate_since).toBeUndefined();
+});
+
+describe("the same growth seen by two workers", () => {
+  /** The resize work's look at the grown disk, just after `meanwhile`. */
+  async function racing(meanwhile: (id: string) => Promise<unknown>) {
+    const f = await fixture();
+    await work(f.id, "provision_volume");
+    await reserveCourseVolumeGrowth((await getComputeVolumeById(f.id))!, {
+      operation_id: randomUUID(),
+      expected_funding_version: f.epoch,
+      size_gb: 20,
+      rate: { hourly_cost_usd: "0.02", pricing_snapshot: { provider: "gcp" } },
+    });
+    const workId = randomUUID();
+    await getPool().query(
+      `INSERT INTO compute_resource_work
+        (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,locked_by,locked_at,created_at,updated_at)
+       VALUES ($1::uuid,'volume',$2,'resize_volume',$1::uuid::text,'{}','in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+      [workId, f.id],
+    );
+    // (it read the row before the other worker's write)
+    const seen = (await getComputeVolumeById(f.id))!;
+    await meanwhile(f.id);
+    const started = async () =>
+      (await getComputeVolumeById(f.id))!.metadata.billing.course_funding
+        .growth[0].started_at;
+    const before = await started();
+    const result = await runWithComputeWorkLease(
+      { id: workId, worker_id: "worker-1", attempt: 1 },
+      async () =>
+        await recordCourseVolumeGrowth(seen, 20).then(
+          () => "recorded",
+          (err) => err,
+        ),
+    );
+    const after = await started();
+    await getPool().query("DELETE FROM compute_volumes WHERE id=$1", [f.id]);
+    return { result, before, after };
+  }
+  const otherWorker = async (id: string) =>
+    await recordCourseVolumeGrowth((await getComputeVolumeById(id))!, 20);
+
+  it("started by the other one: done, and it keeps its start", async () => {
+    const { result, before, after } = await racing(otherWorker);
+    expect(result).toBe("recorded");
+    expect(before).toBeTruthy();
+    expect(after).toBe(before);
+  });
+
+  it.each([
+    [
+      "the work was taken over",
+      "UPDATE compute_resource_work SET attempt=2 WHERE resource_id=$1",
+    ],
+    [
+      "the volume is being deleted",
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+    ],
+    [
+      "the volume is deleted",
+      "UPDATE compute_volumes SET deleted_at=NOW() WHERE id=$1",
+    ],
+    [
+      "its service ended",
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,service_ended_at}',to_jsonb(NOW())) WHERE id=$1",
+    ],
+    [
+      "it has other funding",
+      `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,funding_epoch}','"another"') WHERE id=$1`,
+    ],
+  ])("started by the other one, but %s: stopped", async (_what, sql) => {
+    const { result } = await racing(async (id) => {
+      await otherWorker(id);
+      await getPool().query(sql, [id]);
+    });
+    expect(result).toBeInstanceOf(ComputeWorkLeaseLostError);
+  });
 });
 
 it.each([true, false])(

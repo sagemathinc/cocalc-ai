@@ -56,6 +56,10 @@ jest.mock("./volume-db", () => ({
     events.push(`update volume ${JSON.stringify(patch)}`);
     return { ...volumeRow, ...patch };
   },
+  confirmComputeVolumeSize: async (_id: string, _size: any, patch: any) => {
+    events.push(`update volume ${JSON.stringify(patch)}`);
+    return { volume: { ...volumeRow, ...patch }, grown: false };
+  },
   detachComputeVolumeFromVm: async (vmId: string) => {
     events.push(`detach volume from ${vmId.slice(0, 8)}`);
   },

@@ -19,6 +19,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import type { ComputeProjectSshRequest } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
+import {
+  DELETE_REQUESTED,
+  owedStop,
+  unconfirmedStop,
+} from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
   routeComputeOwnerMutation,
@@ -42,6 +47,7 @@ import {
 } from "@cocalc/server/compute/funding/vm-funding";
 import {
   createStopSchedule,
+  extendScheduledVmStop,
   requestScheduledVmState,
   startStopSchedule,
 } from "@cocalc/server/compute/scheduled-stop";
@@ -134,9 +140,17 @@ import {
   listOwnedComputeVolumes,
   listProjectComputeVolumes,
   resolveProjectComputeVolume,
+  requestComputeVolumeSize,
   resolveOwnedComputeVolume,
   updateComputeVolume,
 } from "@cocalc/server/compute/volume-db";
+import {
+  COMPUTE_VOLUME_BILLING_OWED_ERROR,
+  computeVolumeBillingOwed,
+  computeVolumeSizeRequestError,
+  computeVolumeTermsUnapplied,
+  pendingComputeVolumeGrowth,
+} from "@cocalc/server/compute/volume-billing-terms";
 import {
   effectiveComputeVolumeSizeGb,
   validComputeVolumeSizeIncrement,
@@ -149,6 +163,7 @@ import {
 } from "@cocalc/server/project-host/spend";
 import {
   assertStoppedVmChangeSupported,
+  INCOMPLETE_STOP_ERROR,
   pricingModelChangeSupported,
   resolveNewVmBootDiskGb,
 } from "@cocalc/server/compute/provider-change-modes";
@@ -170,6 +185,11 @@ import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
 import { publicComputeVmMetadata } from "@cocalc/server/compute/public";
+import {
+  deleteFailedText,
+  deleteNeedsSupport,
+  deleteWaitsText,
+} from "@cocalc/server/compute/delete-failed";
 import {
   computeMachineSupportsSpot,
   defaultComputeZone,
@@ -491,8 +511,23 @@ async function publicVmWithTiming(
   ].includes(providerObservation.state)
     ? providerObservation.state
     : undefined;
+  const ranAt = currentInstanceTiming?.running_at;
+  const deleteFailed = deleteFailedText(vm, ranAt);
+  const deleteWaits = deleteWaitsText(vm, ranAt);
   return {
     ...result,
+    ...(vm.desired_state === "stopped" && unconfirmedStop(vm)?.overdue
+      ? {
+          stop_unconfirmed: true,
+          error:
+            !vm.error || vm.error === INCOMPLETE_STOP_ERROR
+              ? INCOMPLETE_STOP_ERROR
+              : `${INCOMPLETE_STOP_ERROR}. Last error: ${vm.error}`,
+        }
+      : {}),
+    ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
+    ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
+    ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
     funding_status: publicVmFundingStatus(vm),
     operating_system: vm.operating_system ?? "linux",
     operating_system_version: vm.operating_system_version ?? "ubuntu-24.04",
@@ -1787,6 +1822,11 @@ async function resizeVolumeLocal(opts: {
   if (sizeGb < volume.size_gb) {
     throw new Error("compute volumes cannot be shrunk");
   }
+  if (!hasCourseVolumeFunding(volume)) {
+    // (checked again when it is written)
+    const refused = computeVolumeSizeRequestError(volume, sizeGb);
+    if (refused) throw new Error(refused);
+  }
   const effectiveSizeGb = effectiveComputeVolumeSizeGb(volume.provider, sizeGb);
   const customerVolumeRate = await estimateDedicatedHostRate({
     provider: volume.provider,
@@ -1861,22 +1901,20 @@ async function resizeVolumeLocal(opts: {
       `compute volume funding transition to '${pendingFundingMode}' is already pending`,
     );
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_size_gb: sizeGb,
-    monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
-    authorized_monthly_cost: monthlyCost.toFixed(6),
-    state: sizeGb === volume.size_gb ? volume.state : "resizing",
-    error: null,
-    metadata: {
-      ...volume.metadata,
-      billing: {
-        ...volume.metadata?.billing,
-        funding_mode: volume.funding_mode,
-        pending_funding_mode: fundingChanging ? fundingMode : null,
-        rate: volumeRate,
-      },
+  // (the size, its rate and a funding change, all or nothing, decided on the
+  //  stored row: refused if other growth or another switch is pending. Growth
+  //  is billed once the provider confirms it; the same size at a new rate or
+  //  snapshot from now; the same request again changes nothing)
+  const next = await requestComputeVolumeSize(volume.id, {
+    size_gb: sizeGb,
+    rate: volumeRate,
+    funding_mode: fundingChanging ? fundingMode : undefined,
+    updates: {
+      monthly_price_per_gb: (monthlyCost / effectiveSizeGb).toFixed(6),
+      authorized_monthly_cost: monthlyCost.toFixed(6),
+      error: null,
     },
-  }))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -1897,7 +1935,11 @@ async function resizeVolumeLocal(opts: {
       payload: { funding_mode: fundingMode },
     });
   }
-  if (sizeGb > volume.size_gb) {
+  // (growth to do or to cancel, or a stored rate not yet applied to billing,
+  //  new now or from an earlier request whose work was lost: the resize work
+  //  does each. If it is suppressed by one already running, that one did the
+  //  same growth, and the worker queues whatever else is owed after it)
+  if (pendingComputeVolumeGrowth(next) || computeVolumeTermsUnapplied(next)) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
@@ -1937,8 +1979,16 @@ async function setVolumeFundingModeLocal(opts: {
     );
   }
   if (volume.funding_mode === fundingMode && !pendingFundingMode) {
+    // (already this funding: anything its billing still owes, e.g. a switch
+    //  whose purchase never opened, is queued again)
+    const { enqueueVolumeBillingFollowUps } =
+      await import("@cocalc/server/compute/worker");
+    await enqueueVolumeBillingFollowUps(volume.id);
     return publicVolume(volume);
   }
+  // (the same switch again is let through, to queue its work again)
+  if (!pendingFundingMode && computeVolumeBillingOwed(volume))
+    throw new Error(COMPUTE_VOLUME_BILLING_OWED_ERROR);
   await authorizeComputeMutation({
     actor: opts,
     action: "billable",
@@ -1964,7 +2014,10 @@ async function setVolumeFundingModeLocal(opts: {
     volume.id,
     fundingMode,
   );
-  if (!next) throw new Error("the volume is deleted or being deleted");
+  if (!next)
+    throw new Error(
+      `the volume is deleted or being deleted, another funding switch is pending, or ${COMPUTE_VOLUME_BILLING_OWED_ERROR}`,
+    );
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -2862,6 +2915,43 @@ async function stopVmLocal(opts: {
   return await requestState({ ...opts, desired_state: "stopped" });
 }
 
+async function extendVmAutoStopLocal(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  id_or_name: string;
+  extend_minutes: number;
+  stop_generation: number;
+  idempotency_key: string;
+}) {
+  const accountId = requireAccount(opts.account_id);
+  requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
+  const vm = await resolveOwned(accountId, opts.id_or_name);
+  // the checks of a start (it costs as much), before the lock re-reads the VM
+  if (hasCourseVmFunding(vm)) await requireCourseVmService(vm);
+  else
+    await requireComputeFunding({
+      account_id: accountId,
+      action: "start",
+      funding_mode: vm.funding_mode,
+      provider: vm.provider,
+    });
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  return await publicVm(
+    await extendScheduledVmStop({
+      vm_id: vm.id,
+      owner_account_id: accountId,
+      extend_minutes: opts.extend_minutes,
+      stop_generation: opts.stop_generation,
+      idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+    }),
+  );
+}
+
 async function setVmTtlLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -3074,8 +3164,8 @@ async function setVmFundingModeLocal(opts: {
         current && current !== fundingMode ? current : undefined;
       return !conflictingMode;
     },
+    // (not the billing state: until the worker switches, it is what is charged)
     (row) => ({
-      billing_state: "transitioning",
       metadata: {
         ...(row.metadata ?? {}),
         billing: {
@@ -3111,6 +3201,10 @@ async function setVmFundingModeLocal(opts: {
   });
   return publicVm(next);
 }
+
+// (it is billed at the prices the VM had then)
+const STOP_NOT_SETTLED =
+  "the VM's last stop is still being billed; try again in a minute";
 
 const vmIsStopped = (vm: ComputeVmRow) =>
   vm.state === "stopped" && vm.desired_state === "stopped";
@@ -3303,7 +3397,7 @@ async function setVmMachineTypeLocal(opts: {
   // start's mark and failure count.
   const { vm: next, applied } = await updateComputeVmIf(
     vm.id,
-    vmIsStopped,
+    (row) => vmIsStopped(row) && !owedStop(row),
     (row) => ({
       machine_type: machine.machine_type,
       boot_disk_gb: bootDiskGb,
@@ -3337,7 +3431,11 @@ async function setVmMachineTypeLocal(opts: {
     }),
   );
   if (!applied || !next) {
-    throw new Error("stop the VM before changing its machine type");
+    throw new Error(
+      next && owedStop(next)
+        ? STOP_NOT_SETTLED
+        : "stop the VM before changing its machine type",
+    );
   }
   await appendComputeEvent({
     vm: next,
@@ -3527,10 +3625,16 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const next = (await updateComputeVm(vm.id, {
-    desired_state: "deleted",
-    state: "deleting",
-  }))!;
+  const { vm: deleting } = await updateComputeVmIf(
+    vm.id,
+    () => true,
+    ({ metadata }) => ({
+      desired_state: "deleted",
+      state: "deleting",
+      metadata: { ...metadata, [DELETE_REQUESTED]: true },
+    }),
+  );
+  const next = deleting!;
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3556,6 +3660,14 @@ export async function startVm(opts: Parameters<typeof startVmLocal>[0]) {
 }
 export async function stopVm(opts: Parameters<typeof stopVmLocal>[0]) {
   return (await routeComputeOwnerMutation("stopVm", opts)) ?? stopVmLocal(opts);
+}
+export async function extendVmAutoStop(
+  opts: Parameters<typeof extendVmAutoStopLocal>[0],
+) {
+  return (
+    (await routeComputeOwnerMutation("extendVmAutoStop", opts)) ??
+    extendVmAutoStopLocal(opts)
+  );
 }
 export async function deleteVm(opts: Parameters<typeof deleteVmLocal>[0]) {
   return (

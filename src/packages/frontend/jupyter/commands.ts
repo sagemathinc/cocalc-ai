@@ -925,8 +925,7 @@ export function commands(actions: AllActions): {
       b: jupyter.commands.restart_kernel_run_all_cells_noconf_button,
       async f() {
         actions.frame_actions?.set_all_md_cells_not_editing();
-        await actions.jupyter_actions?.restart();
-        actions.jupyter_actions?.run_all_cells();
+        await actions.jupyter_actions?.restartThenRunAll(false);
       },
     },
 

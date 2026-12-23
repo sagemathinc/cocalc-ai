@@ -14,6 +14,7 @@ import type {
   ReserveComputeVmFundingRequest,
 } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVolumeRow } from "../types";
+import { renewCurrentComputeWorkLease } from "../db";
 import { getComputeVolumeById } from "../volume-db";
 import { requireCourseDiskAdmission } from "./course-disk";
 import { payerApi } from "./vm-funding";
@@ -212,5 +213,22 @@ export async function recordCourseVolumeGrowth(
       ...lease.values,
     ],
   );
+  if (!rows[0]) {
+    // (another worker saw the same disk first, e.g. a VM's provisioning: the
+    //  slice has started, which is all this is for. Not if this lease is
+    //  really lost, or the service is over)
+    await renewCurrentComputeWorkLease();
+    const current = await getComputeVolumeById(volume.id);
+    const funding = current?.metadata?.billing?.course_funding;
+    if (
+      current &&
+      !current.deleted_at &&
+      current.desired_state !== "deleted" &&
+      !funding?.service_ended_at &&
+      funding?.funding_epoch === volumeFunding(volume).funding_epoch &&
+      volumeGrowth(current)[index]?.started_at
+    )
+      return;
+  }
   requireFencedResourceUpdate(rows[0]);
 }

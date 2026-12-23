@@ -344,15 +344,19 @@ export async function promoteProjectHostRuntimeDeployments({
   host_ids,
   deployments,
   requested_by,
+  inTransaction,
 }: {
   host_ids: string[];
   deployments: HostRuntimeDeploymentUpsert[];
   requested_by: string;
+  // Runs first, in the same transaction. If it throws, nothing is promoted.
+  inTransaction?: (client: PoolClient) => Promise<void>;
 }): Promise<void> {
   await ensureProjectHostRuntimeDeploymentsSchema();
   const client = await pool().connect();
   try {
     await client.query("BEGIN");
+    await inTransaction?.(client);
     const normalized = await upsertScopeDeployments({
       client,
       scope_type: "global",

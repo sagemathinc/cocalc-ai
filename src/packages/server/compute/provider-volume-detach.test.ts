@@ -138,6 +138,15 @@ it("replays an already detached or missing instance without a mutation", async (
   await detachProviderComputeHomeVolume(vm, volume);
   expect(sdk.__instances.detachDisk).not.toHaveBeenCalled();
 });
+it.each([
+  Object.assign(new Error("x"), { code: 5, response: { status: 503 } }),
+  Object.assign(new Error("route not found"), { code: 14 }),
+  new Error("host not found"),
+])("isn't detached if it isn't known that the VM is gone: %s", async (err) => {
+  sdk.__instances.get.mockRejectedValue(err);
+  await expect(detachProviderComputeHomeVolume(vm, volume)).rejects.toBe(err);
+  expect(sdk.__instances.detachDisk).not.toHaveBeenCalled();
+});
 it("does not turn an uncertain provider read or failed detach operation into success", async () => {
   sdk.__instances.get.mockRejectedValueOnce(Error("unavailable"));
   await expect(detachProviderComputeHomeVolume(vm, volume)).rejects.toThrow(

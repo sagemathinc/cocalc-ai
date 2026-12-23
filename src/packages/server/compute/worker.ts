@@ -14,6 +14,7 @@ import net from "node:net";
 import { promisify } from "node:util";
 import getLogger from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
+import type { PoolClient } from "@cocalc/database/pool";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
 import type { HostRuntime, RemoteInstance } from "@cocalc/cloud";
@@ -30,6 +31,7 @@ import {
   appendComputeEvent,
   claimComputeWork,
   enqueueComputeReconciliation,
+  listDeletedVmsWithProjectSshConfig,
   enqueueComputeEmergencyStops,
   enqueueComputeWork,
   enqueueExpiredComputeVms,
@@ -40,9 +42,11 @@ import {
   insertComputeInstance,
   listComputeVmsForBillingEnforcement,
   listComputeVmsWithQueuedAlerts,
+  listComputeVmsWithUnconfirmedStop,
   listComputeVmsWithUnfinishedGiveUp,
   listComputeVmsForEgressMetering,
   listComputeVmsForInventory,
+  nextDeletedComputeVmWithUnclosedBilling,
   updateComputeInstance,
   updateComputeVmProviderObservation,
   updateComputeVmIf,
@@ -69,6 +73,7 @@ import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-work
 import { deliverComputeResourceNotices } from "./funding/resource-notices";
 import {
   hasCourseVmFunding,
+  hasPersonalVmFunding,
   denyCourseVmMutation,
   meterCourseVm,
   meterCourseVmEgress,
@@ -114,7 +119,20 @@ import {
   stopProviderComputeVm,
   stopOrphanProviderComputeInstance,
 } from "./provider";
-import { isComputeVmV2, isComputeVolumeV2 } from "./contract";
+import {
+  deletableUnstopped,
+  deleteWaitsForStop,
+  isComputeVmV2,
+  isComputeVolumeV2,
+  owedStop,
+  PENDING_STOP_SETTLEMENT,
+  PROVIDER_DELETED,
+  UNCONFIRMED_DELETE,
+  UNCONFIRMED_STOP,
+  unconfirmedDelete,
+  unconfirmedStop,
+  vmDeletedAt,
+} from "./contract";
 import { getComputeProviderAdapter } from "./providers";
 import { isComputeCapacityError } from "./providers/types";
 import {
@@ -137,7 +155,11 @@ import {
 } from "./funding/volume-funding";
 import { sweepCourseRetentions } from "./funding/course-retention";
 import { alertRetainedCourseStorage } from "./funding/retained-course-storage";
-import { BOOT_STORAGE_GENERATION, vmHasBootStorage } from "./boot-storage";
+import {
+  BOOT_STORAGE_GENERATION,
+  instanceExisted,
+  vmHasBootStorage,
+} from "./boot-storage";
 import { recordCourseVolumeGrowth } from "./funding/volume-growth";
 import {
   recoverCourseVolumeFunding,
@@ -192,8 +214,33 @@ import {
   enqueueComputeVolumeReconciliation,
   getComputeVolumeById,
   listComputeVolumesForInventory,
+  recordComputeVolumeFundingSwitch,
+  setComputeVolumeBillingEnforcement,
+  markComputeVolumeTermsApplied,
+  nextDeletedComputeVolumeWithUnclosedBilling,
+  nextVolumeTermsTime,
+  pauseComputeVolumeGrowth,
+  dropComputeVolumeFundingSwitch,
+  startComputeVolumeFundingSwitch,
+  confirmComputeVolumeSize,
+  healComputeVolumeEqualModePending,
   updateComputeVolume,
+  withLockedComputeVolume,
 } from "./volume-db";
+import type { ComputeVolumeUpdates } from "./volume-db";
+import {
+  computeVolumeBillingOwed,
+  computeVolumeGrowthCancelled,
+  computeVolumeGrowthPaused,
+  computeVolumeTermsUnapplied,
+  computeVolumeSwitchTime,
+  computeVolumeTermsUnbilled,
+  pendingComputeVolumeGrowth,
+  VOLUME_BILLING_UNBILLED,
+  volumeBillingTermsStart,
+  volumeBillingTermsVersion,
+  volumeFundingSwitchPending,
+} from "./volume-billing-terms";
 import {
   computeOrphanId,
   observeComputeOrphan,
@@ -207,7 +254,10 @@ const logger = getLogger("server:compute:worker");
 const COMPUTE_PUBLIC_EGRESS_USD_PER_GB = 0.1;
 const COMPUTE_EGRESS_FINALIZATION_DELAY_MS = 5 * 60_000;
 const COMPUTE_EGRESS_METER_LOCK_KEY = "managed-compute-egress-meter";
+const COMPUTE_DELETED_BILLING_LOCK_KEY = "managed-compute-deleted-billing";
 const COMPUTE_LIVE_EGRESS_LOCK_KEY = "managed-compute-live-egress";
+const COMPUTE_DELETED_VOLUME_BILLING_LOCK_KEY =
+  "managed-compute-deleted-volume-billing";
 const COMPUTE_RETAINED_COURSE_ALERT_LOCK_KEY =
   "managed-compute-retained-course-alert";
 const COMPUTE_LIVE_EGRESS_INTERVAL_MS = Math.min(
@@ -264,6 +314,7 @@ async function observeVmPhase<T>(
 }
 
 async function recordSiteFundedUsage(opts: {
+  client?: PoolClient;
   resource: ComputeVmRow | ComputeVolumeRow;
   resource_kind: "vm" | "volume";
   usage_kind: "running" | "stopped" | "storage" | "egress";
@@ -275,7 +326,7 @@ async function recordSiteFundedUsage(opts: {
   metadata?: Record<string, any>;
 }) {
   if (opts.ended_at <= opts.started_at) return;
-  await pool().query(
+  await (opts.client ?? pool()).query(
     `INSERT INTO compute_site_funded_usage (
        id, resource_kind, resource_id, owner_account_id, project_id,
        provider, region, usage_kind, quantity, unit, provider_cost_usd,
@@ -333,9 +384,10 @@ function previousSiteFundedVmUsageKind(
 async function recordSiteFundedVmInterval(
   vm: ComputeVmRow,
   fallback: "running" | "stopped",
+  until = new Date(),
 ): Promise<Date> {
-  const endedAt = new Date();
-  const intervalStart = vm.billing_updated_at ?? endedAt;
+  const intervalStart = vm.billing_updated_at ?? until;
+  const endedAt = until > intervalStart ? until : intervalStart;
   const usageKind = previousSiteFundedVmUsageKind(vm, fallback);
   const rate =
     usageKind === "stopped"
@@ -408,10 +460,13 @@ const instanceExists = (status: string | undefined) =>
   status !== undefined && status !== "missing";
 
 // A VM ready and meant to run whose billing is not running: never started
-// (pending or unset), or still stopped from before a restart; sponsored
+// (pending or unset, or a funding switch that closed the old lane and was
+// interrupted), or still stopped from before a restart; sponsored
 // (course) VMs are metered on their own.
+const INTERRUPTED_BILLING_STATES = ["transitioning", "closed"];
 const NOT_RUNNING_BILLING_STATES = new Set([
   "pending",
+  ...INTERRUPTED_BILLING_STATES,
   "stopped",
   "site-funded-stopped",
 ]);
@@ -431,18 +486,316 @@ export function runningBillingNotStarted(
 // own). A failure propagates, so the VM is not marked stopped.
 const UNSETTLED_STOPPED_BILLING_STATES = new Set([
   "pending",
+  ...INTERRUPTED_BILLING_STATES,
   "running",
   "site-funded-running",
 ]);
-async function settleStoppedBilling(vm: ComputeVmRow) {
-  if (hasCourseVmFunding(vm)) return;
-  if (
-    vm.billing_state != null &&
-    !UNSETTLED_STOPPED_BILLING_STATES.has(vm.billing_state)
-  ) {
-    return;
+const stoppedBillingUnsettled = (vm: ComputeVmRow) =>
+  vm.billing_state == null ||
+  UNSETTLED_STOPPED_BILLING_STATES.has(vm.billing_state);
+
+async function settleStoppedBilling(vm: ComputeVmRow, at: Date) {
+  if (hasCourseVmFunding(vm) || !stoppedBillingUnsettled(vm)) return;
+  if (INTERRUPTED_BILLING_STATES.includes(vm.billing_state)) {
+    // no run to end, only the stopped charge to open
+    return await reconcileVmBilling(vm, "stopped");
   }
-  await reconcileVmBilling(vm, "stopped");
+  // Nothing says when it stopped: owed from `at`, when it was found stopped,
+  // however long it then takes to settle.
+  const { vm: row } = await updateComputeVmIf(
+    vm.id,
+    (row) => !owedStop(row),
+    (row) => ({
+      metadata: withOwedStop(
+        vm.billing_state === "running"
+          ? { ...row, metadata: withBilledRunningAlert(row, at) }
+          : row,
+        at,
+      ),
+    }),
+  );
+  await settleStop(row ?? vm);
+}
+
+// Marked stopped with nothing owed: by a worker from before stops were
+// recorded as owed. What was charged since the stop is for an admin to
+// correct, never guessed here.
+function withBilledRunningAlert(vm: ComputeVmRow, at: Date) {
+  const stoppedAt = vm.stopped_at?.toISOString() ?? "an unknown time";
+  return withQueuedAlert(
+    vm,
+    computeAlert(
+      vm,
+      "stopped_billed_running",
+      {
+        subject: `Managed compute VM was billed as running while stopped: ${vm.id}`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) is stopped since ${stoppedAt}, but was still billed as running. Its running charge ends at ${at.toISOString()}. The part between these times is not corrected automatically: check it and refund it. See docs/managed-compute-operations.md.`,
+      },
+      `stopped ${stoppedAt}`,
+    ),
+  );
+}
+
+function withOwedStop(row: ComputeVmRow, at: Date): ComputeVmRow["metadata"] {
+  if (owedStop(row)) return row.metadata;
+  return {
+    ...(row.metadata ?? {}),
+    [PENDING_STOP_SETTLEMENT]: {
+      at: at.toISOString(),
+      instance_generation: row.instance_generation,
+    },
+  };
+}
+
+function withoutOwedStop(vm: Pick<ComputeVmRow, "metadata">) {
+  const { [PENDING_STOP_SETTLEMENT]: _settled, ...rest } = vm.metadata ?? {};
+  return rest;
+}
+
+/** Records that the VM's run ended at `at`, unless a stop is owed already.
+ * Returns the time of the stop that is owed. */
+async function recordStop(
+  vm: ComputeVmRow,
+  at: Date,
+): Promise<{ vm: ComputeVmRow; stoppedAt: Date }> {
+  const { vm: row } = await updateComputeVmIf(
+    vm.id,
+    (row) => !owedStop(row),
+    (row) => ({ metadata: withOwedStop(row, at) }),
+  );
+  const owed = row && owedStop(row);
+  return { vm: row ?? vm, stoppedAt: owed ? new Date(owed.at) : at };
+}
+
+/** Settles the stop that is owed, if any: before any other change of the VM's
+ * billing, and before a new run. Every step can be repeated, also by several
+ * workers at once (the ledger refuses the ones that come too late); a failure
+ * propagates and leaves it owed. */
+async function settleStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  const owed = owedStop(vm);
+  if (!owed) return vm;
+  const at = new Date(owed.at);
+  await updateComputeInstance(
+    { ...vm, instance_generation: owed.instance_generation },
+    { stopped: at },
+  );
+  // (sponsored VMs are metered from the instance record)
+  const billed = hasCourseVmFunding(vm) ? {} : await billVm(vm, "stopped", at);
+  const { vm: settled } = await updateComputeVmIf(
+    vm.id,
+    (row) => owedStop(row)?.at === owed.at,
+    (row) => ({
+      // Refused: a running charge was opened after this stop. Recorded as
+      // such: if the VM is not running again, the next pass ends it, with an
+      // alert. (Or the billing was interrupted, and still is.)
+      ...(billed ??
+        (INTERRUPTED_BILLING_STATES.includes(row.billing_state)
+          ? {}
+          : { billing_state: "running" })),
+      metadata: withoutOwedStop(row),
+      ...(row.desired_state === "running"
+        ? {}
+        : { stopped_at: row.stopped_at ?? at }),
+    }),
+  );
+  return settled ?? vm;
+}
+
+// When the VM's current run began, as far as is recorded here: a stop from
+// before that is of an earlier run.
+function runStartedAt(vm: ComputeVmRow): number {
+  const billed =
+    vm.billing_state === "running" || vm.billing_state === "transitioning";
+  return Math.max(
+    vm.ready_at?.valueOf() ?? 0,
+    billed ? (vm.billing_updated_at?.valueOf() ?? 0) : 0,
+  );
+}
+
+const RUNNING_PROVIDER_STATUSES = new Set(["running", "starting", "stopping"]);
+
+/** Whether the provider's answer says that the VM's run ended: its instance is
+ * stopped, or gone. Not if it is still stopping, or shut off without having
+ * completed the stop (it can still cost the full price). Any other answer (an
+ * error; "missing" for an instance that never was, or whose id is not known
+ * yet) says nothing. */
+function confirmsStop(
+  vm: ComputeVmRow,
+  observed: Awaited<ReturnType<typeof inspectProviderComputeVm>>,
+): boolean {
+  return observed.status === "missing"
+    ? instanceExisted(vm) && !providerInstanceIdIsProvisional(vm)
+    : observed.status === "stopped" &&
+        !providerStopIncomplete(observed.instance);
+}
+
+/** For an observation of the VM: when its run ended, if it has. The
+ * provider's own time if it reports one, else that of the first observation
+ * that confirmed the stop. */
+function stoppedAtFrom(
+  vm: ComputeVmRow,
+  observed: Awaited<ReturnType<typeof inspectProviderComputeVm>>,
+  observedAt: string,
+): string | null {
+  if (
+    RUNNING_PROVIDER_STATUSES.has(observed.status) ||
+    providerStopIncomplete(observed.instance)
+  )
+    return null;
+  const earlier = observedStopAt(vm)?.toISOString() ?? null;
+  if (!confirmsStop(vm, observed)) return earlier;
+  const reported = Date.parse(observed.instance?.metadata?.last_stop_at);
+  if (reported > runStartedAt(vm) && reported <= Date.parse(observedAt)) {
+    return new Date(reported).toISOString();
+  }
+  return earlier ?? observedAt;
+}
+
+/** When the VM's run ended, if it was observed to have. */
+function observedStopAt(vm: ComputeVmRow): Date | undefined {
+  const observation = vm.metadata?.provider_observation;
+  if (observation?.instance_generation !== vm.instance_generation) return;
+  const at = Date.parse(observation.stopped_at);
+  return at > runStartedAt(vm) ? new Date(at) : undefined;
+}
+
+// A VM found stopped whose run ended without its stop being recorded: the
+// worker was lost, or failed, between the provider's stop and that write.
+function stopUnrecorded(vm: ComputeVmRow): boolean {
+  return (
+    vm.state !== "stopped" &&
+    !((vm.stopped_at?.valueOf() ?? 0) > runStartedAt(vm)) &&
+    (hasCourseVmFunding(vm) || stoppedBillingUnsettled(vm))
+  );
+}
+
+export const STOP_UNCONFIRMED_ALERT_MS = 60 * 60_000;
+
+// An unconfirmed stop is open for as long as it is noted on the VM, whatever its
+// billing, state or number of tries. It is noted when the VM was asked to stop
+// and nothing confirms it: by reconcile, for an answer that isn't a stop, and by
+// the pass below, for a VM whose work fails or hangs. Only an answer that the
+// instance is stopped or gone (in reconcile), or a new start, ends it: not a stop
+// that returned. (A stop after provision failures has its own alert:
+// alertGiveUpStillPending.)
+const canHaveUnconfirmedStop = (vm: ComputeVmRow) =>
+  deleteWaitsForStop(vm) ||
+  (vm.desired_state === "stopped" &&
+    !vm.deleted_at &&
+    vm.metadata?.provision_failures?.stop_requested !== true);
+
+const withStopNoted = (vm: ComputeVmRow): ComputeVmRow["metadata"] => ({
+  ...(vm.metadata ?? {}),
+  [UNCONFIRMED_STOP]: { since: new Date() },
+});
+
+/** For the locked row: whether the VM is still asked for what it was when `vm`
+ * was read: the same stop (it was not started, nor stopped again), or a delete. */
+const sameRequest = (vm: ComputeVmRow, row: ComputeVmRow) =>
+  row.desired_state === vm.desired_state &&
+  (row.desired_state === "deleted" ||
+    ((row.stop_generation ?? 0) === (vm.stop_generation ?? 0) &&
+      row.instance_generation === vm.instance_generation));
+
+/** The VM with its unconfirmed stop noted. Nothing, and no note, if something
+ * else was asked for meanwhile: that has its own work. */
+async function noteUnconfirmedStop(
+  vm: ComputeVmRow,
+): Promise<ComputeVmRow | undefined> {
+  const { vm: row } = await updateComputeVmIf(
+    vm.id,
+    (row) => sameRequest(vm, row) && !unconfirmedStop(row),
+    (row) => ({ metadata: withStopNoted(row) }),
+  );
+  return row && sameRequest(vm, row) ? row : undefined;
+}
+
+/** The provider answered that the VM is stopped or gone, or its delete goes on. */
+async function withoutStopNote(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  if (!unconfirmedStop(vm)) return vm;
+  const { vm: row } = await updateComputeVmIf(
+    vm.id,
+    (row) => !!unconfirmedStop(row),
+    ({ metadata }) => {
+      const { [UNCONFIRMED_STOP]: _confirmed, ...rest } = metadata!;
+      return { metadata: rest };
+    },
+  );
+  return row ?? vm;
+}
+
+/** For a VM meant to run: nothing is left of a stop before. The request to start
+ * it clears that already, but not one through an API of an earlier version. */
+async function withoutEarlierStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
+  if (!unconfirmedStop(vm) && !incompleteStopAttempts(vm)) return vm;
+  const { vm: row, applied } = await updateComputeVmIf(
+    vm.id,
+    (row) => row.desired_state === "running",
+    ({ metadata }) => {
+      const { [UNCONFIRMED_STOP]: _note, ...rest } = metadata ?? {};
+      const { incomplete_stop_attempts: _tries, ...observation } =
+        rest.provider_observation ?? {};
+      return { metadata: { ...rest, provider_observation: observation } };
+    },
+  );
+  return applied ? row! : vm;
+}
+
+const unconfirmedForAnHour = (vm: ComputeVmRow) =>
+  Date.now() - Date.parse(unconfirmedStop(vm)?.since ?? "") >=
+  STOP_UNCONFIRMED_ALERT_MS;
+
+/** For the maintenance pass: the VM's metadata with its unconfirmed stop noted;
+ * and once that is an hour ago, with the alert for admins, once per stop. */
+function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
+  if (!canHaveUnconfirmedStop(vm)) return vm.metadata;
+  const noted = unconfirmedStop(vm);
+  if (!noted) {
+    // (it stopped already, and e.g. its billing is left to do)
+    const stopped = vm.state === "stopped" || !!observedStopAt(vm);
+    return stopped ? vm.metadata : withStopNoted(vm);
+  }
+  if (noted.overdue || !unconfirmedForAnHour(vm)) return vm.metadata;
+  const seen = vm.metadata?.provider_observation ?? {};
+  const asked = deleteWaitsForStop(vm)
+    ? "is to be deleted automatically (it expired, or its funding ended). It has a volume that is kept, so it is stopped first, unless a person deletes it,"
+    : "was asked to stop,";
+  return withQueuedAlert(
+    {
+      metadata: {
+        ...vm.metadata,
+        [UNCONFIRMED_STOP]: { ...noted, overdue: true },
+      },
+    },
+    computeAlert(
+      vm,
+      "stop_unconfirmed",
+      {
+        subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
+        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? `It is ${hasPersonalVmFunding(vm) ? "funded by its owner, who continued a course's VM on their own money" : "course-funded"}: charged only until it was last seen running, but its reservation is held` : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+      },
+      `not confirmed since at least ${noted.since}`,
+    ),
+  );
+}
+
+/** The maintenance pass's check of all VMs that were asked to stop: apart from
+ * their work, which can fail or hang at any point. */
+export async function alertUnconfirmedComputeStops() {
+  for (const { id } of await listComputeVmsWithUnconfirmedStop()) {
+    try {
+      await updateComputeVmIf(
+        id,
+        (row) => withUnconfirmedStop(row) !== row.metadata,
+        (row) => ({ metadata: withUnconfirmedStop(row) }),
+      );
+    } catch (err) {
+      logger.warn("could not check a VM's unconfirmed stop; retried", {
+        vm: id.slice(0, 8),
+        err: `${err}`.slice(0, 300),
+      });
+    }
+  }
 }
 
 async function reconcileVmBilling(
@@ -450,47 +803,98 @@ async function reconcileVmBilling(
   billingState: "running" | "stopped",
   startedAt = new Date(),
 ) {
+  vm = await settleStop(vm);
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm);
     return;
   }
+  if (billingState === "running" && vm.billing_state === "stopped") {
+    // Not "stopped" from before the charge is opened: if the worker is lost
+    // before the write below, the charge is still found, and ended.
+    vm = (await updateComputeVm(vm.id, { billing_state: "pending" })) ?? vm;
+  }
+  let billed = await billVm(vm, billingState, startedAt);
+  if (!billed) {
+    // Refused: the ledger has something later. If the VM was changed since it
+    // was read, that is why, and this came too late. If not, this worker's
+    // clock is behind, and the VM is not billed as it should be: again from
+    // now, by the ledger's clock, and not before what it has.
+    await renewCurrentComputeWorkLease();
+    const row = await getComputeVmById(vm.id);
+    if (!row || goingAway(row) || billingChanged(vm, row)) return;
+    billed = (await billVm(row, billingState))!;
+  }
+  await updateComputeVm(vm.id, billed);
+}
+
+const goingAway = (vm: ComputeVmRow) =>
+  !!vm.deleted_at || vm.desired_state === "deleted";
+
+const billingChanged = (vm: ComputeVmRow, now: ComputeVmRow) =>
+  now.billing_state !== vm.billing_state ||
+  now.billing_updated_at?.valueOf() !== vm.billing_updated_at?.valueOf() ||
+  now.funding_mode !== vm.funding_mode ||
+  now.desired_state !== vm.desired_state ||
+  now.instance_generation !== vm.instance_generation;
+
+/** Has the VM billed as `billingState` from `startedAt`. Returns what to
+ * record on the VM; nothing if this came too late: the ledger already has a
+ * newer run, or the end of the billing, and is unchanged. Without `startedAt`
+ * it is billed so from now, whatever the ledger has. */
+async function billVm(
+  vm: ComputeVmRow,
+  billingState: "running" | "stopped",
+  startedAt?: Date,
+): Promise<Partial<ComputeVmRow> | undefined> {
   if (vm.funding_mode === "site-funded") {
-    await closeDedicatedHostPurchaseSessionForAccount({
+    // (A purchase still open ends where the site's part began. One that began
+    // later is of a switch to the account since.)
+    const applied = await closeDedicatedHostPurchaseSessionForAccount({
       account_id: vm.owner_account_id,
       host_id: vm.id,
+      ended_at: startedAt && (vm.billing_updated_at ?? startedAt),
+      keep_newer: !!startedAt,
     });
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
-    await updateComputeVm(vm.id, {
+    if (applied === false) return;
+    const endedAt = await recordSiteFundedVmInterval(
+      vm,
+      billingState,
+      startedAt,
+    );
+    return {
       billing_state: `site-funded-${billingState}`,
       billing_updated_at: endedAt,
-    });
-    return;
-  }
-  if (billingState === "stopped" && !vmHasBootStorage(vm)) {
-    // Nothing billable while stopped (no boot storage was ever created for
-    // this generation): close what is open (e.g. a running purchase), and
-    // open nothing.
-    await closeDedicatedHostPurchaseSessionForAccount({
-      account_id: vm.owner_account_id,
-      host_id: vm.id,
-    });
-    await updateComputeVm(vm.id, {
-      billing_state: "stopped",
-      billing_updated_at: new Date(),
-    });
-    return;
+    };
   }
   const billing = vm.metadata?.billing;
   const rate =
     billingState === "stopped"
       ? billing?.stopped_rate
       : billing?.running_rates?.[vm.effective_pricing_model];
-  if (!rate?.hourly_cost_usd || !rate?.pricing_snapshot) {
+  const priced = rate?.hourly_cost_usd && rate?.pricing_snapshot;
+  if (
+    billingState === "stopped" &&
+    (!vmHasBootStorage(vm) || (vmDeletedAt(vm) && !priced))
+  ) {
+    // Nothing billable while stopped (no boot storage was ever created for
+    // this generation, or a deleted VM's has no price, and never will): close
+    // what is open (e.g. a running purchase), and open nothing.
+    const applied = await closeDedicatedHostPurchaseSessionForAccount({
+      account_id: vm.owner_account_id,
+      host_id: vm.id,
+      ended_at: startedAt,
+      keep_newer: !!startedAt,
+    });
+    return applied === false
+      ? undefined
+      : { billing_state: "stopped", billing_updated_at: new Date() };
+  }
+  if (!priced) {
     throw new Error(
       `compute VM '${vm.id}' has no ${billingState} pricing snapshot`,
     );
   }
-  await reconcileDedicatedHostPurchaseSessionForAccount({
+  const applied = await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
     resource_kind: "compute-vm",
@@ -507,13 +911,17 @@ async function reconcileVmBilling(
     pricing_snapshot: rate.pricing_snapshot,
     started_at: startedAt,
   });
-  await updateComputeVm(vm.id, {
-    billing_state: billingState,
-    billing_updated_at: new Date(),
-  });
+  return applied === false
+    ? undefined
+    : { billing_state: billingState, billing_updated_at: new Date() };
 }
 
+// (a deleted VM's billing ends at its deletion, however late it is closed,
+// with nothing left after it)
 async function closeVmBilling(vm: ComputeVmRow) {
+  vm = await settleStop(vm);
+  const deletedAt = vmDeletedAt(vm);
+  const until = deletedAt ?? new Date();
   if (hasCourseVmFunding(vm)) {
     await meterCourseVm(vm, true);
     return;
@@ -523,7 +931,7 @@ async function closeVmBilling(vm: ComputeVmRow) {
       vm.state === "stopped" || vm.desired_state === "stopped"
         ? "stopped"
         : "running";
-    const endedAt = await recordSiteFundedVmInterval(vm, billingState);
+    const endedAt = await recordSiteFundedVmInterval(vm, billingState, until);
     await updateComputeVm(vm.id, {
       billing_state: "closed",
       billing_updated_at: endedAt,
@@ -533,11 +941,57 @@ async function closeVmBilling(vm: ComputeVmRow) {
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: vm.owner_account_id,
     host_id: vm.id,
+    ended_at: until,
+    keep_newer: !deletedAt,
   });
   await updateComputeVm(vm.id, {
     billing_state: "closed",
     billing_updated_at: new Date(),
   });
+}
+
+let deletedBillingCursor: string | undefined;
+const DELETED_BILLING_ALERT_MS = 24 * 60 * 60_000;
+
+/** The maintenance pass's close of the billing of deleted VMs whose delete
+ * could not close it: at the time of the deletion. Deleted VMs are not
+ * reconciled, so nothing else would. It goes through them by id, a few at a
+ * time, so ones that keep failing do not hold up the others. */
+export async function closeDeletedComputeVmBilling(limit = 20) {
+  for (let n = 0; n < limit; n += 1) {
+    // (each read just before its close, so that a stop owed is settled once)
+    const vm =
+      await nextDeletedComputeVmWithUnclosedBilling(deletedBillingCursor);
+    deletedBillingCursor = vm?.id;
+    if (!vm) return;
+    const details = {
+      vm: vm.id.slice(0, 8),
+      billing_state: vm.billing_state,
+      deleted_at: vm.deleted_at,
+    };
+    try {
+      await closeVmBilling(vm);
+      logger.info("closed the billing of a deleted VM", details);
+    } catch (err) {
+      logger.warn("could not close the billing of a deleted VM; retried", {
+        ...details,
+        err,
+      });
+      if (Date.now() - vm.deleted_at!.valueOf() >= DELETED_BILLING_ALERT_MS) {
+        await alertOncePerGeneration(vm, "deleted_billing_open", {
+          subject: `Managed compute VM is deleted, but its billing can't be closed: ${vm.id}`,
+          body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) was deleted at ${vm.deleted_at!.toISOString()}, but its billing still can't be closed: ${`${err}`.slice(0, 500)}. It is retried, and then ends at the deletion. See docs/managed-compute-operations.md.`,
+        });
+      }
+    }
+  }
+}
+
+async function volumeDeletedOrDeleting(id: string): Promise<boolean> {
+  const current = await getComputeVolumeById(id);
+  return (
+    !current || !!current.deleted_at || current.desired_state === "deleted"
+  );
 }
 
 async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
@@ -553,27 +1007,74 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
+      terms_version: volumeBillingTermsVersion(volume),
     });
     return;
   }
+  // (closed at its stored deletion time: see closeTimeFor)
   if (volume.deleted_at) return await closeVolumeBilling(volume);
+  // (no billing is opened for a volume deleted or being deleted, checked on
+  //  the stored row right before: its deletion closes its billing)
+  if (await volumeDeletedOrDeleting(volume.id)) return;
+  if (computeVolumeSwitchTime(volume) && !volumeFundingSwitchPending(volume))
+    // (nobody asks for the switch that has begun any more)
+    volume = await dropComputeVolumeFundingSwitch(
+      volume.id,
+      volume.funding_mode,
+    );
   if (volume.funding_mode === "site-funded") {
+    // (its switch to site funding closed the account's purchase; one left or
+    //  opened since then ends at that switch. This runs every few minutes, so
+    //  an attempt that lost its lease can be here after a switch back to the
+    //  account: its older terms_version can't close that purchase, and the
+    //  renewal stops it from recording the site's time again)
     await closeDedicatedHostPurchaseSessionForAccount({
       account_id: volume.owner_account_id,
       host_id: volume.id,
+      terms_version: volumeBillingTermsVersion(volume),
+      ended_at: accountPurchaseEnd(volume, new Date()),
     });
-    const endedAt = await recordSiteFundedVolumeInterval(volume);
-    await updateComputeVolume(volume.id, {
-      billing_state: "site-funded-storage",
-      billing_updated_at: endedAt,
-    });
+    await renewCurrentComputeWorkLease();
+    await recordSiteFundedVolumeInterval(volume, "site-funded-storage");
+    await markVolumeTermsApplied(volume);
+    await healComputeVolumeEqualModePending(volume.id);
     return;
   }
+  // (a switch has begun: its next try bills this funding until its time)
+  if (computeVolumeSwitchTime(volume)) return;
+  const refused = (await openVolumePurchase(volume)) === false;
+  // (deleted while it was being opened: closed at its deletion)
+  const raced = await getComputeVolumeById(volume.id);
+  if (raced?.deleted_at) return await closeVolumeBilling(raced);
+  if (refused) {
+    // (these terms are over: another attempt switched or deleted the volume
+    //  meanwhile, and this one has lost its lease. Otherwise it stays owed:
+    //  tried again, and an operator is told if that goes on for an hour)
+    await renewCurrentComputeWorkLease();
+    throw new RetryableComputeWorkError(
+      `the purchase for compute volume '${volume.id}' was refused: its billing terms are over`,
+      new Date(Date.now() + 60_000),
+    );
+  }
+  await updateComputeVolume(volume.id, {
+    billing_state: "storage",
+    billing_updated_at: new Date(),
+  });
+  await markVolumeTermsApplied(volume);
+  // (a pending request equal to the funding just billed is done)
+  await healComputeVolumeEqualModePending(volume.id);
+}
+
+/** The account's purchase for the volume's current terms, opened (or kept)
+ * from when they began: ready_at for the first, the time of the change for any
+ * later one, kept across retries. False if it was refused, as these terms are
+ * over. */
+async function openVolumePurchase(volume: ComputeVolumeRow): Promise<boolean> {
   const rate = volume.metadata?.billing?.rate;
   if (!rate?.hourly_cost_usd || !rate?.pricing_snapshot) {
     throw new Error(`compute volume '${volume.id}' has no pricing snapshot`);
   }
-  await reconcileDedicatedHostPurchaseSessionForAccount({
+  return await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,
     host_id: volume.id,
     resource_kind: "compute-volume",
@@ -587,71 +1088,241 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
     funding_lane: fundingLane(volume),
     hourly_cost_usd: rate.hourly_cost_usd,
     pricing_snapshot: rate.pricing_snapshot,
-    started_at: volume.ready_at ?? new Date(),
-  });
-  await updateComputeVolume(volume.id, {
-    billing_state: "storage",
-    billing_updated_at: new Date(),
+    started_at: volumeBillingTermsStart(volume),
+    terms_version: volumeBillingTermsVersion(volume),
   });
 }
 
-async function closeVolumeBilling(volume: ComputeVolumeRow) {
-  if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
-  if (volume.funding_mode === "site-funded") {
-    await closeDedicatedHostPurchaseSessionForAccount({
-      account_id: volume.owner_account_id,
-      host_id: volume.id,
-    });
-    const endedAt = await recordSiteFundedVolumeInterval(volume);
-    await updateComputeVolume(volume.id, {
-      billing_state: "closed",
-      billing_updated_at: endedAt,
-    });
+/** Where a purchase of the account's ends that is closed at `at`. While the
+ * site pays there shouldn't be one: one left or opened since ends where the
+ * site's funding began, whichever path closes it. */
+function accountPurchaseEnd(volume: ComputeVolumeRow, at: Date): Date {
+  const since = volume.metadata?.billing?.funding_since;
+  return volume.funding_mode === "site-funded" && since && new Date(since) < at
+    ? new Date(since)
+    : at;
+}
+
+// (the rate this reconcile billed is applied: recorded only if it is still
+//  the stored one)
+async function markVolumeTermsApplied(volume: ComputeVolumeRow) {
+  const since = (volume.metadata as any)?.billing?.rate_since;
+  if (since != null) await markComputeVolumeTermsApplied(volume.id, `${since}`);
+}
+
+/** Work for whatever a live, ready volume's billing still owes, queued
+ * after every successful volume action, by the funding sweep and by the API:
+ * a funding switch requested but not applied (its own work, so a request
+ * accepted while other work ran isn't stranded); billing left closed or
+ * mid-switch with no purchase for the current funding (reopened); a rate not
+ * yet applied (work that only reconciles billing, so it never depends on
+ * growth still pending at the provider); and growth, or its cancellation, to
+ * settle.
+ * Nothing for a volume deleted or being deleted, or course funded. */
+export async function enqueueVolumeBillingFollowUps(volumeId: string) {
+  const volume = await getComputeVolumeById(volumeId);
+  if (
+    !volume ||
+    !volume.ready_at ||
+    volume.deleted_at ||
+    volume.desired_state === "deleted" ||
+    hasCourseVolumeFunding(volume)
+  )
     return;
+  const billing = (volume.metadata as any)?.billing ?? {};
+  const pending = billing.pending_funding_mode;
+  if (pending && pending !== volume.funding_mode) {
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: volume.id,
+      action: "funding_transition",
+      idempotency_key: `switch:${volume.id}:${pending}:${Date.now()}`,
+      payload: { funding_mode: pending },
+    });
+  } else if (computeVolumeTermsUnbilled(volume)) {
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: volume.id,
+      action: "funding_transition",
+      idempotency_key: `billing:${volume.id}:${Date.now()}`,
+      payload: { funding_mode: volume.funding_mode },
+    });
+  }
+  // (not while it is paused, nor while it has to wait for the billing above:
+  //  each try ends it, pauses it or leaves it waiting, so this can't cycle)
+  if (
+    pendingComputeVolumeGrowth(volume) &&
+    !computeVolumeGrowthPaused(volume) &&
+    !computeVolumeBillingOwed(volume)
+  ) {
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: volume.id,
+      action: "resize_volume",
+      idempotency_key: `growth:${volume.id}:${Date.now()}`,
+    });
+  }
+}
+
+/** Ends the volume's billing on these terms, for a switch or its deletion.
+ * Every step may already have been done by an earlier try whose result was
+ * lost. The account's bay keeps which terms are over, so a purchase for them
+ * can't be opened any more, however late the request arrives. */
+async function closeVolumeBilling(
+  volume: ComputeVolumeRow,
+  // (when it ends: a funding switch's time; else the volume's stored deletion
+  //  time, however late the close runs, retries included)
+  at: Date = closeTimeFor(volume),
+) {
+  if (hasCourseVolumeFunding(volume)) return await meterCourseVolume(volume);
+  // (only the purchase for these terms, or older ones: a switch's attempt that
+  //  lost its lease can't close the purchase opened since. A deleted volume
+  //  keeps none, whatever its terms)
+  const version = volumeBillingTermsVersion(volume);
+  const terms_version =
+    volume.deleted_at && new Date(volume.deleted_at) > version
+      ? new Date(volume.deleted_at)
+      : version;
+  await renewCurrentComputeWorkLease();
+  const site = volume.funding_mode === "site-funded";
+  if (!site && computeVolumeTermsUnbilled(volume)) {
+    // (what is still owed is charged first, from its own start: the time
+    //  until `at` isn't left at the old rate, or uncharged. Refused if an
+    //  earlier try has already ended these terms)
+    await openVolumePurchase(volume);
   }
   await closeDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,
     host_id: volume.id,
+    ended_at: accountPurchaseEnd(volume, at),
+    terms_version,
+    terms_ended: true,
   });
+  if (site) {
+    await renewCurrentComputeWorkLease();
+    await recordSiteFundedVolumeInterval(volume, "closed", at);
+    return;
+  }
   await updateComputeVolume(volume.id, {
     billing_state: "closed",
-    billing_updated_at: new Date(),
+    billing_updated_at: at,
   });
 }
 
+let deletedVolumeBillingCursor: string | undefined;
+
+/** The maintenance pass's close of the billing of deleted volumes whose delete
+ * could not close it: at the time of the deletion. Deleted volumes are not
+ * reconciled, so nothing else would. It goes through them by id, a few at a
+ * time, so ones that keep failing do not hold up the others. */
+export async function closeDeletedComputeVolumeBilling(limit = 20) {
+  for (let n = 0; n < limit; n += 1) {
+    const volume = await nextDeletedComputeVolumeWithUnclosedBilling(
+      deletedVolumeBillingCursor,
+    );
+    deletedVolumeBillingCursor = volume?.id;
+    if (!volume) return;
+    const details = {
+      volume_id: volume.id,
+      billing_state: volume.billing_state,
+      deleted_at: volume.deleted_at,
+    };
+    try {
+      await closeVolumeBilling(volume);
+      logger.info("closed the billing of a deleted volume", details);
+    } catch (err) {
+      logger.warn("could not close the billing of a deleted volume; retried", {
+        ...details,
+        err: `${err}`,
+      });
+      if (
+        Date.now() - new Date(volume.deleted_at!).valueOf() >
+        UNAPPLIED_TERMS_ALERT_MS
+      )
+        void adminAlert({
+          subject: `A deleted compute volume's billing isn't closed: ${volume.name}`,
+          body: `Volume ${volume.id} was deleted at ${new Date(volume.deleted_at!).toISOString()}, and closing its billing keeps failing. It is retried, and ends at the deletion whenever it succeeds; check why it fails.`,
+          dedupMinutes: 4 * 60,
+        });
+    }
+  }
+}
+
+function closeTimeFor(volume: ComputeVolumeRow): Date {
+  return volume.deleted_at ? new Date(volume.deleted_at) : new Date();
+}
+
+/** The site's storage since the last record, through `at` (default: now), and
+ * how far it got (billing_updated_at) with the new billing state: in one
+ * transaction on the locked row, so whatever fails, a retry records no time
+ * twice. */
 async function recordSiteFundedVolumeInterval(
+  { id }: ComputeVolumeRow,
+  billing_state: string,
+  at?: Date,
+): Promise<void> {
+  await withLockedComputeVolume(id, async (client, volume) => {
+    if (volume.funding_mode !== "site-funded") return;
+    // (once a switch to the account has begun, the site pays until its time)
+    const endedBy = at ?? computeVolumeSwitchTime(volume);
+    let endedAt = endedBy ?? (await nextVolumeTermsTime(volume, { client }));
+    if (volume.deleted_at && new Date(volume.deleted_at) < endedAt) {
+      endedAt = new Date(volume.deleted_at);
+    }
+    await insertSiteFundedVolumeUsage(client, volume, endedAt);
+    await updateComputeVolume(
+      id,
+      { billing_state, billing_updated_at: endedAt },
+      { client },
+    );
+  });
+}
+
+async function insertSiteFundedVolumeUsage(
+  client: PoolClient,
   volume: ComputeVolumeRow,
-): Promise<Date> {
-  const now = new Date();
+  endedAt: Date,
+): Promise<void> {
   // Site usage is only for a volume that existed: from when it became ready
   // (never before, e.g. from a funding switch before it was created) to its
-  // deletion. A volume never ready records nothing.
-  if (!volume.ready_at) return now;
+  // deletion (never after, however late this runs). A volume never ready
+  // records nothing.
+  if (!volume.ready_at) return;
   const readyAt = new Date(volume.ready_at);
-  const endedAt =
-    volume.deleted_at && new Date(volume.deleted_at) < now
-      ? new Date(volume.deleted_at)
-      : now;
   const from = volume.billing_updated_at ?? endedAt;
   const startedAt = new Date(
     Math.min(endedAt.valueOf(), Math.max(from.valueOf(), readyAt.valueOf())),
   );
-  const rate = volume.metadata?.billing?.rate;
-  const seconds = Math.max(0, (endedAt.valueOf() - startedAt.valueOf()) / 1000);
-  await recordSiteFundedUsage({
-    resource: volume,
-    resource_kind: "volume",
-    usage_kind: "storage",
-    started_at: startedAt,
-    ended_at: endedAt,
-    quantity: seconds,
-    unit: "seconds",
-    provider_cost_usd:
-      (seconds / 3600) *
-      Number(rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd ?? 0),
-    metadata: { pricing_snapshot: rate?.pricing_snapshot },
-  });
-  return endedAt;
+  // (each rate for its own time: those that ended since the last record, then
+  //  the current one)
+  const { rate, past_rates = [] } = volume.metadata?.billing ?? {};
+  let start = startedAt;
+  for (const segment of [...past_rates, { rate, until: endedAt }]) {
+    const end = new Date(
+      Math.min(endedAt.valueOf(), new Date(segment.until).valueOf()),
+    );
+    if (!(end > start)) continue;
+    const seconds = (end.valueOf() - start.valueOf()) / 1000;
+    await recordSiteFundedUsage({
+      client,
+      resource: volume,
+      resource_kind: "volume",
+      usage_kind: "storage",
+      started_at: start,
+      ended_at: end,
+      quantity: seconds,
+      unit: "seconds",
+      provider_cost_usd:
+        (seconds / 3600) *
+        Number(
+          segment.rate?.provider_hourly_cost_usd ??
+            segment.rate?.hourly_cost_usd ??
+            0,
+        ),
+      metadata: { pricing_snapshot: segment.rate?.pricing_snapshot },
+    });
+    start = end;
+  }
 }
 
 function requireFundingTransitionTarget(
@@ -667,12 +1338,49 @@ function requireFundingTransitionTarget(
   return value;
 }
 
+// How often a funding switch that waits for the VM's stop looks again (the stop
+// itself goes on meanwhile, by the usual reconciles). Normally the stop's own
+// work is finished first, so this is for one that was lost or is stuck.
+const FUNDING_SWITCH_RECHECK_MS = 10 * 60_000;
+
 async function transitionVmFunding(
   vm: ComputeVmRow,
   targetValue: unknown,
 ): Promise<void> {
   denyCourseVmMutation(vm, "Funding transition");
   const target = requireFundingTransitionTarget(targetValue);
+  // (a VM that is deleted, or will be, keeps its funding: its billing is
+  // closed with it)
+  if (goingAway(vm)) return;
+  if (vm.desired_state === "stopped" && vm.state !== "stopped") {
+    // a stop that is not finished (e.g. its worker was lost): the switch
+    // comes after it, so the run is charged until its end, on the old lane
+    let failed: unknown;
+    try {
+      await reconcile(vm);
+    } catch (err) {
+      rethrowLeaseLoss(err);
+      failed = err;
+    }
+    const current = await getComputeVmById(vm.id);
+    if (!current || goingAway(current)) {
+      if (failed) throw failed;
+      return;
+    }
+    vm = current;
+    // (a VM is only marked stopped once its stop is confirmed and billed)
+    if (
+      failed ||
+      (vm.desired_state === "stopped" &&
+        (vm.state !== "stopped" || owedStop(vm)))
+    ) {
+      throw new RetryableComputeWorkError(
+        `the funding switch waits until the VM has stopped${failed ? `: ${failed}` : ""}`,
+        new Date(Date.now() + FUNDING_SWITCH_RECHECK_MS),
+        null,
+      );
+    }
+  }
   if (vm.funding_mode !== target) {
     if (vm.funding_mode === "site-funded") {
       await reconcileVmBilling(
@@ -680,6 +1388,11 @@ async function transitionVmFunding(
         vm.desired_state === "running" ? "running" : "stopped",
       );
     } else {
+      vm = await settleStop(vm);
+      // (first, so that it is found if this is interrupted once closed)
+      vm =
+        (await updateComputeVm(vm.id, { billing_state: "transitioning" })) ??
+        vm;
       await closeVmBilling(vm);
     }
     vm = (await updateVmPatchingBilling(
@@ -698,6 +1411,21 @@ async function transitionVmFunding(
   );
 }
 
+/** The sweep's periodic record of a site-funded volume's storage, on the row
+ * as it is now. A failure isn't the disk's: the sweep queues it again. */
+async function recordSiteFundedVolumeUsage(volume: ComputeVolumeRow) {
+  if (volume.funding_mode !== "site-funded") return;
+  try {
+    await reconcileVolumeBilling(volume);
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("couldn't record a site-funded volume's usage", {
+      volume_id: volume.id,
+      err: `${err}`,
+    });
+  }
+}
+
 async function transitionVolumeFunding(
   volume: ComputeVolumeRow,
   targetValue: unknown,
@@ -709,25 +1437,54 @@ async function transitionVolumeFunding(
       "Volume payer changes require separately approved funding terms",
     );
   const target = requireFundingTransitionTarget(targetValue);
+  // (checked when it runs, not when it was queued: a volume deleted or being
+  //  deleted meanwhile is left to its deletion, which closes its billing)
+  if (await volumeDeletedOrDeleting(volume.id)) return;
   if (volume.funding_mode !== target) {
-    if (volume.funding_mode === "site-funded") {
-      await reconcileVolumeBilling(volume);
-    } else {
-      await closeVolumeBilling(volume);
+    // (only the request still pending is applied: one superseded or never
+    //  requested is skipped before anything is closed, and the stored
+    //  request, if any, gets its own work)
+    if (volume.metadata?.billing?.pending_funding_mode !== target) {
+      await enqueueVolumeBillingFollowUps(volume.id);
+      return;
     }
-    volume = (await updateComputeVolume(volume.id, {
-      funding_mode: target,
-      billing_state: "transitioning",
-      billing_updated_at: new Date(),
-      metadata: {
-        ...volume.metadata,
-        billing: {
-          ...volume.metadata?.billing,
-          funding_mode: target,
-          pending_funding_mode: null,
-        },
-      },
-    }))!;
+    try {
+      // (one switch time, on the row before anything is closed: on every try,
+      //  the old funding ends and the new one starts then)
+      const switchedAt = await startComputeVolumeFundingSwitch(
+        volume.id,
+        target,
+      );
+      if (switchedAt) await closeVolumeBilling(volume, switchedAt);
+      const result =
+        switchedAt &&
+        (await recordComputeVolumeFundingSwitch(volume.id, target, switchedAt));
+      if (!result?.switched) {
+        // (superseded meanwhile: not applied; billing is reopened for what
+        //  is stored, and any newer request gets its own work)
+        await enqueueVolumeBillingFollowUps(volume.id);
+        return;
+      }
+      volume = result.volume;
+    } catch (err) {
+      // (a terminal failure before the switch was recorded drops the
+      //  request, so it doesn't block every later switch; a retryable
+      //  failure or a lost lease keeps it, for the retry or the current
+      //  attempt)
+      if (
+        !(err instanceof RetryableComputeWorkError) &&
+        !(err instanceof ComputeWorkLeaseLostError)
+      ) {
+        await dropComputeVolumeFundingSwitch(volume.id, target).catch(
+          (dropErr) =>
+            logger.warn("couldn't drop a failed funding switch", {
+              volume_id: volume.id,
+              err: `${dropErr}`,
+            }),
+        );
+      }
+      throw err;
+    }
   }
   await reconcileVolumeBilling(volume);
 }
@@ -784,9 +1541,24 @@ export async function enforceComputeVmFunding() {
         !vm.billing_updated_at ||
         Date.now() - vm.billing_updated_at.valueOf() >= 5 * 60_000
       ) {
+        // A stop or delete under way records the usage itself, up to when the
+        // provider stopped. If none was under way after `until` was taken, the
+        // provider had not stopped the VM by then.
+        const until = new Date();
+        const current = await getComputeVmById(vm.id);
+        if (
+          !current ||
+          current.funding_mode !== "site-funded" ||
+          current.desired_state === "deleted" ||
+          current.state === "stopping"
+        )
+          continue;
         await reconcileVmBilling(
-          vm,
-          vm.state === "stopped" ? "stopped" : "running",
+          current,
+          current.state === "stopped" || owedStop(current)
+            ? "stopped"
+            : "running",
+          until,
         );
       }
       continue;
@@ -893,7 +1665,13 @@ export async function enforceComputeVmFunding() {
   }
 }
 
-async function enforceComputeVolumeFunding() {
+// (a new rate still unapplied this long after it took effect: an operator is
+//  told)
+const UNAPPLIED_TERMS_ALERT_MS = 60 * 60_000;
+
+export async function enforceComputeVolumeFunding({
+  follow_ups = true,
+}: { follow_ups?: boolean } = {}) {
   const [volumes, config] = await Promise.all([
     listComputeVolumesForInventory(),
     getComputeVmConfig(),
@@ -904,6 +1682,64 @@ async function enforceComputeVolumeFunding() {
   >();
   for (const volume of volumes) {
     if (!isComputeVolumeV2(volume)) continue;
+    // (whatever a live volume's billing still owes, queued again here too,
+    //  whatever lost its work: a requested switch, billing left mid-switch,
+    //  an unapplied rate; an operator is told if one stays for an hour)
+    if (follow_ups) {
+      await enqueueVolumeBillingFollowUps(volume.id).catch((err) =>
+        logger.warn("couldn't queue a volume's billing follow-up", {
+          volume_id: volume.id,
+          err: `${err}`,
+        }),
+      );
+    }
+    if (
+      volume.ready_at &&
+      !volume.deleted_at &&
+      volume.desired_state !== "deleted" &&
+      !hasCourseVolumeFunding(volume)
+    ) {
+      const billing = (volume.metadata as any)?.billing ?? {};
+      const rateSince = Date.parse(`${billing.rate_since ?? ""}`);
+      const unapplied =
+        computeVolumeTermsUnapplied(volume) &&
+        Number.isFinite(rateSince) &&
+        Date.now() - rateSince > UNAPPLIED_TERMS_ALERT_MS;
+      // (a pending request's age, from when it was marked; billing left
+      //  mid-switch or closed, from its last billing update)
+      // (a request for another funding still outstanding: its age, from
+      //  pending_since; a request marked before that existed (or with an
+      //  invalid stamp) falls back to its billing's last update. Otherwise,
+      //  billing left closed or mid-switch: from its last billing update)
+      const outstanding =
+        billing.pending_funding_mode &&
+        billing.pending_funding_mode !== volume.funding_mode;
+      const stamped = Date.parse(`${billing.pending_since ?? ""}`);
+      const billedAt = Date.parse(`${volume.billing_updated_at ?? ""}`);
+      const recovering =
+        volume.billing_state === "transitioning" ||
+        volume.billing_state === "closed";
+      // (both at once: billing closed while another request waits; the older
+      //  of the two ages, so neither hides the other)
+      const since = outstanding
+        ? Number.isFinite(stamped)
+          ? volume.billing_state === "closed" && Number.isFinite(billedAt)
+            ? Math.min(stamped, billedAt)
+            : stamped
+          : billedAt
+        : recovering
+          ? billedAt
+          : NaN;
+      const switching =
+        Number.isFinite(since) && Date.now() - since > UNAPPLIED_TERMS_ALERT_MS;
+      if (unapplied || switching) {
+        void adminAlert({
+          subject: `A compute volume's billing change isn't applied yet: ${volume.name}`,
+          body: `Volume ${volume.id} has ${unapplied ? `a new rate since ${new Date(rateSince).toISOString()}` : `a funding change (billing ${volume.billing_state}, pending ${billing.pending_funding_mode ?? "none"})`} that its billing hasn't applied for over an hour. Its work keeps being queued; check why it fails.`,
+          dedupMinutes: 4 * 60,
+        });
+      }
+    }
     const fundingMode = volume.funding_mode;
     if (hasCourseVolumeFunding(volume)) {
       try {
@@ -922,7 +1758,15 @@ async function enforceComputeVolumeFunding() {
         (!volume.billing_updated_at ||
           Date.now() - volume.billing_updated_at.valueOf() >= 5 * 60_000)
       ) {
-        await reconcileVolumeBilling(volume);
+        // (as the volume's own work, so it never runs beside a funding
+        //  switch: from this older row it would close the new purchase and
+        //  record the site's time again)
+        await enqueueComputeWork({
+          resource_kind: "volume",
+          resource_id: volume.id,
+          action: "record_site_usage",
+          idempotency_key: `site-usage:${volume.id}:${Date.now()}`,
+        });
       }
       continue;
     }
@@ -954,17 +1798,11 @@ async function enforceComputeVolumeFunding() {
     const previous = volume.metadata?.billing?.enforcement;
     if (laneAllowed) {
       if (previous?.state === "unfunded") {
-        await updateComputeVolume(volume.id, {
-          metadata: {
-            ...volume.metadata,
-            billing: {
-              ...volume.metadata.billing,
-              enforcement: {
-                state: "ok",
-                recovered_at: new Date().toISOString(),
-              },
-            },
-          },
+        // (only the enforcement state, on the current row: an older
+        //  snapshot of the rest is never written back)
+        await setComputeVolumeBillingEnforcement(volume.id, {
+          state: "ok",
+          recovered_at: new Date().toISOString(),
         });
       }
       continue;
@@ -993,12 +1831,7 @@ async function enforceComputeVolumeFunding() {
       delete_after: deleteAfter.toISOString(),
       estimated_exposure_usd: exposureUsd.toFixed(6),
     };
-    await updateComputeVolume(volume.id, {
-      metadata: {
-        ...volume.metadata,
-        billing: { ...volume.metadata.billing, enforcement },
-      },
-    });
+    await setComputeVolumeBillingEnforcement(volume.id, enforcement);
     void adminAlert({
       subject: `Managed compute volume is unfunded: ${volume.name}`,
       body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. Automatic deletion is scheduled by ${deleteAfter.toISOString()} or at $${config.unfunded_volume_max_exposure_usd.toFixed(2)} exposure. Attachment state: ${volume.attachment_state}.`,
@@ -1024,7 +1857,7 @@ async function enforceComputeVolumeFunding() {
   }
 }
 
-async function meterComputeVmPublicEgress() {
+export async function meterComputeVmPublicEgress() {
   const watermark = new Date(Date.now() - COMPUTE_EGRESS_FINALIZATION_DELAY_MS);
   const rows = await listComputeVmsForEgressMetering();
   for (const vm of rows) {
@@ -1037,14 +1870,17 @@ async function meterComputeVmPublicEgress() {
     const rawStart =
       vm.metadata?.billing?.egress?.metered_through_at ?? vm.created_at;
     const start = new Date(rawStart);
+    // (nothing is metered after the deletion, also while its cleanup isn't done)
+    const deletedAt = vmDeletedAt(vm);
     const resourceEnd =
-      vm.deleted_at && vm.deleted_at < watermark ? vm.deleted_at : watermark;
+      deletedAt && deletedAt < watermark ? deletedAt : watermark;
     const periodEnd = nextCalendarMonthStartAfter(start);
-    const end = resourceEnd < periodEnd ? resourceEnd : periodEnd;
+    const last = resourceEnd < periodEnd ? resourceEnd : periodEnd;
+    // (metered past the deletion already, if its time was stored late: only the
+    // end is left to record)
+    const end = deletedAt && start > deletedAt ? start : last;
     const finalize =
-      !!vm.deleted_at &&
-      vm.deleted_at <= watermark &&
-      end.valueOf() === vm.deleted_at.valueOf();
+      !!vm.deleted_at && vm.deleted_at <= watermark && end >= vm.deleted_at;
     if (
       !Number.isFinite(start.getTime()) ||
       start > end ||
@@ -1766,10 +2602,14 @@ async function inspectAndRecordProviderComputeVm(vm: ComputeVmRow) {
   const checkedAt = new Date().toISOString();
   try {
     const observed = await inspectProviderComputeVm(vm);
+    const answeredAt = new Date();
+    const observedAt = answeredAt.toISOString();
     const updated = await updateComputeVmProviderObservation(vm.id, {
       state: observed.status,
       checked_at: checkedAt,
-      observed_at: checkedAt,
+      observed_at: observedAt,
+      instance_generation: vm.instance_generation,
+      stopped_at: stoppedAtFrom(vm, observed, observedAt),
       error: null,
       instance_id: observed.instance?.instance_id ?? null,
       public_ip: observed.instance?.public_ip ?? null,
@@ -1786,7 +2626,7 @@ async function inspectAndRecordProviderComputeVm(vm: ComputeVmRow) {
     });
     if (updated) vm.metadata = updated.metadata;
     if (instanceExists(observed.status)) await recordBootStorage(vm);
-    return observed;
+    return { ...observed, answeredAt };
   } catch (err) {
     rethrowLeaseLoss(err);
     const updated = await updateComputeVmProviderObservation(vm.id, {
@@ -2162,7 +3002,12 @@ export function projectAccessSyncBackingOff(
   grant: Pick<ComputeVmProjectAccessRow, "state" | "updated_at" | "metadata">,
   now = Date.now(),
 ): boolean {
-  if (grant.state !== "degraded") return false;
+  // ("ready" with failures: a write that says the VM is stopped failed)
+  if (
+    grant.state !== "degraded" &&
+    !(grant.state === "ready" && grant.metadata?.sync_failures > 0)
+  )
+    return false;
   const updated = new Date(grant.updated_at as any).valueOf();
   if (!Number.isFinite(updated)) return false;
   return (
@@ -2171,8 +3016,30 @@ export function projectAccessSyncBackingOff(
   );
 }
 
+/** Whether a project's SSH config is not known to say what it should: that
+ * the VM is stopped (no address), as the project itself confirmed, or, for a
+ * running VM, anything but that. After a day, a stopped VM's name (its DNS
+ * record goes with the address) is in no cache any more: projects that never
+ * confirmed, e.g. as they aren't running, are left alone. (The same in SQL:
+ * enqueueComputeReconciliation.) */
+const STOPPED_NOTE_RETRY_MS = 24 * 60 * 60_000;
+function projectSshConfigOutdated(
+  grant: ComputeVmProjectAccessRow,
+  vm: { public_ip?: string | null; stopped_at?: Date | null },
+  now = Date.now(),
+): boolean {
+  if (grant.revoked_at) return false;
+  const said = grant.metadata?.ssh_config;
+  if (vm.public_ip) return said === "stopped" || said === "unknown";
+  return (
+    said !== "stopped" &&
+    now - (vm.stopped_at?.valueOf() ?? now) < STOPPED_NOTE_RETRY_MS
+  );
+}
+
 export function managedVmProjectAccessNeedsSync(
-  vm: Pick<ComputeVmRow, "metadata">,
+  vm: Pick<ComputeVmRow, "metadata"> &
+    Partial<Pick<ComputeVmRow, "public_ip" | "stopped_at">>,
   access: ComputeVmProjectAccessRow[],
   opts: { require_provider_persistence?: boolean; now?: number } = {},
 ): boolean {
@@ -2199,7 +3066,9 @@ export function managedVmProjectAccessNeedsSync(
       (grant) =>
         (grant.revoked_at
           ? grant.state !== "revoked"
-          : grant.state !== "ready") &&
+          : grant.state !== "ready" ||
+            (vm.public_ip !== undefined &&
+              projectSshConfigOutdated(grant, vm, opts.now))) &&
         !projectAccessSyncBackingOff(grant, opts.now),
     )
   );
@@ -2219,9 +3088,29 @@ export function managedVmProjectConfigShouldBeEnabled(
   return !grant.revoked_at;
 }
 
+/** Without vm.public_ip, projects' SSH config says that the VM is stopped.
+ * now: also try projects that are waiting out their backoff, as when the VM
+ * starts. waiting: collects the projects left out for that; only: just these.
+ * remove: the VM is being deleted, so its entry goes. until: no project is
+ * asked after that. retry: not those that confirmed what they are asked for. */
 async function syncVmProjectAccess(
   vm: ComputeVmRow,
   enabled: boolean,
+  {
+    now = false,
+    waiting,
+    only,
+    remove = false,
+    until = Infinity,
+    retry = false,
+  }: {
+    now?: boolean;
+    waiting?: Set<string>;
+    only?: Set<string>;
+    remove?: boolean;
+    until?: number;
+    retry?: boolean;
+  } = {},
 ): Promise<ComputeVmRow> {
   const access = await listComputeVmProjectAccess({
     vm_id: vm.id,
@@ -2243,11 +3132,26 @@ async function syncVmProjectAccess(
     })))!;
   }
   for (const grant of access) {
-    const shouldEnableConfig = managedVmProjectConfigShouldBeEnabled(grant);
-    if (!shouldEnableConfig && grant.state === "revoked") continue;
+    if (Date.now() >= until) break;
+    if (only && !only.has(grant.project_id)) continue;
+    const shouldEnableConfig =
+      !remove && managedVmProjectConfigShouldBeEnabled(grant);
+    if (grant.revoked_at && grant.state === "revoked") continue;
+    // (asking again could only lose the confirmation, e.g. by a timeout)
+    const said = grant.metadata?.ssh_config;
+    const confirmed = remove
+      ? said === "none"
+      : !grant.revoked_at &&
+        !vm.public_ip &&
+        grant.state === "ready" &&
+        said === "stopped";
+    if (retry && confirmed) continue;
     // Another grant may have triggered this pass; a failing one waits out
     // its backoff (the VM-level keys above are already in sync).
-    if (projectAccessSyncBackingOff(grant)) continue;
+    if (!now && projectAccessSyncBackingOff(grant)) {
+      waiting?.add(grant.project_id);
+      continue;
+    }
     if (shouldEnableConfig && !grant.ssh_public_key?.trim()) {
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
@@ -2258,21 +3162,36 @@ async function syncVmProjectAccess(
       continue;
     }
     try {
-      await observeVmPhase(next, "sync_project_ssh_config", async () =>
-        syncManagedVmProjectSshConfig({
-          account_id: vm.owner_account_id,
-          project_id: grant.project_id,
-          vm_id: vm.id,
-          vm_name: vm.name,
-          hostname: vm.public_hostname,
-          enabled: shouldEnableConfig,
-        }),
+      const said = await observeVmPhase(
+        next,
+        "sync_project_ssh_config",
+        async () =>
+          syncManagedVmProjectSshConfig({
+            account_id: vm.owner_account_id,
+            project_id: grant.project_id,
+            vm_id: vm.id,
+            vm_name: vm.name,
+            hostname: vm.public_hostname,
+            enabled: shouldEnableConfig,
+            stopped: !vm.public_ip,
+          }),
       );
+      if (shouldEnableConfig && !vm.public_ip && said?.stopped !== true) {
+        // (an older one ignores it, and answers as for any other entry)
+        throw new Error(
+          "the project can't note that the VM is stopped until it is restarted",
+        );
+      }
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
         project_id: grant.project_id,
         state: grant.revoked_at ? "revoked" : "ready",
         error: null,
+        ssh_config: !shouldEnableConfig
+          ? "none"
+          : vm.public_ip
+            ? "running"
+            : "stopped",
       });
     } catch (err) {
       rethrowLeaseLoss(err);
@@ -2289,9 +3208,16 @@ async function syncVmProjectAccess(
       await updateComputeVmProjectAccessState({
         vm_id: vm.id,
         project_id: grant.project_id,
-        state: "degraded",
+        // The project's access still works if only the note that the VM is
+        // stopped is missing, e.g. as the project isn't running either: it is
+        // retried, and the VM's next start needs nothing from it.
+        state:
+          grant.state === "ready" && !grant.revoked_at && !vm.public_ip
+            ? "ready"
+            : "degraded",
         error: message,
         sync_failed: true,
+        ssh_config: "unknown",
       });
     }
   }
@@ -2417,7 +3343,7 @@ async function markReady(vm: ComputeVmRow, runtime: ObservedRuntime) {
   }
   let next = readyWrite.vm;
   next = await ensureVmDns(next!);
-  next = await syncVmProjectAccess(next!, true);
+  next = await syncVmProjectAccess(next!, true, { now: true });
   await updateComputeInstance(next!, {
     public_ip: publicIp,
     running: true,
@@ -3899,10 +4825,12 @@ async function finishStopAfterProvisionFailures(
   } else {
     // no instance (e.g. every create failed, or an earlier try of this
     // give-up stopped one that its provider deleted): nothing to stop
+    const stoppedAt = observedStopAt(current) ?? new Date();
     const claim = await updateVmIf(vm.id, stillCurrent, (row) => ({
       state: "stopped",
-      stopped_at: row.stopped_at ?? new Date(),
+      stopped_at: row.stopped_at ?? stoppedAt,
       error,
+      metadata: withOwedStop(row, stoppedAt),
     }));
     if (!claim.applied) return await followNewerIntent(claim.vm);
     stopped = claim.vm!;
@@ -3910,9 +4838,7 @@ async function finishStopAfterProvisionFailures(
       deleted: true,
       terminal_reason: "provision_failed",
     });
-    if (!hasCourseVmFunding(stopped)) {
-      await reconcileVmBilling(stopped, "stopped");
-    }
+    await settleStop(stopped);
   }
   await appendComputeEvent({
     vm: stopped,
@@ -3959,6 +4885,8 @@ async function provisionOnce(
     return await provisionOnce(resolved, opts);
   }
   await refreshCourseVmForProvider(vm);
+  // (a stop still owed is of the run before this one)
+  await settleStop(vm);
   const beginningNewGeneration =
     !!vm.ready_at && vm.metadata?.provider_generation_provisioning !== true;
   if (beginningNewGeneration)
@@ -4016,14 +4944,13 @@ async function provisionOnce(
         `previously ready compute volume '${volume.name}' is missing at the provider`,
       );
     }
-    volume = (await updateComputeVolume(volume.id, {
+    // (what was observed: growth still pending at the provider stays pending)
+    volume = await recordObservedVolumeSize(volume, disk.size_gb, {
       state: "ready",
-      size_gb: volume.desired_size_gb,
-      effective_size_gb: disk.size_gb,
       ready_at: volume.ready_at ?? new Date(),
       error: null,
       metadata: { ...(volume.metadata ?? {}), provider: disk },
-    }))!;
+    });
   }
   provisioning = await ensureVmPublicAddress(provisioning);
   await refreshCourseVmForProvider(provisioning);
@@ -4193,14 +5120,11 @@ async function start(vm: ComputeVmRow) {
     }
     return await reconcile(current);
   }
-  if (incompleteStopAttempts(vm)) {
-    // a new run; its next stop gets the full number of retries
-    await updateComputeVmProviderObservation(vm.id, {
-      incomplete_stop_attempts: 0,
-    });
-  }
+  vm = await withoutEarlierStop(vm);
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
+  // (a stop still owed is of the run before this one)
+  await settleStop(vm);
   let observed = await inspectAndRecordProviderComputeVm(vm);
   let disposition = providerStartDisposition(observed.status);
   if (disposition === "provision") return await provision(vm);
@@ -4337,17 +5261,25 @@ async function stopWithError(
   error: string,
   terminalReason: string,
 ) {
-  const next = (await updateComputeVm(vm.id, {
-    state: "stopped",
-    desired_state: "stopped",
-    stopped_at: vm.stopped_at ?? new Date(),
-    error,
-  }))!;
+  const stoppedAt = observedStopAt(vm) ?? new Date();
+  const next = (
+    await updateComputeVmIf(
+      vm.id,
+      () => true,
+      (row) => ({
+        state: "stopped",
+        desired_state: "stopped",
+        stopped_at: vm.stopped_at ?? stoppedAt,
+        error,
+        metadata: withOwedStop(row, stoppedAt),
+      }),
+    )
+  ).vm!;
   await updateComputeInstance(next, {
     deleted: true,
     terminal_reason: terminalReason,
   });
-  if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
+  await settleStop(next);
 }
 
 async function recoverFromSpotCapacityFailure(vm: ComputeVmRow, err: unknown) {
@@ -4510,9 +5442,24 @@ async function stop(vm: ComputeVmRow, keepError = false) {
 async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
   // (an instance whose id was never confirmed is found by name first)
   vm = await resolveProviderCreate(vm);
-  await updateComputeVm(vm.id, { state: "stopping", error });
-  await observeVmPhase(vm, "provider_stop", async () =>
-    stopProviderComputeVm(vm),
+  const stopping = await updateComputeVm(vm.id, { state: "stopping", error });
+  // The run, and its charge, end when the provider's stop returns, or when the
+  // VM was found stopped before that (e.g. an earlier try of this stop was
+  // interrupted): recorded before anything else, also before the renewal of
+  // the work's lease.
+  const alreadyStoppedAt = observedStopAt(stopping ?? vm);
+  const { stoppedAt, returnedAt } = await observeVmPhase(
+    vm,
+    "provider_stop",
+    async () => {
+      await stopProviderComputeVm(vm);
+      const returnedAt = new Date();
+      const { stoppedAt } = await recordStop(
+        vm,
+        alreadyStoppedAt ?? returnedAt,
+      );
+      return { stoppedAt, returnedAt };
+    },
   );
   const current = await getComputeVmById(vm.id);
   if (!current) return;
@@ -4522,15 +5469,24 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       detachNebiusComputeVmForIntentionalStop(current),
     );
   }
+  const waiting = new Set<string>();
   const networkState =
     current.desired_state === "running"
       ? current
-      : await releaseVmNetwork(await syncVmProjectAccess(current, false));
-  const providerStoppedAt = new Date().toISOString();
+      : // projects' SSH config says "stopped" before the address is released
+        // (it may soon be someone else's machine)
+        await releaseVmNetwork(
+          await syncVmProjectAccess({ ...current, public_ip: null }, false, {
+            waiting,
+          }),
+        );
+  const observedAt = returnedAt.toISOString();
   await updateComputeVmProviderObservation(vm.id, {
     state: "stopped",
-    checked_at: providerStoppedAt,
-    observed_at: providerStoppedAt,
+    checked_at: observedAt,
+    observed_at: observedAt,
+    instance_generation: vm.instance_generation,
+    stopped_at: stoppedAt.toISOString(),
     error: null,
     public_ip: null,
   });
@@ -4548,7 +5504,7 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
         const unchanged = row.desired_state === current.desired_state;
         return {
           state: final.state,
-          stopped_at: current.stopped_at ?? new Date(),
+          stopped_at: current.stopped_at ?? stoppedAt,
           public_ip:
             row.desired_state === "running" ? networkState.public_ip : null,
           error: unchanged ? error : row.error,
@@ -4556,8 +5512,7 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       },
     )
   ).vm!;
-  await updateComputeInstance(next, { stopped: true });
-  if (!hasCourseVmFunding(next)) await reconcileVmBilling(next, "stopped");
+  await settleStop(next);
   const transitionAction = final.action;
   if (transitionAction) {
     await enqueueComputeWork({
@@ -4565,24 +5520,170 @@ async function stopCurrentVm(vm: ComputeVmRow, error: string | null = null) {
       action: transitionAction,
       idempotency_key: `resume-after-stop:${vm.id}:${current.updated_at.toISOString()}`,
     });
+  } else {
+    await tellWaitingProjects(next, waiting);
   }
 }
 
+/** Projects that failed before, and so were left out while the VM was being
+ * stopped, are tried once more now that the stop is recorded. */
+async function tellWaitingProjects(vm: ComputeVmRow, waiting: Set<string>) {
+  if (!waiting.size) return;
+  try {
+    await syncVmProjectAccess({ ...vm, public_ip: null }, false, {
+      now: true,
+      only: waiting,
+    });
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("projects could not be told that a managed VM stopped", {
+      vm: vm.id.slice(0, 8),
+      err,
+    });
+  }
+}
+
+const REMOVE_SSH_CONFIG_MS = 30_000;
+
+/** A part of the billing of a VM that is being deleted, as soon as it can be done:
+ * what follows can take days. A failure doesn't hold up the delete, whose last step
+ * does whatever is left. */
+async function billWhileDeleting(
+  vm: ComputeVmRow,
+  bill: (vm: ComputeVmRow) => Promise<unknown>,
+): Promise<ComputeVmRow> {
+  try {
+    await bill(vm);
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    logger.warn("could not settle the billing of a VM being deleted; retried", {
+      vm: vm.id.slice(0, 8),
+      err: `${err}`.slice(0, 300),
+    });
+  }
+  const row = await getComputeVmById(vm.id);
+  return row ? { ...row, public_ip: vm.public_ip } : vm;
+}
+
+/** For its owner: the provider refused the VM's delete, or didn't confirm it. */
+async function noteUnconfirmedDelete(vm: ComputeVmRow, err: unknown) {
+  rethrowLeaseLoss(err);
+  const error = `${(err as Error)?.message ?? err}`.slice(0, 1000);
+  await updateComputeVmIf(
+    vm.id,
+    (row) => row.desired_state === "deleted" && !vmDeletedAt(row),
+    (row) => ({
+      metadata: {
+        ...row.metadata,
+        [UNCONFIRMED_DELETE]: {
+          since: unconfirmedDelete(row)?.since ?? new Date().toISOString(),
+          error,
+        },
+      },
+    }),
+  );
+}
+
+/** Whether a stop just before the VM's delete is to be recorded as the end of its run.
+ * Its billing state can be behind (e.g. "pending", if the worker was lost after it
+ * opened the charge). But a VM that never got ready was never charged, and one whose
+ * billing is closed has no charge open: none is begun by its delete. */
+const runEndsWithDelete = (vm: ComputeVmRow) =>
+  stopUnrecorded(vm) &&
+  (hasCourseVmFunding(vm) ||
+    `${vm.billing_state}`.endsWith("running") ||
+    (!!vm.ready_at && vm.billing_state !== "closed"));
+
 async function remove(vm: ComputeVmRow) {
   // (an instance whose id was never confirmed is found by name first)
-  vm = await resolveProviderCreate(vm);
-  await updateComputeVm(vm.id, {
-    state: "deleting",
-    desired_state: "deleted",
-  });
-  if (getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete) {
-    await stopProviderComputeVm(vm);
+  if (!vmDeletedAt(vm)) vm = await resolveProviderCreate(vm);
+  vm =
+    (await updateComputeVm(vm.id, {
+      state: "deleting",
+      desired_state: "deleted",
+    })) ?? vm;
+  if (vmDeletedAt(vm) && !hasCourseVmFunding(vm)) {
+    // An earlier try deleted it: its billing is closed before any other step,
+    // and without asking the provider again, which may not answer.
+    vm = await billWhileDeleting(vm, closeVmBilling);
+  } else if (owedStop(vm)) {
+    vm = await billWhileDeleting(vm, settleStop);
+  }
+  let stoppedAt: Date | undefined;
+  if (
+    getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete &&
+    // (once the provider has deleted it, only the rest is left)
+    !vmDeletedAt(vm)
+  ) {
+    try {
+      await stopProviderComputeVm(vm);
+      stoppedAt = new Date();
+    } catch (err) {
+      rethrowLeaseLoss(err);
+      // An instance that can't be stopped can still be deleted: a stop that
+      // was tried again to the limit, or for an hour, doesn't hold it up.
+      // (The hour is of the stop before, if it was noted; else from now.)
+      // But an automatic delete waits if the VM has a volume that is kept.
+      if (
+        !deletableUnstopped(vm) ||
+        (!unconfirmedForAnHour(vm) &&
+          incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT)
+      ) {
+        await noteUnconfirmedStop(vm);
+        await noteUnconfirmedDelete(vm, err);
+        throw err;
+      }
+      logger.warn("could not stop a managed compute VM; deleting it anyway", {
+        vm: vm.id.slice(0, 8),
+        err: `${err}`.slice(0, 300),
+      });
+    }
+    // The run ends when the provider's stop returned, not with the delete, and is
+    // settled now: the steps after it can take long, or be tried again for days.
+    // (Without a stop it ends at the deletion.)
+    if (stoppedAt) {
+      if (runEndsWithDelete(vm)) {
+        ({ vm } = await recordStop(vm, observedStopAt(vm) ?? stoppedAt));
+        vm = await billWhileDeleting(vm, settleStop);
+      }
+      // (what the delete waits for now, if it fails, isn't the stop)
+      vm = await withoutStopNote(vm);
+    }
     await renewCurrentComputeWorkLease();
   }
-  vm = await syncVmProjectAccess((await getComputeVmById(vm.id)) ?? vm, false);
-  await observeVmPhase(vm, "provider_delete", async () =>
-    deleteProviderComputeVm(vm),
+  // Projects that can't be reached must not hold up the delete: each may take
+  // half a minute. What is not removed here, and what waits out a backoff, is
+  // left to removeSshConfigOfDeletedVms.
+  vm = await syncVmProjectAccess(
+    { ...((await getComputeVmById(vm.id)) ?? vm), public_ip: null },
+    false,
+    { remove: true, until: Date.now() + REMOVE_SSH_CONFIG_MS },
   );
+  // (once: a VM that the provider has deleted has only its cleanup left)
+  if (!vmDeletedAt(vm)) {
+    vm = await observeVmPhase(vm, "provider_delete", async () => {
+      try {
+        await deleteProviderComputeVm(vm);
+      } catch (err) {
+        await noteUnconfirmedDelete(vm, err);
+        throw err;
+      }
+      // (before anything else, also the renewal of the work's lease)
+      const at = new Date().toISOString();
+      const { vm: row } = await updateComputeVmIf(
+        vm.id,
+        (row) => !vmDeletedAt(row),
+        ({ metadata }) => ({
+          metadata: { ...metadata, [PROVIDER_DELETED]: at },
+        }),
+      );
+      return { ...vm, metadata: row?.metadata ?? vm.metadata };
+    });
+    if (!hasCourseVmFunding(vm)) {
+      vm = await billWhileDeleting(vm, closeVmBilling);
+    }
+  }
+  const deletedAt = vmDeletedAt(vm)!;
   vm = await releaseVmNetwork(vm);
   if (vm.home_volume_id) {
     const volume = await getComputeVolumeById(vm.home_volume_id);
@@ -4612,17 +5713,23 @@ async function remove(vm: ComputeVmRow) {
   }
   await renewCurrentComputeWorkLease();
   await detachComputeVolumeFromVm(vm.id);
+  // (a stop still owed is when the run ended, whichever try this is)
+  const owed = owedStop(vm);
+  stoppedAt = owed ? new Date(owed.at) : (stoppedAt ?? deletedAt);
   const next = (await updateComputeVm(vm.id, {
     state: "deleted",
     desired_state: "deleted",
     public_ip: null,
-    deleted_at: new Date(),
+    stopped_at: vm.stopped_at ?? stoppedAt,
+    // (where the billing ends)
+    deleted_at: deletedAt,
     error: null,
   }))!;
-  await updateComputeInstance(next, { deleted: true });
+  await updateComputeInstance(next, { deleted: true, stopped: stoppedAt });
   // Sponsored settlement is durable maintenance: payer outages must not turn
   // a confirmed provider deletion into failed resource work.
-  if (!hasCourseVmFunding(next)) await closeVmBilling(next);
+  if (hasCourseVmFunding(next)) await settleStop(next);
+  else await closeVmBilling(next);
   // The provider confirmed the deletion, so the VM's own key reaches
   // nothing. A failure here is retried by the worker's startup sweep.
   try {
@@ -4634,6 +5741,53 @@ async function remove(vm: ComputeVmRow) {
       err,
     });
   }
+}
+
+/** A disk seen at the provider, recorded on its volume: see
+ * confirmComputeVolumeSize. A course volume's growth slice starts first. */
+async function recordObservedVolumeSize(
+  volume: ComputeVolumeRow,
+  size_gb: number,
+  updates: ComputeVolumeUpdates,
+  opts?: { settle_cancelled?: boolean },
+): Promise<ComputeVolumeRow> {
+  await recordCourseVolumeGrowth(volume, size_gb);
+  const result = await confirmComputeVolumeSize(
+    volume.id,
+    size_gb,
+    updates,
+    opts,
+  );
+  if (result.unbilled) {
+    void adminAlert({
+      subject: `A compute volume's disk is larger than what is billed: ${volume.name}`,
+      body: `The provider's disk of volume ${volume.id} has ${result.unbilled} GB; its owner pays for ${result.volume.size_gb} GB, and no growth is pending. Usually the owner cancelled the growth and the provider did it later. A disk can't shrink: ask the owner to request ${result.unbilled} GB, or leave it.`,
+      dedupMinutes: 4 * 60,
+    });
+  }
+  return result.volume;
+}
+
+// (about 8 minutes after the first)
+const GROWTH_ALERT_TRIES = 6;
+
+/** A try to grow a volume, or to settle a cancelled growth, didn't: the next
+ * waits (pauseComputeVolumeGrowth), and an operator is told once if it stays
+ * so. The periodic reconcile tries again; nothing is queued for later, which
+ * would hold up what the owner asks for meanwhile. */
+async function pauseVolumeGrowth(volume: ComputeVolumeRow, reason: string) {
+  const tries = await pauseComputeVolumeGrowth(volume.id);
+  logger.warn("volume growth isn't settled; it is retried later", {
+    volume_id: volume.id,
+    tries,
+    reason,
+  });
+  if (tries !== GROWTH_ALERT_TRIES) return;
+  void adminAlert({
+    subject: `A compute volume's growth isn't confirmed: ${volume.name}`,
+    body: `Volume ${volume.id} (${volume.size_gb} GB) was asked to grow to ${pendingComputeVolumeGrowth(volume)?.size_gb} GB. After ${tries} tries: ${reason}. It is retried less and less often, down to once an hour, and billed for ${volume.size_gb} GB until the provider shows the larger disk. The owner can cancel it by requesting the current size.`,
+    dedupMinutes: 4 * 60,
+  });
 }
 
 async function provisionVolume(volume: ComputeVolumeRow) {
@@ -4656,14 +5810,12 @@ async function provisionVolume(volume: ComputeVolumeRow) {
     await refreshCourseVolumeForProvider(provisioning),
   );
   await renewCurrentComputeWorkLease();
-  const next = (await updateComputeVolume(volume.id, {
+  const next = await recordObservedVolumeSize(volume, disk.size_gb, {
     state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: disk.size_gb,
     ready_at: volume.ready_at ?? new Date(),
     error: null,
     metadata: { ...(volume.metadata ?? {}), provider: disk },
-  }))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_kind: "worker",
@@ -4676,34 +5828,86 @@ async function provisionVolume(volume: ComputeVolumeRow) {
   await reconcileVolumeBilling(next);
 }
 
+/** The provider's part of a volume's growth: a refusal or an outage there
+ * pauses the growth too. */
+async function tryVolumeGrowth<T>(
+  volume: ComputeVolumeRow,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    await pauseVolumeGrowth(volume, `${err}`.slice(0, 500));
+    throw err;
+  }
+}
+
 async function resizeVolume(volume: ComputeVolumeRow) {
   if (volume.desired_state === "deleted") return await deleteVolume(volume);
   volume = await refreshCourseVolumeForProvider(volume);
   if (volume.desired_size_gb < volume.size_gb) {
     throw new Error("compute volumes cannot be shrunk");
   }
-  if (volume.desired_size_gb === volume.size_gb) return;
-  await updateComputeVolume(volume.id, { state: "resizing", error: null });
-  await resizeProviderComputeVolume(volume);
-  await renewCurrentComputeWorkLease();
-  if (hasCourseVolumeFunding(volume)) {
-    const disk = await inspectProviderComputeVolume(volume);
+  if (volume.desired_size_gb === volume.size_gb) {
+    // (nothing to grow: a repricing at the same size, or a retry after the
+    //  provider confirmed the size but billing wasn't reconciled; billing
+    //  only for a volume that exists. Growth cancelled meanwhile is settled by
+    //  what the provider has: dropped, or billed if the disk did grow)
     if (
-      !disk ||
-      disk.size_gb <
-        effectiveComputeVolumeSizeGb(volume.provider, volume.desired_size_gb)
-    )
-      throw new Error("Volume growth is not yet confirmed by the provider");
-    await recordCourseVolumeGrowth(volume, disk.size_gb);
+      volume.ready_at &&
+      computeVolumeGrowthCancelled(volume) &&
+      !computeVolumeGrowthPaused(volume)
+    ) {
+      const disk = await tryVolumeGrowth(volume, () =>
+        inspectProviderComputeVolume(volume),
+      );
+      await renewCurrentComputeWorkLease();
+      if (disk && disk.size_gb > 0)
+        volume = await recordObservedVolumeSize(
+          volume,
+          disk.size_gb,
+          { state: "ready", error: null },
+          { settle_cancelled: true },
+        );
+      else
+        await pauseVolumeGrowth(
+          volume,
+          "it was cancelled, but the provider doesn't report the disk's size",
+        );
+    }
+    if (volume.ready_at && !volume.deleted_at)
+      await reconcileVolumeBilling(volume);
+    return;
   }
-  const next = (await updateComputeVolume(volume.id, {
+  if (computeVolumeGrowthPaused(volume)) return;
+  await updateComputeVolume(volume.id, { state: "resizing", error: null });
+  const course = hasCourseVolumeFunding(volume);
+  const needed = effectiveComputeVolumeSizeGb(
+    volume.provider,
+    volume.desired_size_gb,
+  );
+  // (a retry may find the disk already grown)
+  const disk = await tryVolumeGrowth(volume, async () => {
+    const found = course
+      ? undefined
+      : await inspectProviderComputeVolume(volume);
+    if (found && found.size_gb >= needed) return found;
+    await resizeProviderComputeVolume(volume);
+    await renewCurrentComputeWorkLease();
+    // (the size is read back: the provider's answer to the resize, or none,
+    //  doesn't prove that the disk has grown, and an unknown size is no proof)
+    return await inspectProviderComputeVolume(volume);
+  });
+  await renewCurrentComputeWorkLease();
+  if (!disk || !(disk.size_gb >= needed)) {
+    const message = "Volume growth is not yet confirmed by the provider";
+    if (course) throw new Error(message);
+    await pauseVolumeGrowth(volume, message);
+    return;
+  }
+  const next = await recordObservedVolumeSize(volume, disk.size_gb, {
     state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: effectiveComputeVolumeSizeGb(
-      volume.provider,
-      volume.desired_size_gb,
-    ),
-    resized_at: new Date(),
     // (a resize the provider confirmed means the disk exists: a volume marked
     //  ready has ready_at, so its billing opens; an earlier value is kept)
     ready_at: volume.ready_at ?? new Date(),
@@ -4712,7 +5916,10 @@ async function resizeVolume(volume: ComputeVolumeRow) {
       ...(volume.metadata ?? {}),
       filesystem_resize_pending: !!volume.attached_vm_id,
     },
-  }))!;
+  });
+  // (it waits for billing to record an earlier change: a reconcile after that
+  //  finds the disk grown)
+  if (pendingComputeVolumeGrowth(next)) return;
   await appendComputeVolumeEvent({
     volume: next,
     actor_kind: "worker",
@@ -4726,9 +5933,26 @@ async function resizeVolume(volume: ComputeVolumeRow) {
   await reconcileVolumeBilling(next);
 }
 
+// (the disk is gone, so the deletion is done: what its billing still owes is
+//  retried by closeDeletedComputeVolumeBilling, until closed)
+async function closeDeletedVolumeBilling(volume: ComputeVolumeRow) {
+  try {
+    await closeVolumeBilling(volume);
+  } catch (err) {
+    rethrowLeaseLoss(err);
+    if (hasCourseVolumeFunding(volume)) throw err;
+    logger.warn("could not close a deleted volume's billing yet", {
+      volume_id: volume.id,
+      err: `${err}`,
+    });
+  }
+}
+
 async function deleteVolume(volume: ComputeVolumeRow) {
   if (volume.deleted_at)
-    return await closeVolumeBilling(await recoverCourseVolumeFunding(volume));
+    return await closeDeletedVolumeBilling(
+      await recoverCourseVolumeFunding(volume),
+    );
   if (hasCourseVolumeFunding(volume)) {
     volume = await recoverCourseVolumeFunding(volume);
     if (volume.attached_vm_id) {
@@ -4804,10 +6028,20 @@ async function deleteVolume(volume: ComputeVolumeRow) {
   await updateComputeVolume(volume.id, { state: "deleting", error: null });
   await deleteProviderComputeVolume(volume);
   await renewCurrentComputeWorkLease();
+  // (a switch that has begun won't be done: the old funding goes on from its
+  //  time to the deletion)
+  if (computeVolumeSwitchTime(volume))
+    volume = await dropComputeVolumeFundingSwitch(
+      volume.id,
+      volume.metadata?.billing?.pending_funding_mode,
+    );
   const next = (await updateComputeVolume(volume.id, {
     state: "deleted",
     desired_state: "deleted",
-    deleted_at: new Date(),
+    deleted_at: await nextVolumeTermsTime(volume),
+    ...(volume.billing_state === "closed"
+      ? { billing_state: VOLUME_BILLING_UNBILLED }
+      : {}),
     error: null,
   }))!;
   await appendComputeVolumeEvent({
@@ -4819,7 +6053,7 @@ async function deleteVolume(volume: ComputeVolumeRow) {
     new_state: "deleted",
     status: "success",
   });
-  await closeVolumeBilling(next);
+  await closeDeletedVolumeBilling(next);
 }
 
 async function reconcileVolume(volume: ComputeVolumeRow) {
@@ -4839,13 +6073,11 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
     });
     return;
   }
-  if (
+  const small =
     observed.size_gb <
-    effectiveComputeVolumeSizeGb(volume.provider, volume.desired_size_gb)
-  ) {
-    return await resizeVolume(volume);
-  }
-  await recordCourseVolumeGrowth(volume, observed.size_gb);
+    effectiveComputeVolumeSizeGb(volume.provider, volume.desired_size_gb);
+  const paused = small && computeVolumeGrowthPaused(volume);
+  if (small && !paused) return await resizeVolume(volume);
   const attachedVm = volume.attached_vm_id
     ? await getComputeVmById(volume.attached_vm_id)
     : undefined;
@@ -4853,22 +6085,30 @@ async function reconcileVolume(volume: ComputeVolumeRow) {
     attachedVm && volumeAttachedToVm(observed.users, attachedVm)
   );
   const attachedElsewhere = observed.users.length > 0 && !attachedToExpectedVm;
-  const next = await updateComputeVolume(volume.id, {
-    state: "ready",
-    size_gb: volume.desired_size_gb,
-    effective_size_gb: observed.size_gb,
-    ready_at: volume.ready_at ?? new Date(),
-    attachment_state: attachedElsewhere
-      ? "unknown"
-      : attachedToExpectedVm
-        ? "attached"
-        : volume.attached_vm_id
-          ? "reserved"
-          : "detached",
-    error: null,
-    metadata: { ...(volume.metadata ?? {}), provider: observed },
-  });
-  if (next && hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
+  // (growth found done here, its own work having failed after the provider
+  //  grew the disk, is charged from now: rate_since makes billing owe it, and
+  //  the follow-ups after this work, and the sweep, queue it until applied)
+  const next = await recordObservedVolumeSize(
+    volume,
+    observed.size_gb,
+    {
+      state: "ready",
+      ready_at: volume.ready_at ?? new Date(),
+      attachment_state: attachedElsewhere
+        ? "unknown"
+        : attachedToExpectedVm
+          ? "attached"
+          : volume.attached_vm_id
+            ? "reserved"
+            : "detached",
+      error: null,
+      // (still to be grown, or the reason it isn't)
+      ...(paused ? { state: volume.state, error: volume.error } : {}),
+      metadata: { ...(volume.metadata ?? {}), provider: observed },
+    },
+    { settle_cancelled: computeVolumeGrowthCancelled(volume) },
+  );
+  if (hasCourseVolumeFunding(next)) await reconcileVolumeBilling(next);
 }
 
 async function reconcileRetainedVolume(volume: ComputeVolumeRow) {
@@ -4928,14 +6168,31 @@ async function retryIncompleteStop(vm: ComputeVmRow) {
         provider: vm.provider,
         attempts: INCOMPLETE_STOP_RETRY_LIMIT,
       });
-      await updateComputeVm(vm.id, { error: decision.error });
+      await updateComputeVmIf(
+        vm.id,
+        (row) => sameRequest(vm, row),
+        () => ({ error: decision.error }),
+      );
     }
+    // (a stop that returned ended the run, whatever the instance does now)
+    await settleStop(vm);
     return;
   }
-  await updateComputeVmProviderObservation(vm.id, {
-    incomplete_stop_attempts: decision.attempt,
-  });
-  await stop(vm);
+  const { vm: counted, applied } = await updateComputeVmIf(
+    vm.id,
+    (row) => sameRequest(vm, row),
+    ({ metadata }) => ({
+      metadata: {
+        ...metadata,
+        provider_observation: {
+          ...metadata?.provider_observation,
+          incomplete_stop_attempts: decision.attempt,
+        },
+      },
+    }),
+  );
+  // (something else was asked for since the look: that has its own work)
+  if (applied) await stop(counted!);
 }
 
 async function reconcile(vm: ComputeVmRow) {
@@ -4975,9 +6232,25 @@ async function reconcile(vm: ComputeVmRow) {
       vm.error ?? failures.last_error,
     );
   }
+  if (vm.desired_state === "running") vm = await withoutEarlierStop(vm);
   const observed = await inspectAndRecordProviderComputeVm(vm);
+  const observedAt = observed.answeredAt;
   if (vm.desired_state === "stopped") {
-    if (observed.status === "stopping") return;
+    const runs =
+      observed.status === "running" || observed.status === "starting";
+    const stopped = observed.status === "missing" || confirmsStop(vm, observed);
+    const notedBefore = !!unconfirmedStop(vm);
+    // (one that runs is just being stopped, unless it was stopped before)
+    if (
+      !stopped &&
+      !(runs && vm.state !== "stopped") &&
+      canHaveUnconfirmedStop(vm)
+    ) {
+      const noted = await noteUnconfirmedStop(vm);
+      if (!noted) return;
+      vm = noted;
+    }
+    if (observed.status === "stopping" && !unconfirmedForAnHour(vm)) return;
     if (giveUpUnfinished) {
       // a stop after provision failures whose provider stop failed: finish
       // it, with its reason (the failed work replaced the VM's error)
@@ -4993,12 +6266,22 @@ async function reconcile(vm: ComputeVmRow) {
         throw err;
       }
     }
-    if (observed.status === "running" || observed.status === "starting") {
-      return await stop(vm);
-    }
-    if (providerStopIncomplete(observed.instance)) {
+    // (sent at every look, without the limit below)
+    if (runs) return await stop(vm);
+    if (!stopped) {
+      // Incomplete, or stuck, or an error or a state that isn't known. The stop
+      // is sent again, a few times. (An error of a VM that was stopped before
+      // can pass: only if the next look finds it too.)
+      if (
+        vm.state === "stopped" &&
+        !notedBefore &&
+        !providerStopIncomplete(observed.instance)
+      ) {
+        return;
+      }
       return await retryIncompleteStop(vm);
     }
+    vm = await withoutStopNote(vm);
     if (incompleteStopAttempts(vm)) {
       await updateComputeVmProviderObservation(vm.id, {
         incomplete_stop_attempts: 0,
@@ -5008,31 +6291,58 @@ async function reconcile(vm: ComputeVmRow) {
       // the provider finished the stop after all
       vm = (await updateComputeVm(vm.id, { error: null })) ?? vm;
     }
-    if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
-      vm = await releaseVmNetwork(vm);
+    if (stopUnrecorded(vm)) {
+      ({ vm } = await recordStop(vm, observedStopAt(vm) ?? observedAt));
     }
     const projectAccess = await listComputeVmProjectAccess({
       vm_id: vm.id,
       include_revoked: true,
     });
+    const withoutIp = { ...vm, public_ip: null };
+    const waiting = new Set<string>();
+    // before the address is released, as in stopCurrentVm; and until each
+    // project's config is confirmed to say "stopped"
     if (
-      managedVmProjectAccessNeedsSync(vm, projectAccess, {
+      vm.public_ip ||
+      managedVmProjectAccessNeedsSync(withoutIp, projectAccess, {
         require_provider_persistence: false,
       })
     ) {
-      vm = await syncVmProjectAccess(vm, false);
+      const releasing = !!vm.public_ip;
+      vm = await syncVmProjectAccess(withoutIp, false, {
+        waiting: releasing ? waiting : undefined,
+        retry: !releasing,
+      });
+    }
+    if (vm.public_address_id || vm.dns_record_id || vm.public_ip) {
+      vm = await releaseVmNetwork(vm);
     }
     // Stopped billing is settled before the VM is marked stopped: if it
-    // fails, the VM is not marked, and the next pass settles it.
-    await settleStoppedBilling(vm);
+    // fails, the VM is not marked, and the next pass settles it. It ends when
+    // the VM was seen stopped, however long the projects took since.
+    if (owedStop(vm)) vm = await settleStop(vm);
+    else await settleStoppedBilling(vm, observedAt);
     if (vm.state !== "stopped") {
       await updateComputeVm(vm.id, {
         state: "stopped",
         public_ip: null,
-        stopped_at: vm.stopped_at ?? new Date(),
+        stopped_at: vm.stopped_at ?? observedAt,
       });
     }
+    await tellWaitingProjects(vm, waiting);
     return;
+  }
+  const endedAt = observedStopAt(vm);
+  if (
+    endedAt &&
+    vm.metadata?.[START_AWAITING_READY] === true &&
+    `${vm.billing_state ?? ""}`.endsWith("running") &&
+    !hasCourseVmFunding(vm) &&
+    stopUnrecorded(vm)
+  ) {
+    // The owner started the VM again before its unrecorded stop was found:
+    // the previous run still ended then. The new run settles it first.
+    ({ vm } = await recordStop(vm, endedAt));
   }
   const nextRetryAt = vm.spot_recovery_state?.next_retry_at;
   if (
@@ -5084,7 +6394,8 @@ async function reconcile(vm: ComputeVmRow) {
       // now on, as the normal path bills from when it acts: first, before
       // DNS or project access can fail. (This is the desired-running path:
       // a stop in progress has desired "stopped" and never gets here.)
-      if (runningBillingNotStarted(vm)) {
+      // So is one whose previous stop is still owed.
+      if (runningBillingNotStarted(vm) || owedStop(vm)) {
         await reconcileVmBilling(vm, "running");
         vm = (await getComputeVmById(vm.id)) ?? vm;
       }
@@ -5301,6 +6612,8 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         return await reconcileVolume(volume);
       case "funding_transition":
         return await transitionVolumeFunding(volume, row.payload?.funding_mode);
+      case "record_site_usage":
+        return await recordSiteFundedVolumeUsage(volume);
       default:
         throw new Error(
           `unsupported compute volume work action '${row.action}'`,
@@ -5366,6 +6679,195 @@ export async function handleComputeWork(row: ComputeWorkRow) {
 
 export const SPONSORED_RESOURCE_WRITER_PROTOCOL_VERSION = 1;
 
+/** Run one claimed work item under its lease: the action, then the
+ * queue's record of it, then (for a volume) any follow-up its billing
+ * needs. The worker loop calls it inside runWithComputeWorkLease. */
+export async function processComputeWorkWithLease(
+  row: ComputeWorkRow,
+  workerId: string,
+): Promise<void> {
+  const startedAt = Date.now();
+  const heartbeat = setInterval(() => {
+    void heartbeatComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+    })
+      .then((owned) => {
+        if (!owned) markCurrentComputeWorkLeaseLost();
+      })
+      .catch((err) => {
+        markCurrentComputeWorkLeaseLost();
+        logger.warn("managed compute work heartbeat failed", {
+          id: row.id,
+          resource_id: row.resource_id,
+          err,
+        });
+      });
+  }, 60_000);
+  heartbeat.unref();
+  try {
+    await handleComputeWork(row);
+    const finished = await finishComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+      state: "done",
+    });
+    if (!finished) {
+      logger.warn("managed compute work completion lost its lease", {
+        id: row.id,
+        resource_id: row.resource_id,
+        action: row.action,
+      });
+      return;
+    }
+    markCurrentComputeWorkLeaseCompleted();
+    if (row.resource_kind === "volume") {
+      await enqueueVolumeBillingFollowUps(row.resource_id).catch((err) =>
+        logger.warn("couldn't queue a volume's unapplied billing terms", {
+          volume_id: row.resource_id,
+          err: `${err}`,
+        }),
+      );
+    }
+    logger.info("managed compute work completed", {
+      id: row.id,
+      resource_kind: row.resource_kind,
+      resource_id: row.resource_id,
+      action: row.action,
+      outcome: "success",
+      duration_ms: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const error = `${err}`.slice(0, 4000);
+    logger.warn("compute work failed", {
+      id: row.id,
+      resource_id: row.resource_id,
+      action: row.action,
+      outcome: "failure",
+      duration_ms: Date.now() - startedAt,
+      err,
+    });
+    if (err instanceof RetryableComputeWorkError) {
+      const vm =
+        row.resource_kind === "vm"
+          ? await getComputeVmById(row.resource_id)
+          : undefined;
+      if (vm) {
+        if (err.failureState) {
+          await updateComputeVm(vm.id, {
+            state: err.failureState,
+            error: err.failureState === "provisioning" ? null : error,
+          });
+        }
+        await appendComputeEvent({
+          vm,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: row.idempotency_key,
+          old_state: vm.state,
+          new_state: err.failureState ?? vm.state,
+          status: "retrying",
+          details: {
+            error,
+            retry_at: err.retryAt.toISOString(),
+          },
+        });
+      }
+      // Keep the work lease active until every resource write is complete.
+      // updateComputeVm is fenced by this exact work generation, so a
+      // reclaimed attempt cannot overwrite its successor.
+      const finished = await finishComputeWork({
+        id: row.id,
+        worker_id: workerId,
+        attempt: row.attempt,
+        state: "failed",
+        error,
+      });
+      if (!finished) return;
+      markCurrentComputeWorkLeaseCompleted();
+      const retryAction = err.retryAction ?? row.action;
+      await enqueueComputeWork({
+        resource_kind: row.resource_kind,
+        resource_id: row.resource_id,
+        action: retryAction,
+        idempotency_key: `retry:${row.resource_id}:${retryAction}:${err.retryAt.toISOString()}`,
+        payload: row.payload,
+        not_before: err.retryAt,
+      });
+      return;
+    }
+    const vm =
+      row.resource_kind === "vm"
+        ? await getComputeVmById(row.resource_id)
+        : undefined;
+    if (vm) {
+      await updateComputeVm(vm.id, { state: "failed", error });
+      await appendComputeEvent({
+        vm,
+        actor_kind: "worker",
+        action: row.action,
+        idempotency_key: row.idempotency_key,
+        old_state: vm.state,
+        new_state: "failed",
+        status: "failure",
+        details: { error },
+      });
+    }
+    if (row.resource_kind === "volume") {
+      const volume = await getComputeVolumeById(row.resource_id);
+      if (volume) {
+        await updateComputeVolume(volume.id, { state: "failed", error });
+        await appendComputeVolumeEvent({
+          volume,
+          actor_kind: "worker",
+          action: row.action,
+          idempotency_key: row.idempotency_key,
+          old_state: volume.state,
+          new_state: "failed",
+          status: "failure",
+          details: { error },
+        });
+      }
+    }
+    // Resource failure is part of this attempt. Commit it while the lease is
+    // still active, then release the queue row so no successor can race it.
+    const finished = await finishComputeWork({
+      id: row.id,
+      worker_id: workerId,
+      attempt: row.attempt,
+      state: "failed",
+      error,
+    });
+    if (!finished) return;
+    markCurrentComputeWorkLeaseCompleted();
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+/** Deleted VMs' entries in the SSH config of projects that could not be
+ * reached, or were not asked, when the VM was deleted: tried again, with the
+ * usual backoff, for a week. An entry left behind reaches nothing (its host
+ * name is gone), but keeps another VM of that name from being connected to the
+ * project. */
+export async function removeSshConfigOfDeletedVms(): Promise<void> {
+  for (const vm of await listDeletedVmsWithProjectSshConfig()) {
+    try {
+      await syncVmProjectAccess({ ...vm, public_ip: null }, false, {
+        remove: true,
+        retry: true,
+      });
+    } catch (err) {
+      logger.warn("could not remove a deleted VM's project SSH config", {
+        vm: vm.id.slice(0, 8),
+        err,
+      });
+    }
+  }
+}
+
 // Key directories left by an exited process, and identities whose VM's
 // deletion was confirmed but whose row a failed delete left behind.
 async function sweepStaleComputeVmSshIdentities(): Promise<void> {
@@ -5393,6 +6895,8 @@ export function startComputeVmWorker(
   let stopped = false;
   let lastReconcile = 0;
   let lastEgressMeter = 0;
+  let lastDeletedSshConfig = 0;
+  let deletedSshConfigRunning = false;
   let lastLiveEgress = 0;
   let lastProviderInventory = 0;
   let lastProviderObservation = 0;
@@ -5401,7 +6905,9 @@ export function startComputeVmWorker(
   let liveEgressRunning = false;
   let providerInventoryRunning = false;
   let vmFundingRunning = false;
+  let deletedBillingRunning = false;
   let giveUpSweepRunning = false;
+  let unconfirmedStopsRunning = false;
   // (first after 10 minutes: after a long outage nothing is settled yet)
   let nextRetainedCourseAlert = Date.now() + 10 * 60_000;
   let nextCourseRetentionSweep = nextRetainedCourseAlert;
@@ -5410,163 +6916,14 @@ export function startComputeVmWorker(
   let personalFundingRunning = false;
   let terminalFundingRunning = false;
   let terminalVolumeFundingRunning = false;
+  let deletedVolumeBillingRunning = false;
   let lastFundingMaintenance = 0;
+  let lastVolumeFollowUps = 0;
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
 
-  const processWorkWithLease = async (row: ComputeWorkRow) => {
-    const startedAt = Date.now();
-    const heartbeat = setInterval(() => {
-      void heartbeatComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-      })
-        .then((owned) => {
-          if (!owned) markCurrentComputeWorkLeaseLost();
-        })
-        .catch((err) => {
-          markCurrentComputeWorkLeaseLost();
-          logger.warn("managed compute work heartbeat failed", {
-            id: row.id,
-            resource_id: row.resource_id,
-            err,
-          });
-        });
-    }, 60_000);
-    heartbeat.unref();
-    try {
-      await handleComputeWork(row);
-      const finished = await finishComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-        state: "done",
-      });
-      if (!finished) {
-        logger.warn("managed compute work completion lost its lease", {
-          id: row.id,
-          resource_id: row.resource_id,
-          action: row.action,
-        });
-        return;
-      }
-      markCurrentComputeWorkLeaseCompleted();
-      logger.info("managed compute work completed", {
-        id: row.id,
-        resource_kind: row.resource_kind,
-        resource_id: row.resource_id,
-        action: row.action,
-        outcome: "success",
-        duration_ms: Date.now() - startedAt,
-      });
-    } catch (err) {
-      const error = `${err}`.slice(0, 4000);
-      logger.warn("compute work failed", {
-        id: row.id,
-        resource_id: row.resource_id,
-        action: row.action,
-        outcome: "failure",
-        duration_ms: Date.now() - startedAt,
-        err,
-      });
-      if (err instanceof RetryableComputeWorkError) {
-        const vm =
-          row.resource_kind === "vm"
-            ? await getComputeVmById(row.resource_id)
-            : undefined;
-        if (vm) {
-          if (err.failureState) {
-            await updateComputeVm(vm.id, {
-              state: err.failureState,
-              error: err.failureState === "provisioning" ? null : error,
-            });
-          }
-          await appendComputeEvent({
-            vm,
-            actor_kind: "worker",
-            action: row.action,
-            idempotency_key: row.idempotency_key,
-            old_state: vm.state,
-            new_state: err.failureState ?? vm.state,
-            status: "retrying",
-            details: {
-              error,
-              retry_at: err.retryAt.toISOString(),
-            },
-          });
-        }
-        // Keep the work lease active until every resource write is complete.
-        // updateComputeVm is fenced by this exact work generation, so a
-        // reclaimed attempt cannot overwrite its successor.
-        const finished = await finishComputeWork({
-          id: row.id,
-          worker_id: workerId,
-          attempt: row.attempt,
-          state: "failed",
-          error,
-        });
-        if (!finished) return;
-        markCurrentComputeWorkLeaseCompleted();
-        const retryAction = err.retryAction ?? row.action;
-        await enqueueComputeWork({
-          resource_kind: row.resource_kind,
-          resource_id: row.resource_id,
-          action: retryAction,
-          idempotency_key: `retry:${row.resource_id}:${retryAction}:${err.retryAt.toISOString()}`,
-          payload: row.payload,
-          not_before: err.retryAt,
-        });
-        return;
-      }
-      const vm =
-        row.resource_kind === "vm"
-          ? await getComputeVmById(row.resource_id)
-          : undefined;
-      if (vm) {
-        await updateComputeVm(vm.id, { state: "failed", error });
-        await appendComputeEvent({
-          vm,
-          actor_kind: "worker",
-          action: row.action,
-          idempotency_key: row.idempotency_key,
-          old_state: vm.state,
-          new_state: "failed",
-          status: "failure",
-          details: { error },
-        });
-      }
-      if (row.resource_kind === "volume") {
-        const volume = await getComputeVolumeById(row.resource_id);
-        if (volume) {
-          await updateComputeVolume(volume.id, { state: "failed", error });
-          await appendComputeVolumeEvent({
-            volume,
-            actor_kind: "worker",
-            action: row.action,
-            idempotency_key: row.idempotency_key,
-            old_state: volume.state,
-            new_state: "failed",
-            status: "failure",
-            details: { error },
-          });
-        }
-      }
-      // Resource failure is part of this attempt. Commit it while the lease is
-      // still active, then release the queue row so no successor can race it.
-      const finished = await finishComputeWork({
-        id: row.id,
-        worker_id: workerId,
-        attempt: row.attempt,
-        state: "failed",
-        error,
-      });
-      if (!finished) return;
-      markCurrentComputeWorkLeaseCompleted();
-    } finally {
-      clearInterval(heartbeat);
-    }
-  };
+  const processWorkWithLease = async (row: ComputeWorkRow) =>
+    await processComputeWorkWithLease(row, workerId);
 
   const processWork = async (row: ComputeWorkRow) =>
     await runWithComputeWorkLease(
@@ -5659,6 +7016,20 @@ export function startComputeVmWorker(
             });
         }
         if (
+          !deletedSshConfigRunning &&
+          Date.now() - lastDeletedSshConfig >= 60_000
+        ) {
+          lastDeletedSshConfig = Date.now();
+          deletedSshConfigRunning = true;
+          void removeSshConfigOfDeletedVms()
+            .catch((err) =>
+              logger.warn("deleted VMs' SSH config sweep failed", { err }),
+            )
+            .finally(() => {
+              deletedSshConfigRunning = false;
+            });
+        }
+        if (
           !providerInventoryRunning &&
           Date.now() - lastProviderInventory >= 15 * 60_000
         ) {
@@ -5726,6 +7097,16 @@ export function startComputeVmWorker(
           alertDeliveryRunning = false;
         });
     }
+    if (!unconfirmedStopsRunning) {
+      unconfirmedStopsRunning = true;
+      void alertUnconfirmedComputeStops()
+        .catch((err) =>
+          logger.warn("the check of unconfirmed stops failed", { err }),
+        )
+        .finally(() => {
+          unconfirmedStopsRunning = false;
+        });
+    }
     if (!giveUpSweepRunning) {
       giveUpSweepRunning = true;
       void alertUnfinishedComputeGiveUps()
@@ -5761,9 +7142,39 @@ export function startComputeVmWorker(
           vmFundingRunning = false;
         });
     }
+    if (!deletedBillingRunning) {
+      deletedBillingRunning = true;
+      void withSessionAdvisoryLock({
+        lockKey: COMPUTE_DELETED_BILLING_LOCK_KEY,
+        fn: closeDeletedComputeVmBilling,
+      })
+        .catch((err) =>
+          logger.warn("closing the billing of deleted VMs failed", { err }),
+        )
+        .finally(() => {
+          deletedBillingRunning = false;
+        });
+    }
+    if (!deletedVolumeBillingRunning) {
+      deletedVolumeBillingRunning = true;
+      void withSessionAdvisoryLock({
+        lockKey: COMPUTE_DELETED_VOLUME_BILLING_LOCK_KEY,
+        fn: closeDeletedComputeVolumeBilling,
+      })
+        .catch((err) =>
+          logger.warn("closing the billing of deleted volumes failed", { err }),
+        )
+        .finally(() => {
+          deletedVolumeBillingRunning = false;
+        });
+    }
     if (!volumeFundingRunning) {
       volumeFundingRunning = true;
-      void enforceComputeVolumeFunding()
+      // (work that keeps failing is queued again once a minute, not on every
+      //  pass)
+      const follow_ups = Date.now() - lastVolumeFollowUps >= 60_000;
+      if (follow_ups) lastVolumeFollowUps = Date.now();
+      void enforceComputeVolumeFunding({ follow_ups })
         .catch((err) =>
           logger.warn("volume funding maintenance failed", { err }),
         )

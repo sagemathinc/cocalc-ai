@@ -16,6 +16,7 @@ const mockRemoteAuth = jest.fn();
 const mockAuth = jest.fn();
 const mockQuery = jest.fn();
 const mockStop = jest.fn();
+const mockExtend = jest.fn();
 let mockBay = "home";
 let mockMulti = true;
 jest.mock("@cocalc/server/bay-config", () => ({
@@ -54,6 +55,7 @@ jest.mock("./owner-resource-routing", () => ({
 }));
 jest.mock("@cocalc/server/conat/api/compute", () => ({
   stopVm: (r) => mockStop(r),
+  extendVmAutoStop: (r) => mockExtend(r),
 }));
 
 const account_id = randomUUID(),
@@ -179,6 +181,29 @@ it("invokes the existing owning-bay stop implementation after its owner check", 
     [id, account_id, "resource"],
   );
   expect(mockStop).toHaveBeenCalledWith(opts);
+});
+it("routes an auto-stop extension by the VM's owner, with the generation the caller saw", async () => {
+  const opts = {
+    account_id,
+    id_or_name: vm.name,
+    extend_minutes: 60,
+    stop_generation: 3,
+    idempotency_key: randomUUID(),
+  };
+  await routeComputeOwnerMutation("extendVmAutoStop", opts);
+  const request = mockMutate.mock.calls[0][0];
+  expect(request).toMatchObject({
+    method: "extendVmAutoStop",
+    opts: { ...opts, id_or_name: id },
+  });
+  mockBay = "resource";
+  mockExtend.mockResolvedValue(vm);
+  await computeOwnerMutationOnBay(request);
+  expect(mockExtend).toHaveBeenCalledWith(request.opts);
+  expect(mockQuery).toHaveBeenCalledWith(
+    expect.stringContaining("owner_account_id=$2 AND owning_bay_id=$3"),
+    [id, account_id, "resource"],
+  );
 });
 it.each(["missing", "wrong-home", "unknown-method"])(
   "rejects %s at private dispatch",
