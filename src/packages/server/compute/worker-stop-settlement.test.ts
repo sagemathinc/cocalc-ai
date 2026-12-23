@@ -2046,8 +2046,17 @@ describe("a stop that the provider does not confirm", () => {
     const gaveUp = await runningVm("gcp", {
       metadata: { provision_failures: { stop_requested: true } },
     });
+    // (recorded, and only its billing is left to do)
+    const owed = await runningVm("gcp", {
+      metadata: {
+        pending_stop_settlement: {
+          at: new Date(stoppedAt).toISOString(),
+          instance_generation: 1,
+        },
+      },
+    });
     await alertUnconfirmedComputeStops();
-    for (const vm of [stopped, running, gaveUp]) {
+    for (const vm of [stopped, running, gaveUp, owed]) {
       expect(await noted(vm)).toBeUndefined();
     }
   });
