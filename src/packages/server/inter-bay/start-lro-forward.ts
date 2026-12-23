@@ -3,13 +3,13 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { conat } from "@cocalc/backend/conat";
 import getLogger from "@cocalc/backend/logger";
 import { get as getLroStream } from "@cocalc/conat/lro/client";
 import type { LroEvent } from "@cocalc/conat/hub/api/lro";
 import type { DStream } from "@cocalc/conat/sync/dstream";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
+import { getLroClient } from "@cocalc/server/lro/route";
 import { updateProjectActiveOperationProgress } from "@cocalc/server/projects/active-operation";
 
 const log = getLogger("server:inter-bay:start-lro-forward");
@@ -114,11 +114,18 @@ export async function forwardRemoteStartLroProgress({
 
   const setup = async () => {
     try {
+      const client = await getLroClient({
+        scope_type: "project",
+        scope_id: project_id,
+      });
+      if (closed) {
+        return;
+      }
       const opened = await getLroStream({
         op_id,
         scope_type: "project",
         scope_id: project_id,
-        client: conat(),
+        client,
       });
       if (closed) {
         opened.close();

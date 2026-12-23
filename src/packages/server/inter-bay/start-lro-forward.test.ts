@@ -6,12 +6,13 @@
 export {};
 
 let configuredBayId = "bay-0";
+let getLroClientMock: jest.Mock;
 let getLroStreamMock: jest.Mock;
 let publishProgressMock: jest.Mock;
 
-jest.mock("@cocalc/backend/conat", () => ({
+jest.mock("@cocalc/server/lro/route", () => ({
   __esModule: true,
-  conat: jest.fn(() => ({ id: "client" })),
+  getLroClient: (...args: any[]) => getLroClientMock(...args),
 }));
 
 jest.mock("@cocalc/backend/logger", () => ({
@@ -48,10 +49,13 @@ jest.mock("@cocalc/server/projects/active-operation", () => ({
   updateProjectActiveOperationProgress: jest.fn(async () => undefined),
 }));
 
+const ROUTED_CLIENT = { id: "routed-client" };
+
 describe("forwardRemoteStartLroProgress", () => {
   beforeEach(() => {
     jest.resetModules();
     configuredBayId = "bay-0";
+    getLroClientMock = jest.fn(async () => ROUTED_CLIENT);
     getLroStreamMock = jest.fn();
     publishProgressMock = jest.fn(async () => undefined);
   });
@@ -87,8 +91,36 @@ describe("forwardRemoteStartLroProgress", () => {
 
     expect(close).not.toBe("timeout");
     expect(getLroStreamMock).toHaveBeenCalledTimes(1);
+    // on the connection to the project's host, where the messages are sent
+    expect(getLroClientMock).toHaveBeenCalledWith({
+      scope_type: "project",
+      scope_id: "00000000-0000-4000-8000-000000000001",
+    });
+    expect(getLroStreamMock).toHaveBeenCalledWith(
+      expect.objectContaining({ client: ROUTED_CLIENT }),
+    );
     if (close !== "timeout") {
       await expect(close()).resolves.toBeUndefined();
     }
+  });
+
+  it("does not open the stream when the start ends during the route lookup", async () => {
+    configuredBayId = "bay-1";
+    let found!: (client: any) => void;
+    getLroClientMock = jest.fn(
+      () => new Promise((resolve) => (found = resolve)),
+    );
+    const { forwardRemoteStartLroProgress } =
+      await import("./start-lro-forward");
+    const close = await forwardRemoteStartLroProgress({
+      project_id: "00000000-0000-4000-8000-000000000001",
+      op_id: "00000000-0000-4000-8000-000000000002",
+      source_bay_id: "bay-0",
+    });
+    await close();
+    found(ROUTED_CLIENT);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(getLroClientMock).toHaveBeenCalledTimes(1);
+    expect(getLroStreamMock).not.toHaveBeenCalled();
   });
 });
