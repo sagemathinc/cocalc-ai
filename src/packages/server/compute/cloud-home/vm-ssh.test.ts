@@ -51,6 +51,8 @@ let input = "";
 process.stdin.on("data", (d) => (input += d));
 process.stdin.on("end", () => {
   if (opt.command === "true") process.exit(0);
+  const long = /^print (\\d+)$/.exec(opt.command);
+  if (long) return void process.stdout.write("x".repeat(Number(long[1])));
   process.stdout.write(JSON.stringify({ command: opt.command, stdin: input }));
   process.stderr.write("progress\\n");
   process.exit(0);
@@ -123,6 +125,17 @@ test("first use: a command-less connection pins the key, then the command runs s
     GlobalKnownHostsFile: "/dev/null",
   });
   expect(store.keys.get(`${VM}:3`)).toBe(`${vmHostKeyAlias(VM, 3)} ${KEY_A}`);
+});
+
+test("output that was cut says so, though the command succeeded", async () => {
+  const shell = makeVmShell(target(), { store: memoryStore(), sshBin });
+  const print = async (n: number) => {
+    const r = await shell.run(`print ${n}`);
+    return [r.exit_code, r.stdout.length, r.stdout_cut];
+  };
+  expect(await print(1_000_000)).toEqual([0, 1_000_000, false]);
+  expect(await print(1_000_001)).toEqual([0, 1_000_000, true]);
+  expect(await print(3_000_000)).toEqual([0, 1_000_000, true]);
 });
 
 test("a different host key later is refused before anything is sent", async () => {

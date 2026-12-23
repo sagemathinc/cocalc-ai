@@ -265,6 +265,10 @@ export type SbCloudOutcome =
   /** sb-cloud doesn't know the arguments (exit 2): the wrong build, or our
    * mistake. Every run would fail the same way. */
   | { kind: "bad-arguments"; message: string }
+  /** Exit 0, but without the result: stdout was cut (VmShellResult), or isn't
+   * sb-cloud's JSON. Never a success, though a push may have saved. Running it
+   * again would print as much again: a person must look. */
+  | { kind: "no-result" }
   /** the folder isn't the restored one: sb-cloud didn't run */
   | { kind: "folder-refused"; reason: FolderRefusal }
   /** the credentials and password couldn't be put on the VM: sb-cloud didn't
@@ -276,14 +280,23 @@ export type SbCloudOutcome =
    * retry only as sbCloudRetryMayHelp allows, then alert. */
   | { kind: "error"; message: string };
 
-/** sb-cloud's --json result: the last line of its stdout, {} if that isn't a
- * JSON object. */
-function resultJson(stdout: string): Record<string, any> {
+/** What a run printed; `stdout_cut` as in VmShellResult. */
+interface SbCloudStdout {
+  stdout: string;
+  stdout_cut?: boolean;
+}
+
+/** sb-cloud's --json result: the last line of its stdout. Undefined if that
+ * isn't a JSON object, or stdout was cut. */
+function resultJson(r: SbCloudStdout): Record<string, any> | undefined {
+  if (r.stdout_cut) return undefined;
   try {
-    const json = JSON.parse(stdout.trim().split("\n").pop() ?? "");
-    return json != null && typeof json === "object" ? json : {};
+    const json = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
+    return json != null && typeof json === "object" && !Array.isArray(json)
+      ? json
+      : undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }
 
@@ -291,33 +304,58 @@ function keyProblem(json: Record<string, any>): SbCloudKeyProblem | undefined {
   return KEY_PROBLEMS.find((p) => p === json.key_problem);
 }
 
-/** The result itself reports a failure, whatever the exit code. Also one that
- * this version doesn't know: never a success. */
-function saysFailed(json: Record<string, any>): boolean {
+/** Each means a failure by being there, whatever its value. */
+const FAILURE_MARKERS = [
+  "error",
+  "key_problem",
+  "refused",
+  "head_problem",
+  "credentials_refused",
+];
+
+/** Files of this kind are listed or counted. sb-cloud leaves both out when there
+ * are none; anything but an empty list and the number 0 isn't none. */
+function hasFiles(
+  json: Record<string, any>,
+  kind: "skipped" | "unreadable",
+): boolean {
+  const list = json[kind];
+  const total = json[`${kind}_total`];
   return (
-    json.error != null ||
-    json.key_problem != null ||
-    json.refused != null ||
-    (json.unreadable_total != null && json.unreadable_total !== 0)
+    (list !== undefined && !(Array.isArray(list) && !list.length)) ||
+    (total !== undefined && total !== 0)
   );
+}
+
+/** What in the result itself contradicts a success, whatever the exit code and
+ * whatever HEAD it names; undefined if nothing does. */
+function contradiction(
+  json: Record<string, any>,
+): "skipped" | "failed" | "emptied" | undefined {
+  if (hasFiles(json, "skipped")) return "skipped";
+  if (
+    FAILURE_MARKERS.some((name) => json[name] !== undefined) ||
+    hasFiles(json, "unreadable")
+  ) {
+    return "failed";
+  }
+  if (json.emptied !== undefined && json.emptied !== false) return "emptied";
 }
 
 /** The key file a command says it opened the volume with, to store and pass
  * to the next one. Undefined if it reports none (an older sb-cloud, or a
  * command that doesn't say), or if the volume didn't open. */
-export function sbCloudKeyFile(result: { stdout: string }): string | undefined {
-  const json = resultJson(result.stdout);
-  if (json.key_problem != null) return undefined;
+export function sbCloudKeyFile(result: SbCloudStdout): string | undefined {
+  const json = resultJson(result);
+  if (!json || json.key_problem != null) return undefined;
   const id = json.key_file;
   return typeof id === "string" && KEY_FILE_RE.test(id) ? id : undefined;
 }
 
 /** What an sb-cloud run's exit code and --json stdout mean for the worker. */
-export function classifySbCloudResult(result: {
-  exit_code: number;
-  stdout: string;
-  stderr: string;
-}): SbCloudOutcome {
+export function classifySbCloudResult(
+  result: SbCloudStdout & { exit_code: number; stderr: string },
+): SbCloudOutcome {
   if (result.exit_code === FOLDER_REFUSED_EXIT) {
     return {
       kind: "folder-refused",
@@ -331,7 +369,8 @@ export function classifySbCloudResult(result: {
       message: sanitizeSbCloudText(`${error ?? "unknown error"}`).slice(-1000),
     };
   }
-  const json = resultJson(result.stdout);
+  const parsed = resultJson(result);
+  const json = parsed ?? {};
   // only a well-formed HEAD is believed: a 64-hex snapshot id and a
   // non-negative integer generation (anything else is treated as none)
   const head =
@@ -358,8 +397,9 @@ export function classifySbCloudResult(result: {
     case SB_CLOUD_EXIT.headProblem:
       return { kind: "head-problem" };
   }
-  // (missing means none)
-  if (json.skipped_total != null && json.skipped_total !== 0) {
+  if (json.head_problem !== undefined) return { kind: "head-problem" };
+  const wrong = contradiction(json);
+  if (wrong === "skipped") {
     const total = json.skipped_total;
     return {
       kind: "files-skipped",
@@ -367,8 +407,9 @@ export function classifySbCloudResult(result: {
       ...(result.exit_code === SB_CLOUD_EXIT.ok ? { head } : {}),
     };
   }
-  if (result.exit_code === SB_CLOUD_EXIT.ok && !saysFailed(json)) {
-    if (json.emptied === true) return { kind: "emptied", head };
+  if (result.exit_code === SB_CLOUD_EXIT.ok && wrong !== "failed") {
+    if (!parsed) return { kind: "no-result" };
+    if (wrong === "emptied") return { kind: "emptied", head };
     return added == null ? { kind: "ok", head } : { kind: "ok", head, added };
   }
   // Only stderr, sanitized as a whole BEFORE anything else looks at it;
@@ -427,17 +468,16 @@ export function sbCloudRetryMayHelp(
  * repository, so no answer of it means that the password is right. "none" means
  * only that R2 has no HEAD, whether there is a repository or not: never create
  * one because of it, unless the hub's own record says that nothing was saved. */
-export function parseSbCloudHead(result: {
-  exit_code: number;
-  stdout: string;
-}):
+export function parseSbCloudHead(
+  result: SbCloudStdout & { exit_code: number },
+):
   | { kind: "head"; generation: number; snapshot: string }
   | { kind: "none" }
   | { kind: "unknown" } {
   if (result.exit_code !== SB_CLOUD_EXIT.ok) return { kind: "unknown" };
-  const json = resultJson(result.stdout);
-  // a volume that didn't open isn't an empty one
-  if (saysFailed(json)) return { kind: "unknown" };
+  const json = resultJson(result);
+  // e.g. a volume that didn't open isn't an empty one
+  if (!json || contradiction(json)) return { kind: "unknown" };
   if (json.head === null) return { kind: "none" };
   const h = json.head;
   if (

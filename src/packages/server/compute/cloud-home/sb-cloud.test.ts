@@ -291,6 +291,110 @@ describe("failures a retry must not hide", () => {
     }
   });
 
+  // everything in a result that speaks against a success, each on its own
+  const markers: [object, SbCloudOutcome["kind"]][] = [
+    [{ error: "something" }, "error"],
+    [{ error: null }, "error"],
+    [{ key_problem: "one-we-do-not-know" }, "error"],
+    [{ key_problem: "wrong-password" }, "key-problem"],
+    [{ refused: "for-a-new-reason" }, "error"],
+    [{ refused: "empty-folder" }, "empty-folder"],
+    [
+      { head_problem: "HEAD names a snapshot that isn't there" },
+      "head-problem",
+    ],
+    [{ credentials_refused: "R2 refused them" }, "error"],
+    [{ unreadable: [{ path: "a", class: "permission" }] }, "error"],
+    [{ unreadable: null }, "error"],
+    [{ unreadable: [], unreadable_total: 2 }, "error"],
+    [{ unreadable_total: null }, "error"],
+    [{ skipped: [{ path: "a", class: "too-large" }] }, "files-skipped"],
+    [{ skipped: ["a"], skipped_total: 0 }, "files-skipped"],
+    [{ skipped: null }, "files-skipped"],
+    [{ skipped_total: 1 }, "files-skipped"],
+    [{ skipped_total: null }, "files-skipped"],
+    [{ emptied: true }, "emptied"],
+    [{ emptied: 1 }, "emptied"],
+  ];
+  it.each(markers)(
+    "%j alone is never a success, with a newer HEAD or none",
+    (marker, kind) => {
+      for (const head of [{ generation: 9, snapshot: "ab".repeat(32) }, null]) {
+        const outcome = run(0, { ...marker, head });
+        expect(outcome.kind).toBe(kind);
+        expect(pushConfirmed(outcome, 8)).toBe(false);
+        expect(pushConfirmed(outcome, undefined)).toBe(false);
+        expect(
+          parseSbCloudHead({
+            exit_code: 0,
+            stdout: JSON.stringify({ ...marker, head }),
+          }),
+        ).toEqual({ kind: "unknown" });
+      }
+    },
+  );
+
+  it("(control) empty lists, zeros and other fields speak against nothing", () => {
+    const head = { generation: 9, snapshot: "ab".repeat(32) };
+    const json = {
+      skipped: [],
+      skipped_total: 0,
+      unreadable: [],
+      unreadable_total: 0,
+      emptied: false,
+      summary: {},
+      notes: ["x"],
+    };
+    expect(pushConfirmed(run(0, { ...json, head }), 8)).toBe(true);
+    const parse = (o: object) =>
+      parseSbCloudHead({ exit_code: 0, stdout: JSON.stringify(o) });
+    expect(parse({ ...json, head })).toEqual({ kind: "head", ...head });
+    expect(parse({ ...json, head: null })).toEqual({ kind: "none" });
+  });
+
+  it("exit 0 without the whole result is a failure, and isn't tried again", () => {
+    const head = { generation: 9, snapshot: "ab".repeat(32) };
+    const whole = JSON.stringify({ head, indexes: ["cd".repeat(32)] });
+    for (const r of [
+      { stdout: whole.slice(0, -9), stdout_cut: true },
+      { stdout: whole.slice(0, -9) },
+      // cut right after a line that is a result by itself
+      { stdout: `${whole}\n`, stdout_cut: true },
+      { stdout: '{"head": null}\n', stdout_cut: true },
+      { stdout: "" },
+      { stdout: "[]" },
+    ]) {
+      const outcome = classifySbCloudResult({ exit_code: 0, stderr: "", ...r });
+      expect(outcome).toEqual({ kind: "no-result" });
+      expect(pushConfirmed(outcome, undefined)).toBe(false);
+      expect(sbCloudRetryMayHelp(outcome, 1)).toBe(false);
+      expect(parseSbCloudHead({ exit_code: 0, ...r })).toEqual({
+        kind: "unknown",
+      });
+    }
+    expect(
+      sbCloudKeyFile({
+        stdout: JSON.stringify({ key_file: KEY_FILE }),
+        stdout_cut: true,
+      }),
+    ).toBeUndefined();
+    // the exit code still says what it says
+    for (const [exit_code, kind] of [
+      [3, "stale"],
+      [5, "head-problem"],
+      [1, "error"],
+    ] as const) {
+      expect(
+        classifySbCloudResult({
+          exit_code,
+          stdout: whole,
+          stdout_cut: true,
+          stderr: "",
+        }).kind,
+      ).toBe(kind);
+    }
+  });
+
   it("a failure the result itself reports wins over exit 0", () => {
     const head = { generation: 9, snapshot: "ab".repeat(32) };
     for (const failure of [
@@ -315,8 +419,8 @@ describe("failures a retry must not hide", () => {
     const head = { generation: 9, snapshot: "ab".repeat(32) };
     const skip = (skipped_total: unknown) => run(0, { head, skipped_total });
     expect(skip(1)).toEqual({ kind: "files-skipped", total: 1, head });
-    // a number that makes no sense isn't taken for none
-    for (const bad of [-1, 1.5, "0", "2", true, {}, []]) {
+    // a number that makes no sense isn't taken for none, nor is null
+    for (const bad of [null, -1, 1.5, "0", "2", true, {}, []]) {
       expect(skip(bad)).toEqual({ kind: "files-skipped", head });
     }
     for (const total of [1, "2"]) {
@@ -328,7 +432,7 @@ describe("failures a retry must not hide", () => {
       total: 3,
     });
     // sb-cloud leaves the number out when there are none
-    for (const none of [undefined, null, 0]) {
+    for (const none of [undefined, 0]) {
       expect(pushConfirmed(skip(none), 8)).toBe(true);
     }
   });

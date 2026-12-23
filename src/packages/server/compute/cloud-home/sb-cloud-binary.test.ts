@@ -51,6 +51,7 @@ function recordingShell(): VmShell & { commands: string[] } {
       return {
         exit_code: command.startsWith("test ") ? 1 : 0,
         stdout: "",
+        stdout_cut: false,
         stderr: "",
       };
     },

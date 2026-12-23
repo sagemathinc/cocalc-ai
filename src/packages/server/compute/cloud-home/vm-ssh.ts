@@ -30,6 +30,10 @@ const logger = getLogger("server:compute:cloud-home:vm-ssh");
 export interface VmShellResult {
   exit_code: number;
   stdout: string;
+  /** stdout was longer than is kept (MAX_STDOUT): this is only its start, never
+   * a whole result, whatever exit_code says */
+  stdout_cut: boolean;
+  /** the end of it */
   stderr: string;
 }
 
@@ -156,6 +160,7 @@ function runSsh(
   return new Promise((resolve, reject) => {
     const child = spawn(sshBin, args, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
+    let stdout_cut = false;
     let stderr = "";
     const timer = opts.timeoutMs
       ? setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs)
@@ -163,7 +168,11 @@ function runSsh(
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
-      if (stdout.length < MAX_STDOUT) stdout += chunk;
+      stdout += chunk;
+      if (stdout.length > MAX_STDOUT) {
+        stdout = stdout.slice(0, MAX_STDOUT);
+        stdout_cut = true;
+      }
     });
     child.stderr.on("data", (chunk: string) => {
       stderr = (stderr + chunk).slice(-MAX_STDERR);
@@ -177,7 +186,8 @@ function runSsh(
       if (timer) clearTimeout(timer);
       resolve({
         exit_code: code ?? (signal ? 128 : 1),
-        stdout: stdout.slice(0, MAX_STDOUT),
+        stdout,
+        stdout_cut,
         stderr,
       });
     });
