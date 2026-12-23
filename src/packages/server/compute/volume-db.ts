@@ -813,19 +813,24 @@ export async function recordComputeVolumeFundingSwitch(
 }
 
 /** A volume's billing enforcement state, patched on the current row: no
- * other metadata is rewritten (the provider's record, a pending state). */
+ * other metadata is rewritten (the provider's record, a pending state).
+ * Only if the row still says that it can't be paid since `since` (undefined: that
+ * it can be): false, and nothing is written, if another sweep has changed that. */
 export async function setComputeVolumeBillingEnforcement(
   id: string,
   enforcement: Record<string, any>,
-): Promise<void> {
-  await pool().query(
+  since: string | undefined,
+): Promise<boolean> {
+  const { rowCount } = await pool().query(
     `UPDATE compute_volumes
         SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('billing',
               COALESCE(metadata->'billing','{}'::jsonb) || jsonb_build_object('enforcement',$2::jsonb)),
             updated_at=NOW()
-      WHERE id=$1`,
-    [id, JSON.stringify(enforcement)],
+      WHERE id=$1
+        AND metadata#>>'{billing,enforcement,first_detected_at}' IS NOT DISTINCT FROM $3::text`,
+    [id, JSON.stringify(enforcement), since ?? null],
   );
+  return !!rowCount;
 }
 
 /** Marks a funding switch as pending, only on a live volume: not deleted and

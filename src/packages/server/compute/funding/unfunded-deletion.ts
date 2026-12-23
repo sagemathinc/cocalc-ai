@@ -54,7 +54,8 @@ export async function advanceUnfundedDeletion({
   days: number;
   reasons: NoFundingReason[];
   deletion: UnfundedDeletion | undefined;
-  store: (deletion: UnfundedDeletion) => Promise<void>;
+  /** false if the resource has changed: then nothing is sent */
+  store: (deletion: UnfundedDeletion) => Promise<boolean>;
 }): Promise<{ due: boolean; delete_at?: string }> {
   const now = Date.now();
   const iso = (time: number) => new Date(time).toISOString();
@@ -96,7 +97,7 @@ export async function advanceUnfundedDeletion({
     },
   };
   const { delete_at } = next;
-  await store(next);
+  if (!(await store(next))) return { due: false };
   try {
     await sendComputeResourceNotice({
       // the same for each try, so that it is shown once

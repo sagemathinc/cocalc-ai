@@ -5506,6 +5506,7 @@ describe("a VM that can't be paid, on another bay than its owner", () => {
       home_bay_id: ATTACHED,
       name: "unfunded-owner",
     });
+    owner.client = await client(owner);
     const rate = { hourly_cost_usd: "0.01", pricing_snapshot: {} };
     await sql(
       `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,funding_mode,instance_generation,stop_generation,

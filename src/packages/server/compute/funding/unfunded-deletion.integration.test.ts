@@ -27,6 +27,9 @@ import { deliverComputeResourceNotices } from "./resource-notices";
 
 let balance: number;
 let duringSnapshot: (() => void) | undefined;
+// something that happens after this many reads of the account, which still say that
+// it can't pay
+let afterReads: { reads: number; run: () => Promise<unknown> } | undefined;
 let homeBayError: string | undefined;
 let sends = 0;
 
@@ -42,6 +45,11 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
     const inject = duringSnapshot;
     duringSnapshot = undefined;
     inject?.();
+    if (afterReads && --afterReads.reads === 0) {
+      const { run } = afterReads;
+      afterReads = undefined;
+      await run();
+    }
     return snapshot;
   },
 }));
@@ -127,6 +135,7 @@ beforeEach(async () => {
   sends = 0;
   homeBayError = undefined;
   duringSnapshot = undefined;
+  afterReads = undefined;
   await getPool().query(
     "INSERT INTO accounts (account_id,home_bay_id) VALUES ($1,$2)",
     [owner, getConfiguredBayId()],
@@ -380,6 +389,36 @@ describe("a stopped VM", () => {
     expect(await queued(id)).toEqual([]);
   });
 
+  it.each([
+    [
+      "another hub saw that its owner paid",
+      `metadata=jsonb_set(metadata,'{billing,enforcement}','{"state":"ok"}')`,
+    ],
+    ["its owner started it", "desired_state='running',state='starting'"],
+    ["the site pays for it now", "funding_mode='site-funded'"],
+    [
+      "a switch of its funding is under way",
+      `metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','"account-postpaid"')`,
+    ],
+  ])(
+    "is kept if, after the last look at the account, %s",
+    async (_name, change) => {
+      const id = await makeVm();
+      const date = 6 * HOUR + 3 * DAY;
+      for (const time of [0, 6 * HOUR, date - DAY]) await vmSweep(time);
+      const write = async () =>
+        await getPool().query(`UPDATE compute_vms SET ${change} WHERE id=$1`, [
+          id,
+        ]);
+      // (the first read is that of the sweep, the second one the last look)
+      afterReads = { reads: 2, run: write };
+      await vmSweep(date);
+      expect(afterReads).toBeUndefined();
+      expect(await queued(id)).toEqual([]);
+      expect((await getComputeVmById(id))!.desired_state).not.toBe("deleted");
+    },
+  );
+
   it("two hubs that sweep at the same time tell its owner once", async () => {
     await makeVm();
     await vmSweep(0);
@@ -471,6 +510,58 @@ describe("a home volume", () => {
     balance = 0;
     await volumeSweep(109 * HOUR);
     expect(await queued(id)).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      "another hub saw that its owner paid",
+      `metadata=jsonb_set(metadata,'{billing,enforcement}','{"state":"ok"}')`,
+    ],
+    [
+      "a new VM reserved it",
+      `attached_vm_id='${randomUUID()}',attachment_state='reserved'`,
+    ],
+    ["the site pays for it now", "funding_mode='site-funded'"],
+    [
+      "a switch of its funding is under way",
+      `metadata=jsonb_set(metadata,'{billing,pending_funding_mode}','"account-postpaid"')`,
+    ],
+  ])(
+    "is kept if, after the last look at the account, %s",
+    async (_name, change) => {
+      const id = await makeVolume(undefined, "1");
+      for (const hours of [0, 6, 82]) await volumeSweep(hours * HOUR);
+      const write = async () =>
+        await getPool().query(
+          `UPDATE compute_volumes SET ${change} WHERE id=$1`,
+          [id],
+        );
+      afterReads = { reads: 2, run: write };
+      await volumeSweep(107 * HOUR);
+      expect(afterReads).toBeUndefined();
+      expect(await queued(id)).toEqual([]);
+      expect((await getComputeVolumeById(id))!.desired_state).toBe("ready");
+    },
+  );
+
+  it("a sweep that read it before its owner paid doesn't bring the old date back", async () => {
+    const id = await makeVolume(undefined, "1");
+    for (const hours of [0, 6]) await volumeSweep(hours * HOUR);
+    expect(unfundedDeleteAt(await getComputeVolumeById(id))).toBeDefined();
+    const paid = { state: "ok", recovered_at: "x" };
+    afterReads = {
+      reads: 1,
+      run: async () =>
+        await getPool().query(
+          "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,enforcement}',$2) WHERE id=$1",
+          [id, JSON.stringify(paid)],
+        ),
+    };
+    await volumeSweep(7 * HOUR);
+    expect(afterReads).toBeUndefined();
+    expect(
+      (await getComputeVolumeById(id))!.metadata!.billing.enforcement,
+    ).toEqual(paid);
   });
 });
 
