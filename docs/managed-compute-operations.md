@@ -106,8 +106,24 @@ made and tested first.
    This also stops volume changes, volume work and the account services. No setting
    does that: the modes of managed compute and its emergency stop don't pause the work
    on existing volumes. If that upgrade is due too, one stop serves both.
-4. Check on every bay that no hub runs, also as described there. Then no old work and
-   no old billing call can still be on its way, also not to another bay.
+4. On every bay, check that no hub runs, as described there. Then stop the target too:
+   `systemctl stop cocalc-bay.target`. While it is active, installing a version starts
+   the watchdog, and that starts the hubs. This also stops the database, billing and the
+   Conat services. Start only the database again, which starts nothing else, and leave
+   it running: `systemctl start cocalc-bay-postgres.service`.
+
+   From here until step 7, on every bay, **nothing of this may be active, activating or
+   reloading**: `cocalc-bay.target`, `cocalc-bay-hub-workers.target`, the watchdog's
+   timer and service, and any hub. This shows them:
+
+   ```sh
+   systemctl list-units --all cocalc-bay.target 'cocalc-bay-hub*'
+   ```
+
+   A reboot starts them all; if one happens, start over at step 3. Once this holds on
+   every bay, no old work and no old billing call can still be on its way, also not to
+   another bay.
+
 5. Before any new hub starts, run these three on **every** bay that has volumes. Until
    the stop, a resize or a deletion could still add rows.
 
@@ -156,21 +172,35 @@ made and tested first.
    developer has decided that what the new version does with it is right.
 
 6. On every bay, install the new version without starting a hub, and create the table.
-   In its full mode `upgrade-bay-release.sh` starts hubs that were stopped before it
-   runs the migrations, so don't use that mode here:
+   In its full mode `upgrade-bay-release.sh` starts the target, and with it the hubs,
+   before it runs the migrations, so don't use that mode here:
    - `upgrade-bay-release.sh` with its usual options for the bay and the bundle, and
      `--scaffold-only --skip-host-upgrade`. This unpacks the version and makes it the
      current one. Its health check at the end can fail, because no hub runs.
-   - On the bay: `systemctl restart cocalc-bay-migrations.service` (not `start`: that
-     does nothing if it ran since the last boot). This restarts the Conat services
-     too, but no hub that is stopped. `systemctl status cocalc-bay-migrations.service`
-     must show that it succeeded.
+   - Check that `readlink -f /opt/cocalc/bay/current` is the new version: the "Target
+     release" that the script printed. If it isn't, stop here.
+   - Check with the command of step 4 that nothing was started. This look alone proves
+     nothing, as the watchdog restarts a hub only after some time, so step 7 looks again.
+   - `systemctl restart cocalc-bay-migrations.service` (not `start`: that does nothing
+     if it ran before and is still counted as active). It needs only the database, and
+     starts nothing else. `systemctl status cocalc-bay-migrations.service` must show that
+     it succeeded.
    - The table must be there: `SELECT to_regclass('resource_billing_ends');` shows its
      name, not an empty row.
-   - No hub runs, as in step 4.
-7. When every bay is that far, start them: `systemctl start cocalc-bay.target` starts
-   the hubs and the watchdog. Then the health check, `bay-health`. If a bay can't be
-   upgraded, its hubs stay stopped. Upgrade the project hosts separately afterwards.
+7. When all of this has succeeded on **every** bay that is to run, check once more with the command of
+   step 4 that nothing was started, and that no hub ran in between:
+   `journalctl -u 'cocalc-bay-hub@*' --since '<time of the stop>'` shows no start. If one
+   ran, start over at step 3. Then, on each bay:
+   - `systemctl start cocalc-bay.target` starts the hubs, billing, the Conat services and
+     the watchdog.
+   - `systemctl restart cocalc-bay-frontdoor.service`: it isn't part of the target, so it
+     still runs the old version, or doesn't run if it was stopped.
+   - `/usr/local/sbin/cocalc-bay-run bay-health` must succeed.
+
+   A bay that can't be upgraded doesn't hold up the others, as long as it stays stopped,
+   also after a reboot, until it has the new version. Upgrade the project hosts
+   separately afterwards.
+
 8. Run the query for open purchases below on every bay, and then the one for disks
    smaller than what is billed. Only then allow account moves again.
 
@@ -187,7 +217,8 @@ This lists open volume purchases on a bay. Put in the id of that bay:
 SELECT p.id, p.account_id, p.description->>'host_id' AS volume_id,
        p.description->>'host_bay_id' AS volume_bay, p.period_start,
        a.home_bay_id AS account_home, f.state AS authority,
-       CASE WHEN (f.payer_account_id IS NULL
+       CASE WHEN a.account_id IS NOT NULL
+             AND (f.payer_account_id IS NULL
                   OR (f.state='active' AND f.home_bay_id='THIS_BAY_ID'))
              AND COALESCE(NULLIF(BTRIM(a.home_bay_id),''),'THIS_BAY_ID')='THIS_BAY_ID'
             THEN 'yes' ELSE 'UNKNOWN' END AS charged_here
@@ -204,8 +235,8 @@ An account that moved to another bay leaves copies of its purchases on the old o
 They stay open there, but nothing is charged for them: the query leaves them out
 (`retired`), and the account's present bay has the real ones. An account that never
 moved usually has no authority at all, and is charged here. `UNKNOWN` means that a
-move isn't finished (`frozen`), or that this bay says the account's home is another
-one. Don't count such a row and don't call it a wrong charge before engineering has
+move isn't finished (`frozen`), that this bay says the account's home is another
+one, or that this bay doesn't have the account. Don't count such a row and don't call it a wrong charge before engineering has
 found out where the account is charged.
 
 For each row with `yes`, look the volume up on its own bay (`volume_bay`):
