@@ -105,12 +105,18 @@ made and tested first.
    [course-sponsored compute](course-sponsored-compute-operations.md#course-resources-kept-after-funding-ends).
    This also stops volume changes, volume work and the account services. No setting
    does that: the modes of managed compute and its emergency stop don't pause the work
-   on existing volumes. If that upgrade is due too, one stop serves both.
+   on existing volumes. If that upgrade is due too, one stop serves both: do its checks
+   after the stop, with only the database running, and install as in step 6 here, not in
+   the full mode that it names.
 4. On every bay, check that no hub runs, as described there. Then stop the target too:
    `systemctl stop cocalc-bay.target`. While it is active, installing a version starts
-   the watchdog, and that starts the hubs. This also stops the database, billing and the
-   Conat services. Start only the database again, which starts nothing else, and leave
-   it running: `systemctl start cocalc-bay-postgres.service`.
+   the watchdog, and that starts the hubs. Stopping the watchdog after the installation
+   is too late, as the script then still waits up to 90 seconds for each stopped worker.
+
+   The bay is then fully down: this also stops the database, the migrations unit, both
+   Conat services, billing and peer health. Only the front door isn't part of the
+   target. For the queries, start only the database again, which starts nothing else,
+   and leave it running: `systemctl start cocalc-bay-postgres.service`.
 
    From here until step 7, on every bay, **nothing of this may be active, activating or
    reloading**: `cocalc-bay.target`, `cocalc-bay-hub-workers.target`, the watchdog's
@@ -180,7 +186,10 @@ made and tested first.
    before it runs the migrations, so don't use that mode here:
    - `upgrade-bay-release.sh` with its usual options for the bay and the bundle, and
      `--scaffold-only --skip-host-upgrade`. This unpacks the version and makes it the
-     current one. Its health check at the end can fail, because no hub runs.
+     current one. Its health check at the end takes a few minutes and has to fail,
+     because only the database runs: `health=failed`, and then a line with `"ok":false`,
+     `"postgres_ok":true`, `"persist_ok":false`, `"router_ok":false` and
+     `"healthy_workers":0`. Any other error, or `"postgres_ok":false`, stops the upgrade.
    - Check that `readlink -f /opt/cocalc/bay/current` is the new version: the "Target
      release" that the script printed. If it isn't, stop here.
    - Check with the command of step 4 that nothing was started. This look alone proves
