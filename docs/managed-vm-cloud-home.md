@@ -149,7 +149,8 @@ Results:
 - Any other failure says nothing about the volume or its password; an sb-cloud
   without `key_problem` doesn't say when the password is wrong. Nothing here
   retries by itself. A caller that does must count its attempts, stop when
-  `sbCloudRetryMayHelp` says so, and alert then.
+  `sbCloudRetryMayHelp` says so, and alert then. (The timer's saves go on once an
+  hour after that, see [Restoring and saving](#restoring-and-saving).)
 - No failure means that a volume is new. Neither does `"head": null`, which
   `status` also reports for a repository that exists but has no save, and for a
   bucket or name without any repository. It may not even open the repository, so
@@ -255,6 +256,62 @@ binary. Without it the hub refuses. `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` is for
 development only, and refused with `NODE_ENV=production`. The hub also needs
 `setpriv`, `prlimit` and a private tmpfs. `startHubSbCloudRunner` checks all of this
 when the hub's worker starts, before any credential is made.
+
+## Restoring and saving
+
+`run.ts` has the steps on a VM: `restoreCloudHome` on a new server, `saveCloudHome`
+from then on. Nothing calls them yet. Each makes one try and records how it ended.
+Only one of them may run for a VM at a time: that is up to the caller.
+
+**All of `/home/user` is saved**, caches included. There is no list of files to leave
+out.
+
+**Restore.** The VM may become ready only after `restored`. Everything else means that
+there is no `/home` yet, never an empty one:
+
+- `not-yet`: R2 couldn't be asked yet, or the volume takes long to open. Nothing is
+  known to be wrong. Show the VM as still starting, and ask again, not before
+  `retry_at`. The tries are counted on the row, and too many become `failed`;
+- `failed`: stop the VM and show the message. The same server isn't tried again; the
+  next start is a new server;
+- `superseded`: the VM has another server now. Do nothing.
+
+Before the pull, the files' size at the last save (`home_bytes`) is compared with the
+disk. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
+is restored, and the message says how much room is needed. If the size isn't known
+(the hub never recorded that save), the tool's own check remains. It also refuses
+before it changes anything, but asks for no room to spare.
+
+**Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
+asks. One save may take up to an hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a row once an hour.
+They don't end, because each saves what changed since: a storage that was down for two
+hours must not end all saving. But a failure that doesn't pass by itself ends them, and
+the row says who has to act (`save_waits_for`):
+
+| `save_waits_for` | Why                                                                                                                                              | What tries again                        |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- |
+| `owner`          | a file is too large, `/home` is empty or isn't the restored folder                                                                               | the owner's request, and the final save |
+| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | nothing. A person at CoCalc looks at it |
+
+A confirmed save ends both, and so does a restore on a new server. After looking at a
+volume whose VM still runs, an operator lets it save again in the database of the
+volume's owning bay:
+
+```sql
+UPDATE compute_cloud_volumes
+   SET save_waits_for = NULL, attempts = 0
+ WHERE id = '<volume id>';
+```
+
+A push that worked but that the hub couldn't check yet is `unconfirmed`: not a save,
+and not a failure. The next push saves the same files again. Too many in a row count as
+a failure.
+
+**What the owner is told** is in `cloudHomeSaveHealth`: from the first failed save on,
+since when saves fail, why (without anything secret), and when the last good save was.
+`lasting` says when that isn't enough and the owner and the admins must be notified:
+after 5 failures in a row, or if someone has to act. It is read from the row, so a
+notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
 
 ## What the check before a push covers
 

@@ -48,6 +48,7 @@ import {
   type HubHeadUnknown,
   type HubHeadVolume,
 } from "./hub-head";
+import type { SaveWaitsFor } from "./policy";
 import {
   sanitizeSbCloudText,
   useSbCloudRestored,
@@ -86,6 +87,15 @@ export interface CloudVolume extends HubHeadVolume {
   push_attempt: number;
   /** the server it started on */
   push_instance: string | null;
+  /** tries in a row, of its saves or of its start, that led to nothing */
+  attempts: number;
+  /** the server they were made on */
+  attempts_instance: string | null;
+  /** since when saves fail; null: the last one worked */
+  save_failing_since: Date | null;
+  save_waits_for: SaveWaitsFor | null;
+  /** the size of the files in the last confirmed save */
+  home_bytes: number | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
   restore_failures: number;
@@ -101,7 +111,8 @@ export interface CloudVolume extends HubHeadVolume {
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   region, key_file, state, head_snapshot, head_generation, restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
-  init_attempt, push_attempt, push_instance, restore_failed_instance,
+  init_attempt, push_attempt, push_instance, attempts, attempts_instance,
+  save_failing_since, save_waits_for, home_bytes, restore_failed_instance,
   restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
   error`;
@@ -118,6 +129,8 @@ function fromRow(row: any): CloudVolume {
     pushed_bytes_since_measured: int(row.pushed_bytes_since_measured),
     init_attempt: Number(row.init_attempt ?? 0),
     push_attempt: Number(row.push_attempt ?? 0),
+    attempts: Number(row.attempts ?? 0),
+    home_bytes: int(row.home_bytes),
     restore_failures: Number(row.restore_failures ?? 0),
   };
 }
@@ -294,6 +307,14 @@ async function updateCloudVolumeIf(
     client.release();
   }
 }
+
+/** What a server has is saved. */
+const ALL_WELL = {
+  attempts: 0,
+  save_failing_since: null,
+  save_waits_for: null,
+  error: null,
+} as const;
 
 /** Shown to the owner: never a secret. */
 function errorText(error: string, fallback: string): string {
@@ -664,7 +685,7 @@ async function recordServerStart(
       restore_failed_instance: null,
       restore_failed_at: null,
       restore_failures: 0,
-      error: null,
+      ...ALL_WELL,
     }),
   );
   if (applied) return { kind: "recorded" };
@@ -770,10 +791,13 @@ export async function confirmCloudVolumeSave(
   {
     reported,
     bytes_added,
+    home_bytes = null,
     duration_ms,
   }: {
     reported: ReportedHead | undefined;
     bytes_added: number;
+    /** the size of all files saved, if the VM reported it */
+    home_bytes?: number | null;
     duration_ms: number;
   },
   readHead: ReadHead = readCloudVolumeHeadOnHub,
@@ -819,8 +843,9 @@ export async function confirmCloudVolumeSave(
       last_push_ms: Math.max(0, Math.round(duration_ms)),
       pushed_bytes_since_measured:
         (v.pushed_bytes_since_measured ?? 0) + bytes_added,
+      home_bytes,
       emptied_at: null,
-      error: null,
+      ...ALL_WELL,
     }),
   );
   const { volume, vm, applied } = written;
@@ -838,17 +863,42 @@ export async function confirmCloudVolumeSave(
     : notSaved("head-moved");
 }
 
+/** One more try on this server that led to nothing. */
+const oneMore = (volume: CloudVolume, instance: string) => ({
+  attempts: volume.attempts_instance === instance ? volume.attempts + 1 : 1,
+  attempts_instance: instance,
+});
+
+/** Counts a try whose result the hub couldn't learn: neither a failure nor a
+ * success. Returns how many there were in a row, or undefined if the VM has moved
+ * on. */
+export async function countCloudVolumeAttempt(
+  id: string,
+  instance: string,
+): Promise<number | undefined> {
+  const { volume, applied } = await updateCloudVolumeIf(
+    { id, instance },
+    (_volume, vm) => vm.current,
+    (v) => oneMore(v, instance),
+  );
+  return applied ? volume!.attempts : undefined;
+}
+
 /** A push from this server failed. Not for one that is only unconfirmed. */
 export async function recordCloudVolumeSaveFailure(
   id: string,
   instance: string,
   error: string,
+  waits_for: SaveWaitsFor | null = null,
 ): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
     (volume, vm) => mayWrite(volume, vm, instance),
-    () => ({
+    (v) => ({
       last_push_error_at: NOW,
+      ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
+      ...oneMore(v, instance),
+      save_waits_for: waits_for,
       error: errorText(error, "saving /home failed"),
     }),
   );
@@ -865,9 +915,12 @@ export async function recordCloudVolumeEmptied(
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
     (volume, vm) => mayWrite(volume, vm, instance),
-    () => ({
+    (v) => ({
       emptied_at: NOW,
       last_push_error_at: NOW,
+      ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
+      ...oneMore(v, instance),
+      save_waits_for: "operator",
       error: "/home was empty when it was saved; the last good save is kept",
     }),
   );
