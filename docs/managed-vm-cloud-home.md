@@ -60,10 +60,20 @@ required if R2 says that:
   answer that doesn't say so doesn't count as off.
 
 The result is kept in `compute_cloud_volume_buckets` for 26 hours, and counts only
-for the same account and location. A bucket that can't be read keeps its last
-result until then. Nothing runs the check yet. It should run every hour, and alert.
+for the same account and location. The check makes several requests. A problem that
+one of them shows counts at once, whatever happens to the others. "As required"
+needs a usable answer to each. An answer in another form than Cloudflare documents
+isn't usable, except that no `rules` at all in an otherwise empty answer is taken
+for no rules. If nothing was found but not all could be read, the bucket keeps its
+last result, good or bad, until that expires.
 
-A new volume goes to the listed bucket nearest to its VM. If that one isn't
+Nothing runs the check yet. It should run every hour, and alert if a bucket isn't as
+required or couldn't be read (`problems`, `unread`).
+
+A new volume goes to the listed bucket nearest to its VM, by a fixed order of all
+locations, so there are no ties. Where the VM is, is told by the start of its region's
+name. The name isn't looked up, so any `us-...` is in North America. A name that says
+nothing is refused. If the nearest bucket isn't
 verified, the volume is refused rather than put farther away: a volume never
 moves. Its row records the bucket, and nothing looks at the list again for it. So
 removing a bucket from the list only stops new volumes, and the check no longer

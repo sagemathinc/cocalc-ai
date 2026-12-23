@@ -10,7 +10,9 @@
 //
 // - checkCloudHomeBuckets reads each listed bucket from Cloudflare and records
 //   what is wrong with it. Only an explicit answer counts: where R2 doesn't say
-//   that something is off, it isn't taken to be off.
+//   that something is off, it isn't taken to be off. It takes several requests: a
+//   problem that one of them shows counts at once, even if the others fail, but
+//   "nothing wrong" needs a usable answer to every one.
 // - placeCloudVolume says where a NEW volume goes: the listed bucket nearest to
 //   the VM, only if its last check found nothing wrong and isn't too old. The
 //   volume's row keeps that bucket for good (ensureCloudVolume), so this is never
@@ -61,6 +63,9 @@ async function bucketSettings(): Promise<BucketSettings> {
 
 // ---- reading a bucket
 
+const isObject = (value: unknown): value is Record<string, any> =>
+  value != null && typeof value === "object" && !Array.isArray(value);
+
 /** GET from the bucket's API. Undefined if it doesn't exist. Throws if there is
  * no usable answer. */
 type ReadBucket = (path: string) => Promise<Record<string, any> | undefined>;
@@ -85,30 +90,31 @@ function bucketReader(
     );
     const body = (await response.json().catch(() => undefined)) as any;
     if (response.status === 404 && body?.success === false) return undefined;
-    if (
-      !response.ok ||
-      body?.success !== true ||
-      body.result == null ||
-      typeof body.result !== "object"
-    ) {
+    if (!response.ok || body?.success !== true || !isObject(body.result)) {
       const error = body?.errors?.[0];
       throw new Error(
-        `reading ${bucket}${path}: ${response.status} ${error?.code ?? ""} ${error?.message ?? "invalid response"}`.slice(
-          0,
-          300,
-        ),
+        `${response.status} ${error?.code ?? ""} ${error?.message ?? "invalid response"}`,
       );
     }
     return body.result;
   };
 }
 
-/** The rules in force: every one that isn't explicitly disabled. R2 may leave
- * out `rules` when there are none. */
-function activeRules(result: Record<string, any> | undefined): any[] {
-  const rules = result?.rules ?? [];
-  if (!result || !Array.isArray(rules)) throw new Error("no list of rules");
-  return rules.filter((rule) => rule?.enabled !== false);
+/** The rules that aren't explicitly disabled, and whether the answer is as
+ * documented: an object with a list of rules, each an object. No `rules` at all
+ * is taken for none, but only in an answer that has nothing else either. */
+function activeRules(result: Record<string, any> | undefined): {
+  rules: Record<string, any>[];
+  valid: boolean;
+} {
+  if (result && !Object.keys(result).length) return { rules: [], valid: true };
+  const all: unknown = result?.rules;
+  if (!Array.isArray(all)) return { rules: [], valid: false };
+  const rules = all.filter(isObject);
+  return {
+    rules: rules.filter((rule) => rule.enabled !== false),
+    valid: rules.length === all.length,
+  };
 }
 
 /** All that a lifecycle rule may have: it may only abort unfinished uploads. */
@@ -119,61 +125,101 @@ const HARMLESS_LIFECYCLE = new Set([
   "abortMultipartUploadsTransition",
 ]);
 
-/** What is wrong with a bucket. Throws if it couldn't be read. */
-async function bucketProblems(
+const deletesOrMoves = (rule: Record<string, any>) =>
+  Object.entries(rule).some(
+    ([key, value]) =>
+      !HARMLESS_LIFECYCLE.has(key) &&
+      value != null &&
+      !(Array.isArray(value) && !value.length),
+  );
+
+/** What is wrong with a bucket, and what couldn't be read of it. Never throws. */
+async function inspectBucket(
   read: ReadBucket,
   { bucket, region }: CloudHomeBucket,
-): Promise<string[]> {
-  const info = await read("");
-  if (!info) return ["it doesn't exist"];
+): Promise<{ problems: string[]; unread: string[] }> {
   const problems: string[] = [];
-  if (info.name !== bucket) problems.push("R2 answered for another bucket");
-  if (`${info.location ?? ""}`.toLowerCase() !== region) {
-    problems.push(`its location is ${info.location ?? "unknown"}`);
-  }
-  if ((info.jurisdiction ?? "default") !== "default") {
-    problems.push(`its jurisdiction is ${info.jurisdiction}`);
-  }
+  const unread: string[] = [];
+  /** Each by itself: one that fails hides nothing that another one finds.
+   * `check` returns false if the answer isn't as documented. */
+  const look = async (
+    path: string,
+    check: (result: Record<string, any> | undefined) => boolean | void,
+  ) => {
+    try {
+      if (check(await read(path)) === false) {
+        throw new Error("not an answer as documented");
+      }
+    } catch (err) {
+      unread.push(
+        `${path || "/"}: ${(err as Error)?.message ?? err}`.slice(0, 300),
+      );
+    }
+  };
+  let exists = true;
+  await look("", (info) => {
+    if (!info) {
+      exists = false;
+      problems.push("it doesn't exist");
+      return;
+    }
+    if (info.name !== bucket) problems.push("R2 answered for another bucket");
+    if (`${info.location ?? ""}`.toLowerCase() !== region) {
+      problems.push(`its location is ${info.location ?? "unknown"}`);
+    }
+    if ((info.jurisdiction ?? "default") !== "default") {
+      problems.push(`its jurisdiction is ${info.jurisdiction}`);
+    }
+  });
+  if (!exists) return { problems, unread };
   // Nothing but the hub may delete a save: a /home that hasn't changed for long
   // is live data all the same.
-  for (const rule of activeRules(await read("/lifecycle"))) {
-    if (
-      rule == null ||
-      Object.entries(rule).some(
-        ([key, value]) =>
-          !HARMLESS_LIFECYCLE.has(key) &&
-          value != null &&
-          !(Array.isArray(value) && !value.length),
-      )
-    ) {
-      problems.push(`lifecycle rule ${rule?.id} deletes or moves objects`);
+  await look("/lifecycle", (result) => {
+    const { rules, valid } = activeRules(result);
+    for (const rule of rules.filter(deletesOrMoves)) {
+      problems.push(`lifecycle rule ${rule.id} deletes or moves objects`);
     }
-  }
+    return (
+      valid &&
+      rules.every(
+        ({ enabled, conditions }) =>
+          enabled === true && (conditions == null || isObject(conditions)),
+      )
+    );
+  });
   // A lock would refuse the overwriting of HEAD, or the deletion of a /home.
-  if (activeRules(await read("/lock")).length) {
-    problems.push("it has a lock rule");
-  }
-  if ((await read("/domains/managed"))?.enabled !== false) {
-    problems.push("its public r2.dev address isn't off");
-  }
-  const domains = (await read("/domains/custom"))?.domains;
-  if (
-    !Array.isArray(domains) ||
-    domains.some((domain) => domain?.enabled !== false)
-  ) {
-    problems.push("it may be public on a domain of its own");
-  }
-  return problems;
+  await look("/lock", (result) => {
+    const { rules, valid } = activeRules(result);
+    if (rules.length) problems.push("it has a lock rule");
+    return valid;
+  });
+  await look("/domains/managed", (result) => {
+    if (result?.enabled !== false) {
+      problems.push("its public r2.dev address isn't off");
+    }
+  });
+  await look("/domains/custom", (result) => {
+    const domains = result?.domains;
+    if (
+      !Array.isArray(domains) ||
+      domains.some((domain) => domain?.enabled !== false)
+    ) {
+      problems.push("it may be public on a domain of its own");
+    }
+  });
+  return { problems, unread };
 }
 
 export interface CheckedBucket extends CloudHomeBucket {
-  /** what is wrong; undefined if it couldn't be read this time */
+  /** what is wrong. Undefined if nothing was found, but not all could be read */
   problems?: string[];
+  /** what couldn't be read this time, and why: alert */
+  unread?: string[];
 }
 
-/** Reads every listed bucket and records the results for this bay. One that
- * can't be read keeps its last result, until that expires. Throws if the list is
- * malformed. */
+/** Reads every listed bucket and records the results for this bay. One that can't
+ * be read whole, with nothing wrong in the rest, keeps its last result, good or
+ * bad, until that expires. Throws if the list is malformed. */
 export async function checkCloudHomeBuckets({
   fetch_impl = fetch,
 }: { fetch_impl?: typeof fetch } = {}): Promise<CheckedBucket[]> {
@@ -190,19 +236,19 @@ export async function checkCloudHomeBuckets({
     const { rows } = await getPool().query(
       "SELECT NOW()::timestamp::text AS started",
     );
-    let problems: string[];
-    try {
-      problems = await bucketProblems(
-        bucketReader(settings, bucket, fetch_impl),
-        entry,
-      );
-    } catch (err) {
-      logger.warn("cloud /home: could not check a bucket", {
+    const { problems, unread } = await inspectBucket(
+      bucketReader(settings, bucket, fetch_impl),
+      entry,
+    );
+    if (unread.length) {
+      logger.warn("cloud /home: could not check all of a bucket", {
         bucket,
-        err: `${(err as Error)?.message ?? err}`.slice(0, 300),
+        unread,
       });
-      checked.push(entry);
-      continue;
+      if (!problems.length) {
+        checked.push({ ...entry, unread });
+        continue;
+      }
     }
     if (problems.length) {
       logger.error("cloud /home: a bucket isn't as required", {
@@ -227,16 +273,17 @@ export async function checkCloudHomeBuckets({
         rows[0].started,
       ],
     );
-    checked.push({ ...entry, problems });
+    checked.push({ ...entry, problems, ...(unread.length && { unread }) });
   }
   return checked;
 }
 
 // ---- placing a new volume
 
-/** The R2 location nearest to a provider's region; undefined for a region that
- * isn't known. (mapCloudRegionToR2Region answers with its default then: a
- * volume's place is for good, so it is never guessed.) */
+/** The R2 location nearest to a provider's region, by the start of its name: names
+ * aren't checked against the providers' lists, so any "us-..." is in North America.
+ * Undefined if that says nothing. (mapCloudRegionToR2Region answers with its
+ * default then: a volume's place is for good, so it is never guessed.) */
 function nearestLocation(vm_region: string): R2Region | undefined {
   const region = vm_region.trim().toLowerCase();
   // (the mapping doesn't know it)
@@ -265,9 +312,11 @@ export async function placeCloudVolume(
   const near = nearestLocation(vm_region ?? "");
   if (!near) {
     throw new CloudVolumePlacementError(
-      `unknown VM region ${vm_region || "(none)"}`,
+      `can't tell where the VM region ${vm_region || "(none)"} is`,
     );
   }
+  // (No two are equally near: the distance is the place in an order of all
+  // locations, and each location is listed at most once.)
   const [nearest] = buckets.sort(
     (a, b) =>
       rankR2RegionDistance(near, a.region) -

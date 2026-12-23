@@ -193,7 +193,6 @@ const wrong: [string, string, any, RegExp][] = [
     lifecycle({ id: "x", enabled: true, archiveObjects: { condition } }),
     /rule x/,
   ],
-  ["with an empty rule", "/lifecycle", lifecycle(null), /lifecycle rule/],
   [
     "locked",
     "/lock",
@@ -215,6 +214,18 @@ const wrong: [string, string, any, RegExp][] = [
     /domain of its own/,
   ],
   ["without a list of domains", "/domains/custom", {}, /domain of its own/],
+  [
+    "expiring objects, beside a rule that makes no sense",
+    "/lifecycle",
+    { rules: [true, { id: "x", deleteObjectsTransition: { condition } }] },
+    /rule x deletes/,
+  ],
+  [
+    "locked, beside a rule that makes no sense",
+    "/lock",
+    { rules: [42, {}] },
+    /lock rule/,
+  ],
 ];
 test.each(wrong)("a bucket %s is refused", async (_, path, reply, reason) => {
   await check();
@@ -229,33 +240,129 @@ test.each(wrong)("a bucket %s is refused", async (_, path, reply, reason) => {
   expect((await place()).bucket).toBe(WEUR);
 });
 
-test("one that can't be read keeps its last result, until that expires", async () => {
-  await check();
-  await age(BUCKET_CHECK_MAX_AGE_MS - 60_000);
-  for (const [path, reply] of [
-    ["", 500],
-    ["", 403],
-    ["", new Error("no network")],
-    ["", null],
-    ["/lifecycle", 404],
-    ["/lifecycle", { rules: "none" }],
-    ["/lock", 500],
-    ["/domains/managed", 500],
-    ["/domains/custom", 500],
-    // a failure, though it comes with an answer
-    ["/lock", Response.json({ success: false, result: { rules: [{}] } })],
+/** answers that say nothing, not even that nothing is wrong */
+const unusable: [string, () => any][] = [
+  ["", () => 500],
+  ["", () => 403],
+  ["", () => new Error("no network")],
+  ["", () => null],
+  ["", () => [good(WEUR, "weur")[""]]],
+  ["/lifecycle", () => 404],
+  ["/lock", () => 500],
+  ["/domains/managed", () => 500],
+  ["/domains/managed", () => [{ enabled: false }]],
+  ["/domains/custom", () => 500],
+  ["/domains/custom", () => []],
+  // not as documented, though R2 calls it a success
+  ...["/lifecycle", "/lock"].flatMap((path) =>
     [
-      "/lock",
+      null,
+      true,
+      "none",
+      [],
+      [{ rules: [] }],
+      { rules: null },
+      { rules: {} },
+      { rules: "none" },
+      { rules: [null] },
+      { rules: [true] },
+      { rules: [42] },
+      { rules: [[]] },
+      { rules: [{ id: "x", enabled: false }, "x"] },
+      // no rules, but something else
+      { items: [] },
+    ].map((reply): [string, () => any] => [path, () => reply]),
+  ),
+  // harmless as far as it can be understood
+  ["/lifecycle", () => lifecycle({ id: "x" })],
+  ["/lifecycle", () => lifecycle({ id: "x", enabled: "no" })],
+  ["/lifecycle", () => lifecycle({ id: "x", enabled: true, conditions: 5 })],
+  // a failure, though it comes with an answer
+  ["/lock", () => Response.json({ success: false, result: { rules: [{}] } })],
+  [
+    "/lock",
+    () =>
       Response.json(
         { success: true, result: { rules: [{}] } },
         { status: 500 },
       ),
-    ],
-  ] as [string, any][]) {
-    r2[WEUR] = { ...good(WEUR, "weur"), [path]: reply };
+  ],
+];
+
+test("an answer that says nothing makes no bucket good: neither a new one nor a bad one", async () => {
+  for (const [path, reply] of unusable) {
+    const label = `${path} ${JSON.stringify(reply())}`;
+    // never checked before
+    await getPool().query("DELETE FROM compute_cloud_volume_buckets");
+    r2[WEUR] = { ...good(WEUR, "weur"), [path]: reply() };
+    expect([label, await problems()]).toEqual([label, undefined]);
+    await refused(/wasn't checked recently/);
+    // known to be bad: it stays so, also if what was wrong isn't there any more
+    r2[WEUR] = { ...good(WEUR, "weur"), "/domains/managed": { enabled: true } };
+    await check();
+    r2[WEUR] = { ...good(WEUR, "weur"), [path]: reply() };
+    expect([label, await problems()]).toEqual([label, undefined]);
+    await refused(/r2\.dev/);
+    // until all of it is read again
+    r2[WEUR] = good(WEUR, "weur");
+    expect(await problems()).toEqual([]);
+    expect((await place()).bucket).toBe(WEUR);
+  }
+});
+
+test("a problem that was found counts at once, whatever can't be read before or after it", async () => {
+  const bad: Replies = {
+    "": { name: WEUR, location: "ENAM" },
+    "/lifecycle": lifecycle({
+      id: "x",
+      enabled: true,
+      deleteObjectsTransition: { condition },
+    }),
+    "/lock": lifecycle({ id: "l", enabled: true }),
+    "/domains/managed": { enabled: true },
+    "/domains/custom": { domains: [{ enabled: true }] },
+  };
+  for (const path of Object.keys(bad)) {
+    for (const failing of Object.keys(bad)) {
+      if (failing === path) continue;
+      // good until now
+      r2[WEUR] = good(WEUR, "weur");
+      await check();
+      expect((await place()).bucket).toBe(WEUR);
+      r2[WEUR] = { ...good(WEUR, "weur"), [path]: bad[path], [failing]: 500 };
+      const [weur, enam] = await check();
+      expect(weur).toEqual({
+        region: "weur",
+        bucket: WEUR,
+        problems: [expect.any(String)],
+        unread: [expect.stringContaining(`${failing || "/"}: 500`)],
+      });
+      await refused(new RegExp(weur.problems![0].slice(0, 20)));
+      // the other bucket was checked all the same
+      expect(enam.problems).toEqual([]);
+    }
+  }
+  // the rest of it fails too: still bad
+  r2[WEUR] = Object.fromEntries(Object.keys(bad).map((path) => [path, 500]));
+  expect((await check())[0].unread).toHaveLength(5);
+  await refused(/wrong|domain/);
+  r2[WEUR] = good(WEUR, "weur");
+  await check();
+  expect((await place()).bucket).toBe(WEUR);
+});
+
+test("one that can't be read keeps its last result, until that expires", async () => {
+  await check();
+  await age(BUCKET_CHECK_MAX_AGE_MS - 60_000);
+  for (const [path, reply] of unusable) {
+    r2[WEUR] = { ...good(WEUR, "weur"), [path]: reply() };
     // the other one is still checked
     expect(await check()).toEqual([
-      { region: "weur", bucket: WEUR },
+      {
+        region: "weur",
+        bucket: WEUR,
+        unread: [expect.stringContaining(`${path || "/"}: `)],
+      },
       { region: "enam", bucket: ENAM, problems: [] },
     ]);
     expect((await place()).bucket).toBe(WEUR);
@@ -309,6 +416,8 @@ test("a new volume goes to the listed bucket nearest to the VM", async () => {
     ["us-west1", "enam"],
     ["CANADA-1", "enam"],
     ["US-1", "enam"],
+    // (only the start of a name counts: it isn't looked up)
+    ["us-unknown", "enam"],
   ]) {
     expect([vm_region, (await place(vm_region)).region]).toEqual([
       vm_region,
@@ -317,8 +426,28 @@ test("a new volume goes to the listed bucket nearest to the VM", async () => {
   }
   // never a guess: its place is for good
   for (const unknown of [null, "", "mars-1"]) {
-    await refused(/unknown VM region/, unknown);
+    await refused(/can't tell where/, unknown);
   }
+});
+
+test("the order of the list makes no difference", async () => {
+  await check();
+  const near = async () => {
+    const found: string[] = [];
+    for (const region of [
+      "eu-north1",
+      "asia-east1",
+      "australia-1",
+      "us-west1",
+    ]) {
+      found.push((await place(region)).bucket);
+    }
+    return found;
+  };
+  const before = await near();
+  expect(before).toEqual([WEUR, WEUR, ENAM, ENAM]);
+  mockSettings.managed_vm_home_buckets = `enam=${ENAM} weur=${WEUR}`;
+  expect(await near()).toEqual(before);
 });
 
 test("without a list, or with a wrong one, nothing is checked or placed", async () => {
