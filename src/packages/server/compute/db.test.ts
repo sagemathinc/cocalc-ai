@@ -1165,6 +1165,61 @@ describe("the writers of a volume's billing terms, on the stored row", () => {
     ).toBeNull();
   });
 
+  it("a switch's time is stored only for the pending target of a live volume", async () => {
+    const volume = await pendingVolume("account-postpaid");
+    const time = async () =>
+      (await getComputeVolumeById(volume.id))?.metadata?.billing?.switch_at;
+    expect(
+      await startComputeVolumeFundingSwitch(volume.id, "site-funded"),
+    ).toBeUndefined();
+    await updateComputeVolume(volume.id, { desired_state: "deleted" });
+    expect(
+      await startComputeVolumeFundingSwitch(volume.id, "account-postpaid"),
+    ).toBeUndefined();
+    expect(await time()).toBeUndefined();
+    await updateComputeVolume(volume.id, { desired_state: "ready" });
+    const at = await startComputeVolumeFundingSwitch(
+      volume.id,
+      "account-postpaid",
+    );
+    expect(await time()).toBe(at?.toISOString());
+  });
+
+  it("a switch dropped after its time was stored: an account's funding has new terms since then, still to be billed; the site's, and a deleted volume, are as before", async () => {
+    for (const [patch, resumed] of [
+      [{ billing_state: "storage" }, true],
+      [
+        { billing_state: "site-funded-storage", funding_mode: "site-funded" },
+        false,
+      ],
+      [{ billing_state: "closed", deleted_at: new Date() }, false],
+    ] as const) {
+      const volume = await pendingVolume("account-postpaid");
+      const at = await startComputeVolumeFundingSwitch(
+        volume.id,
+        "account-postpaid",
+      );
+      await updateComputeVolume(volume.id, patch);
+      const before = (await getComputeVolumeById(volume.id))!;
+      const dropped = await dropComputeVolumeFundingSwitch(
+        volume.id,
+        "account-postpaid",
+      );
+      expect(await getComputeVolumeById(volume.id)).toEqual(dropped);
+      if ("deleted_at" in patch) expect(dropped).toEqual(before);
+      else
+        expect(dropped.metadata.billing).toEqual({
+          rate: before.metadata.billing.rate,
+          pending_funding_mode: null,
+          pending_since: null,
+          ...(resumed ? { funding_since: at?.toISOString() } : {}),
+        });
+      expect(dropped.billing_state).toBe(
+        resumed ? "transitioning" : patch.billing_state,
+      );
+    }
+  });
+
   it("a switch is recorded only for the pending target", async () => {
     const volume = await pendingVolume("account-postpaid");
     const other = await recordComputeVolumeFundingSwitch(

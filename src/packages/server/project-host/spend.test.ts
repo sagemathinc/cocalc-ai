@@ -1308,6 +1308,8 @@ describe("dedicated host spend accounting", () => {
           const { open, close, rows } = await session();
           if (before) expect(await open("0.36", at(5))).toBe(true);
           await close(at(5), true);
+          // (an older end, late: the newer one stays)
+          await close(at(4), true);
           const closed = before ? [{ rate: 0.36, open: false }] : [];
           expect(await open("0.36", at(5))).toBe(false);
           expect(await open("0.36", at(4))).toBe(false);
