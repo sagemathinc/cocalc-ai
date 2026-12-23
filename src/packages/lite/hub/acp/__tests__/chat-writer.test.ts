@@ -21,6 +21,7 @@ import {
   acpTestInternals,
   ChatStreamWriter,
   disposeAllChatWritersForTests,
+  getAcpWatchdogStats,
   recoverCurrentWorkerStuckAcpTurns,
   recoverOrphanedAcpTurns,
   recoverTerminalStaleAcpTurns,
@@ -307,6 +308,114 @@ function flattenLivePayloads(
 }
 
 describe("ChatStreamWriter", () => {
+  it.each([
+    [
+      "a SyncDB timeout",
+      "timed out waiting for chat SyncDB 'p:chat' after 60000ms",
+    ],
+    [
+      "an immediate backoff",
+      "chat SyncDB 'p:chat' failed to open 3 times recently; not trying again for 60 s",
+    ],
+  ])(
+    "on %s, bounds the wait and leaves no running lease, heartbeat or registry entry",
+    async (_label, message) => {
+      jest.useFakeTimers();
+      try {
+        const acquire = chatServer.acquireChatSyncDB as any;
+        acquire.mockRejectedValue(new Error(message));
+        (turns.startAcpTurnLease as any).mockClear();
+        (turns.heartbeatAcpTurnLease as any).mockClear();
+        (turns.finalizeAcpTurnLease as any).mockClear();
+        (chatServer.releaseChatSyncDB as any).mockClear();
+        const writer = new ChatStreamWriter({
+          metadata: baseMetadata,
+          client: makeFakeClient(),
+          approverAccountId: "u",
+          logStoreFactory: () => ({ set: async () => {} }) as any,
+        });
+        expect(acquire).toHaveBeenCalledWith(
+          expect.objectContaining({ readyTimeoutMs: 60_000 }),
+        );
+        expect(turns.startAcpTurnLease).toHaveBeenCalledTimes(1);
+        await writer.waitUntilReady();
+        // The turn path then fails the turn ("failed to initialize chat
+        // writer") instead of waiting forever.
+        expect(writer.isClosed()).toBe(true);
+        expect(`${writer.syncdbError}`).toContain(message);
+        // The lease is finalized once, as an error, and its heartbeat stops.
+        expect(turns.finalizeAcpTurnLease).toHaveBeenCalledTimes(1);
+        expect(turns.finalizeAcpTurnLease).toHaveBeenCalledWith(
+          expect.objectContaining({ state: "error" }),
+        );
+        await jest.advanceTimersByTimeAsync(10 * 60_000);
+        expect(turns.heartbeatAcpTurnLease).not.toHaveBeenCalled();
+        // Unregistered: a new writer for the chat is not a duplicate.
+        expect(getAcpWatchdogStats().writersByChatKey).toBe(0);
+        // dispose() afterwards does nothing, and releases no pool reference
+        // this writer never got.
+        writer.dispose(true);
+        await writer.waitUntilDisposed();
+        expect(chatServer.releaseChatSyncDB).not.toHaveBeenCalled();
+        expect(turns.finalizeAcpTurnLease).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  it("releases its pool reference once when initialization fails after a successful acquire", async () => {
+    const { EventEmitter } = await import("node:events");
+    const stuck: any = new EventEmitter();
+    stuck.isReady = () => false;
+    (chatServer.acquireChatSyncDB as any).mockResolvedValue(stuck);
+    (chatServer.releaseChatSyncDB as any).mockClear();
+    const writer = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+    });
+    // Wait until initialization waits on the SyncDB, then fail it: the
+    // SyncDB closes before it becomes ready.
+    for (let i = 0; i < 100 && stuck.listenerCount("closed") === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(stuck.listenerCount("closed")).toBeGreaterThan(0);
+    stuck.emit("closed");
+    await writer.waitUntilReady();
+    expect(writer.isClosed()).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(chatServer.releaseChatSyncDB).toHaveBeenCalledTimes(1);
+    expect(chatServer.releaseChatSyncDB).toHaveBeenCalledWith(
+      baseMetadata.project_id,
+      baseMetadata.path,
+    );
+    writer.dispose(true);
+    await writer.waitUntilDisposed();
+    expect(chatServer.releaseChatSyncDB).toHaveBeenCalledTimes(1);
+  });
+
+  it("an early dispose before a failed acquire releases no pool reference", async () => {
+    let rejectAcquire!: (err: unknown) => void;
+    (chatServer.acquireChatSyncDB as any).mockReturnValue(
+      new Promise((_, reject) => {
+        rejectAcquire = reject;
+      }),
+    );
+    (chatServer.releaseChatSyncDB as any).mockClear();
+    const writer = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+    });
+    writer.dispose(true);
+    rejectAcquire(new Error("timed out waiting for chat SyncDB"));
+    await writer.waitUntilDisposed();
+    expect(chatServer.releaseChatSyncDB).not.toHaveBeenCalled();
+  });
+
   it("requires thread_id in metadata", async () => {
     const { syncdb } = makeFakeSyncDB();
     expect(

@@ -11,6 +11,7 @@ import { type Client as ConatClient } from "@cocalc/conat/core/client";
 import { type ConatSyncTable } from "@cocalc/conat/sync/synctable";
 import { projectApiClient } from "@cocalc/conat/project/api";
 import { base64ToBuffer } from "@cocalc/util/base64";
+import { isValidUUID } from "@cocalc/util/misc";
 import callHub from "@cocalc/conat/hub/call-hub";
 import { getLogger } from "@cocalc/conat/logger";
 import { patchesStreamName } from "@cocalc/conat/sync/synctable-stream";
@@ -91,7 +92,10 @@ export class SyncClient extends EventEmitter implements Client0 {
     if (client == null || !client.isConnected()) {
       return;
     }
-    if (!account_id) {
+    // Only a real id can be touched. A service client signed in under a
+    // non-UUID name (for example "system") would otherwise send db.touch to a
+    // hub subject that rejects it on every SyncDB open ("invalid uuid").
+    if (!account_id || !isValidUUID(account_id)) {
       return;
     }
     try {

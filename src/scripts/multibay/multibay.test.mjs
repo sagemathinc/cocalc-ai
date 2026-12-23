@@ -2911,6 +2911,32 @@ describe("a host monitoring key across bays", () => {
       error: "the host inventory is incomplete: a bay didn't answer",
       code: "host_inventory_incomplete",
     });
+    // Frozen for this long, the bay's hub was disconnected. The next scenarios
+    // call it at once, so wait until it answers: only its own refusal (of a
+    // host that doesn't run the project) counts, not a connection error.
+    await eventually(
+      () =>
+        runInBay(
+          cluster,
+          ATTACHED,
+          `const { conat } = require("@cocalc/backend/conat");
+           const callHub = require("@cocalc/conat/hub/call-hub").default;
+           try {
+             await callHub({
+               client: conat(),
+               host_id: ${JSON.stringify(randomUUID())},
+               name: "hosts.getProjectStartMetadata",
+               args: [{ project_id: ${JSON.stringify(alice.project)} }],
+               timeout: 5_000,
+             });
+           } catch (err) {
+             if (/is not assigned to host/.test(err?.message)) return true;
+             throw err;
+           }
+           throw Error("a host that doesn't run the project was not refused");`,
+        ),
+      { timeoutMs: 60_000, what: "the resumed bay's hub API" },
+    );
   });
 });
 
