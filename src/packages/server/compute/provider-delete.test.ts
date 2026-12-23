@@ -175,8 +175,9 @@ describe("a stop that is refused, before a delete", () => {
 
 describe.each(both)("a delete at %s", (provider) => {
   const { instance, accepted } = PROVIDERS[provider];
+  const instanceGone = jest.fn();
   const deletes = [
-    () => deleteProviderComputeVm(vmAt(provider)),
+    () => deleteProviderComputeVm(vmAt(provider), instanceGone),
     () => deleteOrphanProviderComputeInstance(leftoverAt(provider)),
   ];
 
@@ -197,8 +198,11 @@ describe.each(both)("a delete at %s", (provider) => {
       steps.push("disk");
       return accepted;
     });
-    await deleteProviderComputeVm(vmAt(provider));
-    expect(steps).toEqual(["instance", "read", "disk"]);
+    const instanceGone = async () => {
+      steps.push("gone");
+    };
+    await deleteProviderComputeVm(vmAt(provider), instanceGone);
+    expect(steps).toEqual(["instance", "read", "gone", "disk"]);
 
     steps.length = 0;
     await deleteOrphanProviderComputeInstance(leftoverAt(provider));
@@ -228,5 +232,6 @@ describe.each(both)("a delete at %s", (provider) => {
       for (const run of deletes) await expect(run()).rejects.toThrow();
     }
     expect(disks.delete).not.toHaveBeenCalled();
+    expect(instanceGone).not.toHaveBeenCalled();
   });
 });

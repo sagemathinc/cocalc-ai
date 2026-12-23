@@ -1027,13 +1027,19 @@ export function managedVmHomeMountSshArgs(opts: {
   ];
 }
 
-export async function deleteProviderComputeVm(vm: ComputeVmRow) {
+/** `instanceGone` runs as soon as the instance is seen to be gone, before its boot
+ * disk is deleted, which can take long, or fail. */
+export async function deleteProviderComputeVm(
+  vm: ComputeVmRow,
+  instanceGone?: () => Promise<void>,
+) {
   const { creds } = await context(vm.provider, vm.region);
   const runtime = runtimeFor(vm);
   const adapter = getComputeProviderAdapter(vm.provider);
-  await adapter.deleteVm(runtime, creds, () =>
-    assertInstanceGone(adapter, runtime, creds),
-  );
+  await adapter.deleteVm(runtime, creds, async () => {
+    await assertInstanceGone(adapter, runtime, creds);
+    await instanceGone?.();
+  });
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {

@@ -5589,7 +5589,8 @@ async function noteUnconfirmedDelete(vm: ComputeVmRow, err: unknown) {
   );
 }
 
-/** Whether a stop just before the VM's delete is to be recorded as the end of its run.
+/** Whether what the VM's delete does first (its stop, or else the end of its instance)
+ * is to be recorded as the end of its run.
  * Its billing state can be behind (e.g. "pending", if the worker was lost after it
  * opened the charge). But a VM that never got ready was never charged, and one whose
  * billing is closed has no charge open: none is begun by its delete. */
@@ -5615,6 +5616,16 @@ async function remove(vm: ComputeVmRow) {
     vm = await billWhileDeleting(vm, settleStop);
   }
   let stoppedAt: Date | undefined;
+  // Recorded at once, and settled now: the steps after it can take long, or be tried
+  // again for days. A time that is known already stays.
+  const runEnded = async (at: Date) => {
+    if (runEndsWithDelete(vm)) {
+      ({ vm } = await recordStop(vm, observedStopAt(vm) ?? at));
+      vm = await billWhileDeleting(vm, settleStop);
+    }
+    // (what the delete waits for now, if it fails, isn't the stop)
+    vm = await withoutStopNote(vm);
+  };
   if (
     getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete &&
     // (once the provider has deleted it, only the rest is left)
@@ -5646,17 +5657,9 @@ async function remove(vm: ComputeVmRow) {
         err: `${err}`.slice(0, 300),
       });
     }
-    // The run ends when the provider's stop returned, not with the delete, and is
-    // settled now: the steps after it can take long, or be tried again for days.
-    // (Without a stop it ends at the deletion.)
-    if (stoppedAt) {
-      if (runEndsWithDelete(vm)) {
-        ({ vm } = await recordStop(vm, observedStopAt(vm) ?? stoppedAt));
-        vm = await billWhileDeleting(vm, settleStop);
-      }
-      // (what the delete waits for now, if it fails, isn't the stop)
-      vm = await withoutStopNote(vm);
-    }
+    // The run ends when the provider's stop returned, not with the delete.
+    // (Without a stop it ends when the instance is gone.)
+    if (stoppedAt) await runEnded(stoppedAt);
     await renewCurrentComputeWorkLease();
   }
   // Projects that can't be reached must not hold up the delete: each may take
@@ -5671,7 +5674,7 @@ async function remove(vm: ComputeVmRow) {
   if (!vmDeletedAt(vm)) {
     vm = await observeVmPhase(vm, "provider_delete", async () => {
       try {
-        await deleteProviderComputeVm(vm);
+        await deleteProviderComputeVm(vm, () => runEnded(new Date()));
       } catch (err) {
         await noteUnconfirmedDelete(vm, err);
         throw err;

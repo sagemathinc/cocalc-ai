@@ -100,6 +100,8 @@ let inError = false;
 let onRead: ((id: string) => void) | undefined;
 let deletesSent = 0;
 let duringDelete: (() => void) | undefined;
+// after the instance is gone, while its boot disk is deleted
+let duringDiskDelete: (() => unknown) | undefined;
 // before each write to the locked VM, until it returns true
 let beforeLockedWrite: (() => Promise<unknown>) | undefined;
 // admin alerts that were delivered, and whether sending fails
@@ -232,10 +234,15 @@ jest.mock("./provider", () => ({
     instance = "running";
     return { instance_id: "stop-instance", public_ip: "192.0.2.9" };
   },
-  deleteProviderComputeVm: async () => {
+  deleteProviderComputeVm: async (
+    _vm: any,
+    instanceGone?: () => Promise<void>,
+  ) => {
     deletesSent += 1;
     duringDelete?.();
     instance = "missing";
+    await instanceGone?.();
+    await duringDiskDelete?.();
     mockStep(PROVIDER_DELETED);
   },
   getProviderComputePublicEgressBytes: async () => 0,
@@ -375,6 +382,7 @@ beforeEach(async () => {
   deletesSent = 0;
   inError = false;
   duringDelete = undefined;
+  duringDiskDelete = undefined;
   beforeLockedWrite = undefined;
   sentAlerts.length = 0;
   alertsFail = false;
@@ -3668,13 +3676,100 @@ describe("a deleted VM whose billing was not closed", () => {
         stopped_at: null,
       });
       await work(vm, "delete", deletedAt + MINUTE);
-      expect(await ledger(vm)).toEqual([charged(gone)[0]]);
+      expect(await ledger(vm)).toEqual(chargedUntil(gone, gone));
       expect(await billed(vm)).toMatchObject({ state: "closed" });
       expect(await getComputeVmById(vm.id)).toMatchObject({
         state: "deleted",
         stopped_at: new Date(gone),
         deleted_at: new Date(gone),
       });
+    },
+  );
+
+  // Its stop is refused, so its run ends when its instance is gone. Its boot disk is
+  // deleted after that.
+  describe.each([
+    "account-prepaid",
+    "account-postpaid",
+    "site-funded",
+  ] as const)(
+    "an instance in error that can't be stopped (%s)",
+    (funding_mode) => {
+      const site = funding_mode === "site-funded";
+      const stopped = site ? "site-funded-stopped" : "stopped";
+      let gone: number;
+      let vm: ComputeVmRow;
+      beforeEach(async () => {
+        gone = deletedAt + 10 * MINUTE;
+        vm = await runningVm("gcp", {
+          funding_mode,
+          state: "ready",
+          desired_state: "running",
+          billing_state: site ? "site-funded-running" : "running",
+          metadata: { unconfirmed_stop: { since: new Date(stoppedAt) } },
+        });
+        inError = true;
+        duringDelete = () => {
+          if (deletesSent === 1) setTime(gone);
+        };
+      });
+      const expectCharged = async (diskGone: number) => {
+        expect(await ledger(vm)).toEqual(
+          site ? [] : chargedUntil(gone, diskGone),
+        );
+        expect(await instanceStoppedAt(vm)).toBe(gone);
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          state: "deleted",
+          billing_state: "closed",
+          stopped_at: new Date(gone),
+          deleted_at: new Date(diskGone),
+        });
+      };
+
+      it("whose disk takes long to delete: its run has ended before that", async () => {
+        duringDiskDelete = async () => {
+          setTime(gone + DAY);
+          expect(await getComputeVmById(vm.id)).toMatchObject({
+            billing_state: stopped,
+            stopped_at: new Date(gone),
+          });
+          expect(await instanceStoppedAt(vm)).toBe(gone);
+        };
+        await remove(vm);
+        await expectCharged(gone + DAY);
+      });
+
+      it.each([false, true])(
+        "whose disk isn't deleted before the third try, days later (the billing fails at first: %s)",
+        async (fails) => {
+          billingFails = fails && !site;
+          duringDiskDelete = async () => {
+            if (deletesSent === 3) return;
+            throw new Error("the disk is busy");
+          };
+          await expect(remove(vm)).rejects.toThrow("the disk is busy");
+          const row = (await getComputeVmById(vm.id))!;
+          expect(row.metadata.provider_deleted_at).toBeUndefined();
+          expect(row.metadata.unconfirmed_stop).toBeUndefined();
+          if (billingFails) {
+            expect(row.metadata.pending_stop_settlement).toMatchObject({
+              at: new Date(gone).toISOString(),
+            });
+          } else {
+            expect(row).toMatchObject({
+              billing_state: stopped,
+              stopped_at: new Date(gone),
+            });
+          }
+          billingFails = false;
+          await expect(work(vm, "delete", gone + DAY)).rejects.toThrow(
+            "the disk is busy",
+          );
+          inError = false; // (a stop of what is gone returns)
+          await work(vm, "delete", gone + 3 * DAY);
+          await expectCharged(gone + 3 * DAY);
+        },
+      );
     },
   );
 
@@ -4326,6 +4421,37 @@ describe("course-funded", () => {
     },
     120_000,
   );
+
+  it("in error, deleted without a stop: charged until its instance was gone, however often its disk's delete fails", async () => {
+    const { vm, charge } = await courseVm("nebius");
+    await getPool().query(
+      `UPDATE compute_vms SET state='ready', desired_state='deleted',
+         metadata=metadata || '{"delete_requested":true}' WHERE id=$1`,
+      [vm.id],
+    );
+    inError = true;
+    duringDelete = () => {
+      if (deletesSent === 1) setTime(stoppedAt);
+    };
+    duringDiskDelete = () => {
+      if (deletesSent < 3) throw new Error("the disk is busy");
+    };
+    for (const later of [-1000, 6000]) {
+      await expect(work(vm, "delete", stoppedAt + later)).rejects.toThrow(
+        "the disk is busy",
+      );
+      expect(await instanceStoppedAt(vm)).toBe(stoppedAt);
+      expect(await charge()).toBe(0.15);
+    }
+    await work(vm, "delete", stoppedAt + 12_000);
+    expect(await instanceStoppedAt(vm)).toBe(stoppedAt);
+    expect(await charge()).toBe(0.15);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      state: "deleted",
+      stopped_at: new Date(stoppedAt),
+      deleted_at: new Date(stoppedAt + 12_000),
+    });
+  });
 
   // The answer "running" can arrive after the provider's own stop time, and is
   // metered. The run then ends where it was metered to: a settlement that was
