@@ -35,7 +35,7 @@ const funding: ComputeVmFundingStatus = {
   egress_cap_usd: "0.25",
   authorized_until: "2026-09-12T12:15:00Z",
   stop_at: "2026-09-12T12:20:00Z",
-  storage_delete_at: "2026-09-15T12:20:00Z",
+  storage_funded_until: "2026-09-15T12:20:00Z",
   as_of: new Date(now).toISOString(),
 };
 
@@ -43,6 +43,22 @@ beforeEach(() => {
   (
     webapp_client.conat_client.hub.computeFunding.listSources as jest.Mock
   ).mockResolvedValue({ sources: [] });
+});
+
+test("shows when personal funding deletes the disk", () => {
+  const { storage_funded_until, ...rest } = funding;
+  render(
+    <VmFundingStatus
+      funding={{
+        ...rest,
+        source: { kind: "personal", consent_id: "consent" },
+        storage_delete_at: storage_funded_until,
+      }}
+      now={now}
+    />,
+  );
+  expect(screen.getByText("Storage deletion deadline")).toBeTruthy();
+  expect(screen.queryByText("Storage reserve ends")).toBeNull();
 });
 
 test("loads the grant balance rather than treating a VM reservation as the grant", async () => {
@@ -60,7 +76,9 @@ test("shows resource funding deadlines and preserves the notebook distinction", 
     screen.getByRole("region", { name: "VM course funding" }),
   ).toBeTruthy();
   expect(screen.getByText("Runtime authorized until")).toBeTruthy();
-  expect(screen.getByText("Storage deletion deadline")).toBeTruthy();
+  expect(screen.getByText("Storage reserve ends")).toBeTruthy();
+  expect(screen.getByText(/the VM is kept for a limited time/)).toBeTruthy();
+  expect(screen.queryByText("Storage deletion deadline")).toBeNull();
   expect(screen.getByText("$0.12")).toBeTruthy();
   expect(screen.queryByText("$1.02")).toBeNull();
   expect(

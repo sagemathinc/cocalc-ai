@@ -36,6 +36,9 @@ import {
   assertComputeFundingServicePolicy,
   getComputeFundingPolicyInTransaction,
 } from "./policy";
+import { getLogger } from "@cocalc/backend/logger";
+
+const logger = getLogger("compute:funding:vm-reservations");
 
 export const VM_FUNDING_RUN_MS = 15 * 60_000;
 export const VM_FUNDING_MARGIN_MS = 5 * 60_000;
@@ -54,6 +57,7 @@ export interface VmFundingReservation {
   released_usd: string;
   protected_usd: string;
   authorized_until: Date;
+  created_at: Date;
   dispatched_at: Date | null;
   state: string;
   request_hash: string;
@@ -74,6 +78,7 @@ export interface VmFundingReservation {
       payer_egress_overage_usd?: string;
       transferred_at?: string;
       successor_reservation_id?: string;
+      release_short?: { pool_usd: string; grant_usd: string };
     };
   };
 }
@@ -115,6 +120,95 @@ export function quoteVmFunding(opts: {
     storage_delete_at: new Date(
       opts.until.valueOf() + VM_FUNDING_STORAGE_MS,
     ).toISOString(),
+  };
+}
+
+/** What to hold for an egress allowance: whole cents, as a charge is the run,
+ * storage and egress rounded together to a cent. (The allowance itself, which
+ * limits what egress may cost, is not rounded.) */
+export function heldForEgress(egress_usd = "0"): string {
+  return moneyToDbString(moneyRound2Up(egress_usd));
+}
+
+/** What a reservation renewed to `until` has to hold, from its start: not a
+ * slice added to what it holds, whose rounding up to a cent would add up over
+ * the renewals.
+ * - The run, from the reservation's start (settlement refuses a run starting
+ *   before its dispatch) to `until`, at the running rate.
+ * - The protected storage, from the end of the run to 72 hours after `until`,
+ *   at the stopped rate. The run can't end before the last metered time
+ *   (settlement ignores an older one), so storage before it isn't held again.
+ * - The egress allowance, in whole cents.
+ * Settlement limits the run to authorized - protected - egress and storage to
+ * protected; each part covers its own. `change_usd` is the change of the
+ * authorized amount: negative when more is held than this needs, as after
+ * renewals that added rounded slices. Never below what is spent plus the
+ * protected storage.
+ *
+ * `backing`: what the rows this reservation draws on (pool and grant, or hold
+ * and consent) still set aside. The excess is given back only if each covers
+ * all this reservation has left; then each still covers it afterwards. If one
+ * doesn't, their accounting differs (logged, and the reconciliation audit
+ * reports it: a grant, a personal hold or a consent that differs from its
+ * reservations, a pool that differs from its grants): the excess stays held,
+ * and the renewal goes on.
+ */
+export function renewedVmFundingHold(
+  reservation: Pick<
+    VmFundingReservation,
+    | "id"
+    | "authorized_usd"
+    | "spent_usd"
+    | "released_usd"
+    | "created_at"
+    | "dispatched_at"
+    | "pricing_snapshot"
+  >,
+  until: Date,
+  backing: string[],
+) {
+  const { request, binding, meter } = reservation.pricing_snapshot;
+  const start = Math.min(
+    reservation.created_at.valueOf(),
+    reservation.dispatched_at?.valueOf() ?? Infinity,
+  );
+  const ranUntil =
+    meter?.running_started_at && meter.running_until
+      ? Math.max(
+          start,
+          Math.min(Date.parse(meter.running_until), until.valueOf()),
+        )
+      : start;
+  const cost = (rate: string, ms: number) =>
+    moneyRound2Up(toDecimal(rate).mul(ms).div(3600_000));
+  const run = cost(request.hourly_cost_usd, until.valueOf() - start);
+  const storage = cost(
+    request.storage_hourly_cost_usd,
+    until.valueOf() - ranUntil + VM_FUNDING_STORAGE_MS + VM_FUNDING_MARGIN_MS,
+  );
+  const need = run.plus(storage).plus(heldForEgress(binding.egress_usd));
+  const owed = storage
+    .plus(reservation.spent_usd)
+    .plus(reservation.released_usd);
+  let authorized = need.gt(owed) ? need : owed;
+  const left = toDecimal(reservation.authorized_usd)
+    .minus(reservation.spent_usd)
+    .minus(reservation.released_usd);
+  if (
+    authorized.lt(reservation.authorized_usd) &&
+    backing.some((usd) => left.gt(usd))
+  ) {
+    logger.warn("a funding reservation has more left than its budgets hold", {
+      reservation: reservation.id,
+      left: left.toString(),
+      backing,
+    });
+    authorized = toDecimal(reservation.authorized_usd);
+  }
+  return {
+    authorized_usd: moneyToDbString(authorized),
+    protected_usd: moneyToDbString(storage),
+    change_usd: moneyToDbString(authorized.minus(reservation.authorized_usd)),
   };
 }
 
@@ -306,7 +400,8 @@ export async function reserveComputeVmFundingLocal(
         previous.pricing_snapshot.binding.owner_account_id !==
           request.owner_account_id ||
         !previous.pricing_snapshot.meter?.stopped_until ||
-        previous.state !== "settling"
+        // (settled: its hold ended and the course's disk was kept)
+        !["settling", "settled"].includes(previous.state)
       )
         fundingConflict(
           "Sponsored restart requires the preceding stopped reservation.",
@@ -365,7 +460,7 @@ export async function reserveComputeVmFundingLocal(
       ...baseQuote,
       egress_usd: egressUsd,
       authorized_usd: moneyToDbString(
-        toDecimal(baseQuote.authorized_usd).plus(egressUsd),
+        toDecimal(baseQuote.authorized_usd).plus(heldForEgress(egressUsd)),
       ),
     };
     await assertFundingExposureAvailable(
@@ -576,33 +671,29 @@ export async function checkComputeVmFundingLocal(
         ),
       );
       if (until > reservation.authorized_until) {
-        const deltaMs =
-          until.valueOf() - reservation.authorized_until.valueOf();
-        const request = reservation.pricing_snapshot.request;
-        const service = moneyRound2Up(
-          toDecimal(request.hourly_cost_usd).mul(deltaMs).div(3600_000),
-        );
-        const storage = moneyRound2Up(
-          toDecimal(request.storage_hourly_cost_usd).mul(deltaMs).div(3600_000),
-        );
-        const additional = moneyToDbString(service.plus(storage));
+        const hold = renewedVmFundingHold(reservation, until, [
+          pool.reserved_usd,
+          grant.reserved_usd,
+        ]);
+        const change = hold.change_usd;
+        const grows = toDecimal(change).gt(0);
+        // (without more to hold, the new end is still checked)
         assertComputeFundingServicePolicy(policy, {
-          authorized_usd: additional,
+          authorized_usd: grows ? change : hold.authorized_usd,
           authorized_until: until.toISOString(),
+          already_reserved: !grows,
           rolling_service: true,
         });
-        for (const budget of [pool, grant])
-          if (
-            toDecimal(additional).gt(fundingBudgetSummary(budget).available_usd)
-          )
-            fundingConflict(
-              "Course funding cannot cover the next service interval.",
-            );
-        await assertFundingExposureAvailable(
-          client,
-          exposureBudget!,
-          additional,
-        );
+        if (grows) {
+          for (const budget of [pool, grant])
+            if (
+              toDecimal(change).gt(fundingBudgetSummary(budget).available_usd)
+            )
+              fundingConflict(
+                "Course funding cannot cover the next service interval.",
+              );
+          await assertFundingExposureAvailable(client, exposureBudget!, change);
+        }
         binding.authorized_until = until.toISOString();
         binding.stop_at = new Date(
           until.valueOf() - VM_FUNDING_MARGIN_MS,
@@ -615,27 +706,23 @@ export async function checkComputeVmFundingLocal(
               : Infinity,
           ),
         ).toISOString();
-        binding.authorized_usd = moneyToDbString(
-          toDecimal(binding.authorized_usd).plus(additional),
-        );
-        binding.protected_usd = moneyToDbString(
-          toDecimal(binding.protected_usd).plus(storage),
-        );
+        binding.authorized_usd = hold.authorized_usd;
+        binding.protected_usd = hold.protected_usd;
         await client.query(
           "UPDATE compute_funding_pools SET reserved_usd=reserved_usd+$2,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
-          [pool.id, additional],
+          [pool.id, change],
         );
         await client.query(
           "UPDATE compute_funding_grants SET reserved_usd=reserved_usd+$2,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
-          [grant.id, additional],
+          [grant.id, change],
         );
         await client.query(
-          `UPDATE compute_funding_reservations SET authorized_usd=authorized_usd+$2,protected_usd=protected_usd+$3,
+          `UPDATE compute_funding_reservations SET authorized_usd=$2,protected_usd=$3,
           authorized_until=$4,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$5::jsonb),updated_at=clock_timestamp() WHERE id=$1`,
           [
             reservation.id,
-            additional,
-            moneyToDbString(storage),
+            hold.authorized_usd,
+            hold.protected_usd,
             until,
             JSON.stringify(binding),
           ],
