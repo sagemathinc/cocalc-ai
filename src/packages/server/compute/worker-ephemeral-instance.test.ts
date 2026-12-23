@@ -484,6 +484,22 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       expect(charges).toEqual([expect.objectContaining({ ended_at: asked })]);
     });
 
+    it("a VM marked stopped whose running charge was left open: it ends when that was found, not after the projects were told", async () => {
+      mockGrants = [grant()];
+      vmRow = stoppable({ state: "stopped", billing_state: "running" });
+      observed = { status: "stopped" };
+      const asked = new Date();
+      await work("reconcile");
+      expect(calls).toContain("config stopped");
+      expect(Date.now()).toBeGreaterThan(asked.valueOf() + 30_000);
+      expect(charges).toEqual([
+        expect.objectContaining({
+          billing_state: "stopped",
+          started_at: asked,
+        }),
+      ]);
+    });
+
     it("a delete ends the running charge when the provider stopped, and removes the projects' entries", async () => {
       projectDelayMs = 10_000;
       mockGrants = [grant(), grant(OTHER)];

@@ -89,6 +89,8 @@ let stopIncomplete = false;
 // every stop sent to the provider, and what they throw, if they fail
 let stopsSent = 0;
 let stopFails: string | undefined;
+// after each read of a VM by its id
+let onRead: ((id: string) => void) | undefined;
 let deletesSent = 0;
 let duringDelete: (() => void) | undefined;
 // before each write to the locked VM, until it returns true
@@ -138,7 +140,12 @@ jest.mock("./db", () => {
       },
     ]),
   );
-  return { ...actual, ...wrapped };
+  const getComputeVmById = async (id: string) => {
+    const vm = await actual.getComputeVmById(id);
+    onRead?.(id);
+    return vm;
+  };
+  return { ...actual, ...wrapped, getComputeVmById };
 });
 jest.mock("@cocalc/server/project-host/spend", () => {
   const actual = jest.requireActual("@cocalc/server/project-host/spend");
@@ -348,6 +355,7 @@ beforeEach(async () => {
   stopIncomplete = false;
   stopsSent = 0;
   stopFails = undefined;
+  onRead = undefined;
   deletesSent = 0;
   duringDelete = undefined;
   beforeLockedWrite = undefined;
@@ -2047,6 +2055,37 @@ describe("site-funded", () => {
       });
     },
   );
+
+  it("a VM whose stop begins while the pass records another one's usage is left to its stop", async () => {
+    const site = (n: string) =>
+      runningVm("gcp", {
+        owner_account_id: `${n}${randomUUID().slice(1)}`,
+        funding_mode: "site-funded",
+        state: "ready",
+        desired_state: "running",
+        billing_state: "site-funded-running",
+      });
+    // (the pass goes by owner)
+    const [first, second] = [await site("0"), await site("f")];
+    beforeLedger = async () => {
+      await getPool().query(
+        "UPDATE compute_vms SET desired_state='stopped', state='stopping' WHERE id=$1",
+        [second.id],
+      );
+    };
+    // (nor does the time that the read takes count)
+    onRead = (id) => id === first.id && setTime(stoppedAt + MINUTE);
+    setTime(stoppedAt);
+    await enforceComputeVmFunding();
+    onRead = undefined;
+    expect(beforeLedger).toBeUndefined();
+    expect(await usage(first)).toEqual([["running", opened, stoppedAt]]);
+    expect(await usage(second)).toEqual([]);
+    await work(second, "stop", stoppedAt + MINUTE);
+    expect(await usage(second)).toEqual([
+      ["running", opened, stoppedAt + MINUTE],
+    ]);
+  });
 
   it("usage already recorded past the stop is not recorded again, nor its cursor moved back", async () => {
     const vm = await siteFunded("gcp");
