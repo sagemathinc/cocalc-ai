@@ -151,6 +151,8 @@ const due = (id: string) =>
   setVolume(id, "measure_next_at=NOW() - interval '1 minute'");
 const run = (bytes: number | (() => Promise<number>), opts = {}) =>
   runCloudStorageMeter({
+    // (one that never comes to an end fails, and doesn't hang)
+    budget_ms: 3000,
     measure: typeof bytes === "function" ? bytes : async () => bytes,
     ...opts,
   });
