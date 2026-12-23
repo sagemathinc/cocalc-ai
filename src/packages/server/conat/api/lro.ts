@@ -1,3 +1,4 @@
+import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import type {
   LroScopeType,
@@ -25,12 +26,33 @@ import {
 import { cancelStaleProjectStartLros } from "@cocalc/server/projects/start-lro-cleanup";
 import { assertHostOwnedHere } from "@cocalc/server/inter-bay/host-owned-here";
 
+const log = getLogger("server:conat:api:lro");
+
 const DISMISSABLE_STATUSES: LroStatus[] = [
   "succeeded",
   "failed",
   "canceled",
   "expired",
 ];
+
+// Tell whoever is watching about a change that is already stored. The request
+// does not wait for this: it can take long, and a lost message is not a failed
+// request.
+function publishStored(summary?: LroSummary): void {
+  if (!summary) return;
+  publishLroSummary({
+    scope_type: summary.scope_type,
+    scope_id: summary.scope_id,
+    summary,
+  }).catch((err) => {
+    log.warn("failed to publish operation summary", {
+      op_id: summary.op_id,
+      kind: summary.kind,
+      status: summary.status,
+      err: `${err}`,
+    });
+  });
+}
 
 async function assertScopeAccess({
   account_id,
@@ -189,13 +211,9 @@ export async function cancel({
     error: row.error ?? "canceled",
     if_status: ["queued", "running"],
   });
-  if (updated) {
-    await publishLroSummary({
-      scope_type: updated.scope_type,
-      scope_id: updated.scope_id,
-      summary: updated,
-    });
-  }
+  // Before ending the copies, which can take long: sent later, it could undo a
+  // newer state (e.g., dismissed) in the account feed.
+  publishStored(updated);
   if (row.kind === "copy-path-between-projects") {
     await cancelCopiesByOpId({ op_id, include_applying: true });
   } else if (row.kind === COURSE_COLLECT_ASSIGNMENT_LRO_KIND) {
@@ -228,11 +246,5 @@ export async function dismiss({
     op_id,
     dismissed_by: account_id ?? null,
   });
-  if (updated) {
-    await publishLroSummary({
-      scope_type: updated.scope_type,
-      scope_id: updated.scope_id,
-      summary: updated,
-    });
-  }
+  publishStored(updated);
 }

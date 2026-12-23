@@ -48,6 +48,10 @@ import {
 } from "@cocalc/server/compute/funding/vm-reservations";
 import { settleComputeVmFundingLocal } from "@cocalc/server/compute/funding/vm-settlement";
 import { getAccountFundingHolds } from "../get-spendable-balance";
+import {
+  closeDedicatedHostPurchaseSessionLocal,
+  reconcileDedicatedHostPurchaseSessionLocal,
+} from "@cocalc/server/project-host/spend";
 import { recordProviderRefundResult } from "../provider-refund-attempts";
 import { localPaymentSubscriptionId } from "../payment-local-reference";
 import { claimDueSubscriptionRenewalAttempts } from "../subscription-renewal-attempts";
@@ -888,6 +892,35 @@ describePg(
             renewalPayment,
           ],
         );
+        // (a resource whose billing terms are over, before it had a purchase;
+        //  returns the request to open one for them, arriving late)
+        const endTerms = async (account_id: string) => {
+          const ended = {
+            account_id,
+            host_id: randomUUID(),
+            terms_version: new Date(),
+          };
+          await onBay("transfer-a", () =>
+            closeDedicatedHostPurchaseSessionLocal({
+              ...ended,
+              terms_ended: true,
+            }),
+          );
+          return (bay: string) =>
+            onBay(bay, () =>
+              reconcileDedicatedHostPurchaseSessionLocal({
+                ...ended,
+                resource_kind: "compute-volume",
+                provider: "gcp",
+                billing_state: "stopped",
+                funding_lane: "prepaid",
+                hourly_cost_usd: "0.36",
+                pricing_snapshot: { version: 1, components: [] } as any,
+                started_at: ended.terms_version,
+              }),
+            );
+        };
+        const openLate = await endTerms(payer);
         const beforeHolds = await onBay("transfer-a", () =>
           getAccountFundingHolds({ account_id: payer }),
         );
@@ -1081,6 +1114,24 @@ describePg(
             )
           ).rows[0].n,
         ).toBe(6);
+        expect(await openLate("transfer-c")).toBe(false);
+        // (there and back, for an account without course funding)
+        const plain = await account("transfer-a");
+        const openPlainLate = await endTerms(plain);
+        for (const [from, to] of [
+          ["transfer-a", "transfer-c"],
+          ["transfer-c", "transfer-a"],
+        ]) {
+          await onBay(from, () =>
+            rehomeAccountOnHomeBay({
+              account_id: plain,
+              target_account_id: plain,
+              dest_bay_id: to,
+            }),
+          );
+          expect(mockHomes.get(plain)).toBe(to);
+          expect(await openPlainLate(to)).toBe(false);
+        }
         // A return move replaces only the retired shadow, never resurrecting
         // its old ledger or dropping successor settlement/receipt history.
         await onBay("transfer-c", () =>

@@ -104,6 +104,7 @@ import "./project-runtime-slots";
 import "./provider-refund-attempts";
 import "./release-approvals";
 import "./release-records";
+import "./resource-billing-ends";
 import "./rootfs-image-events";
 import "./rootfs-images";
 import "./rootfs-release-artifacts";

@@ -604,7 +604,10 @@ async function cleanupDestinationOnFailure(
     host_id: context.dest_host_id,
     timeout: MOVE_STOP_PROJECT_TIMEOUT_MS,
   });
-  await client.stopProject({ project_id: context.project_id });
+  await client.stopProject({
+    project_id: context.project_id,
+    caller_timeout_ms: MOVE_STOP_PROJECT_TIMEOUT_MS,
+  });
   progress({
     step: "cleanup-dest",
     message: "destination runtime stopped",
