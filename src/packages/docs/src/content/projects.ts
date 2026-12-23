@@ -469,6 +469,10 @@ Nebius storage uses provider allocation increments. The UI normalizes and
 prices the actual size that will be purchased before confirmation. Deleting a
 detached volume is permanent and destroys all data on it.
 
+On GPU providers, \`/home/user\` can live on the cloud drive instead: it is
+restored at every start, and moves between machines, regions and providers. See
+[VM cloud drive](/docs/projects/cloud-drive).
+
 ## Operate an existing VM
 
 The VM table shows operating system, provider, architecture, machine type, GPU,
