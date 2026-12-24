@@ -23,6 +23,7 @@ import {
   DELETE_REQUESTED,
   owedStop,
   unconfirmedStop,
+  beginDelete,
   deleteCanBeCancelled,
 } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
@@ -3707,11 +3708,13 @@ async function deleteVmLocal(opts: {
   const { vm: deleting } = await updateComputeVmIf(
     vm.id,
     () => true,
-    ({ metadata }) => ({
-      desired_state: "deleted",
-      state: "deleting",
-      metadata: { ...metadata, [DELETE_REQUESTED]: true },
-    }),
+    (row) => {
+      const updates = beginDelete(row);
+      return {
+        ...updates,
+        metadata: { ...updates.metadata, [DELETE_REQUESTED]: true },
+      };
+    },
   );
   const next = deleting!;
   await appendComputeEvent({

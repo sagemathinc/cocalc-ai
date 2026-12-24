@@ -139,7 +139,9 @@ import {
   owedStop,
   PENDING_STOP_SETTLEMENT,
   PROVIDER_DELETED,
-  DELETE_SENT,
+  beginDelete,
+  deleteTriedByEarlierVersion,
+  markDeleteUnsent,
   UNCONFIRMED_DELETE,
   UNCONFIRMED_STOP,
   unconfirmedDelete,
@@ -1807,11 +1809,11 @@ async function deleteUnfundedVm(
     );
     // (an earlier one isn't done yet: after it)
     if (!work) return;
+    const updates = beginDelete(row);
     await updateComputeVmWith(client, id, {
-      desired_state: "deleted",
-      state: "deleting",
+      ...updates,
       metadata: {
-        ...row.metadata,
+        ...updates.metadata,
         billing: {
           ...billing,
           enforcement: { ...billing.enforcement, state: DELETING_UNFUNDED },
@@ -6005,8 +6007,9 @@ const DELETE_RETRY_MAX_MS = 10 * 60_000;
 
 /** The provider refused the VM's delete (or the stop before it), or didn't confirm it:
  * for its owner, and after an hour for admins. It is tried again less and less often,
- * since this can last for days. Returns false if its owner started the VM meanwhile,
- * which ended the delete. */
+ * since this can last for days. `refused`: what this try sent can't delete the instance
+ * any more, nor could anything before it. Returns false if its owner started the VM
+ * meanwhile, which ended the delete. */
 async function noteUnconfirmedDelete(
   vm: ComputeVmRow,
   err: unknown,
@@ -6022,10 +6025,8 @@ async function noteUnconfirmedDelete(
       const since =
         unconfirmedDelete(row)?.since ?? new Date(now).toISOString();
       const lasts = now - Date.parse(since);
-      const { [DELETE_SENT]: sent, ...rest } = row.metadata ?? {};
       const metadata = {
-        ...rest,
-        ...(sent && !refused ? { [DELETE_SENT]: sent } : {}),
+        ...(refused ? markDeleteUnsent(row, true).metadata : row.metadata),
         [UNCONFIRMED_DELETE]: {
           since,
           error,
@@ -6077,7 +6078,13 @@ async function remove(vm: ComputeVmRow) {
     ({ desired_state, expires_at }) =>
       desired_state === "deleted" ||
       (!!expires_at && expires_at.valueOf() <= Date.now()),
-    () => ({ state: "deleting", desired_state: "deleted" }),
+    (row) => ({
+      state: "deleting",
+      desired_state: "deleted",
+      ...(deleteTriedByEarlierVersion(row)
+        ? { metadata: markDeleteUnsent(row, false).metadata }
+        : {}),
+    }),
   );
   if (!applied) return; // (its owner started it, which has its own work)
   vm = row!;
@@ -6135,12 +6142,18 @@ async function remove(vm: ComputeVmRow) {
     if (stoppedAt) await runEnded(stoppedAt);
     await renewCurrentComputeWorkLease();
   }
+  // (whether nothing was sent before that can still delete the instance)
+  let unsent = false;
   if (!vmDeletedAt(vm)) {
     // Under the row's lock: either this or a start by its owner comes first.
     const { applied } = await updateComputeVmIf(
       vm.id,
       (row) => row.desired_state === "deleted",
-      ({ metadata }) => ({ metadata: { ...metadata, [DELETE_SENT]: true } }),
+      (row) => {
+        const before = markDeleteUnsent(row, false);
+        unsent = before.unsent;
+        return { metadata: before.metadata };
+      },
     );
     if (!applied) return;
   }
@@ -6158,7 +6171,8 @@ async function remove(vm: ComputeVmRow) {
       try {
         await deleteProviderComputeVm(vm, () => runEnded(new Date()));
       } catch (err) {
-        const refused = await providerRefusedDelete(vm, err).catch(() => false);
+        const refused =
+          unsent && (await providerRefusedDelete(vm, err).catch(() => false));
         await noteUnconfirmedDelete(vm, err, { refused });
         throw err;
       }

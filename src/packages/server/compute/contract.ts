@@ -64,9 +64,44 @@ export const DELETE_IS_DUE_SQL = `
   COALESCE((metadata#>>'{${UNCONFIRMED_DELETE},retry_at}')::timestamptz <= NOW(), TRUE)
 `;
 
-// metadata key: the provider was asked to delete the instance, and hasn't clearly
-// refused: it can be gone at any time. Written before it is asked.
-export const DELETE_SENT = "delete_sent";
+// metadata key: nothing was sent to the provider that can still delete the instance.
+// Written together with the request to delete the VM. Taken away before the provider is
+// asked, and put back only if exactly that was refused. So it is gone for good once a
+// try had no clear answer, or its worker was lost, whatever later tries are answered;
+// and a VM whose delete was begun by an earlier version never has it.
+const DELETE_UNSENT = "delete_unsent";
+
+/** What to write to begin a VM's delete. */
+export const beginDelete = ({
+  desired_state,
+  metadata,
+}: ComputeVmRow): Partial<ComputeVmRow> => ({
+  desired_state: "deleted",
+  state: "deleting",
+  metadata: {
+    ...metadata,
+    // (if it had begun already, nobody knows here what was sent)
+    ...(desired_state !== "deleted" ? { [DELETE_UNSENT]: true } : {}),
+  },
+});
+
+/** The VM's metadata without that mark, or with it, and whether it had it. */
+export function markDeleteUnsent(
+  vm: Pick<ComputeVmRow, "metadata">,
+  unsent: boolean,
+): { unsent: boolean; metadata: Record<string, any> } {
+  const { [DELETE_UNSENT]: before, ...metadata } = vm.metadata ?? {};
+  return {
+    unsent: before === true,
+    metadata: unsent ? { ...metadata, [DELETE_UNSENT]: true } : metadata,
+  };
+}
+
+/** The last failed try was one of an earlier version, which sends without taking the
+ * mark away (it writes the note without `retry_at`). */
+export const deleteTriedByEarlierVersion = (
+  vm: Pick<ComputeVmRow, "metadata">,
+): boolean => !!unconfirmedDelete(vm) && !unconfirmedDelete(vm)!.retry_at;
 
 // metadata key: when the provider's delete of the instance first returned. The VM's
 // billing ends there. Written before the cleanup after it (its address, DNS, volume),
@@ -100,13 +135,14 @@ export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
   !deletableUnstopped(vm);
 
 /** Whether a VM that is to be deleted can be started instead, which ends its delete:
- * the last try failed, and the instance is still there for sure. Not a course's VM,
+ * the last try failed, and nothing is left that can still delete it. Not a course's VM,
  * whose funding ends with the request to delete it, nor an expired one. */
 export const deleteCanBeCancelled = (vm: ComputeVmRow): boolean =>
   vm.desired_state === "deleted" &&
   !!unconfirmedDelete(vm) &&
+  !deleteTriedByEarlierVersion(vm) &&
   !vmDeletedAt(vm) &&
-  !vm.metadata?.[DELETE_SENT] &&
+  vm.metadata?.[DELETE_UNSENT] === true &&
   !vm.metadata?.billing?.course_funding &&
   !(vm.expires_at && vm.expires_at.valueOf() <= Date.now());
 
@@ -116,7 +152,7 @@ export const deleteCanBeCancelled = (vm: ComputeVmRow): boolean =>
 // the next stop, or a delete, has its own time and its own tries, and its own notices.
 export const STARTED_VM_METADATA_SQL = `
   (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}'
-    - '${DELETE_REQUESTED}')
+    - '${DELETE_REQUESTED}' - '${DELETE_UNSENT}')
     #- '{provider_observation,incomplete_stop_attempts}' #- '{billing,enforcement}'
 `;
 

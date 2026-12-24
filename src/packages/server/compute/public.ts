@@ -41,7 +41,7 @@ export function publicComputeVmMetadata(
     unconfirmed_stop: _unconfirmedStop,
     unconfirmed_delete: _unconfirmedDelete,
     delete_requested: _deleteRequested,
-    delete_sent: _deleteSent,
+    delete_unsent: _deleteUnsent,
     provider_deleted_at: _providerDeletedAt,
     billing,
     runtime,

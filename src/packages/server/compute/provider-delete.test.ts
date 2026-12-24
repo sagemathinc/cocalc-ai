@@ -12,6 +12,7 @@
 const api = { get: jest.fn(), stop: jest.fn(), delete: jest.fn() };
 const disks = { get: jest.fn(), delete: jest.fn() };
 const wait = jest.fn();
+const done = jest.fn();
 
 jest.mock("@cocalc/cloud/nebius/client", () => ({
   NebiusClient: class {
@@ -63,7 +64,7 @@ const PROVIDERS = {
     place: { provider: "nebius", region: "eu-north1", zone: null },
     instance: (name: string, reconciling = false) =>
       ({ status: { state: { name }, reconciling } }) as any,
-    accepted: { wait } as any,
+    accepted: { wait, done } as any,
   },
 };
 type Provider = keyof typeof PROVIDERS;
@@ -91,7 +92,12 @@ const vm = vmAt("nebius");
 const deployment = process.env.COCALC_COMPUTE_DEPLOYMENT_ID;
 beforeEach(() => {
   process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "test-1";
-  for (const fake of [...Object.values(api), ...Object.values(disks), wait]) {
+  for (const fake of [
+    ...Object.values(api),
+    ...Object.values(disks),
+    wait,
+    done,
+  ]) {
     fake.mockReset();
   }
   api.stop.mockRejectedValue(refused);
@@ -175,7 +181,7 @@ describe("a stop that is refused, before a delete", () => {
 });
 
 describe.each(both)("a failed delete at %s", (provider) => {
-  const { instance } = PROVIDERS[provider];
+  const { instance, accepted } = PROVIDERS[provider];
   const refusedDelete = async (err: unknown) => {
     api.delete.mockRejectedValue(err);
     const failed = await deleteProviderComputeVm(vmAt(provider)).then(
@@ -223,6 +229,40 @@ describe.each(both)("a failed delete at %s", (provider) => {
     api.get.mockRejectedValue(gone);
     expect(await refusedDelete(refused)).toBe(false);
   });
+
+  // (what was refused then is only to look at its operation)
+  it("isn't a refusal once it was accepted, whatever the wait for it is answered, unless it has ended", async () => {
+    api.get.mockResolvedValue(instance("RUNNING"));
+    api.delete.mockResolvedValue(accepted);
+    const failed = async () =>
+      await deleteProviderComputeVm(vmAt(provider)).then(
+        () => undefined,
+        async (err) => await providerRefusedDelete(vmAt(provider), err),
+      );
+    for (const code of [7, 8, 9, 16, 401, 403, 429]) {
+      done.mockReturnValue(false);
+      wait.mockRejectedValue(error("x", { code }));
+      expect([code, await failed()]).toEqual([code, false]);
+    }
+    // it ended without success
+    if (provider === "nebius") {
+      done.mockReturnValue(true);
+      wait.mockRejectedValue(error("Operation failed", { code: 13 }));
+    } else {
+      wait.mockResolvedValue([
+        { name: "op", status: "DONE", error: { errors: [{ code: "IN_USE" }] } },
+      ]);
+    }
+    expect(await failed()).toBe(true);
+  });
+});
+
+it("Nebius is asked once by its client, which would hide an earlier request without an answer", async () => {
+  api.get.mockResolvedValue(instance("RUNNING"));
+  api.delete.mockRejectedValue(refused);
+  await expect(deleteProviderComputeVm(vm)).rejects.toBe(refused);
+  expect(api.delete).toHaveBeenCalledTimes(1);
+  expect(api.delete.mock.calls[0][2]).toEqual({ RetryCount: 0 });
 });
 
 describe.each(both)("a delete at %s", (provider) => {

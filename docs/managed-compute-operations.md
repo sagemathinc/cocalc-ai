@@ -155,11 +155,40 @@ after the end of that funding, `storage_delete_at` in its binding. The notice gi
 that time.) The notice doesn't have the provider's error.
 
 The owner can change their mind and start the VM, which ends the delete: ask them
-before you delete the instance by hand. That is possible only while the instance is
-there for sure: the provider clearly refused the last delete, or it wasn't asked for one
-because the stop before it failed. If it gave no clear answer, the delete may still
-happen (`metadata.delete_sent`), and the VM can't be started. Nor can an expired VM, or
-a course's, and an agent can't do this.
+before you delete the instance by hand. That is possible only while nothing that CoCalc
+sent can still delete the instance (`metadata.delete_unsent`): the provider clearly
+refused every delete so far, or it wasn't asked for one because the stop before it
+failed. Once it gave no clear answer to one, that one may still be carried out, so the
+VM can't be started any more, whatever later tries are answered. The same goes for a VM
+whose delete was begun by a version of CoCalc without this. Nor can an expired VM, or a
+course's, be started, and an agent can't do this.
+
+A version without this doesn't know that a delete can end, and doesn't note what it
+sends. So no hub may run it beside one that does: stop **all** hubs of the bay before
+the first one starts the new version, and likewise before going back. Before going back:
+
+1. While the new version still runs, wait until this has no rows. An older version
+   would delete these VMs, although their owners have started them again:
+
+   ```sql
+   SELECT w.id, w.state, w.resource_id, v.desired_state
+     FROM compute_resource_work w JOIN compute_vms v ON v.id=w.resource_id
+    WHERE w.action='delete' AND w.state IN ('queued','in_progress')
+      AND v.desired_state<>'deleted' AND v.deleted_at IS NULL;
+   ```
+
+2. Stop all hubs, and run it again. If it has rows now, start the new version again and
+   go back to step 1.
+3. Before the older version starts, take the marks away. Otherwise, after the next
+   upgrade, a VM could be started that the older version has asked the provider to
+   delete:
+
+   ```sql
+   UPDATE compute_vms SET metadata=metadata-'delete_unsent'
+    WHERE metadata ? 'delete_unsent' AND deleted_at IS NULL;
+   ```
+
+   VMs whose delete is still refused stay in it, and can't be started any more.
 
 The VMs whose delete was refused, since when, and the last error:
 

@@ -11,6 +11,7 @@ import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import {
   hasNotFoundCode,
   providerErrorCodes,
+  requestIsOver,
 } from "@cocalc/cloud/provider-errors";
 import getLogger from "@cocalc/backend/logger";
 import { execFile } from "node:child_process";
@@ -1042,21 +1043,14 @@ export async function deleteProviderComputeVm(
   });
 }
 
-// An answer (HTTP or gRPC) that the request is refused as it is. Not one that can come
-// after the provider took it (a timeout, an internal error), nor "not found".
-const refusal = (code: number) =>
-  code >= 400
-    ? code < 500 && code !== 404 && code !== 408
-    : [3, 7, 8, 9, 12, 16].includes(code);
-
-/** Whether the provider refused to delete the VM with this error, and still has its
- * instance, which isn't on its way to be deleted. False if that isn't certain. */
+/** Whether this error of deleteProviderComputeVm means that its delete is over, and the
+ * provider still has the instance, which isn't on its way to be deleted. False if that
+ * isn't certain. It says nothing about an earlier delete. */
 export async function providerRefusedDelete(
   vm: ComputeVmRow,
   err: unknown,
 ): Promise<boolean> {
-  const codes = providerErrorCodes(err);
-  if (!codes.length || !codes.every(refusal)) return false;
+  if (!requestIsOver(err)) return false;
   const { creds } = await context(vm.provider, vm.region);
   const { status } = await readInstance(
     getComputeProviderAdapter(vm.provider),

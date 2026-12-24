@@ -49,7 +49,7 @@ import { elapse, observeRunning } from "./funding/__tests__/elapse";
 import { fundingResourceFixtures } from "./funding/__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "./funding/__tests__/rollout-fixture";
 import { ComputeCapacityError } from "./providers/types";
-import { STARTED_VM_METADATA_SQL } from "./contract";
+import { beginDelete, STARTED_VM_METADATA_SQL } from "./contract";
 import { publicComputeVmMetadata } from "./public";
 import {
   ensureComputeScheduledStopSchema,
@@ -3768,11 +3768,11 @@ describe("a stop that the provider does not confirm", () => {
         );
         expect(await enqueueExpiredComputeVms()).toBe(1);
       },
-      // (all that the billing enforcement, or an earlier version, writes)
+      // (as the billing enforcement does it)
       "no reason is known": async (vm: ComputeVmRow) =>
         await getPool().query(
-          "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
-          [vm.id],
+          "UPDATE compute_vms SET desired_state='deleted', state='deleting', metadata=$2 WHERE id=$1",
+          [vm.id, beginDelete(vm).metadata],
         ),
     };
     const refused = async (vm: ComputeVmRow, at: number) => {
@@ -3938,9 +3938,12 @@ describe("a stop that the provider does not confirm", () => {
         idempotency_key: randomUUID(),
       });
       expect(next).toMatchObject({ state: "deleting" });
-      expect(next.metadata).not.toHaveProperty("delete_requested");
+      for (const key of ["delete_requested", "delete_unsent"]) {
+        expect(next.metadata).not.toHaveProperty(key);
+      }
       expect((await getComputeVmById(vm.id))!.metadata).toEqual({
         ...vm.metadata,
+        delete_unsent: true,
         delete_requested: true,
       });
     });
@@ -4118,10 +4121,13 @@ describe("a deleted VM whose billing was not closed", () => {
   });
 
   async function remove(vm: ComputeVmRow, at = deletedAt) {
-    await getPool().query(
-      "UPDATE compute_vms SET desired_state='deleted' WHERE id=$1",
-      [vm.id],
-    );
+    const row = (await getComputeVmById(vm.id))!;
+    if (row.desired_state !== "deleted") {
+      await getPool().query(
+        "UPDATE compute_vms SET desired_state='deleted', metadata=$2 WHERE id=$1",
+        [vm.id, beginDelete(row).metadata],
+      );
+    }
     steps.length = 0;
     await work(vm, "delete", at);
   }
@@ -4956,7 +4962,7 @@ describe("a deleted VM whose billing was not closed", () => {
         for (const key of [
           "unconfirmed_delete",
           "delete_requested",
-          "delete_sent",
+          "delete_unsent",
         ]) {
           expect(metadata).not.toHaveProperty(key);
         }
@@ -5013,7 +5019,7 @@ describe("a deleted VM whose billing was not closed", () => {
       ]);
     });
 
-    it("no start if the provider may have taken the delete, until it clearly refuses", async () => {
+    it("no start once the provider may have taken a delete, whatever later ones are answered", async () => {
       const vm = await runningVm("gcp", ready);
       deleteRefused = false;
       await refuse(vm);
@@ -5023,7 +5029,7 @@ describe("a deleted VM whose billing was not closed", () => {
         expect(delete_failed).toBe(true);
         expect(delete_cancelable).toBeUndefined();
         expect(error).not.toContain(CAN_START);
-        expect(metadata).not.toHaveProperty("delete_sent");
+        expect(metadata).not.toHaveProperty("delete_unsent");
         await expect(start(vm)).rejects.toThrow(CANT_UNDO);
         expect((await row(vm)).desired_state).toBe("deleted");
       };
@@ -5033,9 +5039,76 @@ describe("a deleted VM whose billing was not closed", () => {
       await refuse(vm, deletedAt + MINUTE);
       await uncertain();
       stopFails = undefined;
+      // (nor after a clear refusal: the first one can still be carried out)
       deleteRefused = true;
-      await refuse(vm, deletedAt + 2 * MINUTE);
+      for (const minutes of [2, 3]) {
+        await refuse(vm, deletedAt + minutes * MINUTE);
+        await uncertain();
+      }
+      // asked for again by its owner: it began long ago
+      await deleteVm({
+        account_id: vm.owner_account_id,
+        id_or_name: vm.id,
+        idempotency_key: randomUUID(),
+      });
+      await refuse(vm, deletedAt + 4 * MINUTE);
+      await uncertain();
+    });
+
+    it("refused again and again, and its stop too: a start is possible each time", async () => {
+      const vm = await runningVm("gcp", ready);
+      for (const [minutes, stopRefused] of [
+        [0, false],
+        [1, true],
+        [2, false],
+      ] as const) {
+        stopFails = stopRefused ? REFUSED : undefined;
+        await refuse(vm, deletedAt + minutes * MINUTE);
+        expect(await seen(vm)).toMatchObject({ delete_cancelable: true });
+      }
       await start(vm);
+    });
+
+    describe("begun or tried by an earlier version, which doesn't say what it sent: no start", () => {
+      const cant = async (vm: ComputeVmRow) => {
+        expect((await seen(vm)).delete_cancelable).toBeUndefined();
+        await expect(start(vm)).rejects.toThrow(CANT_UNDO);
+      };
+      const old = { since: new Date(1).toISOString(), error: "x" };
+      const write = async (vm: ComputeVmRow, metadata: object) =>
+        await getPool().query(
+          "UPDATE compute_vms SET metadata=metadata||$2::jsonb WHERE id=$1",
+          [vm.id, JSON.stringify(metadata)],
+        );
+
+      it.each([
+        ["with its note", { unconfirmed_delete: old }],
+        ["without a note", {}],
+      ])("begun, %s", async (_, metadata) => {
+        const vm = await runningVm("gcp", {
+          state: "deleting",
+          desired_state: "deleted",
+        });
+        await write(vm, metadata);
+        await cant(vm);
+        for (const minutes of [1, 2]) {
+          await refuse(vm, deletedAt + minutes * MINUTE);
+          await cant(vm);
+        }
+      });
+
+      it.each([
+        ["the provider refuses", undefined],
+        ["its stop fails", REFUSED],
+      ])("tried in between; and at the next try %s", async (_, fails) => {
+        const vm = await runningVm("gcp", ready);
+        await refuse(vm);
+        await write(vm, { unconfirmed_delete: old });
+        await cant(vm);
+        stopFails = fails;
+        await refuse(vm, deletedAt + MINUTE);
+        await cant(vm);
+      });
     });
 
     it("no start while the provider is asked, nor if the worker is lost then", async () => {
@@ -5082,7 +5155,7 @@ describe("a deleted VM whose billing was not closed", () => {
         const { desired_state, metadata } = await row(vm);
         expect(desired_state).toBe("running");
         expect(metadata).not.toHaveProperty("unconfirmed_delete");
-        expect(metadata).not.toHaveProperty("delete_sent");
+        expect(metadata).not.toHaveProperty("delete_unsent");
       },
     );
 
