@@ -1400,6 +1400,75 @@ describe("NebiusProvider", () => {
   });
 });
 
+describe("NebiusProvider: the disks with an id or a name", () => {
+  const creds = { parentId: "project-1" } as any;
+  const disk = (id: string | undefined, name: string) => ({
+    metadata: { id, name },
+  });
+  const page = (items: object[], nextPageToken = "") => ({
+    items,
+    nextPageToken,
+  });
+  const find = async (spec: { id?: string; name: string }, as = creds) =>
+    await new NebiusProvider().findDisks(spec, as);
+
+  beforeEach(() => {
+    for (const mock of [disksGetMock, disksListMock, disksDeleteMock]) {
+      mock.mockReset();
+    }
+    disksListMock.mockResolvedValue(page([]));
+  });
+
+  it("finds both, each once, on every page", async () => {
+    disksGetMock.mockResolvedValue(disk("d-1", "other-name"));
+    disksListMock
+      .mockResolvedValueOnce(page([disk("d-2", "Box-Boot")], "2"))
+      .mockResolvedValueOnce(page([disk("d-1", "other-name")], "3"))
+      .mockResolvedValueOnce(
+        page([disk("d-3", "box-boot"), disk("d-4", "box-boot-2")]),
+      );
+    expect(await find({ id: "d-1", name: "box-boot" })).toEqual([
+      { id: "d-1", name: "other-name" },
+      { id: "d-2", name: "Box-Boot" },
+      { id: "d-3", name: "box-boot" },
+    ]);
+    expect(disksListMock.mock.calls.map(([r]) => r.pageToken)).toEqual([
+      "",
+      "2",
+      "3",
+    ]);
+  });
+
+  it("finds none only if the API says so by its status", async () => {
+    disksGetMock.mockRejectedValue(
+      Object.assign(new Error("no such disk"), { code: 5 }),
+    );
+    expect(await find({ id: "d-1", name: "box-boot" })).toEqual([]);
+    disksGetMock.mockRejectedValue(new Error("route not found"));
+    await expect(find({ id: "d-1", name: "box-boot" })).rejects.toThrow(
+      "route not found",
+    );
+  });
+
+  it("gives no answer from a list it can't read or without a project", async () => {
+    disksListMock.mockResolvedValue(page([disk(undefined, "box-boot")]));
+    await expect(find({ name: "box-boot" })).rejects.toThrow("without an id");
+    disksListMock.mockResolvedValueOnce(page([], "2"));
+    disksListMock.mockRejectedValueOnce(new Error("page 2 failed"));
+    await expect(find({ name: "box-boot" })).rejects.toThrow("page 2 failed");
+    await expect(find({ name: "box-boot" }, {} as any)).rejects.toThrow(
+      "parentId",
+    );
+  });
+
+  it("deletes the one with the id", async () => {
+    disksGetMock.mockResolvedValue({ ...disk("d-1", "box-boot"), status: {} });
+    disksDeleteMock.mockResolvedValue(diskOp("d-1"));
+    await new NebiusProvider().deleteDiskById("d-1", creds);
+    expect(disksDeleteMock.mock.calls.map(([r]) => r.id)).toEqual(["d-1"]);
+  });
+});
+
 describe("normalizeNebiusInstanceStatus", () => {
   it.each(["CREATING", "UPDATING", "STARTING"])(
     "treats %s as a provider transition",

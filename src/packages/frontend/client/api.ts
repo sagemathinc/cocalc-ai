@@ -93,6 +93,9 @@ async function callApi(
     if (json.code != null) {
       err.code = json.code;
     }
+    if (json.billing_authority_status != null) {
+      err.billing_authority_status = json.billing_authority_status;
+    }
     throw err;
   }
   if (typeof json == "object" && json.errors) {

@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { publicComputeVmMetadata } from "./public";
+import { publicComputeVmMetadata, publicDeletesAt } from "./public";
 
 describe("managed compute public metadata", () => {
   it("does not expose the worker's alert queue, provider creates or conflicting instances", () => {
@@ -29,6 +29,32 @@ describe("managed compute public metadata", () => {
         },
       }),
     ).toEqual({ billing: { funding_mode: "account-prepaid" } });
+  });
+  it("has the date of a deletion, but not why, nor what its owner was told", () => {
+    const metadata = {
+      billing: {
+        funding_mode: "account-prepaid",
+        enforcement: {
+          state: "stopped_billing_blocked",
+          deletion: { delete_at: "2030-01-04T00:00:00.000Z", notices: {} },
+        },
+      },
+    };
+    expect(publicComputeVmMetadata(metadata)).toEqual({
+      billing: { funding_mode: "account-prepaid" },
+    });
+    const vm = { desired_state: "stopped", metadata };
+    const date = "2030-01-04T00:00:00.000Z";
+    expect(publicDeletesAt(vm)).toBe(date);
+    for (const [expires_at, first] of [
+      ["2030-01-03T00:00:00.000Z", "2030-01-03T00:00:00.000Z"],
+      ["2030-01-05T00:00:00.000Z", date],
+    ])
+      expect(publicDeletesAt({ ...vm, expires_at: new Date(expires_at) })).toBe(
+        first,
+      );
+    expect(publicDeletesAt({ ...vm, desired_state: "deleted" })).toBeNull();
+    expect(publicDeletesAt({ desired_state: "stopped" })).toBeNull();
   });
   it("removes every authorized-key snapshot without hiding runtime state", () => {
     expect(

@@ -8,8 +8,7 @@ Leave the server-only database tables out of the browser: @cocalc/util's
 db-schema/index.ts imports "./server-tables" (tables no user or project query
 reaches), and here that one module becomes server-tables-browser.ts, which is
 empty. Node keeps loading everything. Measured Oct 14 2026: about 44 KiB Brotli
-off every page that loads the schema (the notifications and Codex chat
-ultralite routes, and the full app).
+off every page that loads the schema.
 */
 
 import { NormalModuleReplacementPlugin } from "@rspack/core";

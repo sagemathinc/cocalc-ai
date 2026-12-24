@@ -28,10 +28,8 @@ recoverable time depend on the project's runtime and configured schedules.
 
 ## Prepare a disposable example
 
-Use an editable project with Python 3 and enabled snapshots. Open its full
-CoCalc interface; from Essential, use **File actions -> Full CoCalc** on a file
-or **More -> Settings -> Full project settings**. If you do not have a suitable
-project, follow [Create a project](/docs/projects/create-project). Do not run a
+Use an editable project with Python 3 and enabled snapshots. If
+you do not have a suitable project, follow [Create a project](/docs/projects/create-project). Do not run a
 whole-project restore exercise in a project containing other people's work.
 
 Open a project terminal and run this once. It deliberately refuses to reuse
@@ -445,8 +443,7 @@ CSV
 ~~~
 
 In **Files**, open \`quarto-demo\`, create \`report.qmd\`, and replace any
-starter content with the following. Use the full editor; from Essential choose
-**File actions -> Full CoCalc**. Keep \`measurements.csv\` in the same folder
+starter content with the following. Keep \`measurements.csv\` in the same folder
 as \`report.qmd\`.
 
 ~~~markdown

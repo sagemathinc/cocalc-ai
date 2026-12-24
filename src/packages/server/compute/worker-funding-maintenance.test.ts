@@ -425,9 +425,10 @@ it.each([true, false])(
     jest.mocked(getPool).mockReturnValue({ query } as any);
     jest.mocked(volumes.getComputeVolumeById).mockResolvedValue(volume);
     jest.mocked(volumeFunding.hasCourseVolumeFunding).mockReturnValue(true);
+    const refusal = Error("Protected storage");
     jest
       .mocked(volumeFunding.requireCourseVolumeService)
-      .mockRejectedValue(Error("Protected storage"));
+      .mockRejectedValue(refusal);
     jest
       .mocked(provider.inspectProviderComputeVolume)
       .mockResolvedValue(
@@ -438,7 +439,10 @@ it.each([true, false])(
       resource_id: volume.id,
       action: "reconcile_volume",
     } as any);
-    expect(volumeFunding.endCourseVolumeService).toHaveBeenCalledWith(volume);
+    expect(volumeFunding.courseVolumeCheckFailed).toHaveBeenCalledWith(
+      volume,
+      refusal,
+    );
     expect(provider.inspectProviderComputeVolume).toHaveBeenCalledWith(volume);
     expect(provider.ensureProviderComputeVolume).not.toHaveBeenCalled();
     expect(provider.resizeProviderComputeVolume).not.toHaveBeenCalled();

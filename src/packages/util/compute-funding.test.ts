@@ -1,6 +1,8 @@
 import {
+  ComputeFundingError,
   fundingAmount,
   fundingBudgetSummary,
+  isComputeFundingRefusal,
   normalizeCourseFundingDraft,
   validateFundingReservation,
 } from "./compute-funding";
@@ -151,4 +153,18 @@ describe("course allocation proposals", () => {
       }),
     ).toThrow();
   });
+});
+
+it("knows a refusal by its code, also from another bay", () => {
+  const refusal = new ComputeFundingError("funding_unavailable", "no");
+  const relayed = Object.assign(new Error("no"), { code: refusal.code });
+  for (const err of [refusal, relayed])
+    expect(isComputeFundingRefusal(err)).toBe(true);
+  for (const err of [
+    new Error("funding_unavailable"),
+    Object.assign(new Error("timeout"), { code: 408 }),
+    Object.assign(new Error("closed"), { code: "toString" }),
+    undefined,
+  ])
+    expect(isComputeFundingRefusal(err)).toBe(false);
 });

@@ -990,6 +990,55 @@ export class NebiusProvider implements CloudProvider {
     await deleteDiskWithRetry(client, observed.id, "managed-compute-volume");
   }
 
+  /** The disks that have this id, or exactly this name (names that differ only in
+   * case are the same). Strictly: only the API's typed not-found status means that
+   * there is no disk with the id, and every page of the list is read. */
+  async findDisks(
+    spec: { id?: string; name: string },
+    creds: NebiusProviderCreds,
+  ): Promise<{ id: string; name: string }[]> {
+    await using client = new NebiusClient(creds);
+    const parentId = client.parentId();
+    if (!parentId) throw new Error("nebius parentId is required");
+    const found = new Map<string, string>();
+    if (spec.id) {
+      try {
+        const disk = await client.disks.get(
+          GetDiskRequest.create({ id: spec.id }),
+        );
+        found.set(spec.id, disk.metadata?.name ?? "");
+      } catch (err) {
+        if (!hasNotFoundCode(err)) throw err;
+      }
+    }
+    let pageToken = "";
+    do {
+      const page = await client.disks.list(
+        ListDisksRequest.create({
+          parentId,
+          pageSize: Long.fromNumber(999),
+          pageToken,
+        }),
+      );
+      for (const { metadata } of page.items ?? []) {
+        const name = metadata?.name ?? "";
+        if (name.toLowerCase() !== spec.name.toLowerCase()) continue;
+        if (!metadata?.id) {
+          throw new Error(`nebius disk '${name}' is listed without an id`);
+        }
+        found.set(metadata.id, name);
+      }
+      pageToken = page.nextPageToken ?? "";
+    } while (pageToken);
+    return [...found].map(([id, name]) => ({ id, name }));
+  }
+
+  /** Delete a disk once it is detached. One that is missing is no error. */
+  async deleteDiskById(id: string, creds: NebiusProviderCreds): Promise<void> {
+    await using client = new NebiusClient(creds);
+    await deleteDiskWithRetry(client, id, undefined);
+  }
+
   async listPersistentDisks(
     creds: NebiusProviderCreds,
     opts?: { namePrefix?: string },

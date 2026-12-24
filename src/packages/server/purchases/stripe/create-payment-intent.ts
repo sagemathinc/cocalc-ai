@@ -9,9 +9,10 @@ import {
   currentStripeSite,
   normalizeStripeLineItems,
 } from "./util";
-import type {
-  LineItem,
-  PaymentIntentCancelReason,
+import {
+  type LineItem,
+  type PaymentIntentCancelReason,
+  PAYMENT_NOT_STARTED,
 } from "@cocalc/util/stripe/types";
 import {
   alertUncreditedSucceededPayment,
@@ -35,6 +36,22 @@ import { assertBusinessTaxIdForPurchase } from "./business-tax-id-gate";
 
 const logger = getLogger("purchases:stripe:create-payment-intent");
 const INVOICE_PAYMENT_EXPAND = ["payments.data.payment.payment_intent"];
+
+// Tells the browser that nothing was charged, so that it can start a new
+// purchase instead of repeating this one.
+function paymentNotStarted(message: string): Error {
+  return Object.assign(Error(message), { code: PAYMENT_NOT_STARTED });
+}
+
+// Whether Stripe itself answered that it refused the request. After a timeout, a
+// lost connection or an error in Stripe, the request can have been done.
+function isRefusedByStripe(err: any): boolean {
+  return (
+    err?.type === "StripeInvalidRequestError" &&
+    err.statusCode === 400 &&
+    !!err.requestId
+  );
+}
 
 export default async function createPaymentIntent({
   account_id,
@@ -197,15 +214,20 @@ export default async function createPaymentIntent({
         })
       : await stripe.invoices.finalizeInvoice(invoice.id, finalizeParams);
   } catch (err) {
+    if ((taxIdStatus.required || requireAddress) && !isRefusedByStripe(err)) {
+      throw Error(
+        `CoCalc could not find out if this payment was prepared. Please check the payment status panel before you try again. ${err}`,
+      );
+    }
     if (taxIdStatus.required) {
       // Never an untaxed sale in the EU or the UK: the fallback below is only
       // for customers whose country is unknown.
-      throw Error(
+      throw paymentNotStarted(
         `CoCalc could not calculate tax for this purchase. Please check your name and address and try again. ${err}`,
       );
     }
     if (requireAddress) {
-      throw Error(
+      throw paymentNotStarted(
         `Name and address are required before checkout so CoCalc can calculate tax. Please add your name and address and try again. ${err}`,
       );
     }

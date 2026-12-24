@@ -90,11 +90,12 @@ export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
   !deletableUnstopped(vm);
 
 // The metadata of a VM that is started: without the notes of a stop, and of a delete,
-// before, and without the count of the stop's tries. Written together with the start's
-// intent: the next stop, or a delete, has its own time and its own tries.
+// before, without the count of the stop's tries, and without what was decided and told
+// when it couldn't be paid (it can be now). Written together with the start's intent:
+// the next stop, or a delete, has its own time and its own tries, and its own notices.
 export const STARTED_VM_METADATA_SQL = `
   (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}')
-    #- '{provider_observation,incomplete_stop_attempts}'
+    #- '{provider_observation,incomplete_stop_attempts}' #- '{billing,enforcement}'
 `;
 
 export function isComputeVmV2(

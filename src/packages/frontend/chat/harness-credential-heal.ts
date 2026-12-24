@@ -40,7 +40,7 @@ export async function healedHarnessCredential(options: {
 }): Promise<AcpHarnessCredential | undefined> {
   const { accountId, projectId, threadKey } = options;
   // Use the latest choice, which may have been made on another device.
-  await fetchPaymentSelectionForSend(options);
+  await fetchPaymentSelectionForSend({ ...options, provider: "claude-code" });
   const selection = readHarnessCredentialSelection(options);
   if (
     !projectId ||
@@ -63,6 +63,7 @@ export async function healedHarnessCredential(options: {
       projectId,
       threadKey,
       credential: next,
+      automatic: true,
     });
     return next;
   } catch {

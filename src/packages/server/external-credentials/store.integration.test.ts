@@ -45,8 +45,13 @@ describeDb("account Codex subscription default identity", () => {
     scope: "account" as const,
     owner_account_id: accountId,
   };
-  const create = (payload: string, establishDefault = false) =>
+  const create = (
+    payload: string,
+    establishDefault = false,
+    opts: Partial<Parameters<typeof createExternalCredential>[0]> = {},
+  ) =>
     createExternalCredential({
+      ...opts,
       selector,
       payload,
       defaultMetadataKey: establishDefault
@@ -94,10 +99,64 @@ describeDb("account Codex subscription default identity", () => {
     expect(designated?.id).toBe(b.id);
   });
 
-  test("a revoked default remains a tombstone when B is added", async () => {
+  const remove = (id: string) =>
+    revokeExternalCredential({ id, owner_account_id: accountId });
+  const designations = async () =>
+    (
+      await getPool().query(
+        `SELECT id FROM external_credentials
+         WHERE owner_account_id=$1 AND metadata->>$2 = 'true'`,
+        [accountId, CODEX_SUBSCRIPTION_DEFAULT_METADATA_KEY],
+      )
+    ).rows.map(({ id }) => id);
+
+  test("a new sign-in becomes the default if the default was removed", async () => {
     const a = await create("A", true);
-    await revokeExternalCredential({ id: a.id, owner_account_id: accountId });
+    await create("B", true);
+    await remove(a.id);
+    const c = await create("C", true);
+    expect(await designations()).toEqual([c.id]);
+    expect((await getExternalCredential({ selector }))?.payload).toBe("C");
+    // And from then on it is a default like any other.
+    await create("D", true);
+    expect(await designations()).toEqual([c.id]);
+  });
+
+  test("signing in again to a connected account makes that the default if the default was removed", async () => {
+    const again = {
+      metadata: { provider_account_id: "b" },
+      deduplicateMetadata: { key: "provider_account_id", value: "b" },
+    };
+    const a = await create("A", true);
+    const b = await create("B", true, again);
+    expect(await create("B2", true, again)).toEqual({
+      id: b.id,
+      created: false,
+    });
+    expect(await designations()).toEqual([a.id]);
+    await remove(a.id);
+    expect(await create("B3", true, again)).toEqual({
+      id: b.id,
+      created: false,
+    });
+    expect(await designations()).toEqual([b.id]);
+    expect((await getExternalCredential({ selector }))?.payload).toBe("B3");
+  });
+
+  test("a sign-in that is refused leaves the designation as it was", async () => {
+    const a = await create("A", true);
+    await create("B", true);
+    await remove(a.id);
+    await expect(create("C", true, { maxActive: 1 })).rejects.toThrow(
+      "at most 1 active",
+    );
+    expect(await designations()).toEqual([a.id]);
+  });
+
+  test("a removed default is not replaced by one that was connected before", async () => {
+    const a = await create("A", true);
     const b = await create("B", true);
+    await remove(a.id);
     const update = jest.fn(async () => ({ payload: "changed" }));
 
     const designated = await ensureDefaultExternalCredential({
@@ -124,29 +183,13 @@ describeDb("account Codex subscription default identity", () => {
     ).toBeNull();
   });
 
-  test("concurrent migration, Add and revoke retain A as the sole designation", async () => {
+  test("adding and removing at the same time leave one designation", async () => {
     const a = await create("A");
-    await Promise.all([
-      create("B", true),
-      revokeExternalCredential({ id: a.id, owner_account_id: accountId }),
-    ]);
-
-    const rows = (
-      await getPool().query(
-        `SELECT id, metadata, revoked FROM external_credentials
-         WHERE owner_account_id=$1`,
-        [accountId],
-      )
-    ).rows;
-    expect(
-      rows.filter(
-        ({ metadata }) =>
-          metadata?.[CODEX_SUBSCRIPTION_DEFAULT_METADATA_KEY] === true,
-      ),
-    ).toHaveLength(1);
-    expect(rows.find(({ id }) => id === a.id)).toMatchObject({
-      metadata: { [CODEX_SUBSCRIPTION_DEFAULT_METADATA_KEY]: true },
-    });
+    const [b] = await Promise.all([create("B", true), remove(a.id)]);
+    // B only if A was removed first.
+    const designated = await designations();
+    expect(designated).toHaveLength(1);
+    expect([a.id, b.id]).toContain(designated[0]);
     expect(
       (
         await ensureDefaultExternalCredential({
@@ -154,7 +197,7 @@ describeDb("account Codex subscription default identity", () => {
           metadataKey: CODEX_SUBSCRIPTION_DEFAULT_METADATA_KEY,
         })
       )?.id,
-    ).toBe(a.id);
+    ).toBe(designated[0]);
   });
 });
 
