@@ -57,13 +57,13 @@ export const PROJECTS_ENTRIES: DocsEntry[] = [
     ),
     lastReviewed: "2026-09-11",
     noActionReason:
-      "The walkthrough starts from the linked Essential projects page and uses files chosen by the reader.",
+      "The walkthrough starts from the linked Projects page and uses files chosen by the reader.",
     searchKeywords:
-      "essential research handoff resume reviewer notebook saved output recent browser coauthor",
+      "research handoff resume reviewer notebook saved output browser coauthor",
     slug: "projects/research-handoff",
     status: "ready",
     summary:
-      "Create and check a small analysis in Essential, save its context, and let a collaborator or viewer pick it up.",
+      "Create and check a small analysis, save its context, and let a collaborator or viewer pick it up.",
     title: "Start and hand off a research task",
   },
   {
