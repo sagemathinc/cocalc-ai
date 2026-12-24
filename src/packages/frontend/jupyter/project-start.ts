@@ -13,6 +13,14 @@ import {
  * hub is asked if a start is under way at all. */
 export const NO_START_MS = 10_000;
 
+/** For so long (ms) it waits at most while nobody can tell: the hub doesn't answer
+ * that question, or the project stays in a state that should soon end. */
+export const UNCLEAR_START_MS = 120_000;
+
+/** (a start may follow. The hub hardly ever stores these: mostly it goes on saying
+ * "running" until the project is stopped, and then "opened") */
+const PASSING_STATES = ["stopping", "opening", "unarchiving"];
+
 /** No start of the project is under way: waiting for it would never end. */
 export class ProjectNotRunningError extends Error {
   constructor() {
@@ -74,14 +82,14 @@ export async function ensureProjectRunningForJupyter({
   // The state alone doesn't tell: it is "opened" or "archived" until the project's
   // host is done with what comes before "starting" (after the stop of a restart, or
   // as somebody else starts the project), which can take long on a busy host.
-  const isStartUnderWay = async (): Promise<boolean> => {
+  const isStartUnderWay = async (): Promise<boolean | undefined> => {
     try {
       const op = await (getActiveOperation ?? defaultGetActiveOperation)(
         project_id,
       );
       return op?.action === "start" || op?.action === "restart";
     } catch {
-      return true; // (nobody knows)
+      return undefined; // (nobody knows)
     }
   };
   const freshState = await getFreshProjectState();
@@ -112,18 +120,24 @@ export async function ensureProjectRunningForJupyter({
     started = true;
   }
   let idleSince: number | undefined;
+  let askAt = 0;
+  let isPassing = false;
   await until(
     async () => {
       if (isClosed()) return true;
       let isOver = false;
-      if (idleSince != null && Date.now() - idleSince >= NO_START_MS) {
+      if (idleSince != null && Date.now() >= askAt) {
         // (asked before the state: a start may end in between)
-        if (await isStartUnderWay()) {
+        const underWay = await isStartUnderWay();
+        if (isClosed()) return true;
+        askAt = Date.now() + NO_START_MS;
+        if (underWay) {
           idleSince = undefined;
         } else {
-          isOver = true;
+          isOver =
+            (underWay === false && !isPassing) ||
+            Date.now() - idleSince >= UNCLEAR_START_MS;
         }
-        if (isClosed()) return true;
       }
       const freshState = await getFreshProjectState();
       if (isClosed()) return true;
@@ -141,10 +155,15 @@ export async function ensureProjectRunningForJupyter({
         store.get_state(project_id) === "starting"
       ) {
         idleSince = undefined;
-      } else if (isOver) {
-        throw new ProjectNotRunningError();
       } else {
-        idleSince ??= Date.now();
+        const wasPassing = isPassing;
+        isPassing = PASSING_STATES.includes(freshState ?? "");
+        if (idleSince == null || isPassing !== wasPassing) {
+          idleSince = Date.now();
+          askAt = idleSince + NO_START_MS;
+        } else if (isOver) {
+          throw new ProjectNotRunningError();
+        }
       }
       await waitForProjectStoreChangeOrTimeout(store);
       return false;

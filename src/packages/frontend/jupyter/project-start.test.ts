@@ -6,6 +6,7 @@ import {
   ensureProjectRunningForJupyter,
   NO_START_MS,
   ProjectNotRunningError,
+  UNCLEAR_START_MS,
 } from "./project-start";
 
 class ProjectsStore extends EventEmitter {
@@ -420,6 +421,115 @@ describe("ensureProjectRunningForJupyter", () => {
           ["running", 10],
         ],
         operations: [["offline", 70]],
+      });
+      expect(error).toBeUndefined();
+      expect(result).toBeTruthy();
+    });
+
+    it("ends after a while, if the hub never says if a start is under way", async () => {
+      const { error, after, getActiveOperation } = await wait({
+        states: [["opened", 600]],
+        operations: [["offline", 600]],
+      });
+      expect(error).toBeInstanceOf(ProjectNotRunningError);
+      expect(after).toBeGreaterThanOrEqual(UNCLEAR_START_MS / 1000);
+      expect(after).toBeLessThan(UNCLEAR_START_MS / 1000 + seconds + 3);
+      expect(getActiveOperation.mock.calls.length).toBeLessThan(15);
+    });
+
+    it("counts anew after the hub has said that a start is under way", async () => {
+      const { result, error } = await wait({
+        states: [
+          ["opened", 360],
+          ["running", 10],
+        ],
+        operations: [
+          ["restart", 150],
+          ["offline", 60],
+          ["restart", 90],
+          ["offline", 70],
+        ],
+      });
+      expect(error).toBeUndefined();
+      expect(result).toBeTruthy();
+    });
+
+    it("ends soon after the hub does say that no start is under way", async () => {
+      const { error, after } = await wait({
+        states: [["opened", 600]],
+        operations: [
+          ["offline", 35],
+          [null, 600],
+        ],
+      });
+      expect(error).toBeInstanceOf(ProjectNotRunningError);
+      expect(after).toBeGreaterThanOrEqual(35);
+      expect(after).toBeLessThan(35 + seconds + 3);
+    });
+
+    it.each(["stopping", "opening", "unarchiving"])(
+      "goes on while it is %s",
+      async (state) => {
+        const { result, error } = await wait({
+          states: [
+            [state, 60],
+            // (what comes next has its own time)
+            ["opened", seconds - 3],
+            ["starting", 60],
+            ["running", 10],
+          ],
+          store: new ProjectsStore("opened"),
+        });
+        expect(error).toBeUndefined();
+        expect(result).toBeTruthy();
+      },
+    );
+
+    // (whenever in between two questions that is)
+    it.each([56, 59, 62, 65, 68])(
+      "gives a start time to follow after a stop that took %s seconds",
+      async (stop) => {
+        const { result, error } = await wait({
+          states: [
+            ["stopping", stop],
+            ["opened", seconds - 2],
+            ["running", 10],
+          ],
+        });
+        expect(error).toBeUndefined();
+        expect(result).toBeTruthy();
+      },
+    );
+
+    it("ends, if it is stopped for good after a slow stop", async () => {
+      const { error, after } = await wait({
+        states: [
+          ["stopping", 60],
+          ["opened", 60],
+        ],
+      });
+      expect(error).toBeInstanceOf(ProjectNotRunningError);
+      expect(after).toBeGreaterThanOrEqual(60 + seconds);
+      expect(after).toBeLessThan(60 + seconds + 3);
+    });
+
+    it("ends after a while, if it never gets beyond stopping", async () => {
+      const { error, after } = await wait({ states: [["stopping", 600]] });
+      expect(error).toBeInstanceOf(ProjectNotRunningError);
+      expect(after).toBeGreaterThanOrEqual(UNCLEAR_START_MS / 1000);
+      expect(after).toBeLessThan(UNCLEAR_START_MS / 1000 + seconds + 3);
+    });
+
+    it("goes on for as long as a restart takes, also if its stop is very slow", async () => {
+      const { result, error } = await wait({
+        states: [
+          ["stopping", 400],
+          ["opened", 200],
+          ["starting", 60],
+          ["running", 10],
+        ],
+        operations: [["restart", 670]],
+        store: new ProjectsStore("running"),
       });
       expect(error).toBeUndefined();
       expect(result).toBeTruthy();
