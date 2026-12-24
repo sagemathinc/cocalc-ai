@@ -1303,7 +1303,6 @@ ${await support()}`;
       await notifyReleasedPayment({
         account_id,
         payment_intent_id: paymentIntent.id,
-        amount,
         credit_id,
         reason,
         err,
@@ -1394,28 +1393,39 @@ ${await support()}
   return credit_id;
 }
 
-// Tell the person, and the admins, that nothing was bought. Never throws.
+// Tell the person, and the admins, that nothing was bought. Never throws, and
+// the admins are told also if the message to the person can't be written or sent.
 async function notifyReleasedPayment({
   account_id,
   payment_intent_id,
-  amount,
   credit_id,
   reason,
   err,
 }: {
   account_id: string;
   payment_intent_id: string;
-  amount: MoneyValue;
   credit_id: number;
   reason: string;
   err: Error;
 }): Promise<void> {
+  let balance = "";
   try {
+    balance = `, which is now ${moneyToCurrency(
+      moneyRound2Down(toDecimal(await getBalance({ account_id }))),
+    )}`;
+  } catch (balanceErr) {
+    logger.debug(
+      `WARNING: unable to get the balance for the message about payment ${payment_intent_id} -- ${balanceErr}`,
+    );
+  }
+  let sent: string;
+  try {
+    // No amount of the payment: what we know is without the tax.
     const body = `
-You made a payment of ${moneyToCurrency(amount)} to ${reason}. This was not possible: ${err.message}.
+You made a payment to ${reason}. This was not possible: ${err.message}.
 
-Nothing was bought with this payment. The whole amount is now credit on your account
-(purchase id=${credit_id}), and you can use it for any purchase.
+Nothing was bought with this payment. Its amount is no longer reserved and counts toward
+your account balance${balance} (purchase id=${credit_id}). You can use your balance for any purchase.
 
 - Your purchases: ${await url("settings", "purchases")}
 
@@ -1425,16 +1435,24 @@ ${await support()}
 `;
     await send({
       to_ids: [account_id],
-      subject: `Your ${moneyToCurrency(amount)} Payment Is Now Account Credit`,
+      subject: "Your Payment Is Now Account Credit",
       body,
     });
-    adminAlert({
-      subject: "User Payment Turned Into Account Credit",
-      body: `The purchase of payment intent id ${payment_intent_id} for the user with account_id=${account_id} was refused, and trying again is no use. Its money is ordinary account credit now.\n\n## Message sent to user:\n\n${body}`,
-    });
+    sent = `## Message sent to user:\n\n${body}`;
   } catch (messageErr) {
     logger.debug(
       `WARNING: unable to send notification that payment ${payment_intent_id} was released -- ${messageErr}`,
+    );
+    sent = `The message to the user could NOT be sent: ${messageErr}`;
+  }
+  try {
+    await adminAlert({
+      subject: "A User Payment Did Not Buy Anything",
+      body: `The purchase of payment intent id ${payment_intent_id} for the user with account_id=${account_id} was refused (${err.message}), and trying again is no use. Its money is no longer reserved and counts toward the account balance (purchase id=${credit_id}).\n\n${sent}`,
+    });
+  } catch (alertErr) {
+    logger.debug(
+      `WARNING: unable to alert the admins that payment ${payment_intent_id} was released -- ${alertErr}`,
     );
   }
 }
