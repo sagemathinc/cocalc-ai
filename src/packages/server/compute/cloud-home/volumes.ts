@@ -112,6 +112,7 @@ export interface CloudVolume extends HubHeadVolume {
   stop_attempt_at: Date | null;
   /** tries of that final save */
   stop_attempts: number;
+  keep_disk_at: Date | null;
   /** the owner agreed to lose what isn't saved, knowing of this last good save */
   discard_agreed_at: Date | null;
   discard_agreed_by: string | null;
@@ -147,7 +148,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   last_restored_instance, released_instance, released_because, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
   save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
-  stop_attempt_at, stop_attempts, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
+  stop_attempt_at, stop_attempts, keep_disk_at, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
@@ -981,6 +982,7 @@ export async function confirmCloudVolumeSave(
       discard_agreed_at: null,
       discard_agreed_by: null,
       discard_shown_save_at: null,
+      keep_disk_at: null,
       ...ALL_WELL,
     }),
   );
@@ -1022,7 +1024,9 @@ export async function countCloudVolumeAttempt(
 }
 
 /** A push from this server failed. Not for one that is only unconfirmed. `counted`:
- * countCloudVolumeAttempt has counted this try already. */
+ * countCloudVolumeAttempt has counted this try already.
+ * If the volume waits for an operator, it goes on waiting, for the same reason: another
+ * failure, such as a lost connection, says nothing about whether that is repaired. */
 export async function recordCloudVolumeSaveFailure(
   id: string,
   instance: string,
@@ -1037,8 +1041,12 @@ export async function recordCloudVolumeSaveFailure(
       last_push_error_at: NOW,
       ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
       ...(counted ? {} : oneMore(v, instance)),
-      save_waits_for: waits_for,
-      error: errorText(error, "saving /home failed"),
+      ...(v.save_waits_for === "operator" && waits_for !== "operator"
+        ? {}
+        : {
+            save_waits_for: waits_for,
+            error: errorText(error, "saving /home failed"),
+          }),
     }),
   );
   return applied;

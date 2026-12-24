@@ -83,7 +83,9 @@ export type FinalSaveResult =
   /** Nobody pays, and the save fails for a reason that only an operator can remove. Stop
    * the server, but its disk must be kept until a person has looked: the admins are told,
    * and the docs say what they can do. It still has /home: started again with that disk
-   * (after cancelFinalSave), it goes on where it was. */
+   * (after cancelFinalSave), it goes on where it was. The answer stays the same, also once
+   * the cause is repaired, until that start, a good save, or an agreement to give up what
+   * isn't saved. */
   | { action: "stop-keep-disk"; last_good_save_at: Date | null }
   /** Keep the server, let its user in again, and call this again then. Without a time:
    * once a save has worked or the owner has agreed. */
@@ -116,7 +118,27 @@ export async function finalSaveCloudHome(
     (await wanted())
       ? await letGo(instance, stop_id, because)
       : { action: "cancelled" };
+  const keepDisk = async (): Promise<FinalSaveResult> => {
+    if (!(await wanted())) return { action: "cancelled" };
+    const v = await update(id, instance, (v) =>
+      v.stop_id === stop_id &&
+      !v.keep_disk_at &&
+      v.save_waits_for === "operator"
+        ? // (the server costs nothing any more)
+          { keep_disk_at: NOW, ...endUnpaidTime(v, Date.now()) }
+        : {},
+    );
+    if (v.stop_id !== stop_id) return { action: "cancelled" };
+    return v.keep_disk_at
+      ? { action: "stop-keep-disk", last_good_save_at: lastGoodSaveAt(v) }
+      : // (a save has worked meanwhile)
+        { action: "keep-running", try_again_at: new Date() };
+  };
   if (discardAgreed(volume)) return await finish("discarded");
+  if (volume.keep_disk_at) {
+    if (volume.save_waits_for === "operator") alertAdmins(volume, true);
+    return await keepDisk();
+  }
 
   // (it reads the row also if nothing is counted: a try has changed that)
   const count = async (paid: number | undefined, unpaid_ms: number) =>
@@ -182,18 +204,7 @@ export async function finalSaveCloudHome(
     alertAdmins(volume, next === "keep-disk");
   }
   if (next === "stop") return await finish("no-credit");
-  if (next === "keep-disk") {
-    // (the server costs nothing any more)
-    volume = await update(id, instance, (v) =>
-      v.stop_id === stop_id ? endUnpaidTime(v, Date.now()) : {},
-    );
-    return (await wanted())
-      ? {
-          action: "stop-keep-disk",
-          last_good_save_at: lastGoodSaveAt(volume),
-        }
-      : { action: "cancelled" };
-  }
+  if (next === "keep-disk") return await keepDisk();
   return {
     action: "keep-running",
     try_again_at: next === "try" ? new Date() : next.wait_until,
@@ -251,6 +262,7 @@ const noStop = (v: CloudVolume) => ({
   stop_requested_at: null,
   stop_attempt_at: null,
   stop_attempts: 0,
+  keep_disk_at: null,
   discard_agreed_at: null,
   discard_agreed_by: null,
   discard_shown_save_at: null,
@@ -434,7 +446,8 @@ async function letGo(
   const holds = (v: CloudVolume) =>
     because === "discarded"
       ? discardAgreed(v)
-      : because === "saved" || v.save_waits_for !== "operator";
+      : because === "saved" ||
+        (v.save_waits_for !== "operator" && !v.keep_disk_at);
   const released = await releaseCloudVolumeInstance(
     instance,
     because,

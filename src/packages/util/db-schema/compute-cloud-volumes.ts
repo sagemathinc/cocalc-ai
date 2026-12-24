@@ -177,6 +177,10 @@ Table({
       type: "integer",
       desc: "How often it was attempted for stop_instance. Unlike `attempts`, the saves that are made while a stop waits don't reset it.",
     },
+    keep_disk_at: {
+      type: "timestamp",
+      desc: "When stop_instance was to be stopped with its disk kept, because only an operator could remove what made its final save fail. Stays, also once that is repaired, until the stop is cancelled, a save works, or its unsaved changes are given up by agreement.",
+    },
     discard_agreed_at: {
       type: "timestamp",
       desc: "When the owner agreed that stop_instance is stopped although its final save failed. Void once the stop is cancelled.",

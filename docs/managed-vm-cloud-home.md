@@ -329,7 +329,9 @@ the row says who has to act (`save_waits_for`):
 | `owner`          | a file is too large, `/home` is empty or isn't the restored folder                                                                               | the owner's request, and the final save              |
 | `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it |
 
-A confirmed save ends both, and so does a restore on a new server. After looking at a
+A confirmed save ends both, and so does a restore on a new server. Another failure
+doesn't end the wait for an operator, nor replace its reason: a lost connection doesn't
+mean that the cause is repaired. After looking at a
 volume whose VM still runs, an operator lets it save again in the database of the
 volume's owning bay:
 
@@ -380,10 +382,13 @@ cause may be repaired by now.
 **`stop-keep-disk`**: the server is stopped, but nothing is given up. Its disk must be
 kept until a person has looked, because that failure isn't the owner's fault. `/home`
 isn't let go, so if the server is started again with that disk (after `cancelFinalSave`),
-it goes on where it was. Once the cause is repaired, the statement in
-[Restoring and saving](#restoring-and-saving) lets it save again. If nothing on the disk
-is worth keeping, or it was saved by hand, an operator gives it up in the owner's place,
-in the database of the volume's owning bay. The next `finalSaveCloudHome` then answers
+it goes on where it was. That is stored (`keep_disk_at`), and the answer stays the same
+until that start, a save that works, or an agreement to give up what isn't saved. So once
+the cause is repaired, the statement in [Restoring and saving](#restoring-and-saving)
+lets the volume save again, but doesn't give up the disk: it is kept until the owner
+starts the VM. If nothing on the disk is worth keeping, or it was saved by hand, an
+operator gives it up in the owner's place, in the database of the volume's owning bay.
+The next `finalSaveCloudHome` then answers
 `stop`, and it is on record who did that:
 
 ```sql

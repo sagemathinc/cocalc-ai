@@ -932,6 +932,102 @@ describe("a save that fails while nobody pays", () => {
       });
     });
 
+    // the day's hour is used up, so this one try is all that the stop gets
+    const used = `unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), unpaid_ms=${60 * MINUTE}`;
+
+    test("also if that try fails for another reason, which may pass", async () => {
+      const why = "Saving /home failed: someone else saved";
+      for (const fails of [
+        (command: string) => {
+          if (command.includes(" push ")) throw new Error("timeout");
+        },
+        (command: string) =>
+          command.includes("quiesce:") ? { exit_code: 1 } : undefined,
+        (command: string) =>
+          command.startsWith("python3") ? { exit_code: 96 } : undefined,
+      ]) {
+        jest.mocked(adminAlert).mockReset();
+        const { vm, server } = await saved();
+        await setVolume(
+          vm,
+          `save_waits_for='operator', attempts=1, error='${why}', ${used}`,
+        );
+        server.intercept = fails;
+        expect(await finalSave(server, opts)).toMatchObject({
+          action: "stop-keep-disk",
+        });
+        expect(alerts()).toHaveLength(1);
+        // (what the operator has to look at is still there)
+        expect(await volumeOf(vm)).toMatchObject({
+          restored_instance: server.instance,
+          save_waits_for: "operator",
+          error: why,
+          stop_attempts: 1,
+        });
+      }
+    });
+
+    test("the repair alone doesn't give up the disk, whatever time is left", async () => {
+      const repair = "save_waits_for=NULL, attempts=0";
+      for (const time of [used, "unpaid_ms=0, unpaid_usd=0"]) {
+        const { vm, volume, server } = await saved();
+        const { head } = volume;
+        elsewhere(volume);
+        const kept = await finalSave(server, opts);
+        expect(kept).toMatchObject({ action: "stop-keep-disk" });
+        await setVolume(vm, `${repair}, ${time}`);
+        const commands = server.commands.length;
+        for (const paidTimeLeft of [unpaid, paid, async () => undefined]) {
+          await elapse(vm, 100 * MINUTE);
+          expect(await finalSave(server, { paidTimeLeft })).toMatchObject({
+            action: "stop-keep-disk",
+          });
+        }
+        // (the server is stopped: nothing is tried there, and nobody has to act)
+        expect(server.commands).toHaveLength(commands);
+        expect(alerts()).toHaveLength(1);
+        jest.mocked(adminAlert).mockReset();
+        // the owner starts the VM: it goes on, and so does the next stop
+        volume.head = head;
+        expect(await cancelFinalSave(server.instance)).toBe("cancelled");
+        server.write("later.txt");
+        expect(await finalSave(server, opts)).toMatchObject({
+          because: "saved",
+        });
+        expect(volume.files).toEqual(["later.txt", "notes.txt"]);
+      }
+    });
+
+    test("nor does a call that was under way when that was decided", async () => {
+      const { vm, volume, server } = await saved();
+      volume.say(FAILS);
+      await finalSave(server, opts);
+      await elapse(vm, 100 * MINUTE);
+      const stillWanted = async () => {
+        await setVolume(vm, "keep_disk_at=NOW()");
+        return true;
+      };
+      expect(await finalSave(server, { ...opts, stillWanted })).toMatchObject({
+        action: "keep-running",
+      });
+      expect(await finalSave(server, opts)).toMatchObject({
+        action: "stop-keep-disk",
+      });
+    });
+
+    test("a save that works after all ends it, and the stop goes on", async () => {
+      const { vm, volume, server } = await saved();
+      const { head } = volume;
+      elsewhere(volume);
+      await finalSave(server, opts);
+      volume.head = head;
+      await setVolume(vm, "save_waits_for=NULL, attempts=0");
+      expect(await saveCloudHome(server, "timer")).toEqual({ kind: "saved" });
+      expect((await volumeOf(vm)).keep_disk_at).toBe(null);
+      await elapse(vm, 3 * MINUTE);
+      expect(await finalSave(server, opts)).toMatchObject({ because: "saved" });
+    });
+
     test("an operator who has looked gives it up with the statement in the docs", async () => {
       const { vm, volume, server } = await saved();
       elsewhere(volume);
