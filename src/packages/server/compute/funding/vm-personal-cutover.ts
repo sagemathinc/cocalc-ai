@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { PoolClient } from "@cocalc/database/pool";
 import type { ComputeVmFundingBinding } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
+import { STARTED_VM_METADATA_SQL } from "../contract";
 import { insertComputeInstance } from "../db";
 import { applyPersonalVolumeBinding } from "./volume-personal";
 
@@ -18,7 +19,7 @@ export async function enqueuePersonalTransition(
   operation: string,
 ): Promise<void> {
   await db.query(
-    `UPDATE compute_vms SET desired_state=$2,state=CASE WHEN state='stopped' AND $2='stopped' THEN state ELSE $3 END,updated_at=clock_timestamp() WHERE id=$1 AND desired_state<>'deleted'`,
+    `UPDATE compute_vms SET desired_state=$2,state=CASE WHEN state='stopped' AND $2='stopped' THEN state ELSE $3 END,metadata=CASE WHEN $2='running' THEN ${STARTED_VM_METADATA_SQL} ELSE metadata END,updated_at=clock_timestamp() WHERE id=$1 AND desired_state<>'deleted'`,
     [
       vmId,
       action === "stop" ? "stopped" : "running",

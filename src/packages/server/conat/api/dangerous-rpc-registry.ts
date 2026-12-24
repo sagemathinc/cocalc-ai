@@ -368,6 +368,10 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     decision: "fresh-auth-required",
     reason: "deletes a managed compute VM and its persistent root disk",
   },
+  "compute.extendVmAutoStop": {
+    decision: "fresh-auth-required",
+    reason: "keeps a billed managed compute VM running past its auto-stop",
+  },
   "compute.grantVmProjectAccess": {
     decision: "fresh-auth-required",
     reason: "authorizes a project SSH identity on an account-owned VM",

@@ -111,8 +111,7 @@ export class NBGraderActions {
     // As running happens number of failing tests and total score
     // gets updated at top.
     frame_actions?.set_all_md_cells_not_editing();
-    await this.jupyter_actions.restart();
-    this.jupyter_actions.run_all_cells(true);
+    await this.jupyter_actions.restartThenRunAll(true);
   };
 
   confirm_validate = async (frame_actions): Promise<void> => {

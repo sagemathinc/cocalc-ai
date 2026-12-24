@@ -5104,6 +5104,89 @@ describe("hosts browser fresh auth gating", () => {
     );
   });
 
+  describe.each<[string, () => Promise<void>]>([
+    ["is lost", () => Promise.reject(new Error("timeout"))],
+    ["is never answered", () => new Promise(() => {})],
+  ])("when every status message %s", (_, send) => {
+    let publish: jest.Mock;
+    let previousQueryMock: jest.Mock;
+
+    beforeEach(async () => {
+      // Later tests rely on the shared query mock.
+      previousQueryMock = queryMock;
+      queryMock = jest.fn(async (sql: string) => {
+        if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+          return {
+            rows: [
+              {
+                id: HOST_ID,
+                status: "running",
+                deletion_protection: false,
+                metadata: {
+                  owner: ACCOUNT_ID,
+                  machine: { cloud: "gcp" },
+                  runtime: { instance_id: "instance" },
+                },
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      });
+      const stream = await import("@cocalc/server/lro/stream");
+      publish = stream.publishLroSummary as jest.Mock;
+      publish.mockClear();
+      publish.mockImplementation(send);
+    });
+
+    afterEach(() => {
+      queryMock = previousQueryMock;
+      publish.mockImplementation(async () => undefined);
+    });
+
+    it("queues a host stop", async () => {
+      const { stopHost } = await import("./hosts");
+      await expect(
+        stopHost({
+          account_id: ACCOUNT_ID,
+          session_hash: "session-hash",
+          id: HOST_ID,
+        }),
+      ).resolves.toMatchObject({ kind: "host-stop" });
+      expect(createLroMock).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenCalledTimes(1);
+    });
+
+    it("cancels what a host deletion replaces, and queues it", async () => {
+      listLroMock = jest.fn(async () => [
+        {
+          op_id: "op-start",
+          kind: "host-start",
+          scope_type: "host",
+          scope_id: HOST_ID,
+          status: "running",
+        },
+      ]);
+      const { deleteHost } = await import("./hosts");
+      await expect(
+        deleteHost({
+          account_id: ACCOUNT_ID,
+          session_hash: "session-hash",
+          id: HOST_ID,
+          skip_backups: true,
+        }),
+      ).resolves.toMatchObject({ op_id: "op-123" });
+      expect(updateLroMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          op_id: "op-start",
+          status: "canceled",
+          if_status: ["queued", "running"],
+        }),
+      );
+      expect(publish).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("requires fresh auth before queueing host drain", async () => {
     requireFreshAuthForSessionHashMock = jest.fn(async () => {
       throw Object.assign(new Error("fresh auth is required"), {

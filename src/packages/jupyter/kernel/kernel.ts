@@ -694,6 +694,20 @@ export class JupyterKernel
     if (!pid) {
       return;
     }
+    if (
+      (signal === "SIGKILL" || signal === "SIGTERM") &&
+      this._kernel != null &&
+      isReflectLauncher(this._kernel)
+    ) {
+      // A halt or restart of a remote kernel: close at once, which stops the
+      // launcher gracefully in the background, so it can stop its remote
+      // kernel (killing its process group left that kernel running until its
+      // lease expired, and the next start waited for it). The next start
+      // waits for the stop. Until now, this kernel stayed "running" while it
+      // stopped, and a cell run during a restart queued on it and was lost.
+      this.close();
+      return;
+    }
     try {
       if (
         signal === "SIGINT" &&

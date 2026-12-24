@@ -75,6 +75,8 @@ export interface CloudVolume extends HubHeadVolume {
   /** the last save the hub confirmed */
   head_snapshot: string | null;
   head_generation: number | null;
+  /** when the first one was confirmed */
+  first_saved_at: Date | null;
   /** the server that may save it now */
   restored_instance: string | null;
   last_restored_instance: string | null;
@@ -94,7 +96,8 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
-  /** the size of the files in the last confirmed save */
+  /** the size of the files in the save of head_generation, if known: see
+   * homeBytesOf */
   home_bytes: number | null;
   /** the server whose final save is under way; the next four are about it */
   stop_instance: string | null;
@@ -122,7 +125,8 @@ export interface CloudVolume extends HubHeadVolume {
 }
 
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
-  region, key_file, state, head_snapshot, head_generation, restored_instance,
+  region, key_file, state, head_snapshot, head_generation, first_saved_at,
+  restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, attempts, attempts_instance,
   save_failing_since, save_waits_for, home_bytes, stop_instance,
@@ -254,6 +258,10 @@ type Updates = Partial<
     string | number | Date | null | typeof NOW
   >
 >;
+
+/** Kept as it is, once it is known. */
+const firstSavedAt = (volume: CloudVolume): Updates =>
+  volume.first_saved_at == null ? { first_saved_at: NOW } : {};
 
 interface VmNow {
   /** the VM exists and `instance` is its current server */
@@ -668,6 +676,18 @@ export async function recordCloudVolumeEmptyStart(
   );
 }
 
+/** The size of the files in the save `head`: known only of the one that the hub
+ * confirmed last. A newer one can have another size. */
+export function homeBytesOf(
+  volume: Pick<CloudVolume, "head_generation" | "head_snapshot" | "home_bytes">,
+  head: { generation: number; snapshot: string },
+): number | null {
+  return volume.head_generation === head.generation &&
+    volume.head_snapshot === head.snapshot
+    ? volume.home_bytes
+    : null;
+}
+
 async function recordServerStart(
   { id, instance }: { id: string; instance: string },
   readHead: ReadHead,
@@ -694,13 +714,15 @@ async function recordServerStart(
   const { volume, vm, applied } = await updateCloudVolumeIf(
     { id, instance },
     (v, now) => check(v, now).kind === "recorded",
-    () => ({
+    (v) => ({
+      ...(r2.kind === "head" ? firstSavedAt(v) : {}),
       restored_instance: instance,
       last_restored_instance: instance,
       released_instance: null,
       last_restore_at: NOW,
       head_generation: r2.kind === "head" ? r2.generation : null,
       head_snapshot: r2.kind === "head" ? r2.snapshot : null,
+      home_bytes: r2.kind === "head" ? homeBytesOf(v, r2) : null,
       restore_failed_instance: null,
       restore_failed_at: null,
       restore_failures: 0,
@@ -855,6 +877,7 @@ export async function confirmCloudVolumeSave(
       v.head_generation === push.head_generation &&
       v.head_snapshot === push.head_snapshot,
     (v) => ({
+      ...firstSavedAt(v),
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,

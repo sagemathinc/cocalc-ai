@@ -16,6 +16,7 @@ import getAdmins from "@cocalc/server/accounts/admins";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { toDecimal } from "@cocalc/util/money";
 import { vmHasBootStorage } from "../boot-storage";
+import { vmDeletedAt } from "../contract";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { effectiveComputeVolumeSizeGb } from "../volume-size";
 
@@ -65,6 +66,8 @@ function retainedVm(
   vm: ComputeVmRow,
   create_attempted: boolean,
 ): Kept | undefined {
+  // (deleted at the provider: only its cleanup is left)
+  if (vmDeletedAt(vm)) return;
   const { billing, provider_create } = vm.metadata;
   const problems: string[] = [];
   if (!vmHasBootStorage(vm)) {

@@ -279,8 +279,9 @@ there is no `/home` yet, never an empty one:
 Before the pull, the files' size at the last save (`home_bytes`) is compared with the
 disk. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
 is restored, and the message says how much room is needed. If the size isn't known
-(the hub never recorded that save), the tool's own check remains. It also refuses
-before it changes anything, but asks for no room to spare.
+(the hub never confirmed that save; the size of an older one says nothing about it),
+the tool's own check remains. It also refuses before it changes anything, but asks for
+no room to spare.
 
 **Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
 asks. One save may take up to an hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a row once an hour.
@@ -393,6 +394,45 @@ A PR that puts these on a VM must first settle:
   that person can read. Only a new volume does.
 
 The credential for the hub's own reading of HEAD (`verify`) is always read-only.
+
+## Storage: size and price
+
+`runCloudStorageMeter` (`storage-meter.ts`) measures each saved volume once a day and
+records what the next day costs, one row per volume and UTC day in
+`compute_cloud_volume_storage_days`. It buys nothing yet, and nothing runs it yet.
+
+- **The size** is the sum of the volume's objects in R2 (1 GB is 10^9 bytes):
+  compressed and encrypted, with its history. It is read with a credential that can
+  only read, and only this volume. A list that isn't whole is an error, never a
+  smaller size.
+- **The billed size** is never above the measured one. It goes down at once, and up
+  only by at least 1 GB and 10%, or in a new month. So there are few changes, and
+  each can be one purchase.
+- **The price** is the site setting `managed_vm_home_usd_per_gb_month`. Only
+  `getCloudHomeUsdPerGbMonth` reads it; whatever charges, estimates or shows it asks
+  there, and a client gets it from the hub. It has no default. While it is empty or
+  invalid there is no price: sizes are measured, but no day is recorded, so nothing is
+  billed for that time, also not later. That alerts if there are volumes.
+- **Nothing is retroactive.** A day's row is written before the day begins and never
+  changed. It keeps its size and price. A new price counts from the first day that
+  has no row yet.
+- **A day without a row isn't billed**, now or later. If a volume can't be measured,
+  its last size and the time of it stay, `measure_error` says why, and it is tried
+  again after an hour. `alertUnmeteredCloudVolumes` alerts once the last size is 36
+  hours old.
+
+`getCloudVolumeStorageBilling` is the one place that says what a volume costs in an
+interval. It leaves out the time before the volume's `charge_from`, which nothing sets
+yet, after its deletion was requested, and after its VM was deleted: nothing can attach
+a /home that stayed. Whether the VM runs makes no difference, as for a disk.
+
+An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, with
+"Show hidden") or with
+`cocalc admin settings set managed_vm_home_usd_per_gb_month --value-file <file>`. It
+goes to every bay.
+
+Before anything is charged, every bay must run the meter several times an hour, and
+the alert as a task of its own.
 
 ## Deleting a volume
 

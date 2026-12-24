@@ -375,4 +375,94 @@ describe("lro host authorization", () => {
       op_id: "op-collect",
     });
   });
+
+  // The change is stored, so the request neither waits for the message about
+  // it nor fails because of it.
+  describe.each([
+    ["is lost", () => Promise.reject(new Error("timeout"))],
+    ["never ends", () => new Promise(() => {})],
+  ])("when sending the status message %s", (_, send) => {
+    const op = (kind: string, status: string) => ({
+      op_id: "op-1",
+      kind,
+      scope_type: "project",
+      scope_id: "project-1",
+      status,
+      created_by: "creator",
+    });
+
+    beforeEach(() => {
+      publishLroSummaryMock = jest.fn(send);
+    });
+
+    it.each([
+      ["copy-path-between-projects", 1, 0],
+      ["course-collect-assignment", 0, 1],
+      ["project-backup", 0, 0],
+    ])(
+      "a cancel of %s ends its copies and succeeds",
+      async (kind, copies, children) => {
+        getLroMock = jest.fn(async () => op(kind, "running"));
+        updateLroMock = jest.fn(async () => op(kind, "canceled"));
+        const { cancel } = await import("./lro");
+        await expect(
+          cancel({ account_id: "creator", op_id: "op-1" }),
+        ).resolves.toBeUndefined();
+        expect(cancelCopiesByOpIdMock).toHaveBeenCalledTimes(copies);
+        expect(cancelCourseCollectChildrenMock).toHaveBeenCalledTimes(children);
+        expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("a dismissal succeeds", async () => {
+      getLroMock = jest.fn(async () => op("project-backup", "failed"));
+      dismissLroMock = jest.fn(async () => op("project-backup", "failed"));
+      const { dismiss } = await import("./lro");
+      await expect(
+        dismiss({ account_id: "creator", op_id: "op-1" }),
+      ).resolves.toBeUndefined();
+      expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("sends the message of a cancel before it waits for the copies", async () => {
+    const row = {
+      op_id: "op-1",
+      kind: "copy-path-between-projects",
+      scope_type: "project",
+      scope_id: "project-1",
+      status: "running",
+      created_by: "creator",
+    };
+    getLroMock = jest.fn(async () => row);
+    updateLroMock = jest.fn(async () => ({ ...row, status: "canceled" }));
+    let sentBefore: number | undefined;
+    cancelCopiesByOpIdMock = jest.fn(async () => {
+      sentBefore = publishLroSummaryMock.mock.calls.length;
+    });
+    const { cancel } = await import("./lro");
+    await cancel({ account_id: "creator", op_id: "op-1" });
+    expect(sentBefore).toBe(1);
+  });
+
+  it("reports copies it could not cancel, and still sends the message", async () => {
+    const row = {
+      op_id: "op-1",
+      kind: "copy-path-between-projects",
+      scope_type: "project",
+      scope_id: "project-1",
+      status: "running",
+      created_by: "creator",
+    };
+    getLroMock = jest.fn(async () => row);
+    updateLroMock = jest.fn(async () => ({ ...row, status: "canceled" }));
+    cancelCopiesByOpIdMock = jest.fn(async () => {
+      throw new Error("database error");
+    });
+    const { cancel } = await import("./lro");
+    await expect(
+      cancel({ account_id: "creator", op_id: "op-1" }),
+    ).rejects.toThrow("database error");
+    expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+  });
 });

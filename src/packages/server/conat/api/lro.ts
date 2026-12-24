@@ -11,7 +11,7 @@ import {
   listLro,
   updateLro,
 } from "@cocalc/server/lro/lro-db";
-import { publishLroSummary } from "@cocalc/server/lro/stream";
+import { publishStoredLroSummary } from "@cocalc/server/lro/publish-stored";
 import { cancelCopiesByOpId } from "@cocalc/server/projects/copy-db";
 import {
   cancelCourseCollectChildren,
@@ -189,13 +189,10 @@ export async function cancel({
     error: row.error ?? "canceled",
     if_status: ["queued", "running"],
   });
-  if (updated) {
-    await publishLroSummary({
-      scope_type: updated.scope_type,
-      scope_id: updated.scope_id,
-      summary: updated,
-    });
-  }
+  // Before ending the copies, which can take long: sent later, it could undo a
+  // newer state (e.g., dismissed) in the account feed.
+  // Not awaited: the change is stored.
+  void publishStoredLroSummary(updated);
   if (row.kind === "copy-path-between-projects") {
     await cancelCopiesByOpId({ op_id, include_applying: true });
   } else if (row.kind === COURSE_COLLECT_ASSIGNMENT_LRO_KIND) {
@@ -228,11 +225,6 @@ export async function dismiss({
     op_id,
     dismissed_by: account_id ?? null,
   });
-  if (updated) {
-    await publishLroSummary({
-      scope_type: updated.scope_type,
-      scope_id: updated.scope_id,
-      summary: updated,
-    });
-  }
+  // Not awaited: the change is stored.
+  void publishStoredLroSummary(updated);
 }

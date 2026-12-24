@@ -19,6 +19,14 @@ Table({
       "provider_disk_id",
       "funding_mode",
     ],
+    pg_custom_indexes: [
+      // the maintenance pass's deleted volumes whose billing is not closed
+      {
+        name: "compute_volumes_deleted_unclosed_billing",
+        query:
+          "(id) WHERE deleted_at IS NOT NULL AND billing_state <> 'closed'",
+      },
+    ],
   },
   fields: {
     id: { type: "uuid", desc: "Stable account-owned volume identifier." },

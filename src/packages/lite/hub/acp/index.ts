@@ -170,6 +170,11 @@ import {
   type InlineCodeLink,
 } from "./inline-code-links";
 import {
+  jsonBytes,
+  logSaveDelayMs,
+  type LogSaveLimits,
+} from "./log-save-policy";
+import {
   applyQueuedUserMessageEditToRequest,
   getLatestQueuedUserMessageContent,
 } from "./queued-user-message";
@@ -700,6 +705,19 @@ const ACP_LIVE_LOG_MAX_BYTES = envNumber(
   8 * 1024 * 1024,
 );
 const ACP_LIVE_LOG_MAX_MSGS = envNumber("COCALC_ACP_LIVE_LOG_MAX_MSGS", 5_000);
+const ACP_LOG_SAVE_LIMITS: LogSaveLimits = {
+  minIntervalMs: ACP_LOG_CHECKPOINT_INTERVAL_MS,
+  maxIntervalMs: envNumber(
+    "COCALC_ACP_LOG_CHECKPOINT_MAX_INTERVAL_MS",
+    10 * 60_000,
+  ),
+  bytesPerSecond: 32 * 1024,
+  slowSaveFactor: 20,
+  // Half of what the live stream keeps, so a client that joins from the saved
+  // log and the live stream finds no gap between them.
+  maxUnsavedBytes: ACP_LIVE_LOG_MAX_BYTES / 2,
+  maxUnsavedMessages: ACP_LIVE_LOG_MAX_MSGS / 2,
+};
 const ACP_PATCHFLOW_COMMIT_TARGET = envNumber(
   "COCALC_ACP_PATCHFLOW_COMMIT_TARGET",
   6,
@@ -2465,7 +2483,20 @@ export class ChatStreamWriter {
   private logKey: string;
   private logSubject: string;
   private logPersistChain: Promise<void> = Promise.resolve();
-  private lastLogCheckpointAt = 0;
+  private lastLogSaveEndedAt?: number;
+  private lastLogSaveDurationMs = 0;
+  private lastLogSaveFailed = false;
+  private logSaveTimer?: NodeJS.Timeout;
+  // The events the last successful save wrote (events is never mutated).
+  private savedEvents?: AcpStreamMessage[];
+  private logBytes = 0;
+  private savedLogBytes = 0;
+  private logEventCount = 0;
+  private savedLogEventCount = 0;
+  // logEventCount at the last event that could not be queued.
+  private lastUnqueuedLogEvent = 0;
+  private liveLogMessages = 0;
+  private savedLiveLogMessages = 0;
   private pendingLogCheckpoint = false;
   private liveLogStream?: AStream<AcpStreamMessage | AcpStreamMessage[]>;
   private liveLogStreamName: string;
@@ -3315,6 +3346,7 @@ export class ChatStreamWriter {
     this.closed = true;
     if (this.initializationFailed) return;
     this.initializationFailed = true;
+    this.cancelLogSaveTimer();
     if (this.disposeTimer) {
       clearTimeout(this.disposeTimer);
       this.disposeTimer = undefined;
@@ -3556,10 +3588,13 @@ export class ChatStreamWriter {
     if ((payload.seq ?? -1) >= this.seq) {
       this.seq = (payload.seq ?? -1) + 1;
     }
+    this.logBytes += jsonBytes(payload);
+    this.logEventCount += 1;
     if (persist) {
       try {
         enqueueAcpPayload(this.metadata, payload);
       } catch (err) {
+        this.lastUnqueuedLogEvent = this.logEventCount;
         logger.warn("failed to enqueue acp payload", err);
       }
     }
@@ -4404,6 +4439,7 @@ export class ChatStreamWriter {
     }
     this.commit.flush();
     this.closed = true;
+    this.cancelLogSaveTimer();
     this.startTimeTravelDispose();
     chatWritersByChatKey.delete(this.chatKey);
     logWriterCounts("dispose", { chatKey: this.chatKey });
@@ -4774,6 +4810,15 @@ export class ChatStreamWriter {
       latencyMultiplier: ACP_LIVE_LOG_BATCH_LATENCY_MULTIPLIER,
       maxItems: ACP_LIVE_LOG_BATCH_MAX_EVENTS,
       flush: async (batch) => {
+        this.liveLogMessages += 1;
+        if (
+          this.liveLogMessages - this.savedLiveLogMessages >=
+          ACP_LOG_SAVE_LIMITS.maxUnsavedMessages
+        ) {
+          // Messages are counted here, which can be long after their events
+          // arrived, and maybe no more events come to plan the save.
+          this.planLogSave();
+        }
         try {
           const stream = await this.getLiveLogStream();
           await stream.publish(batch.length === 1 ? batch[0] : batch);
@@ -5058,23 +5103,55 @@ export class ChatStreamWriter {
   }
 
   private scheduleLogCheckpoint(message: AcpStreamMessage): void {
+    if (message.type === "summary" || message.type === "error") return;
+    this.planLogSave();
+  }
+
+  private cancelLogSaveTimer(): void {
+    if (this.logSaveTimer == null) return;
+    clearTimeout(this.logSaveTimer);
+    this.logSaveTimer = undefined;
+  }
+
+  // Saves the log if that is due, or else sets a timer for when it is, so that
+  // what arrived is also saved if nothing more arrives. Called for each event,
+  // when a save ends and when many live stream messages are unsaved. The turn's
+  // end saves the log on its own.
+  private planLogSave(): void {
     if (
-      message.type === "summary" ||
-      message.type === "error" ||
       this.finished ||
-      this.events.length === 0
-    ) {
-      return;
-    }
-    const now = Date.now();
-    if (
-      now - this.lastLogCheckpointAt < ACP_LOG_CHECKPOINT_INTERVAL_MS ||
+      this.closed ||
+      this.events.length === 0 ||
       this.pendingLogCheckpoint
     ) {
       return;
     }
+    this.cancelLogSaveTimer();
+    const delayMs = logSaveDelayMs(
+      {
+        now: Date.now(),
+        lastSaveEndedAt: this.lastLogSaveEndedAt,
+        lastSaveDurationMs: this.lastLogSaveDurationMs,
+        lastSaveFailed: this.lastLogSaveFailed,
+        logBytes: this.logBytes,
+        unsavedBytes: this.logBytes - this.savedLogBytes,
+        unsavedEvents: this.logEventCount - this.savedLogEventCount,
+        unsavedMessages: this.liveLogMessages - this.savedLiveLogMessages,
+        unsavedOnlyInMemory:
+          this.lastUnqueuedLogEvent > this.savedLogEventCount,
+      },
+      ACP_LOG_SAVE_LIMITS,
+    );
+    if (delayMs == null) return;
+    if (delayMs > 0) {
+      this.logSaveTimer = setTimeout(() => {
+        this.logSaveTimer = undefined;
+        this.planLogSave();
+      }, delayMs);
+      this.logSaveTimer.unref?.();
+      return;
+    }
     this.pendingLogCheckpoint = true;
-    this.lastLogCheckpointAt = now;
     const persist = this.logPersistChain
       .catch(() => {
         // Keep checkpoint failures isolated and let later persists proceed.
@@ -5091,12 +5168,45 @@ export class ChatStreamWriter {
       })
       .finally(() => {
         this.pendingLogCheckpoint = false;
+        this.planLogSave();
       });
     this.logPersistChain = persist;
   }
 
   private async persistLogNow(): Promise<void> {
     if (this.events.length === 0) return;
+    if (this.savedEvents === this.events) {
+      // Only events that the log does not show arrived, e.g. usage.
+      this.noteLogSaved(this.logSaveSnapshot());
+      return;
+    }
+    const saveStarted = Date.now();
+    this.lastLogSaveFailed = true;
+    try {
+      await this.writeLog();
+      this.lastLogSaveFailed = false;
+    } finally {
+      // A failed save also waits before the next one.
+      this.lastLogSaveEndedAt = Date.now();
+      this.lastLogSaveDurationMs = this.lastLogSaveEndedAt - saveStarted;
+    }
+  }
+
+  private logSaveSnapshot() {
+    const { events, logBytes, logEventCount, liveLogMessages } = this;
+    return { events, logBytes, logEventCount, liveLogMessages };
+  }
+
+  private noteLogSaved(
+    saved: ReturnType<ChatStreamWriter["logSaveSnapshot"]>,
+  ): void {
+    this.savedEvents = saved.events;
+    this.savedLogBytes = saved.logBytes;
+    this.savedLogEventCount = saved.logEventCount;
+    this.savedLiveLogMessages = saved.liveLogMessages;
+  }
+
+  private async writeLog(): Promise<void> {
     const store = this.getLogStore();
     let lastError: unknown;
     for (
@@ -5110,7 +5220,10 @@ export class ChatStreamWriter {
       }
       try {
         const started = performance.now();
-        await store.set(this.logKey, this.events);
+        // Events can arrive while this waits: note what is being saved.
+        const saving = this.logSaveSnapshot();
+        await store.set(this.logKey, saving.events);
+        this.noteLogSaved(saving);
         const durationMs = performance.now() - started;
         if (durationMs >= ACP_LOG_PERSIST_SLOW_MS) {
           logger.warn("acp final log persist slow", {
