@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { Command } from "commander";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import {
+  COURSE_RETENTION_AGREEMENT,
   requireSponsoredHomeVolumes,
   requireVolumeFundingVersion,
 } from "@cocalc/util/compute-volume-funding";
@@ -185,6 +186,27 @@ export function courseFundingSource(opts: {
     payer_account_id: opts.fundingPayer!,
     pool_id: opts.fundingPool!,
     grant_id: opts.fundingGrant!,
+  };
+}
+
+/** What a create request says about course funding. `terms` are those that this
+ * version of the CLI shows. */
+function courseFundingRequest(
+  opts: { acceptCourseRetention?: boolean },
+  funding_source: CourseVmFundingSource | undefined,
+  terms: string,
+) {
+  if (!funding_source) {
+    if (opts.acceptCourseRetention)
+      throw Error(
+        "--accept-course-retention requires the course funding payer, pool, and grant",
+      );
+    return {};
+  }
+  if (!opts.acceptCourseRetention) throw Error(terms);
+  return {
+    funding_source,
+    accept_course_retention: COURSE_RETENTION_AGREEMENT,
   };
 }
 
@@ -721,6 +743,11 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--funding-grant <uuid>",
       "course funding grant (requires payer and pool)",
     )
+    .option(
+      "--accept-course-retention",
+      "accept that this course VM stops when course funding ends and that its disk is deleted normally 30 days after the course cannot pay for it (CoCalc sends you a notice at the start, 7 days before and 1 day before), and no automatic backup or personal fallback",
+      false,
+    )
     .option("--boot-disk-gb <gb>", "persistent root disk size")
     .option(
       "--home-volume <name>",
@@ -752,6 +779,11 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       await withContext(command, "vm create", async (ctx) => {
         requireAccountAuth(ctx, "vm create");
         const fundingSource = courseFundingSource(opts);
+        const courseFunding = courseFundingRequest(
+          opts,
+          fundingSource,
+          "A course-funded VM requires --accept-course-retention. When course funding ends, the VM stops, and once the course cannot pay for its disk, CoCalc keeps it for a limited time (normally 30 days), sends you a notice at the start, 7 days before and 1 day before, and then deletes it with everything on it.",
+        );
         if (opts.homeVolumeFundingVersion && !opts.homeVolume)
           throw Error("--home-volume-funding-version requires --home-volume");
         if (opts.homeVolume) {
@@ -793,7 +825,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           provider: opts.provider,
           operating_system: opts.os,
           funding_mode: opts.fundingMode,
-          ...(fundingSource ? { funding_source: fundingSource } : {}),
+          ...courseFunding,
           architecture: opts.architecture,
           region: opts.region,
           zone: opts.zone,
@@ -1233,7 +1265,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--accept-course-retention",
-      "accept independent billable storage that is kept for a limited time, but unusable, when course funding ends, and no automatic backup or personal fallback",
+      "accept independent billable storage that is unusable when course funding ends and deleted normally 30 days after the course cannot pay for it (CoCalc sends you a notice at the start, 7 days before and 1 day before), and no automatic backup or personal fallback",
       false,
     )
     .option(
@@ -1246,17 +1278,13 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       await withContext(command, "vm volume create", async (ctx) => {
         requireAccountAuth(ctx, "vm volume create");
         const fundingSource = courseFundingSource(opts);
-        if (fundingSource) {
-          if (!opts.acceptCourseRetention)
-            throw Error(
-              "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted. When course funding ends, it is kept for a limited time, but cannot be used until it has funding again.",
-            );
+        const courseFunding = courseFundingRequest(
+          opts,
+          fundingSource,
+          "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted. When course funding ends it cannot be used, and once the course cannot pay for it, CoCalc keeps it for a limited time (normally 30 days), sends you a notice at the start, 7 days before and 1 day before, and then deletes it.",
+        );
+        if (fundingSource)
           requireSponsoredHomeVolumes(await ctx.hub.compute.getCatalog({}));
-        } else if (opts.acceptCourseRetention) {
-          throw Error(
-            "--accept-course-retention requires the course funding payer, pool, and grant",
-          );
-        }
         const created = await ctx.hub.compute.createVolume({
           project_id: opts.project,
           name,
@@ -1265,9 +1293,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           zone: opts.zone,
           size_gb: Number(opts.sizeGb),
           funding_mode: opts.fundingMode,
-          ...(fundingSource
-            ? { funding_source: fundingSource, accept_course_retention: true }
-            : {}),
+          ...courseFunding,
           idempotency_key: idempotencyKey,
         });
         if (!opts.wait) return created;

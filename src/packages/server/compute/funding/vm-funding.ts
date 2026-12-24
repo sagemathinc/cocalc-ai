@@ -27,6 +27,7 @@ import type {
   CourseVmFundingSource,
   ComputeVmFundingBinding,
   CheckComputeVmFundingRequest,
+  ReadComputeVmFundingRequest,
   LookupComputeVmFundingRequest,
   ReserveComputeVmFundingRequest,
   SettleComputeVmFundingRequest,
@@ -63,7 +64,7 @@ const logger = getLogger("compute:funding:vm-funding");
 
 interface VmFundingInternalApi {
   getComputeVmFallbackDecision(
-    opts: Pick<CheckComputeVmFundingRequest, "account_id" | "binding">,
+    opts: ReadComputeVmFundingRequest,
   ): Promise<ComputeVmFallbackDecision>;
   lookupComputeVmFunding(
     opts: LookupComputeVmFundingRequest,
@@ -741,8 +742,9 @@ export async function queueCourseVmEnforcement(
 
 /** The end of funding deletes only what its owner paid for personally. What a
  * course paid for is kept: its hold is released at the storage deadline and
- * the site pays from then on (retained-course-storage.ts). An explicit
- * expiry, a user's deletion and account or project deletion are separate.
+ * the site pays from then on, for a limited time (course-retention.ts). An
+ * explicit expiry, a user's deletion and account or project deletion are
+ * separate.
  */
 export const fundingEndDeletes = (binding: ComputeVmFundingBinding): boolean =>
   binding.source.kind === "personal";

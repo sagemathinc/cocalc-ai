@@ -146,8 +146,18 @@ export interface CheckComputeVmFundingRequest {
   renew_until?: string;
 }
 
+/** Only reads. storage_usd: can the course pay this much for the disks that are
+ * kept, for those of the whole pool and for those of this grant? */
+export type ReadComputeVmFundingRequest = Pick<
+  CheckComputeVmFundingRequest,
+  "account_id" | "binding"
+> & { storage_usd?: { pool: string; grant: string } };
+
 export interface ComputeVmFallbackDecision {
   reason: VmPersonalFallbackReason | null;
+  /** The answer to storage_usd. Without one (an older payer bay) nothing is
+   * known. */
+  storage_covered?: boolean;
   reservation_id: string;
   funding_epoch: string;
   resource_generation: number;
@@ -219,5 +229,7 @@ export interface ComputeVmFundingStatus {
   storage_delete_at?: string;
   /** course funding: the end of the storage reserve; the disk is kept */
   storage_funded_until?: string;
+  /** the course can't pay for the disk: CoCalc keeps it until then */
+  retained_until?: string;
   as_of: string;
 }
