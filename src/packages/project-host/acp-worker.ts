@@ -12,6 +12,7 @@ import {
   acpAdmissionLimitsFromEffectiveLimits,
   configureAcpDetachedWorkerRunning,
   disposeAcpAgents,
+  getAcpMemoryCounts,
   runDetachedAcpQueueWorker,
   setAcpAdmissionLimitsProvider,
   setCodexCredentialAdmissionResolver,
@@ -62,6 +63,12 @@ import { getMasterConatClient, setMasterConatClient } from "./master-status";
 import { initSqlite } from "./sqlite/init";
 import { getLocalHostId } from "./sqlite/hosts";
 import { startEventLoopStallMonitor } from "./event-loop-stalls";
+import {
+  startProcessResourceLogger,
+  toMB,
+  unsentFields,
+} from "./process-resources";
+import { getChatSyncDBCounts } from "@cocalc/chat/server";
 import { configureProjectHostAcpAdmissionDenialRecorder } from "./hub/acp/admission-denials";
 
 const logger = getLogger("project-host:acp-worker");
@@ -270,6 +277,22 @@ function connectMasterClient() {
   return client;
 }
 
+// What the worker holds, to see from its log what grew. log_mb is the size of
+// all events received, so text that streams in small pieces takes less.
+function acpWorkerCounts() {
+  const acp = getAcpMemoryCounts();
+  const chats = getChatSyncDBCounts();
+  return {
+    turns: acp.writers,
+    turns_finished: acp.finished,
+    log_events: acp.events,
+    log_mb: toMB(acp.logBytes),
+    largest_log_mb: toMB(acp.largestLogBytes),
+    chats_open: chats.open,
+    chats_in_use: chats.inUse,
+  };
+}
+
 export async function main(): Promise<void> {
   const stopEventLoopStallMonitor = startEventLoopStallMonitor({
     loggerName: "project-host:acp-worker:event-loop-stalls",
@@ -312,6 +335,10 @@ export async function main(): Promise<void> {
   // The main project-host process owns BEES, backups, and quota supervision.
   // ACP only needs volume paths and must not instantiate another supervisor.
   initProjectRunnerFilesystem({ client, forceFileServerRpc: true });
+  const stopProcessResourceLogger = startProcessResourceLogger({
+    name: "acp-worker",
+    counts: () => ({ ...unsentFields(client), ...acpWorkerCounts() }),
+  });
   const masterClient = connectMasterClient();
   const republishedSessions = publishActiveAcpSessions();
   if (republishedSessions > 0) {
@@ -321,6 +348,7 @@ export async function main(): Promise<void> {
   }
   registerPidFile(pidFile, async () => {
     stopEventLoopStallMonitor();
+    stopProcessResourceLogger();
     await disposeAcpAgents();
     // Turns that just ended: send their usage before the hub link closes.
     await recordAgentTurnUsageOnHub.flush();
@@ -344,6 +372,7 @@ export async function main(): Promise<void> {
     });
   } finally {
     stopEventLoopStallMonitor();
+    stopProcessResourceLogger();
     await disposeAcpAgents();
     await recordAgentTurnUsageOnHub.flush();
     setAcpSessionPublisherOverride(undefined);

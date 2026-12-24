@@ -21,6 +21,7 @@ import {
   acpTestInternals,
   ChatStreamWriter,
   disposeAllChatWritersForTests,
+  getAcpMemoryCounts,
   getAcpWatchdogStats,
   recoverCurrentWorkerStuckAcpTurns,
   recoverOrphanedAcpTurns,
@@ -3145,6 +3146,35 @@ describe("ChatStreamWriter", () => {
       }),
     ]);
     writer.dispose?.(true);
+  });
+
+  it("counts events and log bytes of all writers", async () => {
+    expect(getAcpMemoryCounts().writers).toBe(0);
+    const { syncdb } = makeFakeSyncDB();
+    const writer: any = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+    });
+    const chunk = "x".repeat(5000);
+    for (const seq of [0, 1]) {
+      await writer.handle({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk },
+        seq,
+        time: 1000 + seq,
+      } as AcpStreamMessage);
+    }
+    const counts = getAcpMemoryCounts();
+    expect(counts).toMatchObject({ writers: 1, finished: 0 });
+    expect(counts.events).toBe(writer.events.length);
+    expect(counts.logBytes).toBeGreaterThan(10_000);
+    expect(counts.logBytes).toBeLessThan(11_000);
+    expect(counts.largestLogBytes).toBe(counts.logBytes);
+    writer.dispose?.(true);
+    expect(getAcpMemoryCounts().writers).toBe(0);
   });
 
   it("persists durable timestamps on live and terminal log events", async () => {
