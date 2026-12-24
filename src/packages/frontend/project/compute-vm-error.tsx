@@ -21,14 +21,24 @@ export interface VmErrorExplanation {
 type FailedVm = Pick<
   ComputeVm,
   "error" | "delete_failed" | "delete_waits_for_stop" | "stop_unconfirmed"
->;
+> &
+  Partial<Pick<ComputeVm, "state">>;
 
 const TRY_LATER = "Try again in a few minutes.";
 const SUPPORT = "If it happens again, make a support request.";
 
+/** (one that was given up is stopped already) */
+const restart = (vm: FailedVm) =>
+  vm.state === "stopped"
+    ? "Start this VM again."
+    : "Stop this VM, then start it again.";
+
 /** The first that applies. An error can have several of these words in it, so the order
  * matters: what is said about one VM comes before what can be about anything. */
-const EXPLANATIONS: [RegExp, VmErrorExplanation][] = [
+const EXPLANATIONS: [
+  RegExp,
+  VmErrorExplanation | ((vm: FailedVm) => VmErrorExplanation),
+][] = [
   [
     /stopped this Spot VM because its spot price/,
     { title: "Stopped because of its Spot price", plain: true },
@@ -41,13 +51,32 @@ const EXPLANATIONS: [RegExp, VmErrorExplanation][] = [
     /ComputeFundingError/,
     { title: "A problem with the funding of this VM", plain: true },
   ],
+  // (what ssh itself says, not what a command on the VM does)
+  [
+    /TCP 22 timeout|\bconnect E[A-Z]+ \S+:22\b|has no (public IPv4|SSH) address|public IP is missing|could not reach the VM over SSH|\bssh: |Connection (closed|reset) by \S+ port \d+|banner exchange|kex_exchange_identification|Permission denied \(publickey|Host key verification failed|no usable SSH host key/,
+    (vm) => ({
+      title: "CoCalc can't reach this VM",
+      advice: `The cloud provider has made the VM, but CoCalc couldn't connect to it. ${restart(vm)} ${SUPPORT}`,
+    }),
+  ],
+  // (it answers, or nothing says that it doesn't)
+  [
+    /SSH readiness timed out|could not mount \/home|Command failed: ssh /,
+    (vm) => ({
+      title: "This VM didn't become ready",
+      advice: `The cloud provider has made the VM, but its setup didn't finish. ${restart(vm)} ${SUPPORT}`,
+    }),
+  ],
   [
     /RESOURCE_POOL_EXHAUSTED|not (have )?enough resources/i,
-    {
+    (vm) => ({
       title: "Capacity unavailable in this zone",
-      advice:
-        "The cloud provider has no such machine free there now. Stop this VM, choose another machine type, then start it again. If the zone remains out of capacity, create a VM in another zone.",
-    },
+      advice: `The cloud provider has no such machine free there now. ${
+        vm.state === "stopped"
+          ? "Choose another machine type, then start this VM again."
+          : "Stop this VM, choose another machine type, then start it again."
+      } If the zone remains out of capacity, create a VM in another zone.`,
+    }),
   ],
   [
     /no capacity|insufficient capacity|not enough capacity|stockout|out of stock/i,
@@ -55,6 +84,14 @@ const EXPLANATIONS: [RegExp, VmErrorExplanation][] = [
       title: "No capacity for this machine",
       advice:
         "The cloud provider has no such machine free there now. Try again later, or choose another machine type or region.",
+    },
+  ],
+  // (providers call this a quota too, but it is over in a minute)
+  [
+    /rate.?limit|too many requests|status code 429|\b(requests|queries|operations) per |\bper (second|minute)\b/i,
+    {
+      title: "Too many requests to the cloud provider",
+      advice: `The cloud provider takes only so many requests from CoCalc in a short time. It isn't a limit of your account, and it passes by itself. ${TRY_LATER} ${SUPPORT}`,
     },
   ],
   [
@@ -74,14 +111,7 @@ const EXPLANATIONS: [RegExp, VmErrorExplanation][] = [
     },
   ],
   [
-    /\bssh\b|TCP 22 timeout|public IP/i,
-    {
-      title: "CoCalc can't reach this VM",
-      advice: `The cloud provider has made the VM, but CoCalc couldn't connect to it. If it isn't stopped, stop it. Then start it again. ${SUPPORT}`,
-    },
-  ],
-  [
-    /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|network timeout|fetch failed|failed, reason:|status code 5\d\d|\bUNAVAILABLE\b|DEADLINE_EXCEEDED|too many requests|status code 429/i,
+    /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|network timeout|fetch failed|failed, reason:|status code 5\d\d|\bUNAVAILABLE\b|DEADLINE_EXCEEDED/i,
     {
       title: "The cloud provider isn't answering",
       advice: `CoCalc couldn't reach the cloud provider, or got no answer. That usually passes by itself. ${TRY_LATER} ${SUPPORT}`,
@@ -115,12 +145,11 @@ export function explainVmError(vm: FailedVm): VmErrorExplanation {
     /^could not start after \d+ attempts: /,
     "",
   );
-  return (
-    EXPLANATIONS.find(([pattern]) => pattern.test(cause))?.[1] ?? {
-      title: "Provider operation failed",
-      advice: `${TRY_LATER} ${SUPPORT}`,
-    }
-  );
+  const found = EXPLANATIONS.find(([pattern]) => pattern.test(cause))?.[1] ?? {
+    title: "Provider operation failed",
+    advice: `${TRY_LATER} ${SUPPORT}`,
+  };
+  return typeof found === "function" ? found(vm) : found;
 }
 
 export default function VmError({ vm }: { vm: FailedVm }) {

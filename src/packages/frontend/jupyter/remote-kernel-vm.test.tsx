@@ -397,7 +397,7 @@ it("says why a start failed", async () => {
 it("says in plain words why the VM failed, with the error itself as a detail", async () => {
   const user = userEvent.setup();
   const error =
-    "could not start after 5 attempts: Error: SSH readiness timed out: exit 255";
+    "could not start after 5 attempts: Error: SSH readiness timed out: Error: connect ETIMEDOUT 192.0.2.1:22";
   (listKernelVms as jest.Mock).mockResolvedValue([{ ...vm("stopped"), error }]);
   render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
   await user.click(
