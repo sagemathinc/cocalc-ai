@@ -658,6 +658,12 @@ function observedStopAt(vm: ComputeVmRow): Date | undefined {
   return at > runStartedAt(vm) ? new Date(at) : undefined;
 }
 
+/** A VM that doesn't run yet since it was stopped, although it may be meant to
+ * (a Spot VM may have to wait for capacity). Its running charge begins with the
+ * run itself. */
+const notRunningYet = (vm: ComputeVmRow) =>
+  vm.state !== "ready" && `${vm.billing_state ?? ""}`.endsWith("stopped");
+
 // A VM found stopped whose run ended without its stop being recorded: the
 // worker was lost, or failed, between the provider's stop and that write.
 function stopUnrecorded(vm: ComputeVmRow): boolean {
@@ -1380,12 +1386,13 @@ async function transitionVmFunding(
       );
     }
   }
+  const billingState =
+    vm.desired_state === "running" && !notRunningYet(vm)
+      ? "running"
+      : "stopped";
   if (vm.funding_mode !== target) {
     if (vm.funding_mode === "site-funded") {
-      await reconcileVmBilling(
-        vm,
-        vm.desired_state === "running" ? "running" : "stopped",
-      );
+      await reconcileVmBilling(vm, billingState);
     } else {
       vm = await settleStop(vm);
       // (first, so that it is found if this is interrupted once closed)
@@ -1404,10 +1411,7 @@ async function transitionVmFunding(
       () => ({ funding_mode: target, pending_funding_mode: null }),
     ))!;
   }
-  await reconcileVmBilling(
-    vm,
-    vm.desired_state === "running" ? "running" : "stopped",
-  );
+  await reconcileVmBilling(vm, billingState);
 }
 
 /** The sweep's periodic record of a site-funded volume's storage, on the row
@@ -1554,7 +1558,9 @@ export async function enforceComputeVmFunding() {
           continue;
         await reconcileVmBilling(
           current,
-          current.state === "stopped" || owedStop(current)
+          current.state === "stopped" ||
+            owedStop(current) ||
+            notRunningYet(current)
             ? "stopped"
             : "running",
           until,
@@ -6334,14 +6340,25 @@ async function reconcile(vm: ComputeVmRow) {
   const endedAt = observedStopAt(vm);
   if (
     endedAt &&
-    vm.metadata?.[START_AWAITING_READY] === true &&
     `${vm.billing_state ?? ""}`.endsWith("running") &&
     !hasCourseVmFunding(vm) &&
     stopUnrecorded(vm)
   ) {
-    // The owner started the VM again before its unrecorded stop was found:
-    // the previous run still ended then. The new run settles it first.
+    // The provider stopped the VM (a Spot preemption), or the owner started it
+    // again before its unrecorded stop was found. That run ended then, however
+    // long it takes until the VM runs again: only its disk is charged meanwhile.
     ({ vm } = await recordStop(vm, endedAt));
+    try {
+      vm = await settleStop(vm);
+    } catch (err) {
+      // (still owed: settled by the next look, or before the next run. That the
+      //  VM was stopped is recorded all the same)
+      rethrowLeaseLoss(err);
+      logger.warn("could not end the charge of a stopped VM's run yet", {
+        vm_id: vm.id,
+        err: `${err}`,
+      });
+    }
   }
   const nextRetryAt = vm.spot_recovery_state?.next_retry_at;
   if (
