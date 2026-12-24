@@ -2209,7 +2209,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_unfunded_volume_delete_days: {
     name: "Managed Compute VMs: Unfunded Volume Deletion Days",
-    desc: "Delete detached persistent home volumes that remain unfunded for this many days. Admin alerts begin immediately.",
+    desc: "Delete detached persistent home volumes that remain unfunded this many days after their owner was told (at least 1). They are told again 7 days and 1 day before. Admin alerts begin immediately.",
     default: "30",
     to_val: toFloat,
     valid: onlyPosFloat,
@@ -2219,7 +2219,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_unfunded_volume_max_exposure_usd: {
     name: "Managed Compute VMs: Unfunded Volume Maximum Exposure USD",
-    desc: "Delete a detached unfunded persistent home volume early when its estimated retained-storage exposure reaches this amount.",
+    desc: "Fewer days until an unfunded persistent home volume is deleted, if storing it would cost more than this amount by then (at least 1 day).",
     default: "100",
     to_val: toFloat,
     valid: onlyPosFloat,
