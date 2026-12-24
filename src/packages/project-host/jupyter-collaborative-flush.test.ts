@@ -15,11 +15,13 @@ jest.mock("@cocalc/sync/editor/db", () => ({
 }));
 
 jest.mock("./jupyter-ipynb", () => ({
+  portableJupyterIpynb: async ({ ipynb }: any) => ipynb,
   saveJupyterIpynb: (...args: any[]) => saveJupyterIpynbMock(...args),
 }));
 
 // (pictures and the comparison with the file: see the integration test)
 jest.mock("./jupyter-notebook-pictures", () => ({
+  ...jest.requireActual("./jupyter-notebook-pictures"),
   loadNotebookPictures: async () => ({ blob_store: {}, missing: [] }),
 }));
 

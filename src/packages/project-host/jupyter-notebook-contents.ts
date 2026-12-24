@@ -56,10 +56,10 @@ export function jupyterNotebookContents(
   return `${JSON.stringify(ipynb, null, 1)}\n`;
 }
 
-// Whether a file is what CoCalc saves for these contents, except for what an
+// Whether a file is what CoCalc saves (see portableJupyterIpynb), except for what an
 // editor adds that the live history doesn't have: which kernel the notebook
 // ran with (language_info, and how the kernelspec is worded).
-export function isSavedNotebook(onDisk: any, contents: string): boolean {
+export function isSavedNotebook(onDisk: any, saved: any): boolean {
   const strip = (ipynb: any) => {
     const { metadata, ...rest } = ipynb ?? {};
     const { language_info: _, kernelspec, ...others } = metadata ?? {};
@@ -68,5 +68,5 @@ export function isSavedNotebook(onDisk: any, contents: string): boolean {
       metadata: { ...others, kernel: kernelspec?.name?.toLowerCase() ?? "" },
     };
   };
-  return isDeepStrictEqual(strip(onDisk), strip(JSON.parse(contents)));
+  return isDeepStrictEqual(strip(onDisk), strip(saved));
 }

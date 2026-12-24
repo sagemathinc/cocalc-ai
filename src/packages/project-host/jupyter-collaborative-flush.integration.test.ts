@@ -23,6 +23,7 @@ import {
   server,
   once,
 } from "@cocalc/backend/conat/test/sync-doc/setup";
+import { uuidsha1 } from "@cocalc/backend/sha1";
 import { SyncClient } from "@cocalc/conat/sync-doc/sync-client";
 import { export_to_ipynb } from "@cocalc/jupyter/ipynb/export-to-ipynb";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
@@ -31,7 +32,24 @@ import {
   flushJupyterNotebook,
   runtimeIpynbSaves,
 } from "./jupyter-collaborative-flush";
-import { notebookPictureStore } from "./jupyter-notebook-pictures";
+import {
+  MAX_NOTEBOOK_PICTURES_BYTES,
+  notebookPictureStore,
+  notebookRoom,
+  type NotebookPictureStore,
+} from "./jupyter-notebook-pictures";
+
+// a made-up image pasted into a text cell: the hub has its bytes
+const PASTED = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+const PASTED_UUID = uuidsha1(PASTED);
+jest.mock("@cocalc/lite/hub/api", () => ({
+  hubApi: {
+    db: {
+      getBlob: async ({ uuid }) =>
+        uuid === PASTED_UUID ? { blob: PASTED.toString("base64") } : undefined,
+    },
+  },
+}));
 
 beforeAll(before);
 afterAll(after);
@@ -274,11 +292,14 @@ describe("collecting a notebook with a picture in an output", () => {
     store = true,
     save,
     savedLongAgo = false,
+    pasted = false,
   }: {
     // are the pictures in the blob store?
     store?: boolean;
     save?: (exported: any) => string;
     savedLongAgo?: boolean;
+    // is there also a text cell with an image pasted into it?
+    pasted?: boolean;
   } = {}) {
     const project_id = uuid();
     const fs: any = client.fs({ project_id, service: server.service });
@@ -315,6 +336,15 @@ describe("collecting a notebook with a picture in an output", () => {
       },
     };
     live.set(cell);
+    if (pasted) {
+      live.set({
+        type: "cell",
+        id: "c2",
+        pos: 1,
+        cell_type: "markdown",
+        input: `look: ![](/blobs/pasted.png?uuid=${PASTED_UUID})`,
+      });
+    }
     live.commit();
     await live.save();
     await live.close();
@@ -349,12 +379,14 @@ describe("collecting a notebook with a picture in an output", () => {
       await fs.writeFile(NOTEBOOK, save(exported));
       if (savedLongAgo) await fs.utimes(NOTEBOOK, past, past);
     }
-    const flush = async () => {
-      const pictures = notebookPictureStore({
-        client,
-        project_id,
-        notebook_path: NOTEBOOK,
-      });
+    const flush = async (other?: NotebookPictureStore) => {
+      const pictures =
+        other ??
+        notebookPictureStore({
+          client,
+          project_id,
+          notebook_path: NOTEBOOK,
+        });
       try {
         return await flushJupyterNotebook({
           project_id,
@@ -369,7 +401,8 @@ describe("collecting a notebook with a picture in an output", () => {
       }
     };
     const onDisk = async () => `${await fs.readFile(NOTEBOOK, "utf8")}`;
-    return { flush, onDisk };
+    const touch = async (time: Date) => await fs.utimes(NOTEBOOK, time, time);
+    return { flush, onDisk, touch, fs };
   }
 
   it("saves the picture itself to the file, not its sha1", async () => {
@@ -441,5 +474,157 @@ describe("collecting a notebook with a picture in an output", () => {
     const before = await onDisk();
     await expect(flush()).rejects.toThrow(/changed both in CoCalc/);
     expect(await onDisk()).toBe(before);
+  });
+
+  // a store with made-up pictures of the given size
+  function sizedStore(bytes: number) {
+    const asked: string[] = [];
+    return {
+      asked,
+      get: async (hash: string) => {
+        asked.push(hash);
+        return new Uint8Array(bytes);
+      },
+      close: () => {},
+    };
+  }
+
+  it("refuses a notebook with too large pictures, and leaves its file as it is", async () => {
+    const { flush, onDisk } = await closedNotebook();
+    const before = await onDisk();
+    const store = sizedStore(MAX_NOTEBOOK_PICTURES_BYTES + 1);
+    await expect(flush(store)).rejects.toMatchObject({
+      name: "NotebookPicturesTooLarge",
+      code: "E2BIG",
+      message: expect.stringMatching(
+        /"hw\/a\.ipynb" can't be saved .* at least 32\.0 MB, over the limit of 32\.0 MB \(its file has 0\.0 MB .* Collect button/,
+      ),
+    });
+    // it stopped at the limit: the second picture was never asked for
+    expect(store.asked.length).toBe(1);
+    expect(await onDisk()).toBe(before);
+    // and the next notebook can be saved
+    await flush();
+    expect(await onDisk()).toContain(PNG.toString("base64"));
+  });
+
+  it("counts the pictures that are in the file", async () => {
+    const big = Buffer.alloc(MAX_NOTEBOOK_PICTURES_BYTES + 3);
+    const { flush, onDisk } = await closedNotebook({
+      store: false,
+      save: (exported) => {
+        exported.cells[0].outputs[1].data["image/png"] = big.toString("base64");
+        return JSON.stringify(exported);
+      },
+      savedLongAgo: true,
+    });
+    const before = await onDisk();
+    await expect(flush()).rejects.toThrow(/over the limit .*its file has 42/);
+    expect((await onDisk()) === before).toBe(true);
+  });
+
+  it("collects a file that is newer on disk without looking for pictures", async () => {
+    const { flush, onDisk, touch } = await closedNotebook();
+    await touch(new Date(Date.now() + 3600_000));
+    const before = await onDisk();
+    const get = jest.fn(async () => {
+      throw Error("the store can't be read");
+    });
+    expect(await flush({ get, close: () => {} })).toMatchObject({
+      from_disk: true,
+      bytes: Buffer.byteLength(before),
+    });
+    expect(get).not.toHaveBeenCalled();
+    expect(await onDisk()).toBe(before);
+  });
+
+  it("saves nothing if the store can't be read", async () => {
+    const { flush, onDisk } = await closedNotebook();
+    const before = await onDisk();
+    const get = async () => {
+      throw Error("the store can't be read");
+    };
+    await expect(flush({ get, close: () => {} })).rejects.toThrow(
+      "the store can't be read",
+    );
+    expect(await onDisk()).toBe(before);
+  });
+
+  it("collects as it is a saved file with an image pasted into a text cell", async () => {
+    const { flush, onDisk, fs } = await closedNotebook({
+      pasted: true,
+    });
+    // CoCalc's own save, then nothing more; its record is not looked at here
+    await flush();
+    const saved = await onDisk();
+    expect(JSON.parse(saved).cells[1].attachments).toBeDefined();
+    expect(saved).toContain("attachment:");
+    await fs.writeFile(NOTEBOOK, saved);
+    const result = await flush();
+    expect(result).toMatchObject({ bytes: Buffer.byteLength(saved) });
+    expect(await onDisk()).toBe(saved);
+    // a change outside CoCalc is still seen
+    await fs.writeFile(NOTEBOOK, saved.replace("look:", "look here:"));
+    await expect(flush()).rejects.toThrow(/changed both in CoCalc/);
+  });
+
+  it("counts the pictures of a notebook together", async () => {
+    const { flush, onDisk } = await closedNotebook();
+    const before = await onDisk();
+    const store = sizedStore(MAX_NOTEBOOK_PICTURES_BYTES / 2 + 1);
+    await expect(flush(store)).rejects.toThrow(/over the limit/);
+    expect(store.asked.length).toBe(2);
+    expect(await onDisk()).toBe(before);
+  });
+
+  it("loads the pictures of one notebook at a time, over all projects", async () => {
+    const notebooks = await Promise.all([1, 2, 3].map(() => closedNotebook()));
+    let active = 0;
+    let most = 0;
+    const flushes = notebooks.map(async ({ flush, fs }) => {
+      // from its first picture until its file is written
+      const write = fs.writeFileIfUnchanged;
+      fs.writeFileIfUnchanged = async (...args: any[]) => {
+        try {
+          return await write(...args);
+        } finally {
+          active -= 1;
+        }
+      };
+      let counted = false;
+      await flush({
+        get: async (hash) => {
+          if (!counted) {
+            counted = true;
+            active += 1;
+            most = Math.max(most, active);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          return hash === PNG_SHA1 ? PNG : Buffer.from(HTML);
+        },
+        close: () => {},
+      });
+    });
+    await Promise.all(flushes);
+    expect(most).toBe(1);
+    expect(active).toBe(0);
+    for (const { onDisk } of notebooks) {
+      expect(await onDisk()).toContain(PNG.toString("base64"));
+    }
+  });
+
+  it("gives up waiting for other notebooks after a while, and is then not in the way", async () => {
+    const first = notebookRoom("first.ipynb");
+    const second = notebookRoom("second.ipynb", 20);
+    const third = notebookRoom("third.ipynb");
+    await first.take();
+    const waiting = third.take();
+    await expect(second.take()).rejects.toMatchObject({ code: "EBUSY" });
+    second.release();
+    first.release();
+    await waiting;
+    third.release();
+    await first.take();
+    first.release();
   });
 });

@@ -32,6 +32,8 @@ import { jupyterNotebookContents } from "./jupyter-notebook-contents";
 import {
   loadNotebookPictures,
   notebookPictureStore,
+  notebookRoom,
+  pictureReferences,
 } from "./jupyter-notebook-pictures";
 
 const logger = getLogger("project-host:edit-journal");
@@ -362,44 +364,64 @@ export async function initProjectEditJournalService(client: Client) {
         onDisk,
         notebook,
       );
-      const env = duplicate
-        ? undefined
-        : await sync.commitExactPatch(patch, {
-            meta: journalMeta(request),
-          });
-      const current = sync.get_doc() as DBDocument;
+      const room = notebookRoom(path);
       const store = notebookPictureStore({
         client,
         project_id: ids.project_id,
         notebook_path: path,
       });
-      let blob_store;
-      try {
-        // (the browser's own copy, or the file, usually has them all)
-        ({ blob_store } = await loadNotebookPictures({
-          doc: current,
+      // (the browser's own copy, or the file, usually has them all)
+      const load = async (doc: DBDocument) =>
+        await loadNotebookPictures({
+          doc,
           onDisk: { cells: [...cellsOf(notebook), ...cellsOf(onDisk)] },
+          fileBytes: Buffer.byteLength(disk),
+          notebook_path: path,
           store,
-        }));
+          room,
+        });
+      try {
+        // Before the commit: a notebook that is refused for its size would be
+        // refused again on every retry, with the edits already committed.
+        const next = duplicate
+          ? (sync.get_doc() as DBDocument)
+          : (sync.get_doc() as DBDocument).apply_patch(patch);
+        let { blob_store } = await load(next);
+        const env = duplicate
+          ? undefined
+          : await sync.commitExactPatch(patch, {
+              meta: journalMeta(request),
+            });
+        const current = sync.get_doc() as DBDocument;
+        const loaded = pictureReferences(next);
+        if ([...pictureReferences(current)].some((hash) => !loaded.has(hash))) {
+          // somebody else's edit came in meanwhile
+          ({ blob_store } = await load(current));
+        }
+        const contents = jupyterNotebookContents(current, notebook, blob_store);
+        if (
+          duplicate &&
+          diskHash !== request.base_sha256 &&
+          disk !== contents
+        ) {
+          throw Object.assign(
+            new Error("notebook changed after the journal commit"),
+            { code: "ETAG_MISMATCH" },
+          );
+        }
+        if (disk !== contents) {
+          await filesystem.writeFileIfUnchanged(path, contents, disk, true);
+        }
+        return {
+          committed: env != null,
+          contents,
+          sha256: sha256(contents),
+          time: env?.time,
+        };
       } finally {
+        room.release();
         store.close();
       }
-      const contents = jupyterNotebookContents(current, notebook, blob_store);
-      if (duplicate && diskHash !== request.base_sha256 && disk !== contents) {
-        throw Object.assign(
-          new Error("notebook changed after the journal commit"),
-          { code: "ETAG_MISMATCH" },
-        );
-      }
-      if (disk !== contents) {
-        await filesystem.writeFileIfUnchanged(path, contents, disk, true);
-      }
-      return {
-        committed: env != null,
-        contents,
-        sha256: sha256(contents),
-        time: env?.time,
-      };
     });
   };
 

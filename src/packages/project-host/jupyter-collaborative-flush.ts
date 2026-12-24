@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
+import { sha1 } from "@cocalc/backend/sha1";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Client } from "@cocalc/conat/core/client";
@@ -21,19 +22,20 @@ import {
   openJupyterRuntimeState,
   type JupyterRuntimeIpynbSave,
 } from "@cocalc/jupyter/redux/runtime-state";
-import { sha1 } from "@cocalc/util/misc";
 import { SyncDB } from "@cocalc/sync/editor/db";
 import type { DBDocument } from "@cocalc/sync/editor/db/doc";
 import { ipynbPath, syncdbPath } from "@cocalc/util/jupyter/names";
 import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
-import { saveJupyterIpynb } from "./jupyter-ipynb";
+import { portableJupyterIpynb, saveJupyterIpynb } from "./jupyter-ipynb";
 import {
   isSavedNotebook,
   jupyterNotebookContents,
 } from "./jupyter-notebook-contents";
 import {
+  LARGE_NOTEBOOK_BYTES,
   loadNotebookPictures,
   notebookPictureStore,
+  notebookRoom,
   type NotebookPictureStore,
 } from "./jupyter-notebook-pictures";
 
@@ -259,6 +261,17 @@ async function diskModifiedMs(
   }
 }
 
+async function diskBytes(
+  filesystem: FilesystemClient,
+  notebook_path: string,
+): Promise<number> {
+  try {
+    return (await filesystem.stat(notebook_path)).size ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
 function parseNotebook(text: string): any {
   try {
     return JSON.parse(text);
@@ -299,6 +312,7 @@ export async function flushJupyterNotebook({
     cursors: false,
     path: sync_path,
   });
+  const room = notebookRoom(notebook_path);
   try {
     await doc.wait_until_ready();
     if (doc.newestVersion() == null) {
@@ -308,6 +322,9 @@ export async function flushJupyterNotebook({
       await delay(STABILITY_DELAY_MS);
       const version = doc.newestVersion();
       if (version == null) return;
+      if ((await diskBytes(filesystem, notebook_path)) > LARGE_NOTEBOOK_BYTES) {
+        await room.take();
+      }
       // Decided on the file and history as they are now, and again on each
       // attempt: either may change while this waits.
       const onDisk = await readBytes(filesystem, notebook_path);
@@ -319,10 +336,41 @@ export async function flushJupyterNotebook({
       const lastEdit = lastEditMs(doc);
       const text = onDisk.toString("utf8");
       const parsed = parseNotebook(text);
+      const authority = notebookAuthority({
+        diskSha1: sha1(text),
+        saves,
+        diskModifiedMs: modified,
+        lastEditMs: lastEdit,
+      });
+      if (authority == "disk") {
+        logger.warn(
+          "collecting a notebook as it is on disk: it is newer than its live history",
+          {
+            project_id,
+            notebook_path,
+            modified,
+            lastEdit,
+            recordedSaves: saves?.length ?? 0,
+          },
+        );
+        return {
+          path: notebook_path,
+          sync_path,
+          version,
+          ...sha256Version(onDisk),
+          saved_at: new Date(modified!).toISOString(),
+          from_disk: true,
+        };
+      }
       const { blob_store, missing } = await loadNotebookPictures({
         doc: doc.get_doc() as DBDocument,
         onDisk: parsed,
-        store: pictures,
+        fileBytes: onDisk.length,
+        notebook_path,
+        // Only what is saved needs the pictures the file doesn't have: a file
+        // without them isn't what CoCalc saves for this history.
+        store: authority == "history" ? pictures : undefined,
+        room,
       });
       if (doc.newestVersion() !== version) {
         continue;
@@ -332,16 +380,17 @@ export async function flushJupyterNotebook({
         parsed,
         blob_store,
       );
-      const authority = notebookAuthority({
-        diskSha1: sha1(text),
-        saves,
-        diskModifiedMs: modified,
-        lastEditMs: lastEdit,
-      });
       if (
         authority == "conflict" &&
         missing.length == 0 &&
-        isSavedNotebook(parsed, contents)
+        isSavedNotebook(
+          parsed,
+          await portableJupyterIpynb({
+            project_id,
+            ipynb: JSON.parse(contents),
+            previousIpynb: parsed,
+          }),
+        )
       ) {
         // Nothing to decide: the file has the history's newest edits, and
         // nothing else.  (The normal state of finished homework: saved right
@@ -366,26 +415,6 @@ export async function flushJupyterNotebook({
           },
         );
         throw new NotebookCollectConflict(notebook_path, lastEdit, modified);
-      }
-      if (authority == "disk") {
-        logger.warn(
-          "collecting a notebook as it is on disk: it is newer than its live history",
-          {
-            project_id,
-            notebook_path,
-            modified,
-            lastEdit,
-            recordedSaves: saves?.length ?? 0,
-          },
-        );
-        return {
-          path: notebook_path,
-          sync_path,
-          version,
-          ...sha256Version(onDisk),
-          saved_at: new Date(modified!).toISOString(),
-          from_disk: true,
-        };
       }
       if (missing.length) {
         logger.warn("saving a notebook without pictures that are gone", {
@@ -437,6 +466,7 @@ export async function flushJupyterNotebook({
       `Jupyter notebook kept changing while being collected: ${notebook_path}`,
     );
   } finally {
+    room.release();
     await doc.close();
   }
 }
