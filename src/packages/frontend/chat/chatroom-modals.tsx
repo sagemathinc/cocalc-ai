@@ -460,7 +460,9 @@ export function ChatRoomModals({
       antdMessage.success("Chat forked.");
     } catch (err) {
       console.error("failed to fork chat", err);
-      antdMessage.error("Failed to fork chat.");
+      antdMessage.error(
+        `Failed to fork chat. ${(err as Error)?.message ?? ""}`.trim(),
+      );
     } finally {
       setForkRunning(false);
     }
