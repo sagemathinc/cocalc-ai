@@ -194,8 +194,13 @@ export interface ManagedComputeProviderAdapter {
     config: ComputeVmConfig,
     subnetwork: string | undefined,
   ): Promise<void>;
-  /** Delete the instance and its boot disk, keeping any home volume. */
-  deleteVm(runtime: HostRuntime, creds: any): Promise<void>;
+  /** Delete the instance and its boot disk, keeping any home volume. Between the
+   * two it must call `assertGone`, which throws if the instance still exists. */
+  deleteVm(
+    runtime: HostRuntime,
+    creds: any,
+    assertGone: () => Promise<void>,
+  ): Promise<void>;
   /** Change the machine type of a stopped instance in place. Only called
    * when capabilities.machineTypeChange is "in-place". */
   setMachineType?(
@@ -240,6 +245,17 @@ export interface ManagedComputeProviderAdapter {
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;
+  /** For providers whose stopped VMs keep their boot disk, and only for
+   * deleteProviderComputeServerForGood, which has the rules. */
+  readonly bootDisk?: {
+    /** The disks with this id, or exactly this name. Throws when the provider can't
+     * be asked or can't see where they would be: never "none" then. */
+    find(
+      disk: { id?: string; name: string },
+      creds: any,
+    ): Promise<{ id: string; name: string }[]>;
+    delete(id: string, creds: any): Promise<void>;
+  };
   /** Install the managed SSH key set on a running Linux or Windows VM. */
   ensureSshAccess(
     vm: ComputeVmRow,

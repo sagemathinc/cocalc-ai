@@ -148,7 +148,10 @@ describe("course funding pool allocation storage", () => {
     f.terms.lane = "postpaid";
     setPolicyReadinessFailure(f.payer, new Error("stripe unavailable"));
     try {
-      await expect(create(f)).rejects.toThrow(/automatic billing/);
+      await expect(create(f)).rejects.toMatchObject({
+        code: "funding_unavailable",
+        message: expect.stringMatching(/automatic billing/),
+      });
     } finally {
       setPolicyReadinessFailure(f.payer);
     }

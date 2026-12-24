@@ -855,7 +855,10 @@ export class AcpHarnessClient {
   }
 
   private rejectionMessage(error: unknown, method: RequestMethod): string {
-    const { code, data } = error as { code: number; data?: { cwd?: unknown } };
+    const { code, data } = error as {
+      code: number;
+      data?: { cwd?: unknown; errorKind?: unknown };
+    };
     const subscription = this.subscription();
     const agent = this.agentName();
     let recovery: string;
@@ -878,6 +881,15 @@ export class AcpHarnessClient {
     ) {
       recovery =
         "The working directory is unavailable. Use the folder control to select an existing project directory, then retry.";
+    } else if (
+      method === "session/prompt" &&
+      (data?.errorKind === "server_error" || data?.errorKind === "overloaded")
+    ) {
+      // Claude Code has already retried by itself, for a few minutes. Only its
+      // last request failed: the turn may have run tools before that, so the
+      // whole message must not simply be sent again.
+      recovery =
+        "This was a temporary problem. Check the agent activity to see what finished. Wait a minute, then ask the agent to continue from there. If it keeps happening, report it to the site administrator with the diagnostic code below.";
     } else if (
       method === "session/set_mode" ||
       method === "session/set_config_option"

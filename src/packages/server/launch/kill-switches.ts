@@ -5,7 +5,7 @@
 
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import isAdmin from "@cocalc/server/accounts/is-admin";
-import { resolveMembershipForAccount } from "@cocalc/server/membership/resolve";
+import { resolveRuntimeMembership } from "@cocalc/server/membership/runtime-resolution";
 import { to_bool } from "@cocalc/util/db-schema/site-defaults";
 
 type SettingsRecord = Record<string, any>;
@@ -112,7 +112,7 @@ export async function assertFreeProjectStartAllowed({
   if (await isAdminAccount(actor_account_id)) {
     return;
   }
-  const membership = await resolveMembershipForAccount(sponsor_account_id);
+  const membership = await resolveRuntimeMembership(sponsor_account_id);
   if (membership.source !== "free") {
     return;
   }

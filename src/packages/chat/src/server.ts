@@ -391,6 +391,12 @@ export const __test__ = {
   OPEN_FAILURE_BACKOFF_MS,
 };
 
+// How many chats are open in this process, and how many of them are in use;
+// the others wait to be closed.
+export function getChatSyncDBCounts(): { open: number; inUse: number } {
+  return { open: openSyncdbs.size, inUse: leaseReleases.size };
+}
+
 export async function releaseChatSyncDB(
   project_id: string,
   path: string,

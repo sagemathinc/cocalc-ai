@@ -255,9 +255,6 @@ export default function getConfig(): Configuration {
         import: [resolve("dist-ts/src/webapp-public.js")],
         dependOn: "load",
       },
-      ultralite: {
-        import: [resolve("dist-ts/src/webapp-ultralite.js")],
-      },
       // Standalone: a Jupyter widget frame loads nothing of the app.
       "widget-host": {
         import: [resolve("dist-ts/src/webapp-widget-host.js")],

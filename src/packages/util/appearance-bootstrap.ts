@@ -13,9 +13,7 @@ import { appearanceStyleSheet } from "./appearance-palette";
 // Kept as source, not Function.toString(): instrumentation/minification must not
 // introduce references to the build process into the standalone browser script.
 // Parity tests compare this bootstrap with the runtime preference resolver.
-export function appearanceBootstrapScript(
-  legacy?: "essential" | "scratchpad",
-): string {
+export function appearanceBootstrapScript(legacy?: "scratchpad"): string {
   return `(function(){
 function preference(v){return v==="system"||v==="light"||v==="dark"?v:undefined}
 function read(k){try{return localStorage.getItem(k)}catch(e){return null}}
@@ -30,7 +28,6 @@ if(b.length>matched){accountId=decodeURIComponent(item.slice(i+1));matched=b.len
 catch(e){} })}catch(e){}
 var a=record(${JSON.stringify(APPEARANCE_ACCOUNT_STORAGE_KEY)}),v=record(${JSON.stringify(APPEARANCE_STORAGE_KEY)});
 var p=accountId&&a&&a.account_id===accountId?a.preference:v&&!v.account_id?v.preference:undefined;
-if(!p&&${JSON.stringify(legacy ?? "")}==="essential")p=preference(read("cocalc-essential-theme"));
 if(!p&&${JSON.stringify(legacy ?? "")}==="scratchpad"){var old=read("cocalc-scratchpad-dark-mode");p=old==="1"?"dark":old==="0"?"light":undefined}
 p=p||"system";
 var dark=false;try{dark=window.matchMedia(${JSON.stringify(APPEARANCE_SYSTEM_QUERY)}).matches}catch(e){}
@@ -40,8 +37,6 @@ document.documentElement.style.colorScheme=mode;
 })();`;
 }
 
-export function appearanceHeadHtml(
-  legacy?: "essential" | "scratchpad",
-): string {
+export function appearanceHeadHtml(legacy?: "scratchpad"): string {
   return `<meta name="color-scheme" content="light dark"><style id="cocalc-appearance-tokens">${appearanceStyleSheet()}</style><script>${appearanceBootstrapScript(legacy)}</script>`;
 }

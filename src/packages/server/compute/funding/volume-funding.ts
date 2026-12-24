@@ -3,8 +3,10 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 import { randomUUID } from "node:crypto";
+import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { isComputeFundingRefusal } from "@cocalc/util/compute-funding";
 import type { ComputeVmFundingBinding } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVolumeFundingStatus } from "@cocalc/util/compute-volume-funding";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
@@ -18,6 +20,8 @@ import {
 } from "./vm-funding";
 import { fundingConflict } from "./vm-reservations";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
+
+const logger = getLogger("compute:funding:volume-funding");
 
 export const volumeFunding = (v: ComputeVolumeRow) =>
   v.metadata.billing.course_funding;
@@ -466,6 +470,20 @@ export async function endCourseVolumeService(
     );
 }
 
+/** Ends its service, for good, if its funding is refused. If that only couldn't be
+ * checked, it goes on: it is reserved until its stop_at, when enqueueCourseVolumeDeadlines
+ * ends it without asking the payer. */
+export async function courseVolumeCheckFailed(
+  volume: ComputeVolumeRow,
+  err: unknown,
+): Promise<void> {
+  if (isComputeFundingRefusal(err)) return await endCourseVolumeService(volume);
+  logger.warn("couldn't check the funding of a volume; its service goes on", {
+    volume_id: volume.id,
+    err: `${err}`,
+  });
+}
+
 export async function enforceCourseVolumeFunding(
   volume: ComputeVolumeRow,
 ): Promise<void> {
@@ -473,8 +491,8 @@ export async function enforceCourseVolumeFunding(
   if (!volumeFunding(volume).service_ended_at) {
     try {
       await requireCourseVolumeService(volume, false, true);
-    } catch {
-      await endCourseVolumeService(volume);
+    } catch (err) {
+      await courseVolumeCheckFailed(volume, err);
     }
   } else await endCourseVolumeService(volume);
   await meterCourseVolume(volume);

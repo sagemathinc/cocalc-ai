@@ -382,7 +382,9 @@ describe("Jupyter browser disk-save reconciliation", () => {
           const diskRead = {
             bytes: savedText.length,
             text: savedText,
-            ipynb: { cells: ["saved"] },
+            ipynb: {
+              cells: [{ id: "a", cell_type: "code", source: "saved" }],
+            },
           };
 
           const loading = actions.watchLoadFromDisk({ initial, diskRead });
