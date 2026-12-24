@@ -552,7 +552,10 @@ async function handleRequest({
   const liveRunKey = jupyterLiveRunKey({ path: liveRunPath, run_id });
   const runner = await run({ path, cells, noHalt, socket, run_id, stdin });
   const output: OutputMessage[] = [];
-  let outputVisibleCount = 0;
+  // The limit is for each cell: with one count for the whole run, "Run All"
+  // showed no output at all of the cells after the limit was reached.
+  const visibleCount = new Map<string, number>();
+  const atLimit = new Set<string>();
   let batchSeq = 0;
   let liveRunSnapshot: JupyterLiveRunSnapshot = {
     path: liveRunPath,
@@ -671,13 +674,17 @@ async function handleRequest({
       await enqueueWriteBatch([mesg], { fastLane: totalBatches == 0 });
       return;
     }
-    if (wasAppended) {
-      outputVisibleCount += 1;
-    }
     if (typeof mesg.id != "string") {
       return;
     }
-    if (mesg.output_truncated || limit == null || outputVisibleCount < limit) {
+    if (wasAppended) {
+      visibleCount.set(mesg.id, (visibleCount.get(mesg.id) ?? 0) + 1);
+    }
+    if (
+      mesg.output_truncated ||
+      limit == null ||
+      (visibleCount.get(mesg.id) ?? 0) < limit
+    ) {
       if (totalBatches == 0) {
         // Fast-lane the very first output batch for lower latency.
         // We keep existing throttling for all subsequent output.
@@ -686,7 +693,9 @@ async function handleRequest({
         throttle.write(mesg);
       }
     } else {
-      if (outputVisibleCount == limit) {
+      if (!atLimit.has(mesg.id)) {
+        // only once: more output of a stream doesn't change the count
+        atLimit.add(mesg.id);
         throttle.write({
           id: mesg.id,
           run_id,

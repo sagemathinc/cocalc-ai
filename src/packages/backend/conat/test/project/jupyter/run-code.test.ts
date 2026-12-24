@@ -1167,4 +1167,92 @@ it("delivers the truncation notice even after the display message limit", async 
   }
 });
 
+describe("the limit on output messages when running several cells", () => {
+  const result = (id: string, text: string) => ({
+    id,
+    msg_type: "execute_result",
+    content: { data: { "text/plain": text } },
+  });
+  const stream = (id: string, text: string) => ({
+    id,
+    msg_type: "stream",
+    content: { name: "stdout", text },
+  });
+
+  async function runCells(output: any[], limit: number) {
+    const conat = connect();
+    const project_id = uuid();
+    const server = jupyterServer({
+      client: conat,
+      project_id,
+      getKernelStatus,
+      run: async () =>
+        (async function* () {
+          yield* structuredClone(output);
+        })(),
+    });
+    const client = jupyterClient({
+      client: conat,
+      project_id,
+      path: "several.ipynb",
+    });
+    const ids = Array.from(new Set(output.map(({ id }) => id)));
+    try {
+      const mesgs: any[] = [];
+      for await (const batch of await client.run(
+        ids.map((id) => ({ id, input: "" })),
+        { limit },
+      )) {
+        mesgs.push(...batch);
+      }
+      const more: { [id: string]: any[] } = {};
+      for (const id of ids) {
+        more[id] = withoutRunId(await client.moreOutput(id));
+      }
+      return { mesgs: withoutRunId(mesgs), more };
+    } finally {
+      client.close();
+      server.close();
+      conat.close();
+    }
+  }
+
+  it("is for each cell, so many cells with a little output are all shown", async () => {
+    const output = Array.from({ length: 120 }, (_, i) =>
+      result(`cell-${i}`, `${i}`),
+    );
+    const { mesgs } = await runCells(output, 5);
+    expect(mesgs).toEqual(output);
+  });
+
+  it("only holds back output of the cell that has too much", async () => {
+    const long = Array.from({ length: 8 }, (_, i) => result("long", `${i}`));
+    const after = [result("after", "a"), result("after", "b")];
+    const { mesgs, more } = await runCells([...long, ...after], 5);
+    expect(mesgs).toEqual([
+      ...long.slice(0, 4),
+      { id: "long", more_output: true },
+      ...after,
+    ]);
+    expect(more).toEqual({ long: long.slice(4), after: [] });
+  });
+
+  it("keeps all text that is held back when a stream reaches the limit", async () => {
+    const { mesgs, more } = await runCells(
+      [
+        result("cell", "first"),
+        stream("cell", "a"),
+        stream("cell", "b"),
+        stream("cell", "c"),
+      ],
+      2,
+    );
+    expect(mesgs).toEqual([
+      result("cell", "first"),
+      { id: "cell", more_output: true },
+    ]);
+    expect(more.cell).toEqual([stream("cell", "abc")]);
+  });
+});
+
 afterAll(after);
