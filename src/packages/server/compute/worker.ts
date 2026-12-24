@@ -5180,7 +5180,7 @@ async function start(vm: ComputeVmRow) {
   await refreshCourseVmForProvider(vm);
   if (runningVmWorkAlreadySatisfied(vm)) return;
   // (a stop still owed is of the run before this one)
-  await settleStop(vm);
+  vm = await settleStop(vm);
   let observed = await inspectAndRecordProviderComputeVm(vm);
   // (nor is it started before the end of a run found only now is charged)
   if (runEndedUnasked(vm))

@@ -105,6 +105,8 @@ let stopFails: string | undefined;
 let onRead: ((id: string) => void) | undefined;
 let deletesSent = 0;
 let duringDelete: (() => void) | undefined;
+// after each write to the locked VM that leaves a stop owed: since when
+const stopsOwed: string[] = [];
 // before each write to the locked VM, until it returns true
 let beforeLockedWrite: (() => Promise<unknown>) | undefined;
 // admin alerts that were delivered, and whether sending fails
@@ -149,7 +151,12 @@ jest.mock("./db", () => {
           beforeLockedWrite = undefined;
           if (!(await run())) beforeLockedWrite = run;
         }
-        return await actual[name](...args);
+        const result = await actual[name](...args);
+        if (name === "updateComputeVmIf") {
+          const owed = result.vm?.metadata?.pending_stop_settlement;
+          if (owed) stopsOwed.push(owed.at);
+        }
+        return result;
       },
     ]),
   );
@@ -386,6 +393,7 @@ beforeEach(async () => {
   sentAlerts.length = 0;
   alertsFail = false;
   steps.length = 0;
+  stopsOwed.length = 0;
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_vms");
 });
@@ -1259,6 +1267,89 @@ describe.each(["gcp", "nebius"] as const)(
       },
       60_000,
     );
+
+    it.each(["recovering", "failed"])(
+      "whose stop couldn't be charged at first, then started when %s: that stop is recorded and charged once",
+      async (state) => {
+        const vm = await spotVm();
+        interrupt();
+        billingFails = true;
+        await work(vm, "reconcile", stoppedAt).catch(() => {});
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          billing_state: "running",
+          metadata: {
+            pending_stop_settlement: { at: new Date(stoppedAt).toISOString() },
+          },
+        });
+        billingFails = false;
+        await getPool().query("UPDATE compute_vms SET state=$2 WHERE id=$1", [
+          vm.id,
+          state,
+        ]);
+        steps.length = stopsOwed.length = 0;
+        // (still no capacity)
+        await work(vm, "start", stoppedAt + 10 * MINUTE).catch(() => {});
+        expect(runsSent).toBe(1);
+        expect(stopsOwed).toEqual([]);
+        for (const once of [
+          "updateComputeInstance",
+          "reconcileDedicatedHostPurchaseSessionForAccount",
+        ])
+          expect(steps.filter((name) => name === once)).toHaveLength(1);
+        const row = (await getComputeVmById(vm.id))!;
+        expect(row.billing_state).toBe("stopped");
+        expect(row.metadata.pending_stop_settlement).toBeUndefined();
+        expect(await ledger(vm)).toEqual(charged(stoppedAt));
+      },
+    );
+
+    // Its stop is owed from when it was seen, 5 minutes after the time that the
+    // provider gives for it. That its new instance has a disk is noted only by
+    // the look at the provider, after the stop was charged: on GCP nothing is
+    // open until then (on Nebius the disk is that of the instance before).
+    it("whose stop is owed from later than the provider says, its disk found only at the next start: not billed as running again", async () => {
+      const vm = await spotVm({ state: "failed" });
+      interrupt();
+      const seen = stoppedAt + 5 * MINUTE;
+      await getPool().query(
+        `UPDATE compute_vms SET metadata=(metadata - 'boot_storage_generation') || $2::jsonb WHERE id=$1`,
+        [
+          vm.id,
+          {
+            provider_generation_provisioning: true,
+            pending_stop_settlement: {
+              at: new Date(seen).toISOString(),
+              instance_generation: 1,
+            },
+            // (Nebius gives no time: then it is that of an earlier look)
+            provider_observation: {
+              instance_generation: 1,
+              stopped_at: new Date(stoppedAt).toISOString(),
+            },
+          },
+        ],
+      );
+      await work(vm, "start", stoppedAt + 10 * MINUTE).catch(() => {});
+      expect(runsSent).toBe(1);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        billing_state: "stopped",
+        metadata: {
+          boot_storage_generation: 1,
+          provider_observation: {
+            stopped_at: new Date(stoppedAt).toISOString(),
+          },
+        },
+      });
+      const gcp = provider === "gcp";
+      expect(await ledger(vm)).toEqual(charged(seen).slice(0, gcp ? 1 : 2));
+      const at = stoppedAt + HOUR;
+      await switchFunding(vm, at);
+      expect(await ledger(vm)).toEqual([
+        ...chargedUntil(seen, at).slice(0, gcp ? 1 : 2),
+        { state: "stopped", from: at, to: null },
+      ]);
+      expect(stopsOwed).toEqual([]);
+    });
 
     it("is not started before the end of its run, found only then, is charged", async () => {
       const vm = await spotVm({ state: "failed" });
