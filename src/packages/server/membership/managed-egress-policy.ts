@@ -12,7 +12,7 @@ import {
 } from "@cocalc/server/membership/managed-egress";
 import { getEffectiveMembershipUsageLimits } from "@cocalc/server/membership/effective-limits";
 import { getControlPlaneEgressLimitsFromEffective } from "@cocalc/server/membership/control-plane-egress-limits";
-import { resolveMembershipForAccount } from "@cocalc/server/membership/resolve";
+import { resolveRuntimeMembership } from "@cocalc/server/membership/runtime-resolution";
 import { maybeNotifyManagedEgressLimit } from "@cocalc/server/notifications/managed-egress";
 import LRU from "lru-cache";
 
@@ -35,7 +35,7 @@ async function getControlPlaneEgressLimits(account_id: string): Promise<{
   // decision, rather than the site default silently replacing an override.
   return getControlPlaneEgressLimitsFromEffective(
     getEffectiveMembershipUsageLimits(
-      await resolveMembershipForAccount(account_id),
+      await resolveRuntimeMembership(account_id),
     ),
   );
 }
@@ -170,7 +170,7 @@ async function computeManagedProjectEgressPolicy({
       },
     };
   }
-  const resolution = await resolveMembershipForAccount(account_id);
+  const resolution = await resolveRuntimeMembership(account_id);
   const effectiveLimits = getEffectiveMembershipUsageLimits(resolution);
   const egress_5h_bytes = effectiveLimits.egress_5h_bytes;
   const egress_7d_bytes = effectiveLimits.egress_7d_bytes;

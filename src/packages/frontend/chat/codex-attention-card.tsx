@@ -44,6 +44,7 @@ import {
 } from "@cocalc/frontend/agents/unbound-mentions";
 import { findWorkspaceAgentForThread } from "@cocalc/frontend/agents/workspace-model";
 
+import { healedCodexSubscription } from "./codex-subscription-heal";
 import { readCodexSubscriptionSelection } from "./codex-subscription-selection";
 
 const { Paragraph, Text, Title } = Typography;
@@ -407,12 +408,17 @@ function RuntimeCodexAttentionCard({
     );
   };
 
-  const selectedCredentialId = () =>
-    readCodexSubscriptionSelection({
+  const selectedCredentialId = async () => {
+    const target = {
       accountId: record.account_id,
       projectId: record.project_id,
       threadKey: record.thread_id,
-    });
+    };
+    // Only a chosen subscription: Automatic stays Automatic.
+    return readCodexSubscriptionSelection(target)
+      ? await healedCodexSubscription(target)
+      : undefined;
+  };
 
   const respond = async (decline = false, submitted = answers) => {
     setSubmitting(true);
@@ -421,7 +427,7 @@ function RuntimeCodexAttentionCard({
     try {
       const result = await webapp_client.conat_client.attentionAcp({
         action: "respond",
-        codex_credential_id: selectedCredentialId(),
+        codex_credential_id: await selectedCredentialId(),
         project_id: record.project_id,
         attention_id: record.attention_id,
         response_id: responseIdRef.current,
@@ -483,7 +489,7 @@ function RuntimeCodexAttentionCard({
     try {
       const result = await webapp_client.conat_client.attentionAcp({
         action: "continue",
-        codex_credential_id: selectedCredentialId(),
+        codex_credential_id: await selectedCredentialId(),
         project_id: record.project_id,
         attention_id: record.attention_id,
       });
