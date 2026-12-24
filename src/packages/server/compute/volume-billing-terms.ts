@@ -93,7 +93,9 @@ export function computeVolumeTermsUnbilled(volume: ComputeVolumeRow): boolean {
     case VOLUME_BILLING_UNBILLED:
       return true;
     case "transitioning":
-      if (!volumeFundingSwitchPending(volume)) return true;
+      // (or it was requested before the first purchase, which is still owed)
+      if (!volumeFundingSwitchPending(volume) || !volume.billing_updated_at)
+        return true;
   }
   return computeVolumeTermsUnapplied(volume);
 }

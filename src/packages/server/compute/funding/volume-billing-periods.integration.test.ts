@@ -518,6 +518,129 @@ describe("a new volume whose first charge can't be opened", () => {
     expect(rows[0].cost).toBeCloseTo(3 * 0.36, 1);
   });
 
+  // (ready for `hours`, and its first charge still owed)
+  const owing = async (hours: number) => {
+    const v = await created("account-prepaid");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2 WHERE id=$1",
+      [v.id, new Date(Date.now() - hours * HOUR)],
+    );
+    return v;
+  };
+
+  it("another funding is refused until then, so that this time isn't lost", async () => {
+    const { id } = await owing(3);
+    expect(
+      await beginComputeVolumeFundingTransition(id, "account-postpaid"),
+    ).toBeUndefined();
+    const sameSizeAndRate = () =>
+      requestComputeVolumeSize(id, {
+        size_gb: 10,
+        rate: rate("0.36"),
+        funding_mode: "account-postpaid",
+      });
+    await expect(sameSizeAndRate()).rejects.toThrow(
+      /billing for the last change/,
+    );
+    expect((await row(id)).billing_state).toBe("pending");
+    await sweep(id);
+    await sameSizeAndRate();
+    expect((await row(id)).billing_state).toBe("transitioning");
+    await work(id, "funding_transition", { funding_mode: "account-postpaid" });
+    const rows = await purchases(id);
+    expect(rows.map(({ lane }) => lane)).toEqual(["prepaid", "credit"]);
+    near(rows[0].start_ago, 3 * 3600);
+    expect(rows[0].cost).toBeCloseTo(3 * 0.36, 1);
+  });
+
+  it("the same through the API for its size", async () => {
+    const { id, owner } = await owing(3);
+    const resizeTo = async (size_gb: number) => {
+      // (growth is refused before it is priced)
+      if (size_gb === 10)
+        (estimateDedicatedHostRate as jest.Mock).mockResolvedValueOnce(
+          rate("0.36"),
+        );
+      return await resizeVolume({
+        account_id: owner,
+        id_or_name: id,
+        size_gb,
+        funding_mode: "account-postpaid",
+        idempotency_key: randomUUID(),
+      } as any);
+    };
+    for (const size_gb of [10, 20])
+      await expect(resizeTo(size_gb)).rejects.toThrow(
+        /billing for the last change/,
+      );
+    expect(await getComputeVolumeById(id)).toMatchObject({
+      billing_state: "pending",
+      funding_mode: "account-prepaid",
+      desired_size_gb: 10,
+    });
+    await sweep(id);
+    await resizeTo(10);
+    await runQueued(id);
+    const rows = await purchases(id);
+    expect(rows.map(({ lane, rate }) => [lane, rate])).toEqual([
+      ["prepaid", 0.36],
+      ["credit", 0.36],
+    ]);
+    near(rows[0].start_ago, 3 * 3600);
+    near(rows[0].end_ago, 0);
+    expect(rows[0].cost).toBeCloseTo(3 * 0.36, 1);
+    expect(rows[1].end_ago).toBeNull();
+  });
+
+  // (another funding was requested before it was ready, which is allowed)
+  const switchingEarly = async () => {
+    const { id } = await created("account-prepaid");
+    await beginComputeVolumeFundingTransition(id, "account-postpaid");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2 WHERE id=$1",
+      [id, new Date(Date.now() - 3 * HOUR)],
+    );
+    expect((await row(id)).billing_state).toBe("transitioning");
+    return id;
+  };
+
+  it("is charged until a switch requested before it was ready", async () => {
+    const id = await switchingEarly();
+    await sweep(id);
+    const rows = await purchases(id);
+    expect(rows.map(({ lane }) => lane)).toEqual(["prepaid", "credit"]);
+    near(rows[0].start_ago, 3 * 3600);
+    near(rows[0].end_ago, 0);
+    expect(rows[0].cost).toBeCloseTo(3 * 0.36, 1);
+    near(rows[1].start_ago, 0);
+  });
+
+  it("is charged until its deletion, if that comes before such a switch", async () => {
+    const id = await switchingEarly();
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+      [id],
+    );
+    await work(id, "delete_volume");
+    const rows = await purchases(id);
+    expect(rows.map(({ lane }) => lane)).toEqual(["prepaid"]);
+    near(rows[0].start_ago, 3 * 3600);
+    near(rows[0].end_ago, 0);
+  });
+
+  it("admins are told if it fails for an hour", async () => {
+    const [short, long] = [await owing(59 / 60), await owing(61 / 60)];
+    expect((await row(long.id)).billing_updated_at).toBeNull();
+    await enforceComputeVolumeFunding();
+    const told = (id: string) =>
+      (adminAlert as jest.Mock).mock.calls.filter(([a]: any[]) =>
+        `${a?.body}`.includes(id),
+      );
+    expect(told(short.id)).toEqual([]);
+    expect(told(long.id)).toHaveLength(1);
+    expect(told(long.id)[0][0].body).toMatch(/first charge/);
+  });
+
   it("isn't charged before it is ready", async () => {
     const { id } = await created("account-prepaid");
     expect(await sweep(id)).toEqual([]);

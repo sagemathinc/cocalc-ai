@@ -81,6 +81,8 @@ let billingFails = false;
 const billingFailsFor = new Set<string>();
 let createRefused: Error | undefined;
 let startRefused: Error | undefined;
+// starts and creates sent to the provider
+let runsSent = 0;
 // runs once, right after the provider stopped the instance
 let afterProviderStop: (() => unknown) | undefined;
 let onStep: ((name: string) => void) | undefined;
@@ -218,10 +220,12 @@ jest.mock("./provider", () => ({
     if (vm.provider === "nebius") instance = "missing";
   },
   startProviderComputeVm: async () => {
+    runsSent += 1;
     if (startRefused) throw startRefused;
     instance = "running";
   },
   createProviderComputeVm: async () => {
+    runsSent += 1;
     if (createRefused) throw createRefused;
     instance = "running";
     return { instance_id: "stop-instance", public_ip: "192.0.2.9" };
@@ -359,6 +363,7 @@ beforeEach(async () => {
   billingFailsFor.clear();
   createRefused = undefined;
   startRefused = undefined;
+  runsSent = 0;
   afterProviderStop = undefined;
   onStep = undefined;
   beforeLedger = undefined;
@@ -859,11 +864,15 @@ describe.each(["gcp", "nebius"] as const)(
         metadata: { pending_stop_settlement: { at: expect.any(String) } },
       });
       expect(await ledger(vm)).toHaveLength(1);
-      billingFails = false;
+      // (it isn't started again before that, although there is capacity)
       startRefused = createRefused = undefined;
+      await work(vm, "start", stoppedAt + 20 * MINUTE).catch(() => {});
+      expect(runsSent).toBe(0);
+      billingFails = false;
       const back = stoppedAt + HOUR;
       await work(vm, "reconcile", back);
       await work(vm, "start", back);
+      expect(runsSent).toBe(1);
       expect(await ledger(vm)).toEqual([
         charged(stoppedAt)[0],
         { state: "stopped", from: stoppedAt, to: back },
@@ -925,6 +934,150 @@ describe.each(["gcp", "nebius"] as const)(
       expect(await ledger(vm)).toEqual([
         ...chargedUntil(stoppedAt, at),
         { state: "stopped", from: at, to: null },
+      ]);
+    });
+
+    it("whose funding is switched before its stop could be charged: only its disk", async () => {
+      const vm = await spotVm();
+      interrupt();
+      billingFails = true;
+      await work(vm, "reconcile", stoppedAt).catch(() => {});
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        state: "recovering",
+        billing_state: "running",
+        metadata: { pending_stop_settlement: { at: expect.any(String) } },
+      });
+      billingFails = false;
+      const at = stoppedAt + HOUR;
+      await switchFunding(vm, at);
+      expect(await ledger(vm)).toEqual([
+        ...chargedUntil(stoppedAt, at),
+        { state: "stopped", from: at, to: null },
+      ]);
+      startRefused = createRefused = undefined;
+      const back = at + HOUR;
+      await work(vm, "start", back);
+      expect((await ledger(vm)).slice(2)).toEqual([
+        { state: "stopped", from: at, to: back },
+        { state: "running", from: back, to: null },
+      ]);
+    });
+
+    // (every write and purchase call of the switch is once the first that
+    //  isn't made; then the switch is tried again, or the pass for VMs on the
+    //  site's cost comes first)
+    it.each([
+      ["account-prepaid", "account-postpaid"],
+      ["account-prepaid", "site-funded"],
+      ["site-funded", "account-prepaid"],
+    ] as const)(
+      "whose switch from %s to %s is lost at any step: never charged as running",
+      async (from, to) => {
+        const at = stoppedAt + HOUR;
+        const newVm = async () => {
+          jest.useRealTimers();
+          await getPool().query("DELETE FROM compute_vms");
+          instance = "running";
+          const vm = await spotVm(
+            from === "site-funded"
+              ? { funding_mode: from, billing_state: "site-funded-running" }
+              : {},
+          );
+          interrupt();
+          await work(vm, "reconcile", stoppedAt).catch(() => {});
+          await work(vm, "start", stoppedAt + MINUTE).catch(() => {});
+          const row = (await getComputeVmById(vm.id))!;
+          expect(row.desired_state).toBe("running");
+          expect(row.state).not.toBe("ready");
+          steps.length = 0;
+          return vm;
+        };
+        const running = async (vm: ComputeVmRow) => [
+          ...(await ledger(vm))
+            .filter(({ state }) => state === "running")
+            .map(({ from, to }) => [from, to]),
+          ...(await usage(vm))
+            .filter(([kind]) => kind === "running")
+            .map(([, from, to]) => [from, to]),
+        ];
+        const sitePass = async (vm: ComputeVmRow, time: number) => {
+          setTime(time);
+          if ((await getComputeVmById(vm.id))!.funding_mode === "site-funded")
+            await enforceComputeVmFunding();
+        };
+        const first = await newVm();
+        await switchFunding(first, at, to);
+        const total = steps.length;
+        expect(await running(first)).toEqual([[opened, stoppedAt]]);
+        for (let n = 1; n <= total; n += 1) {
+          const vm = await newVm();
+          lostBefore = n;
+          await expect(switchFunding(vm, at, to)).rejects.toThrow(WORKER_LOST);
+          lostBefore = 0;
+          await sitePass(vm, at + 10 * MINUTE);
+          await switchFunding(vm, at + 20 * MINUTE, to);
+          await sitePass(vm, at + 30 * MINUTE);
+          expect(await running(vm)).toEqual([[opened, stoppedAt]]);
+          expect((await getComputeVmById(vm.id))!.funding_mode).toBe(to);
+        }
+      },
+      120_000,
+    );
+
+    it("whose switch was lost, and then runs again: charged as running from then", async () => {
+      const vm = await spotVm();
+      interrupt();
+      await work(vm, "reconcile", stoppedAt).catch(() => {});
+      const at = stoppedAt + HOUR;
+      onStep = (name) => {
+        if (name !== "closeDedicatedHostPurchaseSessionForAccount") return;
+        onStep = undefined;
+        lostBefore = steps.length + 1;
+      };
+      await expect(switchFunding(vm, at)).rejects.toThrow(WORKER_LOST);
+      lostBefore = 0;
+      startRefused = createRefused = undefined;
+      const back = at + 10 * MINUTE;
+      await work(vm, "start", back);
+      await switchFunding(vm, back + 10 * MINUTE);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        state: "ready",
+        billing_state: "running",
+        funding_mode: "account-postpaid",
+      });
+      const rows = await ledger(vm);
+      expect(rows.filter(({ state }) => state === "running")).toEqual([
+        charged(stoppedAt)[0],
+        expect.objectContaining({ from: back, to: back + 10 * MINUTE }),
+        { state: "running", from: back + 10 * MINUTE, to: null },
+      ]);
+    });
+
+    it("whose switch was lost, and whose new run can't be charged at first: the next try charges it as running", async () => {
+      const vm = await spotVm();
+      interrupt();
+      await work(vm, "reconcile", stoppedAt).catch(() => {});
+      const at = stoppedAt + HOUR;
+      onStep = (name) => {
+        if (name !== "closeDedicatedHostPurchaseSessionForAccount") return;
+        onStep = undefined;
+        lostBefore = steps.length + 1;
+      };
+      await expect(switchFunding(vm, at)).rejects.toThrow(WORKER_LOST);
+      lostBefore = 0;
+      startRefused = createRefused = undefined;
+      // (a new instance: charged from its create, before the VM is ready)
+      instance = "missing";
+      billingFails = true;
+      await expect(work(vm, "start", at + 10 * MINUTE)).rejects.toThrow(
+        "home bay unreachable",
+      );
+      expect((await getComputeVmById(vm.id))!.state).toBe("starting");
+      billingFails = false;
+      const again = at + 20 * MINUTE;
+      await switchFunding(vm, again);
+      expect((await ledger(vm)).slice(-1)).toEqual([
+        { state: "running", from: again, to: null },
       ]);
     });
 

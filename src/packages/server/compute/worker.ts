@@ -658,11 +658,18 @@ function observedStopAt(vm: ComputeVmRow): Date | undefined {
   return at > runStartedAt(vm) ? new Date(at) : undefined;
 }
 
+/** Billed as stopped, also in the middle of a funding switch, which then says
+ * so in its first write (billing_state itself is that of the switch). */
+const billedAsStopped = (vm: ComputeVmRow) =>
+  INTERRUPTED_BILLING_STATES.includes(vm.billing_state)
+    ? vm.metadata?.billing?.switched_while === "stopped"
+    : `${vm.billing_state ?? ""}`.endsWith("stopped");
+
 /** A VM that doesn't run yet since it was stopped, although it may be meant to
  * (a Spot VM may have to wait for capacity). Its running charge begins with the
  * run itself. */
 const notRunningYet = (vm: ComputeVmRow) =>
-  vm.state !== "ready" && `${vm.billing_state ?? ""}`.endsWith("stopped");
+  vm.state !== "ready" && billedAsStopped(vm);
 
 // A VM found stopped whose run ended without its stop being recorded: the
 // worker was lost, or failed, between the provider's stop and that write.
@@ -813,7 +820,11 @@ async function reconcileVmBilling(
     await meterCourseVm(vm);
     return;
   }
-  if (billingState === "running" && vm.billing_state === "stopped") {
+  if (
+    billingState === "running" &&
+    vm.funding_mode !== "site-funded" &&
+    billedAsStopped(vm)
+  ) {
     // Not "stopped" from before the charge is opened: if the worker is lost
     // before the write below, the charge is still found, and ended.
     vm = (await updateComputeVm(vm.id, { billing_state: "pending" })) ?? vm;
@@ -1386,6 +1397,9 @@ async function transitionVmFunding(
       );
     }
   }
+  // (a stop still owed is settled first: only then the row says whether the VM
+  //  runs)
+  vm = await settleStop(vm);
   const billingState =
     vm.desired_state === "running" && !notRunningYet(vm)
       ? "running"
@@ -1394,11 +1408,14 @@ async function transitionVmFunding(
     if (vm.funding_mode === "site-funded") {
       await reconcileVmBilling(vm, billingState);
     } else {
-      vm = await settleStop(vm);
-      // (first, so that it is found if this is interrupted once closed)
+      // (first, so that it is found if this is interrupted once closed; with
+      //  what is billed, for the next try and for the pass for the site's VMs)
       vm =
-        (await updateComputeVm(vm.id, { billing_state: "transitioning" })) ??
-        vm;
+        (await updateVmPatchingBilling(
+          vm.id,
+          { billing_state: "transitioning" },
+          () => ({ switched_while: billingState }),
+        )) ?? vm;
       await closeVmBilling(vm);
     }
     vm = (await updateVmPatchingBilling(
@@ -1408,7 +1425,11 @@ async function transitionVmFunding(
         billing_state: "transitioning",
         billing_updated_at: new Date(),
       },
-      () => ({ funding_mode: target, pending_funding_mode: null }),
+      () => ({
+        funding_mode: target,
+        pending_funding_mode: null,
+        switched_while: billingState,
+      }),
     ))!;
   }
   await reconcileVmBilling(vm, billingState);
@@ -1724,6 +1745,8 @@ export async function enforceComputeVolumeFunding({
       const recovering =
         volume.billing_state === "transitioning" ||
         volume.billing_state === "closed";
+      // (a new volume whose first charge was never opened)
+      const uncharged = volume.billing_state === "pending";
       // (both at once: billing closed while another request waits; the older
       //  of the two ages, so neither hides the other)
       const since = outstanding
@@ -1734,13 +1757,15 @@ export async function enforceComputeVolumeFunding({
           : billedAt
         : recovering
           ? billedAt
-          : NaN;
+          : uncharged
+            ? volume.ready_at.valueOf()
+            : NaN;
       const switching =
         Number.isFinite(since) && Date.now() - since > UNAPPLIED_TERMS_ALERT_MS;
       if (unapplied || switching) {
         void adminAlert({
           subject: `A compute volume's billing change isn't applied yet: ${volume.name}`,
-          body: `Volume ${volume.id} has ${unapplied ? `a new rate since ${new Date(rateSince).toISOString()}` : `a funding change (billing ${volume.billing_state}, pending ${billing.pending_funding_mode ?? "none"})`} that its billing hasn't applied for over an hour. Its work keeps being queued; check why it fails.`,
+          body: `Volume ${volume.id} has ${unapplied ? `a new rate since ${new Date(rateSince).toISOString()}` : uncharged ? "its first charge" : `a funding change (billing ${volume.billing_state}, pending ${billing.pending_funding_mode ?? "none"})`} that its billing hasn't applied for over an hour. Its work keeps being queued; check why it fails.`,
           dedupMinutes: 4 * 60,
         });
       }

@@ -90,10 +90,31 @@ describe("what billing still owes", () => {
     ["a requested switch", {}, { ...applied, ...switching }, false, true],
     [
       "a requested switch, marked on the row",
-      { billing_state: "transitioning" },
+      { billing_state: "transitioning", billing_updated_at: t1 },
       { ...applied, ...switching },
       false,
       true,
+    ],
+    [
+      "the same, before anything was charged",
+      { billing_state: "transitioning" },
+      { ...applied, ...switching },
+      true,
+      true,
+    ],
+    [
+      "a new volume, not charged yet",
+      { billing_state: "pending" },
+      {},
+      true,
+      true,
+    ],
+    [
+      "a new volume, not ready yet",
+      { billing_state: "pending", ready_at: null },
+      {},
+      false,
+      false,
     ],
     [
       "a recorded switch",
