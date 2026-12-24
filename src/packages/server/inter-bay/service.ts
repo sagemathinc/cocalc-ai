@@ -1346,6 +1346,10 @@ async function startAccountLocalService(): Promise<void> {
       await (
         await import("@cocalc/server/notifications/compute-resource")
       ).receiveComputeResourceNotice(opts),
+    computeFundingReceiveCloudHomeNotice: async (opts) =>
+      await (
+        await import("@cocalc/server/notifications/cloud-home")
+      ).receiveCloudHomeNotice(opts),
     computeFundingGetCourseVmRecommendations:
       getCourseVmRecommendationsOnOwningBay,
     computeFundingSetCourseVmRecommendations:

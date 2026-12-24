@@ -453,6 +453,28 @@ This relies on the caller: a server that nobody pays for must not be started aga
   has nothing to save, and is not let go;
 - tell the owner, and the admins, when changes were lost (`because: "no-credit"`).
 
+## Notices
+
+`tellCloudHomeOwners` (`notices.ts`) tells owners, and the admins, what is wrong with a
+cloud `/home` before they stop the VM. It is one pass over the next 200 volumes of this
+bay, meant for a maintenance task of every minute or so. Nothing runs it yet.
+
+| Notice         | When                                                                                         | Again                                                           | Admins too                                                             |
+| -------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours    | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
+| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays   | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
+| `changes-lost` | it was stopped without that save because nobody paid, or by an agreement not the owner's own | no                                                              | if nobody paid                                                         |
+| `larger-disk`  | the next start needs a larger disk than the VM has                                           | no, once for each server                                        | no                                                                     |
+
+Everything is decided from the volume's row, and what was told is noted there
+(`owner_told`) after it was delivered. So a hub that was down, or a notice that couldn't
+be sent, makes a notice later, but loses none. It goes to the owner's home bay, where the
+same one is stored once. Each says when the last good save was, why it fails, and who has
+to do something.
+
+The texts send the owner to the VM's page to save, or to stop without a save. That page
+must offer both before anything runs this.
+
 ## What the check before a push covers
 
 Right before a push the VM checks that `/home/user` is still the folder this

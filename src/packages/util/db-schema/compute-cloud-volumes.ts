@@ -190,6 +190,11 @@ Table({
       type: "timestamp",
       desc: "The time of the last good save that the owner was shown when agreeing; null: that there is none.",
     },
+    owner_told: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "What its owner was told last, for each kind of notice: {kind: {episode, at}} (cloud-home/notices.ts).",
+    },
     unpaid_day: {
       type: "string",
       pg_type: "VARCHAR(10)",

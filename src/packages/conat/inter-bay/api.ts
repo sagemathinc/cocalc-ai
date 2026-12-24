@@ -4007,6 +4007,9 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
   computeFundingReceiveResourceNotice: (
     opts: import("@cocalc/util/compute-notifications").ComputeResourceNotice,
   ) => Promise<void>;
+  computeFundingReceiveCloudHomeNotice: (
+    opts: import("@cocalc/util/cloud-home-notices").CloudHomeNotice,
+  ) => Promise<void>;
   computeFundingGetOwnedPools: (opts: {
     account_id: string;
   }) => Promise<
@@ -8155,6 +8158,8 @@ export function createInterBayAccountLocalClient({
       computeFundingClient.computeFundingPersonalVmHandoff(opts),
     computeFundingReceiveResourceNotice: (opts) =>
       computeFundingClient.computeFundingReceiveResourceNotice(opts),
+    computeFundingReceiveCloudHomeNotice: (opts) =>
+      computeFundingClient.computeFundingReceiveCloudHomeNotice(opts),
     computeFundingGetCourseVmRecommendations: (opts) =>
       computeFundingClient.computeFundingGetCourseVmRecommendations(opts),
     computeFundingSetCourseVmRecommendations: (opts) =>
@@ -8728,6 +8733,8 @@ export function createInterBayAccountLocalHandler({
           impl.computeFundingPersonalVmHandoff(opts),
         computeFundingReceiveResourceNotice: (opts) =>
           impl.computeFundingReceiveResourceNotice(opts),
+        computeFundingReceiveCloudHomeNotice: (opts) =>
+          impl.computeFundingReceiveCloudHomeNotice(opts),
         computeFundingGetCourseVmRecommendations: (opts) =>
           impl.computeFundingGetCourseVmRecommendations(opts),
         computeFundingSetCourseVmRecommendations: (opts) =>

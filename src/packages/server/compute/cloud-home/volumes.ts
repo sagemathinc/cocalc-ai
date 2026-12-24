@@ -33,6 +33,7 @@
 
 import { randomUUID } from "node:crypto";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
   assertAccountNotRehoming,
   assertAccountWriteOnHomeBay,
@@ -117,6 +118,8 @@ export interface CloudVolume extends HubHeadVolume {
   discard_agreed_at: Date | null;
   discard_agreed_by: string | null;
   discard_shown_save_at: Date | null;
+  /** by kind of notice, see notices.ts */
+  owner_told: { [kind: string]: { episode: string; at: string } } | null;
   /** time that nobody paid for, see countUnpaidTime (policy.ts) */
   unpaid_day: string | null;
   unpaid_ms: number;
@@ -151,7 +154,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
   save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
-  unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
+  owner_told, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
@@ -189,6 +192,45 @@ export async function getVmCloudVolume(
     [vm_id],
   );
   return rows.map(fromRow)[0];
+}
+
+/** This bay's volumes by id, except those that are being deleted, each with its VM (null:
+ * deleted). */
+export async function listCloudVolumes({
+  after,
+  limit,
+}: {
+  after: string | null;
+  limit: number;
+}): Promise<
+  {
+    volume: CloudVolume;
+    vm: { name: string; instance: string } | null;
+  }[]
+> {
+  const { rows } = await getPool().query(
+    `SELECT v.*, vm.name AS vm_name, vm.instance_generation AS vm_generation
+       FROM (SELECT ${COLUMNS} FROM compute_cloud_volumes
+              WHERE owning_bay_id=$1 AND state <> 'deleting'
+                AND ($2::uuid IS NULL OR id > $2)
+              ORDER BY id LIMIT $3) v
+       LEFT JOIN compute_vms vm ON vm.id=v.vm_id AND vm.deleted_at IS NULL
+      ORDER BY v.id`,
+    [getConfiguredBayId(), after, limit],
+  );
+  return rows.map(({ vm_name, vm_generation, ...row }) => ({
+    volume: fromRow(row),
+    vm:
+      vm_generation == null
+        ? null
+        : {
+            name: vm_name ?? "",
+            instance: cloudHomeInstance({
+              id: row.vm_id,
+              instance_generation: Number(vm_generation),
+            }),
+          },
+  }));
 }
 
 /** A VM's server (instance): `<vm id>:g<generation>`. */
