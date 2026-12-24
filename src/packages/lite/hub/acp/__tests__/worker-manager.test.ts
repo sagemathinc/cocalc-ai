@@ -74,6 +74,33 @@ describe("ensureAcpWorkerRunning", () => {
     expect(listRunningAcpJobsMock).not.toHaveBeenCalled();
   });
 
+  it("starts nothing inside a project host's worker, even if forced", async () => {
+    fs.writeFileSync(path.join(tempDir, "acp-worker.pid"), "123\n");
+    fs.writeFileSync(
+      path.join(tempDir, "acp-worker.heartbeat.json.123"),
+      JSON.stringify({ pid: 123, updated_at: Date.now() - 60_000 }),
+    );
+    jest.spyOn(process, "kill").mockImplementation((() => true) as any);
+    const before = process.env.COCALC_PROJECT_HOST_ACP_WORKER;
+    process.env.COCALC_PROJECT_HOST_ACP_WORKER = "1";
+    try {
+      await expect(ensureAcpWorkerRunning({ force: true })).resolves.toBe(
+        false,
+      );
+    } finally {
+      if (before === undefined) {
+        delete process.env.COCALC_PROJECT_HOST_ACP_WORKER;
+      } else {
+        process.env.COCALC_PROJECT_HOST_ACP_WORKER = before;
+      }
+    }
+
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(tempDir, "acp-worker.pid"), "utf8")).toBe(
+      "123\n",
+    );
+  });
+
   it("accepts a fresh legacy heartbeat during a rolling upgrade", async () => {
     fs.writeFileSync(path.join(tempDir, "acp-worker.pid"), "123\n");
     fs.writeFileSync(
