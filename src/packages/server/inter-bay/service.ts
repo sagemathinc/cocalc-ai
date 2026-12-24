@@ -552,6 +552,7 @@ import {
 } from "@cocalc/server/projects/course/reconcile-managed-project";
 import {
   assertOwnershipRecipientLocal,
+  getOwnershipRecipientStatusLocal,
   getOwnershipUsageCountLocal,
 } from "@cocalc/server/projects/ownership-recipient";
 import {
@@ -1499,6 +1500,8 @@ async function startAccountLocalService(): Promise<void> {
     },
     getOwnershipUsageCount: async ({ account_id }) =>
       await getOwnershipUsageCountLocal(account_id),
+    getOwnershipRecipientStatus: async ({ account_id }) =>
+      await getOwnershipRecipientStatusLocal(account_id),
     assertProductAccessTrust: async ({ account_id, action }) => {
       await assertAccountTrustedForProductAccess(account_id, action);
     },
@@ -1560,10 +1563,10 @@ async function startAccountLocalService(): Promise<void> {
       );
     },
     reconcileDedicatedHostPurchaseSession: async (opts) => {
-      await reconcileDedicatedHostPurchaseSessionLocal(opts);
+      return await reconcileDedicatedHostPurchaseSessionLocal(opts);
     },
     closeDedicatedHostPurchaseSession: async (opts) => {
-      await closeDedicatedHostPurchaseSessionLocal(opts);
+      return await closeDedicatedHostPurchaseSessionLocal(opts);
     },
     recordDedicatedHostMeteredUsage: async (opts) => {
       return await recordDedicatedHostMeteredUsageLocal(opts);

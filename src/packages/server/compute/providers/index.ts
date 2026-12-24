@@ -21,6 +21,7 @@ import type { ManagedComputeProviderAdapter } from "./types";
 
 export type {
   ManagedComputeCloud,
+  ManagedComputeInstanceStatus,
   ManagedComputeProviderAdapter,
   ManagedComputeProviderCapabilities,
   ManagedComputeProviderContext,

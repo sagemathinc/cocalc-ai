@@ -25,6 +25,7 @@ import {
   gcpMemoryGiBForMachineType,
 } from "@cocalc/util/project-host-pricing";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
+import { hasNotFoundCode } from "@cocalc/cloud/provider-errors";
 import { getComputeVmConfig, type ComputeVmConfig } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { assertComputeVmSecurity } from "../security";
@@ -44,6 +45,7 @@ import {
   specFor,
 } from "../provider";
 import type {
+  ManagedComputeInstanceStatus,
   ManagedComputeProviderAdapter,
   ProviderInventory,
   ProviderInventoryRequest,
@@ -518,6 +520,19 @@ export function gcpCredsProject(creds: any): string | undefined {
   return creds?.project_id || creds?.projectId || undefined;
 }
 
+// Without a repair or a suspension: such a VM neither runs nor has it stopped.
+const GCP_INSTANCE_STATUS = new Map<string, ManagedComputeInstanceStatus>([
+  ["PENDING", "starting"],
+  ["PROVISIONING", "starting"],
+  ["STAGING", "starting"],
+  ["RUNNING", "running"],
+  ["PENDING_STOP", "stopping"],
+  ["STOPPING", "stopping"],
+  ["DEPROVISIONING", "stopping"],
+  ["STOPPED", "stopped"],
+  ["TERMINATED", "stopped"],
+]);
+
 // A GCP instance's id is its name, unique per zone: it is read in the zone
 // the create was sent to (an aggregated listing could skip an unreachable
 // zone and read as "none"). Only the API's own not-found is "none".
@@ -541,8 +556,7 @@ export async function findGcpInstanceIdByName(
     }
     return name;
   } catch (err) {
-    const code = (err as any)?.code;
-    if (code === 404 || code === 5) return undefined;
+    if (hasNotFoundCode(err)) return undefined;
     throw err;
   }
 }
@@ -860,8 +874,7 @@ async function detachGcpHomeVolume(
       instance: vm.provider_instance_id,
     });
   } catch (err) {
-    const code = (err as { code?: number })?.code;
-    if (code === 404 || code === 5 || isProviderNotFound(err)) return;
+    if (hasNotFoundCode(err)) return;
     throw err;
   }
   if (instance.status !== "TERMINATED")
@@ -936,6 +949,7 @@ chmod 0600 /home/user/.ssh/authorized_keys
   homeVolumeDevicePath: (volume) =>
     `/dev/disk/by-id/google-${volume.provider_disk_id}`,
 
+  instanceStatus: ({ status }) => GCP_INSTANCE_STATUS.get(`${status}`),
   resolveSubnetwork: async (vm) =>
     await requireProviderComputeSubnetwork(requireGcpZone(vm)),
   assertNetworkSecurity: async (config) =>
@@ -943,8 +957,9 @@ chmod 0600 /home/user/.ssh/authorized_keys
   assertInstanceSecurity: async (_vm, instance, config, subnetwork) => {
     assertComputeVmSecurity(instance, config, subnetwork);
   },
-  deleteVm: async (runtime: HostRuntime, creds) => {
+  deleteVm: async (runtime: HostRuntime, creds, assertGone) => {
     await gcpProvider.deleteHost(runtime, creds, { preserveDataDisk: true });
+    await assertGone();
     await gcpProvider.deletePersistentBootDisk(runtime, creds);
   },
   setMachineType: async (runtime, machineType, creds) => {

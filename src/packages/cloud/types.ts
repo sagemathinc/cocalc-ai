@@ -260,9 +260,14 @@ export interface CloudProvider {
     creds: any,
   ): Promise<"starting" | "running" | "stopped" | "error">;
   mapStatus?(status?: string): string | undefined;
+  /** `strict`: undefined only if the provider answers that the instance doesn't
+   * exist, or, without asking, if its id is only provisional: no id was confirmed
+   * yet, which doesn't prove that it was never created. Whatever else goes wrong
+   * throws. */
   getInstance?(
     runtime: HostRuntime,
     creds: any,
+    opts?: { strict?: boolean },
   ): Promise<RemoteInstance | undefined>;
   /** `strict`: a listing that cannot see its scope (e.g. no project
    * configured) throws instead of returning no instances, so that a caller

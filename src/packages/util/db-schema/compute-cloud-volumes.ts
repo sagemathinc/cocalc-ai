@@ -20,9 +20,22 @@ Table({
       "state",
       "detached_from_vm_id",
       "retention_next_at",
+      "measure_next_at",
     ],
     // one volume per role per VM (NULL vm_id rows are detached volumes)
     pg_unique_indexes: ["vm_id, role"],
+    pg_constraints: [
+      {
+        // Deleting a volume can't be undone, so the table itself wants to know
+        // who, why and when. Funding is no reason (see
+        // server/compute/cloud-home/deletion-request.ts).
+        // (A constraint is recognized by its name: rename it to change it.)
+        name: "compute_cloud_volumes_deletion_request",
+        type: "check",
+        expression:
+          "state <> 'deleting' OR (password_encrypted IS NULL AND delete_requested_at IS NOT NULL AND delete_reason IS NOT NULL AND delete_reason IN ('vm-delete', 'volume-delete', 'account-delete') AND (delete_requested_by IS NOT NULL OR delete_reason = 'account-delete'))",
+      },
+    ],
   },
   fields: {
     id: {
@@ -77,7 +90,7 @@ Table({
     },
     delete_requested_by: {
       type: "uuid",
-      desc: "The account that decided it (the owner, or an admin deleting the account).",
+      desc: "The account that decided it: the owner, or an admin deleting the account. Null only if the system deleted the account.",
     },
     delete_reason: {
       type: "string",
@@ -86,15 +99,24 @@ Table({
     },
     cleanup_attempts: {
       type: "integer",
-      desc: "Passes that tried to remove the volume's R2 objects.",
+      desc: "Tries to remove the volume's R2 objects and row, the running one included. At the limit (cloud-home/deletion.ts) they end, and an alert stays until a person sets this to 0.",
     },
     cleanup_next_at: {
       type: "timestamp",
-      desc: "When the next pass may run (refused deletes under Object Lock are retried daily).",
+      desc: "When the next try may start; while one runs, when its hub is taken for dead.",
+    },
+    cleanup_claim: {
+      type: "uuid",
+      desc: "The running try's own id: only that try can end itself or remove the row. Null while none runs.",
     },
     cleanup_error: {
       type: "string",
-      desc: "Why the last pass didn't finish (sanitized).",
+      desc: "Why the last try failed (sanitized).",
+    },
+    billing_state: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "null (never billed), open or closed. Set to open before the first purchase or hold for this volume is made, on whatever bay, and to closed only once all of them are: the row isn't removed while it is open. Nothing bills a volume yet.",
     },
     head_snapshot: {
       type: "string",
@@ -104,6 +126,10 @@ Table({
       type: "integer",
       pg_type: "BIGINT",
       desc: "HEAD generation of the last confirmed push; only ever increases.",
+    },
+    first_saved_at: {
+      type: "timestamp",
+      desc: "When its first save was confirmed (or restored, if nothing had confirmed it). Never changed: until the volume has a size, how overdue that is counts from here.",
     },
     restored_instance: {
       type: "string",
@@ -139,6 +165,32 @@ Table({
       desc: "When the final save was last attempted.",
     },
     last_restore_at: { type: "timestamp" },
+    push_started_at: {
+      type: "timestamp",
+      desc: "When a push last started, written before it runs and never cleared. From the first one on, the volume may have been saved: a server no longer starts from an empty folder because R2 has no HEAD.",
+    },
+    init_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How many times creating the repository was permitted: the number of the latest permit. Only that one's init can be recorded.",
+    },
+    head_paused_until: {
+      type: "timestamp",
+      desc: "The hub doesn't open the volume before this to read its HEAD, because the last read used up its time. Null after one that worked.",
+    },
+    head_pauses: {
+      type: "integer",
+      desc: "How many reads of HEAD in a row used up their time: each makes the next pause longer.",
+    },
+    push_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How many pushes were started, set together with push_started_at: the number of the latest. Only that one can be confirmed as a save.",
+    },
+    push_instance: {
+      type: "string",
+      desc: "The VM instance on which the push push_attempt was started.",
+    },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {
       type: "integer",
@@ -154,15 +206,31 @@ Table({
       type: "timestamp",
       desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
     },
+    emptied_at: {
+      type: "timestamp",
+      desc: "When a push saved an empty folder over the last confirmed save (HEAD in R2 then moved to a version without files). Until the next confirmed save, a restore doesn't accept a HEAD newer than head_generation.",
+    },
     error: { type: "string", desc: "Last error, for the owner and ops." },
     stored_bytes: {
       type: "integer",
       pg_type: "BIGINT",
-      desc: "The repository's size in R2 (sb-cloud's repository_bytes after the hub's last retention run): for the storage display and billing.",
+      desc: "The size of all its objects in R2 when the storage meter last measured it (cloud-home/storage-meter.ts). Null: never. A measurement that failed doesn't change it.",
     },
     stored_bytes_at: {
       type: "timestamp",
       desc: "When stored_bytes was measured.",
+    },
+    measure_next_at: {
+      type: "timestamp",
+      desc: "When the storage meter may measure it next; an hour after the last try, if that failed. Null: at once. While it is measured, its exact value is the claim of the worker that does it.",
+    },
+    measure_error: {
+      type: "string",
+      desc: "Why the last measurement failed (sanitized). Null after a good one.",
+    },
+    charge_from: {
+      type: "timestamp",
+      desc: "The storage isn't billed for any time before this; null: at all. Set it only once, to the time at which it is set or later. Nothing sets it yet.",
     },
     pushed_bytes_since_measured: {
       type: "integer",

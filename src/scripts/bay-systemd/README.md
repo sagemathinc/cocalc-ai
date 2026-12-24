@@ -491,10 +491,11 @@ the next one, and compare `cocalc-bay-master-key status` across the bays.
    as `next`. Nothing encrypts with it yet.
    - On every other bay sharing the site key, run
      `cocalc-bay-master-key prepare --import /root/new-site-master-key` with a
-     copy of that file. This stages the *same* key, so `status` shows the same
+     copy of that file. This stages the _same_ key, so `status` shows the same
      next key id everywhere.
    - Store the file's contents in 1Password under the printed key id, then
      delete every copy.
+
 2. **Restart the services:** `cocalc-bay-master-key restart`. This restarts
    the hub workers one at a time, then Conat, frontdoor, billing and
    cloudflared. Every process can now decrypt what the new key will encrypt.
@@ -508,6 +509,7 @@ the next one, and compare `cocalc-bay-master-key status` across the bays.
    The previous key stays in the keyring as `retired`. If the configuration
    escrow is installed, run `systemctl start cocalc-bay-config-escrow.service`
    so the escrow is sealed with the new key.
+
 4. **Re-encrypt:**
 
    ```sh
@@ -521,6 +523,7 @@ the next one, and compare `cocalc-bay-master-key status` across the bays.
    It also:
    - recomputes invite email hashes;
    - makes project hosts re-sync rewrapped project secrets.
+
 5. **Retire the old key** once it has been retired for 24 hours. Email
    sign-in challenges and connector turns made under it must expire first.
    The command enforces the wait; set
@@ -579,6 +582,7 @@ listener for the broker, `cocalc-bay-broker-tls.service`
   - the bay itself, so that the pin can be checked from the bay.
 
   Any other source is closed on the raw TCP socket before any TLS.
+
 - **Limits.** At most 4 connections at once. Bounded handshake, header,
   upstream-connect and idle times. 8 KiB of request headers. All of these
   can be set with `COCALC_BAY_BROKER_TLS_*` variables, within fixed
@@ -606,11 +610,11 @@ listener for the broker, `cocalc-bay-broker-tls.service`
 
 ### Key Inventory
 
-| Item                                     | Owner                | Purpose                                                           |
-| ---------------------------------------- | -------------------- | ----------------------------------------------------------------- |
-| `/etc/cocalc/broker-fabric-tls.key`      | root, 0400           | the listener's private key (ECDSA P-256); made on the bay, never copied off it |
-| `/etc/cocalc/broker-fabric-tls.crt`      | root, 0444           | its self-signed certificate (`CN=cocalc-bay-broker-fabric`, SAN `IP:<bind address>`, 825 days) |
-| the pin (`cocalc-bay-broker-tls-key pin`) | public              | the broker's `COCALC_BROKER_FABRIC_SPKI_SHA256`                   |
+| Item                                      | Owner      | Purpose                                                                                        |
+| ----------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------- |
+| `/etc/cocalc/broker-fabric-tls.key`       | root, 0400 | the listener's private key (ECDSA P-256); made on the bay, never copied off it                 |
+| `/etc/cocalc/broker-fabric-tls.crt`       | root, 0444 | its self-signed certificate (`CN=cocalc-bay-broker-fabric`, SAN `IP:<bind address>`, 825 days) |
+| the pin (`cocalc-bay-broker-tls-key pin`) | public     | the broker's `COCALC_BROKER_FABRIC_SPKI_SHA256`                                                |
 
 - **Where the key lives.** The service reads the key and certificate as
   systemd credentials (`LoadCredential=`). The key is never printed, logged
@@ -1037,6 +1041,12 @@ digest manifest as a one-shot enrollment file. On the first installation use
 `--restart-hub-workers`; later enrollment is imported live by the seed watcher.
 
 ## Important Constraints
+
+- **Rolling back can delete course disks.** Don't use `bay-rollback-full`,
+  `bay-rollback-workers` or a rollout of an older version while a course's VM or
+  volume exists, if that version deletes them when their funding ends. The first
+  upgrade past it needs a full stop too. See "Upgrading" in
+  [`docs/course-sponsored-compute-operations.md`](../../../docs/course-sponsored-compute-operations.md).
 
 - The wrapper scripts expect environment to come from:
   - `/etc/cocalc/bay.env`

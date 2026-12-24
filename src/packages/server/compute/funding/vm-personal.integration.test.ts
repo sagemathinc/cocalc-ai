@@ -18,6 +18,8 @@ import {
 } from "./vm-reservations";
 import {
   meterCourseVm,
+  enforceCourseVmFunding,
+  requireCourseVmService,
   courseVmBinding,
   enqueueCourseFundingDeadlines,
   payerApi,
@@ -35,6 +37,8 @@ import { setPolicy } from "./__tests__/policy-source";
 import { prepareCourseVmRestart } from "./vm-restart";
 import { requestScheduledVmState } from "../scheduled-stop";
 import type { VmPersonalFundingTerms } from "@cocalc/util/compute-vm-funding";
+import { elapse, observeRunning } from "./__tests__/elapse";
+import { auditFundingSnapshot } from "./reconciliation";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
 import * as exposure from "./exposure";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
@@ -62,6 +66,7 @@ import {
   meterCourseVolume,
   requireCourseVolumeService,
   endCourseVolumeService,
+  enforceCourseVolumeFunding,
   publicVolumeFundingStatus,
 } from "./volume-funding";
 
@@ -410,6 +415,17 @@ it("rejects incomplete home funding instead of treating it as an ordinary person
   await expect(
     previewVmPersonalFunding({ account_id: f.student, terms: f.terms }),
   ).rejects.toThrow("Home volume funding is unknown");
+});
+
+it("doesn't review a home disk whose growth was cancelled but may still have happened", async () => {
+  const f = await fixtureWithPersonalHome();
+  await getPool().query(
+    "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,requested}',$2::jsonb) WHERE id=$1",
+    [f.volumeId, { size_gb: 20, rate: { hourly_cost_usd: "0.02" } }],
+  );
+  await expect(
+    previewVmPersonalFunding({ account_id: f.student, terms: f.terms }),
+  ).rejects.toThrow("wait for storage work");
 });
 
 it("does not apply an approved handoff after independent home funding changes", async () => {
@@ -779,6 +795,45 @@ it("hands off the reviewed home disk once, settles its old payer, and retains in
     state: "closed",
     committed_usd: "0.0000000000",
   });
+});
+
+it("switches a VM and home volume kept after course funding ended to personal funding", async () => {
+  const f = await fixtureWithHome();
+  await getPool().query(
+    `UPDATE compute_vms SET state='stopped',desired_state='stopped',stopped_at=NOW(),
+     metadata=jsonb_set(metadata,'{billing,egress}',jsonb_build_object('metered_through_at',$2::text,'total_bytes',0)) WHERE id=$1`,
+    [f.vmId, new Date(Date.now() + 1000).toISOString()],
+  );
+  await elapse([f.payer, f.student], 80 * 60);
+  const vm = (await getComputeVmById(f.vmId))!;
+  await meterCourseVm(vm, false, {
+    bytes: 0,
+    complete_through: vm.metadata.billing.egress.metered_through_at,
+    finalized: false,
+  });
+  await endCourseVolumeService((await getComputeVolumeById(f.volumeId))!);
+  await meterCourseVolume((await getComputeVolumeById(f.volumeId))!);
+  const old = async () =>
+    (
+      await getPool().query(
+        "SELECT state,spent_usd,released_usd FROM compute_funding_reservations WHERE payer_account_id=$1 ORDER BY id",
+        [f.payer],
+      )
+    ).rows;
+  const kept = await old();
+  expect(kept.map((r) => r.state)).toEqual(["settled", "settled"]);
+  await switchVmPersonalFunding(f.opts);
+  await processVmPersonalFundingHandoffs();
+  expect(
+    courseVmBinding((await getComputeVmById(f.vmId))!).source,
+  ).toMatchObject({ kind: "personal" });
+  const volume = (await getComputeVolumeById(f.volumeId))!;
+  expect(courseVolumeBinding(volume).source.kind).toBe("personal");
+  await requireCourseVolumeService(volume, true);
+  // settling the course's part again changes nothing
+  await meterCourseVm((await getComputeVmById(f.vmId))!);
+  await meterCourseVolume(volume);
+  expect(await old()).toEqual(kept);
 });
 
 it("does not cut over while an old home-volume meter is awaiting its payer", async () => {
@@ -1214,6 +1269,259 @@ it.each(["pending", "approved", "preparing"])(
   },
 );
 
+describe("personal service when the payer's usage windows end", () => {
+  /** As much time passes for the payer's usage windows too. */
+  const pass = async (accounts: string[], minutes: number) => {
+    await elapse(accounts, minutes);
+    await getPool().query(
+      `UPDATE account_usage_windows SET starts_at=starts_at-$2*INTERVAL '1 minute',
+        resets_at=resets_at-$2*INTERVAL '1 minute' WHERE account_id=ANY($1::uuid[])`,
+      [accounts, minutes],
+    );
+  };
+  /** The 7-day window ends in 3 hours, the 5-hour one in 5. */
+  const endSoon = async (account_id: string) =>
+    await getPool().query(
+      `UPDATE account_usage_windows SET starts_at=starts_at-(resets_at-NOW()-INTERVAL '3 hours'),
+        resets_at=NOW()+INTERVAL '3 hours' WHERE account_id=$1 AND "window"='7d'`,
+      [account_id],
+    );
+  const windowsOf = async (account_id: string) =>
+    (
+      await getPool().query(
+        `SELECT "window",count(*)::integer AS count FROM account_usage_windows
+          WHERE account_id=$1 GROUP BY 1 ORDER BY 1`,
+        [account_id],
+      )
+    ).rows;
+  const both = [
+    { window: "5h", count: 2 },
+    { window: "7d", count: 2 },
+  ];
+  const longer = async (consent_id: string) =>
+    await getPool().query(
+      "UPDATE compute_vm_personal_consents SET terms=jsonb_set(terms,'{ends_at}',to_jsonb($2::text)) WHERE id=$1",
+      [consent_id, new Date(Date.now() + 7 * 86400_000).toISOString()],
+    );
+
+  it("a VM runs on", async () => {
+    const f = await fixture();
+    const rate = {
+      hourly_cost_usd: "0.05",
+      pricing_snapshot: { provider: "nebius" },
+    };
+    await getPool().query(
+      "UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,running_rates}',$2::jsonb) WHERE id=$1",
+      [f.vmId, { spot: rate, on_demand: rate }],
+    );
+    await longer(f.consentId);
+    await switchVmPersonalFunding(f.opts);
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped',stopped_at=NOW() WHERE id=$1",
+      [f.vmId],
+    );
+    await processVmPersonalFundingHandoffs();
+    const vm = async () => (await getComputeVmById(f.vmId))!;
+    await requireCourseVmService(await vm(), true);
+    await updateComputeInstance(await vm(), { running: true, ready: true });
+    await getPool().query(
+      "UPDATE compute_vms SET state='ready',stopped_at=NULL WHERE id=$1",
+      [f.vmId],
+    );
+    await endSoon(f.student);
+    // (as the sweep does each minute)
+    for (let minutes = 0; minutes < 6 * 60; minutes += 4) {
+      await pass([f.payer, f.student], 4);
+      await observeRunning(f.vmId);
+      expect(await enforceCourseVmFunding(await vm())).toBeUndefined();
+      await meterCourseVm(await vm());
+    }
+    expect(await windowsOf(f.student)).toEqual(both);
+  });
+
+  it("a home volume stays in service", async () => {
+    const f = await standaloneVolumeConsent();
+    const request = await approveStandalone(f);
+    await switchVolumePersonalFunding(request);
+    await longer(f.consent.id);
+    await endSoon(f.student);
+    for (let minutes = 0; minutes < 6 * 60; minutes += 4) {
+      await pass([f.payer, f.student], 4);
+      await enforceCourseVolumeFunding(
+        (await getComputeVolumeById(f.volumeId))!,
+      );
+    }
+    const { metadata } = (await getComputeVolumeById(f.volumeId))!;
+    expect(metadata!.billing.course_funding.service_ended_at).toBeUndefined();
+    expect(await windowsOf(f.student)).toEqual(both);
+  });
+});
+
+it("renews a personal VM for a day without its hold drifting to the cap", async () => {
+  const f = await fixture();
+  const rate = {
+    hourly_cost_usd: "0.05",
+    pricing_snapshot: { provider: "nebius" },
+  };
+  await getPool().query(
+    "UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,running_rates}',$2::jsonb) WHERE id=$1",
+    [f.vmId, { spot: rate, on_demand: rate }],
+  );
+  // 0.05/h for a day and 0.73 of protected storage need under 2
+  await getPool().query(
+    "UPDATE compute_vm_personal_consents SET terms=jsonb_set(jsonb_set(terms,'{cap_usd}','\"2.1\"'),'{ends_at}',to_jsonb($2::text)) WHERE id=$1",
+    [f.consentId, new Date(Date.now() + 7 * 86400_000).toISOString()],
+  );
+  await switchVmPersonalFunding(f.opts);
+  await getPool().query(
+    "UPDATE compute_vms SET state='stopped',stopped_at=NOW() WHERE id=$1",
+    [f.vmId],
+  );
+  await processVmPersonalFundingHandoffs();
+  let vm = (await getComputeVmById(f.vmId))!;
+  const id = courseVmBinding(vm).reservation_id;
+  await checkComputeVmFundingLocal({
+    account_id: f.student,
+    binding: courseVmBinding(vm),
+    dispatch: true,
+  });
+  await updateComputeInstance(vm, { running: true, ready: true });
+  await getPool().query(
+    "UPDATE compute_vms SET state='ready',stopped_at=NULL WHERE id=$1",
+    [f.vmId],
+  );
+  let hours = 0;
+  const serve = async () => {
+    const minutes = hours === 0 ? 15.5 : 10.5;
+    await elapse([f.payer, f.student], minutes);
+    hours += minutes / 60;
+    await observeRunning(f.vmId);
+    vm = (await getComputeVmById(f.vmId))!;
+    await requireCourseVmService(vm, false, true);
+    await meterCourseVm((await getComputeVmById(f.vmId))!);
+  };
+  while (hours < 24) await serve();
+  const read = async () =>
+    (
+      await getPool().query(
+        `SELECT r.authorized_until,r.authorized_usd::float8 AS authorized,r.spent_usd::float8 AS spent,r.protected_usd::float8 AS protected,
+      h.remaining_usd::float8 AS remaining,c.committed_usd::float8 AS committed,c.spent_usd::float8 AS consent_spent
+      FROM compute_funding_reservations r JOIN account_funding_holds h ON h.id=r.personal_hold_id
+      JOIN compute_vm_personal_consents c ON c.id=$2 WHERE r.id=$1`,
+        [id, f.consentId],
+      )
+    ).rows[0];
+  const held = await read();
+  expect(held.spent).toBeCloseTo(0.05 * hours, 1);
+  // the run to 20 minutes from now, and 72 h of storage
+  expect(held.authorized).toBeGreaterThanOrEqual(0.05 * hours + 0.72);
+  expect(held.authorized).toBeLessThan(0.05 * (hours + 0.34) + 0.73 + 0.02);
+  expect(held.protected).toBeCloseTo(0.73, 2);
+  expect(held.remaining).toBeCloseTo(held.authorized - held.spent, 9);
+  expect(held.committed).toBeCloseTo(held.remaining, 9);
+  expect(held.consent_spent).toBeCloseTo(held.spent, 9);
+
+  const audit = async () =>
+    (
+      await auditFundingSnapshot(
+        getPool() as any,
+        f.student,
+        getConfiguredBayId(),
+      )
+    ).findings.map(({ code }) => code);
+  expect(await audit()).toEqual([]);
+
+  // 0.05 too much, held everywhere: given back by the next renewal
+  const inflate = async (held: string) => {
+    await getPool().query(
+      `UPDATE compute_funding_reservations SET authorized_usd=authorized_usd+0.05,
+        pricing_snapshot=jsonb_set(pricing_snapshot,'{binding,authorized_usd}',to_jsonb((authorized_usd+0.05)::text)) WHERE id=$1`,
+      [id],
+    );
+    await getPool().query(
+      "UPDATE account_funding_holds SET authorized_usd=authorized_usd+0.05,remaining_usd=remaining_usd+$2 WHERE source_id=$1",
+      [id, held],
+    );
+    await getPool().query(
+      "UPDATE compute_vm_personal_consents SET committed_usd=committed_usd+0.05 WHERE id=$1",
+      [f.consentId],
+    );
+  };
+  await inflate("0.05");
+  await serve();
+  const returned = await read();
+  expect(returned.authorized).toBeLessThan(0.05 * (hours + 0.34) + 0.75);
+  expect(returned.remaining).toBeCloseTo(
+    returned.authorized - returned.spent,
+    9,
+  );
+  expect(returned.remaining).toBeGreaterThanOrEqual(returned.protected);
+  expect(returned.committed).toBeCloseTo(returned.remaining, 9);
+
+  // The rollout no longer admits service: no extension, though this renewal
+  // would hold less, and no money moves. (What is authorized still runs.)
+  await inflate("0.05");
+  await elapse([f.payer, f.student], 10.5);
+  hours += 10.5 / 60;
+  await observeRunning(f.vmId);
+  const state = async () =>
+    (
+      await getPool().query(
+        `SELECT to_jsonb(r) AS r,to_jsonb(h) AS h,to_jsonb(c) AS c
+          FROM compute_funding_reservations r JOIN account_funding_holds h ON h.id=r.personal_hold_id
+          JOIN compute_vm_personal_consents c ON c.id=$2 WHERE r.id=$1`,
+        [id, f.consentId],
+      )
+    ).rows[0];
+  const unchanged = await state();
+  for (const budget of [
+    { limit_usd: "100", expires_at: Date.now() - 1 },
+    { limit_usd: "0" },
+  ]) {
+    const load = jest
+      .spyOn(exposure, "loadFundingExposureBudget")
+      .mockResolvedValue(budget);
+    try {
+      vm = (await getComputeVmById(f.vmId))!;
+      await requireCourseVmService(vm, false, true);
+      expect(load).toHaveBeenCalledTimes(1);
+    } finally {
+      load.mockRestore();
+    }
+    expect(await state()).toEqual(unchanged);
+  }
+  // admitted again: extended, and the excess returned
+  await requireCourseVmService((await getComputeVmById(f.vmId))!, false, true);
+  await meterCourseVm((await getComputeVmById(f.vmId))!);
+  expect((await read()).authorized).toBeLessThan(0.05 * (hours + 0.34) + 0.75);
+
+  // held by the reservation, but not by the account's hold: kept, and the
+  // renewal goes on
+  await inflate("0");
+  const before = await read();
+  await serve();
+  const kept = await read();
+  // (`serve` moved the old end 10.5 minutes into the past)
+  expect(+kept.authorized_until).toBeGreaterThan(
+    +before.authorized_until - 10.5 * 60_000 + 60_000,
+  );
+  expect(kept.authorized).toBe(before.authorized);
+  // an admin can see it
+  expect(await audit()).toEqual(["personal_hold_reservation_mismatch"]);
+  await getPool().query(
+    "UPDATE compute_vm_personal_consents SET committed_usd=committed_usd-0.05 WHERE id=$1",
+    [f.consentId],
+  );
+  expect(await audit()).toEqual([
+    "personal_consent_reservation_mismatch",
+    "personal_hold_reservation_mismatch",
+  ]);
+  expect(kept.remaining).toBeCloseTo(
+    before.remaining - (kept.spent - before.spent),
+    9,
+  );
+}, 60_000);
+
 it("expires active personal consent without releasing its existing commitments", async () => {
   const f = await fixture();
   await switchVmPersonalFunding(f.opts);
@@ -1308,9 +1616,10 @@ async function fallbackFixture(
   f.terms.activation = "fallback";
   f.terms.fallback_reasons = [reason];
   f.binding.stop_at = new Date(Date.now() - 1000).toISOString();
+  // (a 25-minute authorization ending in 5 minutes began 20 minutes ago)
   f.binding.authorized_until = new Date(Date.now() + 5 * 60_000).toISOString();
   await getPool().query(
-    "UPDATE compute_funding_reservations SET authorized_until=$3,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$2::jsonb) WHERE id=$1",
+    "UPDATE compute_funding_reservations SET created_at=created_at-interval '20 minutes',dispatched_at=dispatched_at-interval '20 minutes',authorized_until=$3,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$2::jsonb) WHERE id=$1",
     [
       f.binding.reservation_id,
       JSON.stringify(f.binding),
@@ -1392,6 +1701,24 @@ it.each(["course_expired", "course_exhausted"] as const)(
     ).toBe("active");
   },
 );
+
+it("a hold that already covers the next interval is not an exhausted course", async () => {
+  const f = await fallbackFixture("course_exhausted");
+  const reason = async () =>
+    (
+      await getComputeVmFallbackDecisionLocal({
+        account_id: f.payer,
+        binding: f.binding,
+      })
+    ).reason;
+  expect(await reason()).toBe("course_exhausted");
+  // (a renewal would add nothing, so no credit is missing)
+  await getPool().query(
+    "UPDATE compute_funding_reservations SET created_at=NOW(),dispatched_at=NOW() WHERE id=$1",
+    [f.binding.reservation_id],
+  );
+  expect(await reason()).toBe(null);
+});
 
 it.each([
   "unapproved",

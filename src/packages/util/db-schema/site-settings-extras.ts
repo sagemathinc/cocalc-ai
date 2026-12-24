@@ -12,6 +12,7 @@
 import { isEmpty } from "lodash";
 
 import { hasSiteFundedCodexPrice } from "@cocalc/util/ai/site-funded-codex-prices";
+import { parseCloudHomeBuckets } from "@cocalc/util/consts/cloud-home-buckets";
 import { EMAIL_LANE_BACKENDS } from "@cocalc/util/notification-email";
 import { scannerImageDigest } from "@cocalc/util/rootfs-scan";
 import { isValidSagebrushOriginsSetting } from "@cocalc/util/sagebrush-project-origin";
@@ -38,6 +39,7 @@ import {
   to_int,
   to_trimmed_str,
 } from "./site-defaults";
+import { isCloudHomePrice } from "../consts/cloud-home-price";
 
 // A spend limit is a non-negative amount; empty (or 0) disables it.
 const hyperstackSpendLimitValid = (value): boolean =>
@@ -295,7 +297,9 @@ export type SiteSettingsExtrasKeys =
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
   | "managed_vm_home_r2_access_key_id"
+  | "managed_vm_home_buckets"
   | "managed_vm_home_sb_cloud_sha256"
+  | "managed_vm_home_usd_per_gb_month"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1665,6 +1669,25 @@ export const EXTRAS: SettingsExtras = {
     show: cloudflare_self_mode,
     hidden: true,
   },
+  managed_vm_home_buckets: {
+    name: "Managed VM /home: R2 buckets",
+    desc: "In development: not used yet. The buckets for managed VM cloud /home, as region=bucket, separated by commas, at most one per region (wnam, enam, weur, eeur, apac, oc), e.g. weur=example-vmhome-weur. Create them in Cloudflare first, in these locations: private, without lock rules, and without lifecycle rules that delete or move objects. CoCalc only checks them. A new /home goes to the listed bucket nearest to its VM and stays there: removing a bucket from this list only stops new ones.",
+    default: "",
+    valid: (val) => {
+      try {
+        parseCloudHomeBuckets(val);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 63,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
   managed_vm_home_sb_cloud_sha256: {
     name: "Managed VM /home: sb-cloud sha256",
     desc: "In development: not used yet. sha256 of the sb-cloud binary the hub may install on managed VMs (64 hex digits). Empty: the pin built into this CoCalc version. Nothing is installed when the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) doesn't match. Set it only after checking the new binary's sha256 against its release.",
@@ -1675,6 +1698,18 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 65,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_usd_per_gb_month: {
+    name: "Managed VM /home: storage price (USD per GB-month)",
+    desc: "In development: not used yet. What 1 GB (10^9 bytes) of a cloud /home costs for a month of 730 hours. Its size is what is stored: compressed and encrypted, with its history. A change applies from tomorrow or the day after (a day's price is recorded on the day before), never to time that has passed. More than 0, with at most 6 decimals. Empty (or invalid): there is no price, and storage isn't billed, also not later.",
+    default: "",
+    valid: (val) => !`${val ?? ""}`.trim() || isCloudHomePrice(val),
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 66,
     show: cloudflare_self_mode,
     hidden: true,
   },
@@ -2174,7 +2209,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_unfunded_volume_delete_days: {
     name: "Managed Compute VMs: Unfunded Volume Deletion Days",
-    desc: "Delete detached persistent home volumes that remain unfunded for this many days. Admin alerts begin immediately.",
+    desc: "Delete detached persistent home volumes that remain unfunded this many days after their owner was told (at least 1). They are told again 7 days and 1 day before. Admin alerts begin immediately.",
     default: "30",
     to_val: toFloat,
     valid: onlyPosFloat,
@@ -2184,7 +2219,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_unfunded_volume_max_exposure_usd: {
     name: "Managed Compute VMs: Unfunded Volume Maximum Exposure USD",
-    desc: "Delete a detached unfunded persistent home volume early when its estimated retained-storage exposure reaches this amount.",
+    desc: "Fewer days until an unfunded persistent home volume is deleted, if storing it would cost more than this amount by then (at least 1 day).",
     default: "100",
     to_val: toFloat,
     valid: onlyPosFloat,

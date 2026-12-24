@@ -112,6 +112,8 @@ export interface ComputeVmFundingBinding {
   egress_usd: string;
   authorized_until: string;
   stop_at: string;
+  // The end of the held storage. Personal funding: the disk is then deleted.
+  // Course funding: the hold is released and the disk is kept.
   storage_delete_at: string;
 }
 
@@ -213,6 +215,9 @@ export interface ComputeVmFundingStatus {
   egress_cap_usd?: string;
   authorized_until?: string;
   stop_at?: string;
+  /** personal funding: when the disk is deleted */
   storage_delete_at?: string;
+  /** course funding: the end of the storage reserve; the disk is kept */
+  storage_funded_until?: string;
   as_of: string;
 }

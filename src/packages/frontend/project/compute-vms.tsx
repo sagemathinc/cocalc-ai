@@ -179,6 +179,11 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import UnfundedDeletionDate, {
+  UNFUNDED_DELETION_RULE,
+  unfundedDate,
+} from "./compute-unfunded-deletion";
+import VmDeleteFailed from "./compute-vm-delete-failed";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
 import FundingHelp from "./compute-funding-help";
@@ -303,13 +308,17 @@ function vmStoredStoppedPriceEstimate(
   ]);
 }
 
-function providerErrorSummary(error: string): string {
+export function providerErrorSummary(error: string): string {
   if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
     return "Capacity unavailable in this zone";
   }
+  if (/no capacity/i.test(error)) return "No capacity for this machine";
   if (/QUOTA/i.test(error)) return "Provider quota exhausted";
   return "Provider operation failed";
 }
+
+const errorSummary = (vm: ComputeVm) =>
+  vm.delete_failed ? "Not deleted yet" : providerErrorSummary(vm.error ?? "");
 
 export function vmSpotRecoverySummary(vm: ComputeVm): string | undefined {
   if (vm.desired_pricing_model !== "spot") return;
@@ -744,11 +753,11 @@ export function VmCreateModal({
                             No automatic charge to your personal account.
                           </Text>
                           <Text>
-                            Course funding reserves up to 72 hours of stopped
-                            boot storage. An earlier deletion deadline still
-                            applies. Deletion permanently removes software and
-                            data on this VM, not notebooks saved in your CoCalc
-                            project. VM files are not backed up automatically.
+                            When course funding ends, this VM stops. It is not
+                            deleted, unless you set a deletion deadline.
+                            Deletion permanently removes software and data on
+                            this VM, not notebooks saved in your CoCalc project.
+                            VM files are not backed up automatically.
                           </Text>
                         </>
                       )}
@@ -1537,7 +1546,7 @@ export function VmCreateModal({
                   >
                     <Checkbox>
                       I accept this home volume's independent course-funded
-                      retention and deletion policy.
+                      storage policy.
                     </Checkbox>
                   </Form.Item>
                 </>
@@ -2010,8 +2019,8 @@ export function VolumeCreateModal({
               ]}
             >
               <Checkbox>
-                I accept this home volume's independent course-funded retention
-                and deletion policy.
+                I accept this home volume's independent course-funded storage
+                policy.
               </Checkbox>
             </Form.Item>
           </>
@@ -2131,7 +2140,8 @@ export function VolumeCreateModal({
             <span>
               The volume and VM must use the same provider and location. Volumes
               are retained when VMs are deleted. They can grow online but cannot
-              shrink. The estimate includes the site surcharge.
+              shrink. The estimate includes the site surcharge.{" "}
+              {UNFUNDED_DELETION_RULE}
             </span>
             {volumeIncrementNote(provider) && (
               <Text strong>{volumeIncrementNote(provider)}</Text>
@@ -2289,6 +2299,7 @@ function VmTtlModal({
     setDraft(initial);
   }, [form, vm]);
 
+  const unfundedAt = unfundedDate(vm);
   const duration =
     draft.minutes % 60 === 0 ? `${draft.minutes / 60}h` : `${draft.minutes}m`;
   const command = vm
@@ -2319,16 +2330,30 @@ function VmTtlModal({
               .
             </>
           ) : (
-            "This VM has no automatic deletion deadline."
+            "You haven't set a deletion deadline."
           )
         }
         description={
           vm?.expires_at
             ? "A separate persistent home volume is retained."
-            : "It runs until you stop or delete it, or membership funding becomes unavailable."
+            : `It runs until you stop or delete it, or membership funding becomes unavailable. ${UNFUNDED_DELETION_RULE}`
         }
         style={{ marginBottom: 16 }}
       />
+      {unfundedAt && (
+        <Alert
+          showIcon
+          type="error"
+          title={
+            <>
+              Your account can't pay for this VM. It and its boot disk will be
+              deleted <TimeAgo date={unfundedAt} click_to_toggle={false} />,
+              whatever deadline you set.
+            </>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
       <Form<TtlDraft>
         form={form}
         layout="vertical"
@@ -4019,6 +4044,7 @@ export function ProjectComputeVms({
                 Deletes <TimeAgo date={new Date(vm.expires_at)} />
               </Text>
             )}
+            <UnfundedDeletionDate resource={vm} accountId={accountId} />
             {recoverySummary && <Text type="secondary">{recoverySummary}</Text>}
             {startupExpectation && (
               <Text
@@ -4035,7 +4061,7 @@ export function ProjectComputeVms({
             {state === "failed" && vm.error && (
               <Popover
                 trigger="click"
-                title={providerErrorSummary(vm.error)}
+                title={errorSummary(vm)}
                 content={
                   <Space
                     direction="vertical"
@@ -4070,7 +4096,7 @@ export function ProjectComputeVms({
                     textAlign: "left",
                   }}
                 >
-                  {providerErrorSummary(vm.error)}
+                  {errorSummary(vm)}
                 </Button>
               </Popover>
             )}
@@ -4479,7 +4505,8 @@ export function ProjectComputeVms({
                     {
                       key: "delete",
                       danger: true,
-                      disabled: vm.state === "deleting",
+                      disabled:
+                        vm.state === "deleting" && !vm.delete_waits_for_stop,
                       label: "Delete VM",
                     },
                   ],
@@ -4553,7 +4580,12 @@ export function ProjectComputeVms({
     {
       title: "State",
       dataIndex: "state",
-      render: (state: string) => <Tag>{state}</Tag>,
+      render: (state: string, volume) => (
+        <>
+          <Tag>{state}</Tag>
+          <UnfundedDeletionDate resource={volume} accountId={accountId} />
+        </>
+      ),
     },
     {
       title: "Size",
@@ -4809,6 +4841,11 @@ export function ProjectComputeVms({
           style={{ marginBottom: 12 }}
         />
       )}
+      <VmDeleteFailed
+        vms={rows}
+        accountId={accountId}
+        accountMode={accountMode}
+      />
       {agentGrants
         .filter(
           (grant) =>
@@ -4892,7 +4929,8 @@ export function ProjectComputeVms({
                       only be attached at <Text code>/home/user</Text> to a VM
                       from the same provider and location. Select an existing
                       volume or create a new one when creating the VM; changing
-                      attachments later is not yet supported.
+                      attachments later is not yet supported.{" "}
+                      {UNFUNDED_DELETION_RULE}
                     </Paragraph>
                   }
                 >

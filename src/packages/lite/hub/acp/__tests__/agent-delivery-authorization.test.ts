@@ -230,7 +230,10 @@ describe("project membership at execution", () => {
     delete value.chat!.agent_delivery_generation;
     return value;
   };
-  afterEach(() => setAcpProjectMembershipChecker(undefined));
+  afterEach(() => {
+    setAcpProjectMembershipChecker(undefined);
+    jest.useRealTimers();
+  });
 
   test("a person's message runs only while they are a collaborator", async () => {
     const members = new Set(["recipient"]);
@@ -249,13 +252,76 @@ describe("project membership at execution", () => {
     );
   });
 
-  test("an unanswerable membership check fails closed", async () => {
-    setAcpProjectMembershipChecker(() => {
-      throw new Error("database unavailable");
+  const COULD_NOT_CHECK =
+    "Not run: CoCalc couldn't check your access to this project just now. Please send the message again.";
+
+  test("a membership check that fails once is tried again", async () => {
+    jest.useFakeTimers();
+    const checker = jest
+      .fn<Promise<boolean>, []>()
+      .mockRejectedValueOnce(new Error("hub unavailable"))
+      .mockResolvedValue(true);
+    setAcpProjectMembershipChecker(checker);
+    const result = authorizeAgentDeliveryExecution(human(), api);
+    await jest.advanceTimersByTimeAsync(500);
+    await expect(result).resolves.toBeUndefined();
+    expect(checker).toHaveBeenCalledTimes(2);
+    // No timer is left behind.
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("a no after a failed check is a no", async () => {
+    jest.useFakeTimers();
+    setAcpProjectMembershipChecker(
+      jest
+        .fn<Promise<boolean>, []>()
+        .mockRejectedValueOnce(new Error("hub unavailable"))
+        .mockResolvedValue(false),
+    );
+    const refused = expect(
+      authorizeAgentDeliveryExecution(human(), api),
+    ).rejects.toThrow("no longer a collaborator");
+    await jest.advanceTimersByTimeAsync(500);
+    await refused;
+  });
+
+  test("a membership check that keeps failing refuses, with its own words", async () => {
+    jest.useFakeTimers();
+    const checker = jest.fn(() => {
+      throw new Error("hub unavailable");
     });
+    setAcpProjectMembershipChecker(checker);
+    const refused = expect(
+      authorizeAgentDeliveryExecution(human(), api),
+    ).rejects.toThrow(COULD_NOT_CHECK);
+    await jest.advanceTimersByTimeAsync(2_000);
+    await refused;
+    expect(checker).toHaveBeenCalledTimes(3);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("retries that get no answer end at the time limit", async () => {
+    jest.useFakeTimers();
+    const checker = jest
+      .fn<Promise<boolean>, []>()
+      .mockRejectedValueOnce(new Error("hub unavailable"))
+      .mockReturnValue(new Promise<boolean>(() => {}));
+    setAcpProjectMembershipChecker(checker);
+    const refused = expect(
+      authorizeAgentDeliveryExecution(human(), api),
+    ).rejects.toThrow(COULD_NOT_CHECK);
+    await jest.advanceTimersByTimeAsync(5_000);
+    await refused;
+    expect(checker).toHaveBeenCalledTimes(2);
+  });
+
+  test("a real no is not tried again, and a message without an account is refused", async () => {
+    const checker = jest.fn(() => false);
+    setAcpProjectMembershipChecker(checker);
     await expect(authorizeAgentDeliveryExecution(human(), api)).rejects.toThrow(
       "no longer a collaborator",
     );
+    expect(checker).toHaveBeenCalledTimes(1);
     setAcpProjectMembershipChecker(() => true);
     const noAccount = human();
     noAccount.account_id = "";

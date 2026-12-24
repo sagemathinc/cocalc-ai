@@ -121,6 +121,7 @@ export async function assertFundingAccountCanRehome(
     ["purchases", "account_id", ""],
     ["subscriptions", "account_id", ""],
     ["statements", "account_id", ""],
+    ["resource_billing_ends", "account_id", ""],
     ["subscription_renewal_attempts", "account_id", ""],
     ["credit_payment_roots", "account_id", ""],
     ["credit_transfers", "sender_account_id", ""],

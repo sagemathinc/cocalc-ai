@@ -124,6 +124,7 @@ const mockViewCurrent = jest.fn(async (..._args: any[]) => true);
 // the runtime uid monitor reads the real /proc: not in these tests
 // The pinned-runtime checks read the host's files and /proc: here they are
 // stubs (oci-runtime.test.ts tests them), recording what the start asked.
+import { grantStopPermit } from "@cocalc/conat/project/runner/stop-permits";
 import { OCI_RUNTIME_PATH, OciRuntimeUnavailableError } from "./oci-runtime";
 const mockRequireOciRuntime = jest.fn(async (..._args: any[]) => {});
 const mockVerifyStartedRuntime = jest.fn(async (..._args: any[]) => ({
@@ -222,6 +223,7 @@ import {
   redactConfigurationForLog,
   start,
   state,
+  projectLifecycleBusy,
   stop,
   verifyProjectContainerInPool,
   writeProjectSecretsHostPath,
@@ -627,6 +629,55 @@ describe("project-runner podman orphan fallback", () => {
     expect(mockUnmountAll).toHaveBeenCalledWith(project1, {
       immediate: false,
     });
+  });
+
+  it("a start waits for the stop before it, and the project counts as busy until then", async () => {
+    let answer!: (value: unknown) => void;
+    mockPodman.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    expect(projectLifecycleBusy(project1)).toBe(false);
+    const stopping = stop({ project_id: project1 }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const podmanCalls = mockPodman.mock.calls.length;
+    const executeCalls = mockExecuteCode.mock.calls.length;
+    expect(podmanCalls).toBeGreaterThan(0);
+
+    const starting = start({ project_id: project1, config: {} as any }).catch(
+      () => undefined,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // the start has done nothing at all yet
+    expect(mockPodman.mock.calls.length).toBe(podmanCalls);
+    expect(mockExecuteCode.mock.calls.length).toBe(executeCalls);
+    expect(projectLifecycleBusy(project1)).toBe(true);
+
+    mockPodman.mockReset();
+    mockPodman.mockResolvedValue({ stdout: "" });
+    answer({ stdout: "" });
+    await Promise.all([stopping, starting]);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(projectLifecycleBusy(project1)).toBe(false);
+  });
+
+  it("a stop whose permit was withdrawn while it waited does nothing", async () => {
+    let answer!: (value: unknown) => void;
+    mockPodman.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    const first = stop({ project_id: project1 }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const { permit, withdraw } = grantStopPermit();
+    const late = stop({ project_id: project1, permit });
+    late.catch(() => undefined);
+    withdraw();
+    mockPodman.mockReset();
+    mockPodman.mockResolvedValue({ stdout: "" });
+    answer({ stdout: "" });
+    await first;
+    const calls = mockPodman.mock.calls.length;
+    await expect(late).rejects.toThrow("came too late");
+    expect(mockPodman.mock.calls.length).toBe(calls);
   });
 
   it("force-kills a live project when podman rm reports success but conmon is still alive", async () => {

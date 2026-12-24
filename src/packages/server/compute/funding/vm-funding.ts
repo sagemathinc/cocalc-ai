@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { getLogger } from "@cocalc/backend/logger";
 import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import getPool from "@cocalc/database/pool";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
@@ -17,7 +18,11 @@ import {
 } from "@cocalc/server/cluster-config";
 import { executeBillingAuthorityCommand } from "@cocalc/server/purchases/billing-authority/client";
 import { isBillingAuthorityEnabled } from "@cocalc/server/purchases/billing-authority/config";
-import { ComputeFundingError, fundingId } from "@cocalc/util/compute-funding";
+import {
+  ComputeFundingError,
+  fundingId,
+  isComputeFundingRefusal,
+} from "@cocalc/util/compute-funding";
 import type {
   CourseVmFundingSource,
   ComputeVmFundingBinding,
@@ -30,6 +35,7 @@ import type {
   ComputeVmFallbackDecision,
 } from "@cocalc/util/compute-vm-funding";
 import type { ComputeVmRow } from "../types";
+import { owedStop, vmDeletedAt } from "../contract";
 import { getComputeVmById } from "../db";
 import { randomUUID } from "node:crypto";
 import { computeDeploymentNamespace } from "../resource-names";
@@ -52,6 +58,8 @@ export {
   lookupComputeVmFundingLocal,
   getComputeVmFallbackDecisionLocal,
 };
+
+const logger = getLogger("compute:funding:vm-funding");
 
 interface VmFundingInternalApi {
   getComputeVmFallbackDecision(
@@ -102,8 +110,20 @@ export async function payerApi(payer: string): Promise<VmFundingInternalApi> {
         await execute("compute-funding-lookup", opts),
       reserveComputeVmFunding: async (opts) =>
         await execute("compute-funding-reserve", opts),
-      checkComputeVmFunding: async (opts) =>
-        await execute("compute-funding-check", opts),
+      checkComputeVmFunding: async (opts) => {
+        try {
+          return await execute("compute-funding-check", opts);
+        } catch (err) {
+          // It refuses, before the check runs, an account whose billing is
+          // frozen, or that is banned or deleted.
+          if ((err as { status?: unknown })?.status === 423)
+            throw new ComputeFundingError(
+              "funding_unavailable",
+              "Billing is restricted for this funding account.",
+            );
+          throw err;
+        }
+      },
       settleComputeVmFunding: async (opts) =>
         await execute("compute-funding-settle", opts),
     };
@@ -172,6 +192,13 @@ export function hasCourseVmFunding(
   return vm.metadata?.billing?.course_funding != null;
 }
 
+/** ... and its owner continued it on their own money: the owner pays. */
+export function hasPersonalVmFunding(
+  vm: Pick<ComputeVmRow, "metadata">,
+): boolean {
+  return vm.metadata?.billing?.course_funding?.source?.kind === "personal";
+}
+
 export function publicVmFundingStatus(
   vm: ComputeVmRow,
 ): ComputeVmFundingStatus | undefined {
@@ -194,7 +221,8 @@ export function publicVmFundingStatus(
     funding_version: course.funding_epoch,
     state: !binding
       ? "pending"
-      : vm.deleted_at
+      : // (nothing is used any more, also while its cleanup isn't done)
+        vmDeletedAt(vm)
         ? committed != null && toDecimal(committed).eq(0)
           ? "closed"
           : "settling"
@@ -217,7 +245,9 @@ export function publicVmFundingStatus(
     egress_cap_usd: binding?.egress_usd,
     authorized_until: binding?.authorized_until,
     stop_at: binding?.stop_at,
-    storage_delete_at: binding?.storage_delete_at,
+    ...(binding && !fundingEndDeletes(binding)
+      ? { storage_funded_until: binding.storage_delete_at }
+      : { storage_delete_at: binding?.storage_delete_at }),
     as_of: (vm.billing_updated_at ?? vm.created_at).toISOString(),
   };
 }
@@ -448,6 +478,8 @@ async function meterLockedVm(
   if (!vm.metadata.billing.course_funding.binding) return;
   const binding = courseVmBinding(vm);
   const asOf = snapshot.meter_as_of;
+  // (its provider's delete, not the end of the cleanup after it)
+  const deletedAt = vmDeletedAt(vm);
   const interval = (generation: number, historicalEnd?: string) => {
     const instance = snapshot.meter_instances.find(
       (i) => i.generation === generation,
@@ -459,8 +491,12 @@ async function meterLockedVm(
       instance?.stopped_at,
       instance?.deleted_at,
       historicalEnd,
+      // (a stop not yet on the instance record)
+      ...(owedStop(vm)?.instance_generation === generation
+        ? [owedStop(vm)!.at]
+        : []),
       ...(generation === vm.instance_generation
-        ? [vm.stopped_at, vm.deleted_at]
+        ? [vm.stopped_at, deletedAt]
         : []),
     ]
       .filter((value) => value != null)
@@ -515,9 +551,9 @@ async function meterLockedVm(
     meter_as_of: asOf.toISOString(),
     running_until: timing.end.toISOString(),
     stopped_until: timing.closedAt
-      ? (vm.deleted_at ?? asOf).toISOString()
+      ? (deletedAt ?? asOf).toISOString()
       : undefined,
-    deleted: vm.deleted_at != null,
+    deleted: deletedAt != null,
     public_egress_bytes: egress?.bytes,
     egress_complete_through: egress?.complete_through,
     egress_finalized: egress?.finalized,
@@ -531,7 +567,7 @@ async function meterLockedVm(
       vm.id,
       binding.funding_epoch,
       result.charged_usd,
-      vm.deleted_at
+      deletedAt
         ? "closed"
         : timing.closedAt
           ? "course-stopped"
@@ -703,12 +739,21 @@ export async function queueCourseVmEnforcement(
   );
 }
 
+/** The end of funding deletes only what its owner paid for personally. What a
+ * course paid for is kept: its hold is released at the storage deadline and
+ * the site pays from then on (retained-course-storage.ts). An explicit
+ * expiry, a user's deletion and account or project deletion are separate.
+ */
+export const fundingEndDeletes = (binding: ComputeVmFundingBinding): boolean =>
+  binding.source.kind === "personal";
+
 export async function enqueueCourseFundingDeadlines(): Promise<void> {
   const { rows } = await getPool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
     WHERE owning_bay_id=$1 AND deleted_at IS NULL AND metadata#>'{billing,course_funding,binding}' IS NOT NULL
       AND (metadata#>>'{billing,course_funding,binding,resource_generation}')::integer=instance_generation
-      AND ((metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW()
+      AND ((metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
+          AND (metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW())
         OR (desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW())) LIMIT 100`,
     [getConfiguredBayId()],
   );
@@ -716,15 +761,18 @@ export async function enqueueCourseFundingDeadlines(): Promise<void> {
     const binding = courseVmBinding(vm);
     await queueCourseVmEnforcement(
       vm,
-      Date.now() >= new Date(binding.storage_delete_at).valueOf()
+      fundingEndDeletes(binding) &&
+        Date.now() >= new Date(binding.storage_delete_at).valueOf()
         ? "delete"
         : "stop",
     );
   }
 }
 
-/** Called before the owner's personal funding policy. A payer outage cannot
- * prevent stopping, and it never authorizes falling back to the owner's money.
+/** Called before the owner's personal funding policy. A payer that doesn't answer
+ * doesn't stop a VM whose time is reserved, and can't keep it from stopping once that
+ * is over (enqueueCourseFundingDeadlines doesn't ask it). It never authorizes falling
+ * back to the owner's money.
  */
 export async function enforceCourseVmFunding(
   vm: ComputeVmRow,
@@ -735,13 +783,20 @@ export async function enforceCourseVmFunding(
   )
     return;
   const binding = courseVmBinding(vm);
-  if (Date.now() >= new Date(binding.storage_delete_at).valueOf())
+  if (
+    fundingEndDeletes(binding) &&
+    Date.now() >= new Date(binding.storage_delete_at).valueOf()
+  )
     return "delete";
   if (vm.stopped_at || vm.desired_state === "stopped") return;
   try {
     await requireCourseVmService(vm, false, true);
-  } catch {
-    return "stop";
+  } catch (err) {
+    if (isComputeFundingRefusal(err)) return "stop";
+    logger.warn("couldn't check the funding of a VM; it runs on", {
+      vm_id: vm.id,
+      err: `${err}`,
+    });
   }
 }
 

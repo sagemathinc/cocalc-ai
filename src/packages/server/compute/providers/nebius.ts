@@ -14,6 +14,7 @@ import {
   type HostSpec,
   type NebiusCapacityAdvice,
 } from "@cocalc/cloud";
+import { normalizeNebiusInstanceStatus } from "@cocalc/cloud/nebius/provider";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { getProviderContext } from "@cocalc/server/cloud/provider-context";
@@ -364,6 +365,11 @@ fi
 `,
   homeVolumeDevicePath: () => "/dev/disk/by-id/virtio-home",
 
+  instanceStatus: ({ status }) => {
+    const known = normalizeNebiusInstanceStatus(status);
+    // (it also takes what it doesn't know as an error)
+    return known === "error" && status !== "ERROR" ? undefined : known;
+  },
   resolveSubnetwork: async () => undefined,
   assertNetworkSecurity: async () => {},
   assertInstanceSecurity: async (vm, instance) => {
@@ -388,7 +394,10 @@ fi
       );
     }
   },
-  deleteVm: async (runtime, creds) => {
+  deleteVm: async (runtime, creds, assertGone) => {
+    await nebiusProvider.deleteInstanceOnly(runtime, creds);
+    await assertGone();
+    // (now only its boot disk is left)
     await nebiusProvider.deleteHost(runtime, creds, {
       preserveDataDisk: true,
     });
@@ -400,6 +409,10 @@ fi
   },
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
+  },
+  bootDisk: {
+    find: async (disk, creds) => await nebiusProvider.findDisks(disk, creds),
+    delete: async (id, creds) => await nebiusProvider.deleteDiskById(id, creds),
   },
   scopeAccount: (creds) => creds?.parentId || undefined,
   instanceNamesUniquePer: "account",

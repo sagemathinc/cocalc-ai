@@ -5,6 +5,7 @@ import type {
   HostSpec,
   RemoteInstance,
 } from "../types";
+import { hasNotFoundCode } from "../provider-errors";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_OFFERED,
@@ -989,6 +990,55 @@ export class NebiusProvider implements CloudProvider {
     await deleteDiskWithRetry(client, observed.id, "managed-compute-volume");
   }
 
+  /** The disks that have this id, or exactly this name (names that differ only in
+   * case are the same). Strictly: only the API's typed not-found status means that
+   * there is no disk with the id, and every page of the list is read. */
+  async findDisks(
+    spec: { id?: string; name: string },
+    creds: NebiusProviderCreds,
+  ): Promise<{ id: string; name: string }[]> {
+    await using client = new NebiusClient(creds);
+    const parentId = client.parentId();
+    if (!parentId) throw new Error("nebius parentId is required");
+    const found = new Map<string, string>();
+    if (spec.id) {
+      try {
+        const disk = await client.disks.get(
+          GetDiskRequest.create({ id: spec.id }),
+        );
+        found.set(spec.id, disk.metadata?.name ?? "");
+      } catch (err) {
+        if (!hasNotFoundCode(err)) throw err;
+      }
+    }
+    let pageToken = "";
+    do {
+      const page = await client.disks.list(
+        ListDisksRequest.create({
+          parentId,
+          pageSize: Long.fromNumber(999),
+          pageToken,
+        }),
+      );
+      for (const { metadata } of page.items ?? []) {
+        const name = metadata?.name ?? "";
+        if (name.toLowerCase() !== spec.name.toLowerCase()) continue;
+        if (!metadata?.id) {
+          throw new Error(`nebius disk '${name}' is listed without an id`);
+        }
+        found.set(metadata.id, name);
+      }
+      pageToken = page.nextPageToken ?? "";
+    } while (pageToken);
+    return [...found].map(([id, name]) => ({ id, name }));
+  }
+
+  /** Delete a disk once it is detached. One that is missing is no error. */
+  async deleteDiskById(id: string, creds: NebiusProviderCreds): Promise<void> {
+    await using client = new NebiusClient(creds);
+    await deleteDiskWithRetry(client, id, undefined);
+  }
+
   async listPersistentDisks(
     creds: NebiusProviderCreds,
     opts?: { namePrefix?: string },
@@ -1595,19 +1645,20 @@ export class NebiusProvider implements CloudProvider {
   async stopHost(runtime: HostRuntime, creds: NebiusProviderCreds) {
     if (hasProvisionalInstanceId(runtime)) return;
     await using client = new NebiusClient(creds);
+    let op;
     try {
-      const op = await client.instances.stop(
+      op = await client.instances.stop(
         StopInstanceRequest.create({ id: runtime.instance_id }),
       );
-      await op.wait();
     } catch (err) {
-      if (!isNotFoundError(err)) {
-        throw err;
-      }
+      if (!hasNotFoundCode(err)) throw err;
       logger.info("nebius: stop ignored; instance missing", {
         instance_id: runtime.instance_id,
       });
+      return;
     }
+    // (what isn't found while waiting can be the operation)
+    await op.wait();
   }
 
   async setPricingModel(
@@ -1918,10 +1969,7 @@ export class NebiusProvider implements CloudProvider {
         GetInstanceRequest.create({ id: runtime.instance_id }),
       );
     } catch (err) {
-      const code = (err as any)?.code;
-      if (
-        opts?.strict ? code === 5 || code === "NOT_FOUND" : isNotFoundError(err)
-      ) {
+      if (opts?.strict ? hasNotFoundCode(err) : isNotFoundError(err)) {
         logger.info("nebius: instance not found", {
           instance_id: runtime.instance_id,
         });
@@ -1975,7 +2023,7 @@ export class NebiusProvider implements CloudProvider {
     runtime: HostRuntime,
     creds: NebiusProviderCreds,
   ): Promise<"starting" | "running" | "stopped" | "error"> {
-    const instance = await this.getInstance(runtime, creds);
+    const instance = await this.getInstance(runtime, creds, { strict: true });
     if (!instance) {
       return "stopped";
     }

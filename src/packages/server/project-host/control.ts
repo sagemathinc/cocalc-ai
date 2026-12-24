@@ -1652,14 +1652,16 @@ export async function stopProjectOnHost(
   const runtime_lifecycle_revision =
     opts?.runtime_lifecycle_revision ??
     (await advanceProjectRuntimeLifecycleRevision(project_id));
+  const caller_timeout_ms = opts?.timeout_ms ?? STOP_PROJECT_TIMEOUT_MS;
   const { host_id, client } = await getAssignedProjectHostControlClient({
     project_id,
-    timeout: opts?.timeout_ms ?? STOP_PROJECT_TIMEOUT_MS,
+    timeout: caller_timeout_ms,
   });
   try {
     const response = await client.stopProject({
       project_id,
       runtime_lifecycle_revision,
+      caller_timeout_ms,
       ...(opts?.resume_agent_turns ? { resume_agent_turns: true } : {}),
     });
     await saveProjectStateSnapshot(project_id, response.state ?? "opened");

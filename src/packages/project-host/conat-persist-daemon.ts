@@ -12,6 +12,7 @@ import {
 import { getOrCreateProjectHostConatPassword } from "./local-conat-password";
 import { startStandaloneProjectHostConatPersist } from "./conat-persist";
 import { startEventLoopStallMonitor } from "./event-loop-stalls";
+import { startProcessResourceLogger, unsentFields } from "./process-resources";
 
 const logger = getLogger("project-host:conat-persist-daemon");
 
@@ -43,6 +44,10 @@ export async function main(): Promise<ProjectHostConatPersistDaemonContext> {
   } = await startStandaloneProjectHostConatPersist({
     systemAccountPassword,
   });
+  const stopProcessResourceLogger = startProcessResourceLogger({
+    name: "conat-persist",
+    counts: () => unsentFields(client),
+  });
   logger.info("project-host conat persist daemon ready", {
     host,
     id,
@@ -64,6 +69,7 @@ export async function main(): Promise<ProjectHostConatPersistDaemonContext> {
       fenceService.close();
       maintenance?.close();
       stopEventLoopStallMonitor();
+      stopProcessResourceLogger();
       try {
         client.close();
       } catch {

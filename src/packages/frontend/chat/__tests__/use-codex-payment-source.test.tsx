@@ -1,5 +1,8 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
-import { useCodexPaymentSource } from "../use-codex-payment-source";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  invalidateCodexPaymentSources,
+  useCodexPaymentSource,
+} from "../use-codex-payment-source";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 
 jest.mock("@cocalc/frontend/lite", () => ({
@@ -131,6 +134,25 @@ describe("useCodexPaymentSource", () => {
     await waitFor(() => {
       expect(screen.getByTestId("error").textContent).toContain("network down");
     });
+    expect(screen.getByTestId("source").textContent).toBe("subscription");
+  });
+
+  it("reloads when something was connected, and drops an answer from before", async () => {
+    const before = deferred<any>();
+    getCodexPaymentSourceMock
+      .mockReturnValueOnce(before.promise)
+      .mockResolvedValueOnce({ source: "subscription" });
+    render(<TestComponent projectId="project-connected" />);
+    await act(async () => invalidateCodexPaymentSources());
+    await waitFor(() => {
+      expect(screen.getByTestId("source").textContent).toBe("subscription");
+    });
+    await act(async () => before.resolve({ source: "none" }));
+    expect(screen.getByTestId("source").textContent).toBe("subscription");
+    // Nor is it kept for the next chat that asks.
+    cleanup();
+    getCodexPaymentSourceMock.mockReturnValue(new Promise(() => {}));
+    render(<TestComponent projectId="project-connected" />);
     expect(screen.getByTestId("source").textContent).toBe("subscription");
   });
 });

@@ -1,0 +1,269 @@
+/*
+ *  This file is part of CoCalc: Copyright (c) 2026 Sagemath, Inc.
+ *  License: MS-RSL - see LICENSE.md for details
+ */
+
+// Nothing that belongs to a course is deleted because its funding ended. When
+// the hold for its stopped storage ends, the hold is released (vm-settlement)
+// and the disk is kept. From then on the site pays. That cost is not booked
+// anywhere: it is estimated from the resources themselves, and admins are told
+// about it once a day.
+
+import { getLogger } from "@cocalc/backend/logger";
+import getPool from "@cocalc/database/pool";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import getAdmins from "@cocalc/server/accounts/admins";
+import adminAlert from "@cocalc/server/messages/admin-alert";
+import { toDecimal } from "@cocalc/util/money";
+import { vmHasBootStorage } from "../boot-storage";
+import { vmDeletedAt } from "../contract";
+import type { ComputeVmRow, ComputeVolumeRow } from "../types";
+import { effectiveComputeVolumeSizeGb } from "../volume-size";
+
+const logger = getLogger("compute:funding:retained-course-storage");
+
+const ALERT_INTERVAL_MINUTES = 24 * 60;
+const ALERT_MAX_LISTED = 200;
+const OVERDUE_MS = 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const HOURS_PER_MONTH = 730;
+
+function hourlyCost(rate?: {
+  hourly_cost_usd?: string | number;
+  provider_hourly_cost_usd?: string | number;
+}) {
+  const usd = rate?.provider_hourly_cost_usd ?? rate?.hourly_cost_usd;
+  if (usd == null) throw new Error("it has no rate");
+  return toDecimal(usd);
+}
+
+export interface RetainedCourseResource {
+  kind: "VM" | "Volume";
+  id: string;
+  name: string;
+  owner_account_id: string;
+  /** the end of its first hold: a grown volume has one for each growth.
+   * Undefined if its funding can't be read. */
+  since?: Date;
+  hourly: ReturnType<typeof toDecimal>;
+  /** what an admin has to look at */
+  problems: string[];
+}
+
+interface Kept {
+  problems: string[];
+  hourly: () => ReturnType<typeof toDecimal>;
+}
+
+type Row = { now: Date; create_attempted: boolean } & (
+  | ComputeVmRow
+  | ComputeVolumeRow
+);
+
+/** The storage and what it costs, whatever its funding says. Undefined if there
+ * is none. */
+function retainedVm(
+  vm: ComputeVmRow,
+  create_attempted: boolean,
+): Kept | undefined {
+  // (deleted at the provider: only its cleanup is left)
+  if (vmDeletedAt(vm)) return;
+  const { billing, provider_create } = vm.metadata;
+  const problems: string[] = [];
+  if (!vmHasBootStorage(vm)) {
+    // Without a create, or if the provider is known to have made nothing, there
+    // is none.
+    if (!create_attempted || provider_create?.state === "absent") return;
+    problems.push("CREATION NOT CONFIRMED, it may have a disk");
+  }
+  const stopped = vm.stopped_at != null;
+  if (!stopped) problems.push("NOT CONFIRMED AS STOPPED");
+  return {
+    problems,
+    hourly: () =>
+      hourlyCost(
+        stopped
+          ? billing.stopped_rate
+          : billing.running_rates?.[vm.effective_pricing_model],
+      ),
+  };
+}
+
+function retainedVolume(volume: ComputeVolumeRow): Kept {
+  const { billing, provider } = volume.metadata;
+  const problems: string[] = [];
+  if (!volume.ready_at)
+    problems.push("CREATION NOT CONFIRMED, it may not exist");
+  if (volume.ready_at && volume.state === "failed")
+    problems.push(`FAILED: ${volume.error ?? "unknown error"}`);
+  return {
+    problems,
+    hourly: () => {
+      // The rate is that of the wanted size, also if the volume never grew to it.
+      const billed = (size_gb: number) =>
+        effectiveComputeVolumeSizeGb(volume.provider, size_gb);
+      const priced = billed(volume.desired_size_gb);
+      const confirmed = volume.ready_at
+        ? billed(provider?.size_gb ?? volume.effective_size_gb)
+        : priced;
+      return hourlyCost(billing.rate).mul(confirmed).div(priced);
+    },
+  };
+}
+
+/** Undefined if a hold still pays for all of it, or there is no storage. */
+function retained(
+  kind: RetainedCourseResource["kind"],
+  row: Row,
+): Pick<RetainedCourseResource, "since" | "hourly" | "problems"> | undefined {
+  const funding = row.metadata.billing.course_funding;
+  const now = row.now.valueOf();
+  const ends = (slices: any[]) =>
+    slices.map(({ binding }) => {
+      const end = Date.parse(binding.storage_delete_at);
+      if (Number.isNaN(end)) throw new Error("invalid storage_delete_at");
+      return end;
+    });
+  const growth = (funding.growth ?? []).filter(({ binding }) => binding);
+  // A growth that the provider never confirmed pays for nothing.
+  const paid = ends([funding, ...growth.filter((s) => s.started_at)]);
+  const since = Math.min(...paid);
+  if (now < since) return;
+  const allEnded = Math.max(...ends([funding, ...growth]));
+  let hourly = toDecimal(0);
+  let storage: Kept | undefined = { problems: [], hourly: () => hourly };
+  try {
+    storage =
+      kind === "VM"
+        ? retainedVm(row as ComputeVmRow, row.create_attempted)
+        : retainedVolume(row as ComputeVolumeRow);
+    if (storage) hourly = storage.hourly();
+  } catch (err) {
+    // (e.g. it has no rate, or its provider was removed)
+    storage!.problems.push(`COST UNKNOWN: ${err}`);
+  }
+  const problems: string[] = [];
+  if (now - since >= OVERDUE_MS) {
+    // A successful settlement sets billing_updated_at, and the worker settles
+    // at every sweep.
+    const settled = row.billing_updated_at;
+    if (!settled || now - settled.valueOf() >= OVERDUE_MS)
+      problems.push(
+        `SETTLEMENT FAILING, last settled ${settled?.toISOString() ?? "never"}`,
+      );
+    else if (
+      now - allEnded >= OVERDUE_MS &&
+      !toDecimal(funding.committed_usd ?? 1).eq(0)
+    )
+      problems.push("HOLD STILL OPEN");
+  }
+  if (row.desired_state === "deleted" && storage)
+    problems.push("DELETION NOT CONFIRMED");
+  if (!storage && !problems.length) return;
+  const last = Math.max(...paid);
+  if (now < last)
+    problems.push(
+      `THE COURSE STILL PAYS FOR A PART until ${new Date(last).toISOString()}, so the cost is less`,
+    );
+  return {
+    since: new Date(since),
+    hourly,
+    problems: [...problems, ...(storage?.problems ?? [])],
+  };
+}
+
+/** Every VM and volume of a course that a hold has stopped paying for, and whose
+ * deletion the provider has not confirmed. Doesn't depend on whether its
+ * settlement works: that is one of the problems it reports. */
+export async function listRetainedCourseStorage(): Promise<
+  RetainedCourseResource[]
+> {
+  const result: RetainedCourseResource[] = [];
+  for (const [kind, table] of [
+    ["VM", "compute_vms"],
+    ["Volume", "compute_volumes"],
+  ] as const) {
+    const { rows } = await getPool().query<Row>(
+      `SELECT *,clock_timestamp() AS now,
+         EXISTS (SELECT 1 FROM compute_vm_instances i WHERE i.vm_id=r.id) AS create_attempted
+       FROM ${table} r WHERE owning_bay_id=$1 AND deleted_at IS NULL
+         AND metadata#>>'{billing,course_funding,binding,source,kind}'='course'`,
+      [getConfiguredBayId()],
+    );
+    for (const row of rows) {
+      let found: ReturnType<typeof retained>;
+      try {
+        found = retained(kind, row);
+      } catch (err) {
+        // one bad row doesn't hide the rest
+        found = {
+          hourly: toDecimal(0),
+          problems: [`FUNDING CAN'T BE READ, nothing is known: ${err}`],
+        };
+      }
+      if (found)
+        result.push({
+          kind,
+          id: row.id,
+          name: row.name,
+          owner_account_id: row.owner_account_id,
+          ...found,
+        });
+    }
+  }
+  return result.sort(
+    (a, b) =>
+      Number(b.problems.length > 0) - Number(a.problems.length > 0) ||
+      b.hourly.cmp(a.hourly),
+  );
+}
+
+/** At most one alert a day, listing what the site pays for now, problems first.
+ * Throws if it can't be delivered, so that the worker tries again. */
+export async function alertRetainedCourseStorage(): Promise<void> {
+  const resources = await listRetainedCourseStorage();
+  if (!resources.length) return;
+  const to_ids = await getAdmins();
+  if (!to_ids.length)
+    throw new Error(
+      `no admin to tell about ${resources.length} course VMs and volumes the site pays for`,
+    );
+  const now = Date.now();
+  const soFar = (r: RetainedCourseResource) =>
+    r.since
+      ? r.hourly.mul(Math.max(0, now - r.since.valueOf())).div(HOUR_MS)
+      : toDecimal(0);
+  const sum = (f: (r: RetainedCourseResource) => typeof r.hourly) =>
+    resources.reduce((total, r) => total.plus(f(r)), toDecimal(0)).toFixed(2);
+  const monthly = (r: RetainedCourseResource) => r.hourly.mul(HOURS_PER_MONTH);
+  const problems = resources.filter((r) => r.problems.length).length;
+  const listed = resources.slice(0, ALERT_MAX_LISTED);
+  if (resources.length > listed.length)
+    logger.warn("all course storage without funding", { resources });
+  await adminAlert({
+    subject: `Course VMs and volumes without funding (bay ${getConfiguredBayId()})`,
+    body: [
+      `The site pays for ${resources.length} course VMs and volumes whose course funding ended: about $${sum(monthly)}/month, and about $${sum(soFar)} so far. They are not deleted automatically, and nobody else is charged. The cost is not booked anywhere. "So far" is today's full monthly cost for all the time since the first hold ended, so it is too high for a volume that grew or was partly paid by the course. A cost that is unknown counts as 0.`,
+      ...(problems
+        ? [
+            "",
+            `${problems} of them, listed first, have a problem. If a settlement keeps failing or a hold is still open, the instructor's credit stays reserved and the last charges may be missing: run the payer funding audit, and check that the VM's network usage is being measured. For anything not confirmed, check the provider's console.`,
+          ]
+        : []),
+      "",
+      ...listed.map(
+        (r) =>
+          `- ${r.kind} ${r.name} (${r.id}), account ${r.owner_account_id}: $${monthly(r).toFixed(2)}/month since ${r.since?.toISOString() ?? "unknown"}, $${soFar(r).toFixed(2)} so far${r.problems.map((p) => ` - ${p}`).join("")}`,
+      ),
+      ...(resources.length > listed.length
+        ? [
+            `- and ${resources.length - listed.length} more; all of them are in this bay's hub log ("all course storage without funding")`,
+          ]
+        : []),
+    ].join("\n"),
+    to_ids,
+    dedupMinutes: ALERT_INTERVAL_MINUTES,
+    dedupBySubject: true,
+    errorOnFail: true,
+  });
+}

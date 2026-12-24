@@ -11,7 +11,7 @@ import {
 
 export function createBrowserAppearanceStore(
   browser: Window,
-  legacy?: "essential" | "scratchpad",
+  legacy?: "scratchpad",
 ) {
   let storage: Storage | undefined;
   try {
@@ -78,7 +78,7 @@ export function disposeBrowserAppearanceStore(): void {
 // Lazy initialization keeps server imports safe and gives every provider in an
 // entry the same root owner. Merely importing this module changes nothing.
 export function getBrowserAppearanceStore(
-  legacy?: "essential" | "scratchpad",
+  legacy?: "scratchpad",
 ): AppearanceStore {
   if (typeof window === "undefined") return serverStore;
   const entry = window.document.body?.dataset.cocalcEntry;

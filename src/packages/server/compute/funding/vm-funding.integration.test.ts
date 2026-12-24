@@ -142,9 +142,8 @@ describe("actual sponsored VM reservation and settlement", () => {
       };
       const renewed = await checkComputeVmFundingLocal(opts);
       expect(Date.parse(renewed.stop_at)).toBeGreaterThan(reset.valueOf());
-      expect(Number(renewed.authorized_usd)).toBeGreaterThan(
-        Number(binding.authorized_usd),
-      );
+      // 18 minutes at 6/h, and 72 h of storage at 0.01/h
+      expect(Number(renewed.authorized_usd)).toBeGreaterThan(1.79 + 0.72);
       expect(
         await checkComputeVmFundingLocal({
           account_id: payer,
@@ -356,10 +355,11 @@ describe("actual sponsored VM reservation and settlement", () => {
   it("renews atomically, replays a lost renewal reply, and preserves protected storage", async () => {
     const { request, payer } = await fixture("nebius");
     const binding = await reserveComputeVmFundingLocal(request);
+    // (an hour of service later, with nothing metered yet)
     binding.authorized_until = new Date(Date.now() + 10 * 60_000).toISOString();
     binding.stop_at = new Date(Date.now() + 5 * 60_000).toISOString();
     await getPool().query(
-      "UPDATE compute_funding_reservations SET authorized_until=$2,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$3::jsonb) WHERE id=$1",
+      "UPDATE compute_funding_reservations SET created_at=created_at-interval '1 hour',authorized_until=$2,pricing_snapshot=jsonb_set(pricing_snapshot,'{binding}',$3::jsonb) WHERE id=$1",
       [
         binding.reservation_id,
         binding.authorized_until,
@@ -417,6 +417,51 @@ describe("actual sponsored VM reservation and settlement", () => {
       }),
     ).rejects.toThrow(/beneficiary/);
   });
+
+  it.each([true, false])(
+    "deleted just before the time up to which it was metered as running (recorded as deleted: %s)",
+    async (deleted) => {
+      const { request, payer } = await fixture();
+      const binding = await reserveComputeVmFundingLocal(request);
+      await checkComputeVmFundingLocal({
+        account_id: payer,
+        binding,
+        dispatch: true,
+      });
+      const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
+      const running_started_at = ago(600);
+      await getPool().query(
+        "UPDATE compute_funding_reservations SET dispatched_at=$2 WHERE id=$1",
+        [binding.reservation_id, running_started_at],
+      );
+      const base = { account_id: payer, binding, running_started_at };
+      const metered = await settleComputeVmFundingLocal({
+        ...base,
+        meter_as_of: ago(60),
+        running_until: ago(60),
+      });
+      expect(Number(metered.charged_usd)).toBeGreaterThan(0);
+      const end = ago(120);
+      const settled = await settleComputeVmFundingLocal({
+        ...base,
+        meter_as_of: ago(0),
+        running_until: end,
+        stopped_until: end,
+        deleted,
+        public_egress_bytes: 0,
+        egress_complete_through: end,
+        egress_finalized: true,
+      });
+      // nothing posted is reversed; only a deletion ends the hold
+      expect(settled.charged_usd).toBe(metered.charged_usd);
+      expect(Number(settled.committed_usd) === 0).toBe(deleted);
+      const { rows } = await getPool().query(
+        "SELECT state FROM compute_funding_reservations WHERE id=$1",
+        [binding.reservation_id],
+      );
+      expect(rows[0].state).toBe(deleted ? "settled" : "consuming");
+    },
+  );
 
   it("keeps owner access separate, charges course egress overage to the payer, and settles idempotently", async () => {
     const { request, payer, student } = await fixture();

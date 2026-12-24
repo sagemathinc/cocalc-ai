@@ -28,6 +28,6 @@ live updates. Product UIs should call `reconnect` for lifecycle events such as
 returning from a suspended mobile application; they should not implement the
 wire lifecycle independently.
 
-The project-host implementation is deliberately product-neutral. Essential,
+The project-host implementation is deliberately product-neutral. Web,
 mobile, and agent clients may use it, but product-specific UI policy must stay
 outside the protocol package.
