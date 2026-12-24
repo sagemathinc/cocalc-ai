@@ -49,6 +49,8 @@ import type { VmShellResult } from "./vm-ssh";
 const logger = getLogger("server:compute:cloud-home:final-save");
 
 const QUIESCE_TIMEOUT_MS = 60_000;
+/** to find out who pays */
+const PAYMENT_TIMEOUT_MS = 10_000;
 /** an operator who hasn't acted is told again after this */
 const ALERT_AGAIN_MINUTES = 24 * 60;
 
@@ -112,13 +114,7 @@ export async function finalSaveCloudHome(
       ? await letGo(instance, stop_id, because)
       : { action: "cancelled" };
 
-  /** who pays, and until when (ms), at the moment when that was found out */
-  const payment = async (): Promise<Payment | undefined> => {
-    const ms = await paidTimeLeft();
-    return ms === undefined
-      ? undefined
-      : { paid: ms > 0, until: Date.now() + Math.max(0, ms) };
-  };
+  const payment = async () => await findPayment(paidTimeLeft);
   // (it reads the row also if nothing is counted: a try has changed that)
   const count = async (payment: Payment | undefined, ofThisTry = false) =>
     await update(id, instance, (v) => {
@@ -197,6 +193,8 @@ export async function finalSaveCloudHome(
         (await inTime((ms) => endUserProcesses(server, id, opts, ms))) &&
         (await save("stop"))
       ) {
+        // (what of it was after the paid time)
+        if (Date.now() > until) await count(await payment(), true);
         return await finish("saved");
       }
     }
@@ -207,7 +205,10 @@ export async function finalSaveCloudHome(
   const waits = operator || volume.save_waits_for === "operator";
   if (next === "stop") {
     const result = await finish("no-credit");
-    if (waits && result.action === "stop") alertAdmins(volume, "stopped");
+    // (another call may have saved everything meanwhile)
+    if (waits && result.action === "stop" && result.because === "no-credit") {
+      alertAdmins(volume, "stopped");
+    }
     return result;
   }
   if (waits) alertAdmins(volume, pays?.paid === false ? "unpaid" : "runs on");
@@ -220,6 +221,33 @@ export async function finalSaveCloudHome(
 interface Payment {
   paid: boolean;
   until: number;
+}
+
+/** Who pays, and until when (ms), at the moment when that was found out. Undefined if it
+ * can't be, also if that fails or takes too long: a stop, and its end, don't wait for it. */
+async function findPayment(
+  paidTimeLeft: FinalSaveOptions["paidTimeLeft"],
+): Promise<Payment | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const ms = await Promise.race([
+      paidTimeLeft(),
+      new Promise<undefined>((done) => {
+        timer = setTimeout(done, PAYMENT_TIMEOUT_MS, undefined);
+      }),
+    ]);
+    return ms === undefined
+      ? undefined
+      : { paid: ms > 0, until: Date.now() + Math.max(0, ms) };
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    logger.warn("cloud /home: can't find out who pays for a server", {
+      err: `${err}`,
+    });
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const OPERATOR_ALERTS = {
@@ -319,14 +347,14 @@ async function beginStop(instance: string): Promise<CloudVolume> {
  *   start gets a new one.
  * Without this, an agreement would also hold for the next stop. `paidTimeLeft` is that of
  * FinalSaveOptions: if the credit was used up while the stop waited, and nobody has added
- * any, that time counts as unpaid. */
+ * any, that time counts as unpaid. If that isn't known, it doesn't. */
 export async function cancelFinalSave(
   instance: string,
-  paidTimeLeft?: FinalSaveOptions["paidTimeLeft"],
+  paidTimeLeft: FinalSaveOptions["paidTimeLeft"],
 ): Promise<"cancelled" | "no-stop" | "too-late"> {
   const found = await latest(instance);
   if (!found) return "no-stop";
-  const paid = ((await paidTimeLeft?.()) ?? 0) > 0;
+  const payment = await findPayment(paidTimeLeft);
   const { volume, applied } = await updateCloudVolumeIf(
     { id: found.id, instance },
     (v) =>
@@ -334,7 +362,15 @@ export async function cancelFinalSave(
       v.stop_instance === instance &&
       // (not another stop that began since)
       v.stop_id === found.stop_id,
-    (v) => noStop(paid ? { ...v, stop_paid_until: null } : v, instance),
+    (v) => {
+      const { unpaid_usd_per_hour: usd_per_hour } = v;
+      const now = Date.now();
+      const counted =
+        payment?.paid === false
+          ? countUnpaidTime(v, { instance, paid: false, usd_per_hour, now })
+          : {};
+      return noStop({ ...v, ...counted }, instance);
+    },
   );
   if (applied) return "cancelled";
   return volume && letGoBefore(volume, instance) ? "too-late" : "no-stop";

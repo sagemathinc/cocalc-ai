@@ -316,19 +316,16 @@ describe("time that nobody pays for", () => {
     });
   });
 
-  test("from the end of the paid time, also if the stop ends before anybody looks", () => {
+  test("from the end of the paid time, once it is known that nobody pays", () => {
     const stop_paid_until = new Date(noon + 10 * MINUTE);
     const waits = { ...none, ...count(none, 0, { paid: true }) };
     const v = { ...waits, stop_paid_until };
-    const end = (minutes: number, instance = "vm:g1") =>
-      endUnpaidTime(v, instance, noon + minutes * MINUTE);
-    expect(end(10)).toEqual({});
-    expect(end(40)).toMatchObject({
+    expect(count(v, 40)).toMatchObject({
       unpaid_ms: 30 * MINUTE,
       unpaid_usd: 3,
-      unpaid_counted_at: null,
     });
-    expect(end(40, "vm:g2")).toEqual({});
+    // (nobody has said so: credit may have been added)
+    expect(endUnpaidTime(v, "vm:g1", noon + 40 * MINUTE)).toEqual({});
     // counted once: what was counted goes on from there
     const looked = { ...v, ...count(v, 30) };
     expect(looked.unpaid_ms).toBe(20 * MINUTE);
@@ -349,8 +346,6 @@ describe("time that nobody pays for", () => {
     };
     const day = { unpaid_day: "2026-01-01", unpaid_ms: 57 * MINUTE };
     expect(count(v, 12 * 60 + 2)).toMatchObject(day);
-    const now = noon + (12 * 60 + 2) * MINUTE;
-    expect(endUnpaidTime(v, "vm:g1", now)).toMatchObject(day);
   });
 
   test("a new day is new, but midnight gives a stop under way no more", () => {

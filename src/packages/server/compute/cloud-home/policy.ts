@@ -232,20 +232,17 @@ export function countUnpaidTime(
 }
 
 /** The unpaid time of this server ends now, with the stop or without: whatever ended it,
- * what was used and not counted yet counts too, also if no call came since the paid time
- * ended. Nothing if no such time was under way. If it was that of an earlier server,
- * which went without an end, nobody knows for how long it ran, so nothing more counts. */
+ * what was used since it was counted last counts too. Nothing if no such time was known to
+ * be under way: that the paid time was to end by now doesn't say so, credit may have been
+ * added (so who ends a stop asks first). If it was that of an earlier server, which went
+ * without an end, nobody knows for how long it ran, so nothing more counts. */
 export function endUnpaidTime(
   v: UnpaidTime,
   instance: string,
   now: number,
 ): Partial<UnpaidTime> {
-  if (v.unpaid_instance !== instance) {
-    return v.unpaid_counted_at ? { unpaid_counted_at: null } : {};
-  }
-  if (!v.unpaid_counted_at && !((v.stop_paid_until?.valueOf() ?? now) < now)) {
-    return {};
-  }
+  if (!v.unpaid_counted_at) return {};
+  if (v.unpaid_instance !== instance) return { unpaid_counted_at: null };
   const { unpaid_usd_per_hour: usd_per_hour } = v;
   return {
     ...countUnpaidTime(v, { instance, paid: false, usd_per_hour, now }),
