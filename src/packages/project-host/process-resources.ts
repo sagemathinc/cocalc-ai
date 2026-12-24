@@ -3,8 +3,9 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Memory and CPU of the project-host process, live and as a periodic log
-// line, so that growth (a leak, a GC that cannot keep up) can be followed
+// Memory and CPU of a project-host process (the app, the agent worker, the
+// Conat router and persist daemons), as a periodic log line, and for the app
+// also live, so that growth (a leak, a GC that cannot keep up) can be followed
 // over hours from /healthz or the host log, without access to the host.
 //
 // This is a diagnostic only. Nothing here may throw into its callers: a
@@ -17,7 +18,7 @@ import { performance } from "node:perf_hooks";
 const logger = getLogger("project-host:process-resources");
 
 const MB = 1024 * 1024;
-export const PROCESS_RESOURCE_LOG_INTERVAL_MS = 10 * 60_000;
+export const PROCESS_RESOURCE_LOG_INTERVAL_MS = 60_000;
 export const PROCESS_RESOURCE_LOG_MARKER = "project-host process resources";
 
 export type ProcessResourceSample = {
@@ -73,7 +74,31 @@ const defaultReaders = (): ProcessResourceReaders => ({
   pid: process.pid,
 });
 
-const mb = (bytes: number) => Math.round((bytes / MB) * 10) / 10;
+export const toMB = (bytes: number) => Math.round((bytes / MB) * 10) / 10;
+const mb = toMB;
+
+// Only numbers, so that no id, path or text can get into the log line.
+export type ProcessResourceCounts = Record<string, number>;
+
+export function unsentFields(connection: {
+  getUnsentCounts: () => { packets: number; bytes: number };
+}): ProcessResourceCounts {
+  const { packets, bytes } = connection.getUnsentCounts();
+  return { unsent_packets: packets, unsent_mb: mb(bytes) };
+}
+
+function safeCounts(
+  counts?: () => ProcessResourceCounts,
+): ProcessResourceCounts {
+  try {
+    return Object.fromEntries(
+      Object.entries(counts?.() ?? {}).filter(([, x]) => Number.isFinite(x)),
+    );
+  } catch (err) {
+    logger.debug("failed reading process counts", { err: `${err}` });
+    return {};
+  }
+}
 const percent = (cpuMicros: number, elapsedMs: number) =>
   elapsedMs > 0
     ? Math.max(0, Math.round((cpuMicros / 1000 / elapsedMs) * 1000) / 10)
@@ -151,8 +176,11 @@ export function processResourceHealthField(readers?: ProcessResourceReaders): {
 // One line, so that a grep for the marker gets all the numbers.
 export function formatProcessResourceLogLine(
   sample: ProcessResourceIntervalSample,
+  name: string,
+  counts: ProcessResourceCounts = {},
 ): string {
   const fields = {
+    process: name,
     at: sample.at,
     pid: sample.pid,
     uptime_s: sample.uptime_s,
@@ -166,6 +194,7 @@ export function formatProcessResourceLogLine(
     cpu_percent_since_start: sample.cpu_percent_since_start,
     cpu_user_ms: sample.cpu_user_ms,
     cpu_system_ms: sample.cpu_system_ms,
+    ...counts,
   };
   return `${PROCESS_RESOURCE_LOG_MARKER} ${JSON.stringify(fields)}`;
 }
@@ -174,15 +203,20 @@ export function formatProcessResourceLogLine(
 // /healthz. Never throws; a failed read skips that interval. Returns a stop
 // function.
 export function startProcessResourceLogger({
+  name,
+  counts,
   intervalMs = PROCESS_RESOURCE_LOG_INTERVAL_MS,
   readers = defaultReaders(),
   log = (sample: ProcessResourceIntervalSample) =>
-    logger.info(formatProcessResourceLogLine(sample)),
+    logger.info(formatProcessResourceLogLine(sample, name, safeCounts(counts))),
 }: {
+  name: string;
+  // More numbers for the log line; must be cheap.
+  counts?: () => ProcessResourceCounts;
   intervalMs?: number;
   readers?: ProcessResourceReaders;
   log?: (sample: ProcessResourceIntervalSample) => void;
-} = {}): () => void {
+}): () => void {
   // The first good sample is the baseline for the first interval.
   let previous = trySample(readers);
   const tick = () => {

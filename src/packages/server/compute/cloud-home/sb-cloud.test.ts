@@ -77,6 +77,17 @@ describe("sb-cloud's results", () => {
     expect(pushConfirmed(ok, 7)).toBe(true);
     // exit 0 without a newer HEAD is not a confirmed commit
     expect(pushConfirmed(ok, 8)).toBe(false);
+    // only an explicit true says that nothing was new
+    for (const unchanged of [true, false, "true", 1, null]) {
+      const outcome = classifySbCloudResult({
+        exit_code: 0,
+        stdout: JSON.stringify({ head: (ok as any).head, unchanged }),
+        stderr: "",
+      });
+      expect(outcome).toEqual(
+        unchanged === true ? { ...ok, unchanged: true } : ok,
+      );
+    }
     expect(
       pushConfirmed(
         classifySbCloudResult({ exit_code: 0, stdout: "{}", stderr: "" }),

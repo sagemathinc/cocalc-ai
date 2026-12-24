@@ -16,7 +16,9 @@ import {
   VmCreateModal,
   VmDetailsModal,
 } from "./compute-vms";
-import VolumeFundingStatus from "./compute-volume-funding-status";
+import VolumeFundingStatus, {
+  VolumeFundingDetailsButton,
+} from "./compute-volume-funding-status";
 import {
   volumeFundingUnavailable,
   volumeResizeFunding,
@@ -136,6 +138,26 @@ it("shows independent owner, payer, storage amounts and retention deadlines", ()
   expect(
     within(section).getByText(/Deleting the VM does not delete/),
   ).toBeVisible();
+});
+it("shows until when CoCalc keeps the volume, also without opening the details", async () => {
+  const current = volume();
+  const retained_until = new Date(Date.now() + 9 * 86400000).toISOString();
+  current.funding_status!.retained_until = retained_until;
+  const text = `CoCalc keeps this disk until ${new Date(retained_until).toLocaleString()}, then deletes it.`;
+  render(<VolumeFundingDetailsButton volume={current} />);
+  expect(screen.getByText(text)).toBeVisible();
+  await userEvent.click(
+    screen.getByRole("button", {
+      name: "Funding and retention for course-home",
+    }),
+  );
+  expect(
+    within(
+      screen.getByRole("region", {
+        name: "Funding for home volume course-home",
+      }),
+    ).getByRole("alert"),
+  ).toHaveTextContent(text);
 });
 it("redacted payer keeps labeled storage usable and submits only its reviewed funding version", async () => {
   const user = userEvent.setup();

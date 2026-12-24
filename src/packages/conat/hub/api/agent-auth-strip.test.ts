@@ -51,6 +51,11 @@ describe("a caller can never supply its own agent identity", () => {
     expect(policies["compute.extendVmAutoStop"]).toBe("account");
   });
 
+  it("leaves saving a cloud /home, or giving up its changes, to the VM's owner", () => {
+    expect(policies["compute.saveVmHome"]).toBe("account");
+    expect(policies["compute.stopVmWithoutSaving"]).toBe("account");
+  });
+
   const callers: [string, Record<string, unknown>][] = [
     ["an account", { account_id, auth_session_hash: null }],
     ["a project", { project_id }],

@@ -93,12 +93,15 @@ import {
   getCodexPaymentSourceOptions,
   getCodexPaymentSourceTooltip,
 } from "./use-codex-payment-source";
+import { codexSubscriptionProblemLabel } from "./codex-subscription-heal";
 import { getCodexSubscriptionDisplayName } from "./codex-subscription-label";
+import { isPaymentSelectionLoaded } from "./payment-selection-store";
 import {
   ComposerPillButton,
   composerPillStyle,
 } from "./composer-codex-controls";
 import {
+  CODEX_SUBSCRIPTION_SELECTION_EVENT,
   readCodexSubscriptionSelection,
   writeCodexSubscriptionSelection,
 } from "./codex-subscription-selection";
@@ -157,6 +160,8 @@ export interface CodexPaymentCredentialsModalProps {
   open: boolean;
   projectId?: string;
   refreshPaymentSource?: () => void;
+  // Signed in here: use this subscription where the dialog was opened.
+  onSubscriptionConnected?: (credentialId: string) => void;
   onClose: () => void;
 }
 
@@ -399,6 +404,7 @@ export function CodexPaymentCredentialsModal({
   open,
   projectId,
   refreshPaymentSource,
+  onSubscriptionConnected,
   onClose,
 }: CodexPaymentCredentialsModalProps): React.ReactElement {
   const [liteCodexStatus, setLiteCodexStatus] = useState<
@@ -488,6 +494,7 @@ export function CodexPaymentCredentialsModal({
             hidePanelChrome
             defaultProjectId={projectId}
             onPaymentSourceChanged={refreshPaymentSource}
+            onSubscriptionConnected={onSubscriptionConnected}
           />
           <Divider style={{ margin: "8px 0" }} />
           <LiteAISettings onSaved={refreshPaymentSource} showTitle />
@@ -499,6 +506,7 @@ export function CodexPaymentCredentialsModal({
             hidePanelChrome
             defaultProjectId={projectId}
             onPaymentSourceChanged={refreshPaymentSource}
+            onSubscriptionConnected={onSubscriptionConnected}
           />
           <Text type="secondary">
             Choose the payment source for each chat in Codex settings.
@@ -615,11 +623,27 @@ function NativeCodexConfigButton({
   const [credentialSelectionLoaded, setCredentialSelectionLoaded] =
     useState(false);
   useEffect(() => {
-    setCredentialSelectionLoaded(false);
-    setSelectedCredentialId(
-      readCodexSubscriptionSelection({ accountId, projectId, threadKey }),
-    );
+    const target = { accountId, projectId, threadKey };
+    let current = readCodexSubscriptionSelection(target);
+    let loaded = isPaymentSelectionLoaded(target);
+    setSelectedCredentialId(current);
     setCredentialSelectionLoaded(true);
+    // The choice also changes elsewhere: loaded from the server, made on
+    // another device, or replaced because that subscription is gone.
+    const update = () => {
+      const next = readCodexSubscriptionSelection(target);
+      const nowLoaded = isPaymentSelectionLoaded(target);
+      if (!loaded && nowLoaded && next !== current) {
+        // Only now known, not changed while the turn runs.
+        runningConfigSnapshotRef.current = undefined;
+      }
+      loaded ||= nowLoaded;
+      current = next;
+      setSelectedCredentialId(next);
+    };
+    window.addEventListener(CODEX_SUBSCRIPTION_SELECTION_EVENT, update);
+    return () =>
+      window.removeEventListener(CODEX_SUBSCRIPTION_SELECTION_EVENT, update);
   }, [accountId, projectId, threadKey]);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [value, setValue] = useState<Partial<CodexThreadConfig> | null>(null);
@@ -851,8 +875,9 @@ function NativeCodexConfigButton({
           selectedSubscription,
           paymentSource.subscriptions ?? [],
         )
-      : selectedPaymentSource === "subscription" && selectedCredentialId
-        ? "ChatGPT selection unavailable"
+      : selectedPaymentSource === "subscription" &&
+          paymentSource?.source !== "subscription"
+        ? codexSubscriptionProblemLabel(paymentSource)
         : getCodexPaymentSourceShortLabel(
             displayedCodexPaymentSource(paymentSource),
           );
@@ -1268,6 +1293,19 @@ function NativeCodexConfigButton({
     return { paymentSource: next };
   };
 
+  const chooseSubscription = (credentialId: string) => {
+    if (!accountId || !projectId) return;
+    writeCodexSubscriptionSelection({
+      accountId,
+      projectId,
+      threadKey,
+      credentialId,
+    });
+    setSelectedCredentialId(credentialId);
+    applyQuickConfigPatch(paymentSourcePatch("subscription"));
+    refreshPaymentSource?.();
+  };
+
   const modelMenu: MenuProps = {
     selectedKeys: displayedModel ? [displayedModel] : [],
     items: [
@@ -1396,18 +1434,7 @@ function NativeCodexConfigButton({
         return;
       }
       if (key.startsWith("subscription:")) {
-        const credentialId = key.slice("subscription:".length);
-        if (accountId && projectId) {
-          writeCodexSubscriptionSelection({
-            accountId,
-            projectId,
-            threadKey,
-            credentialId,
-          });
-          setSelectedCredentialId(credentialId);
-          applyQuickConfigPatch(paymentSourcePatch("subscription"));
-          refreshPaymentSource?.();
-        }
+        chooseSubscription(key.slice("subscription:".length));
         return;
       }
       const next = key as CodexPaymentSourcePreference;
@@ -2215,6 +2242,7 @@ function NativeCodexConfigButton({
         refreshPaymentSource={() => {
           refreshPaymentSource?.();
         }}
+        onSubscriptionConnected={chooseSubscription}
         onClose={() => setPaymentOpen(false)}
       />
       <Modal

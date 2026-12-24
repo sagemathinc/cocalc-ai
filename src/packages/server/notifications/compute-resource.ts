@@ -22,12 +22,14 @@ const HOW_TO_PAY: { [reason in NoFundingReason]: string } = {
     "wait until your membership's spending limit for VMs, which is used up now, frees up (if that is too late, upgrade your membership or contact support)",
 };
 
+const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+
 /** Its owner's account can't pay for it, and CoCalc keeps it until delete_at. */
 function scheduledDeletion(notice: ComputeResourceNotice, delete_at: string) {
   const { resource_kind, resource_name } = notice;
   const vm = resource_kind === "vm";
   const kind = vm ? "VM" : "home volume";
-  const date = `${delete_at.slice(0, 16).replace("T", " ")} UTC`;
+  const date = utc(delete_at);
   const pay = notice.no_funding!.map((reason) => HOW_TO_PAY[reason]);
   return {
     title: `${vm ? "VM" : "Home volume"} will be deleted: ${resource_name}`,
@@ -39,12 +41,45 @@ function scheduledDeletion(notice: ComputeResourceNotice, delete_at: string) {
   };
 }
 
+/** A course can't pay for a disk, and CoCalc keeps it until delete_at. */
+function courseDeletion(
+  notice: ComputeResourceNotice,
+  delete_at: string,
+  kind: string,
+) {
+  const date = utc(delete_at);
+  const add =
+    "add credit to the course allowance that paid for it, if that allowance is still open. It has to cover the disk for the whole time that CoCalc keeps disks (normally 30 days)";
+  if (notice.no_reservation) {
+    const rest = `Nobody was charged for it, and it can't be started, used or moved to other funding. CoCalc keeps it until ${date} and then deletes it with everything on it. There is no automatic backup.`;
+    return notice.recipient === "instructor"
+      ? {
+          title: `${kind} of a student will be deleted: ${notice.resource_name}`,
+          body_markdown: `The course funding of a student's ${kind}, "${notice.resource_name}", was never set up completely. ${rest} CoCalc sends the student this notice too. If its data is needed, contact support before then.`,
+        }
+      : {
+          title: `${kind} will be deleted: ${notice.resource_name}`,
+          body_markdown: `The course funding of your ${kind} "${notice.resource_name}" was never set up completely. ${rest} If you need its data, contact support before then. Files in your CoCalc project are not deleted.`,
+        };
+  }
+  return notice.recipient === "instructor"
+    ? {
+        title: `${kind} of a student will be deleted: ${notice.resource_name}`,
+        body_markdown: `Your course can no longer pay for the disk of a student's ${kind}, "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it. You are not charged for this time. To keep it, you can ${add}. If the credit covers only some of your course's disks, all of them get this notice: those with the earliest date are deleted first, and then the credit can be enough for the others. One that can't be deleted at its date, for example because it is attached to a VM, doesn't hold up the others: they are deleted at their own dates. CoCalc sends the student this notice too. They can move it to personal funding or copy the data out.`,
+      }
+    : {
+        title: `${kind} will be deleted: ${notice.resource_name}`,
+        body_markdown: `Your course can no longer pay for the disk of your ${kind} "${notice.resource_name}". CoCalc keeps it until ${date} and then deletes it with everything on it. You are not charged for this time. There is no automatic backup. To keep your data, do one of these before then: move it to your own funding (only you can do that; nothing is charged to you otherwise), copy the data out while it has funding, or ask your instructor to ${add}. Files in your CoCalc project are not deleted.`,
+      };
+}
+
 /** Internal bay-service endpoint. Delivery follows account authority, while the
  * work record and all resource operations remain at the owning bay.
  *
  * A scheduled deletion gets its date here, where its owner can see it: the time that
  * it is kept begins when the notice is stored, however long it took to get here. The
- * same notice again (its reply was lost) has the same answer.
+ * same notice again (its reply was lost) has the same answer. (Only a course's disk
+ * comes with its date: course-retention.ts.)
  */
 export async function receiveComputeResourceNotice(
   notice: ComputeResourceNotice,
@@ -58,15 +93,23 @@ export async function receiveComputeResourceNotice(
     (notice.phase === "scheduled"
       ? notice.action !== "delete" ||
         notice.reason != null ||
-        !(Number.isFinite(notice.keep_days) && notice.keep_days! > 0) ||
-        (notice.delete_at != null &&
-          !Number.isFinite(Date.parse(notice.delete_at))) ||
-        !Array.isArray(notice.no_funding) ||
-        !notice.no_funding.length ||
-        !notice.no_funding.every((x) => NO_FUNDING_REASONS.includes(x))
+        (notice.recipient != null
+          ? !["student", "instructor"].includes(notice.recipient) ||
+            !Number.isFinite(Date.parse(notice.delete_at ?? "")) ||
+            notice.keep_days != null ||
+            notice.no_funding != null
+          : notice.no_reservation != null ||
+            !(Number.isFinite(notice.keep_days) && notice.keep_days! > 0) ||
+            (notice.delete_at != null &&
+              !Number.isFinite(Date.parse(notice.delete_at))) ||
+            !Array.isArray(notice.no_funding) ||
+            !notice.no_funding.length ||
+            !notice.no_funding.every((x) => NO_FUNDING_REASONS.includes(x)))
       : notice.delete_at != null ||
         notice.keep_days != null ||
-        notice.no_funding != null) ||
+        notice.no_funding != null ||
+        notice.recipient != null ||
+        notice.no_reservation != null) ||
     typeof notice.resource_name !== "string" ||
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
@@ -104,10 +147,12 @@ export async function receiveComputeResourceNotice(
       const delete_at =
         notice.phase === "scheduled"
           ? new Date(
-              Math.max(
-                now + notice.keep_days! * DAY_MS,
-                notice.delete_at ? Date.parse(notice.delete_at) : 0,
-              ),
+              notice.recipient
+                ? notice.delete_at!
+                : Math.max(
+                    now + notice.keep_days! * DAY_MS,
+                    notice.delete_at ? Date.parse(notice.delete_at) : 0,
+                  ),
             ).toISOString()
           : undefined;
       const kind = notice.resource_kind === "vm" ? "VM" : "Home volume";
@@ -137,13 +182,23 @@ export async function receiveComputeResourceNotice(
         severity: "warning",
         origin_label: "Compute billing",
         ...(delete_at
-          ? { ...scheduledDeletion(notice, delete_at), delete_at }
+          ? {
+              ...(notice.recipient
+                ? courseDeletion(notice, delete_at, kind)
+                : scheduledDeletion(notice, delete_at)),
+              delete_at,
+            }
           : {
               title: `${kind} ${action}: ${notice.resource_name}`,
               body_markdown: `${kind} ${action}. ${reason}${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
             }),
-        action_label: "View compute",
-        action_link: "/hosts?tab=vms",
+        // (an instructor has no page with the disks of students)
+        ...(notice.recipient === "instructor"
+          ? {}
+          : {
+              action_label: "View compute",
+              action_link: "/hosts?tab=vms",
+            }),
         resource_id: notice.resource_id,
         resource_kind: notice.resource_kind,
         lifecycle_action: notice.action,
