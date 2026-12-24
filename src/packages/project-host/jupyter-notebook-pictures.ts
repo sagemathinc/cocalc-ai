@@ -157,7 +157,7 @@ function isPictureType(type: string): boolean {
 }
 
 // The sha1's in the outputs of a notebook's live history.
-export function pictureReferences(doc: DBDocument): Set<string> {
+function pictureReferences(doc: DBDocument): Set<string> {
   const refs = new Set<string>();
   doc.get({ type: "cell" })?.forEach((value: any) => {
     const cell = value?.toJS instanceof Function ? value.toJS() : value;
