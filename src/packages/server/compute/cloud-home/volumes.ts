@@ -79,6 +79,8 @@ export interface LostChanges {
   /** as it was then */
   last_good_save_at: string | null;
   at: string;
+  /** (they may be told long before the owner can be) */
+  admins_told?: true;
 }
 
 /** A volume's row, without its password. The columns are described in
@@ -207,8 +209,8 @@ export async function getVmCloudVolume(
   return rows.map(fromRow)[0];
 }
 
-/** This bay's volumes by id, except those that are being deleted, each with its VM's name,
- * also if that is deleted, and its present server (null: deleted). */
+/** This bay's volumes by id, except those that are being deleted, each with its VM, or the
+ * one it was detached from, also if that is deleted, and its present server (null: deleted). */
 export async function listCloudVolumes({
   after,
   limit,
@@ -218,12 +220,12 @@ export async function listCloudVolumes({
 }): Promise<
   {
     volume: CloudVolume;
-    vm_name: string;
+    vm: { id: string; name: string } | null;
     instance: string | null;
   }[]
 > {
   const { rows } = await getPool().query(
-    `SELECT v.*, vm.name AS vm_name,
+    `SELECT v.*, vm.id AS of_vm_id, vm.name AS vm_name,
             CASE WHEN vm.deleted_at IS NULL AND vm.id=v.vm_id
                  THEN vm.instance_generation END AS vm_generation
        FROM (SELECT ${COLUMNS}, detached_from_vm_id FROM compute_cloud_volumes
@@ -235,9 +237,9 @@ export async function listCloudVolumes({
     [getConfiguredBayId(), after, limit],
   );
   return rows.map(
-    ({ vm_name, vm_generation, detached_from_vm_id: _, ...row }) => ({
+    ({ of_vm_id, vm_name, vm_generation, detached_from_vm_id: _, ...row }) => ({
       volume: fromRow(row),
-      vm_name: vm_name ?? "",
+      vm: of_vm_id ? { id: of_vm_id, name: vm_name ?? "" } : null,
       instance:
         vm_generation == null
           ? null

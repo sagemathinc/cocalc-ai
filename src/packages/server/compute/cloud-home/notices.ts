@@ -6,7 +6,8 @@
 // Tells the owners of VMs, and the admins, what is wrong with a cloud /home, without
 // being asked (docs/managed-vm-cloud-home.md: "Notices"). Everything is decided from the
 // volume's row, so a hub that was down, or a notice that couldn't be sent, only makes it
-// later. (Unless the volume is deleted first.) Nothing runs this yet.
+// later, unless what is wrong has passed by then. Lost changes don't pass: they are told as
+// long as the volume isn't deleted. Nothing runs this yet.
 
 import { v5 as uuidv5 } from "uuid";
 import getLogger from "@cocalc/backend/logger";
@@ -14,6 +15,7 @@ import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
+import { localAccountRowIfHomedHere } from "@cocalc/server/inter-bay/accounts";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { receiveCloudHomeNotice } from "@cocalc/server/notifications/cloud-home";
@@ -63,12 +65,11 @@ export function cloudHomeProblems(
 ): Due[] {
   const lost = v.lost_changes ?? [];
   const due = lost.map(
-    (lost, i, { length }): Due => ({
+    (lost): Due => ({
       kind: "changes-lost",
       episode: lost.instance,
       lasts: false,
-      // (of several that wait for the owner, they were told of the earlier ones)
-      admins: lost.because === "no-credit" && i === length - 1,
+      admins: lost.because === "no-credit",
       lost,
     }),
   );
@@ -123,7 +124,7 @@ const isUnpaid = (v: CloudVolume) =>
   v.unpaid_counted_at !== null;
 
 /** What was told is noted for the owner and for the admins by itself: one of them may be
- * told while the other can't be. */
+ * told while the other can't be. (Of lost changes on each loss: there can be several.) */
 const toldAs = (due: Due, to: "owner" | "admins") =>
   to === "owner" ? due.kind : `${due.kind}:admins`;
 
@@ -133,6 +134,8 @@ function toldAlready(
   to: "owner" | "admins",
   now: number,
 ): boolean {
+  // (one that the owner was told of isn't in the list any more)
+  if (due.lost) return to === "admins" && !!due.lost.admins_told;
   const told = v.owner_told?.[toldAs(due, to)];
   if (!told) return false;
   const ago = now - Date.parse(told.at);
@@ -146,19 +149,32 @@ async function noteTold(
   to: "owner" | "admins",
   now: number,
 ) {
+  if (due.lost) {
+    // (one statement each: another stop can add a loss at any time)
+    await getPool().query(
+      to === "owner"
+        ? `UPDATE compute_cloud_volumes
+              SET lost_changes = (SELECT jsonb_agg(lost)
+                                    FROM jsonb_array_elements(lost_changes) lost
+                                   WHERE lost->>'instance' <> $2)
+            WHERE id=$1`
+        : `UPDATE compute_cloud_volumes
+              SET lost_changes = (SELECT jsonb_agg(
+                                    CASE WHEN lost->>'instance' = $2
+                                         THEN lost || '{"admins_told": true}'
+                                         ELSE lost END)
+                                    FROM jsonb_array_elements(lost_changes) lost)
+            WHERE id=$1`,
+      [v.id, due.lost.instance],
+    );
+    return;
+  }
   const told = { episode: due.episode, at: new Date(now).toISOString() };
   await getPool().query(
     `UPDATE compute_cloud_volumes
-        SET owner_told = COALESCE(owner_told, '{}') || $2::jsonb,
-            lost_changes = (SELECT jsonb_agg(lost)
-                              FROM jsonb_array_elements(lost_changes) lost
-                             WHERE lost->>'instance' IS DISTINCT FROM $3)
+        SET owner_told = COALESCE(owner_told, '{}') || $2::jsonb
       WHERE id=$1`,
-    [
-      v.id,
-      JSON.stringify({ [toldAs(due, to)]: told }),
-      (to === "owner" && due.lost?.instance) || null,
-    ],
+    [v.id, JSON.stringify({ [toldAs(due, to)]: told })],
   );
 }
 
@@ -170,9 +186,10 @@ export const tellCloudHomeOwners = reuseInFlight(
   async ({ limit = 200 }: { limit?: number } = {}): Promise<void> => {
     const found = await listCloudVolumes({ after: cursor, limit });
     cursor = found.length < limit ? null : found[found.length - 1].volume.id;
-    /** those that didn't answer: not each of their owners is worth another wait */
+    /** bays that didn't answer (DIRECTORY: whoever knows the home bays): not each of their
+     * owners is worth another wait */
     const silent = new Set<string>();
-    for (const { volume, vm_name, instance } of found) {
+    for (const { volume, vm, instance } of found) {
       const now = Date.now();
       const health = cloudHomeSaveHealth(volume, now);
       for (const due of cloudHomeProblems(volume, instance, health, now)) {
@@ -182,7 +199,7 @@ export const tellCloudHomeOwners = reuseInFlight(
             await noteTold(volume, due, "admins", now);
           }
           if (toldAlready(volume, due, "owner", now)) continue;
-          if (await sendToOwner(notice(volume, vm_name, due, health), silent))
+          if (await sendToOwner(notice(volume, vm, due, health), silent))
             await noteTold(volume, due, "owner", now);
         } catch (err) {
           logger.warn("cloud /home: a notice couldn't be sent; tried again", {
@@ -199,18 +216,19 @@ export const tellCloudHomeOwners = reuseInFlight(
 
 function notice(
   v: CloudVolume,
-  vm_name: string,
+  vm: { id: string; name: string } | null,
   { kind, episode, lasts, lost }: Due,
   health: CloudHomeSaveHealth,
 ): CloudHomeNotice {
   // The same until it is recorded as told: sent twice, it is stored once.
   const repeat = lasts ? (v.owner_told?.[kind]?.at ?? "") : "";
+  // (the volume can belong to another VM since, or to none)
+  const vm_id = lost ? parseCloudHomeInstance(lost.instance).vm_id : v.vm_id!;
   return {
     id: uuidv5(`cloud-home:${v.id}:${kind}:${episode}:${repeat}`, uuidv5.URL),
     account_id: v.owner_account_id,
-    // (a volume can have been detached from its VM since)
-    vm_id: lost ? parseCloudHomeInstance(lost.instance).vm_id : v.vm_id!,
-    vm_name: vm_name.slice(0, 200),
+    vm_id,
+    vm_name: vm?.id === vm_id ? vm.name.slice(0, 200) : "",
     kind,
     last_good_save_at: lost
       ? lost.last_good_save_at
@@ -236,20 +254,39 @@ const isSilent = (err: unknown) =>
     (err as { code?: number | string } | null)?.code ?? "",
   );
 
+const DIRECTORY = "";
+
+/** Undefined if that can't be found out in this pass. */
+async function homeBayOf(
+  account_id: string,
+  silent: Set<string>,
+): Promise<string | undefined> {
+  if (silent.has(DIRECTORY)) {
+    // (this bay knows its own accounts by itself)
+    return (await localAccountRowIfHomedHere(account_id))
+      ? getConfiguredBayId()
+      : undefined;
+  }
+  try {
+    return (await resolveAccountHomeBay({ account_id })).home_bay_id;
+  } catch (err) {
+    if (isSilent(err)) silent.add(DIRECTORY);
+    throw err;
+  }
+}
+
 /** To the owner's home bay, where a notice with the same id is stored once. False if that
- * bay is in `silent`: then it is for a later pass. */
+ * bay, or the directory, is in `silent`: then it is for a later pass. */
 async function sendToOwner(
   notice: CloudHomeNotice,
   silent: Set<string>,
 ): Promise<boolean> {
-  const { home_bay_id } = await resolveAccountHomeBay({
-    account_id: notice.account_id,
-  });
+  const home_bay_id = await homeBayOf(notice.account_id, silent);
   if (home_bay_id === getConfiguredBayId()) {
     await receiveCloudHomeNotice(notice);
     return true;
   }
-  if (silent.has(home_bay_id)) return false;
+  if (!home_bay_id || silent.has(home_bay_id)) return false;
   try {
     await createInterBayAccountLocalClient({
       client: getInterBayFabricClient(),
@@ -274,7 +311,8 @@ const FOR_ADMINS: { [kind in CloudHomeNoticeKind]?: string } = {
 function alertAdmins(v: CloudVolume, { kind, lost }: Due) {
   const vm_id = lost ? parseCloudHomeInstance(lost.instance).vm_id : v.vm_id;
   void adminAlert({
-    subject: `Cloud /home of a VM, ${kind}: volume ${v.id}`,
+    // (an alert with the same subject is dropped for a day, and each loss is another one)
+    subject: `Cloud /home of a VM, ${kind}: volume ${v.id}${lost ? `, server ${lost.instance}` : ""}`,
     body: `The VM ${vm_id}: ${FOR_ADMINS[kind]} The reason is in \`error\` of its row in compute_cloud_volumes. See docs/managed-vm-cloud-home.md.`,
     dedupMinutes: TELL_AGAIN_MS / 60_000,
     dedupBySubject: true,

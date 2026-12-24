@@ -18,6 +18,12 @@ const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
 
 function words(notice: CloudHomeNotice): { title: string; body: string } {
+  const { title, body } = text(notice);
+  const name = notice.vm_name.trim();
+  return { title: name ? `${title}: ${name}` : title, body };
+}
+
+function text(notice: CloudHomeNotice): { title: string; body: string } {
   const { vm_name, last_good_save_at, why, waits_for, unpaid, lost, sizes } =
     notice;
   // (neither is markdown)
@@ -36,27 +42,28 @@ function words(notice: CloudHomeNotice): { title: string; body: string } {
   switch (notice.kind) {
     case "save-fails":
       return {
-        title: `The files of your VM aren't being saved: ${vm_name}`,
+        title: "The files of your VM aren't being saved",
         body: `The cloud /home of ${vm} isn't being saved.${reason} ${last} What changed since then is only on the VM. ${next} Until it works again, copy what you can't lose to your CoCalc project.`,
       };
     case "stop-waits":
       return unpaid
         ? {
-            title: `Your VM will be stopped without saving: ${vm_name}`,
+            title: "Your VM will be stopped without saving",
             body: `Your account can't pay for ${vm} any more, and the last save of its /home fails.${reason} ${last} CoCalc stops the VM within an hour. Unless a save works before that, changes since the last good save can be lost. To keep it running, add credit to your account now and start the VM.`,
           }
         : {
-            title: `Your VM isn't stopped yet: ${vm_name}`,
+            title: "Your VM isn't stopped yet",
             body: `${vm[0].toUpperCase()}${vm.slice(1)} is to be stopped, but the last save of its /home fails.${reason} So that nothing is lost, **the VM runs on, and you go on paying for it**. ${last} ${next} If you don't need what changed since then, you can stop the VM without that save on its page.`,
           };
     case "no-last-save":
       return {
-        title: `If your credit runs out again today, your VM may stop without a last save: ${vm_name}`,
+        title:
+          "If your credit runs out again today, your VM may stop without a last save",
         body: `Your account couldn't pay for ${vm} today, and CoCalc has used up the extra time that a VM gets each day to save its /home without credit. If your credit runs out again before midnight UTC, the VM may be stopped without a last save, and changes since the last good save are lost. ${last} To avoid that, add enough credit, or stop the VM while you still have some: then its /home is saved first.`,
       };
     case "changes-lost":
       return {
-        title: `Changes on your VM are lost: ${vm_name}`,
+        title: "Changes on your VM are lost",
         body: `On ${utc(lost!.at)}, CoCalc stopped ${vm} without a last save of its /home${
           lost!.tried
             ? ", which had failed."
@@ -71,7 +78,7 @@ function words(notice: CloudHomeNotice): { title: string; body: string } {
       };
     case "larger-disk":
       return {
-        title: `Your VM's next start needs a larger disk: ${vm_name}`,
+        title: "Your VM's next start needs a larger disk",
         body: `The last good save of the /home of ${vm} takes ${gb(sizes!.home_bytes)}. To start the VM again with it, the VM's disk needs room for ${gb(sizes!.needed_bytes)}, and it has ${gb(sizes!.room_bytes)}. The VM that runs now isn't affected. Before you start the VM the next time, choose a larger disk, or delete files that you don't need while it still runs.`,
       };
   }
