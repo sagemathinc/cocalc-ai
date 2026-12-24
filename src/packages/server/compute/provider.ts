@@ -12,6 +12,7 @@ import {
   hasNotFoundCode,
   providerErrorCodes,
 } from "@cocalc/cloud/provider-errors";
+import getLogger from "@cocalc/backend/logger";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -53,6 +54,7 @@ export {
   quoteNebiusComputeSpotPrice,
 } from "./providers/nebius";
 
+const logger = getLogger("server:compute:provider");
 const execFileAsync = promisify(execFile);
 
 /** As hasNotFoundCode, or, without any code, by the text, as for a Google operation
@@ -93,20 +95,53 @@ async function readInstance(
 }
 
 /** Stop the instance. If that fails, the instance is read once: only one that is
- * missing or has stopped needs no stop, whatever the error says. */
+ * missing or has stopped needs no stop, whatever the error says. Returns true then.
+ *
+ * `beforeDelete`, only if the instance is to be deleted next: returns false for one
+ * that the provider itself reports in error, and that it isn't working on. It may
+ * never stop, so it can be deleted all the same, but that doesn't mean that it has
+ * stopped. */
 async function stopInstance(
   adapter: ManagedComputeProviderAdapter,
   runtime: HostRuntime,
   creds: any,
-): Promise<void> {
+  { beforeDelete }: { beforeDelete?: boolean } = {},
+): Promise<boolean> {
   try {
     await adapter.cloud.stopHost(runtime, creds);
+    return true;
   } catch (err) {
-    const status = await readInstance(adapter, runtime, creds).then(
-      ({ status }) => status,
+    const read = await readInstance(adapter, runtime, creds).catch(
       () => undefined,
     );
-    if (status !== "missing" && status !== "stopped") throw err;
+    if (read?.status === "missing" || read?.status === "stopped") return true;
+    if (
+      !beforeDelete ||
+      read?.status !== "error" ||
+      read.instance.metadata?.reconciling
+    ) {
+      throw err;
+    }
+    logger.warn(
+      "a managed compute instance in error can't be stopped before its deletion: what it hadn't written to its disks is lost",
+      { provider: adapter.id, instance_id: runtime.instance_id, err },
+    );
+    return false;
+  }
+}
+
+/** After its deletion, whatever that answered, and before anything that relies on it:
+ * its disks, its address, the end of its charge. */
+async function assertInstanceGone(
+  adapter: ManagedComputeProviderAdapter,
+  runtime: HostRuntime,
+  creds: any,
+): Promise<void> {
+  const { status } = await readInstance(adapter, runtime, creds);
+  if (status !== "missing") {
+    throw new Error(
+      `instance '${runtime.instance_id}' still exists after its deletion (${status})`,
+    );
   }
 }
 
@@ -665,13 +700,15 @@ function orphanRuntime(resource: OrphanProviderResource): HostRuntime {
   } as HostRuntime;
 }
 
+/** For the option and the result see stopInstance. */
 export async function stopOrphanProviderComputeInstance(
   resource: OrphanProviderResource,
-): Promise<void> {
+  opts?: { beforeDelete?: boolean },
+): Promise<boolean> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
   const adapter = getComputeProviderAdapter(resource.provider);
-  await stopInstance(adapter, orphanRuntime(resource), creds);
+  return await stopInstance(adapter, orphanRuntime(resource), creds, opts);
 }
 
 export async function deleteOrphanProviderComputeInstance(
@@ -679,14 +716,14 @@ export async function deleteOrphanProviderComputeInstance(
 ): Promise<void> {
   await assertOrphanOwnership(resource);
   const { creds } = await context(resource.provider, resource.region);
-  const provider = getComputeProviderAdapter(resource.provider).cloud;
+  const adapter = getComputeProviderAdapter(resource.provider);
+  const runtime = orphanRuntime(resource);
   try {
-    await provider.deleteHost(orphanRuntime(resource), creds, {
-      preserveDataDisk: true,
-    });
+    await adapter.cloud.deleteHost(runtime, creds, { preserveDataDisk: true });
   } catch (err) {
     if (!isProviderNotFound(err)) throw err;
   }
+  await assertInstanceGone(adapter, runtime, creds);
 }
 
 export async function deleteOrphanProviderComputeAddress(
@@ -883,10 +920,14 @@ Write-Output "rdp-ready"`;
   await runProviderComputeWindowsPowerShell(vm, script);
 }
 
-export async function stopProviderComputeVm(vm: ComputeVmRow) {
+/** For the option and the result see stopInstance. */
+export async function stopProviderComputeVm(
+  vm: ComputeVmRow,
+  opts?: { beforeDelete?: boolean },
+): Promise<boolean> {
   const { creds } = await context(vm.provider, vm.region);
   const adapter = getComputeProviderAdapter(vm.provider);
-  await stopInstance(adapter, runtimeFor(vm), creds);
+  return await stopInstance(adapter, runtimeFor(vm), creds, opts);
 }
 
 /** Providers whose intentional stop does not keep the instance delete it
@@ -986,10 +1027,19 @@ export function managedVmHomeMountSshArgs(opts: {
   ];
 }
 
-export async function deleteProviderComputeVm(vm: ComputeVmRow) {
+/** `instanceGone` runs as soon as the instance is seen to be gone, before its boot
+ * disk is deleted, which can take long, or fail. */
+export async function deleteProviderComputeVm(
+  vm: ComputeVmRow,
+  instanceGone?: () => Promise<void>,
+) {
   const { creds } = await context(vm.provider, vm.region);
   const runtime = runtimeFor(vm);
-  await getComputeProviderAdapter(vm.provider).deleteVm(runtime, creds);
+  const adapter = getComputeProviderAdapter(vm.provider);
+  await adapter.deleteVm(runtime, creds, async () => {
+    await assertInstanceGone(adapter, runtime, creds);
+    await instanceGone?.();
+  });
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {
@@ -1095,6 +1145,83 @@ export async function findProviderComputeInstanceIdByName(
     creds,
     exclude,
   );
+}
+
+/** Delete the VM's server and its boot disk, also a disk that a start left behind
+ * before its id was recorded. Everything on them is lost: only a stop of a VM that
+ * keeps nothing on its server may call this (cloud-home/delete-server.ts).
+ *
+ * Returns only once the provider itself says that the server is gone. Whether the disk
+ * is gone too is in the answer: if not, it still costs money, and this has to be called
+ * again. It may be called any number of times.
+ *
+ * `scope` is where the server was created: in another account "not found" means
+ * nothing. Another server or disk than the VM's own is never deleted: a person must
+ * look. */
+export async function deleteProviderComputeServerForGood(
+  vm: ComputeVmRow,
+  scope: ProviderCreateScope,
+): Promise<{ boot_disk: "gone" } | { boot_disk: "left"; error: string }> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const { bootDisk } = adapter;
+  if (!bootDisk || !adapter.deleteInstanceOnly) {
+    throw new Error(
+      `${adapter.capabilities.label} can't delete a server together with the boot disk that a stop keeps`,
+    );
+  }
+  const name = vm.boot_disk_id;
+  if (!name) throw new Error("the VM's boot disk has no name");
+  const recorded = vm.metadata?.runtime?.diskIds?.boot || undefined;
+  // Everything below uses these credentials, and no others: the configured account can
+  // change at any moment, so only what was checked here is known to be the right one.
+  const { creds } = await context(vm.provider, scope.region);
+  const account = adapter.scopeAccount(creds);
+  if (!scope.account || account !== scope.account) {
+    throw new Error(
+      `the server was created in provider account '${scope.account ?? "unknown"}', and the configured one is '${account ?? "none"}': nothing is deleted`,
+    );
+  }
+  const id = vm.provider_instance_id;
+  if (!providerInstanceIdIsProvisional(vm)) {
+    const exists = async () => await adapter.instanceExists(id, scope, creds);
+    if (await exists()) {
+      await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
+      if (await exists()) {
+        throw new Error(`server '${id}' still exists after its deletion`);
+      }
+    }
+  }
+  const server = providerComputeInstanceName(vm);
+  const other = await adapter.findInstanceIdByName(server, scope, creds, []);
+  if (other) {
+    throw new Error(
+      `another server, '${other}', has the name '${server}': nothing more is deleted`,
+    );
+  }
+
+  const find = async () => {
+    const disks = await bootDisk.find({ id: recorded, name }, creds);
+    const wrong = disks.find(
+      (disk) => disk.name.toLowerCase() !== name.toLowerCase(),
+    );
+    if (wrong) {
+      throw new Error(
+        `the VM's recorded boot disk '${wrong.id}' has the name '${wrong.name}' and not '${name}': it isn't deleted`,
+      );
+    }
+    return disks;
+  };
+  try {
+    for (const disk of await find()) await bootDisk.delete(disk.id, creds);
+    const left = await find();
+    if (!left.length) return { boot_disk: "gone" };
+    return {
+      boot_disk: "left",
+      error: `boot disk '${left[0].id}' still exists after its deletion`,
+    };
+  } catch (err) {
+    return { boot_disk: "left", error: `${(err as Error)?.message ?? err}` };
+  }
 }
 
 export async function setProviderComputePricing(

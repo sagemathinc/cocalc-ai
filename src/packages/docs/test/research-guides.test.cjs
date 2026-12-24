@@ -62,8 +62,7 @@ test("external documentation URLs do not hide broken site-relative links", () =>
   }
 });
 
-test("research compute guides are discoverable through full and Essential registries", () => {
-  const essential = require("../dist/essential");
+test("research compute guides are discoverable", () => {
   for (const [id, slug, query] of [
     [
       "research.streaming-analysis",
@@ -82,10 +81,6 @@ test("research compute guides are discoverable through full and Essential regist
     ],
   ]) {
     assert.equal(getDocsEntry(slug)?.id, id);
-    assert.equal(essential.getDocsEntry(slug)?.id, id);
     assert.ok(searchDocsEntries(query, 5).some((entry) => entry.id === id));
-    assert.ok(
-      essential.searchDocsEntries(query, 5).some((entry) => entry.id === id),
-    );
   }
 });

@@ -64,6 +64,7 @@ export function evaluateComputeFundingPolicy({
   backing,
   outstanding_resource_usd,
   windows,
+  payment_method_unknown,
 }: {
   payer_account_id: string;
   lane: ComputeFundingLane;
@@ -71,6 +72,9 @@ export function evaluateComputeFundingPolicy({
   backing: AccountFundingBacking;
   outstanding_resource_usd: string;
   windows: Partial<Record<AccountUsageWindowName, AccountUsageWindow>>;
+  /** The payment provider couldn't be asked for it: for what is reserved
+   * already, that is no refusal. */
+  payment_method_unknown?: boolean;
 }): ComputeFundingPolicy {
   if (
     snapshot.account_id !== payer_account_id ||
@@ -90,15 +94,21 @@ export function evaluateComputeFundingPolicy({
       "funding_unavailable",
       "The payer must enable two-factor authentication in account settings before funding dedicated compute.",
     );
-  if (
-    lane === "postpaid" &&
-    !isTrustedAdminPostpaid(snapshot) &&
-    (!snapshot.has_payment_method || !snapshot.has_usage_subscription)
-  )
-    throw new ComputeFundingError(
-      "funding_unavailable",
-      "Postpaid compute funding requires approved automatic billing or an explicit manual-collection override.",
-    );
+  if (lane === "postpaid" && !isTrustedAdminPostpaid(snapshot)) {
+    if (
+      !snapshot.has_usage_subscription ||
+      (!snapshot.has_payment_method && !payment_method_unknown)
+    )
+      throw new ComputeFundingError(
+        "funding_unavailable",
+        "Postpaid compute funding requires approved automatic billing or an explicit manual-collection override.",
+      );
+    // (no ComputeFundingError: it can't be renewed, but isn't refused either)
+    if (payment_method_unknown)
+      throw new Error(
+        "The payment provider couldn't be asked whether automatic billing is set up. Try again in a few minutes.",
+      );
+  }
   const limits = snapshot.effective_limits;
   const limit5h =
     lane === "prepaid"
@@ -222,6 +232,8 @@ export async function getComputeFundingPolicyInTransaction(
     payer_account_id: string;
     lane: ComputeFundingLane;
     for_service?: boolean;
+    /** for what is reserved already, not for anything new */
+    already_reserved?: boolean;
   },
 ): Promise<ComputeFundingPolicy> {
   const payer = fundingId(opts.payer_account_id, "Payer account");
@@ -246,13 +258,13 @@ export async function getComputeFundingPolicyInTransaction(
   const windows = opts.for_service
     ? await ensureAccountUsageWindowsForEvent({ account_id: payer, client })
     : await getActiveAccountUsageWindows({ account_id: payer, client });
+  const readiness = fundingProviderReadinessSnapshot(client, payer);
   const snapshot = await getDedicatedHostPolicySnapshotLocal(payer, {
     funding_mode_override:
       opts.lane === "prepaid" ? "account-prepaid" : "account-postpaid",
     client,
     admission_snapshot: fundingAdmissionSnapshot(client, payer),
-    has_payment_method_override: fundingProviderReadinessSnapshot(client, payer)
-      .has_payment_method,
+    has_payment_method_override: readiness.has_payment_method,
   });
   const backing = await getAccountFundingBacking(client, payer);
   const row = opts.for_service
@@ -276,5 +288,6 @@ export async function getComputeFundingPolicyInTransaction(
     backing,
     outstanding_resource_usd: row.outstanding,
     windows,
+    payment_method_unknown: opts.already_reserved && readiness.unknown,
   });
 }

@@ -214,6 +214,28 @@ describe("processPaymentIntents invoice-payment links", () => {
     stripe.paymentIntents.search.mockResolvedValue({ data: [] });
   });
 
+  it.each([undefined, "true"])(
+    "never says that a canceled payment was made (processed: %s)",
+    async (processed) => {
+      const paymentIntent = await stripe.paymentIntents.retrieve();
+      stripe.paymentIntents.retrieve.mockResolvedValue({
+        ...paymentIntent,
+        metadata: { ...paymentIntent.metadata, processed },
+        status: "canceled",
+      });
+      await expect(
+        processPaymentIntents({
+          account_id: "acct-1",
+          payment_intent_id: "pi_123",
+          strict: true,
+        }),
+      ).rejects.toThrow("status=canceled");
+      // an error after a change in Stripe would be an unclear outcome
+      expect(stripe.paymentIntents.update).not.toHaveBeenCalled();
+      expect(mockApplyMembershipChange).not.toHaveBeenCalled();
+    },
+  );
+
   it("processes invoice-created payment intents without a top-level invoice field", async () => {
     await expect(
       processPaymentIntents({

@@ -863,6 +863,37 @@ describe("ChatRoomComposer resize handle", () => {
     expect(onOpenCodexPaymentConfig).toHaveBeenCalled();
   });
 
+  it("asks which subscription to use when the chat's own one is gone", async () => {
+    const onChooseCodexSubscription = jest.fn();
+    const user = userEvent.setup();
+    renderComposer({
+      codexPaymentSource: {
+        source: "none",
+        preference: "subscription",
+        subscriptions: [
+          { id: "one", label: "Personal" },
+          { id: "two", label: "Work" },
+        ],
+      } as any,
+      isSelectedThreadAI: true,
+      onChooseCodexSubscription,
+      onOpenCodexPaymentConfig: jest.fn(),
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain(
+      "Choose which ChatGPT subscription this chat uses.",
+    );
+    expect(screen.queryByText(/connect a ChatGPT plan/)).toBeNull();
+    screen.getByRole("button", { name: "Use Personal" }).focus();
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Use Work" }),
+    );
+    await user.keyboard("{Enter}");
+    expect(onChooseCodexSubscription.mock.calls).toEqual([["two"]]);
+  });
+
   it.each([false, true])(
     "separates native goals and payment setup from generic runtime=%s",
     (generic) => {

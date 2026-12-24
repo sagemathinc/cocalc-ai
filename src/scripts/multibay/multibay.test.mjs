@@ -1619,6 +1619,112 @@ describe("project conversations with members across bays", () => {
   });
 });
 
+describe("limits of an account whose project is on the other bay", () => {
+  it("come from the account's home bay", async () => {
+    const payer = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "payer",
+    });
+    const host = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "project-creator",
+    });
+    payer.client = await client(payer);
+    host.client = await client(host);
+    const project_id = await createProject(host.client, "paid-elsewhere");
+    await invite(host, payer, project_id);
+    await host.client.call("projects.transferProjectOwnership", {
+      project_id,
+      from_account_id: host.account_id,
+      to_account_id: payer.account_id,
+    });
+    assert.equal(await owningBay(project_id), ATTACHED);
+    await runInBay(
+      cluster,
+      SEED,
+      `const { setAccountEntitlementOverrideLocal } = server("membership/entitlement-overrides.js");
+       await setAccountEntitlementOverrideLocal({
+         account_id: ${JSON.stringify(payer.account_id)},
+         actor_account_id: ${JSON.stringify(payer.account_id)},
+         override: { usage_limits: {
+           cpu_5h_seconds: { mode: "set", value: 7654321 },
+           egress_5h_bytes: { mode: "set", value: 7654321000 },
+         } },
+         reason: "multibay limits test",
+       });`,
+    );
+    const limits = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { getManagedProjectCpuPolicy } = server("membership/managed-cpu-policy.js");
+       const { getManagedProjectEgressPolicy } = server("membership/managed-egress-policy.js");
+       const project_id = ${JSON.stringify(project_id)};
+       const cpu = await getManagedProjectCpuPolicy({ project_id });
+       const egress = await getManagedProjectEgressPolicy({ project_id, category: "file-download" });
+       return [cpu.account_id, cpu.cpu_5h_seconds, egress.egress_5h_bytes];`,
+    );
+    assert.deepEqual(limits, [payer.account_id, 7654321, 7654321000]);
+  });
+});
+
+describe("account deletion with a project on the other bay", () => {
+  it("gives the project to its collaborator, on the project's bay", async () => {
+    const leaving = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "leaving",
+    });
+    const staying = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "staying",
+    });
+    leaving.client = await client(leaving);
+    staying.client = await client(staying);
+    const project_id = await createProject(staying.client, "stays-attached");
+    await invite(staying, leaving, project_id);
+    await staying.client.call("projects.transferProjectOwnership", {
+      project_id,
+      from_account_id: staying.account_id,
+      to_account_id: leaving.account_id,
+    });
+    assert.equal(await owningBay(project_id), ATTACHED);
+    // The list on the home bay may not have the project yet: it is updated a
+    // little later than the project.
+    await runInBay(
+      cluster,
+      SEED,
+      `await require("@cocalc/database/pool").default().query(
+         "DELETE FROM account_project_index WHERE account_id=$1 AND project_id=$2",
+         [${JSON.stringify(leaving.account_id)}, ${JSON.stringify(project_id)}]);`,
+    );
+
+    // only the part of the deletion about projects: the rest needs billing
+    const results = await runInBay(
+      cluster,
+      SEED,
+      `return await server("projects/ownership.js")
+         .disposeOwnedProjectsForAccountDeletion(${JSON.stringify(leaving.account_id)});`,
+    );
+    assert.deepEqual(results, [
+      {
+        project_id,
+        action: "transferred",
+        new_owner_account_id: staying.account_id,
+      },
+    ]);
+    const users = await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         "SELECT users FROM projects WHERE project_id=$1",
+         [${JSON.stringify(project_id)}]);
+       return rows[0].users;`,
+    );
+    assert.equal(users[staying.account_id].group, "owner");
+    assert.equal(users[leaving.account_id], undefined);
+  });
+});
+
 describe("a project managed from the other bay", () => {
   // Every call below is made by an account homed on the bay that does NOT
   // own the project, so each one crosses the fabric to the owner.
@@ -5447,6 +5553,126 @@ describe("outgoing support tickets across bays", () => {
        return r.rows[0].n;`,
     );
     assert.equal(attachedLedger, 0);
+  });
+});
+
+describe("a VM that can't be paid, on another bay than its owner", () => {
+  const id = randomUUID();
+  const sql = async (text, params = []) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       return (await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)})).rows;`,
+    );
+  // (in a process of its own, as nothing is cached there)
+  const sweep = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `await server("compute/worker.js").enforceComputeVmFunding();`,
+      { fresh: true, timeoutMs: 180_000 },
+    );
+  const hours = (n) => new Date(Date.now() + n * 3600_000).toISOString();
+  let owner;
+  /** What its owner sees in their own notification list. */
+  const told = async () =>
+    (await owner.client.call("notifications.list", { limit: 200 })).filter(
+      ({ summary }) =>
+        summary?.resource_id === id && summary?.lifecycle_phase === "scheduled",
+    );
+  const deletion = async () =>
+    (
+      await sql(
+        "SELECT metadata#>'{billing,enforcement,deletion}' AS d FROM compute_vms WHERE id=$1",
+        [id],
+      )
+    )[0].d;
+  const deletes = async () =>
+    await sql(
+      "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete'",
+      [id],
+    );
+  /** The next sweep comes so many hours later. */
+  const pass = async (n) => {
+    const d = await deletion();
+    const back = (time) =>
+      new Date(Date.parse(time) - n * 3600_000).toISOString();
+    d.delete_at = back(d.delete_at);
+    for (const notice of Object.values(d.notices))
+      notice.delivered_at = back(notice.delivered_at);
+    await sql(
+      "UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,enforcement,deletion}',$2::jsonb) WHERE id=$1",
+      [id, JSON.stringify(d)],
+    );
+  };
+
+  before(async () => {
+    owner = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "unfunded-owner",
+    });
+    owner.client = await client(owner);
+    const rate = { hourly_cost_usd: "0.01", pricing_snapshot: {} };
+    // (the bay's own worker runs too. It has no provider, and leaves a stopped VM
+    // of this one as it is)
+    await sql(
+      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,funding_mode,instance_generation,stop_generation,
+         state,desired_state,metadata,effective_pricing_model,desired_pricing_model,billing_state,created_at,ready_at,stopped_at,billing_updated_at)
+       VALUES ($1,$2,$3,'unpaid-vm',$4,2,'nebius','region','account-prepaid',1,1,'stopped','stopped',$5,'on_demand','on_demand','stopped',NOW(),NOW(),NOW(),NOW())`,
+      [
+        id,
+        owner.account_id,
+        SEED,
+        `${id}.example`,
+        {
+          billing: {
+            stopped_rate: rate,
+            running_rates: { on_demand: rate },
+            enforcement: {
+              state: "stopped_billing_blocked",
+              first_detected_at: hours(-7),
+              blocked_at: hours(-7),
+            },
+          },
+        },
+      ],
+    );
+  });
+  after(async () => {
+    await sql("DELETE FROM compute_resource_work WHERE resource_id=$1", [id]);
+    await sql("DELETE FROM compute_vms WHERE id=$1", [id]);
+  });
+
+  it("is deleted only after its owner was told twice, on their own bay", async () => {
+    await sweep();
+    await eventually(async () => (await told()).length === 1, {
+      what: "the first notice",
+    });
+    /** The date that the owner's bay told them is the one that is stored. */
+    const sameDate = async () => {
+      const { delete_at } = await deletion();
+      const date = `${delete_at.slice(0, 16).replace("T", " ")} UTC`;
+      assert.ok(
+        (await told()).some(({ summary }) =>
+          summary.body_markdown.includes(date),
+        ),
+      );
+    };
+    await sameDate();
+    await sweep();
+    assert.equal((await told()).length, 1);
+    await pass(49);
+    await sweep();
+    await eventually(async () => (await told()).length === 2, {
+      what: "the last notice",
+    });
+    await sameDate();
+    assert.equal((await deletes()).length, 0);
+    await pass(25);
+    await sweep();
+    assert.notEqual((await deletes()).length, 0);
+    assert.equal((await told()).length, 2);
   });
 });
 

@@ -67,12 +67,12 @@ describe("isAcpProjectMember", () => {
     mockCallHub.mockRejectedValue(
       new Error("project is not assigned to host host-1"),
     );
-    expect(
-      await isAcpProjectMember({
+    await expect(
+      isAcpProjectMember({
         account_id: owner,
         project_id: "55555555-5555-4555-8555-555555555555",
       }),
-    ).toBe(false);
+    ).rejects.toThrow("did not answer");
     expect(await isAcpProjectMember({ account_id: "owner", project_id })).toBe(
       false,
     );
@@ -132,16 +132,31 @@ describe("isAcpProjectMember", () => {
     );
   });
 
-  it("fails closed when the owning bay cannot be asked", async () => {
+  it("never answers yes or no when the owning bay cannot be asked", async () => {
+    const unanswered = async () => {
+      await expect(
+        isAcpProjectMember({ account_id: removed, project_id }),
+      ).rejects.toThrow("did not answer");
+      // Callers that only need yes or no are refused.
+      expect(
+        await confirmProjectMemberWithOwningBay({
+          account_id: removed,
+          project_id,
+        }),
+      ).toEqual({ member: false, users_revision: null, unanswered: true });
+    };
     mockCallHub.mockRejectedValue(new Error("timeout"));
-    expect(await isAcpProjectMember({ account_id: removed, project_id })).toBe(
-      false,
-    );
+    await unanswered();
+    mockCallHub.mockResolvedValue({});
+    await unanswered();
     mockMasterClient = undefined;
-    expect(await isAcpProjectMember({ account_id: removed, project_id })).toBe(
-      false,
+    await unanswered();
+    // The host's own list still answers for the accounts it knows.
+    expect(await isAcpProjectMember({ account_id: owner, project_id })).toBe(
+      true,
     );
   });
+
   it("confirms an account for a project the host has no record of, without creating one", async () => {
     // An archived project's row is gone until it starts again.
     rows.clear();

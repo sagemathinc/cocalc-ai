@@ -27,7 +27,7 @@ test("bootstrap matches runtime for all modes, legacy entries, cookies, and stor
     serializeAppearance("light"),
     '{"version":1,"preference":"dark","account_id":false}',
   ]) {
-    for (const legacy of [undefined, "essential", "scratchpad"] as const) {
+    for (const legacy of [undefined, "scratchpad"] as const) {
       for (const dark of [false, true]) {
         for (const cookie of [
           "",
@@ -42,7 +42,6 @@ test("bootstrap matches runtime for all modes, legacy entries, cookies, and stor
                 "light",
                 "alice",
               ),
-              "cocalc-essential-theme": "dark",
               "cocalc-scratchpad-dark-mode": "0",
             };
             const storage = {

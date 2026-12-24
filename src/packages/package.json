@@ -27,7 +27,6 @@
     "@cocalc/conat": "workspace:*",
     "@cocalc/database": "workspace:*",
     "@cocalc/docs": "workspace:*",
-    "@cocalc/essential-frontend": "workspace:*",
     "@cocalc/export": "workspace:*",
     "@cocalc/file-server": "workspace:*",
     "@cocalc/frontend": "workspace:*",
