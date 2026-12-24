@@ -447,11 +447,12 @@ describe("StripePayment", () => {
         .mocked(createPaymentIntent)
         .mock.calls.map(([{ idempotency_key }]) => idempotency_key);
 
-    const purchase = (amount = 1440) => (
+    const purchase = (amount = 1440, onFinished?) => (
       <StripePayment
         description="Membership change"
         lineItems={[{ description: "Pro membership, annual", amount }]}
         purpose="membership-change"
+        onFinished={onFinished}
       />
     );
 
@@ -507,6 +508,60 @@ describe("StripePayment", () => {
       await buy(2);
       expect(keys()[1]).not.toBe(keys()[0]);
     });
+
+    const status = (s: string) =>
+      new Error(`payment intent pi_123 is not ready to process (status=${s})`);
+
+    const open = [
+      "requires_payment_method",
+      "requires_action",
+      "requires_confirmation",
+    ];
+
+    it.each(open)(
+      "stays the same while the payment is open with %s, so that only this one is made",
+      async (s) => {
+        const onFinished = jest.fn();
+        jest
+          .mocked(processPaymentIntents)
+          .mockRejectedValueOnce(status(s))
+          .mockResolvedValueOnce({ count: 1 } as any);
+        render(purchase(1440, onFinished));
+        await buy(1);
+        expect((await screen.findByRole("alert")).textContent).toContain(
+          "Your payment was not completed",
+        );
+        expect(onFinished).not.toHaveBeenCalled();
+        // the person finishes the payment elsewhere, and clicks again
+        await buy(2);
+        expect(keys()[1]).toBe(keys()[0]);
+        expect(onFinished).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(open)(
+      "changes when the payment with %s is canceled, which isn't a purchase",
+      async (s) => {
+        const onFinished = jest.fn();
+        jest
+          .mocked(processPaymentIntents)
+          .mockRejectedValueOnce(status(s))
+          .mockRejectedValueOnce(status("canceled"));
+        render(purchase(1440, onFinished));
+        await buy(1);
+        await buy(2);
+        await waitFor(() =>
+          expect(screen.getByRole("alert").textContent).toContain(
+            "This payment was canceled, and nothing was bought",
+          ),
+        );
+        expect(onFinished).not.toHaveBeenCalled();
+        await buy(3);
+        const [first, second, third] = keys();
+        expect(second).toBe(first);
+        expect(third).not.toBe(first);
+      },
+    );
 
     it("changes with what is bought", async () => {
       jest.mocked(createPaymentIntent).mockRejectedValue(new Error("offline"));

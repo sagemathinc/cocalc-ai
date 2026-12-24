@@ -99,6 +99,14 @@ import createPaymentIntent, {
   getPaymentIntentIdFromInvoice,
 } from "./create-payment-intent";
 
+function refusedByStripe(message: string) {
+  return Object.assign(new Error(message), {
+    type: "StripeInvalidRequestError",
+    statusCode: 400,
+    requestId: "req_123",
+  });
+}
+
 describe("createPaymentIntent", () => {
   const lineItems = [{ description: "Basic membership, annual", amount: 72 }];
   const stripe = {
@@ -534,7 +542,7 @@ describe("createPaymentIntent", () => {
 
   it("requires customer name and address for interactive tax-enabled payments", async () => {
     stripe.invoices.finalizeInvoice.mockRejectedValueOnce(
-      new Error("customer address is missing"),
+      refusedByStripe("customer address is missing"),
     );
 
     await expect(
@@ -552,6 +560,35 @@ describe("createPaymentIntent", () => {
 
     expect(stripe.invoices.update).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { type: "StripeConnectionError" },
+    { type: "StripeAPIError", statusCode: 500, requestId: "req_1" },
+    { type: "StripeRateLimitError", statusCode: 429, requestId: "req_1" },
+    { type: "StripeInvalidRequestError", statusCode: 400 },
+    { type: "StripeInvalidRequestError", statusCode: 409, requestId: "req_1" },
+  ])(
+    "doesn't say that nothing was started when it isn't clear: %j",
+    async (attrs) => {
+      stripe.invoices.finalizeInvoice.mockRejectedValueOnce(
+        Object.assign(new Error("no answer"), attrs),
+      );
+      const err: any = await createPaymentIntent({
+        account_id: "acct-1",
+        purpose: "membership-change",
+        lineItems,
+        requireAddress: true,
+      }).then(
+        () => undefined,
+        (err) => err,
+      );
+      expect(err.message).toContain("could not find out");
+      expect(err.message).toContain("no answer");
+      expect(err.code).toBeUndefined();
+      expect(stripe.invoices.update).not.toHaveBeenCalled();
+      expect(stripe.invoices.pay).not.toHaveBeenCalled();
+    },
+  );
 
   describe("EU and UK customers need a VAT ID", () => {
     const eu = (tax_ids: any[] = []) => ({
@@ -619,7 +656,7 @@ describe("createPaymentIntent", () => {
         ]),
       );
       stripe.invoices.finalizeInvoice.mockRejectedValueOnce(
-        new Error("tax calculation failed"),
+        refusedByStripe("tax calculation failed"),
       );
       await expect(
         createPaymentIntent({

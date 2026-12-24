@@ -120,6 +120,13 @@ function isNotPaid(err: unknown): boolean {
 const NOT_PAID =
   "Your payment was not completed: your card was declined, or your bank wants you to confirm the payment. You can finish or cancel it in the payment status panel. Please do that before you try again.";
 
+function isCanceled(err: unknown): boolean {
+  return /status=canceled\b/.test(`${err}`);
+}
+
+const CANCELED =
+  "This payment was canceled, and nothing was bought. You can try again.";
+
 // Whether it is certain that this purchase didn't charge anything and won't.
 function isNothingCharged(err: any): boolean {
   return (
@@ -160,8 +167,13 @@ async function processCreatedPaymentIntent(payment_intent?: string) {
       });
       return;
     } catch (err) {
+      if (isCanceled(err)) {
+        throw Object.assign(Error(CANCELED), { code: PAYMENT_NOT_STARTED });
+      }
       if (isNotPaid(err)) {
-        throw Object.assign(Error(NOT_PAID), { code: PAYMENT_NOT_STARTED });
+        // It can still be paid, so this has no code: until it is canceled,
+        // another try leads to this payment, not to a second one.
+        throw Error(NOT_PAID);
       }
       lastError = err;
       const remainingMs = deadline - Date.now();
@@ -775,11 +787,13 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         } catch (err) {
           console.warn("still failing to process payment", err);
           setMessage(
-            isNotPaid(err)
-              ? NOT_PAID
-              : error
-                ? `Your payment could not be confirmed. Please check the payment status panel before you try again. ${error.message ?? ""}`
-                : `Your payment appears to have gone through, but CoCalc has not yet recorded it. Please close this dialog and check the payment status panel. ${err}`,
+            isCanceled(err)
+              ? CANCELED
+              : isNotPaid(err)
+                ? NOT_PAID
+                : error
+                  ? `Your payment could not be confirmed. Please check the payment status panel before you try again. ${error.message ?? ""}`
+                  : `Your payment appears to have gone through, but CoCalc has not yet recorded it. Please close this dialog and check the payment status panel. ${err}`,
           );
           return;
           // still failing -- a backend maintenance task does
