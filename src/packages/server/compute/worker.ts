@@ -159,6 +159,7 @@ import {
   refreshCourseVolumeForProvider,
   meterCourseVolume,
   enforceCourseVolumeFunding,
+  courseVolumeCheckFailed,
   endCourseVolumeService,
   enqueueCourseVolumeDeadlines,
   requireCourseVolumeService,
@@ -6957,7 +6958,7 @@ export async function handleComputeWork(row: ComputeWorkRow) {
       try {
         await requireCourseVolumeService(volume);
       } catch (err) {
-        await endCourseVolumeService(volume);
+        await courseVolumeCheckFailed(volume, err);
         if (row.action === "reconcile_volume" && volume.ready_at) {
           const current = await getComputeVolumeById(volume.id);
           if (
