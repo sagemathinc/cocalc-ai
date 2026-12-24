@@ -694,7 +694,7 @@ describe("LaTeX chat marker resolution", () => {
     const path = "/home/user/project/chapter.tex";
     let diskText = ["intro", "% chat: anchor-1", "outro"].join("\n");
     const readFile = jest.fn(async () => diskText);
-    const writeFileDelta = jest.fn(async (_path, text) => {
+    const writeFileIfUnchanged = jest.fn(async (_path, text, _base) => {
       diskText = text;
     });
     let state = Map({
@@ -710,7 +710,7 @@ describe("LaTeX chat marker resolution", () => {
       getEditorActions: jest.fn(() => undefined),
     };
     actions._get_project_actions = () => ({
-      fs: () => ({ readFile, writeFileDelta }),
+      fs: () => ({ readFile, writeFileIfUnchanged }),
     });
     actions.store = { get: (key: string) => state.get(key) };
     actions.setState = jest.fn((update) => {
@@ -722,17 +722,34 @@ describe("LaTeX chat marker resolution", () => {
       actions.chat._removeChatMarkersForHash(path, "anchor-1"),
     ).resolves.toBe(true);
 
-    expect(writeFileDelta).toHaveBeenCalledWith(
+    expect(writeFileIfUnchanged).toHaveBeenCalledWith(
       path,
       ["intro", "outro"].join("\n"),
-      {
-        baseContents: ["intro", "% chat: anchor-1", "outro"].join("\n"),
-        minLength: 0,
-      },
+      ["intro", "% chat: anchor-1", "outro"].join("\n"),
     );
     expect(diskText).not.toContain("% chat: anchor-1");
     expect(state.getIn(["chat_markers", path]).size).toBe(0);
     expect(actions.updateTableOfContents).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the marker of an unopened subfile that is changed meanwhile", async () => {
+    const path = "/home/user/project/chapter.tex";
+    const diskText = ["intro", "% chat: anchor-1", "outro"].join("\n");
+    const actions: any = createActionsFixture();
+    actions.path = "/home/user/project/main.tex";
+    actions.project_id = "project-1";
+    actions.redux = { getEditorActions: jest.fn(() => undefined) };
+    actions._get_project_actions = () => ({
+      fs: () => ({
+        readFile: async () => diskText,
+        writeFileIfUnchanged: async () => {
+          throw Object.assign(new Error("changed"), { code: "ETAG_MISMATCH" });
+        },
+      }),
+    });
+    await expect(
+      actions.chat._removeChatMarkersForHash(path, "anchor-1"),
+    ).resolves.toBe(false);
   });
 
   it("preserves live CodeMirror edits that are ahead of the syncstring", async () => {
