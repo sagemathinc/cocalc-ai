@@ -4,8 +4,11 @@
  */
 
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import TTL from "@isaacs/ttlcache";
 import getLogger from "@cocalc/backend/logger";
+import { sha1 } from "@cocalc/backend/sha1";
 import type { Client } from "@cocalc/conat/core/client";
 import {
   fsClient,
@@ -28,6 +31,15 @@ import { SyncString } from "@cocalc/sync/editor/string/sync";
 import { isProjectCollaboratorGroup } from "@cocalc/conat/auth/subject-policy";
 import { getRow } from "@cocalc/lite/hub/sqlite/database";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
+import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
+import {
+  diskModifiedMs,
+  lastEditMs,
+  notebookAuthority,
+  runtimeIpynbSaves,
+  type IpynbSave,
+  type NotebookAuthority,
+} from "./jupyter-collaborative-flush";
 import { jupyterNotebookContents } from "./jupyter-notebook-contents";
 
 const logger = getLogger("project-host:edit-journal");
@@ -38,6 +50,8 @@ const MAX_TEXT_PATCH_BYTES = 4 * 1024 * 1024;
 const MAX_NOTEBOOK_BYTES = 16 * 1024 * 1024;
 const MAX_NOTEBOOK_PATCH_BYTES = 8 * 1024 * 1024;
 const DOCUMENT_TTL_MS = 10 * 60_000;
+// how long to wait for a change of the file to arrive in its live history
+const DISK_CHANGE_WAIT_MS = 5000;
 
 type JournalDocument = SyncString | SyncDB;
 
@@ -137,12 +151,30 @@ function notebookTarget(current: DBDocument, notebook: any): DBDocument {
   return target;
 }
 
+function notebookCells(doc: DBDocument): any[] {
+  const cells: any[] = [];
+  doc.get({ type: "cell" })?.forEach((cell) => {
+    cells.push(immutableValue(cell));
+  });
+  return cells;
+}
+
+// The patch to commit for a save, and the documents it is made from.
+//
+// The request says what changed relative to the file.  Its changes are applied
+// to the live history, so that edits there that aren't in the file yet stay.
+// That is only right if the history has what is in the file: one that is empty
+// (a file never opened in the notebook editor) or older than the file (changed
+// in a terminal, by git, ...) is first brought to the content of the file, in
+// the same patch.  Otherwise what the save doesn't change would be missing, and
+// the file would then be written without it.
 function notebookPatch(
   current: DBDocument,
   request: NotebookJournalSaveRequest,
   baseNotebook: any,
   notebook: any,
-): DbPatch {
+  authority: NotebookAuthority = "history",
+): { patch: DbPatch; next: DBDocument; target: DBDocument } {
   const sourceUpdates = request.cell_patches.map(({ cell_id, patch }) => ({
     type: "cell",
     id: cell_id,
@@ -150,9 +182,67 @@ function notebookPatch(
   }));
   const sourcePatch: DbPatch = sourceUpdates.length ? [1, sourceUpdates] : [];
   const base = notebookTarget(current, baseNotebook);
+  const fromFile =
+    authority == "disk" || notebookCells(current).length == 0
+      ? current.make_patch(base)
+      : [];
   const withSources = base.apply_patch(sourcePatch);
   const target = notebookTarget(withSources, notebook);
-  return [...sourcePatch, ...withSources.make_patch(target)] as DbPatch;
+  const patch = [
+    ...fromFile,
+    ...sourcePatch,
+    ...withSources.make_patch(target),
+  ] as DbPatch;
+  return { patch, next: current.apply_patch(patch), target };
+}
+
+function outputText(output: any): string {
+  return Object.keys(output ?? {})
+    .sort((a, b) => Number(a) - Number(b))
+    .map((n) => `${output[n]?.text ?? output[n]?.data?.["text/plain"] ?? ""}`)
+    .join("");
+}
+
+// Refuses a save after which a cell would be without the text or the output it
+// has in the saved notebook.  If it can't be told whether the file or the live
+// history is newer (exact), these must be the same as in the saved notebook.
+function assertNothingLost({
+  path,
+  next,
+  target,
+  exact,
+}: {
+  path: string;
+  next: DBDocument;
+  target: DBDocument;
+  exact: boolean;
+}): void {
+  const cells = new Map(notebookCells(next).map((cell) => [cell.id, cell]));
+  for (const wanted of notebookCells(target)) {
+    const cell = cells.get(wanted.id);
+    const input = `${wanted.input ?? ""}`;
+    const hasOutput = Object.keys(wanted.output ?? {}).length > 0;
+    const lost =
+      cell == null ||
+      (input !== "" && !cell.input) ||
+      (hasOutput && Object.keys(cell.output ?? {}).length == 0);
+    const differs =
+      exact &&
+      !lost &&
+      // (the file has pasted images as attachments, the history as links)
+      ((!input.includes("attachment:") && input !== `${cell.input ?? ""}`) ||
+        // (the history has the rest of a long output elsewhere)
+        (!cell.more_output &&
+          outputText(wanted.output) !== outputText(cell.output)));
+    if (lost || differs) {
+      throw Object.assign(
+        new Error(
+          `"${path}" was not saved: its file and its edit history in CoCalc differ, and saving would lose the content of a cell. Open it in the notebook editor, which brings the two together, then edit it again`,
+        ),
+        { code: "NOTEBOOK_HISTORY_DIFFERS" },
+      );
+    }
+  }
 }
 
 export const __test__ = {
@@ -242,6 +332,61 @@ export async function initProjectEditJournalService(client: Client) {
     return await promise;
   };
 
+  // A file changed outside CoCalc (in a terminal, by git, ...) gets into the
+  // live history by the reconciliation of the file server; wait until it is in
+  // this document.  A patch applied to the older text would write that text
+  // over the file.
+  const waitForDiskChange = async ({
+    sync,
+    filesystem,
+    path,
+    disk,
+  }: {
+    sync: SyncString;
+    filesystem: CachedDocument["filesystem"];
+    path: string;
+    disk: string;
+  }) => {
+    if (sync.to_str() === disk) return;
+    const modified = await diskModifiedMs(filesystem, path);
+    // edits newer than the file: they are only not saved yet
+    const historyIsNewer = () =>
+      sync.to_str() === disk ||
+      (sync.versions().length > 0 &&
+        modified != null &&
+        lastEditMs(sync) >= modified);
+    if (historyIsNewer()) return;
+    await sync.reconcileTrustedDisk();
+    const start = Date.now();
+    while (!historyIsNewer()) {
+      if (Date.now() - start > DISK_CHANGE_WAIT_MS) {
+        throw new Error(
+          `"${path}" was not saved: it was changed outside CoCalc, and that change is not in its edit history yet; try again`,
+        );
+      }
+      await delay(50);
+    }
+  };
+
+  const notebookSaves = async (
+    project_id: string,
+    path: string,
+  ): Promise<IpynbSave[] | undefined> => {
+    const saves = runtimeIpynbSaves({
+      client,
+      project_id,
+      notebook_path: posix.relative(
+        DEFAULT_PROJECT_RUNTIME_HOME,
+        posix.resolve(DEFAULT_PROJECT_RUNTIME_HOME, path),
+      ),
+    });
+    try {
+      return await saves.saves();
+    } finally {
+      await saves.close();
+    }
+  };
+
   const identity = (context: ServiceContext) => {
     const value = parseEditJournalSubject(context.subject);
     assertCollaborator(value);
@@ -266,6 +411,7 @@ export async function initProjectEditJournalService(client: Client) {
       });
       const sync = doc as SyncString;
       const disk = asText(await filesystem.readFile(path, "utf8"));
+      await waitForDiskChange({ sync, filesystem, path, disk });
       const duplicate = sync.hasEditJournalCommit({
         journalId: request.journal_id,
         sequence: request.sequence,
@@ -347,17 +493,35 @@ export async function initProjectEditJournalService(client: Client) {
           code: "ETAG_MISMATCH",
         });
       }
-      const patch = notebookPatch(
-        sync.get_doc() as DBDocument,
-        request,
-        JSON.parse(disk),
-        notebook,
-      );
-      const env = duplicate
-        ? undefined
-        : await sync.commitExactPatch(patch, {
-            meta: journalMeta(request),
-          });
+      let env: Awaited<ReturnType<SyncDB["commitExactPatch"]>>;
+      if (!duplicate) {
+        const saves = await notebookSaves(ids.project_id, path);
+        const modified = await diskModifiedMs(filesystem, path);
+        // no waiting from here to the commit: this is about the document as
+        // it is now
+        const authority = notebookAuthority({
+          diskSha1: sha1(disk),
+          saves,
+          diskModifiedMs: modified,
+          lastEditMs: lastEditMs(sync),
+        });
+        const { patch, next, target } = notebookPatch(
+          sync.get_doc() as DBDocument,
+          request,
+          JSON.parse(disk),
+          notebook,
+          authority,
+        );
+        assertNothingLost({
+          path,
+          next,
+          target,
+          exact: authority != "history",
+        });
+        env = await sync.commitExactPatch(patch, {
+          meta: journalMeta(request),
+        });
+      }
       const contents = jupyterNotebookContents(
         sync.get_doc() as DBDocument,
         notebook,

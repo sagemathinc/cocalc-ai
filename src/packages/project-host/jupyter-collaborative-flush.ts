@@ -119,7 +119,9 @@ async function readBytes(
 // When the newest edit in the notebook's live history was made (ms): the
 // latest wall time of any version (with several heads, or an author clock
 // that went back, the newest version is not necessarily the latest).
-function lastEditMs(doc: SyncDB): number {
+export function lastEditMs(
+  doc: Pick<SyncDB, "versions" | "wallTime" | "patchTime">,
+): number {
   let last = 0;
   for (const version of doc.versions()) {
     last = Math.max(last, doc.wallTime(version) ?? doc.patchTime(version));
@@ -239,7 +241,7 @@ export class NotebookCollectConflict extends Error {
 }
 
 // When the file on disk was last modified (ms), if that can be told.
-async function diskModifiedMs(
+export async function diskModifiedMs(
   filesystem: FilesystemClient,
   notebook_path: string,
 ): Promise<number | undefined> {

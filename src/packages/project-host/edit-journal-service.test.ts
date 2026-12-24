@@ -52,7 +52,7 @@ describe("project-host edit journal", () => {
         },
       ],
     });
-    const patch = __test__.notebookPatch(
+    const { patch } = __test__.notebookPatch(
       current,
       {
         path: "/home/user/a.ipynb",
