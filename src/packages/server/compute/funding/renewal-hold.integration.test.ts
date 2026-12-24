@@ -14,6 +14,7 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { toDecimal } from "@cocalc/util/money";
 import { getComputeVmById } from "../db";
 import { getComputeVolumeById } from "../volume-db";
+import { handleComputeWork } from "../worker";
 import { withFundingAccountTransaction } from "./backing";
 import { createCourseFundingPoolInTransaction } from "./pools";
 import { auditFundingSnapshot } from "./reconciliation";
@@ -40,17 +41,27 @@ import {
 } from "./volume-funding";
 import * as exposure from "./exposure";
 import { elapse, observeRunning } from "./__tests__/elapse";
-import { setPolicy } from "./__tests__/policy-source";
+import {
+  setPolicy,
+  setPolicyReadinessFailure,
+} from "./__tests__/policy-source";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 
 jest.mock("@cocalc/server/project-host/admission", () =>
   require("./__tests__/policy-source").mockPolicySource(),
 );
+jest.mock("../provider", () => ({
+  inspectProviderComputeVolume: async () => ({ size_gb: 1, users: [] }),
+}));
+let payerIsDown = false;
 jest.mock("@cocalc/server/bay-directory", () => ({
-  resolveAccountHomeBay: async () => ({
-    home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
-  }),
+  resolveAccountHomeBay: async () => {
+    if (payerIsDown) throw new Error("timeout");
+    return {
+      home_bay_id: require("@cocalc/server/bay-config").getConfiguredBayId(),
+    };
+  },
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({ compute_vm_course_funding_enabled: true }),
@@ -86,7 +97,10 @@ afterAll(async () => {
 
 const GB_HOUR = 0.05 / 730; // 0.05 per GB-month
 
-async function course(amount_usd: string) {
+async function course(
+  amount_usd: string,
+  lane: "prepaid" | "postpaid" = "prepaid",
+) {
   const payer = randomUUID();
   const student = randomUUID();
   fixtures.add(payer, student);
@@ -108,7 +122,7 @@ async function course(amount_usd: string) {
         course_project_id: randomUUID(),
         course_instance_id: randomUUID(),
         currency: "USD",
-        lane: "prepaid",
+        lane,
         amount_usd,
         allow_overcommit: false,
         starts_at: new Date(Date.now() - 1000).toISOString(),
@@ -192,8 +206,10 @@ async function vmFixture(
   storage: number,
   amount_usd = "10",
   provider: "gcp" | "nebius" = "nebius",
+  lane: "prepaid" | "postpaid" = "prepaid",
+  of?: Course,
 ) {
-  const c = await course(amount_usd);
+  const c = of ?? (await course(amount_usd, lane));
   const id = randomUUID();
   await insertVm(c, id, {
     provider,
@@ -445,6 +461,104 @@ it("an exhausted grant still ends service: the VM stops, and the disk is kept bu
   expect(await work(f.id)).toEqual([]);
   expect(await budgets(f)).toMatchObject({ left: 0, pool: 0, grant: 0 });
 }, 120_000);
+
+describe("a payer that doesn't answer", () => {
+  afterEach(() => {
+    payerIsDown = false;
+  });
+
+  it("doesn't end the service of a disk before the time that is reserved is over", async () => {
+    const f = await volumeFixture(0.01);
+    const ended = async () =>
+      (await f.read()).metadata!.billing.course_funding.service_ended_at;
+    const vmIs = async () => (await getComputeVmById(f.vm))!.desired_state;
+    // (also when it is to be renewed)
+    for (const minutes of [0, 15.5]) {
+      await elapse([f.payer, f.student], minutes);
+      payerIsDown = true;
+      await expect(f.sweep()).rejects.toThrow("timeout");
+      expect(await ended()).toBeUndefined();
+      await expect(
+        handleComputeWork({
+          resource_kind: "volume",
+          resource_id: f.id,
+          action: "reconcile_volume",
+          payload: {},
+        } as any),
+      ).rejects.toThrow("timeout");
+      await enqueueCourseVolumeDeadlines();
+      expect(await ended()).toBeUndefined();
+      expect(await vmIs()).toBe("running");
+    }
+    // it answers again: renewed
+    payerIsDown = false;
+    await f.sweep();
+    await elapse([f.payer, f.student], 10);
+    await enqueueCourseVolumeDeadlines();
+    expect(await ended()).toBeUndefined();
+    // it doesn't until the reserved time is over
+    payerIsDown = true;
+    await elapse([f.payer, f.student], 6);
+    await enqueueCourseVolumeDeadlines();
+    expect(await ended()).toBeDefined();
+    expect(await vmIs()).toBe("stopped");
+  });
+
+  it("doesn't stop a VM before the time that is reserved is over", async () => {
+    const f = await vmFixture(1, 0.01);
+    const action = async () => await enforceCourseVmFunding(await f.read());
+    for (const minutes of [0, 15.5]) {
+      await elapse([f.payer, f.student], minutes);
+      payerIsDown = true;
+      expect(await action()).toBeUndefined();
+    }
+    payerIsDown = false;
+    expect(await action()).toBeUndefined();
+    payerIsDown = true;
+    await elapse([f.payer, f.student], 10);
+    expect(await action()).toBeUndefined();
+    await elapse([f.payer, f.student], 6);
+    expect(await action()).toBe("stop");
+  });
+
+  it("nor does a payment provider that doesn't, but one that says the payer has no payment method", async () => {
+    const f = await vmFixture(1, 0.01, "10", "nebius", "postpaid");
+    const action = async () => await enforceCourseVmFunding(await f.read());
+    setPolicyReadinessFailure(f.payer, new Error("timeout"));
+    try {
+      for (const minutes of [0, 15.5]) {
+        await elapse([f.payer, f.student], minutes);
+        expect(await action()).toBeUndefined();
+      }
+      // (nothing new is authorized)
+      await expect(
+        vmFixture(1, 0.01, "10", "nebius", "postpaid", f),
+      ).rejects.toMatchObject({ code: "funding_unavailable" });
+      // (it can't be renewed)
+      await elapse([f.payer, f.student], 5);
+      expect(await action()).toBe("stop");
+    } finally {
+      setPolicyReadinessFailure(f.payer);
+    }
+    const g = await vmFixture(1, 0.01, "10", "nebius", "postpaid");
+    setPolicy(g.payer, { has_payment_method: false });
+    expect(await enforceCourseVmFunding(await g.read())).toBe("stop");
+  });
+
+  it("isn't one that refuses: that ends at once", async () => {
+    const disk = await volumeFixture(0.01);
+    const vm = await vmFixture(1, 0.01);
+    await getPool().query(
+      "UPDATE compute_funding_grants SET state='revoked' WHERE id=ANY($1::uuid[])",
+      [[disk.source.grant_id, vm.source.grant_id]],
+    );
+    await disk.sweep();
+    expect(
+      (await disk.read()).metadata!.billing.course_funding.service_ended_at,
+    ).toBeDefined();
+    expect(await enforceCourseVmFunding(await vm.read())).toBe("stop");
+  });
+});
 
 it("refuses a renewal that needs more than the grant has left, and changes nothing", async () => {
   const f = await volumeFixture(0.05);

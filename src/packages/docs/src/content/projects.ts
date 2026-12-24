@@ -454,8 +454,12 @@ current.
 
 Compute and the Windows license stop accruing when a VM is stopped. The
 persistent boot disk and any independent home volume remain billable. Running
-VMs stop when funding is unavailable, and site retention policy may eventually
-delete an unfunded VM and its boot disk.
+VMs stop when funding is unavailable. If your account can't pay for the disk of
+a stopped VM or for a home volume either, CoCalc keeps it for a limited time and
+then deletes it. That time begins with a notification to you that has the date
+and says what you can do. You get another one 7 days before and 1 day before, if
+the time is that long. The VM and volume tables and \`cocalc vm list\` show the
+date too. Nothing is deleted once your account can pay for it again.
 
 ## Persistent Linux home volumes
 
