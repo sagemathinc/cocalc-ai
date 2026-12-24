@@ -246,7 +246,9 @@ describe.each(both)("%s", (provider) => {
     });
 
     it("isn't asked about if the stop succeeds", async () => {
-      api.stop.mockResolvedValue(provider === "gcp" ? [{}] : { wait });
+      api.stop.mockResolvedValue(
+        provider === "gcp" ? [{ name: "op", status: "DONE" }] : { wait },
+      );
       expect(await stops(provider)).toBe("stopped");
       expect(api.get).not.toHaveBeenCalled();
     });

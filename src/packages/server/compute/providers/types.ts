@@ -194,8 +194,13 @@ export interface ManagedComputeProviderAdapter {
     config: ComputeVmConfig,
     subnetwork: string | undefined,
   ): Promise<void>;
-  /** Delete the instance and its boot disk, keeping any home volume. */
-  deleteVm(runtime: HostRuntime, creds: any): Promise<void>;
+  /** Delete the instance and its boot disk, keeping any home volume. Between the
+   * two it must call `assertGone`, which throws if the instance still exists. */
+  deleteVm(
+    runtime: HostRuntime,
+    creds: any,
+    assertGone: () => Promise<void>,
+  ): Promise<void>;
   /** Change the machine type of a stopped instance in place. Only called
    * when capabilities.machineTypeChange is "in-place". */
   setMachineType?(
