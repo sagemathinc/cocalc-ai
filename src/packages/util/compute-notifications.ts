@@ -20,14 +20,19 @@ export interface ComputeResourceNotice {
   resource_kind: "vm" | "volume";
   resource_name: string;
   action: "stop" | "delete";
-  /** scheduled: it will be deleted, as its owner's account can't pay for it, for
-   * these reasons (only this has the three fields after it) */
+  /** scheduled: it will be deleted, as its owner's account, or the course that paid for
+   * it, can't pay for it. Only this has the fields down to no_reservation: for the
+   * owner's account no_funding (the reasons) and keep_days, for a course recipient */
   phase: "requested" | "completed" | "scheduled";
   no_funding?: NoFundingReason[];
-  /** how long it is kept after this notice at least, and the date that the owner was
-   * told before, if any. The home bay decides about the date (see the receipt). */
+  /** how long it is kept after this notice at least. The home bay decides about the
+   * date (see the receipt). */
   keep_days?: number;
+  /** the date that the owner was told before, if any; for a course the date itself */
   delete_at?: string;
+  recipient?: "student" | "instructor";
+  /** The course never had a reservation for it: more credit doesn't help. */
+  no_reservation?: boolean;
   observed_at: string;
   /** Why CoCalc stopped or deleted it, when not the user or a schedule. */
   reason?: "spot_price_above_max" | "no_funding";

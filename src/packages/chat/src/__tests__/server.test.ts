@@ -18,6 +18,7 @@ import {
   acquireChatSyncDB,
   CHAT_SYNCDB_DEFAULT_READY_TIMEOUT_MS,
   canonicalChatPath,
+  getChatSyncDBCounts,
   releaseChatSyncDB,
 } from "../server";
 
@@ -70,8 +71,13 @@ describe("chat SyncDB pool", () => {
       expect.objectContaining({ path: "/home/user/nested/test.chat" }),
     );
 
+    const { open } = getChatSyncDBCounts();
+    expect(getChatSyncDBCounts().inUse).toBe(1);
     await releaseChatSyncDB(opts.project_id, opts.path);
     await releaseChatSyncDB(opts.project_id, "/home/user/nested/test.chat");
+    // released, but still open for a while
+    expect(getChatSyncDBCounts()).toEqual({ open, inUse: 0 });
+    expect(open).toBeGreaterThan(0);
   });
 
   it("times out a stalled open and releases its lease", async () => {

@@ -430,23 +430,20 @@ export async function createExternalCredential({
         selector: normalized,
         metadataKey: defaultMetadataKey,
       });
-      // Only a genuinely first credential establishes a new default. Existing
-      // active credentials are migrated above, and a revoked designation is a
-      // tombstone that Add must not silently replace.
-      if (!designated) {
-        const { rows } = await client.query<{ exists: boolean }>(
-          `SELECT EXISTS(
-             SELECT 1 FROM external_credentials
-             WHERE ${ownershipClause(1)}
-           ) AS exists`,
-          [...selectorValues(normalized)],
+      // A new sign-in becomes the default if there is none, or if the default
+      // was removed. It never replaces a default that is still active; without
+      // a sign-in, a removed default stays designated, so that no other
+      // credential is used in its place unasked.
+      if (!designated || designated.revoked != null) {
+        await client.query(
+          `
+UPDATE external_credentials
+SET metadata = COALESCE(metadata, '{}'::jsonb) - $7::text
+WHERE ${ownershipClause(1)} AND metadata ? $7::text
+          `,
+          [...selectorValues(normalized), defaultMetadataKey],
         );
-        if (!rows[0]?.exists) {
-          insertedMetadata = {
-            ...metadata,
-            [defaultMetadataKey]: true,
-          };
-        }
+        insertedMetadata = { ...metadata, [defaultMetadataKey]: true };
       }
     }
     // Short-lived operation leases share this table so admission follows the
@@ -500,7 +497,7 @@ SET encrypted_payload=$2,
     updated=NOW()
 WHERE id=$1 AND revoked IS NULL
           `,
-          [duplicate.id, encryptedPayload, metadata],
+          [duplicate.id, encryptedPayload, insertedMetadata],
         );
         await client.query("COMMIT");
         return { id: duplicate.id, created: false };

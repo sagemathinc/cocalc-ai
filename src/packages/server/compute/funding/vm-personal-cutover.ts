@@ -78,6 +78,9 @@ export async function installPersonalVmFunding(
         funding_epoch: binding.funding_epoch,
         binding,
         history,
+        // (a restart the course's payer still reserves for, to be released:
+        //  releaseAbandonedCourseRestarts)
+        restart: old.restart,
       }),
       JSON.stringify({
         total_bytes: 0,
