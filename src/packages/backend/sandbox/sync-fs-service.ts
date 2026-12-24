@@ -373,6 +373,11 @@ export class SyncFsService extends EventEmitter {
   private leftToPage = new Map<string, NodeJS.Timeout>();
   // the records that this process wrote (their hashes)
   private recorded = new LRU<string, string>({ max: 1000 });
+  // Files that were opened with a text that the history doesn't have: its hash
+  // (it isn't a change made since then), and the last entry before opening.
+  private openedUnknown = new LRU<string, { sha256: string; seq: number }>({
+    max: 1000,
+  });
   private readonly leftToPageMs: number;
   private suppressOnce: Map<string, SuppressWriteMarker> = new Map();
   private conatClient?: any;
@@ -654,6 +659,7 @@ export class SyncFsService extends EventEmitter {
     if (!this.canInitMeta(meta)) return true;
     const string_id = this.syncStringId(meta);
     const codec = this.resolveCodec(meta);
+    this.openedUnknown.delete(path);
     try {
       // Always reconcile local snapshot state against the actual patch stream.
       // A cached filesystem snapshot may exist even when history is empty
@@ -691,7 +697,12 @@ export class SyncFsService extends EventEmitter {
           // The history doesn't have these bytes, or it isn't known at which
           // version: the file has another text and an older time than the
           // history, or it isn't valid UTF-8. That it was opened doesn't make
-          // it a save, so the next save has to ask.
+          // it a save, so the next save has to ask. Until then a late event
+          // about the same bytes is no news (see takeInNow).
+          this.openedUnknown.set(path, {
+            sha256: sha256(bytes),
+            seq: lastSeq,
+          });
           return;
         }
         this.setSavedFile(
@@ -926,6 +937,7 @@ export class SyncFsService extends EventEmitter {
     // What was written before is of no interest anymore.
     if (written != null) this.store.deleteWrittenFile(path, written);
     this.recorded.set(path, saved.sha256);
+    this.openedUnknown.delete(path);
     const left = this.leftToPage.get(path);
     if (left != null) {
       clearTimeout(left);
@@ -1121,6 +1133,21 @@ export class SyncFsService extends EventEmitter {
       if (saved == null && opening) return { status: "none" };
       base = saved != null ? history.textOf(saved) : undefined;
       if (base == null) {
+        const opened = this.openedUnknown.get(path);
+        if (forPage) {
+          // from now on it is up to this page, or to the timer of leaveToPage
+          this.openedUnknown.delete(path);
+        } else if (
+          opened != null &&
+          // The watcher can report a write from just before the file was
+          // opened.
+          (opened.sha256 === hash ||
+            // A new change would replace what somebody typed meanwhile.
+            (!deleted && history.typedAfter(opened.seq)))
+        ) {
+          // The next save keeps both texts.
+          return { status: "unproven", sha256: hash };
+        }
         if (this.leaveToPage(path, meta, forPage)) {
           return { status: "unproven", sha256: hash };
         }

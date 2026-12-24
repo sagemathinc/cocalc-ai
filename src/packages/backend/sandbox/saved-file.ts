@@ -251,6 +251,13 @@ export class TextHistory {
     }
   }
 
+  /** If there is an entry after seq that isn't a change of the file. */
+  typedAfter(seq: number): boolean {
+    return this.messages.some(
+      (x) => x.seq > seq && !x.mesg.is_snapshot && x.mesg.meta?.disk == null,
+    );
+  }
+
   /** The time of the newest entry up to seq, or undefined without one. */
   timeOfSeq(seq: number): number | undefined {
     let newest: number | undefined;
