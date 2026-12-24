@@ -3625,12 +3625,16 @@ export function ProjectComputeVms({
     if (!stop) return;
     setError(undefined);
     try {
-      await webapp_client.conat_client.hub.compute.stopVmWithoutSaving({
-        id_or_name: vm.id,
-        stop_id: stop.id,
-        last_good_save_at,
-        idempotency_key: uuid(),
+      const completed = await runFreshAuthAction(async () => {
+        await webapp_client.conat_client.hub.compute.stopVmWithoutSaving({
+          id_or_name: vm.id,
+          stop_id: stop.id,
+          last_good_save_at,
+          idempotency_key: uuid(),
+          browser_id: webapp_client.browser_id,
+        });
       });
+      if (!completed) return;
       await load();
     } catch (err) {
       // (load clears the error, and what is shown may be what was refused)

@@ -171,7 +171,7 @@ Table({
     },
     stop_attempt_at: {
       type: "timestamp",
-      desc: "When the final save was last attempted. Null: not yet, or not since nobody pays.",
+      desc: "When the final save was last attempted. Null: not yet, not since nobody pays, or not since the owner had it saved meanwhile: the next try is due.",
     },
     stop_attempts: {
       type: "integer",

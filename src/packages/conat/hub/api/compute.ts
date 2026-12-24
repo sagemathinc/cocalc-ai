@@ -120,8 +120,10 @@ export interface ComputeVmCloudHome {
   stop: {
     /** for stopVmWithoutSaving */
     id: string;
-    /** that save fails: the VM runs on, and is charged */
+    /** that save fails, or doesn't get done: the VM runs on, and is charged */
     fails: boolean;
+    /** it failed, but /home was saved since, and it is tried again now */
+    saved: boolean;
     /** the owner has agreed to a stop without it */
     agreed: boolean;
     /** nobody pays for the VM: it will be stopped in any case */
@@ -542,6 +544,8 @@ export interface ComputeApi
    * stop, or the last good save, that the owner was shown. */
   stopVmWithoutSaving: (opts: {
     account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
     id_or_name: string;
     stop_id: string;
     last_good_save_at: string | Date | null;

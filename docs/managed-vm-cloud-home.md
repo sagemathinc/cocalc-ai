@@ -391,7 +391,9 @@ deleted, and gets a new one. Why it was let go is written with it
 nothing is given up.
 
 The tries of a stop are counted by themselves (`stop_attempts`): a save that works while
-the stop waits doesn't begin the count anew. After 5 of them, or if the stop takes 2 hours
+the stop waits doesn't begin the count anew. If the owner asked for that save while the
+server is paid, the next try is due at once: whoever has repaired the cause doesn't go on
+paying until it would be. A save by the timer doesn't do that. After 5 of them, or if the stop takes 2 hours
 for whatever reason, `cloudHomeSaveHealth` says
 `stop_fails`, and the owner and the admins must be told that the VM still runs and costs.
 
@@ -506,11 +508,13 @@ something. Everyone who sees the VM sees that; only its owner has the buttons:
   `nextSaveAt` says that a save is due, until one was tried: one that was begun after that, or
   that failed before it could begin. Whoever runs the timer must give `saveCloudHome` the
   trigger `owner` if `saveRequested` says so: only that also tries what waits for the owner.
-  It is refused if only an operator can help; then the page offers a support request.
+  While a stop waits, a save that worked also makes its next try due, and the page says that
+  the VM is being stopped. It is refused if only an operator can help; then the page offers a support request.
 - **Stop without saving** (`stopVmWithoutSaving`) is offered while a stop waits because its
   save fails. The owner first sees when the last good save was and that all later changes are
   lost. The stop and that time are sent along, so if either has changed, it is refused
-  (`agreeToLoseUnsaved`). An agent can't do this for its owner. The VM's reconcile is queued,
+  (`agreeToLoseUnsaved`). It needs a fresh sign-in, like deleting a VM, and an agent can't
+  do it for its owner. The VM's reconcile is queued,
   but not if one is queued already or runs. So a stop that waits must look at the row at
   least every minute, whatever `try_again_at` says.
 

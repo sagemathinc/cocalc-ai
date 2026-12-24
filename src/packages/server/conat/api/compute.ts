@@ -2923,6 +2923,8 @@ async function saveVmHomeLocal(opts: {
 
 async function stopVmWithoutSavingLocal(opts: {
   account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
   id_or_name: string;
   stop_id: string;
   last_good_save_at: string | Date | null;
@@ -2936,6 +2938,12 @@ async function stopVmWithoutSavingLocal(opts: {
   }
   const idempotency_key = normalizeIdempotencyKey(opts.idempotency_key);
   const vm = await resolveOwned(accountId, opts.id_or_name);
+  // (like deleting the VM: files are lost)
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
   await stopCloudHomeWithoutSave(vm, {
     account_id: accountId,
     stop_id: opts.stop_id,
@@ -3715,8 +3723,16 @@ export async function saveVmHome(opts: Parameters<typeof saveVmHomeLocal>[0]) {
   );
 }
 export async function stopVmWithoutSaving(
-  opts: Parameters<typeof stopVmWithoutSavingLocal>[0],
+  opts: Parameters<typeof stopVmWithoutSavingLocal>[0] & {
+    agent_auth?: ComputeAgentAuth;
+  },
 ) {
+  if (opts.agent_auth) {
+    throw Object.assign(
+      new Error("an agent cannot give up the unsaved files of a managed VM"),
+      { code: 403 },
+    );
+  }
   return (
     (await routeComputeOwnerMutation("stopVmWithoutSaving", opts)) ??
     stopVmWithoutSavingLocal(opts)

@@ -31,6 +31,13 @@ import { requestCloudHomeSave } from "./status";
 import { releaseCloudVolumeInstance } from "./volumes";
 
 jest.mock("@cocalc/server/messages/admin-alert");
+const SESSION = "@cocalc/server/conat/api/dangerous-session-auth";
+const mockFreshAuth = jest.fn();
+jest.mock("@cocalc/server/conat/api/dangerous-session-auth", () => ({
+  ...jest.requireActual("@cocalc/server/conat/api/dangerous-session-auth"),
+  requireDangerousSessionAuth: (opts) => mockFreshAuth(opts),
+}));
+beforeEach(() => mockFreshAuth.mockReset());
 
 useCloudHomeDatabase();
 
@@ -64,11 +71,11 @@ const seen = async (vm: Vm) => {
 const save = (vm: Vm, account_id = vm.owner) =>
   saveVmHome({ account_id, id_or_name: vm.id });
 
-const finalSave = (server: FakeServer) =>
+const finalSave = (server: FakeServer, paid_ms = Infinity) =>
   finalSaveCloudHome(server, {
     controllerPublicKey: `ssh-ed25519 ${"A".repeat(68)} hub`,
     usd_per_hour: 2,
-    paidTimeLeft: async () => Infinity,
+    paidTimeLeft: async () => paid_ms,
     stillWanted: async () => true,
   });
 
@@ -152,6 +159,8 @@ test("only the VM's owner can have it saved, which is due then until it was trie
   await expect(save(vm, randomUUID())).rejects.toThrow("not found");
   expect(await seen(vm)).toMatchObject({ save_requested: false });
   expect((await save(vm)).cloud_home).toMatchObject({ save_requested: true });
+  // (nothing is lost by it)
+  expect(mockFreshAuth).not.toHaveBeenCalled();
   const due = async () => nextSaveAt(await volumeOf(vm))!.valueOf();
   expect(await due()).toBeLessThanOrEqual(Date.now());
   await saveCloudHome(server, "owner");
@@ -188,6 +197,17 @@ test("only the VM's owner can have it saved, which is due then until it was trie
   );
 });
 
+test("a stop that hasn't failed is no stop that was repaired", async () => {
+  const { vm } = await saved();
+  const stop = `stop_instance=restored_instance, stop_id=gen_random_uuid(),
+    stop_requested_at=NOW()`;
+  await setVolume(vm, stop);
+  expect((await seen(vm))!.stop).toMatchObject({ fails: false, saved: false });
+  // (after one that failed, its next try has begun)
+  await setVolume(vm, "stop_attempts=6, stop_attempt_at=NOW()");
+  expect((await seen(vm))!.stop).toMatchObject({ saved: true });
+});
+
 test("a stop goes on without the save only as the owner was shown it", async () => {
   const { vm, volume, server } = await saved();
   await stopVm({
@@ -202,6 +222,7 @@ test("a stop goes on without the save only as the owner was shown it", async () 
   expect(shown.stop).toEqual({
     id: expect.any(String),
     fails: true,
+    saved: false,
     agreed: false,
     unpaid: false,
   });
@@ -232,7 +253,25 @@ test("a stop goes on without the save only as the owner was shown it", async () 
   expect(await work(vm)).toEqual(["reconcile"]);
 
   await getPool().query("UPDATE compute_resource_work SET state='done'");
-  expect((await agree()).cloud_home).toMatchObject({ stop: { agreed: true } });
+  // without a fresh sign-in, or by an agent, whatever else it says
+  mockFreshAuth.mockImplementationOnce(
+    jest.requireActual(SESSION).requireDangerousSessionAuth,
+  );
+  await expect(agree()).rejects.toMatchObject({ code: "fresh_auth_required" });
+  mockFreshAuth.mockReset();
+  const agent_auth = { account_id: vm.owner } as any;
+  for (const agent of [{ agent_auth }, { agent_auth, account_id: undefined }]) {
+    await expect(agree(agent)).rejects.toMatchObject({ code: 403 });
+  }
+  expect(mockFreshAuth).not.toHaveBeenCalled();
+  expect(await seen(vm)).toMatchObject({ stop: { agreed: false } });
+  expect(await work(vm)).toEqual(["reconcile"]);
+
+  const agreed = await agree({ browser_id: "browser" });
+  expect(agreed.cloud_home).toMatchObject({ stop: { agreed: true } });
+  expect(mockFreshAuth).toHaveBeenCalledWith(
+    expect.objectContaining({ account_id: vm.owner, browser_id: "browser" }),
+  );
   // (the stop is looked at again, by what the VM is meant to be by then)
   expect(await work(vm)).toEqual(["reconcile", "reconcile"]);
   expect(await finalSave(server)).toMatchObject({
@@ -265,4 +304,105 @@ test("an agreement is over with the next good save", async () => {
   server.write("more.txt");
   await saveCloudHome(server, "timer");
   expect((await seen(vm))!.stop).toMatchObject({ agreed: false, fails: false });
+});
+
+describe("the owner repairs what a stop waits for, and has it saved", () => {
+  const pushes = (volume: FakeR2) =>
+    volume.runs.filter(({ op }) => op === "push").length;
+
+  /** its next try would be due in an hour */
+  async function waiting() {
+    const s = await saved();
+    s.volume.say(FAILS);
+    await finalSave(s.server);
+    await setVolume(s.vm, "stop_attempts=5");
+    expect((await seen(s.vm))!.stop).toMatchObject({
+      fails: true,
+      saved: false,
+    });
+    return s;
+  }
+
+  const later = (result: object) =>
+    (result as { try_again_at: Date }).try_again_at.valueOf() - Date.now();
+
+  test("the stop goes on at once, and the page says so", async () => {
+    const { vm, volume, server } = await waiting();
+    expect(later(await finalSave(server))).toBeGreaterThan(50 * 60_000);
+    volume.say({});
+    await save(vm);
+    await saveCloudHome(server, "owner");
+    expect(await seen(vm)).toMatchObject({
+      failing_since: null,
+      stop: { saved: true },
+    });
+    // (nobody has gone on with it for hours)
+    await setVolume(vm, "last_push_at=NOW()-interval '3 hours'");
+    expect((await seen(vm))!.stop).toMatchObject({ fails: true, saved: false });
+    server.write("later.txt");
+    expect(await finalSave(server)).toMatchObject({
+      action: "stop",
+      because: "saved",
+    });
+    expect(volume.files).toContain("later.txt");
+  });
+
+  test("a save by the timer doesn't do that", async () => {
+    const { vm, volume, server } = await waiting();
+    volume.say({});
+    expect(await saveCloudHome(server, "timer")).toEqual({ kind: "saved" });
+    expect((await seen(vm))!.stop).toMatchObject({ fails: true, saved: false });
+    const before = pushes(volume);
+    expect(later(await finalSave(server))).toBeGreaterThan(50 * 60_000);
+    expect(pushes(volume)).toBe(before);
+  });
+
+  test("the next try fails again: it waits as before", async () => {
+    const { vm, volume, server } = await waiting();
+    volume.say({});
+    await saveCloudHome(server, "owner");
+    volume.say(FAILS);
+    const result = await finalSave(server);
+    expect(result).toMatchObject({ action: "keep-running" });
+    expect(later(result)).toBeGreaterThan(50 * 60_000);
+    expect(await seen(vm)).toMatchObject({
+      failing_since: expect.any(Date),
+      stop: { fails: true, saved: false },
+    });
+    expect((await volumeOf(vm)).stop_attempts).toBe(6);
+  });
+
+  test("two clicks at once are one save and one try", async () => {
+    const { vm, volume, server } = await waiting();
+    volume.say({});
+    const before = pushes(volume);
+    await Promise.all([save(vm), save(vm)]);
+    await saveCloudHome(server, "owner");
+    expect(await seen(vm)).toMatchObject({ save_requested: false });
+    expect(nextSaveAt(await volumeOf(vm))!.valueOf()).toBeGreaterThan(
+      Date.now(),
+    );
+    volume.say(FAILS);
+    await finalSave(server);
+    expect(pushes(volume)).toBe(before + 2);
+    expect(later(await finalSave(server))).toBeGreaterThan(50 * 60_000);
+    expect(pushes(volume)).toBe(before + 2);
+  });
+
+  test("while nobody pays, it brings no more time", async () => {
+    const { vm, volume, server } = await waiting();
+    await finalSave(server, 0);
+    const { stop_attempt_at } = await volumeOf(vm);
+    expect(stop_attempt_at).not.toBeNull();
+    volume.say({});
+    await saveCloudHome(server, "owner");
+    expect((await volumeOf(vm)).stop_attempt_at).toEqual(stop_attempt_at);
+    // nor does a save without a stop begin one
+    const other = await saved();
+    await saveCloudHome(other.server, "owner");
+    expect(await volumeOf(other.vm)).toMatchObject({
+      stop_instance: null,
+      stop_attempt_at: null,
+    });
+  });
 });

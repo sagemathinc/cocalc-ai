@@ -986,6 +986,7 @@ export async function confirmCloudVolumeSave(
     bytes_added,
     home_bytes = null,
     duration_ms,
+    by_owner = false,
   }: {
     reported: ReportedHead | undefined;
     /** the push says that the folder is what `reported` has, so it saved nothing */
@@ -994,6 +995,8 @@ export async function confirmCloudVolumeSave(
     /** what the files take on the disk, if it could be measured */
     home_bytes?: number | null;
     duration_ms: number;
+    /** the owner asked for it */
+    by_owner?: boolean;
   },
   readHead: ReadHead = readCloudVolumeHeadOnHub,
 ): Promise<SaveResult> {
@@ -1058,6 +1061,14 @@ export async function confirmCloudVolumeSave(
       discard_agreed_at: null,
       discard_agreed_by: null,
       discard_shown_save_at: null,
+      // Whoever repaired what a paid stop waits for doesn't go on paying until its next
+      // try would be due. (Unpaid it is due every 2 minutes, and null would give more
+      // unpaid time.)
+      ...(by_owner &&
+      v.stop_instance === instance &&
+      !(v.unpaid_instance === instance && v.unpaid_counted_at)
+        ? { stop_attempt_at: null }
+        : {}),
       ...ALL_WELL,
     }),
   );

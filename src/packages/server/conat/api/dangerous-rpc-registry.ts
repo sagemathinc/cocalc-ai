@@ -437,7 +437,7 @@ export const DANGEROUS_RPC_DECISIONS: Record<string, DangerousRpcDecision> = {
     reason: "saves the cloud /home of an owned VM earlier than by its timer",
   },
   "compute.stopVmWithoutSaving": {
-    decision: "fresh-auth-not-required",
+    decision: "fresh-auth-required",
     reason:
       "lets the stop of an owned VM go on without the save of /home that fails; the last good save is kept",
   },

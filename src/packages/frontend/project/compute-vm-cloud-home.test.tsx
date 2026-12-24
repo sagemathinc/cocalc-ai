@@ -33,11 +33,17 @@ const WELL: ComputeVmCloudHome = {
   needs_larger_disk: null,
 };
 const FAILS = {
-  failing_since: new Date(),
+  failing_since: new Date(Date.now() - 2 * HOUR),
   why: "no route to host",
   lasting: true,
 };
-const STOP = { id: "stop-1", fails: true, agreed: false, unpaid: false };
+const STOP = {
+  id: "stop-1",
+  fails: true,
+  agreed: false,
+  saved: false,
+  unpaid: false,
+};
 
 const vm = (patch: Partial<ComputeVmCloudHome> = {}, name = "gpu") =>
   ({
@@ -137,6 +143,9 @@ test("saves that fail: since when, why, and what to do", async () => {
   const [one, two, three] = screen.getAllByRole("alert");
   expect(one).toHaveTextContent("The files of one aren't being saved");
   expect(one).toHaveTextContent(SAVED.toLocaleString());
+  expect(one).toHaveTextContent(
+    `Saves have failed since ${FAILS.failing_since.toLocaleString()}`,
+  );
   expect(one).toHaveTextContent("The reason: no route to host.");
   expect(one).toHaveTextContent("CoCalc goes on trying");
   expect(two).toHaveTextContent("fixed on the VM");
@@ -182,6 +191,35 @@ test("a stop goes on without a save only after the owner saw what is lost", asyn
   );
   expect(onStopWithoutSaving).toHaveBeenCalledWith(v);
 });
+
+test("saved while a stop waits: said so, and not that it can't be saved", () => {
+  const stop = { ...STOP, saved: true };
+  problems([
+    vm({ stop }, "one"),
+    { ...vm({ stop }, "two"), desired_state: "deleted" },
+  ]);
+  const [one, two] = screen.getAllByRole("alert");
+  expect(one).toHaveTextContent(/^Saved. one is being stopped now.$/);
+  expect(two).toHaveTextContent(/^Saved. two is being deleted now.$/);
+  expect(buttons()).toEqual([]);
+  saves(vm({ stop }));
+  expect(screen.getByText("Saving the files before it stops")).toBeVisible();
+});
+
+test.each([false, true])(
+  "the timer has saved, but the stop's own save isn't done (unpaid: %s)",
+  (unpaid) => {
+    problems([vm({ stop: { ...STOP, unpaid } })]);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("gpu is not stopped yet");
+    expect(alert).toHaveTextContent("saved once more before that");
+    expect(alert).toHaveTextContent(unpaid ? "within an hour" : "it runs on");
+    expect(alert).not.toHaveTextContent("can't be saved");
+    expect(alert).not.toHaveTextContent("have failed since");
+    // (to try at once)
+    expect(buttons()[0]).toBe("Save now the files of gpu");
+  },
+);
 
 test("nothing was ever saved, or the VM is to be deleted: said so", async () => {
   const user = userEvent.setup();

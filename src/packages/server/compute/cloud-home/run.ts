@@ -613,6 +613,7 @@ export async function saveCloudHome(
         bytes_added,
         home_bytes: await sizeOfHome(server, volume, outcome.head, timeLeft()),
         duration_ms,
+        by_owner: trigger === "owner",
       },
       readHead,
     );

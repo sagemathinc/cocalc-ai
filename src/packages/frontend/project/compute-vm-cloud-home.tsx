@@ -81,7 +81,7 @@ export function VmCloudHomeSaves({
       {on_server && !stop && home.failing_since && (
         <Text type="warning">The last save failed</Text>
       )}
-      {stop && !stop.fails && !stop.agreed && (
+      {stop && (stop.saved || !stop.fails) && !stop.agreed && (
         <Text>Saving the files before it stops</Text>
       )}
       {home.changes_lost && (
@@ -146,6 +146,14 @@ function CloudHomeProblem({
     );
   }
 
+  if (stop?.saved) {
+    return (
+      <Problem type="info" title={`Saved. ${vm.name} is being ${stopped} now.`}>
+        {null}
+      </Problem>
+    );
+  }
+
   const last = home.last_good_save_at ? (
     <>
       The last good save was at <When date={home.last_good_save_at} />.
@@ -154,6 +162,7 @@ function CloudHomeProblem({
     <>Nothing has been saved yet.</>
   );
   const fails = stop ? stop.fails : home.lasting;
+  const { failing_since } = home;
   return (
     <>
       {fails && (
@@ -162,7 +171,7 @@ function CloudHomeProblem({
           title={
             !stop
               ? `The files of ${vm.name} aren't being saved`
-              : stop.unpaid
+              : stop.unpaid && failing_since
                 ? `${vm.name} will be ${stopped} without saving its files`
                 : `${vm.name} is not ${stopped} yet`
           }
@@ -218,11 +227,22 @@ function CloudHomeProblem({
             )
           }
         >
-          {stop &&
-            (stop.unpaid
-              ? "Nobody pays for this VM any more, and its files can't be saved. CoCalc stops it within an hour, and what isn't saved by then is lost. "
-              : "Its files can't be saved. So that nothing is lost, it runs on, and is charged. ")}
+          {stop && (
+            <>
+              {failing_since
+                ? "Its files can't be saved. "
+                : "Its files have to be saved once more before that, and this isn't done yet. "}
+              {stop.unpaid
+                ? "Nobody pays for this VM any more: CoCalc stops it within an hour, and what isn't saved by then is lost. "
+                : "So that nothing is lost, it runs on, and is charged. "}
+            </>
+          )}
           {last} {!stop && "What changed since then is only on the VM. "}
+          {failing_since && (
+            <>
+              Saves have failed since <When date={failing_since} />.{" "}
+            </>
+          )}
           {home.why && <>The reason: {home.why}. </>}
           {waits_for === "owner"
             ? "This has to be fixed on the VM. After that, choose Save now."
