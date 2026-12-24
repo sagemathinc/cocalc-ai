@@ -46,6 +46,7 @@ import {
 import { trackBackendWatcher } from "../watcher-debug";
 import getLogger from "@cocalc/backend/logger";
 import { compressPatch, DiffMatchPatch } from "@cocalc/util/dmp";
+import { isEqual } from "lodash";
 import LRU from "lru-cache";
 
 const dmp = new DiffMatchPatch({ diffTimeout: 0.5 });
@@ -666,6 +667,39 @@ export class SyncFsService extends EventEmitter {
         requireComplete: true,
       });
       const hasHistory = heads.length > 0 || maxVersion > 0;
+      const isText = this.isTextMeta(meta);
+      const lastSeq = this.streamInfo.get(string_id)?.lastSeq ?? 0;
+      if (hasHistory && isText) {
+        const { status } = await this.takeIn(path, meta, { opening: true });
+        if (status === "failed") return false;
+        if (status !== "none") return true;
+      }
+      // What is in the file now, for the next time.
+      let headsFit = true;
+      const written = this.store.getWrittenFile(path);
+      const recordOpened = (
+        bytes: Buffer,
+        entry?: { entry: PatchId; seq: number } | false,
+      ) => {
+        if (!isText) return;
+        // the value of the history at heads, or the file after the difference
+        const value = this.store.get(path)?.content ?? "";
+        this.setSavedFile(
+          path,
+          {
+            sha256: sha256(bytes),
+            epoch: meta.history_epoch ?? 0,
+            seq: entry ? entry.seq : lastSeq,
+            time: Date.now(),
+            ...(entry
+              ? { version: "entry" as const, heads: [entry.entry] }
+              : headsFit && Buffer.from(value, "utf8").equals(bytes)
+                ? { version: "seq" as const, heads }
+                : {}),
+          },
+          written,
+        );
+      };
       if (hasHistory) {
         // Reconstruct the current document from the patch stream (respecting
         // snapshots) to avoid emitting orphaned/incorrect patches when the
@@ -687,6 +721,15 @@ export class SyncFsService extends EventEmitter {
           return false;
         } else {
           this.store.setContent(path, current);
+          if (isText) {
+            // Somebody can have typed between reading the heads and the text.
+            const now = await this.getStreamHeads({
+              project_id: meta.project_id,
+              string_id,
+              path: meta.syncPath,
+            });
+            headsFit = isEqual([...now.heads].sort(), [...heads].sort());
+          }
         }
       } else {
         // Explicitly reset to an empty baseline when stream history is empty.
@@ -705,13 +748,19 @@ export class SyncFsService extends EventEmitter {
             maxTimeMs,
           });
         }
+        if (isText) {
+          const bytes = await readWatchedFile(path, meta.containmentBase);
+          recordOpened(bytes);
+        }
         return true;
       }
 
+      let bytes: Buffer | undefined;
       let diskContent: string;
       let forceDiff = false;
       try {
-        diskContent = await readWatchedFileUtf8(path, meta.containmentBase);
+        bytes = await readWatchedFile(path, meta.containmentBase);
+        diskContent = bytes.toString("utf8");
       } catch (err: any) {
         if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
           throw err;
@@ -733,13 +782,16 @@ export class SyncFsService extends EventEmitter {
       );
       if (hasNonEmptyPatch(change.patch)) {
         const payload: ExternalChange = { ...change, deleted: false };
-        if (
-          !(await this.appendPatch({ ...meta, string_id }, "change", payload, {
-            expectedHeads: heads,
-          }))
-        ) {
-          return false;
-        }
+        const entry = await this.appendPatch(
+          { ...meta, string_id },
+          "change",
+          payload,
+          { expectedHeads: heads },
+        );
+        if (!entry) return false;
+        if (bytes != null) recordOpened(bytes, entry);
+      } else if (bytes != null) {
+        recordOpened(bytes);
       }
       return true;
     } catch (err) {
@@ -1161,6 +1213,15 @@ export class SyncFsService extends EventEmitter {
     return true;
   }
 
+  // Text documents only: for structured ones the watcher works as before.
+  private isTextMeta(meta?: WatchMeta): boolean {
+    return (
+      this.canInitMeta(meta) &&
+      meta.doctype?.type === "string" &&
+      !meta.doctype.patch_format
+    );
+  }
+
   private async withStream<T>(
     meta: { project_id: string; syncPath: string },
     fn: (stream: AStream<any>) => Promise<T>,
@@ -1213,6 +1274,14 @@ export class SyncFsService extends EventEmitter {
   async recordLocalDelete(path: string): Promise<void> {
     let change: ExternalChange = { deleted: true, content: "", hash: "" };
     const meta = this.pathStates.get(path)?.meta;
+    if (meta != null && this.isTextMeta(meta)) {
+      try {
+        await this.takeIn(path, meta, { deleted: true });
+      } catch (err) {
+        this.emit("error", err);
+      }
+      return;
+    }
     const codec = this.resolveCodec(meta);
     try {
       const computed = await this.externalChange(
@@ -1340,6 +1409,15 @@ export class SyncFsService extends EventEmitter {
       async () => {
         this.debounceTimers.delete(path);
         const meta = this.pathStates.get(path)?.meta;
+        if (meta != null && this.isTextMeta(meta)) {
+          this.clearSuppress(path);
+          try {
+            await this.takeIn(path, meta, { deleted: event === "unlink" });
+          } catch (err) {
+            this.emit("error", err);
+          }
+          return;
+        }
         const codec = this.resolveCodec(meta);
         if (event === "unlink") {
           try {

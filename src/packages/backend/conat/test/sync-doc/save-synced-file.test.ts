@@ -615,4 +615,98 @@ describe("saveSyncedFile", () => {
     }
     await expect(readFile(disk)).rejects.toMatchObject({ code: "ENOENT" });
   });
+
+  describe("together with the watcher", () => {
+    const watch = { watch: true };
+    const realLoadDoc = (SyncFsService.prototype as any).loadDocViaSyncDoc;
+
+    for (const delayMs of [0, 150, 450, 800]) {
+      it(`an outside change comes in once: save after ${delayMs} ms`, async () => {
+        const doc = await open(watch);
+        await edit(doc, SMALL);
+        expect(await save(doc)).toEqual(saved);
+        await delay(800); // the watcher has seen this save
+        await writeFile(disk, SMALL + OUTSIDE);
+        await edit(doc, "typed\n" + SMALL);
+        await delay(delayMs);
+        const answer: any = await save(doc);
+        if (answer.status !== "saved") {
+          await wait({ until: () => doc.versions().includes(answer.entry) });
+          expect(await save(doc)).toEqual(saved);
+        }
+        expect(await onDisk()).toBe("typed\n" + SMALL + OUTSIDE);
+        await delay(800);
+        expect(doc.to_str()).toBe("typed\n" + SMALL + OUTSIDE);
+        expect(entriesFor(doc, sha256(SMALL + OUTSIDE))).toBe(1);
+      });
+    }
+
+    it("a file that was changed while nobody had it open", async () => {
+      const before = await open(watch);
+      await edit(before, SMALL);
+      expect(await save(before)).toEqual(saved);
+      await before.close();
+      await appendFile(disk, OUTSIDE);
+      const doc = await open(watch);
+      expect(doc.to_str()).toBe(SMALL + OUTSIDE);
+      await edit(doc, "typed\n" + doc.to_str());
+      expect(await save(doc)).toEqual(saved);
+      expect(await onDisk()).toBe("typed\n" + SMALL + OUTSIDE);
+      expect(entriesFor(doc, sha256(SMALL + OUTSIDE))).toBe(1);
+    });
+
+    it("a document from before there were proofs is opened and saved", async () => {
+      const before = await open();
+      await edit(before, SMALL);
+      await oldSave(before);
+      await before.close();
+      const doc = await open(watch);
+      const entries = doc.dstream().getAll().length;
+      await edit(doc, SMALL + "typed\n");
+      expect(await save(doc)).toEqual(saved);
+      await delay(800);
+      expect(doc.dstream().getAll()).toHaveLength(entries + 1);
+      expect(await onDisk()).toBe(SMALL + "typed\n");
+    });
+
+    it("somebody types while the file is opened", async () => {
+      const typist = await open();
+      await edit(typist, SMALL);
+      const typed = SMALL + "typed\n";
+      // the same text, but nobody knows that it is from a save
+      await writeFile(disk, typed);
+      await utimes(disk, new Date(1e12), new Date(1e12));
+      const load = jest.spyOn(
+        SyncFsService.prototype as any,
+        "loadDocViaSyncDoc",
+      );
+      load.mockImplementationOnce(async function (this: any, ...args) {
+        await edit(typist, typed);
+        return await realLoadDoc.apply(this, args);
+      });
+      const record = jest.spyOn(SyncFsService.prototype, "setSavedFile");
+      await open(watch);
+      load.mockRestore();
+      // not the new text with the heads of the older one
+      const opened = record.mock.calls.map(([, x]) => x);
+      record.mockRestore();
+      expect(opened).toHaveLength(1);
+      expect(opened[0].sha256).toBe(sha256(typed));
+      expect(opened[0].version).toBeUndefined();
+    });
+
+    it("a file that was deleted is a change that is taken in once", async () => {
+      const doc = await open(watch);
+      await edit(doc, SMALL);
+      expect(await save(doc)).toEqual(saved);
+      await delay(800);
+      await doc.fs.unlink(name);
+      await wait({ until: () => doc.isDeleted && doc.to_str() === "" });
+      await delay(800);
+      expect(entriesFor(doc, "deleted")).toBe(1);
+      await edit(doc, "again\n");
+      expect(await save(doc)).toEqual(saved);
+      expect(await onDisk()).toBe("again\n");
+    });
+  });
 });
