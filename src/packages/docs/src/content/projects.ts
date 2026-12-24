@@ -151,7 +151,7 @@ credentials into shared document content.
 `;
 
 export const CREATE_PROJECT_BODY = String.raw`
-For a worked example in Essential CoCalc, see
+For a worked example, see
 [Start and hand off a research task](/docs/projects/research-handoff).
 
 ## What projects are for
@@ -169,8 +169,7 @@ paper, workshop, or team workspace.
 4. Add files, collaborators, or runtime settings.
 
 If creation is disabled because your email address is unverified, complete
-email verification first. Essential uses **New project**, then **Create project**;
-see the worked example above.
+email verification first.
 
 Project names are for humans. The project id is the durable identifier used by
 APIs, agents, browser-session actions, project hosts, and logs.

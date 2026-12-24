@@ -11,7 +11,6 @@ import cookieParser from "cookie-parser";
 import compression from "compression";
 import express from "express";
 import { existsSync } from "fs";
-import { readFile } from "fs/promises";
 import ms from "ms";
 import { basename, join } from "path";
 import { parse as parseURL } from "url";
@@ -47,7 +46,7 @@ import initPublicHomeExperiment from "./app/public-home-experiment";
 import initCommercialQuotes from "./app/commercial-quotes";
 import initContentView from "./app/content-view";
 import initAppOpen from "./app/app-open";
-import { renderEssentialShell } from "./app/essential-shell";
+import { essentialRedirect } from "./app/essential-redirect";
 import initRootfsManifest from "./app/rootfs-manifest";
 import { getDatabase } from "./database";
 import initHttpServer from "./http";
@@ -538,22 +537,13 @@ async function initStatic(router) {
       setHeaders: setApplicationShellCacheHeaders,
     }),
   );
-  router.use(
-    "/static/ultralite.html",
-    staticCompression,
-    express.static(join(staticPath, "ultralite.html"), {
-      setHeaders: setApplicationShellCacheHeaders,
-    }),
+  // The former light interface: its links go to the full app.
+  router.get(
+    ["/static/ultralite.html", /^\/essential(?:\/.*)?$/],
+    (req, res) => {
+      res.redirect(302, essentialRedirect(req.path, basePath));
+    },
   );
-  router.get(/^\/essential(?:\/.*)?$/, staticCompression, (_req, res, next) => {
-    setApplicationShellCacheHeaders(res);
-    const staticBase = basePath === "/" ? "/static/" : `${basePath}/static/`;
-    void readFile(join(staticPath, "ultralite.html"), "utf8")
-      .then((html) => {
-        res.type("html").send(renderEssentialShell(html, staticBase));
-      })
-      .catch(next);
-  });
   router.use(
     [
       "/static/public-viewer.html",

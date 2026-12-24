@@ -3,9 +3,6 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Articles in the full documentation that Essential Docs leaves out. The
-// Essential entrypoint never imports this module, so their bodies stay out of
-// its bundle and its size budget.
 import type { DocsEntry } from "../types";
 import { COLLABORATOR_TRUST_BODY } from "../content/collaborator-trust";
 
