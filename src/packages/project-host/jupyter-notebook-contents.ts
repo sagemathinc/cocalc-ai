@@ -3,7 +3,11 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 
-import { export_to_ipynb } from "@cocalc/jupyter/ipynb/export-to-ipynb";
+import { isDeepStrictEqual } from "node:util";
+import {
+  export_to_ipynb,
+  type BlobStore,
+} from "@cocalc/jupyter/ipynb/export-to-ipynb";
 import type { DBDocument } from "@cocalc/sync/editor/db/doc";
 
 function immutableValue(value: any): any {
@@ -13,6 +17,9 @@ function immutableValue(value: any): any {
 export function jupyterNotebookContents(
   doc: DBDocument,
   requestedNotebook: any,
+  // the bytes of the outputs that the history has only by their sha1 (see
+  // loadNotebookPictures); without it these are saved as the bare sha1
+  blob_store?: BlobStore,
 ): string {
   const cells: Record<string, any> = {};
   const cellList: Array<{ id: string; pos: number }> = [];
@@ -44,6 +51,22 @@ export function jupyterNotebookContents(
     metadata,
     kernelspec,
     language_info: metadata.language_info,
+    blob_store,
   });
   return `${JSON.stringify(ipynb, null, 1)}\n`;
+}
+
+// Whether a file is what CoCalc saves (see portableJupyterIpynb), except for what an
+// editor adds that the live history doesn't have: which kernel the notebook
+// ran with (language_info, and how the kernelspec is worded).
+export function isSavedNotebook(onDisk: any, saved: any): boolean {
+  const strip = (ipynb: any) => {
+    const { metadata, ...rest } = ipynb ?? {};
+    const { language_info: _, kernelspec, ...others } = metadata ?? {};
+    return {
+      ...rest,
+      metadata: { ...others, kernel: kernelspec?.name?.toLowerCase() ?? "" },
+    };
+  };
+  return isDeepStrictEqual(strip(onDisk), strip(saved));
 }
