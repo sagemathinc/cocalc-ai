@@ -2019,6 +2019,26 @@ class MockAgent implements AcpAgent {
   }
 }
 
+// For a line in the log: cheap to compute, and only numbers.
+export function getAcpMemoryCounts() {
+  const counts = {
+    writers: 0,
+    finished: 0,
+    events: 0,
+    logBytes: 0,
+    largestLogBytes: 0,
+  };
+  for (const writer of chatWritersByChatKey.values()) {
+    const { finished, events, logBytes } = writer.memoryCounts();
+    counts.writers += 1;
+    if (finished) counts.finished += 1;
+    counts.events += events;
+    counts.logBytes += logBytes;
+    counts.largestLogBytes = Math.max(counts.largestLogBytes, logBytes);
+  }
+  return counts;
+}
+
 export function getAcpWatchdogStats({ topN = 5 }: { topN?: number } = {}) {
   const top = Math.max(1, topN);
   const snapshots = Array.from(chatWritersByChatKey.values()).map((writer) =>
@@ -4653,6 +4673,14 @@ export class ChatStreamWriter {
     if (this.threadId) ids.push(this.threadId);
     if (this.sessionKey) ids.push(this.sessionKey);
     return Array.from(new Set(ids));
+  }
+
+  memoryCounts() {
+    return {
+      finished: this.finished,
+      events: this.events.length,
+      logBytes: this.logBytes,
+    };
   }
 
   watchdogSnapshot() {

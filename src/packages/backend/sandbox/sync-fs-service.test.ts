@@ -1167,9 +1167,9 @@ describe("SyncFsService snapshot retention during initialization", () => {
         return true;
       };
       const safeRead = require("./safe-read");
-      const realRead = safeRead.readWatchedFileUtf8;
+      const realRead = safeRead.readWatchedFile;
       jest
-        .spyOn(safeRead, "readWatchedFileUtf8")
+        .spyOn(safeRead, "readWatchedFile")
         .mockImplementation(async (...args: any[]) => {
           readStarted();
           await readPaused;
