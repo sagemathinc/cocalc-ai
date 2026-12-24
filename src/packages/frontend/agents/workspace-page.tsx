@@ -238,6 +238,7 @@ import {
   FreshConversationModal,
   type FreshConversationMode,
 } from "./fresh-conversation-modal";
+import { startFreshConversation } from "./start-fresh-conversation";
 import { cachedAgentNameContext } from "./name-context";
 import { useRetainedWorkspaces } from "./use-retained-workspaces";
 import { useBoundAgentAccount } from "./use-bound-account";
@@ -300,6 +301,7 @@ import {
   getCodexPaymentSourceOptions,
   useCodexPaymentSource,
 } from "@cocalc/frontend/chat/use-codex-payment-source";
+import { replacementCodexSubscription } from "@cocalc/frontend/chat/codex-subscription-heal";
 
 import {
   cachedAccountCodexModels,
@@ -883,6 +885,22 @@ function NewAgentPanel({
   } as Parameters<typeof useCodexPaymentSource>[0] & {
     credentialId?: string;
   });
+  const chooseSubscription = (credentialId: string) =>
+    setConfig((current) => ({
+      ...current,
+      paymentSource: "subscription",
+      credentialId,
+    }));
+  // The subscription remembered for this form may be gone by now.
+  const replacementSubscription =
+    paymentPreference === "subscription" &&
+    !paymentSourceLoading &&
+    !paymentSourceError
+      ? replacementCodexSubscription(config.credentialId, paymentSource)
+      : undefined;
+  useEffect(() => {
+    if (replacementSubscription) chooseSubscription(replacementSubscription);
+  }, [replacementSubscription]);
   const [signInOpen, setSignInOpen] = useState(false);
   const [claudeNeedsConnection, setClaudeNeedsConnection] = useState(false);
   // A sign-in requested before the Claude controls could start it.
@@ -2289,11 +2307,7 @@ function NewAgentPanel({
                   onUseClaude={() => chooseRuntime("claude-code")}
                   onSelect={(key) => {
                     if (key.startsWith("subscription:")) {
-                      setConfig((current) => ({
-                        ...current,
-                        paymentSource: "subscription",
-                        credentialId: key.slice("subscription:".length),
-                      }));
+                      chooseSubscription(key.slice("subscription:".length));
                     } else {
                       setConfig((current) => ({
                         ...current,
@@ -2518,6 +2532,7 @@ function NewAgentPanel({
           open
           projectId={projectId}
           refreshPaymentSource={() => refreshPaymentSource?.()}
+          onSubscriptionConnected={chooseSubscription}
           onClose={() => setSignInOpen(false)}
         />
       )}
@@ -4241,24 +4256,7 @@ export function MyAgentsWorkspacePage({
       await chatActions.syncdb?.save();
       return;
     }
-    const next = await personalAgentApi().startFreshConversation({
-      project_id: agent.endpoint.project_id,
-      agent_id: agent.endpoint.agent_id,
-      expected_thread_id: agent.thread_id,
-    });
-    // The server keeps the payment choice; refresh the cached copy.
-    await copyPaymentSelection({
-      accountId,
-      from: {
-        project_id: agent.endpoint.project_id,
-        thread_id: agent.thread_id,
-      },
-      to: {
-        project_id: agent.endpoint.project_id,
-        thread_id: next.thread_id,
-        path: agent.path,
-      },
-    });
+    await startFreshConversation(agent, accountId);
     refreshNamedAgents();
     selectAgentId(agent.endpoint.agent_id);
   }

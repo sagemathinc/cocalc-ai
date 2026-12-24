@@ -428,7 +428,14 @@ describe("CodexCredentialsPanel", () => {
         bytes: 100,
         credentialId: action === "Add" ? "credential-b" : row.id,
       });
-      render(<CodexCredentialsPanel embedded defaultProjectId="project-1" />);
+      const onSubscriptionConnected = jest.fn();
+      render(
+        <CodexCredentialsPanel
+          embedded
+          defaultProjectId="project-1"
+          onSubscriptionConnected={onSubscriptionConnected}
+        />,
+      );
       const toggle = await screen.findByRole("button", {
         name: "Codex subscription credentials (1)",
       });
@@ -467,6 +474,9 @@ describe("CodexCredentialsPanel", () => {
         }),
       );
       expect(await screen.findByText(/Auth file uploaded/)).toBeTruthy();
+      expect(onSubscriptionConnected.mock.calls).toEqual([
+        [action === "Add" ? "credential-b" : row.id],
+      ]);
     },
   );
 
@@ -677,6 +687,57 @@ describe("CodexCredentialsPanel", () => {
       await Promise.resolve();
     });
     expect(codexDeviceAuthCancel).not.toHaveBeenCalled();
+  });
+
+  it("reports the subscription signed in to by code, once", async () => {
+    jest.useFakeTimers();
+    getCodexPaymentSource.mockResolvedValue({
+      source: "none",
+      subscriptions: [],
+    });
+    const status = {
+      id: "auth-1",
+      projectId: "project-1",
+      accountId: "account-1",
+      codexHome: "/tmp/.codex",
+      output: "",
+      startedAt: 1,
+      updatedAt: 1,
+    };
+    codexDeviceAuthStart.mockResolvedValue({ ...status, state: "pending" });
+    codexDeviceAuthStatus.mockResolvedValue({ ...status, state: "pending" });
+    const onSubscriptionConnected = jest.fn();
+    render(
+      <CodexCredentialsPanel
+        embedded
+        defaultProjectId="project-1"
+        onSubscriptionConnected={onSubscriptionConnected}
+      />,
+    );
+    await act(async () => {});
+    await act(async () => {
+      screen.getByRole("button", { name: "Sign in with ChatGPT" }).click();
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1600);
+    });
+    expect(codexDeviceAuthStatus).toHaveBeenCalled();
+    expect(onSubscriptionConnected).not.toHaveBeenCalled();
+    // Two checks on their way at once both see that it is done.
+    const done = deferred<any>();
+    codexDeviceAuthStatus.mockReturnValue(done.promise);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(3200);
+    });
+    await act(async () => {
+      done.resolve({
+        ...status,
+        state: "completed",
+        syncedToRegistry: true,
+        credentialId: "credential-new",
+      });
+    });
+    expect(onSubscriptionConnected.mock.calls).toEqual([["credential-new"]]);
   });
 
   it("one button copies the code and opens ChatGPT, then says what it is waiting for", async () => {

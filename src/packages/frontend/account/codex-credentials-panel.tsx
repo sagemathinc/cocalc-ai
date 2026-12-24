@@ -38,6 +38,7 @@ import {
   getCodexSubscriptionConnection,
   getLiveCodexUsageStatus,
 } from "@cocalc/frontend/account/codex-usage";
+import { invalidateCodexPaymentSources } from "@cocalc/frontend/chat/use-codex-payment-source";
 import { getCodexSubscriptionDisplayName } from "@cocalc/frontend/chat/codex-subscription-label";
 import { Icon, Loading } from "@cocalc/frontend/components";
 import Password from "@cocalc/frontend/components/password";
@@ -311,6 +312,9 @@ export interface CodexCredentialsPanelProps {
   defaultProjectId?: string;
   hidePanelChrome?: boolean;
   onPaymentSourceChanged?: () => void;
+  // The person signed in to this ChatGPT subscription here, by code or with an
+  // uploaded auth.json: where one is chosen, it becomes the chosen one.
+  onSubscriptionConnected?: (credentialId: string) => void;
 }
 
 type DeviceAuthState =
@@ -394,6 +398,7 @@ function CodexCredentialsPanelBody({
   defaultProjectId = "",
   hidePanelChrome = false,
   onPaymentSourceChanged,
+  onSubscriptionConnected,
 }: CodexCredentialsPanelProps = {}) {
   const accountId = useTypedRedux("account", "account_id");
   const projectMap = useTypedRedux("projects", "project_map");
@@ -449,6 +454,7 @@ function CodexCredentialsPanelBody({
   } | null>(null);
   const authFileInputRef = useRef<HTMLInputElement | null>(null);
   const panelRootRef = useRef<HTMLDivElement | null>(null);
+  const reportedDeviceAuthRef = useRef("");
   const subscriptionCredentialsOpenRef = useRef(false);
   const previousProjectKeyRef = useRef(selectedProjectId.trim());
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
@@ -462,6 +468,7 @@ function CodexCredentialsPanelBody({
   }, []);
   const refreshAfterPaymentSourceChange = useCallback(() => {
     clearCachedCodexModelCatalog({ accountId });
+    invalidateCodexPaymentSources();
     refresh();
     onPaymentSourceChanged?.();
   }, [accountId, onPaymentSourceChanged, refresh]);
@@ -972,6 +979,11 @@ function CodexCredentialsPanelBody({
       setDeviceAuth(status as DeviceAuthStatus);
       if ((status as DeviceAuthStatus).state === "completed") {
         refreshAfterPaymentSourceChange();
+        // Two checks can both see the end of the same sign-in.
+        if (status.credentialId && reportedDeviceAuthRef.current !== authId) {
+          reportedDeviceAuthRef.current = authId;
+          onSubscriptionConnected?.(status.credentialId);
+        }
       }
     } catch (err) {
       setDeviceAuthError(getErrorMessage(err));
@@ -1321,6 +1333,7 @@ function CodexCredentialsPanelBody({
         uploadedAt: Date.now(),
       });
       refreshAfterPaymentSourceChange();
+      if (result.credentialId) onSubscriptionConnected?.(result.credentialId);
       void message.success("Auth file uploaded successfully");
     } catch (err) {
       setDeviceAuthError(getErrorMessage(err));
