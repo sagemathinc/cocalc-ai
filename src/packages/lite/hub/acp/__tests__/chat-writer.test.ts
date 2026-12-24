@@ -3148,6 +3148,138 @@ describe("ChatStreamWriter", () => {
     writer.dispose?.(true);
   });
 
+  // Streams of a connection that takes a message but does not drain: publishing
+  // does not end until release().
+  function makeStuckWriter() {
+    const preview: Array<AcpStreamMessage | AcpStreamMessage[]> = [];
+    const log: Array<AcpStreamMessage | AcpStreamMessage[]> = [];
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const stuckStream = (payloads: typeof preview) =>
+      ({
+        publish: async (payload: AcpStreamMessage | AcpStreamMessage[]) => {
+          payloads.push(payload);
+          await released;
+          return { seq: payloads.length, time: Date.now() };
+        },
+        close: () => {},
+      }) as any;
+    const { syncdb } = makeFakeSyncDB();
+    const writer: any = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+      liveLogStreamFactory: () => stuckStream(log),
+      livePreviewStreamFactory: () => stuckStream(preview),
+    });
+    return { writer, preview, log, release };
+  }
+
+  it("keeps only the newest text waiting while a preview publish is stuck", async () => {
+    const { writer, preview, release } = makeStuckWriter();
+    let seq = 0;
+    const send = async (event: object) => {
+      await writer.handle({
+        type: "event",
+        event,
+        seq,
+        time: 1000 + seq,
+      } as AcpStreamMessage);
+      seq += 1;
+    };
+    let text = "";
+    for (let i = 0; i < 2000; i++) {
+      const piece = `${i} ${"word ".repeat(20)}`;
+      text += piece;
+      await send({ type: "message", text: piece, delta: true });
+      if (i % 100 === 50) {
+        await send({ type: "thinking", text: `thought ${i}` });
+      }
+    }
+    void writer.livePreviewBatcher.flush();
+    await waitForCondition(() => preview.length === 1);
+
+    // Without a limit, 2000 snapshots of up to 200 KB would be waiting.
+    const waiting = writer.livePreviewBatcher.snapshot();
+    expect(waiting.waitingBatches).toBe(1);
+    expect(waiting.waitingItems).toBeLessThan(45);
+
+    release();
+    await writer.waitForLivePreviewFlush();
+    expect(preview).toHaveLength(2);
+    const events = flattenLivePayloads(preview) as any[];
+    expect(events.at(-1).event.text).toBe(text);
+    expect(
+      events
+        .filter((x) => x.event.type === "thinking")
+        .flatMap((x) => x.event.text.split("\n\n")),
+    ).toEqual(Array.from({ length: 20 }, (_, i) => `thought ${100 * i + 50}`));
+    expect(events.map((x) => x.seq)).toEqual(
+      events.map((x) => x.seq).sort((a, b) => a - b),
+    );
+    writer.dispose?.(true);
+  });
+
+  it("doesn't wait for a stuck preview publish at each activity", async () => {
+    const { writer, release } = makeStuckWriter();
+    const batcher = writer.livePreviewBatcher;
+    const flush = jest.spyOn(batcher, "flush");
+    const startFlush = jest.spyOn(batcher, "startFlush");
+    let seq = 0;
+    const send = async (message: object) => {
+      await writer.handle({ ...message, seq, time: 1000 + seq } as any);
+      seq += 1;
+    };
+    await send({ type: "event", event: { type: "message", text: "hello" } });
+    for (let i = 0; i < 50; i++) {
+      await send({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk: "x" },
+      });
+      await send({ type: "status", state: "running" });
+    }
+    expect(startFlush).toHaveBeenCalledTimes(100);
+    expect(flush).not.toHaveBeenCalled();
+    release();
+    await writer.waitForLivePreviewFlush();
+    writer.dispose?.(true);
+  });
+
+  it("limits what waits while a live log publish is stuck", async () => {
+    const MB = 1024 * 1024;
+    const { writer, log, release } = makeStuckWriter();
+    const chunk = "x".repeat(MB);
+    for (let seq = 0; seq < 30; seq++) {
+      await writer.handle({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk },
+        seq,
+        time: 1000 + seq,
+      } as AcpStreamMessage);
+      // each in a batch of its own
+      void writer.liveLogBatcher.flush();
+    }
+    const waiting = writer.liveLogBatcher.snapshot();
+    expect(waiting.waitingBytes).toBeLessThanOrEqual(8 * MB);
+    expect(waiting.waitingBatches).toBe(7);
+
+    release();
+    await writer.waitForLiveLogFlush();
+    expect(flattenLivePayloads(log).map((x) => x.seq)).toEqual([
+      0, 23, 24, 25, 26, 27, 28, 29,
+    ]);
+    // The log that is saved has all of it.
+    expect(
+      writer.events.reduce(
+        (sum: number, x: any) => sum + (x.event?.chunk?.length ?? 0),
+        0,
+      ),
+    ).toBe(30 * MB);
+    writer.dispose?.(true);
+  });
+
   it("counts events and log bytes of all writers", async () => {
     expect(getAcpMemoryCounts().writers).toBe(0);
     const { syncdb } = makeFakeSyncDB();
