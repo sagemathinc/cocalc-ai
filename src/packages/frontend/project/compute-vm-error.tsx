@@ -16,6 +16,8 @@ export interface VmErrorExplanation {
   advice?: string;
   /** the error is CoCalc's own text, and says what to do: it is shown as it is */
   plain?: true;
+  /** it isn't about a start that failed */
+  notOfStart?: true;
 }
 
 type FailedVm = Pick<
@@ -41,7 +43,11 @@ const EXPLANATIONS: [
 ][] = [
   [
     /stopped this Spot VM because its spot price/,
-    { title: "Stopped because of its Spot price", plain: true },
+    {
+      title: "Stopped because of its Spot price",
+      plain: true,
+      notOfStart: true,
+    },
   ],
   [
     /^(\w*Error: )*no capacity for .* right now/i,
@@ -137,9 +143,11 @@ const EXPLANATIONS: [
 export function explainVmError(vm: FailedVm): VmErrorExplanation {
   // (the hub has made the text for these, and says what is charged)
   if (vm.delete_failed || vm.delete_waits_for_stop) {
-    return { title: "Not deleted yet", plain: true };
+    return { title: "Not deleted yet", plain: true, notOfStart: true };
   }
-  if (vm.stop_unconfirmed) return { title: "Stop not confirmed", plain: true };
+  if (vm.stop_unconfirmed) {
+    return { title: "Stop not confirmed", plain: true, notOfStart: true };
+  }
   // (what was tried several times, see worker.ts)
   const cause = (vm.error ?? "").replace(
     /^could not start after \d+ attempts: /,

@@ -803,8 +803,8 @@ function KernelVmChip({
     setSshTimedOut(false);
   };
   const problem = actionError?.message ?? failure;
-  const problemTitle =
-    actionError?.title ?? (failure ? explainVmError(vm).title : "");
+  const explained = failure ? explainVmError(vm) : undefined;
+  const problemTitle = actionError?.title ?? explained?.title ?? "";
   const problemDetails = !problem ? null : !actionError ? (
     <VmError vm={vm} />
   ) : (
@@ -1033,7 +1033,7 @@ function KernelVmChip({
             </Typography.Paragraph>
             {down && problem && (
               <Typography.Paragraph type="danger">
-                {actionError
+                {actionError || explained?.notOfStart
                   ? problemTitle
                   : `Its last start failed: ${problemTitle}`}
                 .

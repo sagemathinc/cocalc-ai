@@ -790,6 +790,20 @@ describe("the run gate", () => {
     }
   });
 
+  it("doesn't call a stop because of the Spot price a failed start", async () => {
+    const error =
+      "Nebius stopped this Spot VM because its spot price rose above this VM's cap.";
+    const { run } = gated({ ...vm("stopped"), error });
+    await screen.findByRole("button", { name: /its Spot price/ });
+    void run();
+    const dialog = await screen.findByRole("dialog", {
+      name: "hs2 is stopped",
+    });
+    expect(dialog).toHaveTextContent("Stopped because of its Spot price.");
+    expect(dialog).toHaveTextContent(error);
+    expect(dialog).not.toHaveTextContent("last start failed");
+  });
+
   it("drops held runs when the kernel changes", async () => {
     const { view, run } = gated(vm("stopped"));
     await screen.findByText("VM stopped");

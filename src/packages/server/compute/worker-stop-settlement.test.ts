@@ -26,6 +26,7 @@ import {
   nextDeletedComputeVmWithUnclosedBilling,
   updateComputeInstance,
   updateComputeVmProviderObservation,
+  enqueueComputeWork,
 } from "./db";
 import { withFundingAccountTransaction } from "./funding/backing";
 import { createCourseFundingPoolInTransaction } from "./funding/pools";
@@ -1631,6 +1632,61 @@ it("a stop that the provider has not completed is no stop: the charge runs until
   await expectSettled(vm, at);
 });
 
+describe("the error of a stopped VM is why it was stopped, and nothing older", () => {
+  const now = async (vm: ComputeVmRow) => (await getComputeVmById(vm.id))!;
+
+  it("failed, then stopped by its owner", async () => {
+    const vm = await runningVm("nebius", {
+      state: "failed",
+      desired_state: "running",
+      error: "Error: connect ETIMEDOUT 192.0.2.9:22",
+    });
+    await requestScheduledVmState({
+      vm: await now(vm),
+      desired_state: "stopped",
+      actor_kind: "user",
+      idempotency_key: "stop",
+    });
+    expect((await now(vm)).error).toBeNull();
+    await work(vm, "stop", stoppedAt);
+    expect(await now(vm)).toMatchObject({ state: "stopped", error: null });
+  });
+
+  it("a stop whose first try failed, and that is found done", async () => {
+    const vm = await runningVm("nebius");
+    jest.useRealTimers();
+    afterProviderStop = () => {
+      instance = "missing";
+      throw new Error("read ETIMEDOUT");
+    };
+    await enqueueComputeWork({
+      resource_id: vm.id,
+      action: "stop",
+      idempotency_key: "stop",
+    });
+    const errors: (string | null)[] = [];
+    onStep = (name) => {
+      if (name === "updateComputeVmProviderObservation") {
+        void now(vm).then(({ error }) => errors.push(error));
+      }
+    };
+    await workerLoop(vm);
+    await work(vm, "reconcile", Date.now());
+    expect(errors).toContain("Error: read ETIMEDOUT");
+    expect(await now(vm)).toMatchObject({ state: "stopped", error: null });
+  }, 60_000);
+
+  it("(control) the reason of a stop is kept", async () => {
+    const error = "no capacity for m in eu-north1 right now.";
+    for (const state of ["stopping", "stopped"] as const) {
+      const vm = await runningVm("nebius", { state, error });
+      instance = "missing";
+      await work(vm, "reconcile", stoppedAt);
+      expect(await now(vm)).toMatchObject({ state: "stopped", error });
+    }
+  });
+});
+
 it("a stop already found is settled from then, also while the provider answers with an error", async () => {
   const vm = await runningVm("nebius");
   const noted = new Date(stoppedAt).toISOString();
@@ -3122,7 +3178,7 @@ describe("a stop that the provider does not confirm", () => {
   });
 
   // (not an answer: its work fails)
-  it("a VM that has been stopped for long, and a check that fails once: failed until the next look, which leaves the error", async () => {
+  it("a VM that has been stopped for long, and a check that fails once: failed until the next look, which clears the error", async () => {
     const vm = await runningVm("gcp");
     await work(vm, "stop", stoppedAt);
     await look(vm, stoppedAt + MINUTE);
@@ -3130,17 +3186,16 @@ describe("a stop that the provider does not confirm", () => {
     answer("no answer");
     setTime(stoppedAt + 24 * HOUR);
     await workerLoop(vm);
-    const failed = {
+    expect(await getComputeVmById(vm.id)).toMatchObject({
       state: "failed",
       error: expect.stringContaining("the provider can't be asked"),
-    };
-    expect(await getComputeVmById(vm.id)).toMatchObject(failed);
+    });
     expect(await noted(vm)).toBeUndefined();
     confirm(stoppedAt);
     await look(vm, stoppedAt + 24 * HOUR + MINUTE);
     expect(await getComputeVmById(vm.id)).toMatchObject({
-      ...failed,
       state: "stopped",
+      error: null,
     });
     expect(await noted(vm)).toBeUndefined();
     expect(stopsSent).toBe(sent);

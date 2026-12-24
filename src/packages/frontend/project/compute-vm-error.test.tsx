@@ -185,7 +185,7 @@ test.each([
     "Stop not confirmed",
   ],
 ])("what CoCalc says itself is shown as it is: %j", (vm, expected) => {
-  expect(explainVmError(vm)).toEqual({ title: expected, plain: true });
+  expect(explainVmError(vm)).toMatchObject({ title: expected, plain: true });
   render(<VmError vm={vm} />);
   expect(screen.getByText(vm.error)).toBeVisible();
   expect(screen.queryByText("Technical details")).toBeNull();
