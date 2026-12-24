@@ -731,7 +731,13 @@ export type DisposedOwnedProject =
   | { project_id: string; action: "transferred"; new_owner_account_id: string }
   | { project_id: string; action: "hard_deleted" };
 
-export type OwnershipRecipientStatus = "active" | "banned" | "deleted";
+// "not-home": the bay that was asked isn't the account's home bay, so it can't
+// tell.
+export type OwnershipRecipientStatus =
+  | "active"
+  | "banned"
+  | "deleted"
+  | "not-home";
 
 export interface AccountDirectoryEntry extends UserSearchResult {
   email_address?: string;

@@ -93,7 +93,6 @@ export async function assertOwnershipRecipient(
 
 // Only the account's home bay knows this: another bay can keep an old row of
 // an account that moved away, which never says that it was deleted there.
-// Throws if this isn't the home bay.
 export async function getOwnershipRecipientStatusLocal(
   account_id: string,
 ): Promise<OwnershipRecipientStatus> {
@@ -105,27 +104,55 @@ export async function getOwnershipRecipientStatusLocal(
     account_id,
   ]);
   const row = rows[0];
-  if (!row) throw new Error(`account ${account_id} not found on its home bay`);
+  if (!row) return "not-home";
   const home = `${row.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
-  if (home !== getConfiguredBayId()) {
-    throw new Error("account home changed; refresh and retry");
-  }
+  if (home !== getConfiguredBayId()) return "not-home";
   return row.deleted ? "deleted" : row.banned ? "banned" : "active";
 }
 
-// Throws if the home bay can't be asked.
-export async function getOwnershipRecipientStatus(
+async function getOwnershipRecipientStatusOnBay(
   account_id: string,
+  bay_id: string,
 ): Promise<OwnershipRecipientStatus> {
-  const account = await getClusterAccountById(account_id);
-  // deleting an account removes it from the directory
-  if (!account) return "deleted";
-  const home = `${account.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
-  if (home === getConfiguredBayId()) {
+  if (bay_id === getConfiguredBayId()) {
     return await getOwnershipRecipientStatusLocal(account_id);
   }
   return await createInterBayAccountLocalClient({
     client: getInterBayFabricClient(),
-    dest_bay: home,
+    dest_bay: bay_id,
   }).getOwnershipRecipientStatus({ account_id });
+}
+
+// Throws unless the account's home bay gives the answer.
+export async function getOwnershipRecipientStatus(
+  account_id: string,
+): Promise<Exclude<OwnershipRecipientStatus, "not-home">> {
+  const account = await getClusterAccountById(account_id);
+  const bays = new Set<string>();
+  if (account) {
+    bays.add(`${account.home_bay_id ?? ""}`.trim() || getConfiguredBayId());
+  } else {
+    // Deleting an account removes it from the directory, but an account can
+    // be missing there for another reason, e.g. its creation was interrupted.
+    // Its row stays on its home bay, also when it is deleted, so look for it.
+    bays.add(getConfiguredBayId());
+    for (const { bay_id } of await listConfiguredBaysAuthoritative()) {
+      bays.add(bay_id);
+    }
+  }
+  const answers = new Set(
+    await Promise.all(
+      [...bays].map((bay_id) =>
+        getOwnershipRecipientStatusOnBay(account_id, bay_id),
+      ),
+    ),
+  );
+  answers.delete("not-home");
+  const [status] = answers;
+  if (answers.size !== 1 || status === "not-home") {
+    throw new Error(
+      `the status of account ${account_id} isn't known; try again later`,
+    );
+  }
+  return status;
 }
