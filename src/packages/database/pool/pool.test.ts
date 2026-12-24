@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import type { EventEmitter } from "node:events";
 import type { Pool } from "pg";
 
 type Deferred<T> = {
@@ -26,7 +27,9 @@ type PgMock = typeof import("pg") & {
   __getPoolQueryMock: () => jest.Mock;
   __getPoolConnectMock: () => jest.Mock;
   __getClientQueryMock: () => jest.Mock;
-  __getClientInstances: () => Array<{ options: Record<string, unknown> }>;
+  __getClientInstances: () => Array<
+    EventEmitter & { options: Record<string, unknown> }
+  >;
   __setPoolImpls: (impls: {
     connect?: jest.Mock;
     query?: jest.Mock;
@@ -76,12 +79,17 @@ jest.mock("@cocalc/backend/data", () => ({
   pgssl: false,
 }));
 
+const mockLogged: unknown[][] = [];
+
 jest.mock("@cocalc/backend/logger", () => {
+  const log = (...args: unknown[]) => {
+    mockLogged.push(args);
+  };
   const makeLogger = () => ({
     debug: jest.fn(),
-    error: jest.fn(),
+    error: log,
     info: jest.fn(),
-    warn: jest.fn(),
+    warn: log,
   });
   const getLogger = () => makeLogger();
   return {
@@ -130,13 +138,15 @@ jest.mock("pg", () => {
     }
   }
 
-  class Client {
+  // An "error" event without a listener throws, as with the real client.
+  class Client extends jest.requireActual("node:events") {
     options: any;
     connect = (...args: any[]) => clientConnectImpl(...args);
     query = (...args: any[]) => clientQueryImpl(...args);
     end = (...args: any[]) => clientEndImpl(...args);
 
     constructor(options: any) {
+      super();
       this.options = options;
       clientInstances.push(this);
     }
@@ -198,6 +208,7 @@ const loadPool = async () => {
   jest.resetModules();
   const pgMock = jest.requireMock("pg") as PgMock;
   pgMock.__reset();
+  mockLogged.length = 0;
   const schemaMock = jest.requireMock("@cocalc/database/postgres/schema") as {
     schemaNeedsSync: jest.Mock;
     syncSchema: jest.Mock;
@@ -425,7 +436,7 @@ describe("session-bound clients", () => {
     expect(end).toHaveBeenCalledTimes(1);
   });
 
-  it("closes a client when unlocking fails", async () => {
+  it("returns the finished work's result when only unlocking fails", async () => {
     const { pgMock, poolModule } = await loadPool();
     const unlockError = new Error("connection lost while unlocking");
     const query = jest.fn(async (sql: string) => {
@@ -446,9 +457,19 @@ describe("session-bound clients", () => {
         lockKey: "unlock-failure",
         fn: async () => "result",
       }),
-    ).rejects.toBe(unlockError);
+    ).resolves.toBe("result");
 
     expect(end).toHaveBeenCalledTimes(1);
+    expect(mockLogged).toEqual([
+      [
+        "failed to release a PostgreSQL session lock after the work",
+        {
+          lockKey: "unlock-failure",
+          code: undefined,
+          err: unlockError.message,
+        },
+      ],
+    ]);
   });
 
   it("closes the client and preserves a protected-work failure", async () => {
@@ -511,7 +532,7 @@ describe("session-bound clients", () => {
     expect(end).toHaveBeenCalledTimes(1);
   });
 
-  it("reports a dedicated connection close failure", async () => {
+  it("returns the finished work's result when only closing fails", async () => {
     const { pgMock, poolModule } = await loadPool();
     const closeError = new Error("connection close failed");
     pgMock.__setClientImpls({
@@ -533,6 +554,117 @@ describe("session-bound clients", () => {
         lockKey: "close-failure",
         fn: async () => "result",
       }),
-    ).rejects.toBe(closeError);
+    ).resolves.toBe("result");
+    expect(mockLogged).toEqual([
+      [
+        "failed to close the connection of a PostgreSQL session lock",
+        { lockKey: "close-failure", code: undefined, err: closeError.message },
+      ],
+    ]);
+  });
+
+  describe("when the connection breaks", () => {
+    const connectionError = Object.assign(
+      new Error("terminating connection due to administrator command"),
+      { code: "57P01" },
+    );
+
+    async function loadLocked() {
+      const { pgMock, poolModule } = await loadPool();
+      const query = jest.fn(async (sql: string) => {
+        if (sql.includes("pg_try_advisory_lock")) {
+          return { rows: [{ locked: true }] };
+        }
+        throw new Error("the connection is not usable");
+      });
+      const end = jest.fn().mockResolvedValue(undefined);
+      pgMock.__setClientImpls({
+        connect: jest.fn().mockResolvedValue(undefined),
+        query,
+        end,
+      });
+      const breakConnection = () => {
+        const [client] = pgMock.__getClientInstances();
+        // pg can report one broken connection twice
+        client.emit("error", connectionError);
+        client.emit("error", new Error("Connection terminated unexpectedly"));
+      };
+      return { pgMock, poolModule, query, end, breakConnection };
+    }
+
+    it("logs it for a dedicated client, without the connection's settings", async () => {
+      const { poolModule, breakConnection } = await loadLocked();
+      poolModule.getClient();
+
+      expect(breakConnection).not.toThrow();
+
+      expect(mockLogged[0]).toEqual([
+        "a dedicated PostgreSQL connection failed",
+        { code: "57P01", err: connectionError.message },
+      ]);
+      const text = JSON.stringify(mockLogged);
+      expect(text).not.toContain("db-host");
+      expect(text).not.toContain('"pw"');
+    });
+
+    it("waits for the work, then says that the lock was lost", async () => {
+      const { poolModule, query, end, breakConnection } = await loadLocked();
+      const work = defer<string>();
+      const started = defer<void>();
+      let settled = false;
+      const running = poolModule
+        .withSessionAdvisoryLock({
+          lockKey: "lost-lock",
+          fn: async () => {
+            started.resolve();
+            return await work.promise;
+          },
+        })
+        .finally(() => {
+          settled = true;
+        });
+      const outcome = running.catch((err) => err);
+      await started.promise;
+
+      breakConnection();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+
+      work.resolve("result");
+      const err = await outcome;
+      expect(err).toMatchObject({
+        code: poolModule.SESSION_LOCK_LOST,
+        cause: connectionError,
+      });
+      // no attempt to unlock on the broken connection
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(end).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the error of work that failed", async () => {
+      const { poolModule, end, breakConnection } = await loadLocked();
+      const workError = new Error("protected work failed");
+
+      await expect(
+        poolModule.withSessionAdvisoryLock({
+          lockKey: "lost-lock-and-work-failure",
+          fn: async () => {
+            breakConnection();
+            throw workError;
+          },
+        }),
+      ).rejects.toBe(workError);
+
+      expect(end).toHaveBeenCalledTimes(1);
+      expect(mockLogged).toContainEqual([
+        "lost a PostgreSQL session lock while the protected work ran",
+        {
+          lockKey: "lost-lock-and-work-failure",
+          workFailed: true,
+          code: "57P01",
+          err: connectionError.message,
+        },
+      ]);
+    });
   });
 });

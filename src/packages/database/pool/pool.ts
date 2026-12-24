@@ -304,9 +304,17 @@ export async function getPoolClient(
   return await pool.connect();
 }
 
+export const SESSION_LOCK_LOST = "session_lock_lost";
+
 // Session advisory locks can be held for the entire duration of a maintenance
 // pass. Use a dedicated connection so concurrent leaders cannot exhaust the
 // bounded application pool and deadlock unrelated startup/request queries.
+//
+// PostgreSQL releases the lock when this connection ends. If that happens while
+// fn runs, fn can't be stopped: this waits for it and then throws an error with
+// code SESSION_LOCK_LOST, since fn may have overlapped with another holder.
+// A failure to unlock or close after fn finished is only logged: the server
+// releases the lock with the connection, and the work was done.
 export async function withSessionAdvisoryLock<T>({
   lockKey,
   fn,
@@ -315,25 +323,23 @@ export async function withSessionAdvisoryLock<T>({
   fn: () => Promise<T>;
 }): Promise<T | undefined> {
   const client = getClient();
+  const connection: { error?: Error } = {};
+  client.on("error", (err: Error) => {
+    connection.error ??= err;
+  });
   await client.connect();
   let locked = false;
-  let lockUnavailable = false;
-  let result!: T;
+  let result: T | undefined;
   let workFailed = false;
   let workError: unknown;
-  let unlockFailed = false;
-  let unlockError: unknown;
-  let closeFailed = false;
-  let closeError: unknown;
+  let lockLostError: Error | undefined;
   try {
     const { rows } = await client.query<{ locked: boolean }>(
       "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
       [lockKey],
     );
     locked = rows[0]?.locked === true;
-    if (!locked) {
-      lockUnavailable = true;
-    } else {
+    if (locked) {
       try {
         result = await fn();
       } catch (err) {
@@ -341,48 +347,58 @@ export async function withSessionAdvisoryLock<T>({
         workError = err;
       }
 
-      try {
-        await client.query("SELECT pg_advisory_unlock(hashtext($1))", [
-          lockKey,
-        ]);
-      } catch (err) {
-        unlockFailed = true;
-        unlockError = err;
+      lockLostError = connection.error;
+      if (lockLostError == null) {
+        try {
+          await client.query("SELECT pg_advisory_unlock(hashtext($1))", [
+            lockKey,
+          ]);
+        } catch (err) {
+          L.warn("failed to release a PostgreSQL session lock after the work", {
+            lockKey,
+            ...errorSummary(err),
+          });
+        }
       }
     }
   } finally {
     try {
       await client.end();
     } catch (err) {
-      closeFailed = true;
-      closeError = err;
+      L.warn("failed to close the connection of a PostgreSQL session lock", {
+        lockKey,
+        ...errorSummary(err),
+      });
     }
   }
 
+  if (lockLostError != null) {
+    L.error("lost a PostgreSQL session lock while the protected work ran", {
+      lockKey,
+      workFailed,
+      ...errorSummary(lockLostError),
+    });
+  }
   if (workFailed) {
-    if (unlockFailed || closeFailed) {
-      L.error(
-        "failed to clean up PostgreSQL session after protected work failed",
-        {
-          lockKey,
-          workError,
-          unlockError,
-          closeError,
-        },
-      );
-    }
     throw workError;
   }
-  if (unlockFailed) {
-    throw unlockError;
-  }
-  if (closeFailed) {
-    throw closeError;
-  }
-  if (lockUnavailable) {
-    return undefined;
+  if (lockLostError != null) {
+    throw Object.assign(
+      new Error(
+        "the database connection holding a lock was lost while the protected work ran",
+        { cause: lockLostError },
+      ),
+      { code: SESSION_LOCK_LOST },
+    );
   }
   return result;
+}
+
+// Only the code and message: never the client, which has the connection's
+// settings.
+function errorSummary(err: unknown): { code?: string; err: string } {
+  const { code, message } = (err ?? {}) as { code?: string; message?: string };
+  return { code, err: message ?? `${err}` };
 }
 
 export function getClient(): Client {
@@ -390,7 +406,7 @@ export function getClient(): Client {
     return getPgliteClient() as unknown as Client;
   }
   const { host: primaryHost, port } = getPrimaryHost();
-  return new Client({
+  const client = new Client({
     password: dbPassword(),
     user,
     host: primaryHost,
@@ -402,6 +418,13 @@ export function getClient(): Client {
     // UTC for comparisons and serialization.
     options: "-c timezone=UTC",
   });
+  // A client that loses its connection emits "error", also while it is idle.
+  // Without a listener that is an uncaught exception, which can end the process.
+  // Pending and later queries of this client still reject.
+  client.on("error", (err: Error) => {
+    L.warn("a dedicated PostgreSQL connection failed", errorSummary(err));
+  });
+  return client;
 }
 
 export { isPgliteEnabled };
