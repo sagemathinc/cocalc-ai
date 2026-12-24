@@ -1,7 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { getDocsEntry } = require("../dist");
-const essential = require("../dist/essential");
 
 const SLUG = "documentation/cocalc-at-a-glance";
 const COCALC_AI = { siteProfile: "cocalc-ai" };
@@ -26,7 +25,6 @@ test("the overview and access guide both describe the integrated Claude connecto
 test("CoCalc at a glance is shown only for the cocalc.ai site profile", () => {
   const entry = getDocsEntry(SLUG, COCALC_AI);
   assert.equal(entry?.id, "docs.cocalc-at-a-glance");
-  assert.equal(essential.getDocsEntry(SLUG, COCALC_AI)?.id, entry.id);
   assert.equal(getDocsEntry(SLUG), undefined);
   assert.equal(getDocsEntry(SLUG, { product: "plus" }), undefined);
 });

@@ -76,31 +76,26 @@ describe("appearance preferences", () => {
     const data = {
       [APPEARANCE_STORAGE_KEY]: serializeAppearance("system"),
       [APPEARANCE_ACCOUNT_STORAGE_KEY]: serializeAppearance("dark", "alice"),
-      "cocalc-essential-theme": "light",
+      "cocalc-scratchpad-dark-mode": "0",
     };
     const storage = { getItem: (key: string) => data[key] ?? null };
     expect(readStoredAppearance(storage, "alice")).toBe("dark");
     expect(readStoredAppearance(storage, "bob")).toBe("system");
-    expect(readStoredAppearance(storage, undefined, "essential")).toBe(
+    expect(readStoredAppearance(storage, undefined, "scratchpad")).toBe(
       "system",
     );
   });
 
   test("legacy browser preferences are only used before migration", () => {
     const data: Record<string, string> = {
-      "cocalc-essential-theme": "dark",
       "cocalc-scratchpad-dark-mode": "0",
     };
     const storage = { getItem: (key: string) => data[key] ?? null };
     expect(readStoredAppearance(storage)).toBe("system");
-    expect(readStoredAppearance(storage, undefined, "essential")).toBe("dark");
     expect(readStoredAppearance(storage, undefined, "scratchpad")).toBe(
       "light",
     );
     data[APPEARANCE_STORAGE_KEY] = serializeAppearance("system");
-    expect(readStoredAppearance(storage, undefined, "essential")).toBe(
-      "system",
-    );
     expect(readStoredAppearance(storage, undefined, "scratchpad")).toBe(
       "system",
     );
@@ -115,7 +110,7 @@ describe("appearance preferences", () => {
           },
         },
         "alice",
-        "essential",
+        "scratchpad",
       ),
     ).toBe("system");
     expect(readStoredAppearance(undefined)).toBe("system");

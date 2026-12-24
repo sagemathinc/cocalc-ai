@@ -151,7 +151,7 @@ credentials into shared document content.
 `;
 
 export const CREATE_PROJECT_BODY = String.raw`
-For a worked example in Essential CoCalc, see
+For a worked example, see
 [Start and hand off a research task](/docs/projects/research-handoff).
 
 ## What projects are for
@@ -169,8 +169,7 @@ paper, workshop, or team workspace.
 4. Add files, collaborators, or runtime settings.
 
 If creation is disabled because your email address is unverified, complete
-email verification first. Essential uses **New project**, then **Create project**;
-see the worked example above.
+email verification first.
 
 Project names are for humans. The project id is the durable identifier used by
 APIs, agents, browser-session actions, project hosts, and logs.
@@ -454,8 +453,12 @@ current.
 
 Compute and the Windows license stop accruing when a VM is stopped. The
 persistent boot disk and any independent home volume remain billable. Running
-VMs stop when funding is unavailable, and site retention policy may eventually
-delete an unfunded VM and its boot disk.
+VMs stop when funding is unavailable. If your account can't pay for the disk of
+a stopped VM or for a home volume either, CoCalc keeps it for a limited time and
+then deletes it. That time begins with a notification to you that has the date
+and says what you can do. You get another one 7 days before and 1 day before, if
+the time is that long. The VM and volume tables and \`cocalc vm list\` show the
+date too. Nothing is deleted once your account can pay for it again.
 
 ## Persistent Linux home volumes
 

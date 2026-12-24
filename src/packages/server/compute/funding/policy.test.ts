@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AccountLocalDedicatedHostPolicySnapshot } from "@cocalc/conat/inter-bay/api";
+import { isComputeFundingRefusal } from "@cocalc/util/compute-funding";
 import {
   assertComputeFundingServicePolicy,
   evaluateComputeFundingPolicy,
@@ -153,6 +154,33 @@ describe("course funding policy", () => {
     expect(() => evaluateComputeFundingPolicy(f)).toThrow(
       /approved automatic billing/,
     );
+  });
+
+  it("tells a payment provider that couldn't be asked from an account without a payment method", () => {
+    const f = fixture("postpaid");
+    f.snapshot.has_payment_method = false;
+    const refusal = (change: object = {}) => {
+      try {
+        evaluateComputeFundingPolicy({
+          ...f,
+          payment_method_unknown: true,
+          ...change,
+        });
+      } catch (err) {
+        return isComputeFundingRefusal(err);
+      }
+    };
+    expect(refusal()).toBe(false);
+    expect(refusal({ payment_method_unknown: false })).toBe(true);
+    // (refused whatever it would answer)
+    f.snapshot.has_usage_subscription = false;
+    expect(refusal()).toBe(true);
+    // (not needed)
+    expect(refusal({ lane: "prepaid" })).toBeUndefined();
+    f.snapshot.admin_override = {
+      dedicated_hosts: { funding_mode: { value: "account-postpaid" } },
+    };
+    expect(refusal()).toBeUndefined();
   });
 
   it("retains the explicit trusted-admin manual-collection exception", () => {

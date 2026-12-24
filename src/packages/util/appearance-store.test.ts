@@ -225,7 +225,7 @@ test("in-memory controls work when local storage throws", async () => {
       throw Error("blocked");
     },
   };
-  const store = createAppearanceStore({ storage, legacy: "essential" });
+  const store = createAppearanceStore({ storage, legacy: "scratchpad" });
   await store.choose("dark");
   expect(store.getSnapshot()).toMatchObject({
     preference: "dark",

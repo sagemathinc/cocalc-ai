@@ -58,7 +58,7 @@ export interface IPynbCell {
   outputs?: OutputMessage[];
 }
 
-interface BlobStore {
+export interface BlobStore {
   getBase64: (sha1: string) => string | null | undefined | void;
   getString: (sha1: string) => string | null | undefined | void;
 }
