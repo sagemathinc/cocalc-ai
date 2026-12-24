@@ -48,15 +48,25 @@ export function unconfirmedStop(
 
 // metadata key: the VM is to be deleted, and at the last try its provider refused
 // that (or the stop before it), or didn't confirm it. Its owner is told. `since` is
-// the first time, and stays over all tries. Removed by the request for a new start: a
-// delete after that begins anew.
+// the first time, and stays over all tries; `retry_at` when the worker tries again.
+// Removed by the request for a new start: a delete after that begins anew.
 export const UNCONFIRMED_DELETE = "unconfirmed_delete";
 
 export function unconfirmedDelete(
   vm: Pick<ComputeVmRow, "metadata">,
-): { since: string; error: string } | undefined {
+): { since: string; error: string; retry_at?: string } | undefined {
   return vm.metadata?.[UNCONFIRMED_DELETE];
 }
+
+/** The worker tries a delete that failed again only from then on. (A person's
+ * request to delete the VM doesn't wait for that.) */
+export const DELETE_IS_DUE_SQL = `
+  COALESCE((metadata#>>'{${UNCONFIRMED_DELETE},retry_at}')::timestamptz <= NOW(), TRUE)
+`;
+
+// metadata key: the provider was asked to delete the instance, and hasn't clearly
+// refused: it can be gone at any time. Written before it is asked.
+export const DELETE_SENT = "delete_sent";
 
 // metadata key: when the provider's delete of the instance first returned. The VM's
 // billing ends there. Written before the cleanup after it (its address, DNS, volume),
@@ -89,12 +99,24 @@ export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
   !!unconfirmedStop(vm) &&
   !deletableUnstopped(vm);
 
+/** Whether a VM that is to be deleted can be started instead, which ends its delete:
+ * the last try failed, and the instance is still there for sure. Not a course's VM,
+ * whose funding ends with the request to delete it, nor an expired one. */
+export const deleteCanBeCancelled = (vm: ComputeVmRow): boolean =>
+  vm.desired_state === "deleted" &&
+  !!unconfirmedDelete(vm) &&
+  !vmDeletedAt(vm) &&
+  !vm.metadata?.[DELETE_SENT] &&
+  !vm.metadata?.billing?.course_funding &&
+  !(vm.expires_at && vm.expires_at.valueOf() <= Date.now());
+
 // The metadata of a VM that is started: without the notes of a stop, and of a delete,
 // before, without the count of the stop's tries, and without what was decided and told
 // when it couldn't be paid (it can be now). Written together with the start's intent:
 // the next stop, or a delete, has its own time and its own tries, and its own notices.
 export const STARTED_VM_METADATA_SQL = `
-  (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}')
+  (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}'
+    - '${DELETE_REQUESTED}')
     #- '{provider_observation,incomplete_stop_attempts}' #- '{billing,enforcement}'
 `;
 

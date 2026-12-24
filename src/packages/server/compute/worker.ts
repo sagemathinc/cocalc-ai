@@ -105,6 +105,7 @@ import {
   mountProviderComputeHomeVolume,
   providerComputeSshHost,
   deleteProviderComputeVm,
+  providerRefusedDelete,
   detachNebiusComputeVmForIntentionalStop,
   ensureProviderComputeVolume,
   ensureProviderComputePublicAddress,
@@ -138,6 +139,7 @@ import {
   owedStop,
   PENDING_STOP_SETTLEMENT,
   PROVIDER_DELETED,
+  DELETE_SENT,
   UNCONFIRMED_DELETE,
   UNCONFIRMED_STOP,
   unconfirmedDelete,
@@ -5999,24 +6001,62 @@ async function billWhileDeleting(
   return row ? { ...row, public_ip: vm.public_ip } : vm;
 }
 
-/** For its owner: the provider refused the VM's delete, or didn't confirm it. */
-async function noteUnconfirmedDelete(vm: ComputeVmRow, err: unknown) {
+const DELETE_RETRY_MAX_MS = 10 * 60_000;
+
+/** The provider refused the VM's delete (or the stop before it), or didn't confirm it:
+ * for its owner, and after an hour for admins. It is tried again less and less often,
+ * since this can last for days. Returns false if its owner started the VM meanwhile,
+ * which ended the delete. */
+async function noteUnconfirmedDelete(
+  vm: ComputeVmRow,
+  err: unknown,
+  { refused = false }: { refused?: boolean } = {},
+): Promise<boolean> {
   rethrowLeaseLoss(err);
   const error = `${(err as Error)?.message ?? err}`.slice(0, 1000);
-  await updateComputeVmIf(
+  const { vm: row } = await updateComputeVmIf(
     vm.id,
     (row) => row.desired_state === "deleted" && !vmDeletedAt(row),
-    (row) => ({
-      metadata: {
-        ...row.metadata,
+    (row) => {
+      const now = Date.now();
+      const since =
+        unconfirmedDelete(row)?.since ?? new Date(now).toISOString();
+      const lasts = now - Date.parse(since);
+      const { [DELETE_SENT]: sent, ...rest } = row.metadata ?? {};
+      const metadata = {
+        ...rest,
+        ...(sent && !refused ? { [DELETE_SENT]: sent } : {}),
         [UNCONFIRMED_DELETE]: {
-          since: unconfirmedDelete(row)?.since ?? new Date().toISOString(),
+          since,
           error,
+          retry_at: new Date(
+            now + Math.min(lasts / 10, DELETE_RETRY_MAX_MS),
+          ).toISOString(),
         },
-      },
-    }),
+      };
+      return {
+        metadata:
+          // (one that waits for its stop has that alert)
+          lasts < STOP_UNCONFIRMED_ALERT_MS || deleteWaitsForStop(row)
+            ? metadata
+            : withQueuedAlert({ metadata }, deleteAlert(row, since, error)),
+      };
+    },
   );
+  return row?.desired_state === "deleted";
 }
+
+/** With what the provider's support needs to know. */
+const deleteAlert = (vm: ComputeVmRow, since: string, error: string) =>
+  computeAlert(
+    vm,
+    "delete_unconfirmed",
+    {
+      subject: `Managed compute VM is not deleted by its provider: ${vm.id}`,
+      body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}) is to be deleted, and ${vm.provider} has refused that, or not confirmed it, since ${since}. The instance: ${vm.provider_instance_id}, named '${providerComputeInstanceName(vm)}', in ${vm.zone ?? vm.region}. The last error: ${error}. ${hasCourseVmFunding(vm) ? `It is ${hasPersonalVmFunding(vm) ? "funded by its owner, who continued a course's VM on their own money" : "course-funded"}` : `It is billed as "${vm.billing_state}" until it is deleted`}. CoCalc keeps trying. See "If the provider refuses the delete" in docs/managed-compute-operations.md.`,
+    },
+    `since ${since}`,
+  );
 
 /** Whether what the VM's delete does first (its stop, or else the end of its instance)
  * is to be recorded as the end of its run.
@@ -6032,11 +6072,15 @@ const runEndsWithDelete = (vm: ComputeVmRow) =>
 async function remove(vm: ComputeVmRow) {
   // (an instance whose id was never confirmed is found by name first)
   if (!vmDeletedAt(vm)) vm = await resolveProviderCreate(vm);
-  vm =
-    (await updateComputeVm(vm.id, {
-      state: "deleting",
-      desired_state: "deleted",
-    })) ?? vm;
+  const { vm: row, applied } = await updateComputeVmIf(
+    vm.id,
+    ({ desired_state, expires_at }) =>
+      desired_state === "deleted" ||
+      (!!expires_at && expires_at.valueOf() <= Date.now()),
+    () => ({ state: "deleting", desired_state: "deleted" }),
+  );
+  if (!applied) return; // (its owner started it, which has its own work)
+  vm = row!;
   if (vmDeletedAt(vm) && !hasCourseVmFunding(vm)) {
     // An earlier try deleted it: its billing is closed before any other step,
     // and without asking the provider again, which may not answer.
@@ -6078,7 +6122,7 @@ async function remove(vm: ComputeVmRow) {
           incompleteStopAttempts(vm) < INCOMPLETE_STOP_RETRY_LIMIT)
       ) {
         await noteUnconfirmedStop(vm);
-        await noteUnconfirmedDelete(vm, err);
+        if (!(await noteUnconfirmedDelete(vm, err))) return;
         throw err;
       }
       logger.warn("could not stop a managed compute VM; deleting it anyway", {
@@ -6090,6 +6134,15 @@ async function remove(vm: ComputeVmRow) {
     // (Without a stop it ends when the instance is gone.)
     if (stoppedAt) await runEnded(stoppedAt);
     await renewCurrentComputeWorkLease();
+  }
+  if (!vmDeletedAt(vm)) {
+    // Under the row's lock: either this or a start by its owner comes first.
+    const { applied } = await updateComputeVmIf(
+      vm.id,
+      (row) => row.desired_state === "deleted",
+      ({ metadata }) => ({ metadata: { ...metadata, [DELETE_SENT]: true } }),
+    );
+    if (!applied) return;
   }
   // Projects that can't be reached must not hold up the delete: each may take
   // half a minute. What is not removed here, and what waits out a backoff, is
@@ -6105,7 +6158,8 @@ async function remove(vm: ComputeVmRow) {
       try {
         await deleteProviderComputeVm(vm, () => runEnded(new Date()));
       } catch (err) {
-        await noteUnconfirmedDelete(vm, err);
+        const refused = await providerRefusedDelete(vm, err).catch(() => false);
+        await noteUnconfirmedDelete(vm, err, { refused });
         throw err;
       }
       // (before anything else, also the renewal of the work's lease)

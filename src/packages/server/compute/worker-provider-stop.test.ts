@@ -134,14 +134,17 @@ function observedStopped(metadata: Record<string, unknown> = {}) {
   };
 }
 
-const work = (action: string) =>
-  handleComputeWork({
+const work = (action: string) => {
+  // (written before a delete is queued)
+  if (action === "delete") vmRow = { ...vmRow, desired_state: "deleted" };
+  return handleComputeWork({
     id: "work-1",
     resource_kind: "vm",
     resource_id: vmRow.id,
     action,
     idempotency_key: `${action}-1`,
   } as any);
+};
 
 beforeEach(() => {
   capabilityOverrides = {};
@@ -171,9 +174,7 @@ describe("stopBeforeDelete", () => {
     vmRow = gcpVm({ desired_state: "deleted" });
     await expect(work("delete")).rejects.toThrow(ACCESS_SYNC_REACHED);
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
-    expect(updateComputeVm.mock.calls[0][1]).toEqual(
-      expect.objectContaining({ state: "deleting" }),
-    );
+    expect(vmRow.state).toBe("deleting");
   });
 });
 

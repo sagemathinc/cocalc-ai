@@ -23,6 +23,7 @@ import {
   DELETE_REQUESTED,
   owedStop,
   unconfirmedStop,
+  deleteCanBeCancelled,
 } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
@@ -538,6 +539,7 @@ async function publicVmWithTiming(
     ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
     ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
     ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
+    ...(deleteCanBeCancelled(vm) ? { delete_cancelable: true } : {}),
     deletes_at: publicDeletesAt(vm),
     ...(cloudHome ? { cloud_home: cloudHome } : {}),
     funding_status: publicVmFundingStatus(vm),

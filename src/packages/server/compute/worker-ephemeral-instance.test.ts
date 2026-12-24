@@ -317,14 +317,17 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
         ...overrides.metadata,
       },
     });
-  const work = (action: "stop" | "reconcile" | "delete") =>
-    handleComputeWork({
+  const work = (action: "stop" | "reconcile" | "delete") => {
+    // (written before a delete is queued)
+    if (action === "delete") vmRow = { ...vmRow, desired_state: "deleted" };
+    return handleComputeWork({
       id: "w",
       resource_kind: "vm",
       resource_id: vmRow.id,
       action,
       idempotency_key: `${action}-1`,
     } as any);
+  };
 
   // the reconcile path: the server is already gone
   for (const action of ["stop", "reconcile"] as const) {

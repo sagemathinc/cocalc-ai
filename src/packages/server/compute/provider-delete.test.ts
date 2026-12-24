@@ -41,6 +41,7 @@ jest.mock("./config", () => ({
 import {
   deleteOrphanProviderComputeInstance,
   deleteProviderComputeVm,
+  providerRefusedDelete,
   stopOrphanProviderComputeInstance,
   stopProviderComputeVm,
 } from "./provider";
@@ -170,6 +171,57 @@ describe("a stop that is refused, before a delete", () => {
         ),
       ).toBe(true);
     }
+  });
+});
+
+describe.each(both)("a failed delete at %s", (provider) => {
+  const { instance } = PROVIDERS[provider];
+  const refusedDelete = async (err: unknown) => {
+    api.delete.mockRejectedValue(err);
+    const failed = await deleteProviderComputeVm(vmAt(provider)).then(
+      () => undefined,
+      (err) => err,
+    );
+    expect(failed).toBeDefined();
+    return await providerRefusedDelete(vmAt(provider), failed);
+  };
+
+  it.each<[string, unknown, boolean]>([
+    ["that it can't be done now", refused, true],
+    ["that it isn't permitted", error("x", { code: 7 }), true],
+    ["an HTTP refusal", error("x", { code: 412 }), true],
+    ["too many requests", error("x", { status: 429 }), true],
+    ["that it wasn't reached", error("x", { code: 14 }), false],
+    ["a timeout", error("x", { code: 4 }), false],
+    ["an HTTP timeout", error("x", { code: 408 }), false],
+    ["an internal error", error("x", { code: 13 }), false],
+    ["an HTTP server error", error("x", { code: 503 }), false],
+    ["two codes, one of them no refusal", { code: 9, status: 503 }, false],
+    ["no answer at all", error("socket hang up"), false],
+  ])("answered with %s", async (_, err, expected) => {
+    api.get.mockResolvedValue(instance("RUNNING"));
+    expect(await refusedDelete(err)).toBe(expected);
+  });
+
+  it("is a refusal only if the instance is there, and not on its way to stop or be deleted", async () => {
+    for (const [status, expected] of [
+      ["RUNNING", true],
+      [provider === "gcp" ? "TERMINATED" : "STOPPED", true],
+      ["STOPPING", false],
+      ["STARTING", false],
+      ...(provider === "nebius" ? [["DELETING", false] as const] : []),
+    ] as const) {
+      const starting = provider === "gcp" ? "STAGING" : "STARTING";
+      api.get.mockResolvedValue(
+        instance(status === "STARTING" ? starting : status),
+      );
+      expect([status, await refusedDelete(refused)]).toEqual([
+        status,
+        expected,
+      ]);
+    }
+    api.get.mockRejectedValue(gone);
+    expect(await refusedDelete(refused)).toBe(false);
   });
 });
 

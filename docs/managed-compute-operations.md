@@ -134,19 +134,34 @@ be deleted automatically, and the VM is charged meanwhile as described above.
 Its owner sees that too, and can delete the VM: that goes on at the next try. So
 stop the instance at the provider, or ask the owner.
 
+The tries of a delete that fails, for whatever reason, get less frequent: the next one
+comes after a tenth of the time since the first failure, and after 10 minutes at most
+(`retry_at` in `metadata.unconfirmed_delete`). A delete that a person asks for is tried
+at once.
+
 Once the stop worked, a VM that is being deleted is charged for its disk only, until
 the provider has deleted it. When it has, the charge ends, also if the cleanup after
 that (its address, DNS name, volume) still fails.
 
 If the provider refuses the delete, the worker keeps trying, and the charge goes on.
-There is no alert for admins yet. The VM's owner reads that on the VM page, with what
-is charged, and after about 15 minutes is asked to make a support request. For such a request, look why the
-provider refuses, delete the instance there, and refund what was charged since the
-delete was first refused. (A course's VM that its owner continued on their own money is
+An hour after the first refusal there is one alert, "Managed compute VM is not deleted
+by its provider", with what the provider's support needs to know. The VM's owner reads
+that it isn't deleted on the VM page, with what is charged, and after about 15 minutes
+is asked to make a support request. For such a request, look why the provider refuses,
+delete the instance there, and refund what was charged since the delete was first
+refused. (A course's VM that its owner continued on their own money is
 charged to them too, but only within the limit that they approved, and for nothing
 after the end of that funding, `storage_delete_at` in its binding. The notice gives
-that time.) The notice doesn't have the provider's error. These VMs, with
-that time and the last error, are:
+that time.) The notice doesn't have the provider's error.
+
+The owner can change their mind and start the VM, which ends the delete: ask them
+before you delete the instance by hand. That is possible only while the instance is
+there for sure: the provider clearly refused the last delete, or it wasn't asked for one
+because the stop before it failed. If it gave no clear answer, the delete may still
+happen (`metadata.delete_sent`), and the VM can't be started. Nor can an expired VM, or
+a course's, and an agent can't do this.
+
+The VMs whose delete was refused, since when, and the last error:
 
 ```sql
 SELECT id, name, owner_account_id, provider, region, billing_state,
