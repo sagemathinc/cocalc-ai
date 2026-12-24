@@ -244,42 +244,44 @@ describe("commercial order creation", () => {
   }, 15_000);
 
   it("creates a GBP order when GBP is chosen as the currency", async () => {
+    // Fields are found by label: searching this large form by role is slow. The
+    // USD test above checks the roles.
     render(<ReceivableOrderCreate onBack={jest.fn()} onCreated={jest.fn()} />);
 
-    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Currency" }));
+    fireEvent.mouseDown(screen.getByLabelText("Currency"));
     fireEvent.click(await screen.findByText("GBP"));
+    // The labels follow the currency a moment later.
+    const subtotal = await screen.findByLabelText(
+      "Agreed subtotal (GBP)",
+      undefined,
+      { timeout: 5_000 },
+    );
 
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "Organization name" }),
-      { target: { value: "Example UK University" } },
-    );
-    fireEvent.change(
-      await screen.findByRole("textbox", { name: "Agreed subtotal (GBP)" }),
-      { target: { value: "16666.00" } },
-    );
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "Agreed total (GBP)" }),
-      { target: { value: "16666.00" } },
-    );
-    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Next action" }));
+    fireEvent.change(screen.getByLabelText("Organization name"), {
+      target: { value: "Example UK University" },
+    });
+    fireEvent.change(subtotal, { target: { value: "16666.00" } });
+    fireEvent.change(screen.getByLabelText("Agreed total (GBP)"), {
+      target: { value: "16666.00" },
+    });
+    fireEvent.mouseDown(screen.getByLabelText("Next action"));
     fireEvent.click(await screen.findByText("Send invoice"));
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "Unit amount (GBP)" }),
-      { target: { value: "16666.00" } },
-    );
-    fireEvent.change(screen.getByRole("textbox", { name: "Subtotal (GBP)" }), {
+    fireEvent.change(screen.getByLabelText("Unit amount (GBP)"), {
+      target: { value: "16666.00" },
+    });
+    fireEvent.change(screen.getByLabelText("Subtotal (GBP)"), {
       target: { value: "16666.00" },
     });
     expect(
-      screen.queryByRole("textbox", { name: "Agreed total (USD)" }),
+      screen.queryByLabelText("Agreed total (USD)"),
     ).not.toBeInTheDocument();
-    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), {
+    fireEvent.change(screen.getByLabelText("Name"), {
       target: { value: "Billing Contact" },
     });
-    fireEvent.change(screen.getByRole("textbox", { name: "Email" }), {
+    fireEvent.change(screen.getByLabelText("Email"), {
       target: { value: "billing@example.ac.uk" },
     });
-    fireEvent.change(screen.getByRole("textbox", { name: "Audit reason" }), {
+    fireEvent.change(screen.getByLabelText("Audit reason"), {
       target: { value: "Reviewed GBP offer and billing recipient" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Review new order" }));
