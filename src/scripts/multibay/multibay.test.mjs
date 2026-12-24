@@ -5678,13 +5678,14 @@ describe("a VM that can't be paid, on another bay than its owner", () => {
 
 describe("what is wrong with a VM's cloud /home, told on its owner's bay", () => {
   const id = randomUUID();
-  const sql = async (text, params = []) =>
+  const sqlOn = async (bay, text, params = []) =>
     await runInBay(
       cluster,
-      SEED,
+      bay,
       `const getPool = require("@cocalc/database/pool").default;
        return (await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)})).rows;`,
     );
+  const sql = async (text, params) => await sqlOn(SEED, text, params);
   // The VM was stopped because nobody paid, and its final save had failed.
   const lost = JSON.stringify([
     {
@@ -5696,11 +5697,23 @@ describe("what is wrong with a VM's cloud /home, told on its owner's bay", () =>
     },
   ]);
   let owner;
+  /** What the owner sees. Their bay makes this list from what it has stored, every few
+   * seconds. */
   const told = async () =>
     (await owner.client.call("notifications.list", { limit: 200 })).filter(
       ({ summary }) =>
         summary?.resource_id === id && summary?.cloud_home_notice,
     );
+  /** What the owner's bay has stored. */
+  const stored = async () =>
+    (
+      await sqlOn(
+        ATTACHED,
+        `SELECT 1 FROM notification_targets JOIN notification_events USING (event_id)
+          WHERE target_account_id=$1 AND payload_json->>'resource_id'=$2`,
+        [owner.account_id, id],
+      )
+    ).length;
   /** Once its owner was told, the loss isn't on the volume any more. */
   const allTold = async () =>
     (
@@ -5739,8 +5752,14 @@ describe("what is wrong with a VM's cloud /home, told on its owner's bay", () =>
       timeoutMs: 150_000,
       what: "the worker to tell the owner",
     });
-    const [notice, ...more] = await told();
-    assert.deepEqual(more, []);
+    assert.equal(await stored(), 1);
+    const [notice] = await eventually(
+      async () => {
+        const notices = await told();
+        return notices.length > 0 && notices;
+      },
+      { what: "the owner to see it" },
+    );
     assert.equal(notice.summary.title, "Changes on your VM are lost: cloud-vm");
     assert.match(notice.summary.body_markdown, /after 2026-12-24 10:00 UTC/);
 
@@ -5753,6 +5772,7 @@ describe("what is wrong with a VM's cloud /home, told on its owner's bay", () =>
       timeoutMs: 150_000,
       what: "the worker to tell the owner again",
     });
+    assert.equal(await stored(), 1);
     assert.equal((await told()).length, 1);
   });
 });
