@@ -236,7 +236,8 @@ describe("the call that chooses it", () => {
       fs.mkdirSync(base, { mode: 0o755 });
       fs.chmodSync(base, 0o755);
       const problem = durability.litePersistProblem();
-      expect(problem).toContain("can only be read");
+      expect(problem).toContain("can't store changes safely");
+      expect(problem).toContain("Text files look empty");
       expect(problem).toContain(base);
       expect(durability.persistStartupCheck()).toMatchObject({
         ok: false,
@@ -255,7 +256,9 @@ describe("the call that chooses it", () => {
       expect(durability.litePersistProblem(() => false)).toBeUndefined();
       records.arm("/x", "p");
       expect(durability.litePersistProblem(() => true)).toBeUndefined();
-      expect(durability.litePersistProblem(() => false)).toContain("python3");
+      const problem = durability.litePersistProblem(() => false);
+      expect(problem).toContain("python3");
+      expect(problem).toContain("Text files look empty");
     });
   });
 });

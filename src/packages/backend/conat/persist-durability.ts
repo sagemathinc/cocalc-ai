@@ -875,14 +875,21 @@ export function persistStartupCheck(): StartupResult {
   return liteResult;
 }
 
-const LITE_REFUSED =
-  "Notebooks, chats and other documents can only be read, because their changes can't be stored safely on this computer";
+// what a person sees then, as looked at in a browser: a text file's editor
+// is empty and lets them type, but nothing of it reaches the file
+const LITE_MEANWHILE =
+  "As long as this lasts, notebooks and chats show what is in their files, but can't be changed. Text files look empty, and what you type there is lost; the files themselves aren't changed.";
+// a page that was open doesn't recover by itself
+const LITE_AGAIN = "start CoCalc again and reload this page";
 
 function liteMessage(reason?: string): string {
   const files = /^NOFILE soft limit (\S+) is below (\d+)/.exec(reason ?? "");
-  return files != null
-    ? `${LITE_REFUSED}: this program may have only ${files[1]} files open, and needs ${files[2]}. Raise the limit ("ulimit -n ${files[2]}"), then start CoCalc again.`
-    : `${LITE_REFUSED}: ${reason}`;
+  // (some reasons can't be repaired, e.g., another operating system)
+  const why =
+    files != null
+      ? `this program may have only ${files[1]} files open, and needs ${files[2]}. Raise the limit ("ulimit -n ${files[2]}"), then ${LITE_AGAIN}`
+      : `${reason}. If you can repair this, ${LITE_AGAIN}`;
+  return `CoCalc can't store changes safely on this computer: ${why}. ${LITE_MEANWHILE}`;
 }
 
 // CoCalc Lite: what the person has to know about it, or undefined.  To be called
@@ -910,7 +917,7 @@ export function litePersistProblem(
     }
     return;
   }
-  return `CoCalc was stopped in the middle of a write. Some documents stay read-only until they are checked, and the check needs ${PYTHON}, which is missing. Install it, or restart this computer; then start CoCalc again.`;
+  return `CoCalc was stopped in the middle of a write. The check that has to follow needs ${PYTHON}, which is missing. Install it, or restart this computer; then ${LITE_AGAIN}. ${LITE_MEANWHILE}`;
 }
 
 // tests only: the start-up result is evaluated again (the gate and the
