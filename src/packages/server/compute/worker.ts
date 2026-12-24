@@ -165,6 +165,7 @@ import {
   enqueueCourseVolumeDeadlines,
   requireCourseVolumeService,
 } from "./funding/volume-funding";
+import { sweepCourseRetentions } from "./funding/course-retention";
 import { alertRetainedCourseStorage } from "./funding/retained-course-storage";
 import {
   BOOT_STORAGE_GENERATION,
@@ -7366,6 +7367,7 @@ export function startComputeVmWorker(
   let unconfirmedStopsRunning = false;
   // (first after 10 minutes: after a long outage nothing is settled yet)
   let nextRetainedCourseAlert = Date.now() + 10 * 60_000;
+  let nextCourseRetentionSweep = nextRetainedCourseAlert;
   let alertDeliveryRunning = false;
   let volumeFundingRunning = false;
   let personalFundingRunning = false;
@@ -7583,6 +7585,12 @@ export function startComputeVmWorker(
         nextRetainedCourseAlert = Date.now() + 10 * 60_000;
         logger.error("could not tell admins what the site pays for", { err });
       });
+    }
+    if (Date.now() >= nextCourseRetentionSweep) {
+      nextCourseRetentionSweep = Date.now() + 60 * 60_000;
+      void sweepCourseRetentions().catch((err) =>
+        logger.warn("course retention sweep failed", { err }),
+      );
     }
     if (!vmFundingRunning) {
       vmFundingRunning = true;

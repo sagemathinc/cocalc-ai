@@ -112,11 +112,27 @@ unbounded charge.
 **Stopping is not deleting.** A stopped VM can still have billable disks.
 The allowance also pays for the disks for up to 72 hours after a VM stops.
 
-**The end of course funding stops a VM but does not delete it.** The VM's disks
-and course-funded home volumes are kept, and after those 72 hours neither the
-course nor the student is charged for them. CoCalc keeps them for a limited time,
-not for good, so copy what you need, or switch them to personal funding, which has
-its own deadlines. You can also delete them, or set a deletion deadline.
+**The end of course funding stops a VM. Its disk is deleted later.** The same is
+true for a course-funded home volume. After those 72 hours neither the course nor
+the student is charged for the disk. Once the course can no longer pay for it,
+CoCalc keeps it for 30 more days (a site can choose from 7 to 365) and then deletes
+it, with everything on it. "Can pay" means that the allowance and the course's pool
+are still open and have enough unused credit for the disk for that whole time.
+
+CoCalc sends the student and the instructor a notice when this time starts, 7 days
+before the deletion, and 1 day before it. The notices are in CoCalc: CoCalc doesn't
+check that anybody reads them, and an email is not certain to arrive. The funding
+status of the VM or volume always shows the date. To keep the data before then:
+
+- The student can move the VM or volume to personal funding, which has its own
+  limit and deadlines. Nothing is ever charged to the student without this.
+- The instructor can add credit, if the pool is still open. A closed pool can't be
+  reopened. With enough credit the deletion is called off, and the student can
+  start the VM again. If the credit runs out later, only the days that were left
+  remain, but at least 7.
+- The student can copy the files out while the VM or volume has funding.
+
+You can also delete the disk yourself, or set a deletion deadline for the VM.
 
 Separately attached home volumes have their own policy;
 do not assume that deleting a VM also deletes or stops billing its home volume.
@@ -169,6 +185,8 @@ A course-funded creation includes all three identifiers: **--funding-payer**,
 **--funding-pool**, and **--funding-grant**. Keep those together; omitting the
 source is not an instruction to spend the course allowance. The server checks
 the beneficiary, available backing, and current policy again at admission.
+With them, **--accept-course-retention** accepts how long CoCalc keeps the disk
+once the course can no longer pay for it.
 
 For account-authenticated personal-funding changes, use **vm personal-funding**
 to preview and propose bounded terms, inspect status, or cancel consent. An

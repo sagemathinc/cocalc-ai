@@ -97,6 +97,7 @@ import {
   type VolumeCreateCliValues,
 } from "./compute-vms-cli";
 import {
+  acceptedCourseRetention,
   createVmWithHomeVolume,
   grantAdditionalVmProjectAccess,
   prepareCourseFundedVmValues,
@@ -743,11 +744,14 @@ export function VmCreateModal({
                             No automatic charge to your personal account.
                           </Text>
                           <Text>
-                            When course funding ends, this VM stops. It is not
-                            deleted, unless you set a deletion deadline.
-                            Deletion permanently removes software and data on
-                            this VM, not notebooks saved in your CoCalc project.
-                            VM files are not backed up automatically.
+                            When course funding ends, this VM stops. Once the
+                            course cannot pay for its disk, CoCalc keeps it for
+                            a limited time (normally 30 days), sends you a
+                            notice at the start, 7 days before and 1 day before,
+                            and then deletes it. Deletion permanently removes
+                            software and data on this VM, not notebooks saved in
+                            your CoCalc project. VM files are not backed up
+                            automatically.
                           </Text>
                         </>
                       )}
@@ -3850,7 +3854,9 @@ export function ProjectComputeVms({
           provider: values.provider,
           funding_mode: values.funding_mode,
           funding_source: values.funding_source,
-          accept_course_retention: values.accept_course_retention,
+          accept_course_retention: acceptedCourseRetention(
+            values.accept_course_retention,
+          ),
           region: values.region,
           zone: values.zone,
           size_gb: values.size_gb,
