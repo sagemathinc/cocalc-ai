@@ -27,7 +27,15 @@ import type { DBDocument } from "@cocalc/sync/editor/db/doc";
 import { ipynbPath, syncdbPath } from "@cocalc/util/jupyter/names";
 import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
 import { saveJupyterIpynb } from "./jupyter-ipynb";
-import { jupyterNotebookContents } from "./jupyter-notebook-contents";
+import {
+  isSavedNotebook,
+  jupyterNotebookContents,
+} from "./jupyter-notebook-contents";
+import {
+  loadNotebookPictures,
+  notebookPictureStore,
+  type NotebookPictureStore,
+} from "./jupyter-notebook-pictures";
 
 const logger = getLogger("project-host:jupyter-collaborative-flush");
 
@@ -266,6 +274,7 @@ export async function flushJupyterNotebook({
   filesystem,
   syncClient,
   ipynbSaves,
+  pictures,
 }: {
   project_id: string;
   notebook_path: string;
@@ -273,6 +282,7 @@ export async function flushJupyterNotebook({
   filesystem: FilesystemClient;
   syncClient: SyncClient;
   ipynbSaves?: IpynbSaves;
+  pictures?: NotebookPictureStore;
 }): Promise<CollaborativeNotebookSourceVersion | undefined> {
   // Filesystem scans return paths relative to the project volume, while sync
   // documents use the canonical path visible inside the project runtime.
@@ -308,12 +318,42 @@ export async function flushJupyterNotebook({
       }
       const lastEdit = lastEditMs(doc);
       const text = onDisk.toString("utf8");
+      const parsed = parseNotebook(text);
+      const { blob_store, missing } = await loadNotebookPictures({
+        doc: doc.get_doc() as DBDocument,
+        onDisk: parsed,
+        store: pictures,
+      });
+      if (doc.newestVersion() !== version) {
+        continue;
+      }
+      const contents = jupyterNotebookContents(
+        doc.get_doc() as DBDocument,
+        parsed,
+        blob_store,
+      );
       const authority = notebookAuthority({
         diskSha1: sha1(text),
         saves,
         diskModifiedMs: modified,
         lastEditMs: lastEdit,
       });
+      if (
+        authority == "conflict" &&
+        missing.length == 0 &&
+        isSavedNotebook(parsed, contents)
+      ) {
+        // Nothing to decide: the file has the history's newest edits, and
+        // nothing else.  (The normal state of finished homework: saved right
+        // after the last edit, with the record of saves long gone.)
+        return {
+          path: notebook_path,
+          sync_path,
+          version,
+          ...sha256Version(onDisk),
+          saved_at: new Date().toISOString(),
+        };
+      }
       if (authority == "conflict") {
         logger.warn(
           "not collecting a notebook: changed both in CoCalc and on disk",
@@ -347,10 +387,13 @@ export async function flushJupyterNotebook({
           from_disk: true,
         };
       }
-      const contents = jupyterNotebookContents(
-        doc.get_doc() as DBDocument,
-        parseNotebook(text),
-      );
+      if (missing.length) {
+        logger.warn("saving a notebook without pictures that are gone", {
+          project_id,
+          notebook_path,
+          missing: missing.length,
+        });
+      }
       let saved;
       try {
         // Only over exactly the file decided on above: one changed since
@@ -387,6 +430,7 @@ export async function flushJupyterNotebook({
         version,
         ...sha256Version(bytes),
         saved_at: new Date().toISOString(),
+        ...(missing.length ? { missing_pictures: missing.length } : undefined),
       };
     }
     throw new Error(
@@ -502,6 +546,11 @@ export async function flushJupyterNotebooksToDisk({
     // that notebook, unnoticed.
     for (const notebook_path of notebookPaths) {
       const saves = runtimeIpynbSaves({ client, project_id, notebook_path });
+      const pictures = notebookPictureStore({
+        client,
+        project_id,
+        notebook_path,
+      });
       try {
         const result = await flushJupyterNotebook({
           project_id,
@@ -510,9 +559,11 @@ export async function flushJupyterNotebooksToDisk({
           filesystem,
           syncClient,
           ipynbSaves: saves,
+          pictures,
         });
         if (result) notebooks.push(result);
       } finally {
+        pictures.close();
         await saves.close();
       }
     }

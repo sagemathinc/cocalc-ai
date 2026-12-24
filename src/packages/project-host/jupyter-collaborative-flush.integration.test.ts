@@ -14,6 +14,7 @@ Real persist and file servers; the notebook's live history is a syncdb like
 the one its editors use.
 */
 
+import { createHash } from "node:crypto";
 import {
   before,
   after,
@@ -23,12 +24,14 @@ import {
   once,
 } from "@cocalc/backend/conat/test/sync-doc/setup";
 import { SyncClient } from "@cocalc/conat/sync-doc/sync-client";
+import { export_to_ipynb } from "@cocalc/jupyter/ipynb/export-to-ipynb";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
 import { DEFAULT_PROJECT_RUNTIME_HOME } from "@cocalc/util/project-runtime";
 import {
   flushJupyterNotebook,
   runtimeIpynbSaves,
 } from "./jupyter-collaborative-flush";
+import { notebookPictureStore } from "./jupyter-notebook-pictures";
 
 beforeAll(before);
 afterAll(after);
@@ -246,5 +249,197 @@ describe("collecting a notebook closed earlier and then changed elsewhere", () =
     });
     expect(result?.from_disk).toBe(true);
     expect(`${await fs.readFile(NOTEBOOK, "utf8")}`).toBe(external);
+  });
+});
+
+// Pictures in a cell's output are kept in the notebook's blob store, and its
+// live history has only their sha1.  The .ipynb must have the pictures.
+describe("collecting a notebook with a picture in an output", () => {
+  const PNG = Buffer.from("made-up picture bytes, longer than nothing");
+  const PNG_SHA1 = createHash("sha1").update(PNG).digest("hex");
+  const HTML = "<b>made-up frame</b>";
+  const HTML_SHA1 = createHash("sha1").update(HTML).digest("hex");
+  let syncClient: SyncClient;
+  let client: any;
+
+  beforeAll(() => {
+    client = connect();
+    syncClient = new SyncClient(client);
+  });
+  afterAll(() => syncClient.close());
+
+  // A notebook with one run cell, as an editor in CoCalc left it: its live
+  // history, and its file (written by save, given what the editor exports).
+  async function closedNotebook({
+    store = true,
+    save,
+    savedLongAgo = false,
+  }: {
+    // are the pictures in the blob store?
+    store?: boolean;
+    save?: (exported: any) => string;
+    savedLongAgo?: boolean;
+  } = {}) {
+    const project_id = uuid();
+    const fs: any = client.fs({ project_id, service: server.service });
+    await fs.mkdir("hw", { recursive: true });
+    await fs.writeFile(NOTEBOOK, ipynb("old"));
+    const past = new Date(Date.now() - 3600_000);
+    await fs.utimes(NOTEBOOK, past, past);
+    const live: any = client.sync.db({
+      project_id,
+      service: server.service,
+      path: syncdbPath(`${DEFAULT_PROJECT_RUNTIME_HOME}/${NOTEBOOK}`),
+      primary_keys: ["type", "id"],
+      string_cols: ["input"],
+      noSaveToDisk: true,
+      noBackendFsWatch: true,
+      firstReadLockTimeout: 1,
+    });
+    await once(live, "ready");
+    live.set({ type: "settings", kernel: "python3" });
+    const cell = {
+      type: "cell",
+      id: "c1",
+      pos: 0,
+      cell_type: "code",
+      input: "plot()",
+      exec_count: 3,
+      output: {
+        0: { name: "stdout", text: "a\nb\n" },
+        1: {
+          data: { "image/png": PNG_SHA1, "text/plain": "<Figure>" },
+          exec_count: 3,
+        },
+        2: { data: { iframe: HTML_SHA1 }, exec_count: 3 },
+      },
+    };
+    live.set(cell);
+    live.commit();
+    await live.save();
+    await live.close();
+    if (store) {
+      const blobs = client.sync.akv({
+        name: `jupyter${DEFAULT_PROJECT_RUNTIME_HOME}/${NOTEBOOK}`,
+        project_id,
+      });
+      await blobs.set(PNG_SHA1, PNG);
+      await blobs.set(HTML_SHA1, Buffer.from(HTML));
+      blobs.close();
+    }
+    if (save != null) {
+      // what the editor in the browser saves (get_ipynb in
+      // jupyter/redux/store.ts, with the kernel's language_info)
+      const exported = export_to_ipynb({
+        cells: { c1: structuredClone(cell) as any },
+        cell_list: ["c1"],
+        metadata: undefined,
+        kernelspec: {
+          name: "python3",
+          display_name: "Python 3 (made up)",
+          language: "python",
+        },
+        language_info: { name: "python", version: "3.12.3" },
+        blob_store: {
+          getBase64: (sha1) =>
+            sha1 === PNG_SHA1 ? PNG.toString("base64") : null,
+          getString: (sha1) => (sha1 === HTML_SHA1 ? HTML : null),
+        },
+      });
+      await fs.writeFile(NOTEBOOK, save(exported));
+      if (savedLongAgo) await fs.utimes(NOTEBOOK, past, past);
+    }
+    const flush = async () => {
+      const pictures = notebookPictureStore({
+        client,
+        project_id,
+        notebook_path: NOTEBOOK,
+      });
+      try {
+        return await flushJupyterNotebook({
+          project_id,
+          notebook_path: NOTEBOOK,
+          actor_account_id: uuid(),
+          filesystem: fs,
+          syncClient,
+          pictures,
+        });
+      } finally {
+        pictures.close();
+      }
+    };
+    const onDisk = async () => `${await fs.readFile(NOTEBOOK, "utf8")}`;
+    return { flush, onDisk };
+  }
+
+  it("saves the picture itself to the file, not its sha1", async () => {
+    const { flush, onDisk } = await closedNotebook();
+    await flush();
+    const text = await onDisk();
+    expect(text).toContain("plot()");
+    expect(text).not.toContain(PNG_SHA1);
+    expect(text).not.toContain(HTML_SHA1);
+    const { outputs } = JSON.parse(text).cells[0];
+    expect(outputs[0]).toMatchObject({ output_type: "stream" });
+    expect(outputs[1]).toMatchObject({
+      output_type: "execute_result",
+      execution_count: 3,
+      data: { "image/png": PNG.toString("base64") },
+    });
+    expect(outputs[2].data["text/html"]).toEqual([HTML]);
+  });
+
+  it("keeps a picture that only the file still has", async () => {
+    const { flush, onDisk } = await closedNotebook({
+      store: false,
+      save: (exported) => {
+        exported.cells[0].source = ["older"];
+        return JSON.stringify(exported);
+      },
+      savedLongAgo: true,
+    });
+    const result = await flush();
+    expect(result?.missing_pictures).toBeUndefined();
+    const { source, outputs } = JSON.parse(await onDisk()).cells[0];
+    expect(source).toEqual(["plot()"]);
+    expect(outputs[1].data["image/png"]).toBe(PNG.toString("base64"));
+    expect(outputs[2].data["text/html"]).toEqual([HTML]);
+  });
+
+  it("says how many pictures are gone everywhere, and saves no sha1 for them", async () => {
+    const { flush, onDisk } = await closedNotebook({ store: false });
+    expect(await flush()).toMatchObject({ missing_pictures: 2 });
+    const text = await onDisk();
+    expect(text).toContain("plot()");
+    expect(text).toContain("<Figure>");
+    expect(text).not.toContain(PNG_SHA1);
+    expect(text).not.toContain(HTML_SHA1);
+  });
+
+  it("collects as it is a file that is what CoCalc saves, though closed long ago", async () => {
+    // the record of saves is gone, and the save was moments after the last
+    // edit: the normal state of finished homework
+    const { flush, onDisk } = await closedNotebook({
+      save: (exported) => JSON.stringify(exported, undefined, 2),
+    });
+    const before = await onDisk();
+    const result = await flush();
+    expect(result).toMatchObject({
+      path: NOTEBOOK,
+      bytes: Buffer.byteLength(before),
+    });
+    expect(await onDisk()).toBe(before);
+  });
+
+  it("still refuses a file changed outside CoCalc moments after the last edit", async () => {
+    const { flush, onDisk } = await closedNotebook({
+      save: (exported) => {
+        exported.cells[0].source = ["plot()  # changed in JupyterLab"];
+        return JSON.stringify(exported, undefined, 2);
+      },
+    });
+    const before = await onDisk();
+    await expect(flush()).rejects.toThrow(/changed both in CoCalc/);
+    expect(await onDisk()).toBe(before);
   });
 });

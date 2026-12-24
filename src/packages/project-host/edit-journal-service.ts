@@ -29,6 +29,10 @@ import { isProjectCollaboratorGroup } from "@cocalc/conat/auth/subject-policy";
 import { getRow } from "@cocalc/lite/hub/sqlite/database";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
 import { jupyterNotebookContents } from "./jupyter-notebook-contents";
+import {
+  loadNotebookPictures,
+  notebookPictureStore,
+} from "./jupyter-notebook-pictures";
 
 const logger = getLogger("project-host:edit-journal");
 
@@ -153,6 +157,10 @@ function notebookPatch(
   const withSources = base.apply_patch(sourcePatch);
   const target = notebookTarget(withSources, notebook);
   return [...sourcePatch, ...withSources.make_patch(target)] as DbPatch;
+}
+
+function cellsOf(notebook: any): any[] {
+  return Array.isArray(notebook?.cells) ? notebook.cells : [];
 }
 
 export const __test__ = {
@@ -347,10 +355,11 @@ export async function initProjectEditJournalService(client: Client) {
           code: "ETAG_MISMATCH",
         });
       }
+      const onDisk = JSON.parse(disk);
       const patch = notebookPatch(
         sync.get_doc() as DBDocument,
         request,
-        JSON.parse(disk),
+        onDisk,
         notebook,
       );
       const env = duplicate
@@ -358,10 +367,24 @@ export async function initProjectEditJournalService(client: Client) {
         : await sync.commitExactPatch(patch, {
             meta: journalMeta(request),
           });
-      const contents = jupyterNotebookContents(
-        sync.get_doc() as DBDocument,
-        notebook,
-      );
+      const current = sync.get_doc() as DBDocument;
+      const store = notebookPictureStore({
+        client,
+        project_id: ids.project_id,
+        notebook_path: path,
+      });
+      let blob_store;
+      try {
+        // (the browser's own copy, or the file, usually has them all)
+        ({ blob_store } = await loadNotebookPictures({
+          doc: current,
+          onDisk: { cells: [...cellsOf(notebook), ...cellsOf(onDisk)] },
+          store,
+        }));
+      } finally {
+        store.close();
+      }
+      const contents = jupyterNotebookContents(current, notebook, blob_store);
       if (duplicate && diskHash !== request.base_sha256 && disk !== contents) {
         throw Object.assign(
           new Error("notebook changed after the journal commit"),
