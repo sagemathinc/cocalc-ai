@@ -4,7 +4,7 @@
  */
 
 import { isEqual } from "lodash";
-import { DataEncoding, decode } from "../../core/codec";
+import { DataEncoding, decode, encode } from "../../core/codec";
 import {
   forgetJupyterLiveRun,
   getJupyterLiveRun,
@@ -234,6 +234,26 @@ describe("a run that goes on when the store is lost", () => {
     expect(run.first_seq).toBe(51);
     expect(seqs(run)).toEqual([51]);
     expect(older(store).batches.length).toBeGreaterThan(0);
+  });
+
+  it("keeps each batch as it comes back from the store", () => {
+    // otherwise the real store never says that it is lost
+    const { store, writer } = write(0);
+    const none = {
+      content: undefined,
+      metadata: undefined,
+      buffers: undefined,
+    };
+    const batch = writer.add([
+      { msg_type: "run_start", run_id: "r", ...none },
+      { ...text("1"), metadata: undefined, buffers: [new Uint8Array([1, 2])] },
+    ]);
+    writer.finish();
+    for (const value of [batch, ...Object.values(store.records)]) {
+      const encoding = DataEncoding.MsgPack;
+      const data = encode({ encoding, mesg: value });
+      expect(isEqual(decode({ encoding, data }), value)).toBe(true);
+    }
   });
 
   it("isn't written again after it is removed", async () => {

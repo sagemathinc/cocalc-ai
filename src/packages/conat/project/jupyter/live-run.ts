@@ -2,7 +2,7 @@ import { projectSubject } from "@cocalc/conat/names";
 import type { DKV, DKVOptions } from "@cocalc/conat/sync/dkv";
 import { JUPYTER_SYNCDB_EXTENSIONS } from "@cocalc/util/jupyter/names";
 import { sha1 } from "@cocalc/util/misc";
-import { DataEncoding, encode } from "@cocalc/conat/core/codec";
+import { DataEncoding, decode, encode } from "@cocalc/conat/core/codec";
 
 export const JUPYTER_LIVE_RUN_SERVICE = "jupyter-live-run";
 export const JUPYTER_LIVE_RUN_STORE_PREFIX = "jupyter-live-run-v2";
@@ -255,7 +255,7 @@ class OlderReaders {
       const { run_id } = this.run;
       this.batches.push({
         ...this.omitted,
-        mesgs: [{ id, run_id, more_output: true }],
+        mesgs: [{ ...(id != null ? { id } : {}), run_id, more_output: true }],
       });
     }
     this.write(true);
@@ -334,14 +334,22 @@ export class JupyterLiveRunWriter {
   add = (mesgs: JupyterLiveRunMessage[]): JupyterLiveRunBatch => {
     this.forgetLost();
     const seq = ++this.lastSeq;
-    const batch: JupyterLiveRunBatch = {
+    const data = encoded({
       ...this.run,
       seq,
       id: `${this.run.run_id}:${seq}`,
       mesgs,
       sent_at_ms: Date.now(),
-    };
-    const bytes = encoded(batch).length;
+    });
+    // As it comes back from the store, without the values that are undefined
+    // (each message about the start of a run or cell has some). The store takes
+    // a record that comes back different for one that isn't saved yet, for as
+    // long as it is open, and then forgetLost would never see that it is lost.
+    const batch: JupyterLiveRunBatch = decode({
+      encoding: DataEncoding.MsgPack,
+      data,
+    });
+    const bytes = data.length;
     this.kept.push({ seq, bytes });
     this.bytes += bytes;
     // The oldest ones, so somebody who was away for a moment can go on. If it
