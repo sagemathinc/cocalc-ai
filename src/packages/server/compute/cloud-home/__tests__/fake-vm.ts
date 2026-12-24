@@ -68,10 +68,21 @@ folder = args[-1].replace("//", "/")
 base = os.path.join(os.environ["HOME"], "base")
 def size():
     return sum(os.path.getsize(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names)
+def tree(top):
+    found = {}
+    for d, dirs, names in os.walk(top):
+        for n in dirs + names:
+            p = os.path.join(d, n)
+            found[os.path.relpath(p, top)] = (
+                os.readlink(p) if os.path.islink(p) else None if os.path.isdir(p) else open(p, "rb").read())
+    return found
 if op == "push":
     if head and (not os.path.exists(base) or open(base).read() != head["snapshot"]):
         end(3, error="stale", head=head)
     if not os.listdir(folder): end(1, refused="empty-folder")
+    # (as the real one: nothing is new, so HEAD stays as it is)
+    if head and tree(folder) == tree(path(head["snapshot"])):
+        end(0, head=head, unchanged=True, summary={"data_added": 0, "total_bytes_processed": size()})
     generation = (head or {"generation": 0})["generation"] + 1
     snapshot = hashlib.sha256(b"%d %f" % (generation, time.time())).hexdigest()
     shutil.copytree(folder, path(snapshot), symlinks=True)
