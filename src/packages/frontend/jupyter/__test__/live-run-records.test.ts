@@ -13,6 +13,7 @@ drops the oldest ones of a very long run.
 import { Map } from "immutable";
 import {
   jupyterLiveRunKey,
+  jupyterLiveRuns,
   JupyterLiveRunWriter,
 } from "@cocalc/conat/project/jupyter/live-run";
 
@@ -69,6 +70,9 @@ function makeActions() {
     },
     delete: (key: string) => {
       delete records[key];
+    },
+    deleteMany: async (keys: string[]) => {
+      for (const key of keys) delete records[key];
     },
   };
   actions.refreshKernelStatus = jest.fn(async () => {});
@@ -150,7 +154,7 @@ describe("output of a run that is kept in several records", () => {
     expect(actions.hasCompletedLiveRunId(run.run_id)).toBe(false);
   });
 
-  it("is deleted completely when nobody will finish the run", async () => {
+  it("is gone when nobody will finish the run", async () => {
     const now = Date.now();
     const { actions, records, write } = makeActions();
     write(5);
@@ -158,6 +162,7 @@ describe("output of a run that is kept in several records", () => {
     expect(records[jupyterLiveRunKey(run)]).toBeDefined();
     jest.spyOn(Date, "now").mockImplementation(() => now + 60 * 60 * 1000);
     await actions.replaySharedLiveRuns();
-    expect(records).toEqual({});
+    expect(records[jupyterLiveRunKey(run)]).toBeUndefined();
+    expect(jupyterLiveRuns(records)).toEqual([]);
   });
 });

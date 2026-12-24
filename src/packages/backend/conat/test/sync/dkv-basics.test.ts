@@ -54,6 +54,32 @@ describe("create a general kv and do basic operations", () => {
     await wait({ until: () => kv2.length == 0 });
   });
 
+  it("deletes many keys, also unsaved ones, without leaving anything", async () => {
+    const all: { [key: string]: number } = {};
+    for (let i = 0; i < 1500; i++) all[`many-${i}`] = i;
+    kv.setMany(all);
+    await wait({ until: () => kv2.length == 1500 });
+    kv.set("unsaved", 1);
+    delete all["many-7"];
+    await kv.deleteMany([...Object.keys(all), "unsaved", "no such key"]);
+    for (const x of [kv, kv2]) {
+      await wait({ until: () => x.length == 1 });
+      expect(x.getAll()).toEqual({ "many-7": 7 });
+    }
+    const kv3 = new DKV({ name, client: client2, noCache: true });
+    await kv3.init();
+    expect(kv3.getAll()).toEqual({ "many-7": 7 });
+    // tombstones are messages, too: only those of single deletions are there
+    expect(kv3.debugStats().rawLength).toBeLessThan(10);
+    kv3.close();
+    // and the keys can be used again
+    kv2.set("many-8", 1);
+    await kv2.save();
+    await wait({ until: () => kv.get("many-8") === 1 });
+    await kv.deleteMany(["many-7", "many-8"]);
+    await wait({ until: () => kv.length == 0 && kv2.length == 0 });
+  });
+
   it("checks that time works", async () => {
     const key = "x".repeat(1000);
     kv.set(key, "big key");

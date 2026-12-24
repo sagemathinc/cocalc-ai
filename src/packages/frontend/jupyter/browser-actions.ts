@@ -90,7 +90,6 @@ import {
   canonicalJupyterLiveRunPath,
   jupyterLiveRunKey,
   getJupyterLiveRun,
-  jupyterLiveRunKeys,
   jupyterLiveRuns,
   openJupyterLiveRunStore,
   jupyterLiveRunSubject,
@@ -1338,16 +1337,15 @@ export class JupyterActions extends JupyterActions0 {
       return;
     }
     const staleSnapshotKeys = new Set<string>();
-    let records: Record<string, JupyterLiveRunSnapshot>;
+    let liveRunSnapshots: JupyterLiveRunSnapshot[];
     try {
-      records = liveRunStore.getAll();
+      liveRunSnapshots = jupyterLiveRuns(liveRunStore.getAll());
     } catch (err) {
       if (this.forgetClosedLiveRunStore(err)) {
         return;
       }
       throw err;
     }
-    const liveRunSnapshots = jupyterLiveRuns(records);
     const snapshots0 = liveRunSnapshots.filter((snapshot) => {
       const runId = `${snapshot?.run_id ?? ""}`.trim();
       const needsCompletionReplay =
@@ -1378,9 +1376,13 @@ export class JupyterActions extends JupyterActions0 {
       const kernelState = this.get_runtime_setting("kernel_state");
       if (backendState !== "running" || kernelState === "idle") {
         for (const snapshot of oldActiveSnapshots) {
-          for (const key of jupyterLiveRunKeys(records, snapshot.run_id)) {
-            staleSnapshotKeys.add(key);
-          }
+          // (the project deletes the rest of it when a next run starts)
+          staleSnapshotKeys.add(
+            jupyterLiveRunKey({
+              path: this.liveRunPath,
+              run_id: snapshot.run_id,
+            }),
+          );
         }
       }
     }

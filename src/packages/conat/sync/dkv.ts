@@ -95,6 +95,7 @@ import {
 
 export const TOMBSTONE = Symbol("tombstone");
 const MAX_PARALLEL = 250;
+const MAX_DELETE_SEQS = 1000;
 
 const DEBUG = false;
 
@@ -562,6 +563,30 @@ export class DKV<T = any> extends EventEmitter {
         .catch(() => {
           this.save();
         });
+    }
+  };
+
+  // Delete many keys with one request, and without leaving a tombstone for each
+  // of them, which everybody who opens the store in the next day would load.
+  // A client that isn't connected at this moment doesn't hear of it, and has
+  // these keys until it opens the store again: only use this if that is harmless.
+  deleteMany = async (keys: string[]): Promise<void> => {
+    if (this.kv == null) {
+      throw Error("closed");
+    }
+    if (keys.some((key) => this.local[key] !== undefined)) {
+      // They have no sequence number before they are saved.
+      await this.save();
+    }
+    const seqs: number[] = [];
+    for (const key of keys) {
+      const seq = this.kv?.seqKv(key);
+      if (seq !== undefined) {
+        seqs.push(seq);
+      }
+    }
+    for (let i = 0; i < seqs.length; i += MAX_DELETE_SEQS) {
+      await this.kv?.delete({ seqs: seqs.slice(i, i + MAX_DELETE_SEQS) });
     }
   };
 

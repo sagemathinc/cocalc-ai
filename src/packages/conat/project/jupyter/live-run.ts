@@ -81,8 +81,8 @@ type JupyterLiveRunRecord =
 
 type LiveRunRecords = Pick<
   DKV<JupyterLiveRunSnapshot>,
-  "get" | "set" | "delete" | "getAll"
-> & { save?: () => Promise<unknown> };
+  "set" | "delete" | "deleteMany" | "getAll"
+>;
 
 export interface JupyterLiveRunLimits {
   // of one run, and also of all runs of a notebook that are done
@@ -194,10 +194,13 @@ export class JupyterLiveRunWriter {
       this.store.set(partKey(this.key, seq), part);
     }
     this.writeHead();
-    for (const old of drop) {
-      if (old !== seq) {
-        this.store.delete(partKey(this.key, old));
-      }
+    const old = drop.filter((x) => x !== seq);
+    if (old.length > 0) {
+      // (if this fails: nobody reads what is before first_seq, and it is
+      // deleted with the run)
+      this.store
+        .deleteMany(old.map((x) => partKey(this.key, x)))
+        .catch(() => {});
     }
     return batch;
   };
@@ -208,10 +211,7 @@ export class JupyterLiveRunWriter {
   };
 
   remove = async (): Promise<void> => {
-    await deleteKeys(this.store, [
-      this.key,
-      ...this.kept.map(({ seq }) => partKey(this.key, seq)),
-    ]);
+    await deleteRuns(this.store, [this.run.run_id]);
   };
 
   private writeHead = (): void => {
@@ -228,18 +228,24 @@ export class JupyterLiveRunWriter {
   };
 }
 
-async function deleteKeys(
+async function deleteRuns(
   store: LiveRunRecords,
-  keys: string[],
+  run_ids: string[],
 ): Promise<void> {
-  // Not thousands of requests at once.
-  for (let i = 0; i < keys.length; i += 200) {
-    for (const key of keys.slice(i, i + 200)) {
-      if (store.get(key) !== undefined) {
-        store.delete(key);
-      }
+  const all: Record<string, JupyterLiveRunRecord> = store.getAll();
+  const parts: string[] = [];
+  for (const key in all) {
+    if (!run_ids.includes(all[key]?.run_id)) continue;
+    if (isPart(all[key])) {
+      parts.push(key);
+    } else {
+      // Everybody has to hear of this, also who is not connected now: without
+      // its head, a run is gone, whatever else of it they still have.
+      store.delete(key);
     }
-    await store.save?.();
+  }
+  if (parts.length > 0) {
+    await store.deleteMany(parts);
   }
 }
 
@@ -287,15 +293,9 @@ export function getJupyterLiveRun(
   return jupyterLiveRuns(store.getAll()).find((run) => run.run_id === run_id);
 }
 
-export function jupyterLiveRunKeys(
-  all: Record<string, JupyterLiveRunSnapshot>,
-  run_id: string,
-): string[] {
-  return Object.keys(all).filter((key) => all[key]?.run_id === run_id);
-}
-
-// Delete what is left of earlier runs: those that nobody will finish, and the
-// oldest ones that are done, if together they are too large.
+// Delete what is left of earlier runs: those that nobody will finish, those
+// without a head (a page deleted it), and the oldest ones that are done, if
+// together they are too large.
 export async function pruneJupyterLiveRuns(
   store: LiveRunRecords,
   isActive: (run_id: string) => boolean,
@@ -303,17 +303,12 @@ export async function pruneJupyterLiveRuns(
 ): Promise<void> {
   const { maxBytes, maxBatches } = { ...JUPYTER_LIVE_RUN_LIMITS, ...limits };
   const all = store.getAll();
-  const keys = new Map<string, string[]>();
+  const records = new Map<string, number>();
   const runs = new Map<string, JupyterLiveRunRecord>();
   for (const key in all) {
     const record: JupyterLiveRunRecord = all[key];
     if (record == null || isActive(record.run_id)) continue;
-    const v = keys.get(record.run_id);
-    if (v == null) {
-      keys.set(record.run_id, [key]);
-    } else {
-      v.push(key);
-    }
+    records.set(record.run_id, (records.get(record.run_id) ?? 0) + 1);
     if (!isPart(record)) {
       runs.set(record.run_id, record);
     }
@@ -321,7 +316,7 @@ export async function pruneJupyterLiveRuns(
   const remove: string[] = [];
   let bytes = 0;
   let batches = 0;
-  const newestFirst = Array.from(keys.keys()).sort(
+  const newestFirst = Array.from(records.keys()).sort(
     (a, b) =>
       (runs.get(b)?.updated_at_ms ?? 0) - (runs.get(a)?.updated_at_ms ?? 0),
   );
@@ -329,14 +324,14 @@ export async function pruneJupyterLiveRuns(
     const run = runs.get(run_id);
     if (run?.done) {
       bytes += isHead(run) ? run.bytes : encoded(run).length;
-      batches += keys.get(run_id)!.length;
+      batches += records.get(run_id)!;
       if (bytes <= maxBytes && batches <= maxBatches) continue;
     } else if (run != null && Date.now() - run.updated_at_ms < ABANDONED_MS) {
       continue;
     }
-    remove.push(...keys.get(run_id)!);
+    remove.push(run_id);
   }
-  await deleteKeys(store, remove);
+  await deleteRuns(store, remove);
 }
 
 // Part of a batch that is larger than a page.

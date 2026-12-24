@@ -7,7 +7,6 @@ import { DataEncoding, decode } from "../../core/codec";
 import {
   getJupyterLiveRun,
   jupyterLiveRunKey,
-  jupyterLiveRunKeys,
   jupyterLiveRunPage,
   jupyterLiveRuns,
   JupyterLiveRunWriter,
@@ -24,7 +23,6 @@ function memoryStore() {
   return {
     records,
     writes,
-    get: (key: string) => records[key],
     getAll: () => ({ ...records }),
     set: (key: string, value: any) => {
       writes.push(key);
@@ -32,6 +30,9 @@ function memoryStore() {
     },
     delete: (key: string) => {
       delete records[key];
+    },
+    deleteMany: async (keys: string[]) => {
+      for (const key of keys) delete records[key];
     },
   };
 }
@@ -174,9 +175,15 @@ describe("what is left of earlier runs", () => {
       "recent",
       "done",
     ]);
-    for (const id of ["left behind", "headless"]) {
-      expect(jupyterLiveRunKeys(store.records, id)).toEqual([]);
-    }
+    const ids = Object.values(store.records).map(({ run_id }) => run_id);
+    expect(ids.sort()).toEqual([
+      "active",
+      "active",
+      "done",
+      "done",
+      "recent",
+      "recent",
+    ]);
   });
 
   it("is bounded together: the newest runs stay", async () => {

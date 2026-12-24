@@ -8,9 +8,10 @@ jest.mock("@cocalc/conat/project/jupyter/live-run", () => ({
   ...jest.requireActual("@cocalc/conat/project/jupyter/live-run"),
   openJupyterLiveRunStore: async () => ({
     set: (key, value) => mockSnapshots.set(key, value),
-    get: (key) => mockSnapshots.get(key),
     getAll: () => Object.fromEntries(mockSnapshots),
     delete: (key) => mockSnapshots.delete(key),
+    deleteMany: async (keys) =>
+      keys.forEach((key) => mockSnapshots.delete(key)),
     close: () => {},
   }),
 }));
