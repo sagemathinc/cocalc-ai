@@ -96,7 +96,8 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
-  /** the size of the files in the last confirmed save */
+  /** the size of the files in the save of head_generation, if known: see
+   * homeBytesOf */
   home_bytes: number | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
@@ -656,6 +657,18 @@ export async function recordCloudVolumeEmptyStart(
   );
 }
 
+/** The size of the files in the save `head`: known only of the one that the hub
+ * confirmed last. A newer one can have another size. */
+export function homeBytesOf(
+  volume: Pick<CloudVolume, "head_generation" | "head_snapshot" | "home_bytes">,
+  head: { generation: number; snapshot: string },
+): number | null {
+  return volume.head_generation === head.generation &&
+    volume.head_snapshot === head.snapshot
+    ? volume.home_bytes
+    : null;
+}
+
 async function recordServerStart(
   { id, instance }: { id: string; instance: string },
   readHead: ReadHead,
@@ -690,6 +703,7 @@ async function recordServerStart(
       last_restore_at: NOW,
       head_generation: r2.kind === "head" ? r2.generation : null,
       head_snapshot: r2.kind === "head" ? r2.snapshot : null,
+      home_bytes: r2.kind === "head" ? homeBytesOf(v, r2) : null,
       restore_failed_instance: null,
       restore_failed_at: null,
       restore_failures: 0,

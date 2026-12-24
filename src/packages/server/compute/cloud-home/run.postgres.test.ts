@@ -198,6 +198,38 @@ describe("starting", () => {
     });
   });
 
+  test("a newer save that the hub couldn't confirm isn't measured by the size of the one before", async () => {
+    const { vm, volume, server } = await saved();
+    // (that one was large)
+    await setVolume(vm, "home_bytes=1000000000000000");
+    server.write("more.txt");
+    volume.hubReads = OPENING;
+    expect(await saveCloudHome(server, "stop")).toMatchObject({
+      kind: "unconfirmed",
+    });
+    volume.hubReads = undefined;
+    expect(await volumeOf(vm)).toMatchObject({
+      head_generation: 1,
+      home_bytes: 1e15,
+    });
+    const next = await nextServer(vm, volume);
+    expect(await start(next)).toEqual(RESTORED);
+    expect(next.files).toEqual(["more.txt", "notes.txt"]);
+    // nor is the next server's
+    expect(await volumeOf(vm)).toMatchObject({
+      head_generation: 2,
+      home_bytes: null,
+    });
+    const third = await nextServer(vm, volume);
+    expect(await start(third)).toEqual(RESTORED);
+    // until a save is confirmed; a restore of that one keeps its size
+    expect(await saveCloudHome(third, "timer")).toEqual(SAVED);
+    const home_bytes = "hello".length + "more.txt".length;
+    expect(await volumeOf(vm)).toMatchObject({ home_bytes });
+    expect(await start(await nextServer(vm, volume))).toEqual(RESTORED);
+    expect(await volumeOf(vm)).toMatchObject({ home_bytes });
+  });
+
   test("of an unknown size, the tool's own refusal is as plain", async () => {
     const { vm, volume } = await saved();
     await setVolume(vm, "home_bytes=NULL");

@@ -54,6 +54,7 @@ import {
   countCloudVolumeAttempt,
   ensureCloudVolume,
   getVmCloudVolume,
+  homeBytesOf,
   parseCloudHomeInstance,
   recordCloudVolumeEmptied,
   recordCloudVolumeEmptyStart,
@@ -366,7 +367,7 @@ async function restore(
     );
   }
 
-  const tooBig = await homeTooBig(server, volume.home_bytes);
+  const tooBig = await homeTooBig(server, homeBytesOf(volume, head));
   if (tooBig) return failed(tooBig);
   const result = await runSbCloud(
     server,

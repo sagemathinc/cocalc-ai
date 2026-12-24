@@ -209,7 +209,7 @@ Table({
     home_bytes: {
       type: "integer",
       pg_type: "BIGINT",
-      desc: "The size of all files in the last confirmed save, as they are on a disk (not what R2 stores): a new server's disk must have room for it.",
+      desc: "The size of all files in the save of head_generation, as they are on a disk (not what R2 stores): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
     },
     save_failing_since: {
       type: "timestamp",

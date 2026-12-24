@@ -279,8 +279,9 @@ there is no `/home` yet, never an empty one:
 Before the pull, the files' size at the last save (`home_bytes`) is compared with the
 disk. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
 is restored, and the message says how much room is needed. If the size isn't known
-(the hub never recorded that save), the tool's own check remains. It also refuses
-before it changes anything, but asks for no room to spare.
+(the hub never confirmed that save; the size of an older one says nothing about it),
+the tool's own check remains. It also refuses before it changes anything, but asks for
+no room to spare.
 
 **Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
 asks. One save may take up to an hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a row once an hour.
