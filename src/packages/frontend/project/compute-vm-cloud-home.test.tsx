@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type {
   ComputeVm,
@@ -107,6 +107,20 @@ test("the last save, and Save now by keyboard, for the owner only", async () => 
   saves(v, false);
   expect(screen.getByText(/Files saved/)).toBeVisible();
   expect(buttons()).toEqual([]);
+});
+
+test("one click is one request, until the VM's new state is there", async () => {
+  const user = userEvent.setup();
+  let done = () => {};
+  onSave.mockReturnValueOnce(new Promise<void>((resolve) => (done = resolve)));
+  saves(vm());
+  const button = screen.getByRole("button");
+  await user.dblClick(button);
+  expect(button).toBeDisabled();
+  expect(onSave).toHaveBeenCalledTimes(1);
+  await act(async () => done());
+  // (it was refused, or has been tried by now)
+  expect(button).toBeEnabled();
 });
 
 test.each([

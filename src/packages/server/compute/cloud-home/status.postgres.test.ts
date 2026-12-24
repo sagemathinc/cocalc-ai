@@ -192,9 +192,103 @@ test("only the VM's owner can have it saved, which is due then until it was trie
     requestCloudHomeSave({ id: vm.id, instance_generation: 1 }),
   ).rejects.toThrow("no /home to save now");
   await expect(save(vm)).rejects.toThrow("no /home to save now");
-  expect((await volumeOf(vm)).save_requested_at!.valueOf()).toBeLessThan(
-    (await volumeOf(vm)).last_push_error_at!.valueOf(),
-  );
+  expect((await volumeOf(vm)).save_requested_at).toBeNull();
+});
+
+describe("the owner asks for a save while another is under way", () => {
+  /** `run` is called once, just before the VM gets the first command like this */
+  const during = (
+    server: FakeServer,
+    command: RegExp,
+    run: () => Promise<unknown>,
+  ) => {
+    server.intercept = async (c) => {
+      if (!command.test(c)) return;
+      server.intercept = undefined;
+      await run();
+    };
+  };
+  const PUSH = /sb-cloud.* push /s;
+  const due = async (vm: Vm) => {
+    expect(await seen(vm)).toMatchObject({ save_requested: true });
+    expect(nextSaveAt(await volumeOf(vm))!.valueOf()).toBeLessThanOrEqual(
+      Date.now(),
+    );
+  };
+
+  test.each([
+    ["works", () => ({}), { kind: "saved" }, null],
+    ["fails", () => FAILS, { kind: "failed" }, null],
+    [
+      "finds what the owner has to repair",
+      ({ head }: FakeR2) => ({
+        push: { exit: 0, stdout: JSON.stringify({ head, skipped_total: 3 }) },
+      }),
+      { kind: "failed" },
+      "owner",
+    ],
+  ])("which %s: it is due all the same", async (_, says, result, waits_for) => {
+    const { vm, volume, server } = await saved();
+    volume.say(says(volume));
+    during(server, PUSH, async () => {
+      expect((await volumeOf(vm)).push_started_at).not.toBeNull();
+      await save(vm);
+    });
+    expect(await saveCloudHome(server, "timer")).toMatchObject(result);
+    expect(await seen(vm)).toMatchObject({ waits_for });
+    await due(vm);
+    volume.say({});
+    server.write("repaired.txt");
+    expect(await saveCloudHome(server, "owner")).toEqual({ kind: "saved" });
+    expect(volume.files).toContain("repaired.txt");
+    expect(await seen(vm)).toMatchObject({
+      save_requested: false,
+      waits_for: null,
+    });
+  });
+
+  test("a try that fails before its push ends only the request it began with", async () => {
+    const { vm, server } = await saved();
+    const pushed = (await volumeOf(vm)).push_started_at;
+    const fails = async (meanwhile?: () => Promise<unknown>) => {
+      during(server, /./, async () => {
+        await meanwhile?.();
+        throw new Error("no route to host");
+      });
+      expect(await saveCloudHome(server, "owner")).toMatchObject({
+        kind: "failed",
+      });
+      expect((await volumeOf(vm)).push_started_at).toEqual(pushed);
+    };
+    await save(vm);
+    await fails();
+    expect(await seen(vm)).toMatchObject({
+      save_requested: false,
+      why: expect.stringContaining("no route"),
+    });
+    expect(nextSaveAt(await volumeOf(vm))!.valueOf()).toBeGreaterThan(
+      Date.now(),
+    );
+    await fails(() => save(vm));
+    await due(vm);
+    // (asked before, and once more meanwhile)
+    await fails(async () => {
+      await new Promise((done) => setTimeout(done, 5));
+      await save(vm);
+    });
+    await due(vm);
+  });
+
+  test("a new server doesn't owe it", async () => {
+    const { vm, volume } = await saved();
+    await save(vm);
+    const next = await nextServer(vm, volume);
+    await restoreCloudHome(next, placement);
+    expect(await seen(vm)).toMatchObject({
+      on_server: true,
+      save_requested: false,
+    });
+  });
 });
 
 test("a stop that hasn't failed is no stop that was repaired", async () => {
@@ -345,6 +439,41 @@ describe("the owner repairs what a stop waits for, and has it saved", () => {
       because: "saved",
     });
     expect(volume.files).toContain("later.txt");
+  });
+
+  test("the page says so until the stop's own save is done, or fails", async () => {
+    const { vm, volume, server } = await waiting();
+    volume.say({});
+    const { stop_id, last_push_at } = await volumeOf(vm);
+    // (its next try is due by itself: first a save that throws nobody out)
+    await setVolume(vm, "stop_attempt_at=NOW()-interval '2 hours'");
+    server.write("later.txt");
+    const stops: object[] = [];
+    server.intercept = async (command) => {
+      if ((await volumeOf(vm)).last_push_at! > last_push_at!) {
+        stops.push((await seen(vm))!.stop!);
+        if (command.includes("quiesce:")) server.write("last.txt");
+      }
+    };
+    expect(await finalSave(server)).toMatchObject({ because: "saved" });
+    expect(volume.files).toContain("last.txt");
+    expect(stops.length).toBeGreaterThan(3);
+    for (const stop of stops) {
+      expect(stop).toMatchObject({ id: stop_id, saved: true });
+    }
+
+    const other = await waiting();
+    await setVolume(other.vm, "stop_attempt_at=NOW()-interval '2 hours'");
+    other.volume.say({});
+    other.server.intercept = (command) =>
+      command.includes("quiesce:") ? { exit_code: 1, stderr: "no" } : undefined;
+    const result = await finalSave(other.server);
+    expect(result).toMatchObject({ action: "keep-running" });
+    expect(later(result)).toBeGreaterThan(50 * 60_000);
+    expect((await seen(other.vm))!.stop).toMatchObject({
+      fails: true,
+      saved: false,
+    });
   });
 
   test("a save by the timer doesn't do that", async () => {

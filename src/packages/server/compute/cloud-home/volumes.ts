@@ -858,6 +858,8 @@ async function recordServerStart(
       restore_failed_instance: null,
       restore_failed_at: null,
       restore_failures: 0,
+      // (this server doesn't owe what was asked of an earlier one)
+      save_requested_at: null,
       ...ALL_WELL,
     }),
   );
@@ -944,6 +946,8 @@ export async function startCloudVolumeSave(
       push_started_at: NOW,
       push_attempt: push_attempt + 1,
       push_instance: instance,
+      // (it saves what is there now, which is all that was asked for)
+      save_requested_at: null,
     }),
   );
   // (committed by now)
@@ -1110,13 +1114,16 @@ export async function countCloudVolumeAttempt(
 }
 
 /** A push from this server failed. Not for one that is only unconfirmed. `counted`:
- * countCloudVolumeAttempt has counted this try already. */
+ * countCloudVolumeAttempt has counted this try already. `asked`: the owner's request
+ * (save_requested_at) when this try began. It is over also if no push could start; a
+ * later one isn't. */
 export async function recordCloudVolumeSaveFailure(
   id: string,
   instance: string,
   error: string,
   waits_for: SaveWaitsFor | null = null,
   counted = false,
+  asked: Date | null = null,
 ): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -1126,6 +1133,9 @@ export async function recordCloudVolumeSaveFailure(
       ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
       ...(counted ? {} : oneMore(v, instance)),
       save_waits_for: waits_for,
+      ...(asked && v.save_requested_at?.valueOf() === asked.valueOf()
+        ? { save_requested_at: null }
+        : {}),
       error: errorText(error, "saving /home failed"),
     }),
   );

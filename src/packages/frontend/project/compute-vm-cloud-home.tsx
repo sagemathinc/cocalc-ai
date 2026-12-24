@@ -7,7 +7,7 @@
 // what their owner can do if that fails.
 
 import { Alert, Button, Flex, Popconfirm, Typography } from "antd";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type {
   ComputeVm,
   ComputeVmCloudHome,
@@ -18,7 +18,8 @@ import openSupportTab from "@cocalc/frontend/support/open";
 const { Text } = Typography;
 
 interface Actions {
-  onSave: (vm: ComputeVm) => void;
+  /** done once the VM's new state is there */
+  onSave: (vm: ComputeVm) => Promise<void>;
   onStopWithoutSaving: (vm: ComputeVm) => void;
 }
 
@@ -41,16 +42,25 @@ function SaveNow({
   onSave: Actions["onSave"];
 }) {
   const { save_requested } = home;
+  const [asking, setAsking] = useState(false);
+  const save = async () => {
+    setAsking(true);
+    try {
+      await onSave(vm);
+    } finally {
+      setAsking(false);
+    }
+  };
   return (
     <Button
       size="small"
-      disabled={save_requested}
+      disabled={save_requested || asking}
       aria-label={
         save_requested
           ? `Save requested for the files of ${vm.name}`
           : `Save now the files of ${vm.name}`
       }
-      onClick={() => onSave(vm)}
+      onClick={() => void save()}
     >
       {save_requested ? "Save requested" : "Save now"}
     </Button>

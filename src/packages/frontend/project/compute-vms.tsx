@@ -4052,7 +4052,7 @@ export function ProjectComputeVms({
             <VmCloudHomeSaves
               vm={vm}
               mine={accountMode || vm.owner_account_id === accountId}
-              onSave={(vm) => void saveVmHome(vm)}
+              onSave={saveVmHome}
             />
             {vm.stop_at && vm.desired_state === "running" && (
               <VmShutdownButton
@@ -4866,7 +4866,7 @@ export function ProjectComputeVms({
         vms={rows}
         accountId={accountId}
         accountMode={accountMode}
-        onSave={(vm) => void saveVmHome(vm)}
+        onSave={saveVmHome}
         onStopWithoutSaving={(vm) => void stopVmWithoutSaving(vm)}
       />
       {agentGrants

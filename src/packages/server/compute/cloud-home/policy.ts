@@ -74,17 +74,10 @@ const after = (time: Date | null, ms: number) =>
 const latest = (...times: (Date | null)[]): Date | null =>
   times.reduce((a, b) => (!a || (b && b > a) ? b : a), null);
 
-/** The owner asked for a save, and none has been tried since: neither begun, nor failed
- * before it could begin. A new server doesn't owe what was asked of an earlier one. */
-export function saveRequested(v: SaveState): boolean {
-  const { save_requested_at: at } = v;
-  const tried = latest(
-    v.push_started_at,
-    v.last_push_error_at,
-    v.last_restore_at,
-  );
-  return !!at && (!tried || at > tried);
-}
+/** The owner asked for a save, and none has been tried since. Each try clears the request
+ * that it covers (volumes.ts), so one that comes during a try stays, however that ends. */
+export const saveRequested = (v: Pick<SaveState, "save_requested_at">) =>
+  v.save_requested_at !== null;
 
 /** When a running VM's /home is saved next. Undefined: not until someone acts.
  * If `saveRequested`, it must be saved with the trigger "owner": the timer's doesn't try

@@ -31,13 +31,13 @@ const logger = getLogger("server:compute:cloud-home:status");
 type Vm = Parameters<typeof cloudHomeInstance>[0] & { state?: string };
 
 /** A try of the stop failed, but nothing has since the last good save, and the next try is
- * due or was begun after that save. (Not for ever: nobody may have begun it) */
+ * due or goes on after that save. (Not for ever: nobody may have begun it) */
 const savedInStop = ({ last_push_at, ...v }: CloudVolume, now: number) =>
   v.stop_attempts > 0 &&
   !v.save_failing_since &&
   !!last_push_at &&
   now - last_push_at.valueOf() < SAVE_OVERDUE_MS &&
-  (!v.stop_attempt_at || v.stop_attempt_at > last_push_at);
+  (!v.stop_attempt_at || v.stop_attempt_at >= last_push_at);
 
 export function cloudHomeStatus(
   v: CloudVolume,

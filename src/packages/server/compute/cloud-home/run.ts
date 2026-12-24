@@ -547,7 +547,7 @@ export async function saveCloudHome(
   if (!volume || !serverMaySaveCloudVolume(volume, instance)) {
     return { kind: "not-this-server" };
   }
-  const { id, save_waits_for } = volume;
+  const { id, save_waits_for, save_requested_at } = volume;
   if (
     (save_waits_for === "operator" && trigger !== "stop") ||
     (save_waits_for === "owner" && trigger === "timer")
@@ -566,6 +566,7 @@ export async function saveCloudHome(
       message,
       waits_for,
       counted,
+      save_requested_at,
     );
     if (!recorded) return { kind: "not-this-server" };
     await audit(server, id, "cloud_home_save_failed", { trigger, waits_for });

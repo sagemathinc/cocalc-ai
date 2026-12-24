@@ -309,7 +309,7 @@ Table({
     },
     save_requested_at: {
       type: "timestamp",
-      desc: "When the owner last asked for a save. It is due until one was tried after that (cloud-home/policy.ts).",
+      desc: "When the owner asked for a save that wasn't tried since. The next push clears it when it starts, or a save that fails before that, unless it was asked for after that one began.",
     },
     attempts: {
       type: "integer",

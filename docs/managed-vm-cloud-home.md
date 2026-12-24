@@ -505,8 +505,10 @@ and that lasts, or a stop waits for one, there is an alert with the reason and w
 something. Everyone who sees the VM sees that; only its owner has the buttons:
 
 - **Save now** (`saveVmHome`) notes the time (`save_requested_at`) and returns. From then on
-  `nextSaveAt` says that a save is due, until one was tried: one that was begun after that, or
-  that failed before it could begin. Whoever runs the timer must give `saveCloudHome` the
+  `nextSaveAt` says that a save is due, until one was tried: the next push clears the time
+  when it starts, and so does a save that fails before its push could start. One that is
+  under way when the owner asks doesn't, however it ends: it may lack the latest changes.
+  Whoever runs the timer must give `saveCloudHome` the
   trigger `owner` if `saveRequested` says so: only that also tries what waits for the owner.
   While a stop waits, a save that worked also makes its next try due, and the page says that
   the VM is being stopped. It is refused if only an operator can help; then the page offers a support request.

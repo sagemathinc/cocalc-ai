@@ -38,14 +38,9 @@ test("a save that the owner asked for is due until one was tried", () => {
   expect(saveRequested(running)).toBe(false);
   expect(saveRequested(asked)).toBe(true);
   expect(nextSaveAt(asked)).toEqual(at(12));
-  // (one that failed before it could begin was a try too, and a new server owes nothing)
-  for (const tried of [
-    "push_started_at",
-    "last_push_error_at",
-    "last_restore_at",
-  ]) {
-    expect(saveRequested({ ...asked, [tried]: at(12) })).toBe(false);
-    expect(saveRequested({ ...asked, [tried]: at(11) })).toBe(true);
+  // (an older one that ends after that isn't that try)
+  for (const ended of ["last_push_at", "last_push_error_at"]) {
+    expect(nextSaveAt({ ...asked, [ended]: at(13) })).toEqual(at(12));
   }
   const failing = { ...asked, save_failing_since: at(9), attempts: 5 };
   expect(nextSaveAt(failing)).toEqual(at(12));
