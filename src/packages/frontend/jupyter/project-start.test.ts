@@ -265,19 +265,32 @@ describe("ensureProjectRunningForJupyter", () => {
     afterEach(() => jest.useRealTimers());
 
     /** Waits for a project whose state on the hub is that of `states`, each for so
-     * many seconds, and "offline" is no answer. */
+     * many seconds, and "offline" is no answer. So is what the hub says is under way,
+     * in `operations`: nothing, by default. */
     async function wait({
       states,
+      operations = [[null, 0]],
       store = new ProjectsStore(states[0][0]),
       start_project = jest.fn(async () => false),
     }: {
       states: [string | undefined, number][];
+      operations?: [string | null, number][];
       store?: ProjectsStore;
       start_project?: jest.Mock;
     }) {
       const began = Date.now();
       const ended: { after?: number; result?: any; error?: any } = {};
       const done = () => (ended.after = (Date.now() - began) / 1000);
+      const now = <T>(list: [T, number][]): T => {
+        let at = (Date.now() - began) / 1000;
+        const [value] = list.find(([, s]) => (at -= s) < 0) ?? list.at(-1)!;
+        if (value === "offline") throw Error("not connected");
+        return value;
+      };
+      const getActiveOperation = jest.fn(async () => {
+        const action = now(operations);
+        return action == null ? null : { action: action as any };
+      });
       void ensureProjectRunningForJupyter({
         redux: {
           getStore: () => store as any,
@@ -285,12 +298,8 @@ describe("ensureProjectRunningForJupyter", () => {
         },
         project_id: "project-1",
         isClosed: () => false,
-        getProjectState: async () => {
-          let at = (Date.now() - began) / 1000;
-          const now = states.find(([, s]) => (at -= s) < 0) ?? states.at(-1)!;
-          if (now[0] === "offline") throw Error("not connected");
-          return { state: now[0] as any };
-        },
+        getProjectState: async () => ({ state: now(states) as any }),
+        getActiveOperation,
       }).then(
         (result) => {
           ended.result = result;
@@ -303,7 +312,7 @@ describe("ensureProjectRunningForJupyter", () => {
       );
       const total = states.reduce((sum, [, s]) => sum + s, 0);
       await jest.advanceTimersByTimeAsync(total * 1000);
-      return { ...ended, start_project };
+      return { ...ended, start_project, getActiveOperation };
     }
 
     const seconds = NO_START_MS / 1000;
@@ -351,6 +360,119 @@ describe("ensureProjectRunningForJupyter", () => {
       expect(result).toMatchObject({ initialState: "starting" });
       // (no look leaves anything behind)
       expect(store.listenerCount("change")).toBe(0);
+    });
+
+    // (the hub says "opened" or "archived" until the project's host is done with what
+    //  comes before "starting")
+    it.each([
+      ["restart", "opened"],
+      ["start", "archived"],
+    ])(
+      "goes on while the hub says that a %s is under way, though the project is still %s",
+      async (action, state) => {
+        const { result, error, getActiveOperation } = await wait({
+          states: [
+            ["starting", 5],
+            [state, 90],
+            ["starting", 20],
+            ["running", 10],
+          ],
+          operations: [
+            [action, 115],
+            [null, 10],
+          ],
+          store: new ProjectsStore(state),
+        });
+        expect(error).toBeUndefined();
+        expect(result).toBeTruthy();
+        // (now and then, not at each look)
+        expect(getActiveOperation.mock.calls.length).toBeGreaterThan(5);
+        expect(getActiveOperation.mock.calls.length).toBeLessThan(10);
+      },
+    );
+
+    it("ends soon after such a start has failed", async () => {
+      const { error, after } = await wait({
+        states: [["opened", 120]],
+        operations: [
+          ["restart", 60],
+          [null, 60],
+        ],
+      });
+      expect(error).toBeInstanceOf(ProjectNotRunningError);
+      expect(after).toBeGreaterThanOrEqual(60);
+      expect(after).toBeLessThan(60 + seconds + 3);
+    });
+
+    it("ends, if what is under way is a stop", async () => {
+      const { error, after } = await wait({
+        states: [["opened", 60]],
+        operations: [["stop", 60]],
+      });
+      expect(error).toBeInstanceOf(ProjectNotRunningError);
+      expect(after).toBeLessThan(seconds + 3);
+    });
+
+    it("goes on while the hub doesn't say if a start is under way", async () => {
+      const { result, error } = await wait({
+        states: [
+          ["opened", 60],
+          ["running", 10],
+        ],
+        operations: [["offline", 70]],
+      });
+      expect(error).toBeUndefined();
+      expect(result).toBeTruthy();
+    });
+
+    it("sees that it runs, if the start ends just as the hub is asked", async () => {
+      let running = false;
+      const ended = ensureProjectRunningForJupyter({
+        redux: {
+          getStore: () => new ProjectsStore("opened") as any,
+          getActions: () => ({ start_project: async () => false }),
+        },
+        project_id: "project-1",
+        isClosed: () => false,
+        getProjectState: async () => ({
+          state: running ? "running" : "opened",
+        }),
+        getActiveOperation: async () => {
+          running = true;
+          return null;
+        },
+      }).then(
+        () => "running",
+        (err) => err,
+      );
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(await ended).toBe("running");
+    });
+
+    it("looks no further, if the editor is closed as the hub is asked", async () => {
+      let closed = false;
+      const getProjectState = jest.fn(async () => {
+        if (closed) throw Error("looked at a closed editor's project");
+        return { state: "opened" as const };
+      });
+      let looks = 0;
+      const ended = ensureProjectRunningForJupyter({
+        redux: {
+          getStore: () => new ProjectsStore("opened") as any,
+          getActions: () => ({ start_project: async () => false }),
+        },
+        project_id: "project-1",
+        isClosed: () => closed,
+        getProjectState,
+        getActiveOperation: async () => {
+          closed = true;
+          looks = getProjectState.mock.calls.length;
+          return null;
+        },
+      });
+      await jest.advanceTimersByTimeAsync(60_000);
+      await expect(ended).resolves.toMatchObject({ initialState: "opened" });
+      expect(getProjectState).toHaveBeenCalledTimes(looks);
     });
 
     it("goes on while a start that this page asked for isn't seen on the hub yet", async () => {

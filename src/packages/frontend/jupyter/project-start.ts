@@ -1,4 +1,5 @@
 import { once, until } from "@cocalc/util/async-utils";
+import type { ProjectActiveOperationSummary } from "@cocalc/conat/hub/api/projects";
 
 import type { ProjectState } from "@cocalc/util/db-schema/projects";
 import { lite } from "@cocalc/frontend/lite";
@@ -8,8 +9,8 @@ import {
   throwProjectStartPolicyBlock,
 } from "@cocalc/frontend/projects/runtime-start-policy";
 
-/** For so long (ms) the project may be seen neither running nor starting before a
- * start counts as over: during a restart it is briefly stopped. */
+/** For so long (ms) the project may be seen neither running nor starting before the
+ * hub is asked if a start is under way at all. */
 export const NO_START_MS = 10_000;
 
 /** No start of the project is under way: waiting for it would never end. */
@@ -29,6 +30,7 @@ export async function ensureProjectRunningForJupyter({
   project_id,
   isClosed,
   getProjectState,
+  getActiveOperation,
 }: {
   redux: {
     getStore: (name: string) => {
@@ -46,6 +48,9 @@ export async function ensureProjectRunningForJupyter({
   project_id: string;
   isClosed: () => boolean;
   getProjectState?: (project_id: string) => Promise<ProjectState | undefined>;
+  getActiveOperation?: (
+    project_id: string,
+  ) => Promise<Pick<ProjectActiveOperationSummary, "action"> | null>;
 }): Promise<{ initialState?: string; started: boolean; wasRunning: boolean }> {
   if (isClosed()) return { started: false, wasRunning: false };
   if (lite) {
@@ -64,6 +69,19 @@ export async function ensureProjectRunningForJupyter({
     } catch {
       answered = false;
       return undefined;
+    }
+  };
+  // The state alone doesn't tell: it is "opened" or "archived" until the project's
+  // host is done with what comes before "starting" (after the stop of a restart, or
+  // as somebody else starts the project), which can take long on a busy host.
+  const isStartUnderWay = async (): Promise<boolean> => {
+    try {
+      const op = await (getActiveOperation ?? defaultGetActiveOperation)(
+        project_id,
+      );
+      return op?.action === "start" || op?.action === "restart";
+    } catch {
+      return true; // (nobody knows)
     }
   };
   const freshState = await getFreshProjectState();
@@ -97,6 +115,16 @@ export async function ensureProjectRunningForJupyter({
   await until(
     async () => {
       if (isClosed()) return true;
+      let isOver = false;
+      if (idleSince != null && Date.now() - idleSince >= NO_START_MS) {
+        // (asked before the state: a start may end in between)
+        if (await isStartUnderWay()) {
+          idleSince = undefined;
+        } else {
+          isOver = true;
+        }
+        if (isClosed()) return true;
+      }
       const freshState = await getFreshProjectState();
       if (isClosed()) return true;
       if (
@@ -113,11 +141,10 @@ export async function ensureProjectRunningForJupyter({
         store.get_state(project_id) === "starting"
       ) {
         idleSince = undefined;
+      } else if (isOver) {
+        throw new ProjectNotRunningError();
       } else {
         idleSince ??= Date.now();
-        if (Date.now() - idleSince >= NO_START_MS) {
-          throw new ProjectNotRunningError();
-        }
       }
       await waitForProjectStoreChangeOrTimeout(store);
       return false;
@@ -133,6 +160,14 @@ async function defaultGetProjectState(
   return await webapp_client.conat_client.hub.projects.getProjectState({
     project_id,
   });
+}
+
+async function defaultGetActiveOperation(
+  project_id: string,
+): Promise<ProjectActiveOperationSummary | null> {
+  return await webapp_client.conat_client.hub.projects.getProjectActiveOperation(
+    { project_id },
+  );
 }
 
 async function waitForProjectStoreChangeOrTimeout(store): Promise<void> {
