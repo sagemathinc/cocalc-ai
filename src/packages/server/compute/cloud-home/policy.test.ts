@@ -17,6 +17,7 @@ const at = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 0, minutes));
 
 const running = {
   attempts: 0,
+  save_failing_since: null,
   save_waits_for: null,
   last_push_at: at(10),
   last_restore_at: at(0),
@@ -26,13 +27,28 @@ const running = {
 
 test("a running VM is saved every 15 minutes, counted from its restore at first", () => {
   expect(nextSaveAt(running)).toEqual(at(25));
-  expect(nextSaveAt({ ...running, last_push_at: null })).toEqual(at(15));
+  expect(
+    nextSaveAt({ ...running, last_push_at: null, push_started_at: null }),
+  ).toEqual(at(15));
   // a restore on a new server comes after the last save
   expect(nextSaveAt({ ...running, last_restore_at: at(60) })).toEqual(at(75));
 });
 
+test("a push whose end isn't known, or that couldn't be confirmed, isn't repeated at once", () => {
+  // the hub died meanwhile, or its look at R2 is paused for hours: not counted
+  expect(nextSaveAt({ ...running, push_started_at: at(200) })).toEqual(at(215));
+  // the hub couldn't look: counted, but no failure
+  expect(
+    nextSaveAt({ ...running, push_started_at: at(200), attempts: 2 }),
+  ).toEqual(at(215));
+});
+
 test("a failed save is tried again after 5 minutes, and after 5 of them every hour", () => {
-  const failed = { ...running, push_started_at: at(20) };
+  const failed = {
+    ...running,
+    save_failing_since: at(20),
+    push_started_at: at(20),
+  };
   for (const attempts of [1, 4]) {
     expect(nextSaveAt({ ...failed, attempts })).toEqual(at(25));
     // also one that failed before its push started

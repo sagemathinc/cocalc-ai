@@ -99,6 +99,10 @@ export interface CloudVolume extends HubHeadVolume {
   /** the size of the files in the save of head_generation, if known: see
    * homeBytesOf */
   home_bytes: number | null;
+  /** the server that began to start from restore_started_snapshot, or with an
+   * empty folder (null): see startCloudVolumeRestore */
+  restore_started_instance: string | null;
+  restore_started_snapshot: string | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
   restore_failures: number;
@@ -116,8 +120,8 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, attempts, attempts_instance,
-  save_failing_since, save_waits_for, home_bytes, restore_failed_instance,
-  restore_failed_at, restore_failures, last_push_at, last_push_bytes,
+  save_failing_since, save_waits_for, home_bytes, restore_started_instance,
+  restore_started_snapshot, restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
   error`;
 
@@ -513,7 +517,7 @@ function againstInit(
 }
 
 /** The volume and the server's VM as they are now; nothing is written. */
-const look = (server: { id: string; instance: string }) =>
+export const lookAtCloudVolume = (server: { id: string; instance: string }) =>
   updateCloudVolumeIf(
     server,
     () => false,
@@ -535,7 +539,7 @@ export async function startCloudVolumeInit(
   | CloudVolumeNotInitialized
 > {
   const server = { id, instance };
-  const found = await look(server);
+  const found = await lookAtCloudVolume(server);
   // (then R2 isn't worth asking)
   const against = againstInit(found, {});
   if (against) return against;
@@ -570,7 +574,7 @@ export async function recordCloudVolumeInitialized(
     throw new Error("cloud volume: no command was built from this init");
   }
   const { attempt } = created;
-  const found = await look(created);
+  const found = await lookAtCloudVolume(created);
   const against = againstInit(found, { attempt });
   if (against) return against;
   const r2 = await readHead(found.volume!);
@@ -618,6 +622,33 @@ export type RestoreResult =
 const notRecorded = (
   reason: Extract<RestoreResult, { kind: "not-recorded" }>["reason"],
 ): RestoreResult => ({ kind: "not-recorded", reason });
+
+/** Before anything is put on this server's disk: records which save it starts from,
+ * or that it starts with an empty folder (null). A later try on the same server may
+ * only start from the same: over the files of another save, those that were deleted
+ * since would stay.
+ * - superseded: the VM has another server now, or is being deleted
+ * - other-version: this server began with another one. Only a new server can start
+ *   from this one */
+export async function startCloudVolumeRestore(
+  id: string,
+  instance: string,
+  snapshot: string | null,
+): Promise<"started" | "superseded" | "other-version"> {
+  const { volume, vm, applied } = await updateCloudVolumeIf(
+    { id, instance },
+    (v, vm) =>
+      vm.wanted &&
+      (v.restore_started_instance !== instance ||
+        v.restore_started_snapshot === snapshot),
+    () => ({
+      restore_started_instance: instance,
+      restore_started_snapshot: snapshot,
+    }),
+  );
+  if (applied) return "started";
+  return volume && vm.wanted ? "other-version" : "superseded";
+}
 
 /** The restore of the volume on this server is complete: it may save from now on.
  * The hub reads in R2 that HEAD is still what was restored. `restored` is from
@@ -755,8 +786,8 @@ export type SaveResult =
   | { kind: "saved" }
   /** Neither a save nor a failed one. If hubHeadRetryMayHelp allows it, confirm
    * again with the same start. If that is gone (the hub was restarted), start
-   * another push: it saves the same files again as a newer HEAD. If it doesn't,
-   * alert. */
+   * another push: it saves what changed since, or says that nothing did, and
+   * confirming that one records both. If it doesn't, alert. */
   | HubHeadUnknown
   | {
       kind: "not-saved";
@@ -766,7 +797,8 @@ export type SaveResult =
        * - no-head: the VM reported none
        * - head-mismatch: R2 has another HEAD than the VM reported
        * - head-moved: it isn't newer than the save the hub had confirmed when the
-       *   push started, or another one was confirmed since
+       *   push started, and the push doesn't say that nothing changed since that very
+       *   save; or another one was confirmed since
        */
       reason:
         | "not-restored"
@@ -812,11 +844,14 @@ export async function confirmCloudVolumeSave(
   start: CloudVolumePushStart,
   {
     reported,
+    unchanged = false,
     bytes_added,
     home_bytes = null,
     duration_ms,
   }: {
     reported: ReportedHead | undefined;
+    /** the push says that the folder is what `reported` has, so it saved nothing */
+    unchanged?: boolean;
     bytes_added: number;
     /** the size of all files saved, if the VM reported it */
     home_bytes?: number | null;
@@ -845,15 +880,25 @@ export async function confirmCloudVolumeSave(
   if (r2.kind === "none" || !sameHead(reported, r2)) {
     return notSaved("head-mismatch");
   }
-  // (every push that succeeds makes a new generation, see pushConfirmed)
-  if (push.head_generation != null && r2.generation <= push.head_generation) {
-    return notSaved("head-moved");
-  }
+  // A push that saves something makes a new generation. Only one that found nothing
+  // to save may name the last save again, or a newer one that the hub couldn't
+  // confirm at the time.
+  const isNewer =
+    push.head_generation == null || r2.generation > push.head_generation;
+  const isLastSave = sameHead(r2, {
+    generation: push.head_generation,
+    snapshot: push.head_snapshot,
+  });
+  if (!isNewer && !(unchanged && isLastSave)) return notSaved("head-moved");
+  // (an empty folder was saved since: HEAD may be that one)
+  const mayBeEmpty = (v: CloudVolume) => unchanged && v.emptied_at !== null;
+  const added = unchanged ? 0 : bytes_added;
   const written = await updateCloudVolumeIf(
     { id, instance },
     (v, vm) =>
       mayWrite(v, vm, instance) &&
       isLatest(v) &&
+      !mayBeEmpty(v) &&
       // the hub's last save is still the one this push started from
       v.head_generation === push.head_generation &&
       v.head_snapshot === push.head_snapshot,
@@ -862,11 +907,11 @@ export async function confirmCloudVolumeSave(
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,
-      last_push_bytes: bytes_added,
+      last_push_bytes: added,
       last_push_ms: Math.max(0, Math.round(duration_ms)),
-      pushed_bytes_since_measured:
-        (v.pushed_bytes_since_measured ?? 0) + bytes_added,
-      home_bytes,
+      pushed_bytes_since_measured: (v.pushed_bytes_since_measured ?? 0) + added,
+      // (known already, if it is the same save)
+      home_bytes: homeBytesOf(v, r2) ?? home_bytes,
       emptied_at: null,
       ...ALL_WELL,
     }),
@@ -877,6 +922,7 @@ export async function confirmCloudVolumeSave(
     return notSaved("not-restored");
   }
   if (!isLatest(volume)) return notSaved("not-started");
+  if (mayBeEmpty(volume)) return notSaved("head-moved");
   // this very push was recorded before, and the caller didn't learn it
   return sameHead(r2, {
     generation: volume.head_generation,
@@ -907,12 +953,14 @@ export async function countCloudVolumeAttempt(
   return applied ? volume!.attempts : undefined;
 }
 
-/** A push from this server failed. Not for one that is only unconfirmed. */
+/** A push from this server failed. Not for one that is only unconfirmed. `counted`:
+ * countCloudVolumeAttempt has counted this try already. */
 export async function recordCloudVolumeSaveFailure(
   id: string,
   instance: string,
   error: string,
   waits_for: SaveWaitsFor | null = null,
+  counted = false,
 ): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -920,7 +968,7 @@ export async function recordCloudVolumeSaveFailure(
     (v) => ({
       last_push_error_at: NOW,
       ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
-      ...oneMore(v, instance),
+      ...(counted ? {} : oneMore(v, instance)),
       save_waits_for: waits_for,
       error: errorText(error, "saving /home failed"),
     }),

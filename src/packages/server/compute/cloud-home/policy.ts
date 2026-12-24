@@ -43,6 +43,7 @@ export function saveWaitsFor(outcome: SbCloudOutcome): SaveWaitsFor | null {
 type SaveState = Pick<
   CloudVolume,
   | "attempts"
+  | "save_failing_since"
   | "save_waits_for"
   | "last_push_at"
   | "last_restore_at"
@@ -59,8 +60,13 @@ const latest = (...times: (Date | null)[]): Date | null =>
 /** When a running VM's /home is saved next. Undefined: not until someone acts. */
 export function nextSaveAt(v: SaveState): Date | undefined {
   if (v.save_waits_for) return undefined;
-  if (!v.attempts) {
-    return after(latest(v.last_push_at, v.last_restore_at), SAVE_INTERVAL_MS);
+  if (!v.save_failing_since) {
+    // (push_started_at: also after a push that the hub couldn't confirm, or whose
+    // end it never learned)
+    return after(
+      latest(v.last_push_at, v.last_restore_at, v.push_started_at),
+      SAVE_INTERVAL_MS,
+    );
   }
   return after(
     latest(v.last_push_error_at, v.push_started_at, v.last_restore_at),

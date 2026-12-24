@@ -129,14 +129,17 @@ Pull and push:
 
 Results:
 
-- A save counts only if sb-cloud reports success with a newer HEAD, and nothing
-  in its output speaks against it: any failure marker, unreadable files, skipped
-  files. That wins over exit 0, and a marker counts by being there, also as
-  `null`.
-- Every push that succeeds makes a new generation of HEAD, also when no file
-  changed. So a success that still names the HEAD before the push isn't a save
-  (`pushConfirmed`, `confirmCloudVolumeSave`), and a push that is repeated has to be
-  confirmed by its own, newer HEAD.
+- A save counts only if sb-cloud reports success with a newer HEAD, or that nothing
+  changed since HEAD (next point), and nothing in its output speaks against it: any
+  failure marker, unreadable files, skipped files. That wins over exit 0, and a marker
+  counts by being there, also as `null`.
+- A push that saves something makes a new generation of HEAD. One that finds nothing
+  new says `"unchanged": true` and names HEAD as it is, after reading it again. That
+  is a good save too: `/home` is what R2 has. `confirmCloudVolumeSave` accepts it only
+  for exactly the save the hub confirmed last, or a newer one that the hub couldn't
+  confirm at the time, and only if the hub reads the same HEAD in R2. It adds no
+  bytes. A success that names the HEAD before the push without saying `unchanged`
+  isn't a save.
 - Output that was cut is a failure, never a success, and is never retried,
   whatever the exit code, and also if the run was killed later: the next run would
   print as much. Only exit 5 still says that HEAD is broken. `vm-ssh.ts` keeps the
@@ -214,6 +217,11 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   push, after the hub has read the same HEAD as the VM reported. Only the server
   that restored the volume may save it, and only its latest push counts. Call it only
   for a push whose outcome is `ok`.
+- Which save a server starts from, or that it starts with an empty folder, is recorded
+  before anything is put on its disk (`startCloudVolumeRestore`). A later try on the
+  same server may only use the same one. If HEAD is another one by then, the restore
+  fails, and the next start is a new server: a pull over the files of an older save
+  could leave those that were deleted since.
 - A server's start is recorded by `recordCloudVolumeRestore`, or by
   `recordCloudVolumeEmptyStart` if it starts with an empty folder. The hub reads HEAD
   once more for both: it must still be what was restored, or still not exist.
@@ -266,7 +274,9 @@ Only one of them may run for a VM at a time: that is up to the caller.
 **All of `/home/user` is saved**, caches included. There is no list of files to leave
 out.
 
-**Restore.** The VM may become ready only after `restored`. Everything else means that
+**Restore.** The VM may become ready only after `restored`. That answer is about this
+server at that moment. So the write that makes the VM ready must check, on the locked
+row, that the VM still has this server and is meant to run. Everything else means that
 there is no `/home` yet, never an empty one:
 
 - `not-yet`: R2 couldn't be asked yet, or the volume takes long to open. Nothing is
@@ -274,7 +284,7 @@ there is no `/home` yet, never an empty one:
   `retry_at`. The tries are counted on the row, and too many become `failed`;
 - `failed`: stop the VM and show the message. The same server isn't tried again; the
   next start is a new server;
-- `superseded`: the VM has another server now. Do nothing.
+- `superseded`: the VM has another server now, or is being deleted. Do nothing.
 
 Before the pull, the files' size at the last save (`home_bytes`) is compared with the
 disk. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
@@ -284,7 +294,10 @@ the tool's own check remains. It also refuses before it changes anything, but as
 no room to spare.
 
 **Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
-asks. One save may take up to an hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a row once an hour.
+asks. The 15 minutes count from the end of the last save, or from the start of a push
+if the hub couldn't confirm it or never learned how it ended. One save may take up to an
+hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a
+row once an hour.
 They don't end, because each saves what changed since: a storage that was down for two
 hours must not end all saving. But a failure that doesn't pass by itself ends them, and
 the row says who has to act (`save_waits_for`):
@@ -305,8 +318,9 @@ UPDATE compute_cloud_volumes
 ```
 
 A push that worked but that the hub couldn't check yet is `unconfirmed`: not a save,
-and not a failure. The next push saves the same files again. Too many in a row count as
-a failure.
+and not a failure. The next save comes at the usual time, also while the hub's own look
+at R2 is paused for longer. It saves what changed since, or finds nothing new, and
+confirming it covers the earlier one. Too many in a row count as a failure.
 
 **What the owner is told** is in `cloudHomeSaveHealth`: from the first failed save on,
 since when saves fail, why (without anything secret), and when the last good save was.

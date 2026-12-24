@@ -55,6 +55,7 @@ import {
   ensureCloudVolume,
   getVmCloudVolume,
   homeBytesOf,
+  lookAtCloudVolume,
   parseCloudHomeInstance,
   recordCloudVolumeEmptied,
   recordCloudVolumeEmptyStart,
@@ -64,6 +65,7 @@ import {
   recordCloudVolumeSaveFailure,
   serverMaySaveCloudVolume,
   startCloudVolumeInit,
+  startCloudVolumeRestore,
   startCloudVolumeSave,
   type CloudVolume,
   type CloudVolumeNotInitialized,
@@ -241,7 +243,8 @@ async function audit(
 // ---- restore
 
 export type RestoreOutcome =
-  /** /home is there, and this server may save it: the VM may become ready */
+  /** /home is there, and this server may save it: the VM may become ready, if this
+   * is still its server when that is written */
   | { kind: "restored" }
   /** Nothing is known to be wrong: ask again, not before `retry_at` */
   | { kind: "not-yet"; retry_at?: Date }
@@ -257,7 +260,10 @@ export async function restoreCloudHome(
   placement: () => Promise<{ bucket: string; region: string }>,
 ): Promise<RestoreOutcome> {
   const { instance } = server;
-  const volume = await ensureCloudVolume({ instance, placement });
+  const { id } = await ensureCloudVolume({ instance, placement });
+  const { volume, vm } = await lookAtCloudVolume({ id, instance });
+  // (first: what is true of an old server is no answer for the VM any more)
+  if (!volume || !vm.wanted) return { kind: "superseded" };
   if (serverMaySaveCloudVolume(volume, instance)) return { kind: "restored" };
   if (volume.restore_failed_instance === instance) {
     return { kind: "failed", message: volume.error ?? "it failed before" };
@@ -345,6 +351,16 @@ async function restore(
     const start = decideCloudVolumeStart(volume, await readHead(volume));
     if (start.kind === "restore") head = start.head;
     else if (start.kind !== "empty") return await otherwise(start);
+  }
+
+  // (its disk may already have what an earlier try restored)
+  switch (await startCloudVolumeRestore(id, instance, head?.snapshot ?? null)) {
+    case "superseded":
+      return { kind: "superseded" };
+    case "other-version":
+      return failed(
+        "/home was saved from somewhere else meanwhile, so this server may have files of an older version. Start the VM again",
+      );
   }
 
   const finish = async (
@@ -435,8 +451,9 @@ async function homeTooBig(
 
 export type SaveOutcome =
   | { kind: "saved" }
-  /** The push worked, but the hub couldn't check it. Not a save, not a failure. */
-  | { kind: "unconfirmed"; retry_at?: Date }
+  /** The push worked, but the hub couldn't check it. Not a save, not a failure. The
+   * next save, at the usual time, confirms this one too. */
+  | { kind: "unconfirmed" }
   | { kind: "failed"; message: string }
   /** someone has to act first (save_waits_for): nothing was tried */
   | { kind: "waiting" }
@@ -465,10 +482,17 @@ export async function saveCloudHome(
   const fail = async (
     why: string,
     waits_for: SaveWaitsFor | null,
+    counted = false,
   ): Promise<SaveOutcome> => {
     const message = `Saving /home failed: ${why}`;
-    if (!(await recordCloudVolumeSaveFailure(id, instance, message, waits_for)))
-      return { kind: "not-this-server" };
+    const recorded = await recordCloudVolumeSaveFailure(
+      id,
+      instance,
+      message,
+      waits_for,
+      counted,
+    );
+    if (!recorded) return { kind: "not-this-server" };
     await audit(server, id, "cloud_home_save_failed", { trigger, waits_for });
     const { error } = (await getVmCloudVolume(volume.vm_id!)) ?? {};
     return { kind: "failed", message: error ?? "Saving /home failed" };
@@ -486,8 +510,13 @@ export async function saveCloudHome(
       }),
     );
     if (outcome.kind === "emptied") {
-      await recordCloudVolumeEmptied(id, instance);
-      await audit(server, id, "cloud_home_save_failed", { trigger });
+      if (!(await recordCloudVolumeEmptied(id, instance))) {
+        return { kind: "not-this-server" };
+      }
+      await audit(server, id, "cloud_home_save_failed", {
+        trigger,
+        waits_for: "operator",
+      });
       return { kind: "failed", message: "/home was empty when it was saved" };
     }
     if (outcome.kind !== "ok") {
@@ -497,6 +526,7 @@ export async function saveCloudHome(
       start,
       {
         reported: outcome.head,
+        unchanged: outcome.unchanged,
         bytes_added: outcome.added ?? 0,
         home_bytes: outcome.total,
         duration_ms: Date.now() - began,
@@ -514,18 +544,20 @@ export async function saveCloudHome(
         saved.reason === "not-started" ? null : "operator",
       );
     }
-    const { reason, paused_until } = saved;
+    const { reason } = saved;
     if (reason !== "paused") {
-      const attempts = (await countCloudVolumeAttempt(id, instance)) ?? 0;
+      const attempts = await countCloudVolumeAttempt(id, instance);
+      if (attempts === undefined) return { kind: "not-this-server" };
       if (!hubHeadRetryMayHelp(reason, attempts)) {
         const passes = hubHeadRetryMayHelp(reason, 0);
         return await fail(
           `the save could not be verified (${reason})`,
           passes ? null : "operator",
+          true,
         );
       }
     }
-    return { kind: "unconfirmed", retry_at: paused_until };
+    return { kind: "unconfirmed" };
   } catch (err) {
     if (err instanceof ComputeWorkLeaseLostError) throw err;
     return await fail(text(err), null);

@@ -206,6 +206,14 @@ Table({
       type: "timestamp",
       desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
     },
+    restore_started_instance: {
+      type: "string",
+      desc: "The server that began to start from a save, or with an empty folder, before anything was put on its disk. It may only ever start from that one: another save would be mixed with its files.",
+    },
+    restore_started_snapshot: {
+      type: "string",
+      desc: "The save that restore_started_instance starts from. Null: an empty folder.",
+    },
     home_bytes: {
       type: "integer",
       pg_type: "BIGINT",

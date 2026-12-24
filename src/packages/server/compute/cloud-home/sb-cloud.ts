@@ -96,6 +96,8 @@ export type SbCloudOutcome =
   | {
       kind: "ok";
       head?: { generation?: number; snapshot?: string };
+      /** a push found nothing new to save: `head` is an earlier save */
+      unchanged?: true;
       /** a push's new data, from its --json summary (data_added) */
       added?: number;
       /** the size of all files it saved (total_bytes_processed) */
@@ -294,6 +296,7 @@ export function classifySbCloudResult(
     return {
       kind: "ok",
       head,
+      ...(json.unchanged === true ? { unchanged: true as const } : {}),
       ...(added == null ? {} : { added }),
       ...(total == null ? {} : { total }),
     };
@@ -433,10 +436,10 @@ export function parseSbCloudHead(
   return { kind: "unknown" };
 }
 
-/** A push is confirmed only if it reports a HEAD newer than the one the
- * VM restored from (or pushed last). sb-cloud makes a new generation with every
- * push that succeeds, also when no file changed: a success without one isn't a
- * save. */
+/** Whether a push made a new version: it reports a HEAD newer than the one the
+ * VM restored from (or pushed last). One that found nothing new to save says
+ * `unchanged` instead, and names the same HEAD: confirmCloudVolumeSave decides
+ * whether that is so. */
 export function pushConfirmed(
   outcome: SbCloudOutcome,
   previousGeneration: number | undefined,
