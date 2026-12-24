@@ -190,6 +190,16 @@ Table({
       type: "timestamp",
       desc: "The time of the last good save that the owner was shown when agreeing; null: that there is none.",
     },
+    owner_told: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "What its owner was told last, for each kind of notice, and the admins (kind:admins): {kind: {episode, at}} (cloud-home/notices.ts).",
+    },
+    lost_changes: {
+      type: "array",
+      pg_type: "JSONB",
+      desc: "Stops without a final save that the owner didn't agree to and hasn't been told yet: [{instance, because, tried, last_good_save_at, at}]. Written with released_because, and unlike that kept when the VM starts again.",
+    },
     unpaid_day: {
       type: "string",
       pg_type: "VARCHAR(10)",

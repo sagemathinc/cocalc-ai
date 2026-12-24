@@ -427,7 +427,8 @@ the last good save.
   that a save that works is made. That is once per VM and day (`unpaid_try_day`), else each
   small credit that is added and used up would bring another one. **After that, a further
   stop on that day that nobody pays for ends without any try**, and what changed since the
-  timer's last good save is lost. The owner has to be told so in advance. A try that begins just before the credit ends goes on
+  timer's last good save is lost. The owner is told so in advance (`no-last-save`, see
+  [Notices](#notices)). A try that begins just before the credit ends goes on
   after it for as long.
 - **Nobody can say who pays:** the server isn't stopped, and that is asked again within
   2 minutes. An error, or no answer within 10 seconds, is the same.
@@ -488,6 +489,40 @@ that disk. Nothing calls it yet.
   deleted, and every later call refuses, because the volume says that this server has it.
   So for the whole time, from the look to the answer, only one worker may work on the VM,
   or the volume needs a mark that makes such a report fail. This is up to the caller.
+
+## Notices
+
+`tellCloudHomeOwners` (`notices.ts`) tells owners, and the admins, what is wrong with a
+cloud `/home` before they stop the VM. It is one pass over the next 200 volumes of this
+bay, meant for a maintenance task of every minute or so. Nothing runs it yet.
+
+| Notice         | When                                                                                                                                          | Again                                                           | Admins too                                                             |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours                                                     | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
+| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays                                                    | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
+| `no-last-save` | the day's extra try is used, and somebody pays again: a further unpaid stop may have none                                                     | no, once for each such day                                      | no                                                                     |
+| `changes-lost` | it was stopped without that save (it failed, or there was no time left for a try) because nobody paid, or by an agreement not the owner's own | no                                                              | if nobody paid                                                         |
+| `larger-disk`  | the next start needs a larger disk than the VM has                                                                                            | no, once for each server                                        | no                                                                     |
+
+Everything is decided from the volume's row, and what was told is noted there
+(`owner_told`), for the owner only after it was delivered. So a hub that was down, or a
+notice that couldn't be sent, makes a notice later, but loses none, unless the volume is
+deleted first. It goes to the owner's home bay, where the same one is stored once. Each
+says when the last good save was, why it fails, and who has to do something.
+
+- **Lost changes** are kept in a field of their own (`lost_changes`), written together with
+  `released_because`: the VM's next start clears that, and nobody may have been reached until
+  then. Each loss has what was true at the time, and stays until its owner was told, also if
+  the VM is deleted or the volume detached from it.
+- **The admins** are told by themselves, before the owner, and that is noted by itself: if the
+  owner's bay doesn't answer for days, they don't hear the same again. If their message can't
+  be stored, it is not repeated.
+- **A bay that doesn't answer** is left alone for the rest of the pass, so it costs one wait
+  (5 s) and not one for each of its owners. An answer that is an error is about one notice,
+  and holds up no other. In each hub process only one pass goes on at a time.
+
+The texts send the owner to the VM's page to save, or to stop without a save. That page
+must offer both before anything runs this.
 
 ## What the check before a push covers
 
