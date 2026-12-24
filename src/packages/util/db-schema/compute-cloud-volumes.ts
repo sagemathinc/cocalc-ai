@@ -198,7 +198,7 @@ Table({
     lost_changes: {
       type: "array",
       pg_type: "JSONB",
-      desc: "Stops without a final save that the owner didn't agree to and hasn't been told yet: [{instance, because, tried, last_good_save_at, at}]. Written with released_because, and unlike that kept when the VM starts again.",
+      desc: "Stops without a final save that the owner didn't agree to and hasn't been told yet: [{instance, because, tried, last_good_save_at, at, admins_told}]. Written with released_because, and unlike that kept when the VM starts again.",
     },
     unpaid_day: {
       type: "string",

@@ -13,6 +13,7 @@ import type { CloudHomeNotice } from "@cocalc/util/cloud-home-notices";
 import {
   FakeR2,
   firstServer,
+  makeVm,
   nextServer,
   placement,
   setVolume,
@@ -36,6 +37,11 @@ jest.mock("@cocalc/server/bay-directory", () => ({
       require("@cocalc/server/bay-config").getConfiguredBayId(),
   }),
 }));
+const mockHomedHere = jest.fn();
+jest.mock("@cocalc/server/inter-bay/accounts", () => ({
+  ...jest.requireActual("@cocalc/server/inter-bay/accounts"),
+  localAccountRowIfHomedHere: (account_id: string) => mockHomedHere(account_id),
+}));
 jest.mock("@cocalc/server/inter-bay/fabric", () => ({
   getInterBayFabricClient: () => ({}),
 }));
@@ -56,6 +62,7 @@ beforeEach(async () => {
   mockHome = undefined;
   mockHomeOf = undefined;
   mockRemote.mockReset();
+  mockHomedHere.mockReset();
   jest.mocked(adminAlert).mockReset();
   // (each test has only its own volumes)
   await getPool().query("DELETE FROM compute_cloud_volumes");
@@ -372,7 +379,13 @@ describe("a stop that can't save", () => {
     await restoreCloudHome(next, placement);
     await stopped({ server: next }, "no-credit");
     for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
-    expect(alerts()).toHaveLength(2);
+    // (two subjects: a second alert with the same one would be dropped)
+    const { id } = await volumeOf(s.vm);
+    const about = [s.server, next].map(
+      ({ instance }) =>
+        `Cloud /home of a VM, changes-lost: volume ${id}, server ${instance}`,
+    );
+    expect(alerts()).toEqual(about);
     // the second one arrives first
     mockRemote.mockReset();
     mockRemote.mockRejectedValueOnce(new Error("no reply"));
@@ -387,6 +400,54 @@ describe("a stop that can't save", () => {
     expect(ids).toEqual([ids[0], ids[1], ids[0]]);
     expect(ids[1]).not.toBe(ids[0]);
     expect((await volumeOf(s.vm)).lost_changes).toBe(null);
+    // (the admins had heard of both, whichever the owner heard of first)
+    expect(alerts()).toEqual(about);
+  });
+
+  test.each([
+    ["no credit twice", null, 2],
+    ["no credit, and then given up by someone else", "gen_random_uuid()", 1],
+  ])(
+    "two stops that lost changes before the first pass: %s",
+    async (_, given_up_by, told_admins) => {
+      const s = await saved();
+      await stopped(s, "no-credit");
+      const next = await nextServer(s.vm, s.volume);
+      await restoreCloudHome(next, placement);
+      if (given_up_by)
+        await setVolume(s.vm, `discard_agreed_by=${given_up_by}`);
+      await stopped({ server: next }, given_up_by ? "discarded" : "no-credit");
+      for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
+      expect(await kinds(s.vm)).toEqual(["changes-lost", "changes-lost"]);
+      const subjects = alerts();
+      expect(new Set(subjects).size).toBe(told_admins);
+      expect(subjects).toHaveLength(told_admins);
+      expect(subjects[0]).toContain(s.server.instance);
+    },
+  );
+
+  test("a stop that loses changes while a pass goes on is told in the next one", async () => {
+    const both = [await saved(), await saved()];
+    const ids = await Promise.all(
+      both.map(async ({ vm }) => (await volumeOf(vm)).id),
+    );
+    // (in the order of the pass)
+    const [first, second] = ids[0] < ids[1] ? both : [both[1], both[0]];
+    await stopped(first, "no-credit");
+    await stopped(second, "no-credit");
+    mockHome = "another-bay";
+    mockRemote.mockImplementationOnce(async () => {
+      const next = await nextServer(second.vm, second.volume);
+      await restoreCloudHome(next, placement);
+      await stopped({ server: next }, "no-credit");
+    });
+    await tellCloudHomeOwners();
+    expect(mockRemote).toHaveBeenCalledTimes(2);
+    expect(alerts()).toHaveLength(2);
+    for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
+    expect(mockRemote).toHaveBeenCalledTimes(3);
+    expect(new Set(mockRemote.mock.calls.map(([, { id }]) => id)).size).toBe(3);
+    expect(new Set(alerts()).size).toBe(3);
   });
 
   test("lost changes of a VM that is deleted, or whose volume was detached", async () => {
@@ -415,6 +476,20 @@ describe("a stop that can't save", () => {
     );
     expect(rows).toEqual([{ id: detached.vm.id }]);
     expect(alerts()).toHaveLength(2);
+  });
+
+  test("lost changes don't get the name of the VM that has the volume now", async () => {
+    const s = await saved();
+    await stopped(s, "no-credit");
+    const other = await makeVm();
+    await getPool().query("UPDATE compute_vms SET name='other' WHERE id=$1", [
+      other.id,
+    ]);
+    await setVolume(s.vm, `vm_id='${other.id}'`);
+    await tellCloudHomeOwners();
+    const [{ title, text }] = await told(s.vm);
+    expect(title).toBe("Changes on your VM are lost");
+    expect(text).toContain("CoCalc stopped your VM without");
   });
 
   test("after the day's extra try: told in advance, once the VM is paid again", async () => {
@@ -459,7 +534,8 @@ describe("a stop that can't save", () => {
     await restoreCloudHome(server, placement);
     await stopped({ server }, "no-credit");
     await tellCloudHomeOwners();
-    const [{ text }] = await told(vm);
+    const [{ title, text }] = await told(vm);
+    expect(title).toBe("Changes on your VM are lost");
     expect(text).toContain("Nothing had been saved before");
     // (it has no name)
     expect(text).toContain("CoCalc stopped your VM without");
@@ -599,6 +675,46 @@ describe("delivery", () => {
       "another-bay",
       "another-bay",
     ]);
+  });
+
+  test("a directory that doesn't answer is asked once in a pass, and not needed for this bay's own accounts", async () => {
+    const vms: { id: string; owner: string }[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { vm } = await saved();
+      await setVolume(vm, FAILING);
+      vms.push(vm);
+    }
+    const { rows } = await getPool().query(
+      "SELECT vm_id FROM compute_cloud_volumes ORDER BY id",
+    );
+    const owners = rows.map(
+      ({ vm_id }) => vms.find(({ id }) => id === vm_id)!.owner,
+    );
+    const lookups: string[] = [];
+    const failing = async (code?: number) => {
+      lookups.length = 0;
+      mockHomeOf = (account_id) => {
+        lookups.push(account_id);
+        throw Object.assign(new Error("x"), { code });
+      };
+      await tellCloudHomeOwners();
+      return lookups;
+    };
+    // (an answer, about this one account)
+    expect(await failing()).toEqual(owners);
+    expect(mockHomedHere).not.toHaveBeenCalled();
+    mockHomedHere.mockImplementation(async (account_id) =>
+      account_id === owners[2] ? { account_id } : null,
+    );
+    expect(await failing(408)).toEqual([owners[0]]);
+    expect(mockRemote).not.toHaveBeenCalled();
+    const kindsOf = async () =>
+      await Promise.all(owners.map(async (owner) => await kinds({ owner })));
+    expect(await kindsOf()).toEqual([[], [], ["save-fails"]]);
+    // the next pass asks again
+    mockHomeOf = undefined;
+    await tellCloudHomeOwners();
+    expect(await kindsOf()).toEqual(owners.map(() => ["save-fails"]));
   });
 
   test("only one pass goes on at a time", async () => {
