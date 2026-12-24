@@ -10,6 +10,7 @@ import { setConatPassword } from "@cocalc/backend/data";
 import { setConatClient } from "@cocalc/conat/client";
 import {
   acpAdmissionLimitsFromEffectiveLimits,
+  configureAcpDetachedWorkerRunning,
   disposeAcpAgents,
   runDetachedAcpQueueWorker,
   setAcpAdmissionLimitsProvider,
@@ -111,6 +112,12 @@ function registerPidFile(
 }
 
 function configureProjectHostAcpRuntime(): void {
+  // This process is the worker, and the project-host app supervises workers.
+  // Without this, code that wakes a worker for new work falls back to Lite's
+  // starter as soon as this worker's heartbeat file is late. That starts more
+  // workers, on Lite's empty database: they know neither the host nor any
+  // project, so they refuse every turn they take until they are killed.
+  configureAcpDetachedWorkerRunning(async () => true);
   setPreferContainerExecutor(true);
   configureProjectHostAcpSessionPublisher();
   wireSystemApi();
