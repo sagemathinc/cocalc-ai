@@ -159,9 +159,26 @@ describe("the status of an account", () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  it("is 'deleted' for an account that the directory doesn't have", async () => {
+  it.each(["deleted", "active", "banned"])(
+    "is what its home bay says if the directory doesn't have it: %s",
+    async (status) => {
+      directory.mockResolvedValue(null);
+      query.mockResolvedValue({ rows: [{ home_bay_id: "remote" }] });
+      remoteStatus.mockResolvedValue(status);
+      expect(await getOwnershipRecipientStatus("a")).toBe(status);
+    },
+  );
+
+  it("is an error if the directory doesn't have it and no bay, one bay too few, or two bays answer", async () => {
     directory.mockResolvedValue(null);
-    expect(await getOwnershipRecipientStatus("a")).toBe("deleted");
+    query.mockResolvedValue({ rows: [] });
+    remoteStatus.mockResolvedValue("not-home");
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
+    query.mockResolvedValue({ rows: [{ home_bay_id: "home", deleted: true }] });
+    remoteStatus.mockRejectedValue(new Error("offline"));
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("offline");
+    remoteStatus.mockResolvedValue("active");
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
   });
 
   it("is an error when it isn't known", async () => {
@@ -172,13 +189,13 @@ describe("the status of an account", () => {
     await expect(getOwnershipRecipientStatus("a")).rejects.toThrow(
       "seed offline",
     );
+    // moved while asking: the directory's bay is no longer the home bay
+    directory.mockResolvedValue({ home_bay_id: "home" });
     query.mockResolvedValue({ rows: [{ home_bay_id: "remote" }] });
-    await expect(getOwnershipRecipientStatusLocal("a")).rejects.toThrow(
-      "home changed",
-    );
+    expect(await getOwnershipRecipientStatusLocal("a")).toBe("not-home");
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
     query.mockResolvedValue({ rows: [] });
-    await expect(getOwnershipRecipientStatusLocal("a")).rejects.toThrow(
-      "not found",
-    );
+    expect(await getOwnershipRecipientStatusLocal("a")).toBe("not-home");
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
   });
 });
