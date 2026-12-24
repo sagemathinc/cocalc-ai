@@ -32,7 +32,7 @@ export interface AppearanceStoreOptions {
   };
   systemDark?: boolean;
   accountHint?: string;
-  legacy?: "essential" | "scratchpad";
+  legacy?: "scratchpad";
 }
 
 // An external store shared by small entry-specific React adapters. No DOM, React,

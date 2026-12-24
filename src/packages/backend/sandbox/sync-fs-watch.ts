@@ -33,6 +33,7 @@ import { Worker } from "node:worker_threads";
 import { DiffMatchPatch, compressPatch } from "@cocalc/util/dmp";
 import { tmpNameSync } from "tmp-promise";
 import type { DocCodec } from "@cocalc/sync/patchflow";
+import type { SavedFile, WrittenFile } from "./saved-file";
 import { ensureContainingDirectoryExistsSync } from "@cocalc/backend/misc/ensure-containing-directory-exists";
 import getLogger from "@cocalc/backend/logger";
 
@@ -379,6 +380,25 @@ export class SyncFsWatchStore {
           seenAt INTEGER NOT NULL,
           PRIMARY KEY (path, owner)
         ) WITHOUT ROWID;
+        -- What the bytes last written by a save are (see saved-file.ts).
+        CREATE TABLE IF NOT EXISTS saved_files (
+          path TEXT PRIMARY KEY,
+          sha256 TEXT NOT NULL,
+          epoch INTEGER NOT NULL,
+          seq INTEGER NOT NULL,
+          version TEXT,
+          heads TEXT,
+          time INTEGER NOT NULL,
+          maxSeq INTEGER NOT NULL
+        );
+        -- The bytes that a page wrote without saying which version they are.
+        CREATE TABLE IF NOT EXISTS written_files (
+          path TEXT PRIMARY KEY,
+          sha256 TEXT NOT NULL,
+          time INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS written_files_time ON written_files(time);
+        CREATE INDEX IF NOT EXISTS saved_files_time ON saved_files(time);
         CREATE TABLE IF NOT EXISTS fs_heads (
           string_id TEXT PRIMARY KEY,
           time INTEGER NOT NULL,
@@ -416,6 +436,75 @@ export class SyncFsWatchStore {
         }
       }
     }
+  }
+
+  getSavedFile(path: string): SavedFile | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT sha256, epoch, seq, version, heads, time, maxSeq FROM saved_files WHERE path = ?",
+      )
+      .get(path) as any;
+    if (row == null) return;
+    return {
+      sha256: row.sha256,
+      epoch: row.epoch,
+      seq: row.seq,
+      version: row.version ?? undefined,
+      heads: row.heads != null ? JSON.parse(row.heads) : undefined,
+      time: row.time,
+      maxSeq: row.maxSeq,
+    };
+  }
+
+  setSavedFile(
+    path: string,
+    { sha256, epoch, seq, version, heads, time }: SavedFile,
+  ): void {
+    this.db
+      .prepare(
+        "INSERT INTO saved_files(path, sha256, epoch, seq, version, heads, time, maxSeq) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256=excluded.sha256, epoch=excluded.epoch, seq=excluded.seq, version=excluded.version, heads=excluded.heads, time=excluded.time, maxSeq=CASE WHEN saved_files.epoch=excluded.epoch THEN MAX(saved_files.maxSeq, excluded.maxSeq) ELSE excluded.maxSeq END",
+      )
+      .run(
+        path,
+        sha256,
+        epoch,
+        seq,
+        version ?? null,
+        heads != null ? JSON.stringify(heads) : null,
+        time,
+        seq,
+      );
+  }
+
+  /** What the host last wrote for a page that didn't say which version. */
+  getWrittenFile(path: string): WrittenFile | undefined {
+    const row = this.db
+      .prepare("SELECT sha256, time FROM written_files WHERE path = ?")
+      .get(path) as any;
+    return row != null ? { sha256: row.sha256, time: row.time } : undefined;
+  }
+
+  setWrittenFile(path: string, { sha256, time }: WrittenFile): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO written_files(path, sha256, time) VALUES(?, ?, ?)",
+      )
+      .run(path, sha256, time);
+  }
+
+  /** Forget it, unless something else was written since it was read. */
+  deleteWrittenFile(path: string, { sha256, time }: WrittenFile): void {
+    this.db
+      .prepare(
+        "DELETE FROM written_files WHERE path = ? AND sha256 = ? AND time = ?",
+      )
+      .run(path, sha256, time);
+  }
+
+  /** Without a record the history's own proof of the last save counts. */
+  pruneSavedFiles(olderThan: number): void {
+    this.db.prepare("DELETE FROM saved_files WHERE time < ?").run(olderThan);
+    this.db.prepare("DELETE FROM written_files WHERE time < ?").run(olderThan);
   }
 
   fsHeadsCarriedOver(): boolean {

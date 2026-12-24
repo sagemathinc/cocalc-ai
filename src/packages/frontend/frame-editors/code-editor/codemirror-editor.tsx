@@ -308,6 +308,8 @@ export const CodemirrorEditor: React.FC<Props> = React.memo((props: Props) => {
       }
     }
 
+    attach_sync_listeners(cmRef.current);
+
     cm_highlight_misspelled_words();
 
     set_has_cm(true);
@@ -329,6 +331,24 @@ export const CodemirrorEditor: React.FC<Props> = React.memo((props: Props) => {
     initFold(cmRef.current, foldKey);
   }
 
+  // Save while the user types.  cm_destroy detaches these listeners whenever
+  // the frame unmounts, e.g., since the frame tree was split, so they must be
+  // attached on every mount, also when an existing editor is reused.
+  function attach_sync_listeners(cm: CodeMirror.Editor): void {
+    // attachSyncListeners saves on the user's changes only: a collaborator's
+    // change merged into the buffer must not postpone saving the user's edits
+    // (with several people typing, the save could otherwise wait for minutes).
+    detachSyncListenersRef.current?.();
+    detachSyncListenersRef.current = attachSyncListeners(cm, {
+      onChangeDebounced: debounce(save_syncstring, SAVE_DEBOUNCE_MS, {
+        leading: false,
+        trailing: true,
+        maxWait: SAVE_MAX_WAIT_MS,
+      }),
+      onExitUndo: () => editor_actions()?.exit_undo_mode(),
+    });
+  }
+
   function init_new_codemirror(): void {
     const cm = cmRef.current;
     if (cm == null) return;
@@ -343,25 +363,11 @@ export const CodemirrorEditor: React.FC<Props> = React.memo((props: Props) => {
     editor_actions()?.set_cm(props.id, cm);
 
     // After this only stuff that we use for live editing.
-    const save_syncstring_debounce = debounce(
-      save_syncstring,
-      SAVE_DEBOUNCE_MS,
-      { leading: false, trailing: true, maxWait: SAVE_MAX_WAIT_MS },
-    );
-
     cm.on("beforeChange", (_, changeObj) => {
       if (changeObj.origin == "paste") {
         // See https://github.com/sagemathinc/cocalc/issues/5110
         save_syncstring();
       }
-    });
-
-    // attachSyncListeners saves on the user's changes only: a collaborator's
-    // change merged into the buffer must not postpone saving the user's edits
-    // (with several people typing, the save could otherwise wait for minutes).
-    detachSyncListenersRef.current = attachSyncListeners(cm, {
-      onChangeDebounced: save_syncstring_debounce,
-      onExitUndo: () => editor_actions()?.exit_undo_mode(),
     });
 
     cm.on("focus", () => {

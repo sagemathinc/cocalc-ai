@@ -48,34 +48,35 @@ export default async function unlinkStrategy(opts: Options): Promise<void> {
   }
 
   // if we can't find the strategy, we still let users unlink it – maybe no longer available?
-  await withAccountRehomeWriteFence({
+  const unlinked = await withAccountRehomeWriteFence({
     account_id,
     action: "unlink SSO strategy",
     fn: async (db) => {
       const { rowCount } = await db.query(
         `UPDATE accounts
-            SET passports = COALESCE(passports, '{}'::JSONB) - $2
+            SET passports = COALESCE(passports, '{}'::JSONB) - $2::TEXT
           WHERE account_id=$1
             AND (
               password_hash IS NOT NULL
-              OR jsonb_object_length(COALESCE(passports, '{}'::JSONB) - $2) > 0
+              OR COALESCE(passports, '{}'::JSONB) - $2::TEXT <> '{}'::JSONB
             )`,
         [account_id, name],
       );
-      if (rowCount === 0) {
-        await logPassportUnlink({
-          account_id,
-          name,
-          strategyName,
-          blocked: true,
-          reason: "last_login_method",
-        });
-        throw new Error(
-          "Set a password before unlinking your only SSO sign-in method.",
-        );
-      }
+      return rowCount !== 0;
     },
   });
+  if (!unlinked) {
+    await logPassportUnlink({
+      account_id,
+      name,
+      strategyName,
+      blocked: true,
+      reason: "last_login_method",
+    });
+    throw new Error(
+      "Set a password before unlinking your only SSO sign-in method.",
+    );
+  }
   await logPassportUnlink({ account_id, name, strategyName, blocked: false });
 }
 

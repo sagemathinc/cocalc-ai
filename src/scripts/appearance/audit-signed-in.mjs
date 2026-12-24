@@ -45,8 +45,6 @@ const routes = values.routes?.split(",") ?? [
   `/projects/${values.project}/files/`,
   `/projects/${values.project}/apps`,
   `/projects/${values.project}/new`,
-  "/static/ultralite.html#/projects",
-  `/static/ultralite.html#/project/${values.project}/files?path=%2Fhome%2Fuser`,
 ];
 if (routes.some((r) => !r.startsWith("/") || r.startsWith("//")))
   throw Error("Invalid routes");

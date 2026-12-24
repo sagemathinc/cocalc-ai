@@ -458,6 +458,38 @@ This relies on the caller: a server that nobody pays for must not be started aga
 - tell the owner, and the admins, when changes were lost (`because: "no-credit"`), and the
   owner in advance that this can happen (see [the limit](#the-limit-without-credit)).
 
+## Deleting the server
+
+A stop keeps nothing but the cloud `/home`, also on a provider whose other stopped VMs
+keep their boot disk. `deleteCloudHomeServer` (`delete-server.ts`) deletes the server and
+that disk. Nothing calls it yet.
+
+- It refuses while a server still has `/home` (`restored_instance`). Only the final save,
+  or whoever records that the server was lost, lets go of it
+  (`releaseCloudVolumeInstance`).
+- The server is deleted by its recorded id, and is gone only if the provider itself says
+  so, in the account it was created in. The account is checked once, on the credentials
+  that are then used for everything. An unknown account is refused. A second server with the VM's name is never
+  deleted.
+- The disk is looked up by its recorded id and by its name, so one that a failed start
+  left is found too. A recorded disk with another name isn't deleted.
+- `left`: the server is gone, its disk isn't. The disk still costs money, so the caller
+  must call again, and must not say that the VM is stopped.
+- **Before every start, too:** a new server may be created only after `gone`. Otherwise it
+  would get the old disk by its name, and the restore would mix the files of two saves.
+- **After `gone`, read the VM again.** The row that the caller had still has the id of the
+  deleted disk, and a server created from it would ask for that disk.
+- **Before a create makes the disk, its account must be on the VM's row.** Today it is
+  recorded right before the server is created (`provider_create`), and Nebius makes the
+  boot disk before that. If the very first start fails in between, the disk is there and
+  its account isn't recorded, so this refuses. The PR that calls it has to record the
+  account first, and test that case.
+- **One at a time.** It looks at the VM and its volume once, before it deletes anything. If
+  a restore reports after that look that it is done, a server that has just got `/home` is
+  deleted, and every later call refuses, because the volume says that this server has it.
+  So for the whole time, from the look to the answer, only one worker may work on the VM,
+  or the volume needs a mark that makes such a report fail. This is up to the caller.
+
 ## Notices
 
 `tellCloudHomeOwners` (`notices.ts`) tells owners, and the admins, what is wrong with a

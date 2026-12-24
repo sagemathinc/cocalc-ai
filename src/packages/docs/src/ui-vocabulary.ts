@@ -536,7 +536,6 @@ export const UI_VOCABULARY: readonly UiVocabularyEntry[] = [
     // cannot anchor anything.
     anchors: [
       def("frontend/chat/agent-message-status.tsx", 'agentLabel = "Codex"'),
-      def("essential-frontend/src/ui.tsx", 'label: "Codex"'),
     ],
     usedIn: [conventions("the Codex assistant")],
   },
@@ -660,7 +659,7 @@ export const UI_VOCABULARY: readonly UiVocabularyEntry[] = [
     usedIn: [
       conventions("the People section of project settings"),
       { file: doc("collaboration"), text: "**Settings -> People**" },
-      { file: doc("research"), text: "project's **People** settings" },
+      { file: doc("research"), text: "**Settings -> People**" },
     ],
   },
   {

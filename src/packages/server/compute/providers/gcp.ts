@@ -957,8 +957,9 @@ chmod 0600 /home/user/.ssh/authorized_keys
   assertInstanceSecurity: async (_vm, instance, config, subnetwork) => {
     assertComputeVmSecurity(instance, config, subnetwork);
   },
-  deleteVm: async (runtime: HostRuntime, creds) => {
+  deleteVm: async (runtime: HostRuntime, creds, assertGone) => {
     await gcpProvider.deleteHost(runtime, creds, { preserveDataDisk: true });
+    await assertGone();
     await gcpProvider.deletePersistentBootDisk(runtime, creds);
   },
   setMachineType: async (runtime, machineType, creds) => {

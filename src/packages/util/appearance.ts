@@ -112,7 +112,7 @@ export interface AppearanceStorageReader {
 export function readStoredAppearance(
   storage: AppearanceStorageReader | undefined,
   accountId?: string,
-  legacy?: "essential" | "scratchpad",
+  legacy?: "scratchpad",
 ): AppearancePreference {
   function read(key: string): string | null {
     try {
@@ -125,11 +125,6 @@ export function readStoredAppearance(
   if (accountId && account?.account_id === accountId) return account.preference;
   const visitor = parseStoredAppearance(read(APPEARANCE_STORAGE_KEY));
   if (visitor && !visitor.account_id) return visitor.preference;
-  if (legacy === "essential") {
-    return (
-      parseAppearancePreference(read("cocalc-essential-theme")) ?? "system"
-    );
-  }
   if (legacy === "scratchpad") {
     const old = read("cocalc-scratchpad-dark-mode");
     if (old === "1") return "dark";

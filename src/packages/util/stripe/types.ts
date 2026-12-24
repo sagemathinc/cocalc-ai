@@ -6,6 +6,9 @@ export interface LineItem {
   bold?: boolean; // purely for rendering
 }
 
+// Error code of a purchase that failed before anything could be charged.
+export const PAYMENT_NOT_STARTED = "payment_not_started";
+
 export interface PaymentIntentSecret {
   clientSecret?: string;
   customerSessionClientSecret?: string;

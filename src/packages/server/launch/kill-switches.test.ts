@@ -5,7 +5,7 @@
 
 let getServerSettingsMock: jest.Mock;
 let isAdminMock: jest.Mock;
-let resolveMembershipForAccountMock: jest.Mock;
+let resolveRuntimeMembershipMock: jest.Mock;
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: (...args: any[]) => getServerSettingsMock(...args),
@@ -16,10 +16,10 @@ jest.mock("@cocalc/server/accounts/is-admin", () => ({
   default: (...args: any[]) => isAdminMock(...args),
 }));
 
-jest.mock("@cocalc/server/membership/resolve", () => ({
+jest.mock("@cocalc/server/membership/runtime-resolution", () => ({
   __esModule: true,
-  resolveMembershipForAccount: (...args: any[]) =>
-    resolveMembershipForAccountMock(...args),
+  resolveRuntimeMembership: (...args: any[]) =>
+    resolveRuntimeMembershipMock(...args),
 }));
 
 describe("launch kill switches", () => {
@@ -30,7 +30,7 @@ describe("launch kill switches", () => {
     jest.resetModules();
     getServerSettingsMock = jest.fn(async () => ({}));
     isAdminMock = jest.fn(async () => false);
-    resolveMembershipForAccountMock = jest.fn(async () => ({
+    resolveRuntimeMembershipMock = jest.fn(async () => ({
       source: "free",
       class: "free",
       entitlements: {},
@@ -132,7 +132,7 @@ describe("launch kill switches", () => {
       }),
     ).rejects.toThrow("Starting free projects is temporarily disabled");
 
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       source: "subscription",
       class: "member",
       entitlements: {},
