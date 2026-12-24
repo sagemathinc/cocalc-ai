@@ -34,6 +34,26 @@ function longestNotTriedFirst(auto_balances: {
   );
 }
 
+// The settings of an account now, or undefined if it must not be charged (any more).
+async function currentAutoBalance(
+  account_id: string,
+): Promise<AutoBalance | undefined> {
+  const accountTable = billingAccountsTable();
+  const { rows } = await getPool().query<{ auto_balance: AutoBalance }>(
+    `SELECT auto_balance FROM ${accountTable}
+       WHERE account_id = $1
+       AND auto_balance->>'enabled' = 'true'
+       AND banned IS NOT TRUE
+       AND deleted IS NOT TRUE
+       AND NOT EXISTS (
+         SELECT 1 FROM billing_authority_account_fences AS fence
+         WHERE fence.account_id=${accountTable}.account_id AND fence.frozen
+       )`,
+    [account_id],
+  );
+  return rows[0]?.auto_balance;
+}
+
 export default async function maintainAutoBalance({
   max_accounts = Number.POSITIVE_INFINITY,
   max_ms = Number.POSITIVE_INFINITY,
@@ -116,10 +136,14 @@ export default async function maintainAutoBalance({
     }
     try {
       await registerBillingAuthorityAccount(account_id);
-      const { reason, status } = await update({
-        account_id,
-        auto_balance: auto_balances[account_id],
-      });
+      // The accounts before this one took some time, and the person may have
+      // changed the settings or switched automatic deposits off since then.
+      const auto_balance = await currentAutoBalance(account_id);
+      if (auto_balance == null) {
+        logger.debug(`maintainAutoBalance: ${account_id} -- not enabled now`);
+        continue;
+      }
+      const { reason, status } = await update({ account_id, auto_balance });
       logger.debug(`maintainAutoBalance: ${account_id} -- `, {
         reason,
         status,

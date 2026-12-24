@@ -143,12 +143,15 @@ describe("a round that handles only some of the accounts", () => {
         };
       }
       return {
-        rows: Object.entries(auto_balances).map(
-          ([account_id, auto_balance]) => ({
+        rows: Object.entries(auto_balances)
+          .filter(
+            ([account_id, { enabled }]) =>
+              enabled && (params.length == 0 || params[0] === account_id),
+          )
+          .map(([account_id, auto_balance]) => ({
             account_id,
             auto_balance: { ...auto_balance },
-          }),
-        ),
+          })),
       };
     });
   });
@@ -193,6 +196,27 @@ describe("a round that handles only some of the accounts", () => {
     expect(deposits()).toEqual([B, C]);
     expect(auto_balances[B].reason).toContain("card declined");
     expect(auto_balances[C].reason).toContain("Deposit");
+  });
+
+  it("uses the settings that an account has when it is its turn", async () => {
+    const D = "44444444-4444-4444-8444-444444444444";
+    auto_balances = {
+      [B]: config("day"),
+      [C]: config("day"),
+      [D]: config("day"),
+    };
+    createPaymentIntentMock.mockImplementationOnce(async () => {
+      // During the first deposit, one person switches it off, and another one
+      // wants smaller deposits.
+      auto_balances[C].enabled = false;
+      auto_balances[D].amount = 15;
+    });
+    await maintainAutoBalance({ max_accounts: 25 });
+    expect(deposits()).toEqual([B, D]);
+    expect(createPaymentIntentMock.mock.calls[1][0].lineItems[0].amount).toBe(
+      15,
+    );
+    expect(auto_balances[C].reason).toBeUndefined();
   });
 
   it("starts with no further account when the time is up", async () => {
