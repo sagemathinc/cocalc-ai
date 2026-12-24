@@ -28,6 +28,7 @@ const getCodexPaymentSource = jest.fn();
 let mockAccountId: string | undefined;
 let projectToolsVersion = "tools-v1";
 let mockWatchedFormValues: Record<string, unknown> = {};
+let mockOnSubscriptionConnected: ((id: string) => void) | undefined;
 let mockModelSelectOnChange: ((value: string) => void) | undefined;
 const stableForm = {
   resetFields: jest.fn(),
@@ -203,7 +204,10 @@ jest.mock("@cocalc/frontend/components/time-ago", () => ({
 }));
 
 jest.mock("@cocalc/frontend/account/codex-credentials-panel", () => ({
-  CodexCredentialsPanel: () => null,
+  CodexCredentialsPanel: ({ onSubscriptionConnected }: any) => {
+    mockOnSubscriptionConnected = onSubscriptionConnected;
+    return null;
+  },
   CodexUsageMeters: ({ compact, status, stale, updating }: any) => (
     <div>
       {compact ? "compact usage meters" : "usage meters"}
@@ -544,6 +548,83 @@ describe("CodexConfigButton", () => {
       });
     },
   );
+
+  it.each([
+    ["Choose ChatGPT plan", { subscriptions: [{ id: "b" }, { id: "c" }] }],
+    ["ChatGPT not connected", { subscriptions: [] }],
+    ["ChatGPT not checked", undefined],
+  ])("shows %s when the chosen subscription cannot be used", (label, list) => {
+    render(
+      <CodexConfigButton
+        compact="composer"
+        threadKey="thread-gone"
+        chatPath="foo.chat"
+        projectId="project-1"
+        actions={
+          { getCodexConfig: jest.fn(), setCodexConfig: jest.fn() } as any
+        }
+        threadConfig={{ paymentSource: "subscription" }}
+        paymentSource={list && ({ source: "none", ...list } as any)}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: `Change payment source. Current source: ${label}`,
+      }),
+    ).toBeTruthy();
+  });
+
+  it("shows a subscription chosen elsewhere, and uses the one signed in to here", async () => {
+    mockAccountId = "00000000-0000-4000-8000-0000000000ff";
+    const [a, b, c] = [1, 2, 3].map(
+      (n) => `00000000-0000-4000-8000-00000000000${n}`,
+    );
+    const scope = {
+      accountId: mockAccountId,
+      projectId: "project-1",
+      threadKey: "thread-elsewhere",
+    };
+    writeCodexSubscriptionSelection({ ...scope, credentialId: a });
+    const actions = {
+      getCodexConfig: jest.fn(),
+      setCodexConfig: jest.fn(),
+    } as any;
+    render(
+      <CodexConfigButton
+        compact="composer"
+        {...scope}
+        chatPath="foo.chat"
+        actions={actions}
+        threadConfig={{ paymentSource: "subscription" }}
+        paymentSource={
+          {
+            source: "subscription",
+            subscriptions: [
+              { id: a, label: "Personal" },
+              { id: b, label: "Work" },
+            ],
+          } as any
+        }
+      />,
+    );
+    const source = (name: string) =>
+      screen.findByRole("button", {
+        name: `Change payment source. Current source: ${name}`,
+      });
+    await source("Personal");
+    act(() => writeCodexSubscriptionSelection({ ...scope, credentialId: b }));
+    (await source("Work")).click();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Manage subscriptions" }),
+    );
+    expect(mockOnSubscriptionConnected).toBeDefined();
+    act(() => mockOnSubscriptionConnected!(c));
+    expect(readCodexSubscriptionSelection(scope)).toBe(c);
+    expect(actions.setCodexConfig).toHaveBeenCalledWith(
+      scope.threadKey,
+      expect.objectContaining({ paymentSource: "subscription" }),
+    );
+  });
 
   it("offers direct runtime controls in the composer rail", async () => {
     const actions = {

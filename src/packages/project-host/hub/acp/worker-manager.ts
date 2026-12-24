@@ -1356,17 +1356,38 @@ function reconcileStaleAcpWorkerRows({
   });
 }
 
+// A worker of an earlier version could start more workers with Lite's starter.
+// They run on Lite's empty database, so they refuse every turn, but they carry
+// the worker id of the worker that started them. End them by pid only: marking
+// that id stopped would stop the real worker's record. Returns the others.
+async function terminateLiteStartedWorkers(
+  workers: WorkerProcessInfo[],
+): Promise<WorkerProcessInfo[]> {
+  const isLiteStarted = (worker: WorkerProcessInfo) =>
+    `${worker.env.COCALC_LITE_ACP_WORKER ?? ""}`.trim() === "1";
+  await Promise.all(
+    workers.filter(isLiteStarted).map(async (worker) => {
+      logger.warn("terminating ACP worker started by Lite's starter", {
+        pid: worker.pid,
+        worker_id: workerIdOf(worker) || null,
+      });
+      await terminateWorkerPid(worker.pid);
+    }),
+  );
+  return workers.filter((worker) => !isLiteStarted(worker));
+}
+
 async function reconcileProjectHostAcpWorkers({
   replaceMismatchedBundle = false,
 }: {
   replaceMismatchedBundle?: boolean;
 } = {}): Promise<number | undefined> {
   const launch = workerLaunchSignature();
-  const { managedWorkers: observedWorkers } =
-    partitionManageableProjectHostAcpWorkers({
-      workers: listProjectHostAcpWorkers(),
-      launch,
-    });
+  const { managedWorkers } = partitionManageableProjectHostAcpWorkers({
+    workers: listProjectHostAcpWorkers(),
+    launch,
+  });
+  const observedWorkers = await terminateLiteStartedWorkers(managedWorkers);
   if (observedWorkers.length > 1) {
     logger.warn("multiple project-host ACP workers observed", {
       count: observedWorkers.length,
@@ -1580,6 +1601,8 @@ function spawnProjectHostAcpWorker({
   const stdout = openSync(ACP_WORKER_LOG_FILE, "a");
   const env = {
     ...process.env,
+    // Marks a worker started by Lite's starter, see terminateLiteStartedWorkers.
+    COCALC_LITE_ACP_WORKER: undefined,
     CONAT_SERVER: conatServer,
     DATA: data,
     COCALC_DATA: data,

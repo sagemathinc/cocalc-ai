@@ -5,6 +5,7 @@
 
 const poolQueryMock = jest.fn();
 const disposeOwnedProjectsForAccountDeletionMock = jest.fn();
+const assertCanDisposeOwnedProjectsMock = jest.fn();
 const deleteRootfsImagesForAccountDeletionMock = jest.fn();
 const deleteBlobsForAccountDeletionMock = jest.fn();
 const deleteShareViewsForAccountMock = jest.fn();
@@ -36,6 +37,8 @@ jest.mock("@cocalc/database/pool", () => ({
 
 jest.mock("@cocalc/server/projects/ownership", () => ({
   __esModule: true,
+  assertCanDisposeOwnedProjects: (...args: any[]) =>
+    assertCanDisposeOwnedProjectsMock(...args),
   disposeOwnedProjectsForAccountDeletion: (...args: any[]) =>
     disposeOwnedProjectsForAccountDeletionMock(...args),
 }));
@@ -116,6 +119,7 @@ describe("delete account", () => {
     jest.resetModules();
     poolQueryMock.mockReset();
     disposeOwnedProjectsForAccountDeletionMock.mockReset();
+    assertCanDisposeOwnedProjectsMock.mockReset().mockResolvedValue(undefined);
     deleteRootfsImagesForAccountDeletionMock.mockReset();
     deleteBlobsForAccountDeletionMock.mockReset();
     deleteShareViewsForAccountMock.mockReset().mockResolvedValue(0);
@@ -159,6 +163,25 @@ describe("delete account", () => {
         query: jest.fn(async () => ({ rows: [], rowCount: 1 })),
       });
     });
+  });
+
+  it("changes nothing if another bay can't dispose of projects", async () => {
+    assertCanDisposeOwnedProjectsMock.mockRejectedValue(
+      new Error("bay-1 is too old"),
+    );
+    const { default: deleteAccount } = await import("./delete");
+    await expect(deleteAccount(ACCOUNT_ID)).rejects.toThrow("too old");
+    for (const mock of [
+      cleanupSiteLicenseAccessForAccountDeletionMock,
+      setBillingAccountFrozenMock,
+      cancelEverythingMock,
+      endAllSignInSessionsMock,
+      recordAccountRevocationMock,
+      disposeOwnedProjectsForAccountDeletionMock,
+      withAccountRehomeWriteFenceMock,
+    ]) {
+      expect(mock).not.toHaveBeenCalled();
+    }
   });
 
   it("does not freeze or delete the account until cleanup succeeds on retry", async () => {
