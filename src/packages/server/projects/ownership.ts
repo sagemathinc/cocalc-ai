@@ -9,9 +9,16 @@ import { publishProjectAccountFeedEventsBestEffort } from "@cocalc/server/accoun
 import getLogger from "@cocalc/backend/logger";
 import { appendProjectOutboxEventForProject } from "@cocalc/database/postgres/project-events-outbox";
 import { assertProjectNotRehoming } from "@cocalc/database/postgres/project-rehome-fence";
+import {
+  createInterBayAccountLocalClient,
+  type DisposedOwnedProject,
+  type InterBayAccountLocalApi,
+} from "@cocalc/conat/inter-bay/api";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { listConfiguredBaysAuthoritative } from "@cocalc/server/bay-directory";
 import { hardDeleteProject } from "@cocalc/server/projects/hard-delete";
+import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { syncProjectUsersOnHost } from "@cocalc/server/project-host/control";
 import { isValidUUID } from "@cocalc/util/misc";
 import { v4 as uuid } from "uuid";
@@ -21,6 +28,9 @@ import {
 } from "./ownership-recipient";
 
 const log = getLogger("server:projects:ownership");
+
+// Deleting a project can take minutes, and one bay may own many of them.
+const REMOTE_DISPOSE_TIMEOUT_MS = 15 * 60 * 1000;
 
 type Queryable = {
   query: <T = any>(
@@ -516,19 +526,106 @@ async function listOwnedProjectsForAccount(
       FROM projects
       WHERE deleted IS NOT TRUE
         AND users #>> ARRAY[$1::text, 'group'] = 'owner'
+        -- a project that moved to another bay leaves a row here
+        AND COALESCE(NULLIF(BTRIM(owning_bay_id), ''), $2) = $2
       ORDER BY created, project_id
     `,
-    [account_id],
+    [account_id, getConfiguredBayId()],
   );
   return rows;
 }
 
+// Every other bay, and not only those in the account's project list: that list
+// is brought up to date a little later than the projects.
+async function listOtherBays(): Promise<string[]> {
+  const here = getConfiguredBayId();
+  return (await listConfiguredBaysAuthoritative())
+    .map(({ bay_id }) => bay_id)
+    .filter((bay_id) => bay_id !== here);
+}
+
+// Runs `f` for every other bay at the same time.
+async function onOtherBays<T>(
+  f: (client: InterBayAccountLocalApi) => Promise<T>,
+  timeout?: number,
+): Promise<{ values: T[]; errors: string[] }> {
+  const values: T[] = [];
+  const errors: string[] = [];
+  await Promise.all(
+    (await listOtherBays()).map(async (dest_bay) => {
+      try {
+        values.push(
+          await f(
+            createInterBayAccountLocalClient({
+              client: getInterBayFabricClient(),
+              dest_bay,
+              timeout,
+            }),
+          ),
+        );
+      } catch (err) {
+        errors.push(`bay ${dest_bay}: ${err}`);
+      }
+    }),
+  );
+  return { values, errors };
+}
+
+// Before anything else of an account deletion: every bay answers and knows
+// how to dispose of the account's projects. Changes nothing.
+export async function assertCanDisposeOwnedProjects(
+  account_id: string,
+): Promise<void> {
+  assertUuid(account_id, "account_id");
+  const { errors } = await onOtherBays(
+    async (client) =>
+      await client.disposeOwnedProjects({ account_id, check_only: true }),
+  );
+  if (errors.length > 0) {
+    throw new Error(
+      `the account can't be deleted now, and nothing was changed: ${errors.join("; ")}`,
+    );
+  }
+}
+
+// Runs on the account's home bay. Each bay disposes of the projects it owns.
+// Throws if anything may be left, so that the account isn't marked deleted
+// yet. Projects that are done stay done, and another try does the others.
 export async function disposeOwnedProjectsForAccountDeletion(
   account_id: string,
-): Promise<ProjectLeaveOrDeleteResult[]> {
+): Promise<DisposedOwnedProject[]> {
+  assertUuid(account_id, "account_id");
+  const results: DisposedOwnedProject[] = [];
+  const failed: string[] = [];
+  try {
+    results.push(...(await disposeOwnedProjectsLocal(account_id)));
+  } catch (err) {
+    failed.push(`${err}`);
+  }
+  const { values, errors } = await onOtherBays(
+    async (client) =>
+      await client.disposeOwnedProjects({
+        account_id,
+        source_bay_id: getConfiguredBayId(),
+      }),
+    REMOTE_DISPOSE_TIMEOUT_MS,
+  );
+  failed.push(...errors);
+  if (failed.length > 0) {
+    throw new Error(failed.join("; "));
+  }
+  return [...results, ...values.flat()];
+}
+
+// The projects of the account that this bay owns.
+export async function disposeOwnedProjectsLocal(
+  account_id: string,
+  source_bay_id: string = getConfiguredBayId(),
+): Promise<DisposedOwnedProject[]> {
   assertUuid(account_id, "account_id");
   const rows = await listOwnedProjectsForAccount(account_id);
-  const results: ProjectLeaveOrDeleteResult[] = [];
+  const failed: string[] = [];
+  const results: DisposedOwnedProject[] = [];
   for (const row of rows) {
     try {
       const newOwner = await chooseProjectOwnershipTransferTarget(
@@ -558,19 +655,21 @@ export async function disposeOwnedProjectsForAccountDeletion(
         });
       }
     } catch (err) {
-      results.push({
-        project_id: row.project_id,
-        action: "error",
-        error: `${err}`,
-      });
+      failed.push(`${row.project_id}: ${err}`);
     }
   }
-  const failed = results.filter((result) => result.action === "error");
+  log.info("disposed of the projects of an account that is being deleted", {
+    account_id,
+    source_bay_id,
+    transferred: results.filter(({ action }) => action === "transferred")
+      .length,
+    hard_deleted: results.filter(({ action }) => action === "hard_deleted")
+      .length,
+    failed: failed.length,
+  });
   if (failed.length > 0) {
     throw new Error(
-      `failed to dispose ${failed.length} project(s) owned by deleted account ${account_id}: ${failed
-        .map((result) => `${result.project_id}: ${result.error}`)
-        .join("; ")}`,
+      `failed to dispose ${failed.length} project(s) owned by deleted account ${account_id}: ${failed.join("; ")}`,
     );
   }
   return results;

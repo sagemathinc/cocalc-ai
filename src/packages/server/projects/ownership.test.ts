@@ -74,6 +74,25 @@ jest.mock("@cocalc/backend/logger", () => ({
   })),
 }));
 
+const disposeOwnedProjectsMock = jest.fn();
+let otherBays: string[] = [];
+jest.mock("@cocalc/server/bay-directory", () => ({
+  __esModule: true,
+  listConfiguredBaysAuthoritative: async () =>
+    ["bay-0", ...otherBays].map((bay_id) => ({ bay_id })),
+}));
+jest.mock("@cocalc/server/inter-bay/fabric", () => ({
+  __esModule: true,
+  getInterBayFabricClient: () => "fabric",
+}));
+jest.mock("@cocalc/conat/inter-bay/api", () => ({
+  __esModule: true,
+  createInterBayAccountLocalClient: ({ dest_bay }) => ({
+    disposeOwnedProjects: async (opts) =>
+      await disposeOwnedProjectsMock(dest_bay, opts),
+  }),
+}));
+
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const assertOwnershipRecipientMock = jest.fn();
 const getOwnershipRecipientStatusMock = jest.fn();
@@ -116,6 +135,7 @@ describe("project ownership", () => {
   beforeEach(() => {
     jest.resetModules();
     poolQueryMock.mockReset();
+    otherBays = [];
     clientQueryMock.mockReset();
     releaseMock.mockReset();
     hardDeleteProjectMock.mockReset();
@@ -511,6 +531,73 @@ describe("project ownership", () => {
         error: expect.stringContaining("home offline"),
       });
       expect(hardDeleteProjectMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("with projects on other bays, account deletion", () => {
+    const remote = {
+      project_id: PROJECT_ID,
+      action: "transferred",
+      new_owner_account_id: COLLABORATOR_ID,
+    };
+
+    beforeEach(() => {
+      otherBays = ["bay-1", "bay-2"];
+      // nothing on this bay, also no entry in the account's project list
+      poolQueryMock.mockResolvedValue({ rows: [] });
+      disposeOwnedProjectsMock.mockReset();
+    });
+
+    it("asks every bay", async () => {
+      disposeOwnedProjectsMock.mockImplementation(async (bay) =>
+        bay === "bay-1" ? [remote] : [],
+      );
+      const { disposeOwnedProjectsForAccountDeletion } =
+        await import("./ownership");
+      await expect(
+        disposeOwnedProjectsForAccountDeletion(OWNER_ID),
+      ).resolves.toEqual([remote]);
+      expect(disposeOwnedProjectsMock.mock.calls).toEqual([
+        ["bay-1", { account_id: OWNER_ID, source_bay_id: "bay-0" }],
+        ["bay-2", { account_id: OWNER_ID, source_bay_id: "bay-0" }],
+      ]);
+    });
+
+    it("fails if a bay doesn't answer, and another try does the rest", async () => {
+      const left = { "bay-1": [{ ...remote }], "bay-2": [{ ...remote }] };
+      let offline = "bay-2";
+      disposeOwnedProjectsMock.mockImplementation(async (bay) => {
+        if (bay === offline) throw new Error("offline");
+        return left[bay].splice(0);
+      });
+      const { disposeOwnedProjectsForAccountDeletion } =
+        await import("./ownership");
+      await expect(
+        disposeOwnedProjectsForAccountDeletion(OWNER_ID),
+      ).rejects.toThrow("bay bay-2: Error: offline");
+      expect(left).toEqual({ "bay-1": [], "bay-2": [remote] });
+
+      offline = "";
+      await expect(
+        disposeOwnedProjectsForAccountDeletion(OWNER_ID),
+      ).resolves.toEqual([remote]);
+      expect(left).toEqual({ "bay-1": [], "bay-2": [] });
+    });
+
+    it("can be checked first, which changes nothing", async () => {
+      disposeOwnedProjectsMock.mockResolvedValue([]);
+      const { assertCanDisposeOwnedProjects } = await import("./ownership");
+      await assertCanDisposeOwnedProjects(OWNER_ID);
+      expect(disposeOwnedProjectsMock.mock.calls).toEqual(
+        otherBays.map((bay) => [
+          bay,
+          { account_id: OWNER_ID, check_only: true },
+        ]),
+      );
+      disposeOwnedProjectsMock.mockRejectedValue(new Error("no such method"));
+      await expect(assertCanDisposeOwnedProjects(OWNER_ID)).rejects.toThrow(
+        "nothing was changed",
+      );
     });
   });
 

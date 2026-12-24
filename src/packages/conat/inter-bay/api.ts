@@ -727,6 +727,10 @@ export interface OwnershipRecipientRequest {
   resulting_usage_account_id: string;
 }
 
+export type DisposedOwnedProject =
+  | { project_id: string; action: "transferred"; new_owner_account_id: string }
+  | { project_id: string; action: "hard_deleted" };
+
 // "not-home": the bay that was asked isn't the account's home bay, so it can't
 // tell.
 export type OwnershipRecipientStatus =
@@ -2814,6 +2818,7 @@ export type AccountLocalMethod =
   | "assert-product-access-trust"
   | "assert-ownership-recipient"
   | "get-ownership-usage-count"
+  | "dispose-owned-projects"
   | "get-ownership-recipient-status"
   | "require-fresh-auth"
   | "is-admin"
@@ -4238,6 +4243,15 @@ export interface InterBayAccountLocalApi
   ) => Promise<void>;
   assertOwnershipRecipient: (opts: OwnershipRecipientRequest) => Promise<void>;
   getOwnershipUsageCount: (opts: { account_id: string }) => Promise<number>;
+  // Account deletion: transfer or delete the account's projects on this bay.
+  // With check_only it changes nothing: it shows that the bay is there and has
+  // this method.
+  disposeOwnedProjects: (opts: {
+    account_id: string;
+    // only for the log of the bay that is asked
+    source_bay_id?: string;
+    check_only?: boolean;
+  }) => Promise<DisposedOwnedProject[]>;
   getOwnershipRecipientStatus: (opts: {
     account_id: string;
   }) => Promise<OwnershipRecipientStatus>;
@@ -7014,6 +7028,15 @@ export function createInterBayAccountLocalClient({
       method: "get-ownership-usage-count",
     }),
   });
+  const disposeOwnedProjectsClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "disposeOwnedProjects">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "dispose-owned-projects",
+    }),
+  });
   const getOwnershipRecipientStatusClient = createServiceClient<
     Pick<InterBayAccountLocalApi, "getOwnershipRecipientStatus">
   >({
@@ -8312,6 +8335,8 @@ export function createInterBayAccountLocalClient({
       await assertOwnershipRecipientClient.assertOwnershipRecipient(opts),
     getOwnershipUsageCount: async (opts) =>
       await getOwnershipUsageCountClient.getOwnershipUsageCount(opts),
+    disposeOwnedProjects: async (opts) =>
+      await disposeOwnedProjectsClient.disposeOwnedProjects(opts),
     getOwnershipRecipientStatus: async (opts) =>
       await getOwnershipRecipientStatusClient.getOwnershipRecipientStatus(opts),
     requireFreshAuth: async (opts) =>
@@ -9285,6 +9310,20 @@ export function createInterBayAccountLocalHandler({
           await impl.getOwnershipUsageCount(opts),
       },
     }),
+    createServiceHandler<Pick<InterBayAccountLocalApi, "disposeOwnedProjects">>(
+      {
+        ...options,
+        service: "inter-bay-account-local",
+        subject: accountLocalSubject({
+          dest_bay: bay_id,
+          method: "dispose-owned-projects",
+        }),
+        impl: {
+          disposeOwnedProjects: async (opts) =>
+            await impl.disposeOwnedProjects(opts),
+        },
+      },
+    ),
     createServiceHandler<
       Pick<InterBayAccountLocalApi, "getOwnershipRecipientStatus">
     >({
