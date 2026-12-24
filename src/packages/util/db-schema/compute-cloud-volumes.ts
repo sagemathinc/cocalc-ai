@@ -223,6 +223,11 @@ Table({
       type: "string",
       desc: "The VM instance on which the push push_attempt was started.",
     },
+    push_confirmed_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The push_attempt that was last confirmed as a save: each is recorded once, however often it is confirmed.",
+    },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {
       type: "integer",

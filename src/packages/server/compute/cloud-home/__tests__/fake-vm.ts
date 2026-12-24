@@ -86,8 +86,10 @@ def tree(top):
 if op == "push":
     if head and (not os.path.exists(base) or open(base).read() != head["snapshot"]):
         end(3, error="stale", head=head)
-    if not os.listdir(folder): end(1, refused="empty-folder")
-    # (as the real one: nothing is new, so HEAD stays as it is)
+    # (all this as the real one does it: an empty folder is refused only where it would
+    # replace something, and if nothing is new, HEAD stays as it is)
+    if head and not os.listdir(folder) and os.listdir(path(head["snapshot"])):
+        end(1, refused="empty-folder")
     if head and tree(folder) == tree(path(head["snapshot"])):
         end(0, head=head, unchanged=True, summary={"data_added": 0, "total_bytes_processed": size()})
     generation = (head or {"generation": 0})["generation"] + 1

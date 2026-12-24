@@ -89,6 +89,8 @@ export interface CloudVolume extends HubHeadVolume {
   push_attempt: number;
   /** the server it started on */
   push_instance: string | null;
+  /** the last one that was confirmed as a save */
+  push_confirmed_attempt: number | null;
   /** tries in a row, of its saves or of its start, that led to nothing */
   attempts: number;
   /** the server they were made on */
@@ -134,7 +136,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   region, key_file, state, head_snapshot, head_generation, first_saved_at,
   restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
-  init_attempt, push_attempt, push_instance, attempts, attempts_instance,
+  init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
   save_failing_since, save_waits_for, home_bytes, stop_instance,
   stop_attempt_at, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   unpaid_day, unpaid_ms, unpaid_usd, unpaid_instance, unpaid_counted_at,
@@ -155,6 +157,7 @@ function fromRow(row: any): CloudVolume {
     pushed_bytes_since_measured: int(row.pushed_bytes_since_measured),
     init_attempt: Number(row.init_attempt ?? 0),
     push_attempt: Number(row.push_attempt ?? 0),
+    push_confirmed_attempt: int(row.push_confirmed_attempt),
     attempts: Number(row.attempts ?? 0),
     home_bytes: int(row.home_bytes),
     disk_room_bytes: int(row.disk_room_bytes),
@@ -862,6 +865,24 @@ export async function startCloudVolumeSave(
     : undefined;
 }
 
+/** What a push has stored, though it couldn't be confirmed as a save: it costs storage
+ * all the same. Only if it isn't confirmed again with the same start. */
+export async function countUnconfirmedPush(
+  id: string,
+  instance: string,
+  bytes_added: number,
+): Promise<void> {
+  if (!bytes_added) return;
+  await updateCloudVolumeIf(
+    { id, instance },
+    (v, vm) => mayWrite(v, vm, instance),
+    (v) => ({
+      pushed_bytes_since_measured:
+        (v.pushed_bytes_since_measured ?? 0) + bytes_added,
+    }),
+  );
+}
+
 /** The push built from `start` succeeded, as the VM reports it: record it as a
  * save, but only if the hub itself reads the same HEAD in R2. May be repeated with
  * the same `start`: it is recorded once. */
@@ -923,12 +944,15 @@ export async function confirmCloudVolumeSave(
     (v, vm) =>
       mayWrite(v, vm, instance) &&
       isLatest(v) &&
+      // (one that saved nothing leaves the rest of the row as it was)
+      v.push_confirmed_attempt !== push.attempt &&
       !mayBeEmpty(v) &&
       // the hub's last save is still the one this push started from
       v.head_generation === push.head_generation &&
       v.head_snapshot === push.head_snapshot,
     (v) => ({
       ...firstSavedAt(v),
+      push_confirmed_attempt: push.attempt,
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,

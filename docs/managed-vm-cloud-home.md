@@ -139,7 +139,8 @@ Results:
   for exactly the save the hub confirmed last, or a newer one that the hub couldn't
   confirm at the time, and only if the hub reads the same HEAD in R2. It adds no
   bytes. A success that names the HEAD before the push without saying `unchanged`
-  isn't a save.
+  isn't a save. Each push is recorded once, however often it is confirmed
+  (`push_confirmed_attempt`).
 - Output that was cut is a failure, never a success, and is never retried,
   whatever the exit code, and also if the run was killed later: the next run would
   print as much. Only exit 5 still says that HEAD is broken. `vm-ssh.ts` keeps the
@@ -163,7 +164,9 @@ Results:
   behind that HEAD doesn't name.
 
 `--fail-on-empty` protects a saved home from being replaced by an empty one. It
-doesn't refuse an empty _first_ save.
+refuses only that: an empty _first_ save is made, and if HEAD is empty already, the push
+says `unchanged`. So the check before a push refuses every empty folder, before sb-cloud
+runs (see [What the check before a push covers](#what-the-check-before-a-push-covers)).
 
 SSH: nothing may call `vm-ssh.ts` before its host keys are pinned.
 
@@ -270,7 +273,8 @@ when the hub's worker starts, before any credential is made.
 
 `run.ts` has the steps on a VM: `restoreCloudHome` on a new server, `saveCloudHome`
 from then on. Nothing calls them yet. Each makes one try and records how it ended.
-Only one of them may run for a VM at a time: that is up to the caller.
+Only one of them may run for a VM at a time: that is up to the caller. `nextSaveAt`
+doesn't say it: during a long save its time is already past.
 
 **All of `/home/user` is saved**, caches included. There is no list of files to leave
 out.
@@ -338,12 +342,15 @@ UPDATE compute_cloud_volumes
 A push that worked but that the hub couldn't check yet is `unconfirmed`: not a save,
 and not a failure. The next save comes at the usual time, also while the hub's own look
 at R2 is paused for longer. It saves what changed since, or finds nothing new, and
-confirming it covers the earlier one. Too many in a row count as a failure.
+confirming it covers the earlier one. Too many in a row count as a failure. What it has
+stored is counted at once (`pushed_bytes_since_measured`), since it costs storage.
 
 **What the owner is told** is in `cloudHomeSaveHealth`: from the first failed save on,
 since when saves fail, why (without anything secret), and when the last good save was.
 `lasting` says when that isn't enough and the owner and the admins must be notified:
-after 5 failures in a row, or if someone has to act. It is read from the row, so a
+after 5 failures in a row, if someone has to act, or if nothing was saved for 2 hours
+(`overdue`: no save has to have failed for that, the hub may be unable to check any). It is
+read from the row, so a
 notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
 Before any VM gets a cloud `/home`, the notices must exist: one file that is too large ends
 all timed saves, and without a notice the owner learns of it only at the stop.

@@ -1314,6 +1314,24 @@ describe("confirming a save", () => {
     );
   });
 
+  test("one push is recorded once, however often it is confirmed", async () => {
+    const { v, vm, i1 } = await saved();
+    const nothing = async (start: CloudVolumePushStart) =>
+      await save(start, at(5, A), r2At(5, A), 0, { unchanged: true });
+    const start = await push(v.id, i1);
+    expect(await nothing(start)).toEqual(SAVED);
+    // (a failure since then isn't cleared by it, and the time stays)
+    expect(await recordCloudVolumeSaveFailure(v.id, i1, "no network")).toBe(
+      true,
+    );
+    const before = await now(vm);
+    expect(await nothing(start)).toEqual(SAVED);
+    expect(await now(vm)).toEqual(before);
+    // the next one counts
+    expect(await nothing(await push(v.id, i1))).toEqual(SAVED);
+    expect(await now(vm)).toMatchObject({ error: null, attempts: 0 });
+  });
+
   test("it also confirms a newer save whose push the hub couldn't confirm", async () => {
     const { v, vm, i1 } = await saved();
     // (generation 6 was made, and the hub couldn't look)

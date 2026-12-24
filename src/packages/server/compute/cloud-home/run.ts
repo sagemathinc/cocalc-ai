@@ -51,6 +51,7 @@ import { getCloudVolumePassword, learnCloudVolumeKeyFile } from "./volume-keys";
 import {
   confirmCloudVolumeSave,
   countCloudVolumeAttempt,
+  countUnconfirmedPush,
   ensureCloudVolume,
   getVmCloudVolume,
   homeBytesOf,
@@ -201,6 +202,8 @@ async function runSbCloud(
   }
 }
 
+const EMPTY = "/home is empty, and an empty /home isn't saved";
+
 /** What the owner reads. */
 function explain(outcome: SbCloudOutcome): string {
   switch (outcome.kind) {
@@ -211,9 +214,12 @@ function explain(outcome: SbCloudOutcome): string {
     case "key-problem":
       return "the storage of /home could not be opened";
     case "empty-folder":
-      return "/home is empty, and an empty /home isn't saved over your files";
+      return EMPTY;
     case "folder-gone":
     case "folder-refused":
+      if ("reason" in outcome && outcome.reason === "empty") {
+        return EMPTY;
+      }
       return "/home/user isn't the folder that was restored on this server";
     case "files-skipped":
       return `${outcome.total ?? "some"} files are too large to be saved`;
@@ -469,7 +475,8 @@ async function sizeOfHome(
   }
   try {
     const out = await onVm(server, HOME_SIZE_COMMAND, "measure /home");
-    return /^\d+$/.test(out.trim()) ? Number(out) : null;
+    // (0: not even the folder itself was counted, so it says nothing)
+    return /^\d+$/.test(out.trim()) ? Number(out) || null : null;
   } catch (err) {
     if (err instanceof ComputeWorkLeaseLostError) throw err;
     logger.warn("cloud /home: its size could not be measured", {
@@ -573,12 +580,13 @@ export async function saveCloudHome(
     if (outcome.kind !== "ok") {
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
+    const bytes_added = outcome.added ?? 0;
     const saved = await confirmCloudVolumeSave(
       start,
       {
         reported: outcome.head,
         unchanged: outcome.unchanged,
-        bytes_added: outcome.added ?? 0,
+        bytes_added,
         home_bytes: await sizeOfHome(server, volume, outcome.head),
         duration_ms,
       },
@@ -595,6 +603,7 @@ export async function saveCloudHome(
         saved.reason === "not-started" ? null : "operator",
       );
     }
+    await countUnconfirmedPush(id, instance, bytes_added);
     const { reason } = saved;
     if (reason !== "paused") {
       const attempts = await countCloudVolumeAttempt(id, instance);

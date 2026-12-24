@@ -9,6 +9,7 @@ import {
   finalSaveStep,
   lastGoodSaveAt,
   nextSaveAt,
+  SAVE_OVERDUE_MS,
   saveWaitsFor,
   spareBytes,
   unpaidTimeLeft,
@@ -115,10 +116,12 @@ describe("what the owner is told", () => {
       ...fields,
     }) as CloudVolume;
 
+  const health = (fields: Partial<CloudVolume>, now = at(30)) =>
+    cloudHomeSaveHealth(volume(fields), now.valueOf());
+
   test("a /home with no room on such a disk is told, as far as that is known", () => {
     const told = (fields: Partial<CloudVolume>) =>
-      cloudHomeSaveHealth(volume({ home_bytes: 49e9, ...fields }))
-        .needs_larger_disk;
+      health({ home_bytes: 49e9, ...fields }).needs_larger_disk;
     expect(told({})).toEqual({
       home_bytes: 49e9,
       needed_bytes: 53.9e9,
@@ -134,38 +137,53 @@ describe("what the owner is told", () => {
   });
 
   test("the first failed save is told, a lasting one is told as such", () => {
-    expect(cloudHomeSaveHealth(volume({}))).toEqual({
+    expect(health({})).toEqual({
       last_good_save_at: at(10),
       failing_since: null,
       why: null,
+      overdue: false,
       lasting: false,
       waits_for: null,
       needs_larger_disk: null,
     });
     const failing = { save_failing_since: at(20), error: "no network" };
-    expect(cloudHomeSaveHealth(volume({ ...failing, attempts: 1 }))).toEqual({
+    expect(health({ ...failing, attempts: 1 })).toEqual({
       last_good_save_at: at(10),
       failing_since: at(20),
       why: "no network",
+      overdue: false,
       lasting: false,
       waits_for: null,
       needs_larger_disk: null,
     });
+    expect(health({ ...failing, attempts: 4 }).lasting).toBe(false);
+    expect(health({ ...failing, attempts: 5 }).lasting).toBe(true);
     expect(
-      cloudHomeSaveHealth(volume({ ...failing, attempts: 4 })).lasting,
-    ).toBe(false);
-    expect(
-      cloudHomeSaveHealth(volume({ ...failing, attempts: 5 })).lasting,
-    ).toBe(true);
-    expect(
-      cloudHomeSaveHealth(
-        volume({ ...failing, attempts: 1, save_waits_for: "owner" }),
-      ),
+      health({ ...failing, attempts: 1, save_waits_for: "owner" }),
     ).toMatchObject({ lasting: true, waits_for: "owner" });
   });
 
   test("an error that isn't about a save isn't shown as one", () => {
-    expect(cloudHomeSaveHealth(volume({ error: "restore" })).why).toBe(null);
+    expect(health({ error: "restore" }).why).toBe(null);
+  });
+
+  test("no save for two hours is told, also if none has failed", () => {
+    const hours = SAVE_OVERDUE_MS / 60_000;
+    const told = (fields: Partial<CloudVolume>, minutes: number) => {
+      const { overdue, lasting, failing_since } = health(fields, at(minutes));
+      expect(lasting).toBe(overdue);
+      expect(failing_since).toBeNull();
+      return overdue;
+    };
+    // (the last one was at 10 min)
+    expect(told({}, 9 + hours)).toBe(false);
+    expect(told({}, 10 + hours)).toBe(true);
+    // a new server has just got it
+    expect(told({ last_restore_at: at(60) }, 10 + hours)).toBe(false);
+    // nothing was ever saved
+    expect(told({ last_push_at: null, head_generation: null }, hours)).toBe(
+      true,
+    );
   });
 
   test("when the last good save was", () => {

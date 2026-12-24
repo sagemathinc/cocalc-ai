@@ -20,6 +20,9 @@ export const SAVE_INTERVAL_MS = 15 * MINUTE;
 /** After a save that failed, and after RETRY_MAX_ATTEMPTS of them in a row. */
 export const SAVE_RETRY_MS = 5 * MINUTE;
 export const SAVE_SLOW_RETRY_MS = 60 * MINUTE;
+/** No save for this long is told, whatever the reason: longer than the usual wait and
+ * the longest run together. */
+export const SAVE_OVERDUE_MS = 120 * MINUTE;
 /** The save before a stop holds up the stop: tried again sooner. */
 export const FINAL_SAVE_RETRY_MS = 2 * MINUTE;
 
@@ -64,7 +67,9 @@ const after = (time: Date | null, ms: number) =>
 const latest = (...times: (Date | null)[]): Date | null =>
   times.reduce((a, b) => (!a || (b && b > a) ? b : a), null);
 
-/** When a running VM's /home is saved next. Undefined: not until someone acts. */
+/** When a running VM's /home is saved next. Undefined: not until someone acts.
+ * Not whether a save still runs: during a long one this time is already past. The
+ * caller must see to it that there is only one. */
 export function nextSaveAt(v: SaveState): Date | undefined {
   if (v.save_waits_for) return undefined;
   if (!v.save_failing_since) {
@@ -97,8 +102,11 @@ export interface CloudHomeSaveHealth {
   /** from the first failed save on; null: the last one worked */
   failing_since: Date | null;
   why: string | null;
-  /** It doesn't pass by itself, or hasn't: tell the owner and the admins, not only
-   * whoever looks at the VM */
+  /** Nothing has been saved for SAVE_OVERDUE_MS, also if no save has failed: the hub
+   * couldn't check any, or made none */
+  overdue: boolean;
+  /** It doesn't pass by itself, or hasn't, or a save is overdue: tell the owner and the
+   * admins, not only whoever looks at the VM */
   lasting: boolean;
   waits_for: SaveWaitsFor | null;
   /** The last good save has no room any more on a disk like the one that this server
@@ -133,15 +141,23 @@ export function lastGoodSaveAt(
   );
 }
 
-export function cloudHomeSaveHealth(v: CloudVolume): CloudHomeSaveHealth {
+export function cloudHomeSaveHealth(
+  v: CloudVolume,
+  now = Date.now(),
+): CloudHomeSaveHealth {
   const failing = v.save_failing_since !== null;
+  // (a new server has just got what was saved, or an empty folder)
+  const since = latest(v.last_push_at, v.last_restore_at);
+  const overdue = !!since && now - since.valueOf() >= SAVE_OVERDUE_MS;
   return {
     last_good_save_at: lastGoodSaveAt(v),
     failing_since: v.save_failing_since,
     // (stored without anything secret, see errorText in volumes.ts)
     why: failing ? v.error : null,
+    overdue,
     lasting:
-      failing && (!!v.save_waits_for || v.attempts >= RETRY_MAX_ATTEMPTS),
+      overdue ||
+      (failing && (!!v.save_waits_for || v.attempts >= RETRY_MAX_ATTEMPTS)),
     waits_for: v.save_waits_for,
     needs_larger_disk: needsLargerDisk(v),
   };
