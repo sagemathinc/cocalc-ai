@@ -24,6 +24,7 @@ import {
   PROCESS_RESOURCE_LOG_MARKER,
   processResourceHealthField,
   startProcessResourceLogger,
+  unsentFields,
 } from "./process-resources";
 
 const MB = 1024 * 1024;
@@ -104,7 +105,7 @@ describe("project-host process resources", () => {
   it("logs each interval with its own CPU and keeps the latest for /healthz", () => {
     const { state, readers } = fakeReaders();
     const log = jest.fn();
-    const stop = startProcessResourceLogger({ readers, log });
+    const stop = startProcessResourceLogger({ name: "app", readers, log });
 
     // 9 of 10 minutes of one core, then RSS grows and 3 of 10 minutes.
     elapse(state, INTERVAL, 0.9 * INTERVAL);
@@ -135,7 +136,7 @@ describe("project-host process resources", () => {
   it("measures intervals on the monotonic clock, not the wall clock", () => {
     const { state, readers } = fakeReaders();
     const log = jest.fn();
-    const stop = startProcessResourceLogger({ readers, log });
+    const stop = startProcessResourceLogger({ name: "app", readers, log });
     // The wall clock steps back an hour during the interval.
     state.now -= 60 * 60_000;
     elapse(state, INTERVAL, 0.5 * INTERVAL);
@@ -152,7 +153,7 @@ describe("project-host process resources", () => {
     state.fail = true;
     let stop: () => void = () => {};
     expect(() => {
-      stop = startProcessResourceLogger({ readers, log });
+      stop = startProcessResourceLogger({ name: "app", readers, log });
     }).not.toThrow();
     // Still failing: nothing logged.
     elapse(state, INTERVAL, 0.5 * INTERVAL);
@@ -174,7 +175,7 @@ describe("project-host process resources", () => {
   it("keeps logging after a failed sample", () => {
     const { state, readers } = fakeReaders();
     const log = jest.fn();
-    const stop = startProcessResourceLogger({ readers, log });
+    const stop = startProcessResourceLogger({ name: "app", readers, log });
     state.fail = true;
     elapse(state, INTERVAL, 0);
     expect(log).not.toHaveBeenCalled();
@@ -202,7 +203,7 @@ describe("project-host process resources", () => {
 
   it("writes the default log line as one grep-able line of JSON", () => {
     const { state, readers } = fakeReaders();
-    const stop = startProcessResourceLogger({ readers });
+    const stop = startProcessResourceLogger({ name: "app", readers });
     elapse(state, INTERVAL, 0.25 * INTERVAL);
     expect(mockLogger.info).toHaveBeenCalledTimes(1);
     const args = mockLogger.info.mock.calls[0];
@@ -212,27 +213,75 @@ describe("project-host process resources", () => {
     expect(line).not.toContain("\n");
     expect(line.startsWith(`${PROCESS_RESOURCE_LOG_MARKER} {`)).toBe(true);
     const fields = JSON.parse(line.slice(PROCESS_RESOURCE_LOG_MARKER.length));
-    expect(fields).toMatchObject({ rss_mb: 800, cpu_percent: 25 });
+    expect(fields).toMatchObject({
+      process: "app",
+      rss_mb: 800,
+      cpu_percent: 25,
+    });
+    stop();
+  });
+
+  it("adds the counts of the process, only numbers, and logs without them if they fail", () => {
+    const { state, readers } = fakeReaders();
+    let fail = false;
+    const connection = {
+      getUnsentCounts: () => {
+        if (fail) throw Error("closed");
+        return { packets: 7, bytes: 9.5 * MB };
+      },
+    };
+    const stop = startProcessResourceLogger({
+      name: "acp-worker",
+      readers,
+      counts: () => ({
+        ...unsentFields(connection),
+        turns: 3,
+        path: "/secret" as any,
+      }),
+    });
+    const lastLine = () =>
+      JSON.parse(
+        mockLogger.info.mock.calls
+          .at(-1)[0]
+          .slice(PROCESS_RESOURCE_LOG_MARKER.length),
+      );
+    elapse(state, INTERVAL, 0);
+    expect(lastLine()).toMatchObject({
+      process: "acp-worker",
+      rss_mb: 800,
+      unsent_packets: 7,
+      unsent_mb: 9.5,
+      turns: 3,
+    });
+    expect(lastLine()).not.toHaveProperty("path");
+    fail = true;
+    elapse(state, INTERVAL, 0);
+    expect(mockLogger.info).toHaveBeenCalledTimes(2);
+    expect(lastLine()).toMatchObject({ process: "acp-worker", rss_mb: 800 });
+    expect(lastLine()).not.toHaveProperty("turns");
     stop();
   });
 
   it("formats only the explicit sample fields", () => {
-    const line = formatProcessResourceLogLine({
-      at: "t",
-      pid: 1,
-      uptime_s: 2,
-      rss_mb: 3,
-      heap_used_mb: 4,
-      heap_total_mb: 5,
-      external_mb: 6,
-      array_buffers_mb: 7,
-      cpu_user_ms: 8,
-      cpu_system_ms: 9,
-      cpu_percent_since_start: 10,
-      interval_ms: 11,
-      cpu_percent: 12,
-      extra: "not logged",
-    } as any);
+    const line = formatProcessResourceLogLine(
+      {
+        at: "t",
+        pid: 1,
+        uptime_s: 2,
+        rss_mb: 3,
+        heap_used_mb: 4,
+        heap_total_mb: 5,
+        external_mb: 6,
+        array_buffers_mb: 7,
+        cpu_user_ms: 8,
+        cpu_system_ms: 9,
+        cpu_percent_since_start: 10,
+        interval_ms: 11,
+        cpu_percent: 12,
+        extra: "not logged",
+      } as any,
+      "app",
+    );
     expect(line).not.toContain("not logged");
   });
 
@@ -244,7 +293,7 @@ describe("project-host process resources", () => {
     const clear = jest
       .spyOn(global, "clearInterval")
       .mockImplementation(() => {});
-    const stop = startProcessResourceLogger({ log: jest.fn() });
+    const stop = startProcessResourceLogger({ name: "app", log: jest.fn() });
     expect(unref).toHaveBeenCalled();
     stop();
     expect(clear).toHaveBeenCalled();
@@ -263,8 +312,19 @@ describe("process resource wiring", () => {
     const main = read("main.ts");
     const healthz = main.slice(main.indexOf('app.get("/healthz"'));
     expect(healthz.slice(0, 600)).toContain("...processResourceHealthField()");
-    expect(main).toContain("startProcessResourceLogger()");
+    expect(main).toContain('name: "app"');
     expect(main).toContain("stopProcessResourceLogger?.()");
+  });
+
+  it.each([
+    ["acp-worker.ts", "acp-worker"],
+    ["conat-persist-daemon.ts", "conat-persist"],
+    ["conat-router-daemon.ts", "conat-router"],
+  ])("%s logs under its own name and stops", (file, name) => {
+    const source = read(file);
+    const start = source.indexOf("startProcessResourceLogger({");
+    expect(source.slice(start, start + 100)).toContain(`name: "${name}"`);
+    expect(source.slice(start)).toContain("stopProcessResourceLogger();");
   });
 
   it("probePublicRouteOrigin passes the field through", () => {

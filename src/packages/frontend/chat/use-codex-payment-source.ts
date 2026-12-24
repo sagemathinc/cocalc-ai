@@ -1,4 +1,9 @@
-import { useEffect, useMemo, useState } from "@cocalc/frontend/app-framework";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "@cocalc/frontend/app-framework";
 import { lite } from "@cocalc/frontend/lite";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type { CodexPaymentSourceInfo } from "@cocalc/conat/hub/api/system";
@@ -195,6 +200,19 @@ const paymentSourceInflight = new Map<
   string,
   Promise<PaymentSourceCacheEntry>
 >();
+let paymentSourceGeneration = 0;
+const paymentSourceListeners = new Set<() => void>();
+
+/**
+ * Something was connected or removed: forget what was loaded before, including
+ * answers still on their way, and reload it in every open conversation.
+ */
+export function invalidateCodexPaymentSources(): void {
+  paymentSourceGeneration++;
+  paymentSourceCache.clear();
+  paymentSourceInflight.clear();
+  for (const reload of [...paymentSourceListeners]) reload();
+}
 
 function cacheKey(
   projectId?: string,
@@ -232,6 +250,11 @@ async function fetchPaymentSourceCached({
   const existing = paymentSourceInflight.get(key);
   if (existing) return existing;
 
+  const generation = paymentSourceGeneration;
+  const save = (entry: PaymentSourceCacheEntry) => {
+    if (generation === paymentSourceGeneration)
+      paymentSourceCache.set(key, entry);
+  };
   const promise = (async (): Promise<PaymentSourceCacheEntry> => {
     try {
       const result =
@@ -244,7 +267,7 @@ async function fetchPaymentSourceCached({
         paymentSource: result as CodexPaymentSourceInfo,
         fetchedAt: Date.now(),
       };
-      paymentSourceCache.set(key, entry);
+      save(entry);
       return entry;
     } catch (err) {
       const previousPaymentSource = paymentSourceCache.get(key)?.paymentSource;
@@ -253,15 +276,26 @@ async function fetchPaymentSourceCached({
         error: `${err}`,
         fetchedAt: Date.now(),
       };
-      paymentSourceCache.set(key, entry);
+      save(entry);
       return entry;
     } finally {
-      paymentSourceInflight.delete(key);
+      if (generation === paymentSourceGeneration)
+        paymentSourceInflight.delete(key);
     }
   })();
 
   paymentSourceInflight.set(key, promise);
   return promise;
+}
+
+/** As loaded in the last few seconds, else loaded now. Undefined on failure. */
+export async function fetchCodexPaymentSourceRecent(opts: {
+  projectId?: string;
+  preference?: CodexPaymentSourcePreference;
+  credentialId?: string;
+}): Promise<CodexPaymentSourceInfo | undefined> {
+  const entry = await fetchPaymentSourceCached(opts);
+  return entry.error ? undefined : entry.paymentSource;
 }
 
 export async function fetchCodexPaymentSourceForSubmit({
@@ -441,7 +475,7 @@ export function useCodexPaymentSource({
   const [resolvedKey, setResolvedKey] = useState<string>();
   const currentKey = cacheKey(projectId, preference, credentialId);
 
-  const refresh = () => setRefreshToken((x) => x + 1);
+  const refresh = useCallback(() => setRefreshToken((x) => x + 1), []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -486,6 +520,14 @@ export function useCodexPaymentSource({
       cancelled = true;
     };
   }, [credentialId, currentKey, enabled, preference, projectId, refreshToken]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    paymentSourceListeners.add(refresh);
+    return () => {
+      paymentSourceListeners.delete(refresh);
+    };
+  }, [enabled]);
 
   useEffect(() => {
     if (!enabled) return;

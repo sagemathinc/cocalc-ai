@@ -1,8 +1,11 @@
+import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { setConatPassword } from "@cocalc/backend/data";
 import {
   __test__,
   configureProjectHostAcpWorkerLauncher,
+  ensureProjectHostAcpWorkerRunning,
   partitionManageableProjectHostAcpWorkers,
   partitionExpectedProjectHostAcpWorkers,
   registeredManageableProjectHostAcpWorkers,
@@ -2091,6 +2094,105 @@ describe("stale ACP worker row cleanup", () => {
         })
         .map((row) => row.worker_id),
     ).toEqual(["dead-worker", "same-pid-different-worker"]);
+  });
+});
+
+describe("workers started by Lite's starter", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  it("ends them by pid and leaves the worker with the same id alone", async () => {
+    jest.useFakeTimers({ now: 1_000_000 });
+    const entryPoint = "/opt/cocalc/project-host/bundles/current/main/index.js";
+    configureProjectHostAcpWorkerLauncher({ entryPoint });
+    const real = 1401;
+    const lite = 1402;
+    const dead = new Set<number>();
+    jest
+      .spyOn(fs, "readdirSync")
+      .mockReturnValue([String(real), String(lite)] as any);
+    jest.spyOn(fs, "readFileSync").mockImplementation((filename) => {
+      const name = String(filename);
+      const pid = name.includes(`/${lite}/`) ? lite : real;
+      if (name.endsWith("/environ")) {
+        return [
+          "COCALC_PROJECT_HOST_ACP_WORKER=1",
+          "COCALC_PROJECT_HOST_ACP_WORKER_CAPABILITY=rolling-v1",
+          "COCALC_PROJECT_HOST_ACP_WORKER_STARTED_AT=999000",
+          "COCALC_ACP_INSTANCE_ID=worker-shared-id",
+          "PROJECT_HOST_ID=host-1",
+          ...(pid === lite ? ["COCALC_LITE_ACP_WORKER=1"] : []),
+        ].join("\0");
+      }
+      if (name.endsWith("/status")) {
+        return `Uid:\t${process.getuid?.()}\t0\t0\t0\nNSpid:\t7\n`;
+      }
+      if (name.endsWith("/cmdline")) {
+        return [process.execPath, entryPoint].join("\0");
+      }
+      if (name.endsWith("/stat")) {
+        return `${pid} (node) ${["S", ...Array(18).fill("0"), "4343"].join(" ")}`;
+      }
+      throw new Error(`Unexpected read: ${name}`);
+    });
+    jest.spyOn(fs, "rmSync").mockImplementation(() => {});
+    jest.spyOn(fs, "writeFileSync").mockImplementation(() => {});
+    const kill = jest
+      .spyOn(process, "kill")
+      .mockImplementation((pid, signal) => {
+        if (signal === 0) {
+          if (dead.has(Number(pid))) throw new Error("ESRCH");
+          return true;
+        }
+        dead.add(Number(pid));
+        return true;
+      });
+
+    // The real worker is in the middle of a turn.
+    mockCountRunningAcpTurnLeasesForWorker.mockReturnValue(1);
+
+    const pass = __test__.reconcileProjectHostAcpWorkers();
+    await jest.advanceTimersByTimeAsync(5_000);
+    await expect(pass).resolves.toBe(real);
+
+    const signaled = kill.mock.calls.filter(([, signal]) => signal !== 0);
+    expect(signaled).toEqual([[lite, "SIGTERM"]]);
+    expect(mockStopAcpWorker).not.toHaveBeenCalled();
+  });
+
+  it("never gives their mark to a worker of its own", async () => {
+    configureProjectHostAcpWorkerLauncher({
+      entryPoint: "/opt/cocalc/project-host/bundles/current/main/index.js",
+    });
+    __test__.resetProjectHostAcpWorkerSpawnBackoff();
+    setConatPassword("test-password");
+    jest.spyOn(fs, "readdirSync").mockReturnValue([] as any);
+    // No worker is recorded: the pid file of this machine isn't read.
+    jest.spyOn(fs, "readFileSync").mockImplementation(() => {
+      throw Error("ENOENT");
+    });
+    jest.spyOn(fs, "rmSync").mockImplementation(() => {});
+    jest.spyOn(fs, "mkdirSync").mockImplementation((() => undefined) as any);
+    jest.spyOn(fs, "openSync").mockReturnValue(99);
+    jest.spyOn(fs, "closeSync").mockImplementation(() => {});
+    jest.spyOn(fs, "writeFileSync").mockImplementation(() => {});
+    const spawn = jest
+      .spyOn(childProcess, "spawn")
+      .mockReturnValue({ pid: 1403, unref: () => {} } as any);
+    const before = process.env.COCALC_LITE_ACP_WORKER;
+    process.env.COCALC_LITE_ACP_WORKER = "1";
+    try {
+      await expect(ensureProjectHostAcpWorkerRunning()).resolves.toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.COCALC_LITE_ACP_WORKER;
+      else process.env.COCALC_LITE_ACP_WORKER = before;
+      __test__.resetProjectHostAcpWorkerSpawnBackoff();
+    }
+    const env = (spawn.mock.calls[0] as any[])[2].env;
+    expect(env.COCALC_PROJECT_HOST_ACP_WORKER).toBe("1");
+    expect(env.COCALC_LITE_ACP_WORKER).toBeUndefined();
   });
 });
 
