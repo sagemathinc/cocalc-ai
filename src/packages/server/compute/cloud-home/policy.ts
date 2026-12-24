@@ -20,7 +20,8 @@ export const SAVE_INTERVAL_MS = 15 * MINUTE;
 /** After a save that failed, and after RETRY_MAX_ATTEMPTS of them in a row. */
 export const SAVE_RETRY_MS = 5 * MINUTE;
 export const SAVE_SLOW_RETRY_MS = 60 * MINUTE;
-/** No save for this long is told, whatever the reason: longer than the usual wait and
+/** No save for this long is told, whatever the reason, and a stop that takes as long:
+ * longer than the usual wait and
  * the longest run together. */
 export const SAVE_OVERDUE_MS = 120 * MINUTE;
 /** The save before a stop holds up the stop: tried again sooner. */
@@ -105,7 +106,10 @@ export interface CloudHomeSaveHealth {
   /** Nothing has been saved for SAVE_OVERDUE_MS, also if no save has failed: the hub
    * couldn't check any, or made none */
   overdue: boolean;
-  /** It doesn't pass by itself, or hasn't, or a save is overdue: tell the owner and the
+  /** The VM is to be stopped, and its final save doesn't get done, also if other saves
+   * work meanwhile: it runs on, and its owner pays */
+  stop_fails: boolean;
+  /** It doesn't pass by itself, or hasn't, or one of the two above: tell the owner and the
    * admins, not only whoever looks at the VM */
   lasting: boolean;
   waits_for: SaveWaitsFor | null;
@@ -149,14 +153,22 @@ export function cloudHomeSaveHealth(
   // (a new server has just got what was saved, or an empty folder)
   const since = latest(v.last_push_at, v.last_restore_at);
   const overdue = !!since && now - since.valueOf() >= SAVE_OVERDUE_MS;
+  const stop_fails =
+    v.stop_instance !== null &&
+    v.stop_instance === v.restored_instance &&
+    (v.stop_attempts >= RETRY_MAX_ATTEMPTS ||
+      // (whatever holds it up, also if nothing is tried)
+      now - (v.stop_requested_at?.valueOf() ?? now) >= SAVE_OVERDUE_MS);
   return {
     last_good_save_at: lastGoodSaveAt(v),
     failing_since: v.save_failing_since,
     // (stored without anything secret, see errorText in volumes.ts)
     why: failing ? v.error : null,
     overdue,
+    stop_fails,
     lasting:
       overdue ||
+      stop_fails ||
       (failing && (!!v.save_waits_for || v.attempts >= RETRY_MAX_ATTEMPTS)),
     waits_for: v.save_waits_for,
     needs_larger_disk: needsLargerDisk(v),
@@ -224,7 +236,9 @@ export function unpaidTimeLeft(v: UnpaidTime, usd_per_hour: number): number {
  * try to save it, give up and stop, or wait (without a time: until a save has worked
  * or the owner has agreed). It gives up only if nobody pays for it. */
 export function finalSaveStep(
-  v: SaveState & UnpaidTime & Pick<CloudVolume, "stop_attempt_at">,
+  v: SaveState &
+    UnpaidTime &
+    Pick<CloudVolume, "stop_attempt_at" | "stop_attempts">,
   {
     unpaid,
     usd_per_hour,
@@ -238,7 +252,8 @@ export function finalSaveStep(
   if (v.save_waits_for === "operator" || (v.save_waits_for && tried)) {
     return unpaid ? "stop" : {};
   }
-  const soon = unpaid || v.attempts < RETRY_MAX_ATTEMPTS;
+  // (not v.attempts: a save that worked in between resets that)
+  const soon = unpaid || v.stop_attempts < RETRY_MAX_ATTEMPTS;
   const at = tried
     ? after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS)
     : new Date(now);

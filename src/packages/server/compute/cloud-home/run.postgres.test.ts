@@ -722,6 +722,7 @@ describe("saving", () => {
       failing_since: expect.any(Date),
       why: message,
       overdue: false,
+      stop_fails: false,
       lasting: false,
       waits_for: null,
       needs_larger_disk: null,

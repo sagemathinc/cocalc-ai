@@ -103,7 +103,10 @@ export interface CloudVolume extends HubHeadVolume {
   home_bytes: number | null;
   /** the server whose final save is under way; the next four are about it */
   stop_instance: string | null;
+  stop_requested_at: Date | null;
   stop_attempt_at: Date | null;
+  /** tries of that final save */
+  stop_attempts: number;
   /** the owner agreed to lose what isn't saved, knowing of this last good save */
   discard_agreed_at: Date | null;
   discard_agreed_by: string | null;
@@ -137,8 +140,8 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   restored_instance,
   last_restored_instance, released_instance, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
-  save_failing_since, save_waits_for, home_bytes, stop_instance,
-  stop_attempt_at, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
+  save_failing_since, save_waits_for, home_bytes, stop_instance, stop_requested_at,
+  stop_attempt_at, stop_attempts, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   unpaid_day, unpaid_ms, unpaid_usd, unpaid_instance, unpaid_counted_at,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
@@ -159,6 +162,7 @@ function fromRow(row: any): CloudVolume {
     push_attempt: Number(row.push_attempt ?? 0),
     push_confirmed_attempt: int(row.push_confirmed_attempt),
     attempts: Number(row.attempts ?? 0),
+    stop_attempts: Number(row.stop_attempts ?? 0),
     home_bytes: int(row.home_bytes),
     disk_room_bytes: int(row.disk_room_bytes),
     unpaid_ms: Number(row.unpaid_ms ?? 0),
@@ -1052,6 +1056,7 @@ export async function recordCloudVolumeEmptied(
  * hold is released, never a successor's. Returns whether it had one. */
 export async function releaseCloudVolumeInstance(
   instance: string,
+  applies: (volume: CloudVolume) => boolean = () => true,
 ): Promise<boolean> {
   const { vm_id } = parseCloudHomeInstance(instance);
   const volume = await getVmCloudVolume(vm_id);
@@ -1059,7 +1064,7 @@ export async function releaseCloudVolumeInstance(
   // (also once the VM has another server, or is deleted)
   const { applied } = await updateCloudVolumeIf(
     { id: volume.id, instance },
-    (v) => v.restored_instance === instance,
+    (v) => v.restored_instance === instance && applies(v),
     () => ({ restored_instance: null, released_instance: instance }),
   );
   return applied;

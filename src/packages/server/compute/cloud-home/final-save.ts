@@ -11,6 +11,7 @@
 // The last good save is kept in every case.
 
 import getLogger from "@cocalc/backend/logger";
+import { ComputeWorkLeaseLostError } from "../work-lease";
 import { recordCloudVolumeEventBestEffort } from "./audit";
 import {
   countUnpaidTime,
@@ -18,7 +19,13 @@ import {
   lastGoodSaveAt,
   unpaidTimeLeft,
 } from "./policy";
-import { saveCloudHome, SAVE_TIMEOUT_MS, type CloudHomeServer } from "./run";
+import {
+  EARLIER_RUN,
+  runSeconds,
+  saveCloudHome,
+  SAVE_TIMEOUT_MS,
+  type CloudHomeServer,
+} from "./run";
 import { quiesceUserCommand } from "./sb-cloud";
 import {
   getVmCloudVolume,
@@ -29,6 +36,8 @@ import {
   updateCloudVolumeIf,
   type CloudVolume,
 } from "./volumes";
+import { sbCloudRunsEndedCommand } from "./vm-commands";
+import type { VmShellResult } from "./vm-ssh";
 
 const logger = getLogger("server:compute:cloud-home:final-save");
 
@@ -43,8 +52,9 @@ export interface FinalSaveOptions {
    * Infinity if nothing limits it. Undefined if that can't be found out now: then the
    * server isn't stopped for it. */
   paidTimeLeft: () => Promise<number | undefined>;
-  /** Whether the server is still to be deleted, asked right before its user is thrown
-   * out. In the same step the caller must make sure that a start now comes too late. */
+  /** Whether the server is still to be deleted: asked once, before its user is thrown
+   * out and in any case before `stop`. In the same step the caller must make sure that a
+   * start now waits for the result. */
   stillWanted: () => Promise<boolean>;
 }
 
@@ -62,7 +72,7 @@ export type FinalSaveResult =
   /** Keep the server, let its user in again, and call this again then. Without a time:
    * once a save has worked or the owner has agreed. */
   | { action: "keep-running"; try_again_at?: Date }
-  /** stillWanted said no */
+  /** stillWanted said no, or cancelFinalSave came before the end. Don't delete it. */
   | { action: "cancelled" };
 
 /** One try to save /home from a server that is to be deleted. Only `stop` allows its
@@ -74,8 +84,11 @@ export async function finalSaveCloudHome(
 ): Promise<FinalSaveResult> {
   const { instance } = server;
   const { usd_per_hour, paidTimeLeft, stillWanted } = opts;
+  let answer: Promise<boolean> | undefined;
+  const wanted = async () => await (answer ??= stillWanted());
   let volume = await beginStop(instance);
   if (!volume || volume.restored_instance !== instance) {
+    if (!(await wanted())) return { action: "cancelled" };
     return {
       action: "stop",
       because: "nothing-to-save",
@@ -83,7 +96,11 @@ export async function finalSaveCloudHome(
     };
   }
   const { id } = volume;
-  if (volume.discard_agreed_at) return await finish(volume, "discarded");
+  const finish = async (because: Finished): Promise<FinalSaveResult> =>
+    (await wanted())
+      ? await letGo((await latest(instance)) ?? volume!, instance, because)
+      : { action: "cancelled" };
+  if (volume.discard_agreed_at) return await finish("discarded");
 
   const step = async (paid: number | undefined, unpaid_ms: number) => {
     // (also if nothing is counted: a try has changed the row)
@@ -107,18 +124,23 @@ export async function finalSaveCloudHome(
     // a try ends when the paid time and the unpaid time do
     const end =
       began + (paid ?? Infinity) + unpaidTimeLeft(volume, usd_per_hour);
-    const save = async (trigger: "timer" | "stop") => {
-      const time = Math.max(1, Math.min(SAVE_TIMEOUT_MS, end - Date.now()));
-      return (await saveCloudHome(server, trigger, time)).kind === "saved";
-    };
+    const time = () => Math.max(1, Math.min(SAVE_TIMEOUT_MS, end - Date.now()));
+    const save = async (trigger: "timer" | "stop") =>
+      (await saveCloudHome(server, trigger, time())).kind === "saved";
     // Its user may be at work on what is wrong. So after a failed try, while the
     // server is paid, a save that throws nobody out has to work first.
     const gently = !!volume.stop_attempt_at && paid !== 0;
-    volume = await update(id, instance, () => ({ stop_attempt_at: NOW }));
-    if (!gently || (await save("timer"))) {
-      if (!(await stillWanted())) return { action: "cancelled" };
+    volume = await update(id, instance, ({ stop_attempts }) => ({
+      stop_attempt_at: NOW,
+      stop_attempts: stop_attempts + 1,
+    }));
+    if (
+      (!gently || (await save("timer"))) &&
+      (await earlierRunsEnded(server, id, time()))
+    ) {
+      if (!(await wanted())) return { action: "cancelled" };
       if ((await endUserProcesses(server, id, opts)) && (await save("stop"))) {
-        return await finish((await latest(instance)) ?? volume, "saved");
+        return await finish("saved");
       }
     }
     const paidNow = await paidTimeLeft();
@@ -127,7 +149,7 @@ export async function finalSaveCloudHome(
       Math.max(0, Date.now() - began - (paid ?? Infinity)),
     );
   }
-  if (next === "stop") return await finish(volume, "no-credit");
+  if (next === "stop") return await finish("no-credit");
   return {
     action: "keep-running",
     try_again_at: next === "try" ? new Date() : next.wait_until,
@@ -156,6 +178,7 @@ const NO_STOP = {
   stop_instance: null,
   stop_requested_at: null,
   stop_attempt_at: null,
+  stop_attempts: 0,
   discard_agreed_at: null,
   discard_agreed_by: null,
   discard_shown_save_at: null,
@@ -237,39 +260,80 @@ export async function agreeToLoseUnsaved({
     : { kind: "no-stop" };
 }
 
-/** Nothing of the user's may write to /home while it is saved for the last time. */
-async function endUserProcesses(
+/** One step on the server before the final save. If it doesn't work, that is a failed
+ * save. */
+async function onServer(
   { shell, instance }: CloudHomeServer,
   id: string,
-  { controllerPublicKey }: FinalSaveOptions,
+  command: string,
+  timeoutMs: number,
+  why: (result: VmShellResult) => string,
 ): Promise<boolean> {
-  let why: string;
+  let error: string;
   try {
-    const r = await shell.run(quiesceUserCommand(controllerPublicKey), {
-      timeoutMs: QUIESCE_TIMEOUT_MS,
-    });
+    const r = await shell.run(command, { timeoutMs });
     if (r.exit_code === 0) return true;
-    why = r.stderr.trim().slice(-300);
+    error = why(r);
   } catch (err) {
-    why = `${(err as Error)?.message ?? err}`;
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    error = `${(err as Error)?.message ?? err}`;
   }
   await recordCloudVolumeSaveFailure(
     id,
     instance,
-    `Saving /home failed: the programs that run on the server could not be ended: ${why}`,
+    `Saving /home failed: ${error}`,
   );
   return false;
 }
 
-/** This server saves no more. */
-async function finish(
+/** The hub can have lost the connection to an earlier save that goes on. It runs as the
+ * VM's user, so the next step would end it wherever it is. */
+const earlierRunsEnded = async (
+  server: CloudHomeServer,
+  id: string,
+  timeoutMs: number,
+) =>
+  await onServer(
+    server,
+    id,
+    sbCloudRunsEndedCommand("home", runSeconds(timeoutMs)),
+    timeoutMs,
+    () => EARLIER_RUN,
+  );
+
+/** Nothing of the user's may write to /home while it is saved for the last time. */
+const endUserProcesses = async (
+  server: CloudHomeServer,
+  id: string,
+  { controllerPublicKey }: FinalSaveOptions,
+) =>
+  await onServer(
+    server,
+    id,
+    quiesceUserCommand(controllerPublicKey),
+    QUIESCE_TIMEOUT_MS,
+    ({ stderr }) =>
+      `the programs that run on the server could not be ended: ${stderr.trim().slice(-300)}`,
+  );
+
+type Finished = "saved" | "discarded" | "no-credit";
+
+/** This server saves no more, unless the stop was cancelled after all: then nothing is
+ * written, and the server must not be deleted. */
+async function letGo(
   volume: CloudVolume,
-  because: "saved" | "discarded" | "no-credit",
+  instance: string,
+  because: Finished,
 ): Promise<FinalSaveResult> {
-  const instance = volume.restored_instance!;
+  const discarded = because === "discarded";
+  const released = await releaseCloudVolumeInstance(
+    instance,
+    (v) =>
+      v.stop_instance === instance && (!discarded || !!v.discard_agreed_at),
+  );
+  if (!released) return { action: "cancelled" };
   const last_good_save_at = lastGoodSaveAt(volume);
   if (because !== "saved") {
-    const discarded = because === "discarded";
     const details = {
       instance,
       last_good_save_at: last_good_save_at?.toISOString() ?? null,
@@ -292,6 +356,5 @@ async function finish(
       details,
     });
   }
-  await releaseCloudVolumeInstance(instance);
   return { action: "stop", because, last_good_save_at };
 }

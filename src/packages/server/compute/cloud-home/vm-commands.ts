@@ -142,16 +142,37 @@ export function sbCloudRunCommand(
   command: string,
   seconds: number,
 ): string {
+  return oneAtATime(
+    role,
+    // (in the same session as the secrets: see withVmSecretsCommand)
+    withVmSecretsCommand(role, command),
+    removeVmSecretsCommand(role),
+    seconds,
+  );
+}
+
+function oneAtATime(
+  role: CloudVolumeRole,
+  command: string,
+  cleanup: string,
+  seconds: number,
+): string {
   return [
     "python3 -I -c",
     shellQuote(RUN_PROGRAM),
     `${SB_CLOUD_STATE_HOME}/${requireCloudVolumeRole(role)}/run.lock`,
     `${Math.max(1, Math.floor(seconds))}`,
-    // (in the same session as the secrets: see withVmSecretsCommand)
-    shellQuote(withVmSecretsCommand(role, command)),
-    shellQuote(removeVmSecretsCommand(role)),
+    shellQuote(command),
+    shellQuote(cleanup),
   ].join(" ");
 }
+
+/** Waits until no run of sb-cloud is left on the VM: exits 0 then, and EARLIER_RUN_EXIT
+ * if one still runs after `seconds`. */
+export const sbCloudRunsEndedCommand = (
+  role: CloudVolumeRole,
+  seconds: number,
+): string => oneAtATime(role, "true", "true", seconds);
 
 /** Where a restore of the role is recorded on the VM (vm-home-guard.ts). */
 function restoreMark(role: CloudVolumeRole): string {

@@ -359,13 +359,19 @@ all timed saves, and without a notice the owner learns of it only at the stop.
 
 Before a server is deleted, `finalSaveCloudHome` (`final-save.ts`) makes one try to save
 `/home`. It ends the user's programs first, and lets nobody but the hub in, so that
-nothing changes while it is saved. **Only the answer `stop` allows the server to be
+nothing changes while it is saved. Before that it waits for an earlier save that still
+runs, because ending the user's programs would end that one too. **Only the answer `stop` allows the server to be
 deleted.** Nothing calls it yet.
 
 | What failed | Someone pays for the server                                                                                                   | Nobody pays for it                                                              |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | may pass    | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop |
 | doesn't     | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | Stop at once: more time wouldn't help                                           |
+
+The tries of a stop are counted by themselves (`stop_attempts`): a save that works while
+the stop waits doesn't begin the count anew. After 5 of them, or if the stop takes 2 hours
+for whatever reason, `cloudHomeSaveHealth` says
+`stop_fails`, and the owner and the admins must be told that the VM still runs and costs.
 
 In every case the last good save is kept. The second row also holds if the volume already
 waited for an operator before the stop: then nothing is tried, but that isn't "nothing to
@@ -390,7 +396,10 @@ What the caller must do:
 
 - say how long the server is paid (`paidTimeLeft`) and what it costs its payer;
 - answer `stillWanted` under the lock that a start takes. After that, a start waits
-  until the server is deleted;
+  until the server is deleted, or until the result isn't `stop`. It is asked before every
+  `stop`, also when the owner has agreed or nobody pays: the owner may have started the VM
+  again since. If a `cancelFinalSave` comes in between all the same, the server keeps
+  `/home`, and the result is `cancelled`;
 - after `keep-running`, let the user in again. The timer's saves go on. After a failed
   try, the next one begins with a save that throws nobody out, and only if that works
   the user's programs are ended again;

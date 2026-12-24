@@ -84,8 +84,10 @@ const CREDENTIAL_SPARE_MS = 5 * 60_000;
 
 /** How long (seconds) a run may take on the VM itself: a little less than the hub
  * waits for it, so that the hub learns how it ended. */
-const runSeconds = (timeoutMs: number) =>
+export const runSeconds = (timeoutMs: number) =>
   Math.floor((timeoutMs - Math.min(30_000, timeoutMs / 10)) / 1000);
+
+export const EARLIER_RUN = "an earlier save or restore is still running";
 
 /** One server of a VM. */
 export interface CloudHomeServer {
@@ -183,7 +185,7 @@ async function runSbCloud(
     const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
     switch (result.exit_code) {
       case EARLIER_RUN_EXIT:
-        throw new Error("an earlier save or restore is still running");
+        throw new Error(EARLIER_RUN);
       case RUN_TIME_OVER_EXIT:
       case 128: // (the hub's own limit)
         throw new Error(`it took longer than ${minutes} min`);

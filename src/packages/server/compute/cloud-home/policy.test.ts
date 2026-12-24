@@ -112,6 +112,9 @@ describe("what the owner is told", () => {
       disk_room_bytes: 50e9,
       restore_started_instance: "a",
       restored_instance: "a",
+      stop_instance: null,
+      stop_attempts: 0,
+      stop_requested_at: null,
       error: null,
       ...fields,
     }) as CloudVolume;
@@ -142,6 +145,7 @@ describe("what the owner is told", () => {
       failing_since: null,
       why: null,
       overdue: false,
+      stop_fails: false,
       lasting: false,
       waits_for: null,
       needs_larger_disk: null,
@@ -152,6 +156,7 @@ describe("what the owner is told", () => {
       failing_since: at(20),
       why: "no network",
       overdue: false,
+      stop_fails: false,
       lasting: false,
       waits_for: null,
       needs_larger_disk: null,
@@ -165,6 +170,29 @@ describe("what the owner is told", () => {
 
   test("an error that isn't about a save isn't shown as one", () => {
     expect(health({ error: "restore" }).why).toBe(null);
+  });
+
+  test("a stop that doesn't get done is told, also if other saves work", () => {
+    const told = (fields: Partial<CloudVolume>) => {
+      const { stop_fails, lasting } = health({ stop_attempts: 5, ...fields });
+      expect(lasting).toBe(stop_fails);
+      return stop_fails;
+    };
+    expect(told({ stop_instance: "a" })).toBe(true);
+    expect(told({ stop_instance: "a", stop_attempts: 4 })).toBe(false);
+    // or it takes too long, however often it was tried
+    const old = { stop_instance: "a", stop_attempts: 0 };
+    const [late, early] = [30, 31].map((minutes) =>
+      at(minutes - SAVE_OVERDUE_MS / 60_000),
+    );
+    expect(told({ ...old, stop_requested_at: late })).toBe(true);
+    expect(told({ ...old, stop_requested_at: early })).toBe(false);
+    expect(told({ ...old, stop_requested_at: late, stop_instance: "b" })).toBe(
+      false,
+    );
+    // of an earlier server, or none
+    expect(told({ stop_instance: "b" })).toBe(false);
+    expect(told({})).toBe(false);
   });
 
   test("no save for two hours is told, also if none has failed", () => {
@@ -303,20 +331,26 @@ describe("time that nobody pays for", () => {
     });
 
     test("paid: every 2 minutes, after 5 failures every hour, without an end", () => {
-      expect(step({ ...tried(99), attempts: 1 }, false)).toEqual({
+      expect(step({ ...tried(99), stop_attempts: 1 }, false)).toEqual({
         wait_until: at(101),
       });
-      expect(step({ ...tried(98), attempts: 4 }, false)).toBe("try");
-      expect(step({ ...tried(98), attempts: 5 }, false)).toEqual({
+      expect(step({ ...tried(98), stop_attempts: 4 }, false)).toBe("try");
+      expect(step({ ...tried(98), stop_attempts: 5 }, false)).toEqual({
         wait_until: at(158),
       });
-      expect(step({ ...tried(40), attempts: 500 }, false)).toBe("try");
+      // (saves that work in between, or don't, change nothing about it)
+      expect(step({ ...tried(98), stop_attempts: 1, attempts: 9 }, false)).toBe(
+        "try",
+      );
+      expect(step({ ...tried(40), stop_attempts: 500 }, false)).toBe("try");
       const used = { unpaid_ms: 60 * MINUTE, unpaid_usd: 5 };
-      expect(step({ ...tried(98), ...used, attempts: 4 }, false)).toBe("try");
+      expect(step({ ...tried(98), ...used, stop_attempts: 4 }, false)).toBe(
+        "try",
+      );
     });
 
     test("unpaid: every 2 minutes, until the time is used up", () => {
-      const last = { ...tried(98), attempts: 30 };
+      const last = { ...tried(98), stop_attempts: 30 };
       expect(step(last, true)).toBe("try");
       expect(step({ ...last, unpaid_ms: 60 * MINUTE }, true)).toBe("stop");
       expect(step({ ...last, unpaid_usd: 5 }, true)).toBe("stop");
