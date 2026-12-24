@@ -99,7 +99,49 @@ export interface ComputeAgentGrant {
   metadata: Record<string, any>;
 }
 
+/** The /home of a VM whose files are kept in CoCalc's storage: how its saves go. */
+export interface ComputeVmCloudHome {
+  /** null: nothing was ever saved */
+  last_good_save_at: string | Date | null;
+  /** the VM runs with it now. The rest is about that server, except changes_lost. */
+  on_server: boolean;
+  /** from the first failed save on; null: the last one worked */
+  failing_since: string | Date | null;
+  why: string | null;
+  /** who has to do something before a save is worth another try */
+  waits_for: "owner" | "operator" | null;
+  /** that doesn't pass by itself, or hasn't, or nothing was saved for hours */
+  lasting: boolean;
+  /** the owner asked for a save, and none has been tried since */
+  save_requested: boolean;
+  /** null: not by itself */
+  next_save_at: string | Date | null;
+  /** the VM is to be stopped, and /home is saved before that */
+  stop: {
+    /** for stopVmWithoutSaving */
+    id: string;
+    /** that save fails, or doesn't get done: the VM runs on, and is charged */
+    fails: boolean;
+    /** it failed, but /home was saved since, and it is tried again now */
+    saved: boolean;
+    /** the owner has agreed to a stop without it */
+    agreed: boolean;
+    /** nobody pays for the VM: it will be stopped in any case */
+    unpaid: boolean;
+  } | null;
+  /** it was stopped without that save */
+  changes_lost: boolean;
+  /** the next start would need a larger disk */
+  needs_larger_disk: {
+    home_bytes: number;
+    needed_bytes: number;
+    room_bytes: number;
+  } | null;
+}
+
 export interface ComputeVm {
+  /** only if it has one */
+  cloud_home?: ComputeVmCloudHome;
   funding_status?: ComputeVmFundingStatus;
   id: string;
   name: string;
@@ -378,6 +420,8 @@ export const compute = {
   authorizeProjectSshKeyFromHost: authFirstRequireHost,
   startVm: authFirstRequireAccountOrComputeAgent,
   stopVm: authFirstRequireAccountOrComputeAgent,
+  saveVmHome: authFirstRequireAccount,
+  stopVmWithoutSaving: authFirstRequireAccount,
   extendVmAutoStop: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
@@ -493,6 +537,24 @@ export interface ComputeApi
   stopVm: (opts: {
     account_id?: string;
     id_or_name: string;
+    idempotency_key: string;
+  }) => Promise<ComputeVm>;
+  /** Save a cloud /home now, not only when it is due. It returns before that is done:
+   * see cloud_home.save_requested. */
+  saveVmHome: (opts: {
+    account_id?: string;
+    id_or_name: string;
+  }) => Promise<ComputeVm>;
+  /** Let a stop that waits for the save of a cloud /home (cloud_home.stop) go on without
+   * it: what changed since the last good save is lost. It is refused if this isn't the
+   * stop, or the last good save, that the owner was shown. */
+  stopVmWithoutSaving: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id_or_name: string;
+    stop_id: string;
+    last_good_save_at: string | Date | null;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   /** Move a running VM's auto-stop later. It never starts a VM: it is refused

@@ -179,6 +179,7 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import { VmCloudHomeProblems, VmCloudHomeSaves } from "./compute-vm-cloud-home";
 import UnfundedDeletionDate, {
   UNFUNDED_DELETION_RULE,
   unfundedDate,
@@ -3615,6 +3616,42 @@ export function ProjectComputeVms({
     }
   };
 
+  const saveVmHome = async (vm: ComputeVm) => {
+    setError(undefined);
+    try {
+      await webapp_client.conat_client.hub.compute.saveVmHome({
+        id_or_name: vm.id,
+      });
+      await load();
+    } catch (err) {
+      setError(`${err}`);
+    }
+  };
+
+  /** Of what the owner was just shown: if that has changed, it is refused. */
+  const stopVmWithoutSaving = async (vm: ComputeVm) => {
+    const { stop, last_good_save_at = null } = vm.cloud_home ?? {};
+    if (!stop) return;
+    setError(undefined);
+    try {
+      const completed = await runFreshAuthAction(async () => {
+        await webapp_client.conat_client.hub.compute.stopVmWithoutSaving({
+          id_or_name: vm.id,
+          stop_id: stop.id,
+          last_good_save_at,
+          idempotency_key: uuid(),
+          browser_id: webapp_client.browser_id,
+        });
+      });
+      if (!completed) return;
+      await load();
+    } catch (err) {
+      // (load clears the error, and what is shown may be what was refused)
+      await load();
+      setError(`${err}`);
+    }
+  };
+
   const saveVmStopSchedule = async (
     vm: ComputeVm,
     stopAfterMinutes: number | null,
@@ -4017,6 +4054,11 @@ export function ProjectComputeVms({
                 </Button>
               </Popover>
             )}
+            <VmCloudHomeSaves
+              vm={vm}
+              mine={accountMode || vm.owner_account_id === accountId}
+              onSave={saveVmHome}
+            />
             {vm.stop_at && vm.desired_state === "running" && (
               <VmShutdownButton
                 name={vm.name}
@@ -4812,6 +4854,13 @@ export function ProjectComputeVms({
         vms={rows}
         accountId={accountId}
         accountMode={accountMode}
+      />
+      <VmCloudHomeProblems
+        vms={rows}
+        accountId={accountId}
+        accountMode={accountMode}
+        onSave={saveVmHome}
+        onStopWithoutSaving={(vm) => void stopVmWithoutSaving(vm)}
       />
       {agentGrants
         .filter(
