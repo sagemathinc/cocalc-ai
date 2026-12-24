@@ -4,6 +4,7 @@
  */
 
 import { act, render } from "@testing-library/react";
+import { forwardRef } from "react";
 import useEditCheckpoint from "./use-edit-checkpoint";
 
 function Harness({
@@ -32,6 +33,23 @@ describe("useEditCheckpoint", () => {
     expect(save).not.toHaveBeenCalled();
     act(() => jest.advanceTimersByTime(1));
     expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the latest save function in a forwardRef component", () => {
+    const ForwardedHarness = forwardRef<
+      unknown,
+      { revision: number; save: () => void }
+    >(function ForwardedHarness({ revision, save }, _ref) {
+      useEditCheckpoint({ active: true, revision, save });
+      return null;
+    });
+    const first = jest.fn();
+    const latest = jest.fn();
+    const view = render(<ForwardedHarness revision={0} save={first} />);
+    view.rerender(<ForwardedHarness revision={1} save={latest} />);
+    act(() => jest.advanceTimersByTime(10_000));
+    expect(first).not.toHaveBeenCalled();
+    expect(latest).toHaveBeenCalledTimes(1);
   });
 
   it("checkpoints continuous editing after thirty seconds", () => {
