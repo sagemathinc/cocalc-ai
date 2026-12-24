@@ -55,10 +55,6 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
     },
   },
 }));
-jest.mock("@cocalc/frontend/project/compute-vms", () => ({
-  providerErrorSummary: (error: string) =>
-    /no capacity/i.test(error) ? "No capacity for this machine" : "failed",
-}));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
     runFreshAuthAction: async (fn) => {
@@ -396,6 +392,21 @@ it("says why a start failed", async () => {
     await screen.findByRole("button", { name: /No capacity for this machine/ }),
   );
   expect(await screen.findByText(/no capacity for gpu-1x/)).toBeInTheDocument();
+});
+
+it("says in plain words why the VM failed, with the error itself as a detail", async () => {
+  const user = userEvent.setup();
+  const error =
+    "could not start after 5 attempts: Error: SSH readiness timed out: exit 255";
+  (listKernelVms as jest.Mock).mockResolvedValue([{ ...vm("stopped"), error }]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await user.click(
+    await screen.findByRole("button", { name: /CoCalc can't reach this VM/ }),
+  );
+  expect(await screen.findByText(/couldn't connect to it/)).toBeInTheDocument();
+  const details = screen.getByText("Technical details").closest("details")!;
+  expect(details).not.toHaveAttribute("open");
+  expect(details).toHaveTextContent(error);
 });
 
 it("(control) shows no failure for a VM that was simply stopped", async () => {

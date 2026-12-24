@@ -48,7 +48,9 @@ import {
   isInsideKeyboardBoundary,
   KeyboardBoundary,
 } from "@cocalc/frontend/keyboard/boundary";
-import { providerErrorSummary } from "@cocalc/frontend/project/compute-vms";
+import VmError, {
+  explainVmError,
+} from "@cocalc/frontend/project/compute-vm-error";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { withTimeout } from "@cocalc/util/async-utils";
@@ -802,8 +804,10 @@ function KernelVmChip({
   };
   const problem = actionError?.message ?? failure;
   const problemTitle =
-    actionError?.title ?? (failure ? providerErrorSummary(failure) : "");
-  const problemDetails = problem ? (
+    actionError?.title ?? (failure ? explainVmError(vm).title : "");
+  const problemDetails = !problem ? null : !actionError ? (
+    <VmError vm={vm} />
+  ) : (
     <Typography.Paragraph
       type="secondary"
       copyable={{ text: problem }}
@@ -811,7 +815,7 @@ function KernelVmChip({
     >
       {problem}
     </Typography.Paragraph>
-  ) : null;
+  );
   const elapsed =
     startedAt != null
       ? Math.max(0, Math.round((now - startedAt) / 1000))
