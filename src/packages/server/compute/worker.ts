@@ -6766,6 +6766,9 @@ async function reconcile(vm: ComputeVmRow) {
         state: "stopped",
         public_ip: null,
         stopped_at: vm.stopped_at ?? observedAt,
+        // (of work that failed, e.g. an earlier try of this stop: that is over,
+        // and no reason why the VM is stopped)
+        ...(vm.state === "failed" ? { error: null } : {}),
       });
     }
     await tellWaitingProjects(vm, waiting);

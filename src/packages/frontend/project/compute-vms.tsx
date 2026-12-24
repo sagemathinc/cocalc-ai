@@ -185,6 +185,7 @@ import UnfundedDeletionDate, {
   unfundedDate,
 } from "./compute-unfunded-deletion";
 import VmDeleteFailed from "./compute-vm-delete-failed";
+import VmError, { explainVmError } from "./compute-vm-error";
 import VmPowerControls from "./compute-vm-power-controls";
 import VmShutdownButton from "./compute-vm-shutdown-button";
 import FundingHelp from "./compute-funding-help";
@@ -308,18 +309,6 @@ function vmStoredStoppedPriceEstimate(
     "Stopped VMs retain their persistent boot disk. Compute and Windows Server licensing do not accrue while stopped.",
   ]);
 }
-
-export function providerErrorSummary(error: string): string {
-  if (/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(error)) {
-    return "Capacity unavailable in this zone";
-  }
-  if (/no capacity/i.test(error)) return "No capacity for this machine";
-  if (/QUOTA/i.test(error)) return "Provider quota exhausted";
-  return "Provider operation failed";
-}
-
-const errorSummary = (vm: ComputeVm) =>
-  vm.delete_failed ? "Not deleted yet" : providerErrorSummary(vm.error ?? "");
 
 export function vmSpotRecoverySummary(vm: ComputeVm): string | undefined {
   if (vm.desired_pricing_model !== "spot") return;
@@ -4004,11 +3993,7 @@ export function ProjectComputeVms({
                       {vm.provider_observation_error}
                     </Text>
                   )}
-                  {vm.error && (
-                    <Text type="danger" copyable={{ text: vm.error }}>
-                      {vm.error}
-                    </Text>
-                  )}
+                  <VmError vm={vm} />
                 </Space>
               }
             >
@@ -4100,30 +4085,12 @@ export function ProjectComputeVms({
                 {startupExpectation.text}
               </Text>
             )}
-            {state === "failed" && vm.error && (
+            {/* (one that was given up is stopped, with the reason) */}
+            {["failed", "stopped"].includes(state) && vm.error && (
               <Popover
                 trigger="click"
-                title={errorSummary(vm)}
-                content={
-                  <Space
-                    direction="vertical"
-                    size={8}
-                    style={{ maxWidth: 430 }}
-                  >
-                    {/ZONE_RESOURCE_POOL_EXHAUSTED|not enough resources/i.test(
-                      vm.error,
-                    ) && (
-                      <Text>
-                        Stop this VM, choose another machine type, then start it
-                        again. If the zone remains out of capacity, create a VM
-                        in another zone.
-                      </Text>
-                    )}
-                    <Text type="secondary" copyable={{ text: vm.error }}>
-                      {vm.error}
-                    </Text>
-                  </Space>
-                }
+                title={explainVmError(vm).title}
+                content={<VmError vm={vm} />}
               >
                 <Button
                   danger
@@ -4138,7 +4105,7 @@ export function ProjectComputeVms({
                     textAlign: "left",
                   }}
                 >
-                  {errorSummary(vm)}
+                  {explainVmError(vm).title}
                 </Button>
               </Popover>
             )}
