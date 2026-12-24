@@ -4964,7 +4964,7 @@ export class ChatStreamWriter {
         // paragraph boundary in the cumulative text, but leave raw statuses in
         // the full activity stream only. Flush trailing manager text before
         // the status can become visible in the full activity stream.
-        void this.livePreviewBatcher.flush();
+        this.livePreviewBatcher.startFlush();
         return;
       }
       this.livePreviewBatcher.add(event, { flush: true });
@@ -5009,7 +5009,7 @@ export class ChatStreamWriter {
       // The complete activity stream can publish tool and reasoning events
       // independently. Flush text queued before that activity so the inline
       // transcript does not visibly trail the activity drawer.
-      void this.livePreviewBatcher.flush();
+      this.livePreviewBatcher.startFlush();
     }
   }
 

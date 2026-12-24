@@ -3221,6 +3221,31 @@ describe("ChatStreamWriter", () => {
     writer.dispose?.(true);
   });
 
+  it("doesn't wait for a stuck preview publish at each activity", async () => {
+    const { writer, release } = makeStuckWriter();
+    const batcher = writer.livePreviewBatcher;
+    const flush = jest.spyOn(batcher, "flush");
+    const startFlush = jest.spyOn(batcher, "startFlush");
+    let seq = 0;
+    const send = async (message: object) => {
+      await writer.handle({ ...message, seq, time: 1000 + seq } as any);
+      seq += 1;
+    };
+    await send({ type: "event", event: { type: "message", text: "hello" } });
+    for (let i = 0; i < 50; i++) {
+      await send({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk: "x" },
+      });
+      await send({ type: "status", state: "running" });
+    }
+    expect(startFlush).toHaveBeenCalledTimes(100);
+    expect(flush).not.toHaveBeenCalled();
+    release();
+    await writer.waitForLivePreviewFlush();
+    writer.dispose?.(true);
+  });
+
   it("limits what waits while a live log publish is stuck", async () => {
     const MB = 1024 * 1024;
     const { writer, log, release } = makeStuckWriter();

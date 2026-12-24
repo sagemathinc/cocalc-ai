@@ -1,3 +1,5 @@
+import { createHook } from "node:async_hooks";
+
 import { createAdaptiveAsyncBatcher } from "./adaptive-batching";
 
 describe("adaptive async batcher", () => {
@@ -220,6 +222,79 @@ describe("adaptive async batcher", () => {
       expect(done).toHaveBeenCalled();
       expect(sink.published).toEqual([[0], [2, 4, 6, 7]]);
     });
+  });
+
+  it("keeps nothing per call that waits while the sink is stuck", async () => {
+    let release!: () => void;
+    const stuck = new Promise<void>((resolve) => (release = resolve));
+    const batcher = createAdaptiveAsyncBatcher<number>({
+      minDelayMs: 100,
+      maxDelayMs: 1000,
+      compact: (items) => items.slice(-1),
+      flush: async () => await stuck,
+    });
+    // snapshot() can't show who waits, so count promises that aren't settled
+    const unsettled = new Set<number>();
+    const hook = createHook({
+      init: (id, type) => type === "PROMISE" && unsettled.add(id),
+      promiseResolve: (id) => unsettled.delete(id),
+    });
+    hook.enable();
+    try {
+      void batcher.flush(); // the hook sees promises of this kind
+      batcher.add(0, { flush: true });
+      const explicit = batcher.flush();
+      await jest.advanceTimersByTimeAsync(0);
+      const before = unsettled.size;
+      expect(before).toBeGreaterThan(0);
+      for (let i = 1; i <= 1000; i++) {
+        batcher.add(i, { flush: true });
+        batcher.startFlush(); // nothing is buffered
+        batcher.add(i);
+        jest.advanceTimersByTime(1000); // the timer
+      }
+      expect(batcher.snapshot()).toMatchObject({
+        waitingBatches: 1,
+        waitingItems: 1,
+      });
+      expect(unsettled.size - before).toBeLessThan(10);
+      release();
+      await explicit;
+      await batcher.flush();
+      expect(batcher.snapshot()).toMatchObject({
+        waitingBatches: 0,
+        flushInFlight: false,
+      });
+    } finally {
+      hook.disable();
+    }
+  });
+
+  it("gives a failure to each caller that waits, also a later one", async () => {
+    const unhandled = jest.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const batcher = createAdaptiveAsyncBatcher<string>({
+        minDelayMs: 100,
+        maxDelayMs: 1000,
+        flush: async () => {
+          throw Error("sink failed");
+        },
+      });
+      batcher.add("nobody waits", { flush: true });
+      await jest.advanceTimersByTimeAsync(0);
+      await expect(batcher.flush()).rejects.toThrow("sink failed");
+      batcher.add("two wait");
+      await Promise.all([
+        expect(batcher.flush()).rejects.toThrow("sink failed"),
+        expect(batcher.close()).rejects.toThrow("sink failed"),
+      ]);
+      jest.useRealTimers();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
   });
 
   it("goes on after a failed flush and reports it to its caller", async () => {

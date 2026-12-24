@@ -58,6 +58,12 @@ export type AdaptiveAsyncBatcherFlushStats = {
 
 export type AdaptiveAsyncBatcher<T> = {
   add(item: T, options?: AddToAdaptiveBatchOptions): void;
+  // Starts flushing what is buffered, without waiting for it.  Use this, not
+  // "void flush()": a call of flush() waits for the newest batch even if
+  // nothing is buffered, so with a stuck sink such calls pile up in memory.
+  startFlush(): void;
+  // Waits until everything added so far is flushed; rejects if the newest
+  // batch failed.
   flush(): Promise<void>;
   close(): Promise<void>;
   snapshot(): AdaptiveAsyncBatcherSnapshot;
@@ -170,7 +176,7 @@ export function createAdaptiveAsyncBatcher<T>({
     timer = setTimeout(() => {
       timer = null;
       scheduledDelayMs = 0;
-      void flushBuffered();
+      startFlush();
     }, scheduledDelayMs);
     timer.unref?.();
   }
@@ -186,6 +192,9 @@ export function createAdaptiveAsyncBatcher<T>({
       resolve = res;
       reject = rej;
     });
+    // Most batches have nobody who waits for them.  This is the only reaction
+    // that isn't from a caller of flush() or close(), who still get the error.
+    promise.catch(() => {});
     return { items: [], bytes: 0, delayMs, promise, resolve, reject };
   }
 
@@ -269,21 +278,19 @@ export function createAdaptiveAsyncBatcher<T>({
     }
   }
 
-  async function flushBuffered(): Promise<void> {
+  function startFlush(): void {
     const pendingDelayMs = clearTimer();
-    if (batch.length > 0) {
-      const items = batch;
-      const itemsBytes = batchBytes;
-      batch = [];
-      batchBytes = 0;
-      newest = enqueue(items, itemsBytes, pendingDelayMs);
-      if (flushInFlight) {
-        dropOldestWaiting();
-      } else {
-        void flushWaiting();
-      }
+    if (batch.length === 0) return;
+    const items = batch;
+    const itemsBytes = batchBytes;
+    batch = [];
+    batchBytes = 0;
+    newest = enqueue(items, itemsBytes, pendingDelayMs);
+    if (flushInFlight) {
+      dropOldestWaiting();
+    } else {
+      void flushWaiting();
     }
-    await newest;
   }
 
   return {
@@ -297,19 +304,23 @@ export function createAdaptiveAsyncBatcher<T>({
         batch.length >= maxItems ||
         batchBytes >= maxBytes
       ) {
-        void flushBuffered();
+        startFlush();
         return;
       }
       ensureTimer();
     },
 
+    startFlush,
+
     async flush(): Promise<void> {
-      await flushBuffered();
+      startFlush();
+      await newest;
     },
 
     async close(): Promise<void> {
       closed = true;
-      await flushBuffered();
+      startFlush();
+      await newest;
     },
 
     snapshot(): AdaptiveAsyncBatcherSnapshot {
