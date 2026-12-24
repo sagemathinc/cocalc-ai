@@ -209,6 +209,8 @@ export interface CustomizeState {
   i18n?: List<Locale>;
 
   lite?: boolean;
+  // CoCalc Lite: why documents can't be changed or opened there
+  lite_persist_problem?: string;
   exam_mode?: boolean;
   terminal_enabled?: boolean;
   account_id?: string;

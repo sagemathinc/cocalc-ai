@@ -20,18 +20,23 @@ import {
   type PostRebootRecords,
 } from "@cocalc/conat/persist/durability-records";
 import { data, syncFiles } from "@cocalc/backend/data";
-import { ownerOfLocalPath } from "@cocalc/conat/persist/util";
+import { MAX_GLOBAL, ownerOfLocalPath } from "@cocalc/conat/persist/util";
 import { isSqliteSyncError } from "@cocalc/conat/persist/storage";
 import { spawn } from "node:child_process";
 import { DATABASE_SYNC_SOURCE, DatabaseSync } from "@cocalc/backend/sqlite";
 import {
   evaluateRecordsGate,
+  RECORDS_BASE_NAME,
   writeAllSync,
   type GateOptions,
   type RecordsGate,
 } from "./persist-records-root";
 
 const logger = getLogger("persist:durability");
+
+// the check of a stream that was left in the middle of a write needs it
+// (persist-verified-eviction.ts)
+export const PYTHON = "/usr/bin/python3";
 
 export function sha256Hex(data: string): string {
   return createHash("sha256").update(data).digest("hex");
@@ -577,6 +582,24 @@ function settleMaintenanceWriteError(
 // streams), and shared by the records and persistStartupCheck.  It never
 // throws: a failure is a refusal (and a page), and the process stays up.
 let gate: RecordsGate | undefined;
+
+// CoCalc Lite (and Plus): the records are in <dataDir>/persist-durability, with
+// the checks for one person's own machine (persist-records-root.ts, LITE), and
+// fewer open files are enough.  Only this call does that, no environment
+// variable, and only before anything has used the records: what was decided for
+// a process stays.
+let liteBase: string | undefined;
+export function usePersistRecordsForLite({
+  dataDir,
+}: {
+  dataDir: string;
+}): void {
+  if (liteBase != null || gate != null || records != null) {
+    throw Error("the place of the persist durability records is already decided");
+  }
+  liteBase = posix.join(posix.resolve(dataDir), RECORDS_BASE_NAME);
+}
+
 export function persistRecordsGate(
   options: GateOptions = {},
 ): RecordsGate {
@@ -586,6 +609,7 @@ export function persistRecordsGate(
       g = evaluateRecordsGate({
         stateDir: persistStateDir(),
         dataDir: data,
+        liteBase,
         ...options,
       });
     } catch (err) {
@@ -597,7 +621,13 @@ export function persistRecordsGate(
       if (!g.ok) {
         logger.error(
           "PERSIST ALERT (page): the durability records root is refused, so disk-backed persist streams are refused on this host until fixed (finding 028)",
-          { code: g.code, reason: g.reason, base: g.base, t1: g.t1 },
+          {
+            code: g.code,
+            reason: g.reason,
+            base: g.base,
+            state_dir: g.state_dir,
+            t1: g.t1,
+          },
         );
       } else {
         logger.info("persist: durability records root", recordsDiagnostics(g));
@@ -606,6 +636,12 @@ export function persistRecordsGate(
             prune_errors: g.prune_errors,
             detail: g.prune_error_detail,
           });
+        }
+        if (g.moved) {
+          logger.warn(
+            "persist: the durability records' folder has another dev/ino than when it was made",
+            { root: g.root, root_dev: g.root_dev, root_ino: g.root_ino },
+          );
         }
         if (g.overrides.length > 0) {
           logger.warn("persist: durability records root overrides (tests only; finding 028)", {
@@ -741,11 +777,20 @@ export function persistDurabilityRecords(): DurabilityRecords {
 //   cached result the records were built from (persistRecordsGate);
 // - the NOFILE soft limit must cover SQLite's fds for every stream (db, -wal,
 //   -shm) plus our short-lived barrier fds: >= 3 x MAX_GLOBAL + margin.
-export const MIN_NOFILE = 3 * 10_000 + 1024;
+const NOFILE_MARGIN = 1024;
+export const MIN_NOFILE = 3 * MAX_GLOBAL + NOFILE_MARGIN;
+// CoCalc Lite: one person.  Storage opens at most this many databases at a time
+// (maxDiskStreams), so that the minimum is enough for all of them.
+export const LITE_MAX_STREAMS = 1000;
+export const LITE_MIN_NOFILE = Math.max(
+  4096,
+  3 * LITE_MAX_STREAMS + NOFILE_MARGIN,
+);
 
 export function checkNofile(
   readLimits: () => string = () => fs.readFileSync("/proc/self/limits", "utf8"),
   min: number = MIN_NOFILE,
+  streams: number = MAX_GLOBAL,
 ): string | undefined {
   let text: string;
   try {
@@ -757,7 +802,7 @@ export function checkNofile(
   if (m == null) return "NOFILE: can't parse /proc/self/limits";
   const soft = m[1] === "unlimited" ? Infinity : Number(m[1]);
   if (!(soft >= min)) {
-    return `NOFILE soft limit ${m[1]} is below ${min} (3 fds per stream x 10,000 streams + margin)`;
+    return `NOFILE soft limit ${m[1]} is below ${min} (3 fds per stream x ${streams.toLocaleString("en-US")} streams + margin)`;
   }
   return undefined;
 }
@@ -765,6 +810,10 @@ export function checkNofile(
 type StartupResult = {
   ok: boolean;
   reason?: string;
+  // Lite only: the reason for the person whose machine it is
+  message?: string;
+  // Lite only: how many databases storage may have open
+  maxDiskStreams?: number;
   overrides?: string[];
   records?: ReturnType<typeof recordsDiagnostics>;
 };
@@ -775,6 +824,7 @@ type StartupResult = {
 // to the context explicitly; no env var, config or global lowers it.
 export function makePersistStartupCheck(
   nofileMinimum: number,
+  streams?: number,
 ): (() => StartupResult) & { reset: () => void } {
   let cached: StartupResult | undefined;
   const check = () => {
@@ -786,7 +836,7 @@ export function makePersistStartupCheck(
         ? `durability records root refused (${g.code}): ${g.reason}`
         : refusing
           ? "durability records can't be set up"
-          : checkNofile(undefined, nofileMinimum);
+          : checkNofile(undefined, nofileMinimum, streams);
       cached = {
         ok: reason == null,
         ...(reason == null ? {} : { reason }),
@@ -809,20 +859,73 @@ export function makePersistStartupCheck(
 }
 
 const productionStartupCheck = makePersistStartupCheck(MIN_NOFILE);
+const liteStartupCheck = makePersistStartupCheck(
+  LITE_MIN_NOFILE,
+  LITE_MAX_STREAMS,
+);
+let liteResult: StartupResult | undefined;
 export function persistStartupCheck(): StartupResult {
-  return productionStartupCheck();
+  if (liteBase == null) return productionStartupCheck();
+  if (liteResult == null) {
+    const result = liteStartupCheck();
+    liteResult = result.ok
+      ? { ...result, maxDiskStreams: LITE_MAX_STREAMS }
+      : { ...result, message: liteMessage(result.reason) };
+  }
+  return liteResult;
+}
+
+const LITE_REFUSED =
+  "Notebooks, chats and other documents can only be read, because their changes can't be stored safely on this computer";
+
+function liteMessage(reason?: string): string {
+  const files = /^NOFILE soft limit (\S+) is below (\d+)/.exec(reason ?? "");
+  return files != null
+    ? `${LITE_REFUSED}: this program may have only ${files[1]} files open, and needs ${files[2]}. Raise the limit ("ulimit -n ${files[2]}"), then start CoCalc again.`
+    : `${LITE_REFUSED}: ${reason}`;
+}
+
+// CoCalc Lite: what the person has to know about it, or undefined.  To be called
+// once, before the persist server opens anything: a stream that a killed process
+// left in the middle of a write is only opened after a check that needs python3.
+export function litePersistProblem(
+  hasPython: () => boolean = () => fs.existsSync(PYTHON),
+): string | undefined {
+  const { ok, message } = persistStartupCheck();
+  if (!ok) return message;
+  try {
+    const dirty = posix.join(persistDurabilityRecords().root, "dirty");
+    // (a folder for each stream; it stays, empty, after a complete write)
+    const left = fs
+      .readdirSync(dirty)
+      .some((key) =>
+        fs
+          .readdirSync(posix.join(dirty, key))
+          .some((name) => !name.endsWith(".tmp")),
+      );
+    if (!left || hasPython()) return;
+  } catch (err) {
+    if ((err as any)?.code !== "ENOENT") {
+      logger.warn("lite: can't look for unfinished writes", { err: `${err}` });
+    }
+    return;
+  }
+  return `CoCalc was stopped in the middle of a write. Some documents stay read-only until they are checked, and the check needs ${PYTHON}, which is missing. Install it, or restart this computer; then start CoCalc again.`;
 }
 
 // tests only: the start-up result is evaluated again (the gate and the
 // records are kept: the context holds them)
 export function resetPersistStartupCheckForTests(): void {
   productionStartupCheck.reset();
+  liteStartupCheck.reset();
+  liteResult = undefined;
 }
 
 // tests only: a new gate and new records at the next use (the caller
 // re-installs the records in the context if it needs them there)
 export function resetPersistRecordsGateForTests(): void {
-  productionStartupCheck.reset();
+  resetPersistStartupCheckForTests();
+  liteBase = undefined;
   gate = undefined;
   records = undefined;
 }
