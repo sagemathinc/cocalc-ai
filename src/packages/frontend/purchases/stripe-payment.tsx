@@ -16,10 +16,11 @@ import {
   useStripe,
   useElements,
 } from "@stripe/react-stripe-js";
-import type {
-  CheckoutSessionSecret,
-  LineItem,
-  CustomerSessionSecret,
+import {
+  type CheckoutSessionSecret,
+  type LineItem,
+  type CustomerSessionSecret,
+  PAYMENT_NOT_STARTED,
 } from "@cocalc/util/stripe/types";
 import {
   useCallback,
@@ -108,6 +109,50 @@ function retryDelayFromError(err: unknown, fallbackMs: number): number {
   return fallbackMs;
 }
 
+// The server says that the payment still needs something from the person: the
+// card was declined, or the bank wants a confirmation. Waiting doesn't help.
+function isNotPaid(err: unknown): boolean {
+  return /status=requires_(payment_method|action|confirmation)\b/.test(
+    `${err}`,
+  );
+}
+
+const NOT_PAID =
+  "Your payment was not completed: your card was declined, or your bank wants you to confirm the payment. You can finish or cancel it in the payment status panel. Please do that before you try again.";
+
+function isCanceled(err: unknown): boolean {
+  return /status=canceled\b/.test(`${err}`);
+}
+
+const CANCELED =
+  "This payment was canceled, and nothing was bought. You can try again.";
+
+// Whether it is certain that this purchase didn't charge anything and won't.
+function isNothingCharged(err: any): boolean {
+  return (
+    err?.code === PAYMENT_NOT_STARTED ||
+    ["failed", "canceled", "expired"].includes(err?.billing_authority_status)
+  );
+}
+
+// The key of the current purchase. It stays the same while we don't know how
+// the purchase ended, so that another try can't charge a second time.
+function usePurchaseKey() {
+  const current = useRef<{ purchase: string; key: string } | null>(null);
+  return {
+    get: (purchase: object): string => {
+      const s = JSON.stringify(purchase);
+      if (current.current?.purchase !== s) {
+        current.current = { purchase: s, key: uuid() };
+      }
+      return current.current.key;
+    },
+    reset: () => {
+      current.current = null;
+    },
+  };
+}
+
 async function processCreatedPaymentIntent(payment_intent?: string) {
   if (!payment_intent) {
     throw Error("payment intent was not returned by checkout");
@@ -122,6 +167,14 @@ async function processCreatedPaymentIntent(payment_intent?: string) {
       });
       return;
     } catch (err) {
+      if (isCanceled(err)) {
+        throw Object.assign(Error(CANCELED), { code: PAYMENT_NOT_STARTED });
+      }
+      if (isNotPaid(err)) {
+        // It can still be paid, so this has no code: until it is canceled,
+        // another try leads to this payment, not to a second one.
+        throw Error(NOT_PAID);
+      }
       lastError = err;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
@@ -200,6 +253,7 @@ function StripePaymentInner({
   const visitorCountry = useTypedRedux("customize", "country");
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const safeLineItems = lineItems ?? [];
+  const purchaseKey = usePurchaseKey();
 
   useEffect(() => {
     if (!stripeEnabled) {
@@ -291,20 +345,28 @@ function StripePaymentInner({
                       setLoading(true);
                       onSubmittingChange?.(true);
                       await runFreshAuthAction(async () => {
-                        const paymentIntent = await createPaymentIntent({
+                        const purchase = {
                           description,
                           lineItems: safeLineItems,
                           purpose,
                           metadata,
+                        };
+                        const paymentIntent = await createPaymentIntent({
+                          ...purchase,
+                          idempotency_key: purchaseKey.get(purchase),
                         });
                         await processCreatedPaymentIntent(
                           paymentIntent.payment_intent,
                         );
+                        purchaseKey.reset();
                         await onFinished?.(
                           stripeToMoney(totalStripe).toNumber(),
                         );
                       });
                     } catch (err) {
+                      if (isNothingCharged(err)) {
+                        purchaseKey.reset();
+                      }
                       setError(`${err}`);
                     } finally {
                       onSubmittingChange?.(false);
@@ -699,6 +761,13 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         },
       });
 
+      if (error?.type === "card_error" || error?.type === "validation_error") {
+        // Not paid, so there is nothing to process. The person can correct it
+        // and try again.
+        setMessage(error.message ?? NOT_PAID);
+        return;
+      }
+
       try {
         await processPaymentIntents({
           payment_intent_id: paymentIntent.id,
@@ -718,7 +787,13 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         } catch (err) {
           console.warn("still failing to process payment", err);
           setMessage(
-            `Your payment appears to have gone through, but CoCalc has not yet recorded it. Please close this dialog and check the payment status panel. ${err}`,
+            isCanceled(err)
+              ? CANCELED
+              : isNotPaid(err)
+                ? NOT_PAID
+                : error
+                  ? `Your payment could not be confirmed. Please check the payment status panel before you try again. ${error.message ?? ""}`
+                  : `Your payment appears to have gone through, but CoCalc has not yet recorded it. Please close this dialog and check the payment status panel. ${err}`,
           );
           return;
           // still failing -- a backend maintenance task does
@@ -731,11 +806,7 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         onFinished?.();
         return;
       }
-      if (error.type === "card_error" || error.type === "validation_error") {
-        setMessage(error.message);
-      } else {
-        setMessage("An unexpected error occurred.");
-      }
+      setMessage("An unexpected error occurred.");
     } finally {
       setIsSubmitting(false);
     }
