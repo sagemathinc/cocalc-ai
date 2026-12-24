@@ -210,6 +210,7 @@ import {
 import {
   processResourceHealthField,
   startProcessResourceLogger,
+  unsentFields,
 } from "./process-resources";
 import { runnerConfigFromQuota } from "./run-quota";
 import { getProjectHostActivitySnapshot } from "./health-progress";
@@ -433,7 +434,11 @@ export async function main(
   logger.info("Local sqlite + changefeeds for UI data");
   initSqlite();
   const stopEventLoopStallMonitor = startProjectHostEventLoopStallMonitor();
-  const stopProcessResourceLogger = startProcessResourceLogger();
+  let resourceClient: ConatClient | undefined;
+  const stopProcessResourceLogger = startProcessResourceLogger({
+    name: "app",
+    counts: () => (resourceClient ? unsentFields(resourceClient) : {}),
+  });
   const hostId = resolveProjectHostId(_config.hostId);
   const healthState = { ready: false };
   let resolveStartupReady!: () => void;
@@ -507,6 +512,7 @@ export async function main(
     address: conatRouterUrl,
     systemAccountPassword: localConatPassword,
   });
+  resourceClient = conatClient;
   setConatServer(conatRouterUrl);
   if (contentDomain) {
     handleContentRequest = createContentOriginHandler({
