@@ -107,9 +107,31 @@ describe("what the owner is told", () => {
       last_push_at: at(10),
       last_restore_at: at(0),
       head_generation: 3,
+      home_bytes: 10e9,
+      disk_room_bytes: 50e9,
+      restore_started_instance: "a",
+      restored_instance: "a",
       error: null,
       ...fields,
     }) as CloudVolume;
+
+  test("a /home with no room on such a disk is told, as far as that is known", () => {
+    const told = (fields: Partial<CloudVolume>) =>
+      cloudHomeSaveHealth(volume({ home_bytes: 49e9, ...fields }))
+        .needs_larger_disk;
+    expect(told({})).toEqual({
+      home_bytes: 49e9,
+      needed_bytes: 53.9e9,
+      room_bytes: 50e9,
+    });
+    for (const unknown of [
+      { home_bytes: null },
+      { disk_room_bytes: null },
+      { restore_started_instance: "b" },
+    ]) {
+      expect(told(unknown)).toBeNull();
+    }
+  });
 
   test("the first failed save is told, a lasting one is told as such", () => {
     expect(cloudHomeSaveHealth(volume({}))).toEqual({
@@ -118,6 +140,7 @@ describe("what the owner is told", () => {
       why: null,
       lasting: false,
       waits_for: null,
+      needs_larger_disk: null,
     });
     const failing = { save_failing_since: at(20), error: "no network" };
     expect(cloudHomeSaveHealth(volume({ ...failing, attempts: 1 }))).toEqual({
@@ -126,6 +149,7 @@ describe("what the owner is told", () => {
       why: "no network",
       lasting: false,
       waits_for: null,
+      needs_larger_disk: null,
     });
     expect(
       cloudHomeSaveHealth(volume({ ...failing, attempts: 4 })).lasting,

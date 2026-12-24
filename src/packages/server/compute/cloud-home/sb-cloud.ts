@@ -100,8 +100,6 @@ export type SbCloudOutcome =
       unchanged?: true;
       /** a push's new data, from its --json summary (data_added) */
       added?: number;
-      /** the size of all files it saved (total_bytes_processed) */
-      total?: number;
     }
   | { kind: "stale"; found?: { generation?: number; snapshot?: string } }
   | { kind: "head-problem" }
@@ -256,13 +254,12 @@ export function classifySbCloudResult(
     json.head.generation >= 0
       ? { generation: json.head.generation, snapshot: json.head.snapshot }
       : undefined;
-  // a push's summary: only these two numbers, and only if well-formed
-  const size = (value: unknown) =>
-    Number.isSafeInteger(value) && (value as number) >= 0
-      ? (value as number)
-      : undefined;
-  const added = size(json.summary?.data_added);
-  const total = size(json.summary?.total_bytes_processed);
+  // a push's summary: only the one number, and only if well-formed. (Its
+  // total_bytes_processed isn't what the files need on a disk: a file with two hard
+  // links counts twice, and a sparse one with its holes.)
+  const dataAdded = json.summary?.data_added;
+  const added =
+    Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
   // These two exit codes win over whatever is printed: a person must look, so
   // nothing may turn them into something that is tried again.
   switch (result.exit_code) {
@@ -298,7 +295,6 @@ export function classifySbCloudResult(
       head,
       ...(json.unchanged === true ? { unchanged: true as const } : {}),
       ...(added == null ? {} : { added }),
-      ...(total == null ? {} : { total }),
     };
   }
   // Only stderr, sanitized as a whole BEFORE anything else looks at it;

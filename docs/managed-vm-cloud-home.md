@@ -203,7 +203,8 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   the hub's process. After a restart of the hub, or for a repeated push, start
   again. Each is numbered on the row (`push_attempt`, `init_attempt`), and only the
   latest one can be recorded. That doesn't stop an older command that is still on its
-  way to the VM: the caller must run one at a time.
+  way to the VM: the caller must run one at a time, and on the VM a run waits until an
+  earlier one has ended ([Restoring and saving](#restoring-and-saving)).
 - An init is recorded only by `recordCloudVolumeInitialized`, after the hub has read
   once more that there is no HEAD. Both init functions say what to do if they didn't
   permit or record it. `superseded`: stop, the VM has another server, is being
@@ -286,12 +287,29 @@ there is no `/home` yet, never an empty one:
   next start is a new server;
 - `superseded`: the VM has another server now, or is being deleted. Do nothing.
 
-Before the pull, the files' size at the last save (`home_bytes`) is compared with the
-disk. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
+Before the pull, what the files take on a disk (`home_bytes`, measured on the server with
+`du` right after the last save) is compared with the room on this one. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
 is restored, and the message says how much room is needed. If the size isn't known
 (the hub never confirmed that save; the size of an older one says nothing about it),
 the tool's own check remains. It also refuses before it changes anything, but asks for
-no room to spare.
+no room to spare. If the hub's check was made, the tool's is left out
+(`--no-space-check`): it counts the holes of sparse files, so it can refuse what fits.
+
+So a home can be saved well and still be too large for the next start on a disk of the same
+size. The room on the server's disk is recorded at its start (`disk_room_bytes`), and
+`cloudHomeSaveHealth` says after each save whether that would be so (`needs_larger_disk`).
+The owner must be told while the VM still runs.
+
+**One run at a time, with an end of its own** (`sbCloudRunCommand`). The hub's SSH
+connection can be lost, or end at its time limit, while sb-cloud goes on. So the limit is
+also kept on the VM, up to half a minute shorter than the hub's, and then the whole
+process group is killed. A run holds a lock until everything it started has ended. The next
+one waits for that within its own time. It doesn't end the earlier one, because what that
+saves is needed too.
+
+A push may be killed at any moment: HEAD moves in one step. Only if that happens in the
+instant between that step and sb-cloud's own note of it does the next push take HEAD for
+someone else's (exit 3), and an operator has to look.
 
 **Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
 asks. The 15 minutes count from the end of the last save, or from the start of a push
@@ -327,6 +345,8 @@ since when saves fail, why (without anything secret), and when the last good sav
 `lasting` says when that isn't enough and the owner and the admins must be notified:
 after 5 failures in a row, or if someone has to act. It is read from the row, so a
 notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
+Before any VM gets a cloud `/home`, the notices must exist: one file that is too large ends
+all timed saves, and without a notice the owner learns of it only at the stop.
 
 ## The final save
 
@@ -340,7 +360,9 @@ deleted.** Nothing calls it yet.
 | may pass    | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop |
 | doesn't     | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | Stop at once: more time wouldn't help                                           |
 
-In every case the last good save is kept.
+In every case the last good save is kept. The second row also holds if the volume already
+waited for an operator before the stop: then nothing is tried, but that isn't "nothing to
+save".
 
 **The owner's agreement** (`agreeToLoseUnsaved`) stops a paid server although its save
 fails. The owner must be shown the time of the last good save, and it is stored what

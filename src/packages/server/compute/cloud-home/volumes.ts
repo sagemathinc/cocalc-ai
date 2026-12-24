@@ -96,7 +96,7 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
-  /** the size of the files in the save of head_generation, if known: see
+  /** what the files in the save of head_generation need on a disk, if known: see
    * homeBytesOf */
   home_bytes: number | null;
   /** the server whose final save is under way; the next four are about it */
@@ -116,6 +116,8 @@ export interface CloudVolume extends HubHeadVolume {
    * empty folder (null): see startCloudVolumeRestore */
   restore_started_instance: string | null;
   restore_started_snapshot: string | null;
+  /** the room for /home on that server's disk */
+  disk_room_bytes: number | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
   restore_failures: number;
@@ -136,8 +138,8 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   save_failing_since, save_waits_for, home_bytes, stop_instance,
   stop_attempt_at, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   unpaid_day, unpaid_ms, unpaid_usd, unpaid_instance, unpaid_counted_at,
-  restore_started_instance, restore_started_snapshot, restore_failed_instance,
-  restore_failed_at, restore_failures, last_push_at, last_push_bytes,
+  restore_started_instance, restore_started_snapshot, disk_room_bytes,
+  restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
   error`;
 
@@ -155,6 +157,7 @@ function fromRow(row: any): CloudVolume {
     push_attempt: Number(row.push_attempt ?? 0),
     attempts: Number(row.attempts ?? 0),
     home_bytes: int(row.home_bytes),
+    disk_room_bytes: int(row.disk_room_bytes),
     unpaid_ms: Number(row.unpaid_ms ?? 0),
     unpaid_usd: Number(row.unpaid_usd ?? 0),
     restore_failures: Number(row.restore_failures ?? 0),
@@ -653,6 +656,8 @@ export async function startCloudVolumeRestore(
   id: string,
   instance: string,
   snapshot: string | null,
+  /** for /home on its disk, if known */
+  disk_room_bytes: number | null = null,
 ): Promise<"started" | "superseded" | "other-version"> {
   const { volume, vm, applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -663,6 +668,7 @@ export async function startCloudVolumeRestore(
     () => ({
       restore_started_instance: instance,
       restore_started_snapshot: snapshot,
+      disk_room_bytes,
     }),
   );
   if (applied) return "started";
@@ -707,7 +713,7 @@ export async function recordCloudVolumeEmptyStart(
   );
 }
 
-/** The size of the files in the save `head`: known only of the one that the hub
+/** What the files in the save `head` need on a disk: known only of the one that the hub
  * confirmed last. A newer one can have another size. */
 export function homeBytesOf(
   volume: Pick<CloudVolume, "head_generation" | "head_snapshot" | "home_bytes">,
@@ -872,7 +878,7 @@ export async function confirmCloudVolumeSave(
     /** the push says that the folder is what `reported` has, so it saved nothing */
     unchanged?: boolean;
     bytes_added: number;
-    /** the size of all files saved, if the VM reported it */
+    /** what the files take on the disk, if it could be measured */
     home_bytes?: number | null;
     duration_ms: number;
   },

@@ -436,16 +436,31 @@ describe("a save that fails while nobody pays", () => {
     120_000,
   );
 
+  /** On the VM a try ends a little before the time is over. The rest isn't enough for
+   * another one, so nothing but the end of that time follows. */
+  const untilStop = async (
+    server: FakeServer,
+    opts: Partial<FinalSaveOptions>,
+  ) => {
+    const first = await finalSave(server, opts);
+    if (first.action !== "keep-running") return first;
+    const wait = first.try_again_at!.valueOf() - Date.now();
+    expect(wait).toBeLessThan(2000);
+    await new Promise((done) => setTimeout(done, Math.max(0, wait) + 20));
+    return await finalSave(server, opts);
+  };
+
   test("one that takes long ends with the unpaid time, not after an hour", async () => {
     const { volume, server } = await saved();
     volume.say({ push: { sleep: 20 } });
     const began = Date.now();
     // $5 last 2 seconds
     const opts = { usd_per_hour: 9000, paidTimeLeft: unpaid };
-    expect(await finalSave(server, opts)).toMatchObject({
+    expect(await untilStop(server, opts)).toMatchObject({
       because: "no-credit",
     });
     expect(Date.now() - began).toBeLessThan(10_000);
+    expect(pushes(volume)).toBe(2);
   }, 30_000);
 
   test("credit that ends during a try: the try ends with it, and the rest counts", async () => {
@@ -458,9 +473,10 @@ describe("a save that fails while nobody pays", () => {
       return left;
     };
     expect(
-      await finalSave(server, { usd_per_hour: 9000, paidTimeLeft }),
+      await untilStop(server, { usd_per_hour: 9000, paidTimeLeft }),
     ).toMatchObject({ because: "no-credit" });
     expect((await volumeOf(vm)).unpaid_ms).toBeGreaterThanOrEqual(1900);
+    expect(pushes(volume)).toBe(2);
   }, 30_000);
 
   test("one that can't work isn't tried for an hour", async () => {

@@ -86,6 +86,10 @@ export function spareBytes(home_bytes: number): number {
   return Math.max(2e9, Math.ceil(home_bytes / 10));
 }
 
+/** The room that a server's disk must have for a restore. */
+export const bytesNeeded = (home_bytes: number) =>
+  home_bytes + spareBytes(home_bytes);
+
 /** What the owner is told about the saves of a running VM. */
 export interface CloudHomeSaveHealth {
   /** null: nothing was ever saved */
@@ -97,6 +101,27 @@ export interface CloudHomeSaveHealth {
    * whoever looks at the VM */
   lasting: boolean;
   waits_for: SaveWaitsFor | null;
+  /** The last good save has no room any more on a disk like the one that this server
+   * started with: the VM's next start would be refused. Tell the owner while it still
+   * runs, also if all saves work. */
+  needs_larger_disk: {
+    home_bytes: number;
+    needed_bytes: number;
+    room_bytes: number;
+  } | null;
+}
+
+function needsLargerDisk(
+  v: CloudVolume,
+): CloudHomeSaveHealth["needs_larger_disk"] {
+  const { home_bytes, disk_room_bytes: room_bytes } = v;
+  // (measured on an earlier server, or not at all)
+  if (v.restore_started_instance !== v.restored_instance) return null;
+  if (home_bytes === null || room_bytes === null) return null;
+  const needed_bytes = bytesNeeded(home_bytes);
+  return needed_bytes > room_bytes
+    ? { home_bytes, needed_bytes, room_bytes }
+    : null;
 }
 
 export function lastGoodSaveAt(
@@ -118,6 +143,7 @@ export function cloudHomeSaveHealth(v: CloudVolume): CloudHomeSaveHealth {
     lasting:
       failing && (!!v.save_waits_for || v.attempts >= RETRY_MAX_ATTEMPTS),
     waits_for: v.save_waits_for,
+    needs_larger_disk: needsLargerDisk(v),
   };
 }
 

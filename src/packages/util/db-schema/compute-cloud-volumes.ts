@@ -246,10 +246,15 @@ Table({
       type: "string",
       desc: "The save that restore_started_instance starts from. Null: an empty folder.",
     },
+    disk_room_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The room for /home on the disk of restore_started_instance before anything was restored. Null: not known.",
+    },
     home_bytes: {
       type: "integer",
       pg_type: "BIGINT",
-      desc: "The size of all files in the save of head_generation, as they are on a disk (not what R2 stores): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
+      desc: "What the files in the save of head_generation need on a disk, measured on the server right after its push (a file with several hard links counts once, a sparse one without its holes): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
     },
     save_failing_since: {
       type: "timestamp",
