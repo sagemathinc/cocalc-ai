@@ -184,7 +184,9 @@ describe("an incomplete provider stop", () => {
       observedStopped({ provider_stop_incomplete: true }),
     );
     await expect(work("reconcile")).rejects.toThrow(STOP_REACHED);
-    expect(observations).toContainEqual({ incomplete_stop_attempts: 1 });
+    expect(vmRow.metadata.provider_observation.incomplete_stop_attempts).toBe(
+      1,
+    );
     expect(stopProviderComputeVm).toHaveBeenCalledTimes(1);
   });
 
@@ -210,7 +212,7 @@ describe("an incomplete provider stop", () => {
     await work("reconcile");
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
     expect(vmRow.state).toBe("stopped");
-    expect(vmRow.error).toMatch(/may still be billed in full/);
+    expect(vmRow.error).toMatch(/has not confirmed that this VM stopped/);
 
     // later reconciles neither stop again nor rewrite the error
     updateComputeVm.mockClear();

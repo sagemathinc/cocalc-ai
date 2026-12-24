@@ -785,6 +785,29 @@ export async function signal(opts: { path: string; signal: string }) {
   return { identity: kernel.identity };
 }
 
+export async function haltKernelIf({
+  path,
+  identity,
+  kernel,
+}: {
+  path: string;
+  identity: string;
+  kernel: string;
+}): Promise<{ halted: boolean }> {
+  // (as in getKernelStatus, which gave out the identity)
+  const current = jupyterActions[ipynbPath(path)]?.jupyter_kernel;
+  if (
+    current == null ||
+    current.isClosed() ||
+    current.identity !== identity ||
+    current.name !== kernel
+  ) {
+    return { halted: false };
+  }
+  current.close();
+  return { halted: true };
+}
+
 export async function sendCommMessageToKernel({ path, msg }) {
   const kernel = getKernel(path);
   await kernel.sendCommMessageToKernel(msg);

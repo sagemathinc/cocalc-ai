@@ -753,6 +753,10 @@ export interface HostControlApi {
     /** Part of a restart: running agent turns resume after the next start.
      * Hosts that predate this ignore it, and their turns stay stopped. */
     resume_agent_turns?: boolean;
+    /** How long the caller waits for the answer. The host then answers a
+     * little earlier, with an error that says what is going on. Without it,
+     * the answer comes when the stop is done. */
+    caller_timeout_ms?: number;
   }) => Promise<HostCreateProjectResponse>;
   getProjectStatus: (opts: {
     project_id: string;

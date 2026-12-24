@@ -117,6 +117,7 @@ import {
   getLro,
   updateLro,
 } from "@cocalc/server/lro/lro-db";
+import { publishStoredLroSummary } from "@cocalc/server/lro/publish-stored";
 import { publishLroEvent, publishLroSummary } from "@cocalc/server/lro/stream";
 import { lroStreamName } from "@cocalc/conat/lro/names";
 import { SERVICE as PERSIST_SERVICE } from "@cocalc/conat/persist/util";
@@ -1239,16 +1240,8 @@ async function reconfigureCourseProjectsLocal({
     status: "queued",
   });
   if (created) {
-    await publishLroSummary({
-      scope_type: op.scope_type,
-      scope_id: op.scope_id,
-      summary: op,
-    }).catch((err) =>
-      log.warn("unable to publish initial course reconfiguration LRO", {
-        op_id: op.op_id,
-        err: `${err}`,
-      }),
-    );
+    // Not awaited: the operation is stored, and its worker can start now.
+    void publishStoredLroSummary(op);
     triggerCourseReconfigureLroWorker();
   }
   return {
@@ -1329,11 +1322,8 @@ async function cancelCourseReconfigureOperationLocal(opts: {
     if_status: ["queued", "running"],
   });
   if (updated) {
-    await publishLroSummary({
-      scope_type: updated.scope_type,
-      scope_id: updated.scope_id,
-      summary: updated,
-    });
+    // Not awaited: the cancel is stored.
+    void publishStoredLroSummary(updated);
   }
 }
 
@@ -5732,11 +5722,8 @@ export async function hardDeleteProject({
       err: `${err}`,
     });
   });
-  await publishLroSummary({
-    scope_type: op.scope_type,
-    scope_id: op.scope_id,
-    summary: op,
-  });
+  // Not awaited: the delete is accepted and stored.
+  void publishStoredLroSummary(op);
   publishLroEvent({
     scope_type: op.scope_type,
     scope_id: op.scope_id,

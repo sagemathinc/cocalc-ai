@@ -2344,6 +2344,7 @@ describe("startProjectOnHost placement", () => {
     expect(stopProject).toHaveBeenCalledWith({
       project_id: "proj-1",
       runtime_lifecycle_revision: 7,
+      caller_timeout_ms: 30_000,
     });
 
     // A restart asks the host to resume the agent turns the stop cuts off.
@@ -2353,6 +2354,7 @@ describe("startProjectOnHost placement", () => {
     });
     expect(stopProject).toHaveBeenLastCalledWith({
       project_id: "proj-1",
+      caller_timeout_ms: 30_000,
       runtime_lifecycle_revision: 8,
       resume_agent_turns: true,
     });

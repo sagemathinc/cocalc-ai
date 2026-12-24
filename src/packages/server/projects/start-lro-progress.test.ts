@@ -2,6 +2,7 @@ export {};
 
 import { EventEmitter } from "events";
 
+let getLroClientMock: jest.Mock;
 let getLroStreamMock: jest.Mock;
 let updateLroMock: jest.Mock;
 let publishLroSummaryMock: jest.Mock;
@@ -41,9 +42,9 @@ jest.mock("@cocalc/backend/logger", () => ({
   })),
 }));
 
-jest.mock("@cocalc/backend/conat", () => ({
+jest.mock("@cocalc/server/lro/route", () => ({
   __esModule: true,
-  conat: jest.fn(() => ({})),
+  getLroClient: (...args: any[]) => getLroClientMock(...args),
 }));
 
 jest.mock("@cocalc/conat/lro/client", () => ({
@@ -66,6 +67,7 @@ describe("mirrorStartLroProgress", () => {
     jest.resetModules();
     jest.useRealTimers();
     delete process.env.COCALC_START_LRO_PROGRESS_STREAM_TIMEOUT_MS;
+    getLroClientMock = jest.fn(async () => ({}));
     getLroStreamMock = jest.fn();
     updateLroMock = jest.fn(async ({ op_id, progress_summary }) => ({
       op_id,
@@ -185,8 +187,114 @@ describe("mirrorStartLroProgress", () => {
     await jest.advanceTimersByTimeAsync(1);
     await mirror;
     resolveOpening?.(stream);
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(0);
 
     expect(stream.closeCalls).toBe(1);
+  });
+
+  it("opens the stream over the client chosen for the whole operation", async () => {
+    const client = { name: "project host client" };
+    getLroClientMock.mockResolvedValue(client);
+    getLroStreamMock.mockResolvedValue(new FakeStream());
+    const { mirrorStartLroProgress } = await import("./start-lro-progress");
+
+    const close = await mirrorStartLroProgress({
+      project_id: "proj-1",
+      op_id: "op-1",
+    });
+    await close();
+
+    expect(getLroClientMock).toHaveBeenCalledWith({
+      scope_type: "project",
+      scope_id: "proj-1",
+    });
+    expect(getLroStreamMock).toHaveBeenCalledTimes(1);
+    expect(getLroStreamMock.mock.calls[0][0].client).toBe(client);
+    expect(getLroStreamMock.mock.calls[0][0].bootstrapRetry).toBe(false);
+  });
+
+  it("counts the route lookup in the opening timeout and opens nothing late", async () => {
+    jest.useFakeTimers();
+    process.env.COCALC_START_LRO_PROGRESS_STREAM_TIMEOUT_MS = "2000";
+    let resolveClient!: (client: any) => void;
+    getLroClientMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveClient = resolve;
+      }),
+    );
+    const { mirrorStartLroProgress } = await import("./start-lro-progress");
+
+    let started = false;
+    const mirror = mirrorStartLroProgress({
+      project_id: "proj-1",
+      op_id: "op-1",
+    }).then((close) => {
+      started = true;
+      return close;
+    });
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(started).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(started).toBe(true);
+    await (
+      await mirror
+    )();
+
+    resolveClient({});
+    await jest.advanceTimersByTimeAsync(10);
+    expect(getLroStreamMock).not.toHaveBeenCalled();
+  });
+
+  it("closing waits for a pending summary and survives its failure", async () => {
+    const stream = new FakeStream();
+    getLroStreamMock.mockResolvedValue(stream);
+    let failPublish!: (err: Error) => void;
+    publishLroSummaryMock = jest.fn(
+      () =>
+        new Promise((_, reject) => {
+          failPublish = reject;
+        }),
+    );
+    const { mirrorStartLroProgress } = await import("./start-lro-progress");
+    const close = await mirrorStartLroProgress({
+      project_id: "proj-1",
+      op_id: "op-1",
+    });
+    stream.push({ type: "progress", ts: 1, phase: "start", message: "start" });
+
+    let closed = false;
+    const closing = close().then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+    expect(stream.closeCalls).toBe(1);
+    expect(closed).toBe(false);
+
+    failPublish(new Error("timeout"));
+    await closing;
+    expect(closed).toBe(true);
+    expect(publishLroSummaryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays closed, and can be closed, after its client goes away", async () => {
+    const stream = new FakeStream();
+    getLroStreamMock.mockResolvedValue(stream);
+    const { mirrorStartLroProgress } = await import("./start-lro-progress");
+    const close = await mirrorStartLroProgress({
+      project_id: "proj-1",
+      op_id: "op-1",
+    });
+
+    // as when the client of the project's host is closed for good
+    stream.emit("closed");
+    stream.push({ type: "progress", ts: 1, phase: "start", message: "start" });
+    await new Promise((resolve) => setImmediate(resolve));
+    await close();
+
+    expect(getLroClientMock).toHaveBeenCalledTimes(1);
+    expect(getLroStreamMock).toHaveBeenCalledTimes(1);
+    expect(updateLroMock).not.toHaveBeenCalled();
+    expect(publishLroSummaryMock).not.toHaveBeenCalled();
   });
 });
