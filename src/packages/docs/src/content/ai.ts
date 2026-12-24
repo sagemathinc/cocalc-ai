@@ -335,6 +335,9 @@ longer connected, the chat uses your only connected subscription, or asks you
 which one if you have several. It does not change to an API key or to CoCalc
 Membership.
 
+Your default subscription is the first one you connected. If you disconnect it,
+the next one you sign in to becomes the default.
+
 ## Choose the payment source for a thread
 
 Connecting credentials makes them available. On hosted CoCalc, each thread
