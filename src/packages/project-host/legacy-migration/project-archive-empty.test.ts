@@ -204,15 +204,20 @@ describe("legacy project restore of an archive with no files", () => {
     expect(backupExempt).toEqual([]);
   });
 
-  it.each(["cut", "damaged"])(
+  it.each([
+    // Which error comes is a matter of timing: tar's own, or, if tar was done
+    // before it was ended, the decompressor's.
+    ["cut", /tar failed with code|unexpected end of file/],
+    ["damaged", /tar failed with code/],
+  ])(
     "fails for the %s archive, leaving the home alone",
-    async (name) => {
+    async (name, error) => {
       const restore = async (archive: string) =>
         await handlers.restoreProjectArchive({
           project_id: "00000000-0000-4000-8000-000000000136",
           download: { url: `${base}/${archive}` } as any,
         });
-      await expect(restore(name)).rejects.toThrow(/tar failed with code/);
+      await expect(restore(name)).rejects.toThrow(error);
       expect(readdirSync(home).sort()).toEqual([".snapshots", "new-work.txt"]);
       expect(projectSnapshots).toEqual([]);
       expect(backupExempt).toEqual([]);
