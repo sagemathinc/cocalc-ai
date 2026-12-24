@@ -5318,13 +5318,10 @@ export class JupyterActions extends JupyterActions0 {
   loadFromDisk = async ({
     diskRead,
     expectedRtcVersion,
-    deterministicCellIds = false,
     skipIf,
   }: {
     diskRead?: DiskIpynbRead;
     expectedRtcVersion?: string;
-    // Loading into an empty live notebook: see withDeterministicCellIds.
-    deterministicCellIds?: boolean;
     // Checked after the (slow) import, just before the live cells are
     // replaced.
     skipIf?: () => boolean;
@@ -5337,10 +5334,9 @@ export class JupyterActions extends JupyterActions0 {
       this.runDebug("ipynb.load.empty");
       return;
     }
-    let { ipynb } = await this.syncdb.fs.jupyterImportIpynb!(read.ipynb);
-    if (deterministicCellIds) {
-      ipynb = withDeterministicCellIds(ipynb);
-    }
+    const imported = await this.syncdb.fs.jupyterImportIpynb!(read.ipynb);
+    // Every open tab loads a change of the file, often at the same moment.
+    const ipynb = withDeterministicCellIds(imported.ipynb);
     if (
       expectedRtcVersion != null &&
       (this.hasPendingIpynbChanges() ||
@@ -5670,7 +5666,6 @@ export class JupyterActions extends JupyterActions0 {
         if (await this.diskIsIpynbSave(read, patchSeq)) return;
         await this.loadFromDisk({
           diskRead: read,
-          deterministicCellIds: intoEmptyRtc,
           skipIf: hydratedByPeer,
         });
       }
