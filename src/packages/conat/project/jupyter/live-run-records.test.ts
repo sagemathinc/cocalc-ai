@@ -27,6 +27,7 @@ function memoryStore() {
   const records: { [key: string]: any } = {};
   const writes: string[] = [];
   const ttls = new Map<string, number>();
+  const listeners: ((change) => void)[] = [];
   return {
     records,
     writes,
@@ -40,6 +41,18 @@ function memoryStore() {
     },
     delete: (key: string) => {
       delete records[key];
+    },
+    has: (key: string) => records[key] !== undefined,
+    on: (_event: string, f: (change) => void) => {
+      listeners.push(f);
+    },
+    // the server starts again, and this wasn't saved yet
+    lose: (unsaved: string[] = []) => {
+      const lost = Object.keys(records).filter((key) => !unsaved.includes(key));
+      for (const key of lost) delete records[key];
+      for (const key of lost) {
+        for (const f of listeners) f({ key, value: undefined });
+      }
     },
   };
 }
@@ -153,6 +166,83 @@ describe("the records of a run", () => {
     await removed;
     expect(getJupyterLiveRun(store, "s")).toMatchObject({ done: true });
     expect(getJupyterLiveRun(store, "s")!.batches.length).toBe(250);
+  });
+});
+
+describe("a run that goes on when the store is lost", () => {
+  const older = (store) => store.records[runKey("r")];
+
+  it("shows what comes after it, and says what is missing", () => {
+    const { store, writer } = write(50);
+    // (this server doesn't tell)
+    for (const key in store.records) delete store.records[key];
+    for (let i = 51; i <= 60; i++) writer.add([text(`${i}`)]);
+    const after = Array.from({ length: 10 }, (_, i) => 51 + i);
+    const run = getJupyterLiveRun(store, "r")!;
+    expect(run).toMatchObject({ first_seq: 51, last_seq: 60, done: false });
+    expect(seqs(run)).toEqual(after);
+    // who has all before goes on, and who hasn't is told
+    expect(seqs(jupyterLiveRunPage(run, 50))).toEqual(after);
+    expect(() => jupyterLiveRunPage(run, 0)).toThrow("not kept anymore");
+    writer.finish();
+    expect(getJupyterLiveRun(store, "r")).toMatchObject({ done: true });
+    // older readers have everything in one record
+    expect(older(store)).toMatchObject({ done: true });
+    expect(older(store).batches.length).toBe(60);
+  });
+
+  it("is right also if there is no more output", async () => {
+    const { store, writer } = write(50);
+    store.lose();
+    await Promise.resolve();
+    const run = getJupyterLiveRun(store, "r")!;
+    expect(run).toMatchObject({ first_seq: 51, last_seq: 50, batches: [] });
+    expect(() => jupyterLiveRunPage(run, 0)).toThrow("not kept anymore");
+    expect(older(store).batches.length).toBeGreaterThan(0);
+    writer.finish();
+    expect(getJupyterLiveRun(store, "r")).toMatchObject({ done: true });
+  });
+
+  it("has what was not saved yet", async () => {
+    const { store } = write(50);
+    store.lose([headKey("r"), batchKey(49), batchKey(50)]);
+    await Promise.resolve();
+    const run = getJupyterLiveRun(store, "r")!;
+    expect(run.first_seq).toBe(49);
+    expect(seqs(run)).toEqual([49, 50]);
+  });
+
+  it("is right for older readers also after what they get at most", async () => {
+    const { store, writer } = write(600);
+    store.lose();
+    await Promise.resolve();
+    expect(older(store)).toMatchObject({ done: false });
+    expect(older(store).batches.length).toBe(500);
+    writer.finish();
+    expect(older(store)).toMatchObject({ done: true });
+    expect(older(store).batches.length).toBe(501);
+  });
+
+  it("is there again with its next output if it is lost twice", async () => {
+    const { store, writer } = write(50);
+    for (let i = 0; i < 2; i++) {
+      store.lose();
+      await Promise.resolve();
+    }
+    writer.add([text("51")]);
+    const run = getJupyterLiveRun(store, "r")!;
+    expect(run.first_seq).toBe(51);
+    expect(seqs(run)).toEqual([51]);
+    expect(older(store).batches.length).toBeGreaterThan(0);
+  });
+
+  it("isn't written again after it is removed", async () => {
+    const { store, writer } = write(5);
+    writer.finish();
+    await writer.remove();
+    store.lose();
+    await Promise.resolve();
+    expect(store.records).toEqual({});
   });
 });
 

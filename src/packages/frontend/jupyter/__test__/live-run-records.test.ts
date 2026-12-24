@@ -71,6 +71,8 @@ function makeActions() {
     delete: (key: string) => {
       delete records[key];
     },
+    has: (key: string) => records[key] !== undefined,
+    on: () => {},
   };
   actions.refreshKernelStatus = jest.fn(async () => {});
   actions.scheduleKernelStatusRefresh = jest.fn();

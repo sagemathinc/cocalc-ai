@@ -103,6 +103,9 @@ type LiveRunRecords = Pick<
   "set" | "delete" | "getAll"
 >;
 
+type LiveRunWriterStore = LiveRunRecords &
+  Pick<DKV<JupyterLiveRunRecord>, "has" | "on">;
+
 export interface JupyterLiveRunLimits {
   // of one run (all runs of a notebook that have ended: see prune below)
   maxBytes: number;
@@ -208,10 +211,11 @@ class OlderReaders {
   private outputs = 0;
   private omitted?: JupyterLiveRunBatch;
   private nextWrite = 0;
+  private done = false;
   private timer?: ReturnType<typeof setTimeout>;
 
   constructor(
-    private readonly store: LiveRunRecords,
+    private readonly store: LiveRunWriterStore,
     private readonly run: { path: string; run_id: string },
   ) {
     this.write(false);
@@ -256,9 +260,17 @@ class OlderReaders {
     clearTimeout(this.timer);
   };
 
+  // if it was lost with the store
+  restore = (): void => {
+    if (!this.store.has(jupyterLiveRunKey(this.run))) {
+      this.write(this.done);
+    }
+  };
+
   private write = (done: boolean): void => {
     clearTimeout(this.timer);
     this.timer = undefined;
+    this.done = done;
     this.store.set(jupyterLiveRunKey(this.run), {
       ...this.run,
       batches: [...this.batches],
@@ -270,6 +282,27 @@ class OlderReaders {
   };
 }
 
+// Which key is gone from a store. All writers of a store have one listener
+// together: there is one for each run of the last minute.
+type LostListener = (key: string) => void;
+const lostListeners = new WeakMap<LiveRunWriterStore, Set<LostListener>>();
+
+function onLost(store: LiveRunWriterStore, listener: LostListener) {
+  let listeners = lostListeners.get(store);
+  if (listeners == null) {
+    const all = (listeners = new Set<LostListener>());
+    lostListeners.set(store, all);
+    store.on("change", ({ key, value }) => {
+      if (value !== undefined) return;
+      for (const f of all) f(key);
+    });
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 export class JupyterLiveRunWriter {
   private readonly key: string;
   private readonly limits: JupyterLiveRunLimits;
@@ -278,9 +311,11 @@ export class JupyterLiveRunWriter {
   private bytes = 0;
   private lastSeq = 0;
   private ended = false;
+  private checking = false;
+  private readonly stopListening: () => void;
 
   constructor(
-    private readonly store: LiveRunRecords,
+    private readonly store: LiveRunWriterStore,
     private readonly run: { path: string; run_id: string },
     limits?: Partial<JupyterLiveRunLimits>,
   ) {
@@ -288,9 +323,11 @@ export class JupyterLiveRunWriter {
     this.limits = { ...JUPYTER_LIVE_RUN_LIMITS, ...limits };
     this.writeHead();
     this.olderReaders = new OlderReaders(store, run);
+    this.stopListening = onLost(store, this.handleLost);
   }
 
   add = (mesgs: JupyterLiveRunMessage[]): JupyterLiveRunBatch => {
+    this.forgetLost();
     const seq = ++this.lastSeq;
     const batch: JupyterLiveRunBatch = {
       ...this.run,
@@ -323,18 +360,60 @@ export class JupyterLiveRunWriter {
       }
     }
     this.olderReaders.add(batch, bytes);
+    this.olderReaders.restore();
     return batch;
   };
 
   finish = (): void => {
+    this.forgetLost();
     this.ended = true;
     this.writeHead();
     this.olderReaders.finish();
   };
 
   remove = async (): Promise<void> => {
+    this.stopListening();
+    this.kept = [];
     this.olderReaders.close();
     await removeRuns(this.store, new Set([this.run.run_id]));
+  };
+
+  // The store is only in memory: when the server that has it starts again, it is
+  // empty, except for what is not saved yet. (The server also drops the oldest
+  // records if a store is too large.) The head must not promise what is lost,
+  // or readers wait for it, and don't see what comes after it.
+  private forgetLost = (): boolean => {
+    const isThere = ({ seq }) => this.store.has(batchKey(this.key, seq));
+    if (this.kept.length === 0 || isThere(this.kept[0])) return false;
+    let first = this.kept.length;
+    while (first > 0 && isThere(this.kept[first - 1])) first--;
+    for (const { bytes } of this.kept.splice(0, first)) {
+      this.bytes -= bytes;
+    }
+    return true;
+  };
+
+  // So that it is also right if there is no more output for a long time.
+  private handleLost = (key: string): void => {
+    if (
+      this.checking ||
+      this.kept.length === 0 ||
+      key !== batchKey(this.key, this.kept[0].seq)
+    ) {
+      return;
+    }
+    // after all that is lost at the same time
+    this.checking = true;
+    queueMicrotask(() => {
+      this.checking = false;
+      try {
+        if (!this.forgetLost()) return;
+        this.writeHead();
+        this.olderReaders.restore();
+      } catch {
+        // the store was closed meanwhile
+      }
+    });
   };
 
   private writeHead = (): void => {

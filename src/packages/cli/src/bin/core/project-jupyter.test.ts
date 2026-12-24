@@ -222,6 +222,8 @@ async function liveView({
       delete records[key];
     },
     getAll: () => records,
+    has: (key: string) => records[key] !== undefined,
+    on: () => {},
   };
   const writer = new JupyterLiveRunWriter(store, { path, run_id: "r" }, limits);
   const add = (...texts: string[]) => {
