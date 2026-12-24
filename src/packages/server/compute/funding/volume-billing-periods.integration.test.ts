@@ -45,7 +45,10 @@ import {
   resizeVolume,
   setVolumeFundingMode,
 } from "@cocalc/server/conat/api/compute";
-import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
+import {
+  estimateDedicatedHostRate,
+  reconcileDedicatedHostPurchaseSessionForAccount,
+} from "@cocalc/server/project-host/spend";
 
 jest.setTimeout(60_000);
 
@@ -457,6 +460,68 @@ describe("a rate change re-rates only from the change (through the resize API)",
     expect(rows[0].cost).toBeCloseTo(1.44, 2);
     expect(rows[1]).toMatchObject({ rate: 0.72 });
     near(rows[1].start_ago, 0);
+  });
+});
+
+describe("a new volume whose first charge can't be opened", () => {
+  // (created an hour ago, not ready yet)
+  const created = async (funding_mode: "account-prepaid" | "site-funded") => {
+    const v = await volume(funding_mode, new Date(Date.now() - HOUR));
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=NULL,billing_updated_at=NULL,billing_state='pending' WHERE id=$1",
+      [v.id],
+    );
+    return v;
+  };
+  const down = () => {
+    throw new Error("home bay unreachable");
+  };
+
+  it("is charged from when it was ready, once that works again", async () => {
+    const { id } = await created("account-prepaid");
+    (
+      reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(down);
+    await expect(work(id, "provision_volume")).rejects.toThrow("unreachable");
+    expect(await purchases(id)).toHaveLength(0);
+    // (ready for 3 hours when the sweep finds it)
+    const ready = new Date(Date.now() - 3 * HOUR);
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2 WHERE id=$1 AND ready_at IS NOT NULL",
+      [id, ready],
+    );
+    await sweep(id);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    near(rows[0].start_ago, 3 * 3600);
+    expect(rows[0].end_ago).toBeNull();
+    expect((await row(id)).billing_state).toBe("storage");
+    // (nothing is left to do)
+    expect(await sweep(id)).toEqual([]);
+  });
+
+  it("is charged until its deletion, if it is deleted before that works", async () => {
+    const { id } = await created("account-prepaid");
+    (
+      reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(down);
+    await expect(work(id, "provision_volume")).rejects.toThrow("unreachable");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2,desired_state='deleted' WHERE id=$1",
+      [id, new Date(Date.now() - 3 * HOUR)],
+    );
+    await work(id, "delete_volume");
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    near(rows[0].start_ago, 3 * 3600);
+    near(rows[0].end_ago, 0);
+    expect(rows[0].cost).toBeCloseTo(3 * 0.36, 1);
+  });
+
+  it("isn't charged before it is ready", async () => {
+    const { id } = await created("account-prepaid");
+    expect(await sweep(id)).toEqual([]);
+    expect(await purchases(id)).toHaveLength(0);
   });
 });
 

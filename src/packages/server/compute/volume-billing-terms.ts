@@ -80,7 +80,7 @@ export function volumeFundingSwitchPending(volume: ComputeVolumeRow): boolean {
 export const VOLUME_BILLING_UNBILLED = "unbilled";
 
 /** The current terms have no purchase yet (nor, for the site, a record): a
- * new rate, billing left closed, or a recorded switch (a requested one is
+ * new volume or rate, billing left closed, or a recorded switch (a requested one is
  * "transitioning" too, but the old funding's purchase is still open). Nothing
  * is owed before the volume is ready, nor once a deleted volume's billing is
  * closed. */
@@ -89,6 +89,7 @@ export function computeVolumeTermsUnbilled(volume: ComputeVolumeRow): boolean {
   switch (volume.billing_state) {
     case "closed":
       return !volume.deleted_at;
+    case "pending": // (its first purchase couldn't be opened)
     case VOLUME_BILLING_UNBILLED:
       return true;
     case "transitioning":
