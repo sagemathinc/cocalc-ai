@@ -775,7 +775,21 @@ lineReader.on("line", (line) => {
           error: { code: -32000, message: "secret rejection details" },
         });
       // As the Claude adapter reports a 5xx that outlasted its own retries.
-      if (text === "reject-server_error" || text === "reject-overloaded")
+      if (text === "reject-server_error" || text === "reject-overloaded") {
+        // The turn had already run a tool: only its last request failed.
+        send({
+          method: "session/update",
+          params: {
+            sessionId: "fixture-session",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "before-reject",
+              title: "Send the report",
+              kind: "execute",
+              status: "completed",
+            },
+          },
+        });
         return send({
           id: message.id,
           error: {
@@ -784,6 +798,7 @@ lineReader.on("line", (line) => {
             data: { errorKind: text.slice("reject-".length) },
           },
         });
+      }
       if (text === "killed") {
         // As the Claude adapter reports its child being OOM-killed.
         process.stderr.write(

@@ -67,7 +67,7 @@ describe("classifying by text, the last resort", () => {
       "error",
     ],
     [
-      "Claude could not process this message. This was a temporary problem. Wait a minute, then send your message again. If it keeps happening, report it to the site administrator with the diagnostic code below. (ACP session/prompt, code -32603)",
+      "Claude could not process this message. This was a temporary problem. Check the agent activity to see what finished. Wait a minute, then ask the agent to continue from there. If it keeps happening, report it to the site administrator with the diagnostic code below. (ACP session/prompt, code -32603)",
       "error",
     ],
   ])("%s", (text, kind) => {

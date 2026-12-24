@@ -3460,7 +3460,7 @@ test("provider rejection is distinct from ambiguous delivery and is redacted", a
   );
 });
 for (const kind of ["server_error", "overloaded"])
-  test(`a prompt that failed with ${kind} asks to send it again, not to sign in`, async (t) => {
+  test(`a prompt that failed with ${kind} after a tool ran asks to check the activity first, not to sign in`, async (t) => {
     const client = await start(
       t,
       ["--claude-adapter", "--subscription-status"],
@@ -3472,20 +3472,26 @@ for (const kind of ["server_error", "overloaded"])
       true,
     );
     await client.open();
+    const events = [];
     await assert.rejects(
-      client.prompt(`reject-${kind}`, async () => {}),
+      client.prompt(`reject-${kind}`, async (event) => events.push(event)),
       (error) => {
         assert.equal(error.code, "rejected");
         assert.match(error.message, /temporary problem/);
-        assert.match(error.message, /send your message again/);
+        // Not "send it again": that could repeat what the tool did.
+        assert.match(
+          error.message,
+          /Check the agent activity to see what finished\. Wait a minute, then ask the agent to continue from there\./,
+        );
         assert.match(error.message, /ACP session\/prompt, code -32603/);
         assert.doesNotMatch(
           error.message,
-          /sign[- ]?in|reconnect|subscription|agent activity|secret/i,
+          /sign[- ]?in|reconnect|subscription|secret/i,
         );
         return true;
       },
     );
+    assert.ok(JSON.stringify(events).includes("Send the report"));
   });
 test("an agent process killed mid-turn is reported as killed, not as a generic rejection", async (t) => {
   const client = await start(t);

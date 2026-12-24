@@ -885,9 +885,11 @@ export class AcpHarnessClient {
       method === "session/prompt" &&
       (data?.errorKind === "server_error" || data?.errorKind === "overloaded")
     ) {
-      // Claude Code has already retried by itself, for a few minutes.
+      // Claude Code has already retried by itself, for a few minutes. Only its
+      // last request failed: the turn may have run tools before that, so the
+      // whole message must not simply be sent again.
       recovery =
-        "This was a temporary problem. Wait a minute, then send your message again. If it keeps happening, report it to the site administrator with the diagnostic code below.";
+        "This was a temporary problem. Check the agent activity to see what finished. Wait a minute, then ask the agent to continue from there. If it keeps happening, report it to the site administrator with the diagnostic code below.";
     } else if (
       method === "session/set_mode" ||
       method === "session/set_config_option"
