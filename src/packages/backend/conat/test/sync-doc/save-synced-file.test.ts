@@ -690,9 +690,36 @@ describe("saveSyncedFile", () => {
       // not the new text with the heads of the older one
       const opened = record.mock.calls.map(([, x]) => x);
       record.mockRestore();
-      expect(opened).toHaveLength(1);
-      expect(opened[0].sha256).toBe(sha256(typed));
-      expect(opened[0].version).toBeUndefined();
+      expect(opened).toEqual([]);
+    });
+
+    it("opening a file with an unknown text doesn't make it a save", async () => {
+      const typist = await open();
+      await edit(typist, SMALL);
+      await writeFile(disk, OUTSIDE);
+      await utimes(disk, new Date(1e12), new Date(1e12));
+      const doc = await open(watch);
+      // its time is older than the history, so it doesn't replace that
+      expect(doc.to_str()).toBe(SMALL);
+      await edit(doc, SMALL + "typed\n");
+      expect(await save(doc)).toEqual({
+        status: "outside",
+        sha256: sha256(OUTSIDE),
+      });
+      expect(await onDisk()).toBe(OUTSIDE);
+    });
+
+    it("nor does opening a file for the first time that isn't UTF-8", async () => {
+      const latin1 = Buffer.from("caf\xe9\n", "latin1");
+      await writeFile(disk, latin1);
+      const doc = await open(watch);
+      await wait({ until: () => doc.to_str() === "caf\ufffd\n" });
+      await edit(doc, "caf\ufffd\ntyped\n");
+      expect(await save(doc)).toEqual({
+        status: "outside",
+        sha256: sha256(latin1),
+      });
+      expect(await readFile(disk)).toEqual(latin1);
     });
 
     it("a file that was deleted is a change that is taken in once", async () => {

@@ -245,6 +245,9 @@ describe("saving a text document", () => {
     // The file has a text that no version of the document had.
     const openUnknown = async () => {
       const doc = await open();
+      // Opening ends on the host after the page is ready. If that came after
+      // the save, the host would know the version.
+      await doc.sendBackendFsWatch(true);
       type(doc, SMALL);
       const captureFileProof = doc.captureFileProof;
       doc.captureFileProof = () => undefined;
@@ -374,6 +377,71 @@ describe("saving a text document", () => {
     });
   });
 
+  describe("opening a file that is older than the history", () => {
+    // Typed, but not saved to the file by a page that the host knows of.
+    const typeOnly = async (...texts: string[]) => {
+      const typist: any = connect().sync.string({
+        project_id,
+        path,
+        service: server.service,
+        noAutosave: true,
+        noBackendFsWatch: true,
+        firstReadLockTimeout: 1,
+      });
+      docs.push(typist);
+      await once(typist, "ready");
+      for (const text of texts) {
+        type(typist, text);
+        await typist.save();
+      }
+      await typist.close();
+    };
+
+    it("keeps a text that the history doesn't have, and says so once", async () => {
+      await typeOnly(SMALL);
+      await writeFile(disk, OUTSIDE);
+      await utimes(disk, new Date(1e12), new Date(1e12));
+      const doc = await open();
+      expect(doc.to_str()).toBe(SMALL);
+      expect(versions(doc)).not.toContain(OUTSIDE);
+      type(doc, SMALL + "typed\n");
+      await doc.save_to_disk();
+      expect(await onDisk()).toBe(SMALL + "typed\n");
+      expect(doc.to_str()).toBe(SMALL + "typed\n");
+      expect(versions(doc)).toContain(OUTSIDE);
+      expect(alerts).toHaveBeenCalledTimes(1);
+
+      type(doc, SMALL + "typed\nmore\n");
+      await doc.save_to_disk();
+      expect(await onDisk()).toBe(SMALL + "typed\nmore\n");
+      expect(alerts).toHaveBeenCalledTimes(1);
+    });
+
+    it("says nothing if the history has the text", async () => {
+      await typeOnly(SMALL);
+      await writeFile(disk, SMALL);
+      await delay(50);
+      await typeOnly(SMALL + "not saved\n");
+      const doc = await open();
+      expect(doc.to_str()).toBe(SMALL + "not saved\n");
+      type(doc, SMALL + "not saved\ntyped\n");
+      await doc.save_to_disk();
+      expect(await onDisk()).toBe(SMALL + "not saved\ntyped\n");
+      expect(alerts).not.toHaveBeenCalled();
+    });
+  });
+
+  it("doesn't write over a file that wasn't UTF-8 text when it was opened first", async () => {
+    const bytes = Buffer.from("caf\xe9\n", "latin1");
+    await writeFile(disk, bytes);
+    const doc = await open();
+    await wait({ until: () => doc.to_str() === "caf\ufffd\n" });
+    type(doc, "caf\ufffd\ntyped\n");
+    await expect(doc.save_to_disk()).rejects.toThrow("UTF-8");
+    expect(await readFile(disk)).toEqual(bytes);
+    expect(doc.to_str()).toBe("caf\ufffd\ntyped\n");
+  });
+
   it("doesn't write over a file that isn't UTF-8 text", async () => {
     const doc = await open();
     type(doc, SMALL);
@@ -395,11 +463,22 @@ describe("saving a text document", () => {
     type(offline, SMALL);
     await offline.save_to_disk();
 
+    path = `page-${n++}.txt`;
+    const before = await open();
+    type(before, SMALL);
+    await before.save_to_disk();
+    const beforeDisk = join(server.path, project_id, path);
+
     beforeSaving(doc, async () => ({
       status: "outside",
       sha256: sha256(""),
       entry: "never",
     }));
+    // without a connection from the start
+    before.patches_table.save = () => new Promise(() => {});
+    const asked = jest.fn(async () => undefined);
+    beforeSaving(before, asked);
+    type(before, SMALL + "typed\n");
     beforeSaving(offline, async () => {
       offline.patches_table.save = () => new Promise(() => {});
       return { status: "outside", sha256: sha256(SMALL) };
@@ -407,7 +486,11 @@ describe("saving a text document", () => {
     await Promise.all([
       expect(doc.save_to_disk()).rejects.toThrow("please try again"),
       expect(offline.save_to_disk()).rejects.toThrow("wasn't saved yet"),
+      expect(before.save_to_disk()).rejects.toThrow("wasn't saved yet"),
     ]);
+    expect(asked).not.toHaveBeenCalled();
+    expect(await readFile(beforeDisk, "utf8")).toBe(SMALL);
+    expect(before.to_str()).toBe(SMALL + "typed\n");
   });
 
   it("saves as before with an older file server", async () => {

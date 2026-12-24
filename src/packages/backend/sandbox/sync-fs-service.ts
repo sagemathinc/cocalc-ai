@@ -679,11 +679,21 @@ export class SyncFsService extends EventEmitter {
       const written = this.store.getWrittenFile(path);
       const recordOpened = (
         bytes: Buffer,
-        entry?: { entry: PatchId; seq: number } | false,
+        entry?: { entry: PatchId; seq: number },
       ) => {
         if (!isText) return;
         // the value of the history at heads, or the file after the difference
         const value = this.store.get(path)?.content ?? "";
+        if (
+          !Buffer.from(value, "utf8").equals(bytes) ||
+          (!entry && !headsFit)
+        ) {
+          // The history doesn't have these bytes, or it isn't known at which
+          // version: the file has another text and an older time than the
+          // history, or it isn't valid UTF-8. That it was opened doesn't make
+          // it a save, so the next save has to ask.
+          return;
+        }
         this.setSavedFile(
           path,
           {
@@ -693,9 +703,7 @@ export class SyncFsService extends EventEmitter {
             time: Date.now(),
             ...(entry
               ? { version: "entry" as const, heads: [entry.entry] }
-              : headsFit && Buffer.from(value, "utf8").equals(bytes)
-                ? { version: "seq" as const, heads }
-                : {}),
+              : { version: "seq" as const, heads }),
           },
           written,
         );

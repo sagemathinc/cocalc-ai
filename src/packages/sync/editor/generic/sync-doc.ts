@@ -129,7 +129,7 @@ const NOT_SAVED_YET =
 const FILE_KEEPS_CHANGING =
   "The file keeps changing on disk. Your text is safe in the history, but the file wasn't saved.";
 const NOT_TEXT =
-  "The file was changed outside CoCalc and isn't valid UTF-8 text anymore, so it wasn't overwritten. Your text is safe in the history, but the file wasn't saved.";
+  "The file on disk isn't valid UTF-8 text, so it wasn't overwritten. Your text is safe in the history, but the file wasn't saved.";
 
 // An older file server answers so to a method that it doesn't have.
 function isMissingMethod(err: any): boolean {
@@ -6136,7 +6136,11 @@ export class SyncDoc extends EventEmitter {
     // Persist the live draft to Patchflow before writing its serialized form
     // to disk. Otherwise a failed history commit followed by a disk write is
     // observed by sync-fs as a destructive edit made by "The Filesystem".
-    await this.save();
+    if (this.savesSyncedText()) {
+      await this.historySaved();
+    } else {
+      await this.save();
+    }
     // the transition may have begun while save() waited (CORR-H1B2-1)
     if (this.historyTransition != null || this.isClosed()) return;
     if (
