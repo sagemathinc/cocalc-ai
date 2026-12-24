@@ -114,15 +114,15 @@ import {
   hostCompatibleHarnessRuntime,
   parseAcpHarnessRuntime,
 } from "@cocalc/util/ai/runtime";
-import {
-  readHarnessCredentialSelection,
-  writeHarnessCredentialSelection,
-} from "./harness-credential-selection";
+import { readHarnessCredentialSelection } from "./harness-credential-selection";
 import type { AcpHarnessRuntime } from "@cocalc/util/ai/runtime";
 import { parseHarnessSessionSettings } from "@cocalc/util/ai/harness-controls";
 import type { HarnessSessionSettings } from "@cocalc/util/ai/harness-controls";
 import { getDefaultCodexSessionMode } from "./codex-defaults";
-import { copyPaymentSelection } from "./payment-selection-store";
+import {
+  copyPaymentSelection,
+  requireSavedPaymentSelectionToCopy,
+} from "./payment-selection-store";
 import {
   buildThreadNotificationPlan,
   sendThreadFollowerNotifications,
@@ -3391,6 +3391,15 @@ export class ChatActions extends Actions<ChatState> {
     if (!sourceThreadId) {
       throw new Error("Invalid thread id");
     }
+    if (isAI) {
+      // The fork gets the choice the original has now, so that one must be
+      // settled first. If it was refused, nothing is forked.
+      await requireSavedPaymentSelectionToCopy({
+        accountId: this.redux.getStore("account").get_account_id(),
+        projectId,
+        threadKey: sourceThreadId,
+      });
+    }
     const sourceMetadata = this.getThreadMetadata(sourceThreadId, {
       threadId: sourceThreadId,
     });
@@ -3467,15 +3476,9 @@ export class ChatActions extends Actions<ChatState> {
     this.syncdb.commit();
     void this.saveSyncdb();
 
-    if (plan.kind === "harness" && harnessCredential) {
-      writeHarnessCredentialSelection({
-        accountId: sender_id,
-        projectId,
-        threadKey: newThreadId,
-        credential: harnessCredential,
-      });
-    } else if (forked.copyPaymentSelection) {
-      // The fork keeps this account's ChatGPT subscription choice.
+    if (forked.copyPaymentSelection || plan.kind === "harness") {
+      // The fork keeps this account's choice: a ChatGPT subscription, a Claude
+      // credential, or "Auto" for Claude, which is not one credential.
       void copyPaymentSelection({
         accountId: sender_id,
         from: { project_id: projectId, thread_id: sourceThreadId },

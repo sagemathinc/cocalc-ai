@@ -83,10 +83,12 @@ export function CodexQuotaHelp({
   message,
   projectId,
   isError = false,
+  onSubscriptionConnected,
 }: {
   message?: string;
   projectId?: string;
   isError?: boolean;
+  onSubscriptionConnected?: (credentialId: string) => void;
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const authError = useMemo(
@@ -185,7 +187,11 @@ export function CodexQuotaHelp({
         width={760}
         destroyOnHidden
       >
-        <CodexCredentialsPanel embedded defaultProjectId={projectId} />
+        <CodexCredentialsPanel
+          embedded
+          defaultProjectId={projectId}
+          onSubscriptionConnected={onSubscriptionConnected}
+        />
       </Modal>
     </>
   );

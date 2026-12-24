@@ -28,6 +28,8 @@ import {
 } from "./composer-focus";
 import { AcpPromptModal } from "./acp-prompt-modal";
 import { isCodexPaymentSourceNeedsUserConfiguration } from "./codex-submit-preflight";
+import { codexSubscriptionsToChoose } from "./codex-subscription-heal";
+import { getCodexSubscriptionDisplayName } from "./codex-subscription-label";
 import { getCodexPaymentSourceOptions } from "./use-codex-payment-source";
 import { isCodexModelName } from "@cocalc/util/ai/codex";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
@@ -93,6 +95,7 @@ export interface ChatRoomComposerProps {
   codexPaymentSourceLoading?: boolean;
   refreshCodexPaymentSource?: () => void;
   onOpenCodexPaymentConfig?: () => void;
+  onChooseCodexSubscription?: (credentialId: string) => void;
   mobile?: boolean;
 }
 
@@ -154,6 +157,7 @@ export function ChatRoomComposer({
   codexPaymentSourceLoading = false,
   refreshCodexPaymentSource,
   onOpenCodexPaymentConfig,
+  onChooseCodexSubscription,
   mobile = false,
 }: ChatRoomComposerProps) {
   const embeddingOptions = useChatEmbeddingOptions();
@@ -667,6 +671,10 @@ export function ChatRoomComposer({
     (isSelectedThreadAI || isNewThreadCodex) &&
     !codexPaymentSourceLoading &&
     isCodexPaymentSourceNeedsUserConfiguration(codexPaymentSource);
+  const subscriptionsToChoose =
+    onChooseCodexSubscription != null
+      ? codexSubscriptionsToChoose(codexPaymentSource)
+      : [];
   const membershipAvailable = getCodexPaymentSourceOptions(
     codexPaymentSource,
   ).some((option) => option.value === "site-api-key" && !option.disabled);
@@ -815,29 +823,70 @@ export function ChatRoomComposer({
                 </div>
               </Tooltip>
             )}
-            {showCodexPaymentSourceBanner && (
-              <Alert
-                action={
-                  onOpenCodexPaymentConfig != null ? (
-                    <Button
-                      onClick={onOpenCodexPaymentConfig}
-                      size="small"
-                      type="primary"
+            {showCodexPaymentSourceBanner &&
+              subscriptionsToChoose.length > 0 && (
+                <Alert
+                  showIcon
+                  style={{ marginBottom: 8 }}
+                  type="info"
+                  title="Choose which ChatGPT subscription this chat uses."
+                  description={
+                    <div
+                      role="group"
+                      aria-label="ChatGPT subscription for this chat"
+                      style={{ display: "flex", flexWrap: "wrap", gap: 8 }}
                     >
-                      {membershipAvailable ? "Payment settings" : "Connect AI"}
-                    </Button>
-                  ) : undefined
-                }
-                showIcon
-                style={{ marginBottom: 8 }}
-                title={
-                  membershipAvailable
-                    ? "To continue using this model, connect a ChatGPT plan or OpenAI API key. CoCalc Membership is available for new conversations with its included model."
-                    : "To use AI in CoCalc, connect a ChatGPT plan or OpenAI API key."
-                }
-                type="info"
-              />
-            )}
+                      {subscriptionsToChoose.map((subscription) => (
+                        <Button
+                          key={subscription.id}
+                          size="small"
+                          style={{
+                            height: "auto",
+                            maxWidth: "100%",
+                            whiteSpace: "normal",
+                          }}
+                          onClick={() => {
+                            onChooseCodexSubscription?.(subscription.id);
+                            // The question goes away; keep the keyboard here.
+                            refocusComposerInput();
+                          }}
+                        >
+                          {`Use ${getCodexSubscriptionDisplayName(
+                            subscription,
+                            subscriptionsToChoose,
+                          )}`}
+                        </Button>
+                      ))}
+                    </div>
+                  }
+                />
+              )}
+            {showCodexPaymentSourceBanner &&
+              subscriptionsToChoose.length === 0 && (
+                <Alert
+                  action={
+                    onOpenCodexPaymentConfig != null ? (
+                      <Button
+                        onClick={onOpenCodexPaymentConfig}
+                        size="small"
+                        type="primary"
+                      >
+                        {membershipAvailable
+                          ? "Payment settings"
+                          : "Connect AI"}
+                      </Button>
+                    ) : undefined
+                  }
+                  showIcon
+                  style={{ marginBottom: 8 }}
+                  title={
+                    membershipAvailable
+                      ? "To continue using this model, connect a ChatGPT plan or OpenAI API key. CoCalc Membership is available for new conversations with its included model."
+                      : "To use AI in CoCalc, connect a ChatGPT plan or OpenAI API key."
+                  }
+                  type="info"
+                />
+              )}
             {preparationError && (
               <div role="alert">
                 <Alert
