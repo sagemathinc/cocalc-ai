@@ -407,6 +407,10 @@ fi
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
   },
+  bootDisk: {
+    find: async (disk, creds) => await nebiusProvider.findDisks(disk, creds),
+    delete: async (id, creds) => await nebiusProvider.deleteDiskById(id, creds),
+  },
   scopeAccount: (creds) => creds?.parentId || undefined,
   instanceNamesUniquePer: "account",
   // (strictly: only a typed not-found is "gone"; any other failure throws)

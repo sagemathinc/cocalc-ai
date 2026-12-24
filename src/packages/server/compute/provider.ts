@@ -1097,6 +1097,75 @@ export async function findProviderComputeInstanceIdByName(
   );
 }
 
+/** Delete the VM's server and its boot disk, also a disk that a start left behind
+ * before its id was recorded. Everything on them is lost: only a stop of a VM that
+ * keeps nothing on its server may call this (cloud-home/delete-server.ts).
+ *
+ * Returns only once the provider itself says that the server is gone. Whether the disk
+ * is gone too is in the answer: if not, it still costs money, and this has to be called
+ * again. It may be called any number of times.
+ *
+ * `scope` is where the server was created: in another account "not found" means
+ * nothing. Another server or disk than the VM's own is never deleted: a person must
+ * look. */
+export async function deleteProviderComputeServerForGood(
+  vm: ComputeVmRow,
+  scope: ProviderCreateScope,
+): Promise<{ boot_disk: "gone" } | { boot_disk: "left"; error: string }> {
+  const adapter = getComputeProviderAdapter(vm.provider);
+  const { bootDisk } = adapter;
+  if (!bootDisk || !adapter.deleteInstanceOnly) {
+    throw new Error(
+      `${adapter.capabilities.label} can't delete a server together with the boot disk that a stop keeps`,
+    );
+  }
+  const name = vm.boot_disk_id;
+  if (!name) throw new Error("the VM's boot disk has no name");
+  const recorded = vm.metadata?.runtime?.diskIds?.boot || undefined;
+  const { creds } = await context(vm.provider, scope.region);
+  const id = vm.provider_instance_id;
+  if (!providerInstanceIdIsProvisional(vm)) {
+    const instance = { ...scope, instance_id: id };
+    // (it also checks the account, before anything is deleted)
+    if (await providerComputeInstanceExists(vm, instance)) {
+      await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
+      if (await providerComputeInstanceExists(vm, instance)) {
+        throw new Error(`server '${id}' still exists after its deletion`);
+      }
+    }
+  }
+  const other = await findProviderComputeInstanceIdByName(vm, scope);
+  if (other) {
+    throw new Error(
+      `another server, '${other}', has the name '${providerComputeInstanceName(vm)}': nothing more is deleted`,
+    );
+  }
+
+  const find = async () => {
+    const disks = await bootDisk.find({ id: recorded, name }, creds);
+    const wrong = disks.find(
+      (disk) => disk.name.toLowerCase() !== name.toLowerCase(),
+    );
+    if (wrong) {
+      throw new Error(
+        `the VM's recorded boot disk '${wrong.id}' has the name '${wrong.name}' and not '${name}': it isn't deleted`,
+      );
+    }
+    return disks;
+  };
+  try {
+    for (const disk of await find()) await bootDisk.delete(disk.id, creds);
+    const left = await find();
+    if (!left.length) return { boot_disk: "gone" };
+    return {
+      boot_disk: "left",
+      error: `boot disk '${left[0].id}' still exists after its deletion`,
+    };
+  } catch (err) {
+    return { boot_disk: "left", error: `${(err as Error)?.message ?? err}` };
+  }
+}
+
 export async function setProviderComputePricing(
   vm: ComputeVmRow,
   pricingModel: "spot" | "on_demand",

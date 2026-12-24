@@ -256,6 +256,25 @@ development only, and refused with `NODE_ENV=production`. The hub also needs
 `setpriv`, `prlimit` and a private tmpfs. `startHubSbCloudRunner` checks all of this
 when the hub's worker starts, before any credential is made.
 
+## Deleting the server
+
+A stop keeps nothing but the cloud `/home`, also on a provider whose other stopped VMs
+keep their boot disk. `deleteCloudHomeServer` (`delete-server.ts`) deletes the server and
+that disk. Nothing calls it yet.
+
+- It refuses while a server still has `/home` (`restored_instance`). Only the final save,
+  or whoever records that the server was lost, lets go of it
+  (`releaseCloudVolumeInstance`).
+- The server is deleted by its recorded id, and is gone only if the provider itself says
+  so, in the account it was created in. A second server with the VM's name is never
+  deleted.
+- The disk is looked up by its recorded id and by its name, so one that a failed start
+  left is found too. A recorded disk with another name isn't deleted.
+- `left`: the server is gone, its disk isn't. The disk still costs money, so the caller
+  must call again, and must not say that the VM is stopped.
+- **Before every start, too:** a new server may be created only after `gone`. Otherwise it
+  would get the old disk by its name, and the restore would mix the files of two saves.
+
 ## What the check before a push covers
 
 Right before a push the VM checks that `/home/user` is still the folder this
