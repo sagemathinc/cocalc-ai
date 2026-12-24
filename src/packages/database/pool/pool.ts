@@ -389,9 +389,8 @@ export async function withSessionAdvisoryLock<T>({
     throw Object.assign(
       new Error(
         "the database connection holding a lock was lost while the protected work ran",
-        { cause: lockLostError },
       ),
-      { code: SESSION_LOCK_LOST },
+      { code: SESSION_LOCK_LOST, cause: lockLostError },
     );
   }
   return result;
