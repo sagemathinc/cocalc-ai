@@ -21,4 +21,6 @@ PGlite is opt-in via `COCALC_DB=pglite`. For local tests in this package:
 COCALC_TEST_USE_PGLITE=1 pnpm test
 ```
 
-Optionally set `COCALC_PGLITE_DATA_DIR` to a directory (or `memory://`) for storage.
+Outside of tests, optionally set `COCALC_PGLITE_DATA_DIR` to a directory (or
+`memory://`) for storage. The Jest setup of the `database` and `server` packages
+always sets it to `memory://`, so tests never use a local development database.
