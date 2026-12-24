@@ -31,9 +31,10 @@ export const FINAL_SAVE_RETRY_MS = 2 * MINUTE;
  * UTC day. Whichever comes first. */
 export const UNPAID_MAX_MS = 60 * MINUTE;
 export const UNPAID_MAX_USD = 5;
-/** The first try of a stop, and the first one since nobody pays, gets this (or what UNPAID_MAX_USD pays for, if that is less)
- * also if an earlier stop has used up the time of the day: nothing is given up without a
- * real try. */
+/** The first try of a stop, and the first one since nobody pays, gets this (or what
+ * UNPAID_MAX_USD pays for, if that is less) also if an earlier stop has used up the time
+ * of the day: nothing is given up without a real try. That is once a day too: else each
+ * small credit that is added and used up would bring one more. */
 export const FIRST_TRY_MS = 10 * MINUTE;
 
 /** Who has to do something before a save is worth another try:
@@ -193,30 +194,31 @@ type UnpaidTime = Pick<
   | "unpaid_usd_per_hour"
   | "unpaid_instance"
   | "unpaid_counted_at"
+  | "stop_paid_until"
 >;
 
-/** What the VM has used unpaid on this day, up to now. Between two calls all time
- * counts, whatever the hub did meanwhile: the server ran. Time that goes on over
- * midnight stays with the day it began, so midnight gives a stop no more time. */
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** What the VM has used unpaid, up to now, on the day when that time began. Between two
+ * calls all time counts, whatever the hub did meanwhile: the server ran. If nobody pays
+ * and nothing was counted yet, it began when the paid time ended (`stop_paid_until`),
+ * however late this call is. Time that goes on over midnight stays with the day it
+ * began, so midnight gives a stop no more time. */
 export function countUnpaidTime(
   v: UnpaidTime,
   {
     instance,
-    unpaid_ms,
+    paid,
     usd_per_hour,
     now,
-  }: {
-    instance: string;
-    /** null: someone pays now. Else how long nobody has, if this is the first call
-     * that says so. */
-    unpaid_ms: number | null;
-    usd_per_hour: number;
-    now: number;
-  },
-): UnpaidTime {
-  const since = v.unpaid_instance === instance ? v.unpaid_counted_at : null;
-  const day = since ? v.unpaid_day : new Date(now).toISOString().slice(0, 10);
-  const more = since ? Math.max(0, now - since.valueOf()) : (unpaid_ms ?? 0);
+  }: { instance: string; paid: boolean; usd_per_hour: number; now: number },
+) {
+  const counted = v.unpaid_instance === instance ? v.unpaid_counted_at : null;
+  // (someone pays again: then for the time since the paid one ended too)
+  const since = counted ?? (paid ? null : v.stop_paid_until);
+  const from = Math.min(now, since?.valueOf() ?? now);
+  const day = counted ? v.unpaid_day : utcDay(from);
+  const more = now - from;
   const usd = usd_per_hour > 0 ? (more / (60 * MINUTE)) * usd_per_hour : 0;
   const sameDay = v.unpaid_day === day;
   return {
@@ -225,23 +227,30 @@ export function countUnpaidTime(
     unpaid_usd: (sameDay ? v.unpaid_usd : 0) + usd,
     unpaid_usd_per_hour: usd_per_hour > 0 ? usd_per_hour : 0,
     unpaid_instance: instance,
-    unpaid_counted_at: unpaid_ms === null ? null : new Date(now),
+    unpaid_counted_at: paid ? null : new Date(now),
   };
 }
 
 /** The unpaid time of this server ends now, with the stop or without: whatever ended it,
- * what was used since it was counted last counts too. Nothing if no such time was under
- * way. If it was that of an earlier server, which went without an end, nobody knows for
- * how long it ran, so nothing more counts. */
+ * what was used and not counted yet counts too, also if no call came since the paid time
+ * ended. Nothing if no such time was under way. If it was that of an earlier server,
+ * which went without an end, nobody knows for how long it ran, so nothing more counts. */
 export function endUnpaidTime(
   v: UnpaidTime,
   instance: string,
   now: number,
 ): Partial<UnpaidTime> {
-  if (!v.unpaid_counted_at) return {};
-  if (v.unpaid_instance !== instance) return { unpaid_counted_at: null };
+  if (v.unpaid_instance !== instance) {
+    return v.unpaid_counted_at ? { unpaid_counted_at: null } : {};
+  }
+  if (!v.unpaid_counted_at && !((v.stop_paid_until?.valueOf() ?? now) < now)) {
+    return {};
+  }
   const { unpaid_usd_per_hour: usd_per_hour } = v;
-  return countUnpaidTime(v, { instance, unpaid_ms: null, usd_per_hour, now });
+  return {
+    ...countUnpaidTime(v, { instance, paid: false, usd_per_hour, now }),
+    unpaid_counted_at: null,
+  };
 }
 
 /** Whether the owner has agreed to lose what isn't saved: only if the save that was
@@ -266,20 +275,28 @@ export function unpaidTimeLeft(v: UnpaidTime, usd_per_hour: number): number {
   );
 }
 
-/** How long (ms) a try that begins now may take if nobody pays. */
-export const unpaidTryTime = (
-  v: UnpaidTime & Pick<CloudVolume, "stop_attempt_at">,
-  usd_per_hour: number,
-): number =>
-  Math.max(
-    unpaidTimeLeft(v, usd_per_hour),
-    v.stop_attempt_at
-      ? 0
-      : Math.min(
-          FIRST_TRY_MS,
-          unpaidTimeLeft({ ...v, unpaid_ms: 0, unpaid_usd: 0 }, usd_per_hour),
-        ),
-  );
+/** Whether the VM can still have a try beyond the time of this day. */
+const extraTryLeft = (v: Pick<CloudVolume, "unpaid_day" | "unpaid_try_day">) =>
+  v.unpaid_try_day !== v.unpaid_day;
+
+/** How long (ms) a try that begins now goes on once nobody pays, which is in `paid_ms`.
+ * The first one of a stop, and one that begins while someone pays, is a real one in any
+ * case: it gets FIRST_TRY_MS in all. If the day's time isn't enough for that, this is the
+ * day's extra try, and the caller has to note it (`unpaid_try_day`). */
+export function unpaidTryTime(
+  v: UnpaidTime & Pick<CloudVolume, "stop_attempt_at" | "unpaid_try_day">,
+  { usd_per_hour, paid_ms }: { usd_per_hour: number; paid_ms: number },
+): { ms: number; extra: boolean } {
+  const left = unpaidTimeLeft(v, usd_per_hour);
+  if ((!v.stop_attempt_at || paid_ms > 0) && extraTryLeft(v)) {
+    const ms = Math.min(
+      FIRST_TRY_MS - paid_ms,
+      unpaidTimeLeft({ ...v, unpaid_ms: 0, unpaid_usd: 0 }, usd_per_hour),
+    );
+    if (ms > left) return { ms, extra: true };
+  }
+  return { ms: left, extra: false };
+}
 
 /** What to do about a server that is to be deleted and whose /home isn't saved yet:
  * try to save it, stop, or wait (without a time: until a save has worked or the owner has
@@ -287,7 +304,7 @@ export const unpaidTryTime = (
 export function finalSaveStep(
   v: SaveState &
     UnpaidTime &
-    Pick<CloudVolume, "stop_attempt_at" | "stop_attempts">,
+    Pick<CloudVolume, "stop_attempt_at" | "stop_attempts" | "unpaid_try_day">,
   {
     unpaid,
     usd_per_hour,
@@ -295,10 +312,10 @@ export function finalSaveStep(
   }: { unpaid: boolean; usd_per_hour: number; now: number },
 ): "try" | "stop" | { wait_until?: Date } {
   const tried = v.stop_attempt_at;
+  const end = now + unpaidTimeLeft(v, usd_per_hour);
+  if (unpaid && end <= now && (tried || !extraTryLeft(v))) return "stop";
   // (whatever the timer's saves wait for: it may be repaired by now)
   if (!tried) return "try";
-  const end = now + unpaidTimeLeft(v, usd_per_hour);
-  if (unpaid && end <= now) return "stop";
   // (unpaid it is tried again all the same: somebody may repair it in that time)
   if (v.save_waits_for && !unpaid) return {};
   // (not v.attempts: a save that worked in between resets that)

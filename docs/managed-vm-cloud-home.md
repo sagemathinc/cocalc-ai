@@ -368,15 +368,16 @@ and a container. If one of them writes to `/home` during the last save, those la
 changes may be missing from it. The owner must be told so where stopping a VM is
 explained: end them first.
 
-| What failed          | Someone pays for the server                                                                                                   | Nobody pays for it                                                              |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop |
-| the owner can fix    | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | The same: it may be repaired in that time                                       |
-| only an operator can | The same, and the admins are told at once                                                                                     | The same, and the admins are told at once that they have that time              |
+| What failed          | Someone pays for the server                                                                                                   | Nobody pays for it                                                                                |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop                   |
+| the owner can fix    | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | The same: it may be repaired in that time                                                         |
+| only an operator can | The same, and the admins are told at once                                                                                     | The same, and the admins are told at once that they have that time, and again when it has stopped |
 
 Every stop begins with one real try, also if the volume waited for someone before: the
 cause may be repaired by now. For the same reason there is one real try once nobody pays
-any more, however long the stop has waited before. Nothing is given up without it.
+any more, however long the stop has waited before. Nothing is given up without it, but see
+[the limit](#the-limit-without-credit) for a second one on the same day.
 
 The disk of a stopped server isn't kept for a save that failed: not every provider can do
 that. So what isn't saved within that time is lost, whoever caused the failure. The last
@@ -404,22 +405,34 @@ stored, and the owner has to be asked again. An agreement holds for the stop tha
 under way and until the next good save, and for nothing else. So whatever cancels a stop
 must call `cancelFinalSave`.
 
-**The limit without credit** is per VM and UTC day (`UNPAID_MAX_MS`, `UNPAID_MAX_USD`).
-It counts all time that the server runs for its final save while nobody pays: the first
-try, the waits and the time that a hub was down, also if the save works in the end or the
-stop is cancelled. A try is ended when the limit is
-reached. So on an expensive server a large save may not be finished: $5 are 15 minutes
-of a server that costs $20 an hour. Its owner then loses what changed since the last
-good save. A second stop on the same day goes on where the first one ended, so breaking
-saves again and again gains nothing: it gets one try of at most 10 minutes (and at most
-$5), so that a save that works is made in any case. This relies on the caller: a server
-that nobody pays for must not be started again. A stop that goes on over midnight stays with the
-day it began. If it can't be found out whether someone pays, the server isn't stopped.
-While a paid stop waits, the time to call again is never later than the end of the paid
-time, and the unpaid time counts from that end (`stop_paid_until`), however late the
-call comes.
+### The limit without credit
 
-What the caller must do:
+It is per VM and UTC day (`UNPAID_MAX_MS`, `UNPAID_MAX_USD`), and counts all time that the
+server runs for its final save while nobody pays: the first try, the waits and the time that
+a hub was down, also if the save works in the end or the stop is cancelled. A try is ended
+when the limit is reached. So on an expensive server a large save may not be finished: $5
+are 15 minutes of a server that costs $20 an hour. Its owner then loses what changed since
+the last good save.
+
+- **From when it counts.** While a paid stop waits, the end of the paid time is stored
+  (`stop_paid_until`), and the time to call again is never later than that. The unpaid time
+  counts from there, however late the call comes, and also if the stop is cancelled or the
+  owner agrees to it before anybody looked. If somebody has added credit by then, nothing
+  was unpaid.
+- **Midnight.** A stop that goes on over midnight stays with the day when its unpaid time
+  began.
+- **One extra try a day.** A second stop on the same day goes on where the first one ended.
+  If the time is used up, it still gets one try of at most 10 minutes (and at most $5), so
+  that a save that works is made. That is once per VM and day (`unpaid_try_day`), else each
+  small credit that is added and used up would bring another one. After that the server
+  stops at once when nobody pays. A try that begins just before the credit ends goes on
+  after it for as long.
+- **Nobody can say who pays:** the server isn't stopped, and that is asked again within
+  2 minutes.
+
+This relies on the caller: a server that nobody pays for must not be started again.
+
+### What the caller must do
 
 - say how long the server is paid (`paidTimeLeft`) and what it costs its payer;
 - answer `stillWanted` under the lock that a start takes. After that, a start waits
@@ -430,8 +443,8 @@ What the caller must do:
 - after `keep-running`, let the user in again. The timer's saves go on. After a failed
   try, the next one begins with a save that throws nobody out, and only if that works
   the user's programs are ended again;
-- after `cancelFinalSave`, let the user in again if it says `cancelled`, and delete the
-  server if it says `too-late`;
+- give `cancelFinalSave` its `paidTimeLeft` too. After it, let the user in again if it
+  says `cancelled`, and delete the server if it says `too-late`;
 - check before it deletes a disk that the volume's `restored_instance` isn't its server,
   whatever the answer was;
 - call only for a VM that has a cloud `/home`, and for its present server. Anything else

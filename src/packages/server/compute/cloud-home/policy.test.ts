@@ -239,6 +239,8 @@ describe("time that nobody pays for", () => {
     unpaid_usd_per_hour: 0,
     unpaid_instance: null,
     unpaid_counted_at: null,
+    unpaid_try_day: null,
+    stop_paid_until: null,
   };
   const noon = Date.UTC(2026, 0, 1, 12);
   const count = (
@@ -248,7 +250,7 @@ describe("time that nobody pays for", () => {
   ) =>
     countUnpaidTime(v, {
       instance: "vm:g1",
-      unpaid_ms: 0,
+      paid: false,
       usd_per_hour: 6,
       now: noon + minutes * MINUTE,
       ...opts,
@@ -272,12 +274,17 @@ describe("time that nobody pays for", () => {
   });
 
   test("not while someone pays, and what was used before still counts", () => {
-    const paid = count(count(none, 0), 20, { unpaid_ms: null });
+    const paid = {
+      ...none,
+      ...count(count(none, 0), 20, { paid: true }),
+    };
     expect(paid).toMatchObject({
       unpaid_ms: 20 * MINUTE,
       unpaid_counted_at: null,
     });
-    const again = count(paid, 300, { unpaid_ms: 3 * MINUTE });
+    // (the paid time ended 3 minutes before this call)
+    const stop_paid_until = new Date(noon + 297 * MINUTE);
+    const again = count({ ...paid, stop_paid_until }, 300);
     expect(again.unpaid_ms).toBe(23 * MINUTE);
     expect(again.unpaid_usd).toBeCloseTo(2.3);
   });
@@ -307,6 +314,43 @@ describe("time that nobody pays for", () => {
     expect(endUnpaidTime(began, "vm:g2", now)).toEqual({
       unpaid_counted_at: null,
     });
+  });
+
+  test("from the end of the paid time, also if the stop ends before anybody looks", () => {
+    const stop_paid_until = new Date(noon + 10 * MINUTE);
+    const waits = { ...none, ...count(none, 0, { paid: true }) };
+    const v = { ...waits, stop_paid_until };
+    const end = (minutes: number, instance = "vm:g1") =>
+      endUnpaidTime(v, instance, noon + minutes * MINUTE);
+    expect(end(10)).toEqual({});
+    expect(end(40)).toMatchObject({
+      unpaid_ms: 30 * MINUTE,
+      unpaid_usd: 3,
+      unpaid_counted_at: null,
+    });
+    expect(end(40, "vm:g2")).toEqual({});
+    // counted once: what was counted goes on from there
+    const looked = { ...v, ...count(v, 30) };
+    expect(looked.unpaid_ms).toBe(20 * MINUTE);
+    expect(endUnpaidTime(looked, "vm:g1", noon + 40 * MINUTE).unpaid_ms).toBe(
+      30 * MINUTE,
+    );
+    // somebody has added credit: nothing was unpaid
+    expect(count(v, 40, { paid: true }).unpaid_ms).toBe(0);
+  });
+
+  test("that began before midnight belongs to that day, also if the first look comes after it", () => {
+    const v = {
+      ...none,
+      unpaid_day: "2026-01-01",
+      unpaid_ms: 50 * MINUTE,
+      unpaid_instance: "vm:g1",
+      stop_paid_until: new Date(Date.UTC(2026, 0, 1, 23, 55)),
+    };
+    const day = { unpaid_day: "2026-01-01", unpaid_ms: 57 * MINUTE };
+    expect(count(v, 12 * 60 + 2)).toMatchObject(day);
+    const now = noon + (12 * 60 + 2) * MINUTE;
+    expect(endUnpaidTime(v, "vm:g1", now)).toMatchObject(day);
   });
 
   test("a new day is new, but midnight gives a stop under way no more", () => {
@@ -353,8 +397,14 @@ describe("time that nobody pays for", () => {
         for (const save_waits_for of ["owner", "operator"]) {
           expect(step({ save_waits_for }, unpaid)).toBe("try");
         }
-        // also if an earlier stop has used up the time
-        expect(step({ unpaid_usd: 5 }, unpaid)).toBe("try");
+        // also if an earlier stop has used up the time, once a day
+        const used = { unpaid_usd: 5, unpaid_day: "2026-01-01" };
+        expect(step(used, unpaid)).toBe("try");
+        const before = { ...used, unpaid_try_day: "2025-12-31" };
+        expect(step(before, unpaid)).toBe("try");
+        const again = { ...used, unpaid_try_day: "2026-01-01" };
+        expect(step(again, unpaid)).toBe(unpaid ? "stop" : "try");
+        expect(step({ ...again, unpaid_usd: 4 }, unpaid)).toBe("try");
       }
     });
 
@@ -403,16 +453,31 @@ describe("time that nobody pays for", () => {
     });
 
     test("how long a try may take", () => {
-      const minutes = (fields: object, usd_per_hour: number) =>
-        unpaidTryTime({ ...v, ...fields }, usd_per_hour) / MINUTE;
-      expect(minutes({}, 1)).toBe(60);
-      expect(minutes({}, 100)).toBeCloseTo(3);
+      const time = (fields: object, usd_per_hour: number, paid_ms = 0) => {
+        const { ms, extra } = unpaidTryTime(
+          { ...v, unpaid_day: "2026-01-01", ...fields },
+          { usd_per_hour, paid_ms },
+        );
+        return [Math.round((ms / MINUTE) * 100) / 100, extra];
+      };
+      expect(time({}, 1)).toEqual([60, false]);
+      expect(time({}, 100)).toEqual([3, false]);
       // the first one never gets more than a first stop of the day would, nor nothing
       const used = { unpaid_ms: 55 * MINUTE, unpaid_usd: 5 };
-      expect(minutes(used, 1)).toBe(10);
-      expect(minutes(used, 100)).toBeCloseTo(3);
-      expect(minutes({ ...used, ...tried(10) }, 1)).toBe(0);
-      expect(minutes({ ...used, unpaid_usd: 1, ...tried(10) }, 1)).toBe(5);
+      expect(time(used, 1)).toEqual([10, true]);
+      expect(time(used, 100)).toEqual([3, true]);
+      expect(time({ ...used, unpaid_usd: 1 }, 1)).toEqual([10, true]);
+      expect(time({ ...used, ...tried(10) }, 1)).toEqual([0, false]);
+      const left = { ...used, unpaid_usd: 1 };
+      expect(time({ ...left, ...tried(10) }, 1)).toEqual([5, false]);
+      // nor does another one on that day
+      const again = { unpaid_try_day: "2026-01-01" };
+      expect(time({ ...used, ...again }, 1)).toEqual([0, false]);
+      expect(time({ ...left, ...again }, 1)).toEqual([5, false]);
+      // one that begins while someone pays has as long in all
+      expect(time({ ...used, ...tried(10) }, 1, 4 * MINUTE)).toEqual([6, true]);
+      expect(time(used, 1, 10 * MINUTE)).toEqual([0, false]);
+      expect(time(used, 1, Infinity)).toEqual([0, false]);
     });
   });
 });

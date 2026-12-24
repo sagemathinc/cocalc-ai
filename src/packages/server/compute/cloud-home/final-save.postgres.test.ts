@@ -471,6 +471,32 @@ describe("a save that fails while the server is paid", () => {
     expect(alerts()).toEqual([]);
   });
 
+  test("the admins hear of it also if that try fails for another reason", async () => {
+    for (const paidTimeLeft of [paid, unpaid]) {
+      jest.mocked(adminAlert).mockReset();
+      const { vm, volume, server } = await saved();
+      await setVolume(
+        vm,
+        `save_waits_for='operator', unpaid_ms=${60 * MINUTE},
+         unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+      );
+      volume.say(FAILS);
+      expect(await finalSave(server, { paidTimeLeft })).toMatchObject(
+        paidTimeLeft === paid
+          ? { action: "keep-running" }
+          : { because: "no-credit" },
+      );
+      expect(alerts()).toHaveLength(1);
+      const { subject, body } = alerts()[0][0];
+      expect(subject).toContain((await volumeOf(vm)).id);
+      if (paidTimeLeft === unpaid) {
+        expect(subject).toContain("and it has stopped");
+        expect(body).toMatch(/has stopped, and what changed .* is lost/);
+        expect(body).not.toMatch(/hour|repaired/);
+      }
+    }
+  });
+
   test("programs that can't be ended are a failed save", async () => {
     const { vm, volume, server } = await saved();
     server.intercept = (command) =>
@@ -530,10 +556,14 @@ describe("a save that fails while the server is paid", () => {
     elsewhere(volume);
     const paidTimeLeft = async () => undefined;
     for (let i = 0; i < 2; i++) {
-      expect(await finalSave(server, { paidTimeLeft })).toEqual({
-        action: "keep-running",
-        try_again_at: undefined,
-      });
+      const result = await finalSave(server, { paidTimeLeft });
+      expect(result).toMatchObject({ action: "keep-running" });
+      // (who pays has to be asked again soon, and nothing is tried for that)
+      const { try_again_at } = result as { try_again_at: Date };
+      const minutes = (try_again_at.valueOf() - Date.now()) / MINUTE;
+      expect(minutes).toBeGreaterThan(1.9);
+      expect(minutes).toBeLessThanOrEqual(2);
+      expect(pushes(volume)).toBe(2);
     }
   });
 });
@@ -917,6 +947,7 @@ describe("a save that fails while nobody pays", () => {
     expect(result).toMatchObject({ because: "no-credit" });
     expect(minutes).toBeGreaterThan(59);
     expect(minutes).toBeLessThanOrEqual(60.1);
+    expect(alerts().at(-1)![0].subject).toContain("and it has stopped");
   }, 60_000);
 
   describe("credit that ends while a paid stop waits", () => {
@@ -946,6 +977,7 @@ describe("a save that fails while nobody pays", () => {
         const result = await finalSave(server, { paidTimeLeft });
         expect(result).toMatchObject({ action: "keep-running" });
         const { try_again_at } = result as { try_again_at: Date };
+        expect((await volumeOf(vm)).stop_paid_until).toEqual(try_again_at);
         const minutes = (try_again_at.valueOf() - Date.now()) / MINUTE;
         expect(minutes).toBeGreaterThan(9.9);
         expect(minutes).toBeLessThanOrEqual(10);
@@ -962,6 +994,173 @@ describe("a save that fails while nobody pays", () => {
       const v = await volumeOf(vm);
       expect(v.unpaid_ms / MINUTE).toBeCloseTo(30, 0);
       expect(v.unpaid_usd).toBeCloseTo(1, 1);
+    });
+
+    describe("and the stop ends before anybody looks", () => {
+      const stops = ["is cancelled", "goes on, as the owner agreed"] as const;
+      const end = async (
+        how: (typeof stops)[number],
+        { vm, server }: Awaited<ReturnType<typeof saved>>,
+        paidTimeLeft: () => Promise<number>,
+      ) => {
+        if (how === "is cancelled") {
+          const { instance } = server;
+          expect(await cancelFinalSave(instance, paidTimeLeft)).toBe(
+            "cancelled",
+          );
+        } else {
+          expect(await agreeToLoseUnsaved(await agreement(vm))).toEqual({
+            kind: "agreed",
+          });
+          expect(await finalSave(server, { paidTimeLeft })).toMatchObject({
+            because: "discarded",
+          });
+        }
+      };
+
+      test.each(stops)("it %s: the unpaid time counts, once", async (how) => {
+        const s = await saved();
+        const { vm, volume, server } = s;
+        volume.say(FAILS);
+        const { paidTimeLeft, wait } = creditFor(10);
+        await finalSave(server, { paidTimeLeft });
+        await wait(vm, 40);
+        await end(how, s, paidTimeLeft);
+        const v = await volumeOf(vm);
+        expect(v.unpaid_ms / MINUTE).toBeCloseTo(30, 0);
+        expect(v.unpaid_usd).toBeCloseTo(1, 1);
+        expect(v.unpaid_counted_at).toBeNull();
+        // hours later, another stop of that day
+        await wait(vm, 5 * 60);
+        volume.say({});
+        const next =
+          how === "is cancelled" ? server : await nextServer(vm, volume);
+        if (next !== server) await restoreCloudHome(next, placement);
+        expect(await finalSave(next, { paidTimeLeft })).toMatchObject({
+          because: "saved",
+        });
+        expect((await volumeOf(vm)).unpaid_ms / MINUTE).toBeCloseTo(30, 0);
+      });
+
+      test.each(stops)("it %s, after credit was added: none", async (how) => {
+        const s = await saved();
+        s.volume.say(FAILS);
+        const { paidTimeLeft, wait } = creditFor(10);
+        await finalSave(s.server, { paidTimeLeft });
+        await wait(s.vm, 40);
+        await end(how, s, paid);
+        expect((await volumeOf(s.vm)).unpaid_ms).toBe(0);
+      });
+    });
+
+    test("over midnight: it belongs to the day when the credit ended", async () => {
+      const { vm, volume, server } = await saved();
+      volume.say(FAILS);
+      await finalSave(server, { paidTimeLeft: creditFor(10).paidTimeLeft });
+      await setVolume(
+        vm,
+        `unpaid_day='2026-01-01', unpaid_ms=${50 * MINUTE},
+         stop_paid_until='2026-01-01T23:55:00Z'`,
+      );
+      await finalSave(server, { paidTimeLeft: unpaid });
+      const v = await volumeOf(vm);
+      expect(v.unpaid_day).toBe("2026-01-01");
+      expect(v.unpaid_ms).toBeGreaterThan(50 * MINUTE);
+    });
+
+    test("and nobody can say who pays just then: that is asked again soon", async () => {
+      const { vm, volume, server } = await saved();
+      elsewhere(volume);
+      const { paidTimeLeft, wait } = creditFor(10);
+      await finalSave(server, { paidTimeLeft });
+      await wait(vm, 11);
+      const result = await finalSave(server, {
+        paidTimeLeft: async () => undefined,
+      });
+      expect(result).toMatchObject({ action: "keep-running" });
+      const { try_again_at } = result as { try_again_at: Date };
+      expect(try_again_at.valueOf() - Date.now()).toBeLessThanOrEqual(
+        2 * MINUTE,
+      );
+      await wait(vm, 2);
+      await finalSave(server, { paidTimeLeft });
+      expect((await volumeOf(vm)).unpaid_ms / MINUTE).toBeCloseTo(3, 0);
+    });
+
+    /** the day's hour is used up, and a paid stop has failed */
+    const usedUp = async () => {
+      const s = await saved();
+      s.volume.say(FAILS);
+      await finalSave(s.server);
+      await setVolume(
+        s.vm,
+        `unpaid_ms=${60 * MINUTE},
+         unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+      );
+      return s;
+    };
+
+    test("a try that begins just before that is a real one all the same", async () => {
+      const { vm, volume, server } = await usedUp();
+      await elapse(vm, 3 * MINUTE);
+      volume.say({});
+      server.write("repaired.txt");
+      let left = 1;
+      const paidTimeLeft = async () => {
+        await new Promise((done) => setTimeout(done, 20));
+        return left--;
+      };
+      let result = await finalSave(server, { paidTimeLeft });
+      if (result.action === "keep-running") {
+        result = await finalSave(server, { paidTimeLeft: unpaid });
+      }
+      expect(result).toMatchObject({ because: "saved" });
+      expect(volume.files).toContain("repaired.txt");
+    });
+
+    test("one that was under way as the credit ended isn't made again", async () => {
+      const { vm, volume, server } = await usedUp();
+      await elapse(vm, 3 * MINUTE);
+      const tries = pushes(volume);
+      let left = Infinity;
+      const paidTimeLeft = async () => {
+        const ms = left;
+        left = 0;
+        return ms;
+      };
+      expect(await finalSave(server, { paidTimeLeft })).toMatchObject({
+        because: "no-credit",
+      });
+      expect(pushes(volume)).toBe(tries + 1);
+    });
+
+    test("small credits, again and again: one more try a day, then it stops at once", async () => {
+      const { vm, volume, server } = await usedUp();
+      // (the credit is added during the try, and is used up soon)
+      let left = 0;
+      const paidTimeLeft = async () => {
+        const ms = left;
+        left = 1000;
+        return ms;
+      };
+      expect(await finalSave(server, { paidTimeLeft })).toMatchObject({
+        action: "keep-running",
+      });
+      const tries = pushes(volume);
+      expect(tries).toBe(3);
+      await elapse(vm, 3 * MINUTE);
+      expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
+        because: "no-credit",
+      });
+      expect(pushes(volume)).toBe(tries);
+      // the next server of that day has none either
+      const next = await nextServer(vm, volume);
+      volume.say({});
+      await restoreCloudHome(next, placement);
+      expect(await finalSave(next, { paidTimeLeft: unpaid })).toMatchObject({
+        because: "no-credit",
+      });
+      expect(pushes(volume)).toBe(tries);
     });
 
     test("one more try is made then, before anything is given up", async () => {

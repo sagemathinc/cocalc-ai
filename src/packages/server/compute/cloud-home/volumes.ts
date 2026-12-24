@@ -124,6 +124,8 @@ export interface CloudVolume extends HubHeadVolume {
   unpaid_usd_per_hour: number;
   unpaid_instance: string | null;
   unpaid_counted_at: Date | null;
+  /** the day (unpaid_day) whose one try beyond the limit was made */
+  unpaid_try_day: string | null;
   /** the server that began to start from restore_started_snapshot, or with an
    * empty folder (null): see startCloudVolumeRestore */
   restore_started_instance: string | null;
@@ -149,7 +151,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
   save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
-  unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at,
+  unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,

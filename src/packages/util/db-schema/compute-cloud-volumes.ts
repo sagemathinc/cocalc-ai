@@ -218,6 +218,11 @@ Table({
       type: "timestamp",
       desc: "Its time is counted up to here, and goes on being counted. Null: somebody pays.",
     },
+    unpaid_try_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The unpaid_day on which a try got more time than was left of the limit. There is one such try a day.",
+    },
     last_restore_at: { type: "timestamp" },
     push_started_at: {
       type: "timestamp",
