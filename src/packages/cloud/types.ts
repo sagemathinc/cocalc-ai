@@ -261,8 +261,9 @@ export interface CloudProvider {
   ): Promise<"starting" | "running" | "stopped" | "error">;
   mapStatus?(status?: string): string | undefined;
   /** `strict`: undefined only if the provider answers that the instance doesn't
-   * exist, or if its id is only provisional, so it was never created. Whatever else
-   * goes wrong throws. */
+   * exist, or, without asking, if its id is only provisional: no id was confirmed
+   * yet, which doesn't prove that it was never created. Whatever else goes wrong
+   * throws. */
   getInstance?(
     runtime: HostRuntime,
     creds: any,

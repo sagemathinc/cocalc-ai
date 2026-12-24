@@ -62,8 +62,10 @@ async function loadUsersFromOwningBay(
  * Whether an account may still have agent work run in a project. The host's
  * copy of the collaborator list is checked first. That copy can lag behind
  * the owning bay, so a miss is confirmed with the bay before refusing, and
- * the bay's (versioned) list is stored. Unknown projects and accounts fail,
- * and so does a bay that cannot be reached.
+ * the bay's (versioned) list is stored. Malformed ids and accounts the bay
+ * does not list fail. Throws if the bay gave no answer (not reachable, or it
+ * refused the lookup): the caller must not run the work, but the account was
+ * not found to be removed either.
  */
 export async function isAcpProjectMember({
   account_id,
@@ -74,8 +76,14 @@ export async function isAcpProjectMember({
 }): Promise<boolean> {
   if (!isValidUUID(account_id) || !isValidUUID(project_id)) return false;
   if (isLocalAcpProjectMember({ account_id, project_id })) return true;
-  return (await confirmProjectMemberWithOwningBay({ account_id, project_id }))
-    .member;
+  const { member, unanswered } = await confirmProjectMemberWithOwningBay({
+    account_id,
+    project_id,
+  });
+  if (unanswered) {
+    throw new Error("the owning bay did not answer the membership check");
+  }
+  return member;
 }
 
 /**
@@ -83,7 +91,8 @@ export async function isAcpProjectMember({
  * the collaborator revision that answer is about. Use it after the host's own
  * copy refused the account: when the bay disagrees, its (versioned) list is
  * stored on the host. Unknown projects and accounts fail, and so does a bay
- * that cannot be reached.
+ * that cannot be reached; `unanswered` is set when the refusal is only for
+ * lack of an answer.
  */
 export async function confirmProjectMemberWithOwningBay({
   account_id,
@@ -93,7 +102,11 @@ export async function confirmProjectMemberWithOwningBay({
   account_id: string;
   project_id: string;
   timeout?: number;
-}): Promise<{ member: boolean; users_revision: number | null }> {
+}): Promise<{
+  member: boolean;
+  users_revision: number | null;
+  unanswered?: true;
+}> {
   const refused = { member: false, users_revision: null };
   if (!isValidUUID(account_id) || !isValidUUID(project_id)) return refused;
   let authoritative: Awaited<ReturnType<typeof loadUsersFromOwningBay>>;
@@ -105,9 +118,9 @@ export async function confirmProjectMemberWithOwningBay({
       account_id,
       err: `${err}`,
     });
-    return refused;
+    return { ...refused, unanswered: true };
   }
-  if (authoritative?.users == null) return refused;
+  if (authoritative?.users == null) return { ...refused, unanswered: true };
   const users_revision = Number.isFinite(authoritative.users_revision)
     ? Number(authoritative.users_revision)
     : null;

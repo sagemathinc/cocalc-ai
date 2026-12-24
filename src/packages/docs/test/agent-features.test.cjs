@@ -2,12 +2,11 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const MarkdownIt = require("markdown-it");
 const full = require("../dist");
-const essential = require("../dist/essential");
 
 const slug = "ai/agent-features";
 
-test("agent feature reference is ordered, public, and searchable in both catalogs", () => {
-  for (const registry of [full, essential]) {
+test("agent feature reference is ordered, public, and searchable", () => {
+  for (const registry of [full]) {
     const entry = registry.getDocsEntry(slug);
     assert.ok(entry);
     assert.equal(entry.category, "AI");

@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import getLogger from "@cocalc/backend/logger";
-import { sha1 } from "@cocalc/util/misc";
+import { sha1 } from "@cocalc/backend/sha1";
 import type {
   Filesystem,
   JupyterImportIpynbResult,

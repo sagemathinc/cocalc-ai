@@ -171,6 +171,30 @@ export interface WriteFileDeltaOptions {
   minLength?: number;
 }
 
+/** What a page says about the text it saves (see saveSyncedFile). */
+export interface SaveSyncedFileOptions {
+  // of the UTF-8 bytes of the whole text
+  sha256: string;
+  // The history epoch, and the seq up to which this text has all messages.
+  epoch: number;
+  seq: number;
+  // The text is exactly the value of the history up to seq (see file-proof.ts
+  // in @cocalc/sync).
+  proven?: boolean;
+  // the heads of the history that this value consists of
+  heads?: string[];
+}
+
+export type SaveSyncedFileResult =
+  | { status: "saved" }
+  // The difference doesn't fit the file: send the whole text.
+  | { status: "resend" }
+  // Nothing was written, since the file has other bytes (of this sha256) than
+  // the last save left there. They are in the history as this entry, but not
+  // in the text that was to be saved. Without entry they aren't in the
+  // history: it isn't known which version of the document was in the file.
+  | { status: "outside"; sha256: string; entry?: string };
+
 export interface JupyterImportIpynbResult {
   ipynb: object;
 }
@@ -365,6 +389,13 @@ export interface Filesystem {
     content: string | Buffer,
     options?: WriteFileDeltaOptions,
   ) => Promise<void>;
+  // Save the text of a synced file, never over an outside change that its
+  // history doesn't have.
+  saveSyncedFile?: (
+    path: string,
+    data: string | PatchWriteRequest,
+    options: SaveSyncedFileOptions,
+  ) => Promise<SaveSyncedFileResult>;
   // These are optional on the underlying local Filesystem implementation, but
   // required on FilesystemClient below. Every writable Conat file service must
   // implement them on the always-on project-host/storage data plane. Never
@@ -1074,6 +1105,25 @@ export async function fsServer({
           await (await fs(this.subject)).writeFile(path, data, saveLast);
           void reportMutation(this.subject, "writeFile", path);
         },
+        async saveSyncedFile(
+          path: string,
+          data: string | PatchWriteRequest,
+          options: SaveSyncedFileOptions,
+        ) {
+          const filesystem = await fs(this.subject);
+          if (typeof filesystem.saveSyncedFile !== "function") {
+            throw notImplemented("saveSyncedFile");
+          }
+          const result = await filesystem.saveSyncedFile(
+            path,
+            data,
+            validSaveSyncedFileOptions(options),
+          );
+          if (result.status === "saved") {
+            void reportMutation(this.subject, "writeFile", path);
+          }
+          return result;
+        },
         async reserveWrite() {
           return receipts.reserve(writeReceiptScope(this));
         },
@@ -1310,6 +1360,62 @@ function bufferToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+/**
+ * Save text with saveSyncedFile. Of a larger text only the difference to
+ * baseContents, the last known content of the file, is sent if that fits.
+ */
+export async function saveSyncedText(
+  fs: Pick<Filesystem, "saveSyncedFile">,
+  path: string,
+  text: string,
+  {
+    baseContents,
+    minLength = 1024,
+    ...options
+  }: SaveSyncedFileOptions & { baseContents?: string; minLength?: number },
+): Promise<SaveSyncedFileResult> {
+  if (fs.saveSyncedFile == null) throw notImplemented("saveSyncedFile");
+  if (
+    baseContents &&
+    text.length > minLength &&
+    baseContents !== text // e.g. somebody else has changed the file since
+  ) {
+    const result = await fs.saveSyncedFile(
+      path,
+      {
+        patch: make_patch(baseContents, text),
+        sha256: await sha256Hex(baseContents),
+      },
+      options,
+    );
+    if (result.status !== "resend") return result;
+  }
+  return await fs.saveSyncedFile(path, text, options);
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export function validSaveSyncedFileOptions(
+  options: SaveSyncedFileOptions,
+): SaveSyncedFileOptions {
+  const { sha256, epoch, seq, proven, heads } = options ?? {};
+  if (
+    typeof sha256 !== "string" ||
+    !SHA256_HEX.test(sha256) ||
+    !Number.isSafeInteger(epoch) ||
+    !Number.isSafeInteger(seq) ||
+    (heads != null &&
+      (!Array.isArray(heads) ||
+        heads.length > 1000 ||
+        heads.some((x) => typeof x !== "string" || x.length > 100)))
+  ) {
+    throw Object.assign(new Error("invalid options to save a synced file"), {
+      code: "EINVAL",
+    });
+  }
+  return { sha256, epoch, seq, proven: proven === true, heads };
 }
 
 // Only an absent condition (undefined or null) means an unconditional save.

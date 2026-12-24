@@ -5,7 +5,7 @@
 
 const getClusterAccountByIdMock = jest.fn();
 const banClusterAccountAndEquivalentEmailsMock = jest.fn();
-const resolveMembershipForAccountMock = jest.fn();
+const resolveRuntimeMembershipMock = jest.fn();
 const getManagedEgressCategoryUsageForAccountMock = jest.fn();
 const getProjectOwnerAccountIdMock = jest.fn();
 const getProjectUserAccountIdsMock = jest.fn();
@@ -18,10 +18,10 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
     banClusterAccountAndEquivalentEmailsMock(...args),
 }));
 
-jest.mock("./resolve", () => ({
+jest.mock("./runtime-resolution", () => ({
   __esModule: true,
-  resolveMembershipForAccount: (...args: any[]) =>
-    resolveMembershipForAccountMock(...args),
+  resolveRuntimeMembership: (...args: any[]) =>
+    resolveRuntimeMembershipMock(...args),
 }));
 
 jest.mock("./managed-egress", () => ({
@@ -86,7 +86,7 @@ describe("bandwidth relay abuse policy", () => {
       created: NOW.getTime() - 60_000,
       banned: false,
     });
-    resolveMembershipForAccountMock.mockReset().mockResolvedValue({
+    resolveRuntimeMembershipMock.mockReset().mockResolvedValue({
       class: "free",
       source: "free",
       entitlements: {},
@@ -196,7 +196,7 @@ describe("bandwidth relay abuse policy", () => {
   });
 
   it("stops but does not auto-ban paid accounts", async () => {
-    resolveMembershipForAccountMock.mockResolvedValueOnce({
+    resolveRuntimeMembershipMock.mockResolvedValueOnce({
       class: "standard",
       source: "subscription",
       entitlements: {},
@@ -218,7 +218,7 @@ describe("bandwidth relay abuse policy", () => {
   });
 
   it("does not stop an account with an active relay abuse exemption", async () => {
-    resolveMembershipForAccountMock.mockResolvedValueOnce({
+    resolveRuntimeMembershipMock.mockResolvedValueOnce({
       class: "standard",
       source: "subscription",
       entitlements: {

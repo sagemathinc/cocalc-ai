@@ -104,8 +104,8 @@ export class RemoteHeadlessChatClient implements HeadlessChatClient {
   private userLocale(): AgentUserLocale | undefined {
     try {
       if (this.options.userLocale) return this.options.userLocale();
-      // This device's time zone. Kept inline (no locale module) for the
-      // Essential frontend's bundle; the project normalizes what it gets.
+      // This device's time zone. Kept inline (no locale module) for small
+      // clients; the project normalizes what it gets.
       const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       return time_zone ? { time_zone } : undefined;
     } catch {

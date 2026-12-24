@@ -8,6 +8,7 @@ const setConatPasswordMock = jest.fn();
 const setConatClientMock = jest.fn();
 const disposeAcpAgentsMock = jest.fn(async () => {});
 const runDetachedAcpQueueWorkerMock = jest.fn(async () => {});
+const configureAcpDetachedWorkerRunningMock = jest.fn();
 const setAcpAdmissionLimitsProviderMock = jest.fn();
 const setAgentMemoryContextProviderMock = jest.fn();
 const setAcpSessionPublisherOverrideMock = jest.fn();
@@ -98,9 +99,18 @@ jest.mock("@cocalc/conat/client", () => ({
 }));
 
 jest.mock("@cocalc/lite/hub/acp", () => ({
+  configureAcpDetachedWorkerRunning: (...args: any[]) =>
+    configureAcpDetachedWorkerRunningMock(...args),
   acpAdmissionLimitsFromEffectiveLimits: (...args: any[]) =>
     acpAdmissionLimitsFromEffectiveLimitsMock(...args),
   disposeAcpAgents: (...args: any[]) => disposeAcpAgentsMock(...args),
+  getAcpMemoryCounts: () => ({
+    writers: 3,
+    finished: 1,
+    events: 1200,
+    logBytes: 40 * 1024 * 1024,
+    largestLogBytes: 30 * 1024 * 1024,
+  }),
   runDetachedAcpQueueWorker: (...args: any[]) =>
     runDetachedAcpQueueWorkerMock(...args),
   setAcpAdmissionDenialRecorder: (...args: any[]) =>
@@ -209,6 +219,19 @@ jest.mock("./sqlite/hosts", () => ({
   getLocalHostId: (...args: any[]) => getLocalHostIdMock(...args),
 }));
 
+const stopProcessResourceLoggerMock = jest.fn();
+const startProcessResourceLoggerMock = jest.fn(
+  (_opts: any) => stopProcessResourceLoggerMock,
+);
+jest.mock("./process-resources", () => ({
+  startProcessResourceLogger: (opts: any) =>
+    startProcessResourceLoggerMock(opts),
+  toMB: (bytes: number) => bytes / 1024 / 1024,
+  unsentFields: () => ({ unsent_packets: 7, unsent_mb: 9 }),
+}));
+jest.mock("@cocalc/chat/server", () => ({
+  getChatSyncDBCounts: () => ({ open: 5, inUse: 2 }),
+}));
 jest.mock("./event-loop-stalls", () => ({
   startEventLoopStallMonitor: (...args: any[]) =>
     startEventLoopStallMonitorMock(...args),
@@ -265,6 +288,20 @@ describe("project-host ACP worker runtime wiring", () => {
     });
     expect(publishActiveAcpSessionsMock).toHaveBeenCalledTimes(1);
     expect(runDetachedAcpQueueWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("never starts another worker when code wakes one for new work", async () => {
+    const { main } = await import("./acp-worker");
+
+    await main();
+
+    expect(configureAcpDetachedWorkerRunningMock).toHaveBeenCalledTimes(1);
+    const ensureRunning =
+      configureAcpDetachedWorkerRunningMock.mock.calls[0][0];
+    await expect(ensureRunning({ force: true })).resolves.toBe(true);
+    expect(
+      configureAcpDetachedWorkerRunningMock.mock.invocationCallOrder[0],
+    ).toBeLessThan(runDetachedAcpQueueWorkerMock.mock.invocationCallOrder[0]);
   });
 
   it("installs ACP admission limit lookup backed by actor-account effective limits", async () => {
@@ -420,5 +457,25 @@ describe("project-host ACP worker runtime wiring", () => {
       "failed to publish ACP session state to master hub",
       expect.anything(),
     );
+  });
+
+  it("logs its memory with the sizes of what it holds, until it ends", async () => {
+    const { main } = await import("./acp-worker");
+    await main();
+    expect(startProcessResourceLoggerMock).toHaveBeenCalledTimes(1);
+    const { name, counts } = startProcessResourceLoggerMock.mock.calls[0][0];
+    expect(name).toBe("acp-worker");
+    expect(counts()).toEqual({
+      unsent_packets: 7,
+      unsent_mb: 9,
+      turns: 3,
+      turns_finished: 1,
+      log_events: 1200,
+      log_mb: 40,
+      largest_log_mb: 30,
+      chats_open: 5,
+      chats_in_use: 2,
+    });
+    expect(stopProcessResourceLoggerMock).toHaveBeenCalled();
   });
 });

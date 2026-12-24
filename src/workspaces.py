@@ -153,9 +153,7 @@ SUCCESSFUL_BUILD = ".successful-build"
 
 # packages/static bundles the compiled frontend, so a frontend change must
 # rebuild it even though no file under packages/static changed.
-STATIC_INPUTS = [
-    'packages/assets', 'packages/frontend', 'packages/essential-frontend'
-]
+STATIC_INPUTS = ['packages/assets', 'packages/frontend']
 
 
 def needs_build(package: str) -> bool:
@@ -266,8 +264,6 @@ def all_packages() -> List[str]:
         'packages/chat-client',
         'packages/ai',
         'packages/frontend',  # static depends on frontend; frontend depends on assets
-        # static imports compiled JS and copied CSS from essential-frontend.
-        'packages/essential-frontend',
         'packages/static',  # packages/hub assumes this is built (for webpack dev server)
         'packages/http-api',  # depends on packages/frontend for i18n
         'packages/lite',

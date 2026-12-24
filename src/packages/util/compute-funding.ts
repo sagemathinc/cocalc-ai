@@ -54,6 +54,22 @@ export class ComputeFundingError extends Error {
   }
 }
 
+const REFUSALS: Record<ComputeFundingErrorCode, true> = {
+  invalid_funding_request: true,
+  funding_overcommitted: true,
+  insufficient_funding: true,
+  funding_conflict: true,
+  funding_not_found: true,
+  funding_unavailable: true,
+};
+
+/** The payer's bay, or a check here, said no. (The code is kept on the way from
+ * another bay.) Any other error, such as a timeout, says nothing about the funding. */
+export function isComputeFundingRefusal(err: unknown): boolean {
+  const { code } = (err ?? {}) as { code?: unknown };
+  return Object.keys(REFUSALS).includes(`${code}`);
+}
+
 /** Decimal strings only: never silently round or accept a JSON float as money. */
 export function fundingAmount(
   value: unknown,
