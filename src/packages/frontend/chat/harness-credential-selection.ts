@@ -18,6 +18,7 @@ import {
   PAYMENT_SELECTION_EVENT,
   readPaymentDefault,
   readPaymentSelection,
+  isPaymentDefaultPending,
   setPaymentDefault,
   writePaymentSelection,
 } from "./payment-selection-store";
@@ -169,9 +170,11 @@ function writeClaudeSelection({
     return;
   }
   // Choosing what the account default already is keeps following the
-  // default, so changing the default later moves this agent too.
+  // default, so changing the default later moves this agent too. Not while the
+  // default is being saved: if that is refused, there is nothing to follow.
   const followsDefault =
-    fallback != null && JSON.stringify(fallback) === JSON.stringify(selection);
+    !isPaymentDefaultPending() &&
+    JSON.stringify(fallback) === JSON.stringify(selection);
   void writePaymentSelection({
     accountId,
     projectId,

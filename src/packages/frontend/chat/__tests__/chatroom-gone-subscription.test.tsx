@@ -9,6 +9,7 @@ import {
   holdSavesForTests,
   resetPaymentSelectionStoreForTests,
 } from "../payment-selection-store";
+import { writeHarnessCredentialSelection } from "../harness-credential-selection";
 import { invalidateCodexPaymentSources } from "../use-codex-payment-source";
 
 // A chat as it is on screen: its ChatGPT subscription is gone, or the person
@@ -108,6 +109,16 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
         },
       },
     },
+  },
+}));
+
+// What a message that may be sent does next. The rest is not needed here.
+const mockEnsureRunning = jest.fn();
+jest.mock("../codex-submit-preflight", () => ({
+  ...jest.requireActual("../codex-submit-preflight"),
+  ensureProjectRunningForCodex: (...args: any[]) => {
+    mockEnsureRunning(...args);
+    return new Promise(() => {});
   },
 }));
 
@@ -331,4 +342,53 @@ it("keeps the message in the box when the subscription signed in to is not saved
   error.mockRestore();
   expect(actions.sendChat).not.toHaveBeenCalled();
   expect(clearInput).not.toHaveBeenCalled();
+});
+
+it("a Claude chat waits for the default it follows, and stops if that is refused", async () => {
+  connected = [mockNew];
+  actions.getThreadMetadata.mockImplementation(() => ({
+    agent_kind: "acp",
+    acp_config: config,
+    agent_runtime: {
+      version: 1,
+      kind: "acp",
+      profile: { version: 2, kind: "acp", id: "claude-code" },
+    },
+  }));
+  mockEnsureRunning.mockClear();
+  render(panel());
+  await act(async () => {});
+  const held = holdSavesForTests(api);
+  const error = jest.spyOn(message, "error").mockReturnValue(undefined as any);
+  let sent: any;
+  await act(async () => {
+    // The first Claude credential of the account, chosen in another chat.
+    writeHarnessCredentialSelection({
+      accountId: "acct",
+      projectId: "project-1",
+      threadKey: "t2",
+      credential: {
+        version: 1,
+        provider: "anthropic",
+        mode: "account-subscription",
+        credentialId: OTHER,
+      },
+    });
+    sent = composer.on_send("hello");
+  });
+  expect(held).toHaveLength(2);
+  expect(mockEnsureRunning).not.toHaveBeenCalled();
+  await act(async () => {
+    held[0].save();
+    held[1].refuse();
+    await sent;
+  });
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(mockEnsureRunning).not.toHaveBeenCalled();
+  // Told: the next one is sent.
+  await act(async () => {
+    void composer.on_send("hello");
+  });
+  expect(mockEnsureRunning).toHaveBeenCalledTimes(1);
+  error.mockRestore();
 });

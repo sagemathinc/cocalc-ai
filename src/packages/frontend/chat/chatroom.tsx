@@ -2058,6 +2058,13 @@ function ChatPanelContent({
       !!reply_thread_id &&
       (existingThreadMetadata as { agent_runtime?: unknown } | undefined)
         ?.agent_runtime != null;
+    const claudeThread =
+      harnessThread &&
+      (
+        existingThreadMetadata as {
+          agent_runtime?: { profile?: { id?: string } };
+        }
+      ).agent_runtime?.profile?.id === "claude-code";
     let paymentCredentialId =
       paymentPreference === "subscription" ? codexCredentialId : undefined;
     let submissionPaymentSource = codexPaymentSource;
@@ -2072,6 +2079,7 @@ function ChatPanelContent({
           accountId: account_id,
           projectId: project_id,
           threadKey: reply_thread_id,
+          provider: claudeThread ? "claude-code" : "codex",
         });
       } catch (err) {
         antdMessage.error(`${(err as Error).message}`);

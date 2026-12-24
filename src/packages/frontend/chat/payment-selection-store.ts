@@ -195,9 +195,8 @@ const queue = new Map<string, AgentPaymentTarget>();
 const writes = new Map<string, number>();
 let writeSeq = 0;
 // Saves the server has not answered yet, the latest for each conversation (or
-// "defaults"). A load answered meanwhile may still have the old value. Each
-// gives the error if it failed.
-const saving = new Map<string, Promise<unknown>>();
+// "defaults"). A load answered meanwhile may still have the old value.
+const saving = new Map<string, Promise<void>>();
 // The last choice the server refused in each conversation. Turns there are not
 // sent until the person is told, since they may still believe in that choice.
 // All numbers are from writeSeq: when it was chosen, and when a turn was
@@ -228,6 +227,26 @@ function noteAccepted(k: string, chosen: number) {
   if ((refused.get(k)?.chosen ?? chosen) < chosen) refused.delete(k);
 }
 
+// Whether something that began then would be paid by another choice than the
+// person believes: the server refused the conversation's own choice and nobody
+// was told, or a default it waited for while it has no choice of its own.
+function isLost(k: string, began: number, providers: AgentPaymentProvider[]) {
+  const own = refused.get(k);
+  return (
+    (own != null && began < (own.told ?? Infinity)) ||
+    providers.some(
+      (provider) =>
+        !entries.get(k)?.[provider] &&
+        began < (defaultRefused.get(provider) ?? 0),
+    )
+  );
+}
+
+const lostError = () =>
+  Error(
+    "Not sent: your choice of how this chat is paid could not be saved. Check it, then send again.",
+  );
+
 function isDraft(threadKey?: string) {
   return !threadKey || threadKey === "new";
 }
@@ -254,12 +273,12 @@ function forAccount(accountId?: string): boolean {
 }
 
 // Save after any earlier save for the same key, so the last choice made is also
-// the last one saved. Never rejects, but gives the error.
+// the last one saved. Never rejects.
 function save(
   k: string,
   run: () => Promise<unknown>,
   done: (err: unknown, latest: boolean) => void,
-): Promise<unknown> {
+): Promise<void> {
   const forAccountId = account;
   const finish = (err?: unknown) => {
     const latest = saving.get(k) === promise;
@@ -267,12 +286,9 @@ function save(
     // A load that started before now may have read the old value.
     writes.set(k, ++writeSeq);
     if (account === forAccountId) done(err, latest);
-    return err;
   };
   const previous = saving.get(k);
-  const promise: Promise<unknown> = (
-    previous ? previous.then(run) : run()
-  ).then(
+  const promise: Promise<void> = (previous ? previous.then(run) : run()).then(
     () => finish(),
     (err) => finish(err ?? Error("not saved")),
   );
@@ -519,6 +535,11 @@ export function isPaymentSelectionLoaded(opts: {
   );
 }
 
+/** True while an account default chosen here isn't saved yet. */
+export function isPaymentDefaultPending(): boolean {
+  return saving.has("defaults");
+}
+
 /** Set (or clear with null) the choice for one conversation. */
 export async function writePaymentSelection(opts: {
   accountId?: string;
@@ -654,15 +675,17 @@ export async function copyPaymentSelection(opts: {
   let error: unknown;
   if (!client) error = Error("The payment service is unavailable");
   else {
-    // Copy what was chosen last, also if that is still being saved.
-    const from = saving.get(fromKey);
+    // Copy what was chosen last, also if that is still being saved. Only the
+    // saves there are now: a later one may itself wait for this copy.
+    const from = Promise.all([saving.get(fromKey), saving.get("defaults")]);
     await save(
       k,
       async () => {
-        const notSaved = await from;
+        await from;
         await client.copyPaymentSelection({ from: opts.from, to: opts.to });
-        // Copied is what the original had before that choice.
-        if (notSaved != null) throw notSaved;
+        // The server has what the original had before a choice it refused.
+        if (isLost(fromKey, chosen, ["claude-code", "codex"]))
+          throw lostError();
       },
       (err) => {
         error = err;
@@ -707,18 +730,10 @@ export async function requireSavedPaymentSelection(
   const k = key(opts.projectId, opts.threadKey!);
   const began = ++writeSeq;
   await whenSaved(k);
+  if (!isLost(k, began, opts.provider ? [opts.provider] : [])) return;
   const own = refused.get(k);
-  const stop = own != null && began < (own.told ?? Infinity);
-  if (stop) own.told ??= ++writeSeq;
-  // It waited for a default chosen elsewhere, and has no choice of its own.
-  const lostDefault =
-    opts.provider != null &&
-    !entries.get(k)?.[opts.provider] &&
-    began < (defaultRefused.get(opts.provider) ?? 0);
-  if (stop || lostDefault)
-    throw Error(
-      "Not sent: your choice of how this chat is paid could not be saved. Check it, then send again.",
-    );
+  if (own) own.told ??= ++writeSeq;
+  throw lostError();
 }
 
 /** Fresh server read for one conversation, used right before a send. */
