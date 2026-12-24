@@ -131,6 +131,17 @@ export interface ComputeVm {
   provider_observed_at?: string | Date | null;
   provider_checked_at?: string | Date | null;
   provider_observation_error?: string | null;
+  /** asked to stop long ago, but the provider hasn't confirmed it: it can be
+   * stopped again */
+  stop_unconfirmed?: boolean;
+  /** to be deleted automatically, but the provider hasn't stopped it, and a
+   * volume is kept: it waits, unless someone deletes it */
+  delete_waits_for_stop?: boolean;
+  /** to be deleted, but at the last try the provider refused, or didn't confirm it:
+   * `error` says so, and what its owner is charged */
+  delete_failed?: boolean;
+  /** ... for so long that its owner is asked to make a support request */
+  delete_needs_support?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;
@@ -142,6 +153,8 @@ export interface ComputeVm {
   dns_error?: string | null;
   public_ports: number[];
   ssh_alias: string;
+  /** listProjectVms only: whether this project's SSH access is set up */
+  project_access_state?: "pending" | "ready" | "degraded" | null;
   egress_summary: ComputeEgressSummary;
   private_ip?: string | null;
   internal_hostname?: string | null;
@@ -150,6 +163,9 @@ export interface ComputeVm {
   updated_at: string | Date;
   ready_at?: string | Date | null;
   expires_at?: string | Date | null;
+  /** When CoCalc deletes it: at expires_at, or before if its owner's account can't
+   * pay for it and they were told. */
+  deletes_at?: string | null;
   stop_at?: string | Date | null;
   stop_after_minutes?: number | null;
   stop_generation?: number;
@@ -257,6 +273,9 @@ export interface ComputeVolume {
   ready_at?: string | Date | null;
   resized_at?: string | Date | null;
   detached_at?: string | Date | null;
+  /** When CoCalc deletes it, as its owner's account can't pay for it and they were
+   * told. */
+  deletes_at?: string | null;
   deleted_at?: string | Date | null;
   monthly_price_per_gb: string;
   authorized_monthly_cost: string;
@@ -359,6 +378,7 @@ export const compute = {
   authorizeProjectSshKeyFromHost: authFirstRequireHost,
   startVm: authFirstRequireAccountOrComputeAgent,
   stopVm: authFirstRequireAccountOrComputeAgent,
+  extendVmAutoStop: authFirstRequireAccount,
   deleteVm: authFirstRequireAccountOrComputeAgent,
   setVmTtl: authFirstRequireAccountOrComputeAgent,
   setVmFundingMode: authFirstRequireAccountOrComputeAgent,
@@ -473,6 +493,18 @@ export interface ComputeApi
   stopVm: (opts: {
     account_id?: string;
     id_or_name: string;
+    idempotency_key: string;
+  }) => Promise<ComputeVm>;
+  /** Move a running VM's auto-stop later. It never starts a VM: it is refused
+   * if the VM isn't running, or was stopped or started again since the caller
+   * saw it (stop_generation). */
+  extendVmAutoStop: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    id_or_name: string;
+    extend_minutes: number;
+    stop_generation: number;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   deleteVm: (opts: {

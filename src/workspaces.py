@@ -153,9 +153,7 @@ SUCCESSFUL_BUILD = ".successful-build"
 
 # packages/static bundles the compiled frontend, so a frontend change must
 # rebuild it even though no file under packages/static changed.
-STATIC_INPUTS = [
-    'packages/assets', 'packages/frontend', 'packages/essential-frontend'
-]
+STATIC_INPUTS = ['packages/assets', 'packages/frontend']
 
 
 def needs_build(package: str) -> bool:
@@ -266,8 +264,6 @@ def all_packages() -> List[str]:
         'packages/chat-client',
         'packages/ai',
         'packages/frontend',  # static depends on frontend; frontend depends on assets
-        # static imports compiled JS and copied CSS from essential-frontend.
-        'packages/essential-frontend',
         'packages/static',  # packages/hub assumes this is built (for webpack dev server)
         'packages/http-api',  # depends on packages/frontend for i18n
         'packages/lite',
@@ -657,7 +653,10 @@ def test(args) -> None:
             if retry_paths:
                 quoted_paths = " ".join(
                     shlex.quote(path) for path in retry_paths)
-                test_cmd += f" --runTestsByPath {quoted_paths}"
+                # A single file runs inside the Jest process itself. If it leaves
+                # something open, Jest never exits, and a retry that passed blocks
+                # the job until its time limit. Never on the first run.
+                test_cmd += f" --runTestsByPath {quoted_paths} --forceExit"
             elif shard:
                 # Retrying explicit failures must not re-shard that smaller list.
                 # Without a usable report, retry the same original shard instead.
@@ -689,6 +688,8 @@ def test(args) -> None:
                         success.append(path)
                     else:
                         flaky.append(path)
+                        print(f"PASSED ONLY AFTER A RETRY: {path}: " +
+                              (", ".join(retry_paths) or "all of its tests"))
                     break
                 except KeyboardInterrupt:
                     attempt_status = "interrupted"

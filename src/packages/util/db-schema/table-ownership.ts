@@ -981,6 +981,7 @@ export const TABLE_OWNERSHIP = {
       "cloud_catalog_cache",
       "cloud_pricing_cache",
       "cloud_reconcile_state",
+      "compute_cloud_volume_buckets",
       "email_counter",
       "notification_email_outbox",
       "notification_events_outbox",
@@ -1050,6 +1051,7 @@ export const TABLE_OWNERSHIP = {
       "compute_vm_instances",
       "compute_vm_ssh_identities",
       "compute_volumes",
+      "compute_cloud_volumes",
     ],
     {
       ownership: "stable-bay",
@@ -1062,9 +1064,21 @@ export const TABLE_OWNERSHIP = {
           "Revocable project access controls discovery and SSH data-plane access, but not authority.",
       },
       notes:
-        "Managed resources remain at their owning bay across account rehome. Instance records and per-VM SSH identities inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
+        "Managed resources remain at their owning bay across account rehome. Instance records, per-VM SSH identities and cloud /home volumes inherit authority from their VM. Owner API calls route to this bay; funding is checked separately at the payer home. Revocable project access confers neither lifecycle nor billing authority.",
     },
   ),
+
+  ...entries(["compute_cloud_volume_storage_days"], {
+    ownership: "stable-bay",
+    authority: "local",
+    portability: "stable",
+    secondary_reference_fields: {
+      owner_account_id:
+        "Who owned the volume; account rehome does not relocate its meter.",
+    },
+    notes:
+      "The meter of a cloud /home volume lives on the bay that owns the volume, and stays there as a billing record when the volume is gone.",
+  }),
 
   ...entries(["compute_egress_meter_intervals"], {
     ownership: "account-home",
@@ -1076,6 +1090,13 @@ export const TABLE_OWNERSHIP = {
     },
     notes:
       "Account-owned metering replay evidence, moved with financial state. Physical resource identities remain unchanged.",
+  }),
+  ...entries(["resource_billing_ends"], {
+    ownership: "account-home",
+    authority: "account_id",
+    portability: "portable",
+    notes:
+      "Which billing terms of a resource are over for this account. Kept beside its purchases, and moved with financial state. Physical resource identities remain unchanged.",
   }),
   ...entries(["compute_site_funded_usage"], {
     ownership: "stable-bay",

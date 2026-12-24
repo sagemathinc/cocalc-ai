@@ -41,6 +41,7 @@ const tables: Record<string, { owner: string; key: string }> = {
   subscriptions: { owner: "account_id", key: "id" },
   statements: { owner: "account_id", key: "id" },
   compute_egress_meter_intervals: { owner: "owner_account_id", key: "id" },
+  resource_billing_ends: { owner: "account_id", key: "resource_id" },
   subscription_renewal_attempts: { owner: "account_id", key: "id" },
   account_usage_windows: { owner: "account_id", key: "id" },
   account_funding_holds: { owner: "payer_account_id", key: "id" },

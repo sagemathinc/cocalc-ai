@@ -20,11 +20,11 @@ test("rejects redirects, login screens, another origin and missing evidence", ()
     );
   }
 });
-test("checks Essential hash routes and requested query parameters", () => {
+test("checks hash routes and requested query parameters", () => {
   assert.throws(() =>
     assertCapturedRoute(
-      "https://example.com/essential#/projects",
-      "https://example.com/essential#/files",
+      "https://example.com/app#/projects",
+      "https://example.com/app#/files",
     ),
   );
   assert.throws(() =>

@@ -113,6 +113,15 @@ export async function signal(opts) {
   return await control.signal(opts);
 }
 
+// (never starts anything)
+export async function haltKernelIf(opts: {
+  path: string;
+  identity: string;
+  kernel: string;
+}) {
+  return await control.haltKernelIf(opts);
+}
+
 export async function sendCommMessageToKernel(opts) {
   await start(opts.path);
   await control.sendCommMessageToKernel(opts);

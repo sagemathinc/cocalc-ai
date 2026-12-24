@@ -21,6 +21,7 @@ import {
   acpTestInternals,
   ChatStreamWriter,
   disposeAllChatWritersForTests,
+  getAcpMemoryCounts,
   getAcpWatchdogStats,
   recoverCurrentWorkerStuckAcpTurns,
   recoverOrphanedAcpTurns,
@@ -616,6 +617,419 @@ describe("ChatStreamWriter", () => {
     );
 
     (writer as any).dispose?.(true);
+  });
+
+  describe("activity log saves", () => {
+    const command = (n: number, size = 10): AcpStreamMessage =>
+      ({
+        type: "event",
+        event: {
+          type: "terminal",
+          terminalId: "t",
+          phase: "data",
+          chunk: `${n}:${"x".repeat(size)}`,
+        },
+        seq: n,
+      }) as any;
+    const chunks = (events: any[] | undefined) =>
+      (events ?? [])
+        .filter((x) => x.type === "event" && x.event.type === "terminal")
+        .map((x) => Number(x.event.chunk.split(":")[0]));
+    const upTo = (n: number) => Array.from({ length: n }, (_, i) => i);
+    let now: number;
+    beforeEach(() => {
+      now = 1_800_000_000_000;
+      jest.spyOn(Date, "now").mockImplementation(() => now);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    function setup(set?: (key: string, events: any[]) => Promise<void>) {
+      const { syncdb, setCurrent } = makeFakeSyncDB();
+      const saved: any[][] = [];
+      const logSet = jest.fn(async (key: string, events: any[]) => {
+        await set?.(key, events);
+        saved.push(events);
+      });
+      const writer: any = new ChatStreamWriter({
+        metadata: baseMetadata,
+        client: makeFakeClient(),
+        approverAccountId: "u",
+        syncdbOverride: syncdb as any,
+        logStoreFactory: () => ({ set: logSet }) as any,
+      });
+      return { writer, saved, logSet, syncdb, setCurrent };
+    }
+
+    // The first event is saved at once; the others arrive too soon after it.
+    async function partlySavedTurn(n: number) {
+      const x = setup();
+      for (let i = 0; i < n; i++) {
+        await x.writer.handle(command(i));
+        await delay(0);
+      }
+      await waitForCondition(() => x.saved.length > 0);
+      expect(x.saved).toHaveLength(1);
+      expect(chunks(x.saved[0]).length).toBeLessThan(n);
+      return x;
+    }
+
+    it.each([
+      ["ends", { type: "summary", finalResponse: "done" }],
+      ["fails", { type: "error", error: "it broke" }],
+    ])("keeps every event when the turn %s", async (_, last) => {
+      const { writer, saved } = await partlySavedTurn(20);
+      await writer.handle({ ...last, seq: 20 } as any);
+      expect(chunks(saved.at(-1))).toEqual(upTo(20));
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      expect(chunks(saved.at(-1))).toEqual(upTo(20));
+    });
+
+    it("keeps every event when the turn is stopped", async () => {
+      const { writer, saved } = await partlySavedTurn(20);
+      writer.notifyInterrupted("Conversation interrupted.");
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      expect(chunks(saved.at(-1))).toEqual(upTo(20));
+    });
+
+    // Runs the writer's timers on the simulated clock.
+    function useTimers() {
+      const timers: { at: number; run: () => void }[] = [];
+      const { setTimeout: set, clearTimeout: clear } = global;
+      jest.spyOn(global, "setTimeout").mockImplementation(((
+        run: () => void,
+        ms = 0,
+      ) => {
+        if (ms < 5_000) return set(run, ms);
+        const timer: any = { at: now + ms, run, unref: () => timer };
+        timers.push(timer);
+        return timer;
+      }) as any);
+      jest.spyOn(global, "clearTimeout").mockImplementation(((timer: any) => {
+        const i = timers.indexOf(timer);
+        if (i >= 0) timers.splice(i, 1);
+        else if (timer?.at == null) clear(timer);
+      }) as any);
+      return async (ms: number) => {
+        now += ms;
+        for (const timer of timers.filter(({ at }) => at <= now)) {
+          timers.splice(timers.indexOf(timer), 1);
+          timer.run();
+        }
+        await delay(5);
+      };
+    }
+
+    const bigCommand = (n: number, megabytes: number) =>
+      command(n, megabytes * 1024 * 1024);
+
+    it("saves a log that has gone quiet", async () => {
+      const advance = useTimers();
+      const { saved } = await partlySavedTurn(20);
+      await advance(29_000);
+      expect(saved).toHaveLength(1);
+      await advance(1_000);
+      expect(saved).toHaveLength(2);
+      expect(chunks(saved[1])).toEqual(upTo(20));
+      // Nothing is unsaved now, so nothing is planned.
+      await advance(3_600_000);
+      expect(saved).toHaveLength(2);
+    });
+
+    it("saves a burst that came during a slow save soon after that ends", async () => {
+      const advance = useTimers();
+      const finish: (() => void)[] = [];
+      const { writer, saved, logSet } = setup(
+        () => new Promise<void>((resolve) => finish.push(resolve)),
+      );
+      await writer.handle(command(0));
+      await waitForCondition(() => finish.length === 1);
+      await advance(10_000);
+      await writer.handle(bigCommand(1, 5));
+      await advance(10_000);
+      expect(logSet).toHaveBeenCalledTimes(1);
+      finish[0]();
+      await waitForCondition(() => saved.length === 1);
+      // Silence from here on. The save took 20 s, so the next waits that long.
+      await advance(19_000);
+      expect(logSet).toHaveBeenCalledTimes(1);
+      await advance(1_000);
+      await waitForCondition(() => finish.length === 2);
+      expect(chunks(logSet.mock.calls[1][1])).toEqual([0, 1]);
+      await advance(5_000);
+      await writer.handle(bigCommand(2, 1));
+      finish[1]();
+      await delay(5);
+      expect(saved).toHaveLength(2);
+      expect(logSet).toHaveBeenCalledTimes(2);
+      // At most 10 minutes after the last save, although nothing arrives.
+      await advance(600_000);
+      await waitForCondition(() => finish.length === 3);
+      expect(chunks(logSet.mock.calls[2][1])).toEqual([0, 1, 2]);
+      finish[2]();
+      await delay(5);
+    });
+
+    it("saves when delayed live stream messages reach the limit", async () => {
+      // The limits are read when the module is loaded.
+      const old = process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS;
+      process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS = "4";
+      let Writer: any;
+      try {
+        await jest.isolateModulesAsync(async () => {
+          Writer = (await import("../index")).ChatStreamWriter;
+        });
+      } finally {
+        if (old == null) delete process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS;
+        else process.env.COCALC_ACP_LIVE_LOG_MAX_MSGS = old;
+      }
+      const saved: any[][] = [];
+      let publishedAtSave = -1;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const publish = jest.fn(async () => {
+        if (publish.mock.calls.length === 1) await held;
+      });
+      const writer: any = new Writer({
+        metadata: baseMetadata,
+        client: makeFakeClient(),
+        approverAccountId: "u",
+        syncdbOverride: makeFakeSyncDB().syncdb as any,
+        logStoreFactory: () => ({
+          set: async (_key: string, events: any[]) => {
+            publishedAtSave = publish.mock.calls.length;
+            saved.push(events);
+          },
+        }),
+        liveLogStreamFactory: () => ({ publish, close: () => {} }),
+      });
+      const status = (n: number) =>
+        ({ type: "status", state: "running", threadId: `${n}`, seq: n }) as any;
+      const seqs = (events: any[]) => events.map(({ seq }) => seq);
+      try {
+        await writer.handle(status(0));
+        await waitForCondition(() => saved.length === 1);
+        expect(seqs(saved[0])).toEqual([0]);
+        for (let n = 1; n < 5; n++) await writer.handle(status(n));
+        await delay(20);
+        // All wait behind the first message, so nothing is large yet.
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(saved).toHaveLength(1);
+        // No more events from here on, and the clock stands still.
+        release();
+        await waitForCondition(() => publish.mock.calls.length === 5);
+        await waitForCondition(() => saved.length === 2);
+        expect(seqs(saved[1])).toEqual(upTo(5));
+        expect(publishedAtSave).toBeLessThan(4);
+        await delay(20);
+        expect(saved).toHaveLength(2);
+      } finally {
+        release();
+        writer.dispose(true);
+        await writer.waitUntilDisposed();
+      }
+    });
+
+    it("saves 4 MB at once, also right after a save", async () => {
+      useTimers();
+      const { writer, saved } = await partlySavedTurn(2);
+      now += 1_000;
+      await writer.handle(bigCommand(2, 5));
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2]);
+    });
+
+    it("waits after a failed save, however much is unsaved", async () => {
+      const advance = useTimers();
+      let fail = false;
+      const { writer, saved, logSet } = setup(async () => {
+        if (fail) throw Error("no");
+      });
+      await writer.handle(command(0));
+      await waitForCondition(() => saved.length === 1);
+      await delay(0);
+      fail = true;
+      await writer.handle(bigCommand(1, 5));
+      await waitForCondition(() => writer.lastLogSaveFailed);
+      await waitForCondition(() => !writer.pendingLogCheckpoint);
+      const tries = logSet.mock.calls.length;
+      fail = false;
+      await advance(29_000);
+      await writer.handle(command(2));
+      await delay(5);
+      expect(logSet).toHaveBeenCalledTimes(tries);
+      await advance(1_000);
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2]);
+    });
+
+    it("waits at most 30 s while the queue has no copy of an event", async () => {
+      const advance = useTimers();
+      const { writer, saved } = await partlySavedTurn(2);
+      await writer.handle(bigCommand(2, 5));
+      await waitForCondition(() => saved.length === 2);
+      await delay(0);
+      // This log is large enough to wait 160 s.
+      (queue.enqueueAcpPayload as any).mockImplementationOnce(() => {
+        throw Error("disk full");
+      });
+      await writer.handle(command(3));
+      await advance(30_000);
+      expect(saved).toHaveLength(3);
+      await writer.handle(command(4));
+      await advance(30_000);
+      expect(saved).toHaveLength(3);
+      await advance(131_000);
+      expect(saved).toHaveLength(4);
+    });
+
+    it.each([
+      ["a large event", [0, 1, 2]],
+      ["a late flush", [0, 1]],
+    ])(
+      "still saves after 30 s when %s reaches a limit",
+      async (how, expected) => {
+        const advance = useTimers();
+        const finish: (() => void)[] = [];
+        const { writer, saved, logSet } = setup(
+          () => new Promise<void>((resolve) => finish.push(resolve)),
+        );
+        await writer.handle(command(0));
+        await waitForCondition(() => finish.length === 1);
+        await advance(90_000);
+        finish[0]();
+        await waitForCondition(() => saved.length === 1);
+        await delay(5);
+        (queue.enqueueAcpPayload as any).mockImplementationOnce(() => {
+          throw Error("disk full");
+        });
+        await writer.handle(command(1));
+        await advance(10_000);
+        if (how === "a large event") {
+          await writer.handle(bigCommand(2, 5));
+        } else {
+          // One message below the limit; the next is counted when it is flushed.
+          writer.liveLogMessages = writer.savedLiveLogMessages + 2_499;
+          writer.publishLiveLog(command(1));
+          await writer.waitForLiveLogFlush();
+          expect(
+            writer.liveLogMessages - writer.savedLiveLogMessages,
+          ).toBeGreaterThanOrEqual(2_500);
+        }
+        // Silence from here on.
+        await advance(19_000);
+        expect(logSet).toHaveBeenCalledTimes(1);
+        await advance(1_000);
+        await waitForCondition(() => finish.length === 2);
+        expect(chunks(logSet.mock.calls[1][1])).toEqual(expected);
+        finish[1]();
+        await waitForCondition(() => saved.length === 2);
+      },
+    );
+
+    it("does not save again and again for events the log does not show", async () => {
+      const advance = useTimers();
+      const { writer, saved } = await partlySavedTurn(2);
+      await advance(30_000);
+      expect(saved).toHaveLength(2);
+      await writer.handle({ type: "usage", usage: {}, seq: 2 } as any);
+      expect(writer.logEventCount).toBeGreaterThan(writer.savedLogEventCount);
+      await advance(600_000);
+      expect(writer.logEventCount).toBe(writer.savedLogEventCount);
+      expect(writer.logSaveTimer).toBe(undefined);
+      expect(saved).toHaveLength(2);
+    });
+
+    it("plans no save once it is disposed", async () => {
+      const advance = useTimers();
+      const { writer, saved } = await partlySavedTurn(3);
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      const n = saved.length;
+      expect(writer.logSaveTimer).toBe(undefined);
+      await advance(600_000);
+      expect(saved).toHaveLength(n);
+    });
+
+    it("waits after a slow save, never overlaps saves, and picks up what arrived meanwhile", async () => {
+      let running = 0;
+      let mostRunning = 0;
+      let finish: (() => void) | undefined;
+      const { writer, saved, logSet } = setup(async () => {
+        mostRunning = Math.max(mostRunning, ++running);
+        await new Promise<void>((resolve) => (finish = resolve));
+        running -= 1;
+      });
+      await writer.handle(command(0));
+      await waitForCondition(() => finish != null);
+      // This save takes 20 s, while events keep arriving.
+      now += 20_000;
+      await writer.handle(command(1));
+      finish!();
+      await waitForCondition(() => saved.length === 1);
+      await delay(0);
+      expect(chunks(saved[0])).toEqual([0]);
+      // 30 s after it started, and 30 s after it ended: still waiting.
+      for (const ms of [10_000, 25_000, 300_000]) {
+        now += ms;
+        await writer.handle(command(2));
+        await delay(5);
+        expect(logSet).toHaveBeenCalledTimes(1);
+      }
+      now += 100_000; // 435 s since it ended; due after 400 s
+      finish = undefined;
+      await writer.handle(command(3));
+      await waitForCondition(() => finish != null);
+      finish!();
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2, 2, 2, 3]);
+      expect(mostRunning).toBe(1);
+      const disposing = (async () => {
+        writer.dispose(true);
+        await writer.waitUntilDisposed();
+      })();
+      for (let i = 0; i < 20; i++) {
+        finish?.();
+        await delay(1);
+      }
+      await disposing;
+    });
+
+    it("saves early once 4 MB of non-ASCII text is unsaved", async () => {
+      const { writer, saved } = await partlySavedTurn(2);
+      await delay(0);
+      now += 31_000;
+      // 1.5 million characters, 4.5 MB: too many unsaved bytes to wait.
+      await writer.handle({
+        ...command(2),
+        event: {
+          type: "terminal",
+          terminalId: "t",
+          phase: "data",
+          chunk: `2:${"漢".repeat(1_500_000)}`,
+        },
+      } as any);
+      await waitForCondition(() => saved.length === 2);
+      expect(chunks(saved[1])).toEqual([0, 1, 2]);
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+    });
+
+    it("does not write an unchanged log again", async () => {
+      const { writer, saved } = await partlySavedTurn(3);
+      await writer.handle({
+        type: "summary",
+        finalResponse: "done",
+        seq: 3,
+      } as any);
+      const n = saved.length;
+      writer.dispose(true);
+      await writer.waitUntilDisposed();
+      expect(saved).toHaveLength(n);
+    });
   });
 
   it("never notifies when a turn completes, whatever the old preferences", async () => {
@@ -2734,6 +3148,167 @@ describe("ChatStreamWriter", () => {
     writer.dispose?.(true);
   });
 
+  // Streams of a connection that takes a message but does not drain: publishing
+  // does not end until release().
+  function makeStuckWriter() {
+    const preview: Array<AcpStreamMessage | AcpStreamMessage[]> = [];
+    const log: Array<AcpStreamMessage | AcpStreamMessage[]> = [];
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const stuckStream = (payloads: typeof preview) =>
+      ({
+        publish: async (payload: AcpStreamMessage | AcpStreamMessage[]) => {
+          payloads.push(payload);
+          await released;
+          return { seq: payloads.length, time: Date.now() };
+        },
+        close: () => {},
+      }) as any;
+    const { syncdb } = makeFakeSyncDB();
+    const writer: any = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+      liveLogStreamFactory: () => stuckStream(log),
+      livePreviewStreamFactory: () => stuckStream(preview),
+    });
+    return { writer, preview, log, release };
+  }
+
+  it("keeps only the newest text waiting while a preview publish is stuck", async () => {
+    const { writer, preview, release } = makeStuckWriter();
+    let seq = 0;
+    const send = async (event: object) => {
+      await writer.handle({
+        type: "event",
+        event,
+        seq,
+        time: 1000 + seq,
+      } as AcpStreamMessage);
+      seq += 1;
+    };
+    let text = "";
+    for (let i = 0; i < 2000; i++) {
+      const piece = `${i} ${"word ".repeat(20)}`;
+      text += piece;
+      await send({ type: "message", text: piece, delta: true });
+      if (i % 100 === 50) {
+        await send({ type: "thinking", text: `thought ${i}` });
+      }
+    }
+    void writer.livePreviewBatcher.flush();
+    await waitForCondition(() => preview.length === 1);
+
+    // Without a limit, 2000 snapshots of up to 200 KB would be waiting.
+    const waiting = writer.livePreviewBatcher.snapshot();
+    expect(waiting.waitingBatches).toBe(1);
+    expect(waiting.waitingItems).toBeLessThan(45);
+
+    release();
+    await writer.waitForLivePreviewFlush();
+    expect(preview).toHaveLength(2);
+    const events = flattenLivePayloads(preview) as any[];
+    expect(events.at(-1).event.text).toBe(text);
+    expect(
+      events
+        .filter((x) => x.event.type === "thinking")
+        .flatMap((x) => x.event.text.split("\n\n")),
+    ).toEqual(Array.from({ length: 20 }, (_, i) => `thought ${100 * i + 50}`));
+    expect(events.map((x) => x.seq)).toEqual(
+      events.map((x) => x.seq).sort((a, b) => a - b),
+    );
+    writer.dispose?.(true);
+  });
+
+  it("doesn't wait for a stuck preview publish at each activity", async () => {
+    const { writer, release } = makeStuckWriter();
+    const batcher = writer.livePreviewBatcher;
+    const flush = jest.spyOn(batcher, "flush");
+    const startFlush = jest.spyOn(batcher, "startFlush");
+    let seq = 0;
+    const send = async (message: object) => {
+      await writer.handle({ ...message, seq, time: 1000 + seq } as any);
+      seq += 1;
+    };
+    await send({ type: "event", event: { type: "message", text: "hello" } });
+    for (let i = 0; i < 50; i++) {
+      await send({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk: "x" },
+      });
+      await send({ type: "status", state: "running" });
+    }
+    expect(startFlush).toHaveBeenCalledTimes(100);
+    expect(flush).not.toHaveBeenCalled();
+    release();
+    await writer.waitForLivePreviewFlush();
+    writer.dispose?.(true);
+  });
+
+  it("limits what waits while a live log publish is stuck", async () => {
+    const MB = 1024 * 1024;
+    const { writer, log, release } = makeStuckWriter();
+    const chunk = "x".repeat(MB);
+    for (let seq = 0; seq < 30; seq++) {
+      await writer.handle({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk },
+        seq,
+        time: 1000 + seq,
+      } as AcpStreamMessage);
+      // each in a batch of its own
+      void writer.liveLogBatcher.flush();
+    }
+    const waiting = writer.liveLogBatcher.snapshot();
+    expect(waiting.waitingBytes).toBeLessThanOrEqual(8 * MB);
+    expect(waiting.waitingBatches).toBe(7);
+
+    release();
+    await writer.waitForLiveLogFlush();
+    expect(flattenLivePayloads(log).map((x) => x.seq)).toEqual([
+      0, 23, 24, 25, 26, 27, 28, 29,
+    ]);
+    // The log that is saved has all of it.
+    expect(
+      writer.events.reduce(
+        (sum: number, x: any) => sum + (x.event?.chunk?.length ?? 0),
+        0,
+      ),
+    ).toBe(30 * MB);
+    writer.dispose?.(true);
+  });
+
+  it("counts events and log bytes of all writers", async () => {
+    expect(getAcpMemoryCounts().writers).toBe(0);
+    const { syncdb } = makeFakeSyncDB();
+    const writer: any = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () => ({ set: async () => {} }) as any,
+    });
+    const chunk = "x".repeat(5000);
+    for (const seq of [0, 1]) {
+      await writer.handle({
+        type: "event",
+        event: { type: "terminal", terminalId: "t", phase: "data", chunk },
+        seq,
+        time: 1000 + seq,
+      } as AcpStreamMessage);
+    }
+    const counts = getAcpMemoryCounts();
+    expect(counts).toMatchObject({ writers: 1, finished: 0 });
+    expect(counts.events).toBe(writer.events.length);
+    expect(counts.logBytes).toBeGreaterThan(10_000);
+    expect(counts.logBytes).toBeLessThan(11_000);
+    expect(counts.largestLogBytes).toBe(counts.logBytes);
+    writer.dispose?.(true);
+    expect(getAcpMemoryCounts().writers).toBe(0);
+  });
+
   it("persists durable timestamps on live and terminal log events", async () => {
     const logSet = jest.fn().mockResolvedValue(undefined);
     const livePayloads: Array<AcpStreamMessage | AcpStreamMessage[]> = [];
@@ -2843,7 +3418,12 @@ describe("ChatStreamWriter", () => {
     } as AcpStreamMessage);
     await flush(writer);
 
-    expect(logSet).toHaveBeenCalledTimes(3);
+    // The retry already wrote the whole log, so it is not written again.
+    expect(logSet).toHaveBeenCalledTimes(2);
+    expect(logSet.mock.calls[1][1].map(({ type }) => type)).toEqual([
+      "event",
+      "summary",
+    ]);
     expect(queue.clearAcpPayloads).toHaveBeenCalledTimes(1);
     expect(findLastChatSet(sets)?.generating).toBe(false);
     writer.dispose?.(true);

@@ -215,6 +215,9 @@ export interface CollaborativeNotebookSourceVersion {
   // over; saved_at is then its modification time, which the project's user
   // can set: not a trusted time (e.g., of a submission).
   from_disk?: boolean;
+  // How many pictures of the notebook's outputs are in neither its blob store
+  // nor its file, so that they are left out.
+  missing_pictures?: number;
 }
 
 export interface FlushCollaborativePathsResult {

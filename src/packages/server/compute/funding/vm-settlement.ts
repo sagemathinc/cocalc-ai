@@ -25,8 +25,12 @@ import {
   fundingConflict,
   fundingEvent,
   lockVmFundingReservation,
+  type VmFundingReservation,
 } from "./vm-reservations";
 import { lockPersonalVmReservation } from "./vm-personal-reservations";
+import { getLogger } from "@cocalc/backend/logger";
+
+const logger = getLogger("compute:funding:vm-settlement");
 
 /** Exact cumulative metering, rounded only against the cumulative posted total.
  * The remainder survives polling ticks and duplicate observations.
@@ -42,6 +46,51 @@ export function cumulativeVmCharge(
     exact: moneyToDbString(bounded),
     charged: moneyToDbString(moneyRoundToCents(bounded)),
   };
+}
+
+/** What a settlement takes from the reserves of its pool and grant: what it
+ * charges, and at the end all the reservation has left. A reserve is smaller
+ * than what its reservations have left only if its accounting is wrong. The
+ * settlement must still succeed, or the hold never closes, so it then takes
+ * only what the other reservations don't need, never more than there is.
+ * `short` is the rest, over all settlements of this reservation; the audit
+ * reports it. The pool and grant are locked, so the others can't change.
+ */
+async function reserveReductions(
+  client: PoolClient,
+  row: VmFundingReservation,
+  reserved: { pool_usd: string; grant_usd: string },
+  reduction: string,
+  previous?: { pool_usd: string; grant_usd: string },
+) {
+  const {
+    rows: [others],
+  } = await client.query<{ pool_usd: string; grant_usd: string }>(
+    `SELECT COALESCE(SUM(remaining),0)::text AS pool_usd,COALESCE(SUM(remaining) FILTER (WHERE grant_id=$2),0)::text AS grant_usd
+    FROM (SELECT grant_id,authorized_usd-spent_usd-released_usd AS remaining
+      FROM compute_funding_reservations WHERE pool_id=$1 AND id<>$3) r`,
+    [row.pool_id, row.grant_id, row.id],
+  );
+  const take = (budget: "pool_usd" | "grant_usd") => {
+    const free = toDecimal(reserved[budget]).minus(others[budget]);
+    if (free.gte(reduction)) return reduction;
+    return moneyToDbString(free.gt(0) ? free : 0);
+  };
+  const pool_usd = take("pool_usd");
+  const grant_usd = take("grant_usd");
+  if (pool_usd === reduction && grant_usd === reduction)
+    return { pool_usd, grant_usd, short: previous };
+  const missing = (taken: string, before = "0") =>
+    moneyToDbString(toDecimal(reduction).minus(taken).plus(before));
+  const short = {
+    pool_usd: missing(pool_usd, previous?.pool_usd),
+    grant_usd: missing(grant_usd, previous?.grant_usd),
+  };
+  logger.warn("a settlement found less reserved than its hold needs", {
+    reservation: row.id,
+    short,
+  });
+  return { pool_usd, grant_usd, short };
 }
 
 const RELEASE_REFUSED =
@@ -181,11 +230,12 @@ export async function settleComputeVmFundingLocal(
     const {
       rows: [{ now }],
     } = await client.query<{ now: Date }>("SELECT clock_timestamp() AS now");
-    const runEnd = new Date(fundingDate(opts.running_until));
-    const storageEnd =
+    let runEnd = new Date(fundingDate(opts.running_until));
+    const reportedEnd =
       opts.stopped_until == null
         ? undefined
         : new Date(fundingDate(opts.stopped_until));
+    let storageEnd = reportedEnd;
     if (
       runEnd > now ||
       (storageEnd && (storageEnd < runEnd || storageEnd > now))
@@ -278,6 +328,29 @@ export async function settleComputeVmFundingLocal(
       fundingConflict(
         "Egress watermark cannot rewind or extend into the future.",
       );
+    // A deletion can be recorded after a metering that was already past it. The
+    // charge then ends there: ignored as older, it would leave the hold open for good.
+    if (
+      previous?.running_started_at &&
+      opts.deleted === true &&
+      !transferredAt &&
+      storageEnd
+    ) {
+      const metered = new Date(
+        previous.stopped_until ?? previous.running_until,
+      );
+      if (storageEnd < metered) storageEnd = metered;
+    }
+    // A stop can be found later, with the provider's own time: just before the
+    // last answer that the VM runs, up to which it was metered. The run then
+    // ends there. (Ignored as older, it would leave the hold open for good.)
+    if (
+      previous?.running_started_at &&
+      storageEnd &&
+      runEnd < new Date(previous.running_until) &&
+      storageEnd >= new Date(previous.running_until)
+    )
+      runEnd = new Date(previous.running_until);
     // A confirmed cutover is authoritative even if an older worker observed
     // the prior epoch beyond it. The charge calculation below still refuses
     // any reversal of an already-posted charge; that needs reconciliation.
@@ -345,15 +418,23 @@ export async function settleComputeVmFundingLocal(
     const allocatedExact = toDecimal(running.exact)
       .plus(storage.exact)
       .plus(allocatedEgress);
-    const allocatedCharged = moneyRoundToCents(allocatedExact);
     const payerExact = pool
       ? toDecimal(running.exact).plus(storage.exact).plus(egressExact)
       : allocatedExact;
     const payerCharged = moneyRoundToCents(payerExact);
-    const payerEgressOverage = payerCharged.minus(allocatedCharged);
     const previousPayerEgressOverage = toDecimal(
       previous?.payer_egress_overage_usd ?? 0,
     );
+    // Both amounts are rounded, so their difference can fall by a cent while
+    // the usage grows. The overage then stays as it was, and the allocation
+    // takes the rest: no part of a posted charge is ever reversed.
+    const roundedOverage = payerCharged.minus(
+      moneyRoundToCents(allocatedExact),
+    );
+    const payerEgressOverage = roundedOverage.gt(previousPayerEgressOverage)
+      ? roundedOverage
+      : previousPayerEgressOverage;
+    const allocatedCharged = payerCharged.minus(payerEgressOverage);
     const allocationDelta = allocatedCharged.minus(row.spent_usd);
     const overageDelta = payerEgressOverage.minus(previousPayerEgressOverage);
     const purchaseDelta = allocationDelta.plus(overageDelta);
@@ -362,13 +443,14 @@ export async function settleComputeVmFundingLocal(
     const protectedRemaining = toDecimal(binding.protected_usd).minus(
       storage.charged,
     );
+    // A course resource is kept after its hold ends, and the site pays from then
+    // on (retained-course-storage.ts). So that storage is not an overrun, and
+    // nothing is left to hold credit for.
+    const holdEnd = new Date(binding.storage_delete_at);
+    const holdEnded = !!pool && !!storageEnd && storageEnd >= holdEnd;
     const overrun =
       !!(runStart && runEnd > row.authorized_until) ||
-      !!(
-        runStart &&
-        storageEnd &&
-        storageEnd > new Date(binding.storage_delete_at)
-      ) ||
+      !!(!pool && runStart && storageEnd && storageEnd > holdEnd) ||
       egressExact.gt(allocatedEgress);
     const platformOverrun = toDecimal(request.hourly_cost_usd)
       .mul(
@@ -380,12 +462,8 @@ export async function settleComputeVmFundingLocal(
       .plus(
         toDecimal(request.storage_hourly_cost_usd)
           .mul(
-            runStart && storageEnd
-              ? Math.max(
-                  0,
-                  storageEnd.valueOf() -
-                    new Date(binding.storage_delete_at).valueOf(),
-                )
+            !pool && runStart && storageEnd
+              ? Math.max(0, storageEnd.valueOf() - holdEnd.valueOf())
               : 0,
           )
           .div(3600_000),
@@ -458,28 +536,42 @@ export async function settleComputeVmFundingLocal(
     // A validated handoff ends network use at the confirmed stop, but bills
     // retained storage until cutover. Its frozen egress snapshot need not cover
     // that later storage-only interval. Deletion still requires its own watermark.
+    // A course's ended hold needs the egress of the finished run.
     const finalized =
-      (opts.deleted === true || !!transferredAt) &&
+      (opts.deleted === true || !!transferredAt || holdEnded) &&
       (!getManagedComputeProviderCapabilities(request.provider).egressBilled ||
         binding.resource_kind === "compute-volume" ||
+        (holdEnded &&
+          completeThrough != null &&
+          new Date(completeThrough) >= runEnd) ||
         (opts.egress_finalized === true &&
           completeThrough != null &&
           new Date(completeThrough) >=
-            (transferredAt ? runEnd : (storageEnd ?? runEnd))));
+            // (the egress ends with the VM, not where its charge does)
+            (transferredAt ? runEnd : (reportedEnd ?? runEnd))));
     const release = finalized
       ? toDecimal(row.authorized_usd)
           .minus(allocatedCharged)
           .minus(row.released_usd)
       : toDecimal(0);
     const reduction = moneyToDbString(allocationDelta.plus(release));
+    let releaseShort: { pool_usd: string; grant_usd: string } | undefined;
     if (pool && grant) {
+      const { short, ...taken } = await reserveReductions(
+        client,
+        row,
+        { pool_usd: pool.reserved_usd, grant_usd: grant.reserved_usd },
+        reduction,
+        previous?.release_short,
+      );
+      releaseShort = short;
       await client.query(
         "UPDATE compute_funding_pools SET spent_usd=spent_usd+$2,reserved_usd=reserved_usd-$3,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
-        [pool.id, moneyToDbString(allocationDelta), reduction],
+        [pool.id, moneyToDbString(allocationDelta), taken.pool_usd],
       );
       await client.query(
         "UPDATE compute_funding_grants SET spent_usd=spent_usd+$2,reserved_usd=reserved_usd-$3,version=version+1,updated_at=clock_timestamp() WHERE id=$1",
-        [grant.id, moneyToDbString(allocationDelta), reduction],
+        [grant.id, moneyToDbString(allocationDelta), taken.grant_usd],
       );
     } else {
       await client.query(
@@ -506,6 +598,7 @@ export async function settleComputeVmFundingLocal(
       payer_egress_overage_usd: moneyToDbString(payerEgressOverage),
       transferred_at: transferredAt,
       successor_reservation_id: successorId,
+      release_short: releaseShort,
     };
     await client.query(
       `UPDATE compute_funding_reservations SET spent_usd=$2,released_usd=released_usd+$3,

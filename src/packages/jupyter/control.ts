@@ -177,6 +177,19 @@ export function createJupyterSyncFilesystem(fs: Filesystem): Filesystem {
           return await target.writeFileDelta(path, content, options);
         };
       }
+      if (prop === "saveSyncedFile") {
+        return async (path: string, data: any, options: any) => {
+          const rewritten = rewriteProjectHomePath(path);
+          if (rewritten == null && useDirectAbsolutePath(path)) {
+            // Not a file of the file server: the caller writes it itself.
+            throw Object.assign(
+              new Error("ENOSYS: saveSyncedFile not defined"),
+              { code: "ENOSYS" },
+            );
+          }
+          return await target.saveSyncedFile!(rewritten ?? path, data, options);
+        };
+      }
       const value = Reflect.get(target, prop, receiver);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -783,6 +796,29 @@ export async function signal(opts: { path: string; signal: string }) {
   const kernel = getKernel(opts.path);
   await kernel.signal(opts.signal);
   return { identity: kernel.identity };
+}
+
+export async function haltKernelIf({
+  path,
+  identity,
+  kernel,
+}: {
+  path: string;
+  identity: string;
+  kernel: string;
+}): Promise<{ halted: boolean }> {
+  // (as in getKernelStatus, which gave out the identity)
+  const current = jupyterActions[ipynbPath(path)]?.jupyter_kernel;
+  if (
+    current == null ||
+    current.isClosed() ||
+    current.identity !== identity ||
+    current.name !== kernel
+  ) {
+    return { halted: false };
+  }
+  current.close();
+  return { halted: true };
 }
 
 export async function sendCommMessageToKernel({ path, msg }) {

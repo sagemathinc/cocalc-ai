@@ -3,6 +3,27 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { unfundedDeleteAt } from "@cocalc/util/compute-unfunded-deletion";
+
+/** When CoCalc deletes a VM or home volume: at the deadline that was set for it, or
+ * before, if its owner's account can't pay for it and they were told. Everybody who
+ * sees the resource sees the date, but not why. */
+export function publicDeletesAt(resource: {
+  desired_state: string;
+  expires_at?: Date | null;
+  metadata?: Record<string, any> | null;
+}): string | null {
+  const dates = [
+    resource.expires_at,
+    resource.desired_state === "deleted"
+      ? undefined
+      : unfundedDeleteAt(resource),
+  ]
+    .filter((date) => date != null)
+    .map((date) => new Date(date).toISOString());
+  return dates.sort()[0] ?? null;
+}
+
 export function publicComputeVmMetadata(
   metadata: Record<string, any> | null | undefined,
 ): Record<string, any> {
@@ -16,12 +37,22 @@ export function publicComputeVmMetadata(
     delivered_alerts: _deliveredAlerts,
     provider_create: _providerCreate,
     conflicting_instances: _conflictingInstances,
+    pending_stop_settlement: _pendingStopSettlement,
+    unconfirmed_stop: _unconfirmedStop,
+    unconfirmed_delete: _unconfirmedDelete,
+    delete_requested: _deleteRequested,
+    provider_deleted_at: _providerDeletedAt,
     billing,
     runtime,
     ...publicMetadata
   } = metadata ?? {};
   if (billing != null && typeof billing === "object") {
-    const { course_funding: _courseFunding, ...publicBilling } = billing;
+    const {
+      course_funding: _courseFunding,
+      // what its owner's account can't pay for, and what they were told about it
+      enforcement: _enforcement,
+      ...publicBilling
+    } = billing;
     publicMetadata.billing = publicBilling;
   }
   if (runtime == null || typeof runtime !== "object") return publicMetadata;

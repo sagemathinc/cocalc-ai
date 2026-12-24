@@ -1,0 +1,443 @@
+# Cloud /home for managed VMs
+
+**In development.** The code is in `src/packages/server/compute/cloud-home/`.
+Nothing calls it yet, except that an account's deletion also deletes its volumes
+([Deleting a volume](#deleting-a-volume)). Nothing offers or accepts a cloud /home.
+
+A managed VM with a cloud /home keeps `/home/user` in Cloudflare R2, as one
+encrypted `sb-cloud` volume. The VM's own disk is a working copy: restored when
+a server starts, saved on a timer, and saved again before the server is
+deleted. A stopped VM then needs no provider disk.
+
+A volume holds the whole home and nothing else. There are no separate volumes
+for folders inside it: they would be saved twice. The `role` column of
+`compute_cloud_volumes` is always `home`; any other value is refused. It stays
+because the encryption of the volume's password binds it.
+
+## Before anything runs sb-cloud
+
+**The pinned build is not yet the one the code needs.** `SB_CLOUD_SHA256` is the
+build of sagebrush-agent `2a7cff2`. It lacks these flags and checks:
+
+| Missing in the pinned build                            | Until the pin moves                                                |
+| ------------------------------------------------------ | ------------------------------------------------------------------ |
+| `push --fail-on-empty`, `push --fail-on-skip`          | every push is refused (exit 2) and saves nothing                   |
+| `key_problem`                                          | a wrong password is a general error, like any other failure        |
+| `key_file`, `SBCLOUD_KEY_FILE`                         | a volume with many key files can take minutes to open              |
+| the check for a HEAD that names an incomplete snapshot | that HEAD problem isn't reported (other HEAD problems are: exit 5) |
+
+Its checksum can't be verified independently either: nobody can rebuild that exact
+file. The new pin must come from a reproducible build of the tool, with the
+checksum committed in the tool's repository. The same goes for a site that
+overrides the binary (`managed_vm_home_sb_cloud_sha256`).
+
+Until the pin moves to a build with all of these, nothing that a production or
+staging site can reach may run sb-cloud: no caller, API method, maintenance task
+or worker step. As part of moving it:
+
+- record the real `--json` output of that very binary as test fixtures, and test
+  the parser in `sb-cloud.ts` against them: `head`, `summary.data_added`,
+  `skipped_total`, `refused`, `key_problem`;
+- remove the notes about the old build in `sb-cloud.ts` and `sb-cloud-binary.ts`.
+
+## Buckets
+
+An operator creates one private R2 bucket per location where it is needed, and
+lists them in the site setting `managed_vm_home_buckets`, e.g.
+`weur=example-vmhome-weur, enam=example-vmhome-enam`. The hub only reads buckets
+(`buckets.ts`). It never creates, configures or deletes one.
+
+The check reads each listed bucket with the site's R2 API token. A bucket is as
+required if R2 says that:
+
+- it exists in the account, under this name, in the listed location, and in the
+  default jurisdiction;
+- no active lifecycle rule does anything but abort unfinished uploads. A `/home`
+  that hasn't changed for long is live data, so nothing but the hub may delete a
+  save;
+- it has no active lock rule, which would refuse a new HEAD or the deletion of a
+  `/home`;
+- its public `r2.dev` address is off, and so is every domain attached to it. An
+  answer that doesn't say so doesn't count as off.
+
+The result is kept in `compute_cloud_volume_buckets` for 26 hours, and counts only
+for the same account and location. The check makes several requests. A problem that
+one of them shows counts at once, whatever happens to the others. "As required"
+needs a usable answer to each. An answer in another form than Cloudflare documents
+isn't usable, down to the last part of each lifecycle and lock rule, also of a disabled
+one, except that no `rules` at all in an otherwise empty answer is taken for no rules.
+(To be confirmed with real buckets before the launch, and also that they send no
+`null` for a part that isn't there: that would make every check unusable.) If nothing was found but not all could be read, the bucket keeps its
+last result, good or bad, until that expires. Only one check runs at a time on a
+bay, so a result never replaces that of a check which looked later.
+
+Nothing runs the check yet. It should run every hour, and alert if a bucket isn't as
+required or couldn't be read (`problems`, `unread`). It must also alert if no check
+of this bay was completed lately. The check may have thrown, may hang, or may have been
+skipped because another one was running (`undefined`). Look at the stored `checked_at`
+for this, not only at what the check returns: a result that is older than the stored one
+isn't stored, but it is still returned.
+
+A new volume goes to the listed bucket nearest to its VM, by a fixed order of all
+locations, so there are no ties. Where the VM is, is told by the start of its region's
+name. The name isn't looked up, so any `us-...` is in North America. A name that says
+nothing is refused. If the nearest bucket isn't
+verified, the volume is refused rather than put farther away: a volume never
+moves. Its row records the bucket, and nothing looks at the list again for it. So
+removing a bucket from the list only stops new volumes, and the check no longer
+covers it: keep a bucket listed while it holds any, or check it by hand.
+
+With several bays, the seed bay owns the list, and the others get a copy, as for
+every site setting. Each bay checks the buckets itself and uses only its own
+results. The bay that owns a VM places its volume.
+
+What the check can't see:
+
+- whether the parent key (`managed_vm_home_r2_access_key_id`) may use the bucket,
+  or is allowed more than these buckets. The operator limits it to them. If it may
+  not use a bucket, the first command of a new volume fails, before anything is
+  saved;
+- a change made after the check, or a bucket that was deleted and created again
+  in the same location since;
+- that Cloudflare keeps the data where it says: a location isn't a legal
+  guarantee.
+
+## Rules for callers
+
+Pull and push:
+
+- Always pull into and push from `/home/user` itself, and never rename a folder
+  after a pull. sb-cloud remembers a folder by its canonical path, so a renamed
+  one has nothing to push from.
+- A volume that was ever saved, or may have been: push only after a pull on this
+  server finished and was checked (next point). If a pull failed or was stopped,
+  pull again; never push.
+- Mark a folder as restored (`markRestoredCommand`) only if
+  `confirmSbCloudRestore` says so: the pull ended with exit 0, both its `head`
+  and its `restored` are the version that the hub read in R2 before, and no file
+  was restored at an older version (`stale`, `stale_total`, `stale_incomplete`).
+  The restore can't be recorded without its answer (`recordCloudVolumeRestore`).
+- A volume that was never saved has nothing to pull: see
+  [The first save](#the-first-save).
+- Every push has `--fail-on-empty` and `--fail-on-skip`. Never use `--force`,
+  `--delete-gone` or `sync`.
+- Never run `repair-head --apply` automatically: a person decides.
+- sb-cloud's state (`HOME=/var/lib/sb-cloud/home`) is the same for every command
+  and stays outside `/home/user`. Keys are never cached
+  (`SBCLOUD_NO_KEY_CACHE=1`). If the state is lost, the next push exits 3. That
+  is safe, and needs a pull or a person.
+
+Results:
+
+- A save counts only if sb-cloud reports success with a newer HEAD, and nothing
+  in its output speaks against it: any failure marker, unreadable files, skipped
+  files. That wins over exit 0, and a marker counts by being there, also as
+  `null`.
+- Every push that succeeds makes a new generation of HEAD, also when no file
+  changed. So a success that still names the HEAD before the push isn't a save
+  (`pushConfirmed`, `confirmCloudVolumeSave`), and a push that is repeated has to be
+  confirmed by its own, newer HEAD.
+- Output that was cut is a failure, never a success, and is never retried,
+  whatever the exit code, and also if the run was killed later: the next run would
+  print as much. Only exit 5 still says that HEAD is broken. `vm-ssh.ts` keeps the
+  first 1,000,000 characters (JavaScript's, not bytes), `hub-run.ts` 16 times as
+  many, and a result lists every index file of the repository. Every way of running
+  sb-cloud must say in `stdout_cut` whether it cut any.
+- Do not repeat these, but alert: exit 2 (wrong build or arguments), exit 3
+  (someone else pushed), exit 5 (a problem with HEAD), a password that opens
+  nothing, a refused or emptied folder, skipped files, output that was cut.
+- Any other failure says nothing about the volume or its password; an sb-cloud
+  without `key_problem` doesn't say when the password is wrong. Nothing here
+  retries by itself. A caller that does must count its attempts, stop when
+  `sbCloudRetryMayHelp` says so, and alert then.
+- No failure means that a volume is new. Neither does `"head": null`, which
+  `status` also reports for a repository that exists but has no save, and for a
+  bucket or name without any repository. It may not even open the repository, so
+  it doesn't show that the password is right. Create a repository only if the
+  hub's own record says that the volume was never saved.
+- Only a confirmed HEAD is a save. A push that failed can leave a snapshot
+  behind that HEAD doesn't name.
+
+`--fail-on-empty` protects a saved home from being replaced by an empty one. It
+doesn't refuse an empty _first_ save.
+
+SSH: nothing may call `vm-ssh.ts` before its host keys are pinned.
+
+## The first save
+
+HEAD doesn't exist before the first push, and a pull then fails with "nothing
+pushed yet". So the first save has no pull before it. It is allowed only if all of
+these hold:
+
+1. the hub's own durable record says that the volume was never saved, and that no
+   push of it was ever started;
+2. `init` succeeded (it may be repeated: it leaves an existing repository alone);
+3. R2 explicitly reports that there is no HEAD (`"head": null` in a result that
+   has nothing against it).
+
+Then the folder is marked, and pushed. A pull that failed, for whatever reason, is
+never a sign of a new volume. Neither is a save that may have happened: once a
+first push was started, the record no longer says "never saved". If a HEAD is
+found then, it is restored with a pull like any other. If none is found on a new
+server, a person must look.
+
+If someone else did save meanwhile, the push exits 3. It doesn't replace HEAD, but
+it may leave a snapshot behind that it had already uploaded.
+
+## The hub's record and its own runs
+
+The hub reads each volume's HEAD in R2 itself (`hub-head.ts`) and doesn't rely on
+what a VM reports. The volume's row in the database of the VM's owning bay
+(`volumes.ts`) changes only on that basis.
+
+- Every push is recorded before it starts (`startCloudVolumeSave`), with a number
+  and the server it runs on. That is what "no push was ever started" in the rule for
+  the first save means.
+- The commands that write to R2 can't be built from data, only from a permit that
+  `volumes.ts` issues after its check on the locked row: `startCloudVolumeSave` for
+  one push, `startCloudVolumeInit` for one init. A permit is used once and ends with
+  the hub's process. After a restart of the hub, or for a repeated push, start
+  again. Each is numbered on the row (`push_attempt`, `init_attempt`), and only the
+  latest one can be recorded. That doesn't stop an older command that is still on its
+  way to the VM: the caller must run one at a time.
+- An init is recorded only by `recordCloudVolumeInitialized`, after the hub has read
+  once more that there is no HEAD. Both init functions say what to do if they didn't
+  permit or record it. `superseded`: stop, the VM has another server, is being
+  deleted or doesn't have this volume. `problem`: alert, the volume is new, but R2 or
+  its row says otherwise. `decide-again`: the row has changed, so decide again what
+  the server starts from.
+- What a server starts from is decided in `volume-start.ts` and nowhere else: a
+  new repository, an empty folder or the last save. If the record and R2
+  disagree, nothing is created or restored, and a person must look.
+- A save is recorded only by `confirmCloudVolumeSave`, with the permit of that very
+  push, after the hub has read the same HEAD as the VM reported. Only the server
+  that restored the volume may save it, and only its latest push counts. Call it only
+  for a push whose outcome is `ok`.
+- A server's start is recorded by `recordCloudVolumeRestore`, or by
+  `recordCloudVolumeEmptyStart` if it starts with an empty folder. The hub reads HEAD
+  once more for both: it must still be what was restored, or still not exist.
+- A HEAD that couldn't be read is `unknown`: not an empty volume, and not a
+  failed save. Each of these functions then returns the reason, and has recorded
+  nothing. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
+  of the attempts: 3 in all while the volume is still opening, 5 when the hub
+  was busy or for a general failure. Then alert. `paused` is no attempt, because
+  nothing was run: wait until `paused_until`. A password that doesn't open the
+  volume, a broken HEAD (exit 5, `head-problem`), output that was cut and wrong
+  arguments (exit 2) alert at once.
+- One volume can't keep the hub busy. A VM's user can add many key files, also ones
+  that are costly to try, and sb-cloud has no option to try only some. So a run gets
+  2 minutes of CPU time and 3 minutes in all, which is enough for about a hundred
+  usual ones. A volume has one run at a time, and the volumes of one account have at
+  most 2 of a hub's 4 places. A volume that used up its run isn't opened
+  again for 10 minutes (`paused`), then 20 and so on, up to 6 hours. That is on its
+  row (`head_paused_until`), so it outlasts a restart of the hub.
+- A run that a signal killed also counts as used up, such as one that was killed because
+  the hub had no memory left. So trouble on a hub can pause volumes that are fine. A
+  pause ends by itself, but the next one is longer until HEAD could be read once. To end
+  one at once, after the cause is gone, an operator resets it in the database of the
+  volume's owning bay:
+
+  ```sql
+  UPDATE compute_cloud_volumes
+     SET head_pauses = 0, head_paused_until = NULL
+   WHERE id = '<volume id>';
+  ```
+
+- The limit of 2 places per account holds in each hub process, so two accounts can take
+  all 4 places of one. Others then wait, or get `busy`.
+- A run's password and credential are in the hub's private tmpfs until it ends. If they
+  can't be removed then, that is logged, and they stay there until that hub has ended
+  and another one starts.
+
+sb-cloud on the hub parses data that a VM can write, so `hub-run.ts` runs it only
+in a sandbox: `COCALC_SB_CLOUD_SANDBOX`, a JSON array of arguments put before the
+binary. Without it the hub refuses. `COCALC_SB_CLOUD_ALLOW_UNSANDBOXED=1` is for
+development only, and refused with `NODE_ENV=production`. The hub also needs
+`setpriv`, `prlimit` and a private tmpfs. `startHubSbCloudRunner` checks all of this
+when the hub's worker starts, before any credential is made.
+
+## Deleting the server
+
+A stop keeps nothing but the cloud `/home`, also on a provider whose other stopped VMs
+keep their boot disk. `deleteCloudHomeServer` (`delete-server.ts`) deletes the server and
+that disk. Nothing calls it yet.
+
+- It refuses while a server still has `/home` (`restored_instance`). Only the final save,
+  or whoever records that the server was lost, lets go of it
+  (`releaseCloudVolumeInstance`).
+- The server is deleted by its recorded id, and is gone only if the provider itself says
+  so, in the account it was created in. The account is checked once, on the credentials
+  that are then used for everything. An unknown account is refused. A second server with the VM's name is never
+  deleted.
+- The disk is looked up by its recorded id and by its name, so one that a failed start
+  left is found too. A recorded disk with another name isn't deleted.
+- `left`: the server is gone, its disk isn't. The disk still costs money, so the caller
+  must call again, and must not say that the VM is stopped.
+- **Before every start, too:** a new server may be created only after `gone`. Otherwise it
+  would get the old disk by its name, and the restore would mix the files of two saves.
+- **After `gone`, read the VM again.** The row that the caller had still has the id of the
+  deleted disk, and a server created from it would ask for that disk.
+- **Before a create makes the disk, its account must be on the VM's row.** Today it is
+  recorded right before the server is created (`provider_create`), and Nebius makes the
+  boot disk before that. If the very first start fails in between, the disk is there and
+  its account isn't recorded, so this refuses. The PR that calls it has to record the
+  account first, and test that case.
+- **One at a time.** It looks at the VM and its volume once, before it deletes anything. If
+  a restore reports after that look that it is done, a server that has just got `/home` is
+  deleted, and every later call refuses, because the volume says that this server has it.
+  So for the whole time, from the look to the answer, only one worker may work on the VM,
+  or the volume needs a mark that makes such a report fail. This is up to the caller.
+
+## What the check before a push covers
+
+Right before a push the VM checks that `/home/user` is still the folder this
+server restored (`vm-home-guard.ts`). It catches a home that is unmounted,
+replaced or empty, but it has limits:
+
+- It looks once. A folder replaced after the check isn't noticed. One emptied
+  after it is refused by `--fail-on-empty`, unless files go while the push is
+  already reading.
+- A folder is recognized by its filesystem, inode and creation time. Where the
+  filesystem doesn't tell the creation time, a new folder that got the old
+  one's inode number passes.
+- The VM's user is root there, so this protects from accidents, not attacks.
+
+## Credentials and the password
+
+A VM gets a temporary R2 credential, limited to its volume, and the volume's
+password. Both are in memory-backed files that the VM's user can read. So
+**everyone with a shell on the VM can copy them**, a collaborator included.
+Removing that collaborator later doesn't take them back:
+
+- The R2 credential can't be revoked by itself. A read-write one stays valid
+  until it expires, up to 3 hours. Rotating the parent key ends it, together
+  with those of all other VMs.
+- The password stays the same. Without a credential it opens nothing in R2, but
+  it does open any copy of the repository's files made earlier.
+
+A PR that puts these on a VM must first settle:
+
+- **Shorter credentials.** One must outlive the command that uses it, because
+  sb-cloud reads it only at the start. A restore only reads, so it can use a
+  read-only credential. A pull then can't do its one write, the record of what
+  the folder was restored from (`bases/` in the volume). sb-cloud ignores that
+  failure, so retention must not depend on those records. A save needs a
+  read-write credential for as long as a save may take, not for 3 hours.
+- **A new password after a collaborator is removed**, as an option. sb-cloud has
+  no command for it yet. It also wouldn't help against someone who copied the
+  volume's key file together with the old password: the two still open whatever
+  that person can read. Only a new volume does.
+
+The credential for the hub's own reading of HEAD (`verify`) is always read-only.
+
+## Storage: size and price
+
+`runCloudStorageMeter` (`storage-meter.ts`) measures each saved volume once a day and
+records what the next day costs, one row per volume and UTC day in
+`compute_cloud_volume_storage_days`. It buys nothing yet, and nothing runs it yet.
+
+- **The size** is the sum of the volume's objects in R2 (1 GB is 10^9 bytes):
+  compressed and encrypted, with its history. It is read with a credential that can
+  only read, and only this volume. A list that isn't whole is an error, never a
+  smaller size.
+- **The billed size** is never above the measured one. It goes down at once, and up
+  only by at least 1 GB and 10%, or in a new month. So there are few changes, and
+  each can be one purchase.
+- **The price** is the site setting `managed_vm_home_usd_per_gb_month`. Only
+  `getCloudHomeUsdPerGbMonth` reads it; whatever charges, estimates or shows it asks
+  there, and a client gets it from the hub. It has no default. While it is empty or
+  invalid there is no price: sizes are measured, but no day is recorded, so nothing is
+  billed for that time, also not later. That alerts if there are volumes.
+- **Nothing is retroactive.** A day's row is written before the day begins and never
+  changed. It keeps its size and price. A new price counts from the first day that
+  has no row yet.
+- **A day without a row isn't billed**, now or later. If a volume can't be measured,
+  its last size and the time of it stay, `measure_error` says why, and it is tried
+  again after an hour. `alertUnmeteredCloudVolumes` alerts once the last size is 36
+  hours old.
+
+`getCloudVolumeStorageBilling` is the one place that says what a volume costs in an
+interval. It leaves out the time before the volume's `charge_from`, which nothing sets
+yet, after its deletion was requested, and after its VM was deleted: nothing can attach
+a /home that stayed. Whether the VM runs makes no difference, as for a disk.
+
+An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, with
+"Show hidden") or with
+`cocalc admin settings set managed_vm_home_usd_per_gb_month --value-file <file>`. It
+goes to every bay.
+
+Before anything is charged, every bay must run the meter several times an hour, and
+the alert as a task of its own.
+
+## Deleting a volume
+
+A volume is treated like a persistent disk. It is deleted only if its owner deletes
+the VM together with its /home, or deletes the /home that a deleted VM left, or if
+the owner's account is deleted. **Not because funding ended or is missing**, for a
+course or anyone else, and not because the system deletes the VM. The table
+refuses a deletion without a reason of these three, a time and, except for an
+account that the system deletes, a person. If disks get a rule that ends their
+storage after a time and notices, a volume needs the same rule and a reason of its
+own.
+
+Whether /home goes with the VM is one argument of `decideCloudHomeOfDeletedVm`
+(`delete_home`). If it stays, nothing changes for the volume: it remains its
+owner's. The owner can delete it later (`deleteCloudVolumeOfDeletedVm`), once the
+provider has confirmed the VM's deletion.
+
+1. **The request** (`deletion-request.ts`), in one transaction with the deletion of
+   the VM or the account. It erases the hub's copy of the password, so the hub can't
+   open the volume from then on. This can't be undone. No new save or restore can
+   start. Older backups of the database still have the encrypted password until they
+   expire.
+2. **The objects in R2** (`deletion.ts`), only once the provider's deletion of the VM
+   is confirmed and every credential that could write to the volume has expired
+   (up to 3 hours after it was issued, and 5 minutes for clocks that differ:
+   `ended_by` in its event). Both lists are read and checked before the first object
+   is deleted: each must be whole (`volume-list.ts`), and each object under
+   `vols/<id>/` or `lock/vols/<id>/`. The credential is limited to these as well.
+3. **The row**, only once no object is left and its billing is closed.
+
+Neither of the first two is enough alone: someone who had a shell on the VM may
+still have the password, and until the objects are gone they exist, only encrypted.
+A VM that still runs keeps the password and its credential. The credential can write
+until it expires. That is why the objects wait for both.
+
+**Locks** are taken in one order: the account's fence (`rehome-fence.ts`), the VM,
+the volume. A volume is created only under the fence, and an account's deletion holds
+it until it is committed. So the deletion finds every volume, and it locks no VM.
+
+`cleanUpDeletedCloudVolumes` does steps 2 and 3. It goes on where a hub that died
+left off. A try that fails is repeated after 5 minutes, then 10, 20 and so on up to a
+day, 10 times in all. `cleanup_error` says why. To try again, set
+`cleanup_attempts=0, cleanup_next_at=NOW()` on the row.
+
+`alertStuckCloudVolumeDeletions` alerts every day about deletions whose tries are
+used up, or that aren't finished after 3 days, whatever the reason. It fails if no
+admin can be told.
+
+Nothing runs these two yet. Before a volume can exist, every bay must run both, as
+two separate maintenance tasks: a cleanup that hangs must not hold up the alert.
+More is missing then:
+
+- `volume-list.ts` accepts only the form of S3's documentation, and it was never run
+  against R2. First, an operator runs `check-volume-list.ts` on staging, for a prefix
+  with more than one page. It only reads, and prints the form of the answers without
+  names, keys or tokens. That form becomes a fixture of the tests.
+- An account's deletion marks its volumes only on the account's home bay. A volume is
+  created only there, but an account can move to another bay later. With several bays,
+  the others need a sweep.
+- It doesn't delete the account's VMs, and the objects of a volume stay until its VM
+  is gone.
+- Whatever gives a VM a credential that can write must do so under the same fence, and
+  not for a volume that is being deleted.
+
+**Before the deploy**, the schema update comes first, as always: deleting an
+account reads `compute_cloud_volumes`. (A hub whose database doesn't have the table
+yet still deletes accounts: there is no volume then.) The update adds the
+constraint `compute_cloud_volumes_deletion_request`. So before it, an operator
+confirms that no row violates it. Otherwise the schema update fails when the hub
+starts.
+
+An upload that was cut off can leave parts in R2 that no list shows. R2 removes them
+if the bucket has a lifecycle rule that aborts unfinished uploads.

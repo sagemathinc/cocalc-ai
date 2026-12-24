@@ -29,6 +29,13 @@ export type ManagedComputeCloud = CloudProvider & {
   listInstances: NonNullable<CloudProvider["listInstances"]>;
 };
 
+export type ManagedComputeInstanceStatus =
+  | "starting"
+  | "running"
+  | "stopping"
+  | "stopped"
+  | "error";
+
 export interface ManagedComputeProviderContext {
   config: ComputeVmConfig;
   creds: any;
@@ -170,6 +177,12 @@ export interface ManagedComputeProviderAdapter {
   ): string;
 
   // ---- instance lifecycle ----
+  /** What the instance's own state means, or undefined if the state is empty or not
+   * one that is known: then nothing is done, and it is an error. "stopped" ends the
+   * charge for a running VM. */
+  instanceStatus(
+    instance: RemoteInstance,
+  ): ManagedComputeInstanceStatus | undefined;
   /** Network the instance is placed in, if the provider needs one. */
   resolveSubnetwork(vm: ComputeVmRow): Promise<string | undefined>;
   /** Verify the provider network lockdown before creating an instance. */
@@ -181,8 +194,13 @@ export interface ManagedComputeProviderAdapter {
     config: ComputeVmConfig,
     subnetwork: string | undefined,
   ): Promise<void>;
-  /** Delete the instance and its boot disk, keeping any home volume. */
-  deleteVm(runtime: HostRuntime, creds: any): Promise<void>;
+  /** Delete the instance and its boot disk, keeping any home volume. Between the
+   * two it must call `assertGone`, which throws if the instance still exists. */
+  deleteVm(
+    runtime: HostRuntime,
+    creds: any,
+    assertGone: () => Promise<void>,
+  ): Promise<void>;
   /** Change the machine type of a stopped instance in place. Only called
    * when capabilities.machineTypeChange is "in-place". */
   setMachineType?(
@@ -227,6 +245,17 @@ export interface ManagedComputeProviderAdapter {
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;
+  /** For providers whose stopped VMs keep their boot disk, and only for
+   * deleteProviderComputeServerForGood, which has the rules. */
+  readonly bootDisk?: {
+    /** The disks with this id, or exactly this name. Throws when the provider can't
+     * be asked or can't see where they would be: never "none" then. */
+    find(
+      disk: { id?: string; name: string },
+      creds: any,
+    ): Promise<{ id: string; name: string }[]>;
+    delete(id: string, creds: any): Promise<void>;
+  };
   /** Install the managed SSH key set on a running Linux or Windows VM. */
   ensureSshAccess(
     vm: ComputeVmRow,

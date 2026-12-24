@@ -1619,6 +1619,54 @@ describe("project conversations with members across bays", () => {
   });
 });
 
+describe("limits of an account whose project is on the other bay", () => {
+  it("come from the account's home bay", async () => {
+    const payer = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "payer",
+    });
+    const host = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "project-creator",
+    });
+    payer.client = await client(payer);
+    host.client = await client(host);
+    const project_id = await createProject(host.client, "paid-elsewhere");
+    await invite(host, payer, project_id);
+    await host.client.call("projects.transferProjectOwnership", {
+      project_id,
+      from_account_id: host.account_id,
+      to_account_id: payer.account_id,
+    });
+    assert.equal(await owningBay(project_id), ATTACHED);
+    await runInBay(
+      cluster,
+      SEED,
+      `const { setAccountEntitlementOverrideLocal } = server("membership/entitlement-overrides.js");
+       await setAccountEntitlementOverrideLocal({
+         account_id: ${JSON.stringify(payer.account_id)},
+         actor_account_id: ${JSON.stringify(payer.account_id)},
+         override: { usage_limits: {
+           cpu_5h_seconds: { mode: "set", value: 7654321 },
+           egress_5h_bytes: { mode: "set", value: 7654321000 },
+         } },
+         reason: "multibay limits test",
+       });`,
+    );
+    const limits = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { getManagedProjectCpuPolicy } = server("membership/managed-cpu-policy.js");
+       const { getManagedProjectEgressPolicy } = server("membership/managed-egress-policy.js");
+       const project_id = ${JSON.stringify(project_id)};
+       const cpu = await getManagedProjectCpuPolicy({ project_id });
+       const egress = await getManagedProjectEgressPolicy({ project_id, category: "file-download" });
+       return [cpu.account_id, cpu.cpu_5h_seconds, egress.egress_5h_bytes];`,
+    );
+    assert.deepEqual(limits, [payer.account_id, 7654321, 7654321000]);
+  });
+});
+
 describe("a project managed from the other bay", () => {
   // Every call below is made by an account homed on the bay that does NOT
   // own the project, so each one crosses the fabric to the owner.
@@ -4560,6 +4608,157 @@ describe("computers across bays", () => {
   });
 });
 
+describe("extending a VM's auto-stop across bays", () => {
+  // Vera is homed on the attached bay and her VM is owned by the seed: her
+  // home hub finds the VM, and the seed checks and extends it, asking her
+  // home bay about her session.
+  const vm_id = randomUUID();
+  const stop_at = new Date(Date.now() + 2 * 3600_000);
+  const HOUR = 3600_000;
+  let vera;
+
+  const onSeed = (sql, ...params) =>
+    runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(${JSON.stringify(sql)}, ${JSON.stringify(params)});
+       return rows;`,
+    );
+  const theVm = async () => {
+    const [row] = await onSeed(
+      "SELECT stop_at, stop_generation, desired_state FROM compute_vms WHERE id=$1",
+      vm_id,
+    );
+    return { ...row, stop_at: new Date(row.stop_at).valueOf() };
+  };
+  const extend = async (account, opts = {}) =>
+    await account.client.call("compute.extendVmAutoStop", {
+      id_or_name: vm_id,
+      extend_minutes: 60,
+      stop_generation: 3,
+      idempotency_key: randomUUID(),
+      ...opts,
+    });
+
+  before(async () => {
+    vera = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "vera",
+    });
+    vera.client = await client(vera);
+    // Everyone here may use VMs on the seed, so only ownership can refuse.
+    await onSeed(
+      "INSERT INTO server_settings (name, value) VALUES ('compute_vm_admin_allowlist', $1) ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+      [vera, alice, bob].map(({ account_id }) => account_id).join(","),
+    );
+    // The scheduled-stop columns are added by the hub's compute worker, which
+    // may not have run yet. (A "local" machine isn't billed, so no membership
+    // or credit is needed.)
+    await runInBay(
+      cluster,
+      SEED,
+      `const { ensureComputeScheduledStopSchema } = server("compute/schema.js");
+       await ensureComputeScheduledStopSchema();`,
+    );
+    await onSeed(
+      `INSERT INTO compute_vms
+         (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,
+          funding_mode,provider,desired_pricing_model,effective_pricing_model,
+          instance_generation,state,desired_state,stop_at,stop_after_minutes,
+          stop_generation,billing_state,metadata,created_at,updated_at)
+       VALUES ($1,$2,$3,'extend-me',$4,2,'account-prepaid','local','on_demand',
+          'on_demand',1,'ready','running',$5,120,3,'stopped','{}'::jsonb,NOW(),NOW())`,
+      vm_id,
+      vera.account_id,
+      SEED,
+      `${vm_id}.multibay.example`,
+      stop_at.toISOString(),
+    );
+  });
+
+  after(async () => {
+    await onSeed("DELETE FROM compute_vms WHERE id=$1", vm_id);
+    await onSeed(
+      "DELETE FROM server_settings WHERE name='compute_vm_admin_allowlist'",
+    );
+  });
+
+  it("extends it on the VM's bay for an owner homed on the other bay", async () => {
+    // The seed caches its settings for a few seconds; one key extends once,
+    // however often it is sent.
+    const request = { idempotency_key: randomUUID() };
+    const extended = await eventually(async () => await extend(vera, request), {
+      what: "the seed to see who may use VMs",
+    });
+    const expected = {
+      stop_at: stop_at.valueOf() + HOUR,
+      stop_generation: 3,
+      desired_state: "running",
+    };
+    assert.equal(extended.id, vm_id);
+    assert.equal(extended.owning_bay_id, SEED);
+    assert.equal(new Date(extended.stop_at).valueOf(), expected.stop_at);
+    assert.deepEqual(await theVm(), expected);
+    await extend(vera, request);
+    assert.deepEqual(await theVm(), expected);
+    // It is recorded there as the owner's, and never a start.
+    const actions = await onSeed(
+      "SELECT action, actor_account_id FROM compute_resource_events WHERE resource_id=$1 AND actor_kind='human'",
+      vm_id,
+    );
+    assert.deepEqual(actions, [
+      { action: "extend-auto-stop", actor_account_id: vera.account_id },
+    ]);
+  });
+
+  it("refuses an extension meant for an earlier start of the VM", async () => {
+    const before = await theVm();
+    await assert.rejects(
+      extend(vera, { stop_generation: 2 }),
+      /started again or its auto-stop was changed/,
+    );
+    assert.deepEqual(await theVm(), before);
+  });
+
+  it("refuses everyone but the owner, on either bay", async () => {
+    const before = await theVm();
+    for (const other of [alice, bob]) {
+      await assert.rejects(extend(other), /not found or access denied/);
+    }
+    // The VM's bay checks that itself, whatever the caller's home bay sends.
+    const error = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { createInterBayAccountLocalClient } = require("@cocalc/conat/inter-bay/api");
+       const { getInterBayFabricClient } = server("inter-bay/fabric.js");
+       const api = createInterBayAccountLocalClient({
+         client: getInterBayFabricClient(),
+         dest_bay: ${JSON.stringify(SEED)},
+         timeout: 10000,
+       });
+       try {
+         await api.computeOwnerMutate({
+           method: "extendVmAutoStop",
+           account_home_bay: ${JSON.stringify(ATTACHED)},
+           opts: {
+             account_id: ${JSON.stringify(bob.account_id)},
+             id_or_name: ${JSON.stringify(vm_id)},
+             extend_minutes: 60,
+             stop_generation: 3,
+             idempotency_key: ${JSON.stringify(randomUUID())},
+           },
+         });
+       } catch (err) {
+         return String(err?.message ?? err);
+       }
+       return null;`,
+    );
+    assert.match(error ?? "", /not found or access denied/);
+    assert.deepEqual(await theVm(), before);
+  });
+});
+
 describe("an agent's own network name across bays", () => {
   // Erin is homed on the attached bay, so her agent names and Agent Networks
   // live there; her agent runs in a seed-owned project, so only the seed can
@@ -5299,6 +5498,126 @@ describe("outgoing support tickets across bays", () => {
   });
 });
 
+describe("a VM that can't be paid, on another bay than its owner", () => {
+  const id = randomUUID();
+  const sql = async (text, params = []) =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       return (await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)})).rows;`,
+    );
+  // (in a process of its own, as nothing is cached there)
+  const sweep = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `await server("compute/worker.js").enforceComputeVmFunding();`,
+      { fresh: true, timeoutMs: 180_000 },
+    );
+  const hours = (n) => new Date(Date.now() + n * 3600_000).toISOString();
+  let owner;
+  /** What its owner sees in their own notification list. */
+  const told = async () =>
+    (await owner.client.call("notifications.list", { limit: 200 })).filter(
+      ({ summary }) =>
+        summary?.resource_id === id && summary?.lifecycle_phase === "scheduled",
+    );
+  const deletion = async () =>
+    (
+      await sql(
+        "SELECT metadata#>'{billing,enforcement,deletion}' AS d FROM compute_vms WHERE id=$1",
+        [id],
+      )
+    )[0].d;
+  const deletes = async () =>
+    await sql(
+      "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete'",
+      [id],
+    );
+  /** The next sweep comes so many hours later. */
+  const pass = async (n) => {
+    const d = await deletion();
+    const back = (time) =>
+      new Date(Date.parse(time) - n * 3600_000).toISOString();
+    d.delete_at = back(d.delete_at);
+    for (const notice of Object.values(d.notices))
+      notice.delivered_at = back(notice.delivered_at);
+    await sql(
+      "UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,enforcement,deletion}',$2::jsonb) WHERE id=$1",
+      [id, JSON.stringify(d)],
+    );
+  };
+
+  before(async () => {
+    owner = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "unfunded-owner",
+    });
+    owner.client = await client(owner);
+    const rate = { hourly_cost_usd: "0.01", pricing_snapshot: {} };
+    // (the bay's own worker runs too. It has no provider, and leaves a stopped VM
+    // of this one as it is)
+    await sql(
+      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,funding_mode,instance_generation,stop_generation,
+         state,desired_state,metadata,effective_pricing_model,desired_pricing_model,billing_state,created_at,ready_at,stopped_at,billing_updated_at)
+       VALUES ($1,$2,$3,'unpaid-vm',$4,2,'nebius','region','account-prepaid',1,1,'stopped','stopped',$5,'on_demand','on_demand','stopped',NOW(),NOW(),NOW(),NOW())`,
+      [
+        id,
+        owner.account_id,
+        SEED,
+        `${id}.example`,
+        {
+          billing: {
+            stopped_rate: rate,
+            running_rates: { on_demand: rate },
+            enforcement: {
+              state: "stopped_billing_blocked",
+              first_detected_at: hours(-7),
+              blocked_at: hours(-7),
+            },
+          },
+        },
+      ],
+    );
+  });
+  after(async () => {
+    await sql("DELETE FROM compute_resource_work WHERE resource_id=$1", [id]);
+    await sql("DELETE FROM compute_vms WHERE id=$1", [id]);
+  });
+
+  it("is deleted only after its owner was told twice, on their own bay", async () => {
+    await sweep();
+    await eventually(async () => (await told()).length === 1, {
+      what: "the first notice",
+    });
+    /** The date that the owner's bay told them is the one that is stored. */
+    const sameDate = async () => {
+      const { delete_at } = await deletion();
+      const date = `${delete_at.slice(0, 16).replace("T", " ")} UTC`;
+      assert.ok(
+        (await told()).some(({ summary }) =>
+          summary.body_markdown.includes(date),
+        ),
+      );
+    };
+    await sameDate();
+    await sweep();
+    assert.equal((await told()).length, 1);
+    await pass(49);
+    await sweep();
+    await eventually(async () => (await told()).length === 2, {
+      what: "the last notice",
+    });
+    await sameDate();
+    assert.equal((await deletes()).length, 0);
+    await pass(25);
+    await sweep();
+    assert.notEqual((await deletes()).length, 0);
+    assert.equal((await told()).length, 2);
+  });
+});
+
 describe("billing exposure in admin health across bays", () => {
   // With central billing, purchases are authoritative only on the seed, and
   // each bay reports only the hosts it is responsible for (a rehomed host's
@@ -5388,6 +5707,102 @@ describe("billing exposure in admin health across bays", () => {
     assert.ok(
       attached.stuck_hosts.some(({ host_id }) => host_id === attachedHost),
     );
+  });
+});
+
+describe("a home volume billed to an account homed on another bay", () => {
+  const onSeed = (body) =>
+    runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const spend = server("project-host/spend.js");
+       const open = (opts) => spend.reconcileDedicatedHostPurchaseSessionForAccount({
+         resource_kind: "compute-volume", provider: "gcp", region: "us-central1",
+         billing_state: "stopped", funding_lane: "prepaid", hourly_cost_usd: "0.36",
+         pricing_snapshot: { version: 1, components: [] },
+         ...opts, started_at: opts.terms_version });
+       ${body}`,
+    );
+  const recordsOn = (bayId, account_id) =>
+    runInBay(
+      cluster,
+      bayId,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows: purchases } = await getPool().query(
+         "SELECT period_end IS NULL AS open FROM purchases WHERE account_id=$1 AND service='dedicated-host' ORDER BY id",
+         [${JSON.stringify(account_id)}]);
+       const { rows: ends } = await getPool().query(
+         "SELECT resource_id FROM resource_billing_ends WHERE account_id=$1",
+         [${JSON.stringify(account_id)}]);
+       return { purchases, ends: ends.map((r) => r.resource_id) };`,
+    );
+
+  it("a purchase for terms that ended is refused by the account's bay, however late it is asked for", async () => {
+    const { account_id } = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "vera",
+    });
+    const id = randomUUID();
+    // The volume's own work, on its bay: billed to the account, then switched
+    // to the site.
+    const late = await onSeed(
+      `const { handleComputeWork } = server("compute/worker.js");
+       const volumes = server("compute/volume-db.js");
+       const { volumeBillingTermsVersion } = server("compute/volume-billing-terms.js");
+       const id = ${JSON.stringify(id)};
+       await getPool().query(
+         \`INSERT INTO compute_volumes (id,name,owner_account_id,owning_bay_id,provider,region,zone,role,funding_mode,
+            provider_disk_id,size_gb,desired_size_gb,effective_size_gb,state,desired_state,attachment_state,
+            attachment_generation,created_at,ready_at,billing_state,metadata)
+          VALUES ($1,'home',$2,$3,'gcp','us-central1','us-central1-a','home','account-prepaid',
+            'cocalc-vol-multibay',10,10,10,'ready','ready','detached',0,NOW(),NOW(),'pending',$4)\`,
+         [id, ${JSON.stringify(account_id)}, ${JSON.stringify(SEED)}, JSON.stringify({ billing: {
+           funding_mode: "account-prepaid",
+           rate: { hourly_cost_usd: "0.36", pricing_snapshot: { version: 1, components: [] } },
+         } })]);
+       const switchTo = (funding_mode) => handleComputeWork({
+         resource_kind: "volume", resource_id: id, action: "funding_transition", payload: { funding_mode } });
+       await switchTo("account-prepaid");
+       const terms_version = volumeBillingTermsVersion(await volumes.getComputeVolumeById(id));
+       await volumes.beginComputeVolumeFundingTransition(id, "site-funded");
+       await switchTo("site-funded");
+       return { account_id: ${JSON.stringify(account_id)}, host_id: id, terms_version };`,
+    );
+    const over = { purchases: [{ open: false }], ends: [id] };
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), over);
+    assert.equal(
+      await onSeed(`return await open(${JSON.stringify(late)});`),
+      false,
+    );
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), over);
+    assert.deepEqual(await recordsOn(SEED, account_id), {
+      purchases: [],
+      ends: [],
+    });
+  });
+
+  it("the same if no purchase had arrived before; one for newer terms is opened", async () => {
+    const { account_id } = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "wanda",
+    });
+    const id = randomUUID();
+    const opened = await onSeed(
+      `const ids = { account_id: ${JSON.stringify(account_id)}, host_id: ${JSON.stringify(id)} };
+       const now = Date.now();
+       await spend.closeDedicatedHostPurchaseSessionForAccount({
+         ...ids, terms_version: new Date(now - 1000), terms_ended: true });
+       return [
+         await open({ ...ids, terms_version: new Date(now - 1000) }),
+         await open({ ...ids, terms_version: new Date(now) }),
+       ];`,
+    );
+    assert.deepEqual(opened, [false, true]);
+    assert.deepEqual(await recordsOn(ATTACHED, account_id), {
+      purchases: [{ open: true }],
+      ends: [id],
+    });
   });
 });
 
