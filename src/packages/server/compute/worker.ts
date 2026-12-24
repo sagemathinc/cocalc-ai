@@ -64,6 +64,7 @@ import {
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
+import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
 import { recoverTerminalCourseVmFunding } from "./funding/vm-worker-recovery";
 import {
   computeResourceIsOwned,
@@ -6917,6 +6918,7 @@ export function startComputeVmWorker(
   let deletedVolumeBillingRunning = false;
   let lastFundingMaintenance = 0;
   let lastVolumeFollowUps = 0;
+  let lastRestartRelease = 0;
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
 
@@ -7189,6 +7191,15 @@ export function startComputeVmWorker(
       void recoverTerminalCourseVmFunding()
         .catch((err) =>
           logger.warn("terminal VM funding recovery failed", { err }),
+        )
+        .then(async () => {
+          // (each one left asks its payer's bay)
+          if (Date.now() - lastRestartRelease < 5 * 60_000) return;
+          lastRestartRelease = Date.now();
+          await releaseAbandonedCourseRestarts();
+        })
+        .catch((err) =>
+          logger.warn("releasing abandoned VM restarts failed", { err }),
         )
         .finally(() => {
           terminalFundingRunning = false;

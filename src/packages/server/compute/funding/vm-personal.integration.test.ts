@@ -33,7 +33,11 @@ import {
   processVmPersonalFundingHandoffs,
 } from "./vm-personal";
 import { setPolicy } from "./__tests__/policy-source";
-import { prepareCourseVmRestart } from "./vm-restart";
+import {
+  prepareCourseVmRestart,
+  releaseAbandonedCourseRestarts,
+} from "./vm-restart";
+import { restartClock } from "./restart-clock";
 import { requestScheduledVmState } from "../scheduled-stop";
 import type { VmPersonalFundingTerms } from "@cocalc/util/compute-vm-funding";
 import { elapse, observeRunning } from "./__tests__/elapse";
@@ -1954,6 +1958,40 @@ it("does not infer personal eligibility from having a course allowance", async (
   await expect(
     previewVmPersonalFunding({ account_id: f.student, terms: f.terms }),
   ).rejects.toThrow(/enable two-factor/);
+});
+
+it("a course's restart that was never applied is released also after its owner took over the VM", async () => {
+  const f = await fixture();
+  await getPool().query(
+    "UPDATE compute_vms SET state='stopped',desired_state='stopped',stopped_at=NOW() WHERE id=$1",
+    [f.vmId],
+  );
+  const restart = await prepareCourseVmRestart(
+    (await getComputeVmById(f.vmId))!,
+    randomUUID(),
+    null,
+  );
+  await switchVmPersonalFunding(f.opts);
+  await processVmPersonalFundingHandoffs();
+  const personal = courseVmBinding((await getComputeVmById(f.vmId))!);
+  expect(personal.source.kind).toBe("personal");
+  const { reservation_id, stop_at } = restart!.binding;
+  await getPool().query(
+    `UPDATE compute_funding_reservations SET pricing_snapshot=jsonb_set(pricing_snapshot,'{binding,stop_at}',to_jsonb($2::text)) WHERE id=$1`,
+    [reservation_id, new Date(Date.now() - 1000).toISOString()],
+  );
+  const later = Date.parse(stop_at) + 3600_000;
+  jest.spyOn(restartClock, "now").mockImplementation(() => later);
+  await releaseAbandonedCourseRestarts();
+  const { rows } = await getPool().query(
+    "SELECT id,state FROM compute_funding_reservations WHERE id=ANY($1::uuid[])",
+    [[reservation_id, personal.reservation_id]],
+  );
+  expect(Object.fromEntries(rows.map(({ id, state }) => [id, state]))).toEqual({
+    [reservation_id]: "settled",
+    [personal.reservation_id]: "reserved",
+  });
+  expect(courseVmBinding((await getComputeVmById(f.vmId))!)).toEqual(personal);
 });
 
 it("reserves a new sponsored generation before scheduled restart and replays without another reservation", async () => {

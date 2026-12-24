@@ -11,6 +11,7 @@ import {
 import * as db from "./db";
 import * as provider from "./provider";
 import * as funding from "./funding/vm-funding";
+import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
 import { recoverTerminalCourseVmFunding } from "./funding/vm-worker-recovery";
 import { recoverTerminalCourseVolumeFunding } from "./funding/volume-recovery";
 import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-worker";
@@ -39,6 +40,7 @@ jest.mock("./scheduled-stop", () => ({
   enqueueScheduledComputeStops: jest.fn(async () => {}),
 }));
 jest.mock("./funding/vm-funding");
+jest.mock("./funding/vm-restart");
 jest.mock("./funding/vm-worker-recovery");
 jest.mock("./funding/volume-funding");
 jest.mock("./funding/volume-recovery");
@@ -242,6 +244,25 @@ it("claims work while egress and provider inventory calls are pending, preservin
   } finally {
     stop();
     release();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
+it("looks for abandoned restarts every five minutes, also if one look fails", async () => {
+  const release = jest
+    .mocked(releaseAbandonedCourseRestarts)
+    .mockRejectedValueOnce(new Error("no database"));
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(4 * 60_000);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(
+      jest.mocked(recoverTerminalCourseVmFunding).mock.calls.length,
+    ).toBeGreaterThan(10);
+    await jest.advanceTimersByTimeAsync(2 * 60_000);
+    expect(release).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
     await jest.advanceTimersByTimeAsync(0);
   }
 });
