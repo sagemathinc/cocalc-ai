@@ -179,10 +179,11 @@ describe("the persist server, while closed streams wait for their release", () =
     const result = set(a, "one").catch(() => {});
     await wait({ until: () => run.mock.calls.length == 1 });
     a.close();
-    await result;
     await left;
     expect(pending()).toBe(0);
     go();
+    // (the server answers only now, when the stream is open)
+    await result;
     await wait({ until: () => pending() == 1 });
     expect(connections()).toBe(before + 1);
     const b = open("limit-d");
