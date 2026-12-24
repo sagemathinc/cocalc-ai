@@ -88,12 +88,13 @@ import {
 } from "@cocalc/conat/project/jupyter/run-code";
 import {
   canonicalJupyterLiveRunPath,
-  jupyterLiveRunKey,
+  forgetJupyterLiveRun,
   getJupyterLiveRun,
   jupyterLiveRuns,
   openJupyterLiveRunStore,
   jupyterLiveRunSubject,
   type JupyterLiveRunBatch,
+  type JupyterLiveRunRecord,
   type JupyterLiveRunSnapshot,
 } from "@cocalc/conat/project/jupyter/live-run";
 import { OutputHandler } from "@cocalc/jupyter/execute/output-handler";
@@ -185,8 +186,8 @@ type LiveRunRenderContext = {
 };
 
 type JupyterLiveRunStore = {
-  get: (key: string) => JupyterLiveRunSnapshot | undefined;
-  getAll: () => Record<string, JupyterLiveRunSnapshot>;
+  get: (key: string) => JupyterLiveRunRecord | undefined;
+  getAll: () => Record<string, JupyterLiveRunRecord>;
   delete: (key: string) => void;
   close?: () => void;
   isClosed?: () => boolean;
@@ -1336,7 +1337,7 @@ export class JupyterActions extends JupyterActions0 {
     if (this.isClosed()) {
       return;
     }
-    const staleSnapshotKeys = new Set<string>();
+    const staleRunIds = new Set<string>();
     let liveRunSnapshots: JupyterLiveRunSnapshot[];
     try {
       liveRunSnapshots = jupyterLiveRuns(liveRunStore.getAll());
@@ -1376,19 +1377,13 @@ export class JupyterActions extends JupyterActions0 {
       const kernelState = this.get_runtime_setting("kernel_state");
       if (backendState !== "running" || kernelState === "idle") {
         for (const snapshot of oldActiveSnapshots) {
-          // (the project deletes the rest of it when a next run starts)
-          staleSnapshotKeys.add(
-            jupyterLiveRunKey({
-              path: this.liveRunPath,
-              run_id: snapshot.run_id,
-            }),
-          );
+          staleRunIds.add(snapshot.run_id);
         }
       }
     }
-    for (const key of staleSnapshotKeys) {
+    for (const run_id of staleRunIds) {
       try {
-        liveRunStore.delete(key);
+        forgetJupyterLiveRun(liveRunStore, { path: this.liveRunPath, run_id });
       } catch (err) {
         if (this.forgetClosedLiveRunStore(err)) {
           return;
@@ -1397,15 +1392,7 @@ export class JupyterActions extends JupyterActions0 {
       }
     }
     const snapshots = snapshots0
-      .filter(
-        (snapshot) =>
-          !staleSnapshotKeys.has(
-            jupyterLiveRunKey({
-              path: this.liveRunPath,
-              run_id: snapshot.run_id,
-            }),
-          ),
-      )
+      .filter(({ run_id }) => !staleRunIds.has(run_id))
       .sort((a, b) => a.updated_at_ms - b.updated_at_ms);
     for (const snapshot of snapshots) {
       if (this.usePersistentIfOutputDropped(snapshot)) {
@@ -1426,7 +1413,7 @@ export class JupyterActions extends JupyterActions0 {
       }
     }
     if (
-      staleSnapshotKeys.size > 0 &&
+      staleRunIds.size > 0 &&
       !this.hasLocalRunInProgress() &&
       !snapshots.some((snapshot) => snapshot.done !== true)
     ) {
@@ -1437,12 +1424,7 @@ export class JupyterActions extends JupyterActions0 {
       if (
         snapshot?.path === this.liveRunPath &&
         typeof snapshot?.run_id === "string" &&
-        !staleSnapshotKeys.has(
-          jupyterLiveRunKey({
-            path: this.liveRunPath,
-            run_id: snapshot.run_id,
-          }),
-        )
+        !staleRunIds.has(snapshot.run_id)
       ) {
         present.add(snapshot.run_id);
       }
@@ -1497,9 +1479,10 @@ export class JupyterActions extends JupyterActions0 {
     // have shown up (and a newer poll noticed it).  Only abandon a run that is
     // still waiting, still missing from the store, and still missing since
     // the same time.
-    let current: Record<string, JupyterLiveRunSnapshot>;
+    let current: Set<string>;
     try {
-      current = (await this.getLiveRunStore()).getAll();
+      const all = (await this.getLiveRunStore()).getAll();
+      current = new Set(jupyterLiveRuns(all).map(({ run_id }) => run_id));
     } catch (err) {
       if (this.forgetClosedLiveRunStore(err)) {
         return;
@@ -1512,9 +1495,8 @@ export class JupyterActions extends JupyterActions0 {
     const stillWaiting = this.liveRunsAwaitingEnd();
     const abandonedCells = new Set<string>();
     for (const [runId, since] of orphans) {
-      const key = jupyterLiveRunKey({ path: this.liveRunPath, run_id: runId });
       if (
-        current[key] != null ||
+        current.has(runId) ||
         !stillWaiting.has(runId) ||
         this.liveRunMissingSince.get(runId) !== since
       ) {

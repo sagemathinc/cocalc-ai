@@ -3,9 +3,12 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { isEqual } from "lodash";
 import { DataEncoding, decode } from "../../core/codec";
 import {
+  forgetJupyterLiveRun,
   getJupyterLiveRun,
+  JUPYTER_LIVE_RUN_LIMITS,
   jupyterLiveRunKey,
   jupyterLiveRunPage,
   jupyterLiveRuns,
@@ -14,25 +17,29 @@ import {
   splitJupyterLiveRunMessages,
 } from "./live-run";
 
+// (conat/persist/storage.ts, which can't be imported here)
+const EPHEMERAL_MAX_BYTES = 64e6;
+
 const path = "a.ipynb";
 const runKey = (run_id: string) => jupyterLiveRunKey({ path, run_id });
 
 function memoryStore() {
   const records: { [key: string]: any } = {};
   const writes: string[] = [];
+  const ttls = new Map<string, number>();
   return {
     records,
     writes,
+    ttls,
+    get: (key: string) => records[key],
     getAll: () => ({ ...records }),
-    set: (key: string, value: any) => {
+    set: (key: string, value: any, opts?: { ttl?: number }) => {
+      if (opts?.ttl) ttls.set(key, opts.ttl);
       writes.push(key);
       records[key] = value;
     },
     delete: (key: string) => {
       delete records[key];
-    },
-    deleteMany: async (keys: string[]) => {
-      for (const key of keys) delete records[key];
     },
   };
 }
@@ -49,25 +56,29 @@ function write(n: number, limits?: object, run_id = "r") {
 
 afterEach(() => jest.useRealTimers());
 
+const headKey = (run_id: string) => `${runKey(run_id)}\nhead`;
+const batchKey = (seq: number, run_id = "r") => `${runKey(run_id)}\n${seq}`;
+const batchKeys = (store) =>
+  Object.keys(store.records).filter((key) => store.records[key].batch != null);
+
 describe("the records of a run", () => {
   it("write each batch once", () => {
     const { store, writer } = write(5);
     writer.finish();
-    const batches = store.writes.filter((key) => key !== runKey("r"));
-    expect(batches.length).toBe(5);
-    expect(new Set(batches).size).toBe(5);
-    expect(JSON.stringify(store.records[runKey("r")])).not.toContain("text");
+    const written = store.writes.filter((key) => /\d$/.test(key));
+    expect(written).toEqual([1, 2, 3, 4, 5].map((seq) => batchKey(seq)));
+    expect(JSON.stringify(store.records[headKey("r")])).not.toContain("text");
     const run = getJupyterLiveRun(store, "r")!;
     expect(seqs(run)).toEqual([1, 2, 3, 4, 5]);
-    expect(run).toMatchObject({ path, done: true, first_seq: 1 });
+    expect(run).toMatchObject({ path, done: true, first_seq: 1, last_seq: 5 });
   });
 
   it("aren't done before all batches are here", () => {
     const { store, writer } = write(3);
     writer.finish();
-    delete store.records[`${runKey("r")}\n3`];
+    delete store.records[batchKey(3)];
     const run = getJupyterLiveRun(store, "r")!;
-    expect(run.done).toBe(false);
+    expect(run).toMatchObject({ done: false, ended: true, last_seq: 3 });
     expect(jupyterLiveRunPage(run)).toMatchObject({
       next_seq: 2,
       has_more: false,
@@ -75,13 +86,13 @@ describe("the records of a run", () => {
     });
   });
 
-  it("can have batches that come in another order: no page skips one", () => {
+  it("can have batches that come in another order: none is skipped", () => {
     const { store } = write(3);
-    delete store.records[`${runKey("r")}\n2`];
-    const run = getJupyterLiveRun(store, "r")!;
-    expect(seqs(run)).toEqual([1, 3]);
-    expect(seqs(jupyterLiveRunPage(run))).toEqual([1]);
-    expect(seqs(jupyterLiveRunPage(run, 1))).toEqual([]);
+    const second = store.records[batchKey(2)];
+    delete store.records[batchKey(2)];
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual([1]);
+    store.records[batchKey(2)] = second;
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual([1, 2, 3]);
   });
 
   it("of an older project are one record", () => {
@@ -97,34 +108,121 @@ describe("the records of a run", () => {
     expect(jupyterLiveRuns({ [runKey("r")]: old })).toEqual([old]);
   });
 
-  it("are read by an older page: the batches of all records of the run", () => {
-    const { store } = write(3);
-    const all: any[] = Object.values(store.records);
-    expect(all.every((x) => x.run_id === "r" && Array.isArray(x.batches))).toBe(
-      true,
-    );
-    expect(all.flatMap(seqs).sort()).toEqual([1, 2, 3]);
-    // only one of them says that it still runs
-    expect(all.filter(({ done }) => !done).length).toBe(1);
-  });
-
   it("without a head are no run", () => {
     const { store } = write(3);
-    delete store.records[runKey("r")];
+    delete store.records[headKey("r")];
     expect(jupyterLiveRuns(store.records)).toEqual([]);
   });
 
-  it("are all deleted in the end", async () => {
-    const { store, writer } = write(450);
-    await writer.remove();
-    expect(store.records).toEqual({});
+  it("are forgotten for new and older readers when a page says so", () => {
+    const { store, writer } = write(3);
+    writer.finish();
+    forgetJupyterLiveRun(store, { path, run_id: "r" });
+    expect(jupyterLiveRuns(store.records)).toEqual([]);
+    expect(store.records[runKey("r")]).toBeUndefined();
+  });
+
+  it("are gone for everybody at once, and deleted in the end", async () => {
+    jest.useFakeTimers();
+    const { store, writer } = write(250);
+    const removed = writer.remove();
+    expect(jupyterLiveRuns(store.records)).toEqual([]);
+    expect(store.records[runKey("r")]).toBeUndefined();
+    // in steps, since each is a change in every page
+    expect(batchKeys(store).length).toBe(150);
+    await jest.advanceTimersByTimeAsync(1000);
+    await removed;
+    expect(batchKeys(store)).toEqual([]);
+    // what is left of them expires by itself
+    expect(Object.values(store.records).every((x) => isEqual(x, {}))).toBe(
+      true,
+    );
+    expect(store.ttls.size).toBe(250);
+  });
+
+  it("of another run are left alone if the store is lost meanwhile and starts again", async () => {
+    jest.useFakeTimers();
+    const { store, writer } = write(250);
+    const removed = writer.remove();
+    // (it is paused after the first step)
+    for (const key in store.records) delete store.records[key];
+    const next = new JupyterLiveRunWriter(store, { path, run_id: "s" });
+    for (let i = 1; i <= 250; i++) next.add([text(`${i}`)]);
+    next.finish();
+    await jest.advanceTimersByTimeAsync(1000);
+    await removed;
+    expect(getJupyterLiveRun(store, "s")).toMatchObject({ done: true });
+    expect(getJupyterLiveRun(store, "s")!.batches.length).toBe(250);
+  });
+});
+
+// Pages and command lines from before each batch had its own record. This is
+// how they select what they show, copied from there.
+describe("readers from before these records", () => {
+  const olderPage = (all, hasContext = false) =>
+    Object.values<any>(all).filter(
+      (snapshot) =>
+        snapshot?.path === path &&
+        typeof snapshot?.run_id === "string" &&
+        Array.isArray(snapshot?.batches) &&
+        (snapshot?.done !== true || hasContext),
+    );
+  const olderCommandLine = (all, runId?: string) => {
+    const snapshots = Object.values<any>(all).filter(
+      (value) => value?.path === path,
+    );
+    if (runId) return snapshots.find(({ run_id }) => run_id === runId);
+    const running = snapshots.filter(({ done }) => done !== true);
+    const pool = running.length > 0 ? running : snapshots;
+    pool.sort((left, right) => right.updated_at_ms - left.updated_at_ms);
+    return pool[0];
+  };
+
+  beforeEach(() => jest.useFakeTimers({ now: 1_000_000_000 }));
+
+  it("find exactly one record of the run, with its output, at once", () => {
+    const { store, writer } = write(1);
+    for (const all of [store.records, store.getAll()]) {
+      expect(olderPage(all).map(seqs)).toEqual([[1]]);
+      expect(olderPage(all, true).length).toBe(1);
+      expect(seqs(olderCommandLine(all))).toEqual([1]);
+      expect(seqs(olderCommandLine(all, "r"))).toEqual([1]);
+    }
+    writer.finish();
+    expect(olderPage(store.records)).toEqual([]);
+    expect(olderCommandLine(store.records)).toMatchObject({ done: true });
+    // and it isn't a second run for the new ones
+    expect(jupyterLiveRuns(store.records).length).toBe(1);
+  });
+
+  it("get what comes after a pause, but it isn't written for each batch", () => {
+    const { store, writer } = write(0);
+    const writes = () => store.writes.filter((key) => key === runKey("r"));
+    for (let i = 0; i < 100; i++) writer.add([text("x".repeat(1000))]);
+    expect(writes().length).toBeLessThan(5);
+    jest.advanceTimersByTime(1000);
+    expect(writes().length).toBeLessThan(6);
+    expect(olderCommandLine(store.records).batches.length).toBe(100);
+  });
+
+  it("get at most 500 outputs, and are told that there is more", () => {
+    const { store, writer } = write(600);
+    writer.finish();
+    const { batches, done } = olderCommandLine(store.records);
+    expect(done).toBe(true);
+    expect(batches.length).toBe(501);
+    expect(batches[500]).toMatchObject({
+      seq: 501,
+      mesgs: [{ id: "c", run_id: "r", more_output: true }],
+    });
+    expect(seqs(getJupyterLiveRun(store, "r")).length).toBe(600);
   });
 });
 
 describe("what is kept of a run", () => {
   it("is bounded by the number of batches: the oldest are dropped", () => {
     const { store } = write(10, { maxBatches: 3 });
-    expect(Object.keys(store.records).length).toBe(4);
+    expect(batchKeys(store).length).toBe(3);
     const run = getJupyterLiveRun(store, "r")!;
     expect(run.first_seq).toBe(8);
     expect(seqs(run)).toEqual([8, 9, 10]);
@@ -141,7 +239,7 @@ describe("what is kept of a run", () => {
     writer.add([text("x".repeat(700))]);
     expect(seqs(getJupyterLiveRun(store, "r"))).toEqual([5]);
     writer.add([text("x".repeat(2000))]);
-    expect(Object.keys(store.records)).toEqual([runKey("r")]);
+    expect(batchKeys(store)).toEqual([]);
     const run = getJupyterLiveRun(store, "r")!;
     expect(run).toMatchObject({ first_seq: 7, batches: [] });
     expect(() => jupyterLiveRunPage(run, 5)).toThrow("not kept anymore");
@@ -151,9 +249,16 @@ describe("what is kept of a run", () => {
       { next_seq: 7, done: true, has_more: false },
     );
   });
+
+  it("fits into a store in memory, together with what has ended", () => {
+    const perRun = JUPYTER_LIVE_RUN_LIMITS.maxBytes + 4 * 1024 * 1024;
+    expect(2 * perRun).toBeLessThan(EPHEMERAL_MAX_BYTES * 0.95);
+  });
 });
 
 describe("what is left of earlier runs", () => {
+  const ids = (store) => jupyterLiveRuns(store.records).map((x) => x.run_id);
+
   it("is deleted, except what is active, recent or just done", async () => {
     jest.useFakeTimers({ now: 1_000_000_000 });
     const store = memoryStore();
@@ -165,25 +270,38 @@ describe("what is left of earlier runs", () => {
     start("left behind");
     start("active");
     start("headless");
-    delete store.records[runKey("headless")];
+    delete store.records[headKey("headless")];
     jest.advanceTimersByTime(10 * 60 * 1000);
     start("recent");
     start("done").finish();
     await pruneJupyterLiveRuns(store, (id) => id === "active");
-    expect(jupyterLiveRuns(store.records).map((x) => x.run_id)).toEqual([
-      "active",
-      "recent",
-      "done",
-    ]);
-    const ids = Object.values(store.records).map(({ run_id }) => run_id);
-    expect(ids.sort()).toEqual([
-      "active",
-      "active",
-      "done",
-      "done",
-      "recent",
-      "recent",
-    ]);
+    const left = ["active", "recent", "done"];
+    expect(ids(store)).toEqual(left);
+    expect(batchKeys(store)).toEqual(left.map((id) => batchKey(1, id)));
+    for (const id of ["left behind", "headless"]) {
+      expect(store.records[runKey(id)]).toBeUndefined();
+    }
+  });
+
+  it("of an older project is deleted, too", async () => {
+    jest.useFakeTimers({ now: 1_000_000_000 });
+    const store = memoryStore();
+    const old = (run_id: string, updated_at_ms: number, done: boolean) => {
+      const batches: any[] = Array.from({ length: 3 }, (_, i) => ({
+        ...{ path, run_id, seq: i + 1, id: `${run_id}:${i + 1}` },
+        mesgs: [text("x")],
+      }));
+      store.records[runKey(run_id)] = {
+        ...{ path, run_id, updated_at_ms, done, batches },
+      };
+    };
+    old("left behind", 1, false);
+    old("older", 2, true);
+    old("done", 3, true);
+    await pruneJupyterLiveRuns(store, () => false, { maxBatches: 5 });
+    expect(ids(store)).toEqual(["done"]);
+    await pruneJupyterLiveRuns(store, () => false, { maxBatches: 2 });
+    expect(ids(store)).toEqual([]);
   });
 
   it("is bounded together: the newest runs stay", async () => {
@@ -191,15 +309,30 @@ describe("what is left of earlier runs", () => {
     const store = memoryStore();
     for (const run_id of ["1", "2", "3", "4"]) {
       const writer = new JupyterLiveRunWriter(store, { path, run_id });
-      writer.add([text("x".repeat(1000))]);
+      writer.add([text("x".repeat(3 * 1024 * 1024))]);
       writer.finish();
-      jest.advanceTimersByTime(1000);
+      jest.advanceTimersByTime(10_000);
     }
-    await pruneJupyterLiveRuns(store, () => false, { maxBytes: 2500 });
-    expect(jupyterLiveRuns(store.records).map((x) => x.run_id)).toEqual([
-      "3",
-      "4",
-    ]);
+    // 6 MB each with what is there for older readers, of 4 + 9 MB
+    await pruneJupyterLiveRuns(store, () => false, {
+      maxBytes: 9 * 1024 * 1024,
+    });
+    expect(ids(store)).toEqual(["3", "4"]);
+  });
+
+  it("includes a run that has just as many batches as are kept", async () => {
+    jest.useFakeTimers({ now: 1_000_000_000 });
+    const limits = { maxBatches: 5 };
+    const { store, writer } = write(5, limits);
+    writer.finish();
+    await pruneJupyterLiveRuns(store, () => false, limits);
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual([1, 2, 3, 4, 5]);
+    jest.advanceTimersByTime(1000);
+    const next = new JupyterLiveRunWriter(store, { path, run_id: "s" }, limits);
+    next.add([text("1")]);
+    next.finish();
+    await pruneJupyterLiveRuns(store, () => false, limits);
+    expect(ids(store)).toEqual(["s"]);
   });
 });
 

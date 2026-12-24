@@ -57,6 +57,8 @@ const MAX_ACTIVE_SOCKETS = parsePositiveInt(
 );
 const logger = getLogger("conat:project:jupyter:run-code");
 const LIVE_RUN_REPLAY_GRACE_MS = 60_000;
+// More than the project keeps for replay.
+const MAX_LARGE_BATCH_BYTES = 64 * 1024 * 1024;
 // How long an encoded large batch is kept, while somebody reads it in pieces.
 const FRAGMENT_CACHE_MS = 15_000;
 
@@ -1027,6 +1029,9 @@ export class JupyterClient {
     if (page?.fragment == null) return page;
     // The next batch is larger than a page: get all of it.
     const { seq, total } = page.fragment;
+    if (!(total <= MAX_LARGE_BATCH_BYTES)) {
+      throw Error("run replay of a large output is too large");
+    }
     const data = new Uint8Array(total);
     let received = 0;
     while (true) {

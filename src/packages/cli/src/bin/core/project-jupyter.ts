@@ -16,6 +16,7 @@ import {
   jupyterLiveRuns,
   openJupyterLiveRunStore,
   type JupyterLiveRunBatch,
+  type JupyterLiveRunRecord,
   type JupyterLiveRunSnapshot,
 } from "@cocalc/conat/project/jupyter/live-run";
 import { projectApiClient } from "@cocalc/conat/project/api";
@@ -398,24 +399,26 @@ export function selectNotebookCells(
   return ordered;
 }
 
+// How long the live view waits for output that there is, but isn't here yet.
+const MISSING_OUTPUT_MS = 5000;
+
 export function selectJupyterLiveRunSnapshot({
   all,
   path,
   runId,
 }: {
-  all: Record<string, JupyterLiveRunSnapshot>;
+  all: Record<string, JupyterLiveRunRecord>;
   path: string;
   runId?: string;
 }): JupyterLiveRunSnapshot | undefined {
   const canonicalPath = canonicalJupyterLiveRunPath(path);
-  const records: Record<string, JupyterLiveRunSnapshot> = {};
+  const records: Record<string, JupyterLiveRunRecord> = {};
   for (const key in all) {
-    const value = toPlainValue(all[key]) as JupyterLiveRunSnapshot | undefined;
-    if (value?.path === canonicalPath) {
-      records[key] = value;
-    }
+    records[key] = toPlainValue(all[key]) as JupyterLiveRunRecord;
   }
-  const snapshots = jupyterLiveRuns(records);
+  const snapshots = jupyterLiveRuns(records).filter(
+    (snapshot) => snapshot.path === canonicalPath,
+  );
   if (runId != null && runId !== "") {
     return snapshots.find((snapshot) => snapshot.run_id === runId);
   }
@@ -1773,10 +1776,27 @@ export function createProjectJupyterOps<Ctx, Project extends ProjectIdentity>(
 
     async function* iter(): AsyncIterable<OutputMessage[]> {
       const seenBatchIds = new Set<string>();
+      // Everything up to this one was shown, or said to be missing.
       let lastSeq = 0;
+      // Without follow: what there was at first.
+      let stopAt: number | undefined;
+      let waitingSince: number | undefined;
+      const missing = (snapshot: JupyterLiveRunSnapshot): OutputMessage[] => [
+        {
+          id: snapshot.batches
+            .flatMap(({ mesgs }) => mesgs)
+            .find(({ id }) => id != null)?.id,
+          run_id: snapshot.run_id,
+          msg_type: "stream",
+          content: {
+            name: "stderr",
+            text: "[Some output of this run is missing here. It is in the notebook.]\n",
+          },
+        },
+      ];
       for (;;) {
         const snapshot = selectJupyterLiveRunSnapshot({
-          all: store.getAll() as Record<string, JupyterLiveRunSnapshot>,
+          all: store.getAll(),
           path: normalizedPath,
           runId: selectedRunId ?? undefined,
         });
@@ -1799,27 +1819,32 @@ export function createProjectJupyterOps<Ctx, Project extends ProjectIdentity>(
           seenBatchIds,
         );
         if ((snapshot.first_seq ?? 1) > lastSeq + 1) {
-          // Say so instead of leaving it out silently.
+          // It isn't kept anymore. Say so instead of leaving it out silently.
           lastSeq = snapshot.first_seq! - 1;
-          yield [
-            {
-              id: nextBatches[0]?.mesgs.find(({ id }) => id != null)?.id,
-              run_id: snapshot.run_id,
-              msg_type: "stream",
-              content: {
-                name: "stderr",
-                text: "[Some earlier output of this run is not kept for the live view anymore. It is in the notebook.]\n",
-              },
-            },
-          ];
+          yield missing(snapshot);
         }
         for (const batch of nextBatches) {
           seenBatchIds.add(batch.id);
-          lastSeq = Math.max(lastSeq, batch.seq);
+          lastSeq = batch.seq;
+          waitingSince = undefined;
           yield batch.mesgs as OutputMessage[];
         }
-        if (!follow || snapshot.done === true) {
+        if (snapshot.done === true) {
           return;
+        }
+        if (!follow) {
+          stopAt ??= snapshot.last_seq ?? lastSeq;
+          if (lastSeq >= stopAt) {
+            return;
+          }
+        }
+        if (!follow || snapshot.ended) {
+          // Only what isn't here yet is missing. That is a matter of moments.
+          waitingSince ??= Date.now();
+          if (Date.now() - waitingSince >= MISSING_OUTPUT_MS) {
+            yield missing(snapshot);
+            return;
+          }
         }
         await new Promise((resolve) =>
           setTimeout(resolve, Math.max(25, pollMs)),

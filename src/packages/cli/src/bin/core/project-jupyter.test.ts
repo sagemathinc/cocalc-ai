@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  JupyterLiveRunWriter,
+  type JupyterLiveRunLimits,
+  type JupyterLiveRunRecord,
+} from "@cocalc/conat/project/jupyter/live-run";
+import {
+  createProjectJupyterOps,
   getUnseenJupyterLiveRunBatches,
   mapNotebookCellDetails,
   mapSyncDbNotebookCells,
@@ -191,37 +197,131 @@ test("selectJupyterLiveRunSnapshot can target a specific run id", () => {
   assert.equal(selected?.run_id, "run-2");
 });
 
-test("selectJupyterLiveRunSnapshot puts the records of a run together", () => {
+// What the live view shows of a run. Before each look at the store, `next` lets
+// the project write something, and returns which batches aren't here yet.
+async function liveView({
+  follow,
+  next,
+  limits,
+}: {
+  follow: boolean;
+  next: (opts: {
+    look: number;
+    add: (...texts: string[]) => void;
+    finish: () => void;
+  }) => number[] | void;
+  limits?: Partial<JupyterLiveRunLimits>;
+}): Promise<string[]> {
   const path = "/home/user/demo.ipynb";
-  const run = { path, run_id: "run", updated_at_ms: 1 };
-  const part = (seq: number) => ({
-    ...run,
-    part: seq,
-    done: true,
-    batches: [
-      { path, run_id: "run", id: `run:${seq}`, seq, sent_at_ms: 1, mesgs: [] },
-    ],
-  });
-  const head = {
-    ...run,
-    batches: [],
-    first_seq: 9,
-    last_seq: 11,
-    bytes: 1,
-    done: false,
+  const records: Record<string, JupyterLiveRunRecord> = {};
+  const store = {
+    set: (key: string, value: JupyterLiveRunRecord) => {
+      records[key] = value;
+    },
+    delete: (key: string) => {
+      delete records[key];
+    },
+    getAll: () => records,
   };
-  const all = { "run\n10": part(10), "run\n11": part(11), "run\n9": part(9) };
-  const selected = selectJupyterLiveRunSnapshot({
+  const writer = new JupyterLiveRunWriter(store, { path, run_id: "r" }, limits);
+  const add = (...texts: string[]) => {
+    for (const text of texts) {
+      writer.add([
+        { id: "c", run_id: "r", msg_type: "stream", content: { text } },
+      ]);
+    }
+  };
+  let look = 0;
+  const getAll = () => {
+    const hidden = next({ look: ++look, add, finish: writer.finish }) ?? [];
+    return Object.fromEntries(
+      Object.entries(records).filter(
+        ([_, record]) =>
+          !("batch" in record) || !hidden.includes(record.batch?.seq ?? 0),
+      ),
+    );
+  };
+  const ops = createProjectJupyterOps({
+    resolveProjectConatClient: async () => ({
+      project: { project_id: "p", title: "" },
+      client: { dkv: async () => ({ getAll, close: () => {} }) },
+    }),
+  } as any);
+  const session = await ops.projectJupyterLiveRunSession({
+    ctx: undefined,
     path,
-    all: { ...all, run: head },
+    follow,
+    pollMs: 1,
   });
-  assert.deepEqual(
-    selected?.batches.map(({ seq }) => seq),
-    [9, 10, 11],
-  );
-  assert.equal(selected?.first_seq, 9);
-  assert.equal(selected?.done, false);
-  assert.equal(selectJupyterLiveRunSnapshot({ path, all }), undefined);
+  const shown: string[] = [];
+  for await (const mesgs of session.iter) {
+    for (const { content } of mesgs as any[]) {
+      shown.push(content.name === "stderr" ? "MISSING" : content.text);
+    }
+  }
+  return shown;
+}
+
+for (const follow of [true, false]) {
+  test(`the live view keeps the order if a batch comes late (follow=${follow})`, async () => {
+    const shown = await liveView({
+      follow,
+      next: ({ look, add, finish }) => {
+        if (look === 1) {
+          add("1", "2", "3");
+          finish();
+        }
+        return look < 4 ? [2] : [];
+      },
+    });
+    assert.deepEqual(shown, ["1", "2", "3"]);
+  });
+
+  test(`the live view ends, and says so, if a batch never comes (follow=${follow})`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const shown = await liveView({
+      follow,
+      next: ({ look, add, finish }) => {
+        if (look === 1) {
+          add("1", "2", "3");
+          finish();
+        }
+        t.mock.timers.tick(1000);
+        assert.ok(look < 20);
+        return [2];
+      },
+    });
+    assert.deepEqual(shown, ["1", "MISSING"]);
+  });
+}
+
+test("the live view says that a batch is missing that was dropped before it came", async () => {
+  const shown = await liveView({
+    follow: true,
+    limits: { maxBatches: 2 },
+    next: ({ look, add, finish }) => {
+      if (look === 1) {
+        add("1", "2", "3");
+        return [2];
+      }
+      add("4");
+      finish();
+    },
+  });
+  // (the first one is dropped before the first look)
+  assert.deepEqual(shown, ["MISSING", "MISSING", "3", "4"]);
+});
+
+test("one look at a run that goes on shows what there is, and ends", async () => {
+  const shown = await liveView({
+    follow: false,
+    next: ({ look, add }) => {
+      assert.ok(look < 20);
+      add(`${look}`);
+      return look === 1 ? [1] : [];
+    },
+  });
+  assert.equal(shown[0], "1");
 });
 
 test("getUnseenJupyterLiveRunBatches returns unseen batches in seq order", () => {

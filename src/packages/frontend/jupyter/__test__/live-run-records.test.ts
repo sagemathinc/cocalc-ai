@@ -71,9 +71,6 @@ function makeActions() {
     delete: (key: string) => {
       delete records[key];
     },
-    deleteMany: async (keys: string[]) => {
-      for (const key of keys) delete records[key];
-    },
   };
   actions.refreshKernelStatus = jest.fn(async () => {});
   actions.scheduleKernelStatusRefresh = jest.fn();
@@ -158,7 +155,8 @@ describe("output of a run that is kept in several records", () => {
     const now = Date.now();
     const { actions, records, write } = makeActions();
     write(5);
-    expect(Object.keys(records).length).toBe(6);
+    // each batch, a head, and one record for older pages
+    expect(Object.keys(records).length).toBe(7);
     expect(records[jupyterLiveRunKey(run)]).toBeDefined();
     jest.spyOn(Date, "now").mockImplementation(() => now + 60 * 60 * 1000);
     await actions.replaySharedLiveRuns();
