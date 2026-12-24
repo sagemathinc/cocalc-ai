@@ -134,6 +134,7 @@ import { useChatEmbeddingOptions } from "./embedding-options";
 import { openProjectFileResult } from "./open-result";
 import { projectFileTargetFromHref } from "./project-file-target";
 import { CodexQuotaHelp } from "./codex-quota-help";
+import { chooseCodexSubscription } from "./codex-subscription-heal";
 import { formatCodexErrorMarkdown } from "./codex-error-presentation";
 import {
   unavailableChatGptCodexModel,
@@ -1176,6 +1177,18 @@ export default function Message({
   // other ACP harness) error.
   const showCodexQuotaHelp =
     showCodexErrorHelp && threadMetadata?.agent_runtime?.kind !== "acp";
+  // Signed in to ChatGPT from this message: this chat uses that subscription.
+  const onSubscriptionConnected =
+    actions && !read_only && threadLookup.threadLookupKey
+      ? (credentialId: string) =>
+          chooseCodexSubscription({
+            actions,
+            accountId: account_id,
+            projectId: project_id,
+            threadKey: threadLookup.threadLookupKey,
+            credentialId,
+          })
+      : undefined;
   // A Claude subscription turn that failed on expired sign-in offers
   // "Reconnect Claude" instead of the raw error.
   const claudeSubscriptionCredentialId = useClaudeSubscriptionCredentialId(
@@ -2252,6 +2265,7 @@ export default function Message({
             message={lastAgentText}
             projectId={project_id}
             isError={showCodexQuotaHelp}
+            onSubscriptionConnected={onSubscriptionConnected}
           />
         ) : null}
       </div>
@@ -2477,6 +2491,7 @@ export default function Message({
             message={lastTimelineAgentText(timelineRows)}
             projectId={project_id}
             isError={showCodexQuotaHelp}
+            onSubscriptionConnected={onSubscriptionConnected}
           />
         ) : null}
         {shouldRenderCompletedFinalResponse ? (
@@ -2541,6 +2556,7 @@ export default function Message({
                     message={value}
                     projectId={project_id}
                     isError={showCodexQuotaHelp}
+                    onSubscriptionConnected={onSubscriptionConnected}
                   />
                 </div>
               </ContextualReply>
@@ -2595,6 +2611,7 @@ export default function Message({
                 message={value}
                 projectId={project_id}
                 isError={showCodexQuotaHelp}
+                onSubscriptionConnected={onSubscriptionConnected}
               />
             </div>
           </ContextualReply>
@@ -3265,6 +3282,7 @@ export default function Message({
             receipt={field(message, "agent_rpc_launch")}
             acpState={acpState}
             projectId={project_id}
+            onSubscriptionConnected={onSubscriptionConnected}
             onResubmit={
               actions && !read_only && sender_is_viewer(account_id, message)
                 ? () =>
