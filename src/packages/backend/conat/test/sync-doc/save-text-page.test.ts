@@ -417,6 +417,133 @@ describe("saving a text document", () => {
       expect(alerts).toHaveBeenCalledTimes(1);
     });
 
+    describe("and the watcher reports the file only after it was opened", () => {
+      const proto = SyncFsService.prototype as any;
+      const TYPED = SMALL + "typed\n";
+      let takeIn: jest.SpyInstance;
+
+      // Opens the file with OUTSIDE in it. The folder is watched already, so
+      // there is an event for this write; it is held back until letEventIn.
+      const openWithHeldEvent = async () => {
+        await typeOnly(SMALL);
+        const name = path;
+        path = `neighbour-of-${name}`;
+        await (await open()).sendBackendFsWatch(true);
+        path = name;
+
+        takeIn = jest.spyOn(proto, "takeIn");
+        const onFsEvent = proto.onFsEvent;
+        const held: { service: any; args: any[] }[] = [];
+        const hold = jest
+          .spyOn(proto, "onFsEvent")
+          .mockImplementation(function (this: any, ...args: any[]) {
+            if (args[1].endsWith(`/${name}`)) {
+              held.push({ service: this, args });
+            } else {
+              onFsEvent.apply(this, args);
+            }
+          });
+        await writeFile(disk, OUTSIDE);
+        await utimes(disk, new Date(1e12), new Date(1e12));
+        const doc = await open();
+        await doc.sendBackendFsWatch(true); // the host is done with opening
+        expect(doc.to_str()).toBe(SMALL);
+
+        const letEventIn = async () => {
+          await wait({ until: () => held.length > 0 });
+          hold.mockRestore();
+          const before = takeIn.mock.calls.length;
+          const { service, args } = held[held.length - 1];
+          service.onFsEvent(...args);
+          await wait({ until: () => takeIn.mock.calls.length > before });
+          await takeIn.mock.results[before].value;
+        };
+        return { doc, letEventIn };
+      };
+
+      const expectBothKept = async (doc) => {
+        expect(await onDisk()).toBe(TYPED);
+        expect(doc.to_str()).toBe(TYPED);
+        expect(versions(doc)).toContain(OUTSIDE);
+        expect(alerts).toHaveBeenCalledTimes(1);
+      };
+
+      it("keeps both texts if that is after the typing", async () => {
+        const { doc, letEventIn } = await openWithHeldEvent();
+        type(doc, TYPED);
+        await doc.save();
+        await letEventIn();
+        await doc.save_to_disk();
+        await expectBothKept(doc);
+      });
+
+      it("also if the file had another text for a moment", async () => {
+        const { doc, letEventIn } = await openWithHeldEvent();
+        type(doc, TYPED);
+        await doc.save();
+        await writeFile(disk, "other\n");
+        await writeFile(disk, OUTSIDE);
+        await letEventIn();
+        await doc.save_to_disk();
+        await expectBothKept(doc);
+      });
+
+      for (const [name, text] of [
+        ["another text", "other\n"],
+        ["more text", OUTSIDE + "new\n"],
+      ]) {
+        it(`keeps both if the file changes after the typing: ${name}`, async () => {
+          const { doc, letEventIn } = await openWithHeldEvent();
+          type(doc, TYPED);
+          await doc.save();
+          await letEventIn();
+          const before = takeIn.mock.calls.length;
+          await writeFile(disk, text);
+          await wait({ until: () => takeIn.mock.calls.length > before });
+          await Promise.all(takeIn.mock.results.map(({ value }) => value));
+          expect(doc.to_str()).toBe(TYPED);
+          await doc.save_to_disk();
+          expect(await onDisk()).toBe(TYPED);
+          expect(doc.to_str()).toBe(TYPED);
+          expect(versions(doc)).toContain(text);
+          expect(alerts).toHaveBeenCalledTimes(1);
+        });
+      }
+
+      it("takes in a change that is made after that", async () => {
+        const { doc, letEventIn } = await openWithHeldEvent();
+        await letEventIn();
+        expect(doc.to_str()).toBe(SMALL);
+        await appendFile(disk, "new\n");
+        await wait({ until: () => doc.to_str() === OUTSIDE + "new\n" });
+        expect(versions(doc)).toContain(SMALL);
+      });
+
+      it("has both in the history if no page answers", async () => {
+        const { doc, letEventIn } = await openWithHeldEvent();
+        await letEventIn();
+        const service: any = takeIn.mock.contexts[0];
+        const { leftToPageMs } = service;
+        service.leftToPageMs = 300;
+        try {
+          type(doc, TYPED);
+          await doc.save();
+          const hash = sha256(TYPED);
+          await expect(
+            doc.fs.saveSyncedFile(path, TYPED, {
+              sha256: hash,
+              epoch: 0,
+              seq: doc.dstream().receivedThroughSeq(),
+            }),
+          ).resolves.toEqual({ status: "outside", sha256: sha256(OUTSIDE) });
+          await wait({ until: () => versions(doc).includes(OUTSIDE) });
+          expect(versions(doc)).toContain(TYPED);
+        } finally {
+          service.leftToPageMs = leftToPageMs;
+        }
+      });
+    });
+
     it("says nothing if the history has the text", async () => {
       await typeOnly(SMALL);
       await writeFile(disk, SMALL);

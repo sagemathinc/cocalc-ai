@@ -4,6 +4,10 @@
  */
 
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import {
+  course_retention_switch,
+  plain_number,
+} from "@cocalc/util/db-schema/site-defaults";
 
 export type ComputeVmMode =
   | "disabled"
@@ -165,6 +169,26 @@ export function resolveComputeVmConfig(settings: Settings): ComputeVmConfig {
       settings.compute_vm_unfunded_volume_max_exposure_usd,
       100,
     ),
+  };
+}
+
+/** Does the site limit how long it keeps a course's disk that the course can't
+ * pay for (course-retention), for how long, and the cost after which admins are
+ * told about one? Nothing that is set means "delete now": what isn't valid is the
+ * default. The settings are cached for some seconds. */
+export async function getCourseRetentionSettings() {
+  const settings: Settings = await getServerSettings();
+  const days = plain_number(settings.compute_vm_course_retention_days);
+  const usd = plain_number(settings.compute_vm_course_retention_alert_usd);
+  const switched_on = course_retention_switch(
+    settings.compute_vm_course_retention_enabled,
+  );
+  return {
+    enabled: switched_on != null,
+    /** which time it was turned on */
+    switched_on,
+    days: Number.isInteger(days) && days >= 7 && days <= 365 ? days : 30,
+    alert_usd: usd > 0 ? usd : 25,
   };
 }
 
