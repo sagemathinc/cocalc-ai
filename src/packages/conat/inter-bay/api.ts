@@ -727,6 +727,14 @@ export interface OwnershipRecipientRequest {
   resulting_usage_account_id: string;
 }
 
+// "not-home": the bay that was asked isn't the account's home bay, so it can't
+// tell.
+export type OwnershipRecipientStatus =
+  | "active"
+  | "banned"
+  | "deleted"
+  | "not-home";
+
 export interface AccountDirectoryEntry extends UserSearchResult {
   email_address?: string;
   home_bay_id?: string;
@@ -2806,6 +2814,7 @@ export type AccountLocalMethod =
   | "assert-product-access-trust"
   | "assert-ownership-recipient"
   | "get-ownership-usage-count"
+  | "get-ownership-recipient-status"
   | "require-fresh-auth"
   | "is-admin"
   | "get-billing-preferences"
@@ -4229,6 +4238,9 @@ export interface InterBayAccountLocalApi
   ) => Promise<void>;
   assertOwnershipRecipient: (opts: OwnershipRecipientRequest) => Promise<void>;
   getOwnershipUsageCount: (opts: { account_id: string }) => Promise<number>;
+  getOwnershipRecipientStatus: (opts: {
+    account_id: string;
+  }) => Promise<OwnershipRecipientStatus>;
   assertProductAccessTrust: (
     opts: AccountLocalAssertProductAccessTrustRequest,
   ) => Promise<void>;
@@ -7002,6 +7014,15 @@ export function createInterBayAccountLocalClient({
       method: "get-ownership-usage-count",
     }),
   });
+  const getOwnershipRecipientStatusClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "getOwnershipRecipientStatus">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "get-ownership-recipient-status",
+    }),
+  });
   const assertOwnershipRecipientClient = createServiceClient<
     Pick<InterBayAccountLocalApi, "assertOwnershipRecipient">
   >({
@@ -8291,6 +8312,8 @@ export function createInterBayAccountLocalClient({
       await assertOwnershipRecipientClient.assertOwnershipRecipient(opts),
     getOwnershipUsageCount: async (opts) =>
       await getOwnershipUsageCountClient.getOwnershipUsageCount(opts),
+    getOwnershipRecipientStatus: async (opts) =>
+      await getOwnershipRecipientStatusClient.getOwnershipRecipientStatus(opts),
     requireFreshAuth: async (opts) =>
       await requireFreshAuthClient.requireFreshAuth(opts),
     isAdmin: async (opts) => await isAdminClient.isAdmin(opts),
@@ -9260,6 +9283,20 @@ export function createInterBayAccountLocalHandler({
       impl: {
         getOwnershipUsageCount: async (opts) =>
           await impl.getOwnershipUsageCount(opts),
+      },
+    }),
+    createServiceHandler<
+      Pick<InterBayAccountLocalApi, "getOwnershipRecipientStatus">
+    >({
+      ...options,
+      service: "inter-bay-account-local",
+      subject: accountLocalSubject({
+        dest_bay: bay_id,
+        method: "get-ownership-recipient-status",
+      }),
+      impl: {
+        getOwnershipRecipientStatus: async (opts) =>
+          await impl.getOwnershipRecipientStatus(opts),
       },
     }),
     createServiceHandler<

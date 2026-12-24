@@ -15,7 +15,10 @@ import { hardDeleteProject } from "@cocalc/server/projects/hard-delete";
 import { syncProjectUsersOnHost } from "@cocalc/server/project-host/control";
 import { isValidUUID } from "@cocalc/util/misc";
 import { v4 as uuid } from "uuid";
-import { assertOwnershipRecipient } from "./ownership-recipient";
+import {
+  assertOwnershipRecipient,
+  getOwnershipRecipientStatus,
+} from "./ownership-recipient";
 
 const log = getLogger("server:projects:ownership");
 
@@ -149,17 +152,42 @@ function lastActiveTime(
   return 0;
 }
 
-export function chooseProjectOwnershipTransferTarget(
+// The collaborators who could get the project, the best one first.
+export function projectOwnershipTransferTargets(
   usersRaw: any,
   excluding_account_id: string,
   lastActive?: Record<string, unknown> | null,
-): string | undefined {
+): string[] {
   return getProjectCollaboratorAccountIdsFromUsers(usersRaw)
     .filter((account_id) => account_id !== excluding_account_id)
     .sort((a, b) => {
       const c = lastActiveTime(lastActive, b) - lastActiveTime(lastActive, a);
       return c || a.localeCompare(b);
-    })[0];
+    });
+}
+
+// Deleted accounts can never use the project, so they don't count. A ban can
+// be lifted: a banned collaborator gets the project only if there is nobody
+// else, since the alternative is to delete it.
+export async function chooseProjectOwnershipTransferTarget(
+  usersRaw: any,
+  excluding_account_id: string,
+  lastActive?: Record<string, unknown> | null,
+): Promise<string | undefined> {
+  const targets = projectOwnershipTransferTargets(
+    usersRaw,
+    excluding_account_id,
+    lastActive,
+  );
+  // If an account's home bay can't be asked, this throws, and the project
+  // stays as it is.
+  let banned: string | undefined;
+  for (const account_id of targets) {
+    const status = await getOwnershipRecipientStatus(account_id);
+    if (status === "active") return account_id;
+    if (status === "banned") banned ??= account_id;
+  }
+  return banned;
 }
 
 async function publishOldOwnerRemoval({
@@ -503,7 +531,7 @@ export async function disposeOwnedProjectsForAccountDeletion(
   const results: ProjectLeaveOrDeleteResult[] = [];
   for (const row of rows) {
     try {
-      const newOwner = chooseProjectOwnershipTransferTarget(
+      const newOwner = await chooseProjectOwnershipTransferTarget(
         row.users,
         account_id,
         row.last_active,
@@ -588,7 +616,7 @@ export async function leaveOrDeleteProjectForAccount({
     const users = normalizeProjectUsers(row.users);
     const group = `${users[account_id]?.group ?? ""}`;
     if (group === "owner") {
-      const newOwner = chooseProjectOwnershipTransferTarget(
+      const newOwner = await chooseProjectOwnershipTransferTarget(
         row.users,
         account_id,
         row.last_active,
@@ -604,6 +632,12 @@ export async function leaveOrDeleteProjectForAccount({
           action: "transferred",
           new_owner_account_id: newOwner,
         };
+      }
+      if (projectOwnershipTransferTargets(row.users, account_id).length > 0) {
+        // The person expects a transfer, not that the project is deleted.
+        throw new Error(
+          "the accounts of all collaborators of this project were deleted; remove them from the project to delete it",
+        );
       }
       const result = await (
         hardDeleteOwnedProject ??
