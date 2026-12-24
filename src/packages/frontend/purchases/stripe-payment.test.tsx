@@ -9,6 +9,7 @@ import type { ReactNode } from "react";
 import StripePayment, {
   AddPaymentMethodButton,
   BillingSetupModal,
+  FinishStripePayment,
 } from "./stripe-payment";
 import {
   createPaymentIntent,
@@ -20,6 +21,13 @@ import {
   processPaymentIntents,
   setStripeCustomer,
 } from "./api";
+
+const mockConfirmPayment = jest.fn();
+// no waiting between two tries
+jest.mock("awaiting", () => ({
+  ...jest.requireActual("awaiting"),
+  delay: async () => {},
+}));
 
 let mockStripeEnabled = false;
 let mockAddressCountry = "US";
@@ -121,7 +129,13 @@ jest.mock("@stripe/react-stripe-js", () => ({
       {children}
     </div>
   ),
-  PaymentElement: () => <div>Stripe payment element</div>,
+  PaymentElement: ({ onReady }: any) => {
+    const React = jest.requireActual("react");
+    React.useEffect(() => {
+      onReady?.();
+    }, []);
+    return <div>Stripe payment element</div>;
+  },
   useElements: () => ({
     getElement: (type: string) =>
       type === "address"
@@ -142,7 +156,10 @@ jest.mock("@stripe/react-stripe-js", () => ({
           }
         : null,
   }),
-  useStripe: () => ({ confirmSetup: jest.fn() }),
+  useStripe: () => ({
+    confirmSetup: jest.fn(),
+    confirmPayment: (...args) => mockConfirmPayment(...args),
+  }),
 }));
 
 jest.mock("@cocalc/frontend/app-framework", () => ({
@@ -193,6 +210,11 @@ jest.mock("@cocalc/frontend/app/verify-email-banner", () => ({
       <div>{description}</div>
     </section>
   ),
+}));
+
+jest.mock("./cancel-payment-intent", () => ({
+  __esModule: true,
+  default: () => null,
 }));
 
 jest.mock("./api", () => ({
@@ -385,6 +407,93 @@ describe("StripePayment", () => {
         strict: true,
       });
       expect(onFinished).toHaveBeenCalledWith(1440);
+    });
+  });
+
+  it("says at once that a one-click payment was not completed", async () => {
+    mockStripeEnabled = true;
+    const onFinished = jest.fn();
+    jest.mocked(createPaymentIntent).mockResolvedValueOnce({
+      payment_intent: "pi_123",
+    } as any);
+    jest
+      .mocked(processPaymentIntents)
+      .mockRejectedValue(
+        new Error(
+          "payment intent pi_123 is not ready to process (status=requires_payment_method)",
+        ),
+      );
+    jest.mocked(getPaymentMethods).mockResolvedValue({ data: [{}] } as any);
+    render(
+      <StripePayment
+        description="Membership change"
+        lineItems={[{ description: "Pro membership, annual", amount: 1440 }]}
+        purpose="membership-change"
+        onFinished={onFinished}
+      />,
+    );
+    fireEvent.click(await screen.findByText("Buy Now With 1-Click"));
+    const { textContent } = await screen.findByRole("alert");
+    expect(textContent).toContain("Your payment was not completed");
+    expect(textContent).not.toContain("gone through");
+    expect(processPaymentIntents).toHaveBeenCalledTimes(1);
+    expect(onFinished).not.toHaveBeenCalled();
+  });
+
+  describe("paying with the card form", () => {
+    const onFinished = jest.fn();
+
+    async function pay(result) {
+      mockStripeEnabled = true;
+      onFinished.mockReset();
+      mockConfirmPayment.mockReset().mockResolvedValue(result);
+      render(
+        <FinishStripePayment
+          paymentIntent={{ id: "pi_123", client_secret: "s", status: "open" }}
+          onFinished={onFinished}
+        />,
+      );
+      fireEvent.click(await screen.findByText("Use this Payment Method"));
+    }
+
+    it.each(["card_error", "validation_error"])(
+      "shows the reason of a %s at once",
+      async (type) => {
+        await pay({ error: { type, message: "Your card was declined." } });
+        expect((await screen.findByRole("alert")).textContent).toBe(
+          "Your card was declined.",
+        );
+        expect(processPaymentIntents).not.toHaveBeenCalled();
+        expect(onFinished).not.toHaveBeenCalled();
+      },
+    );
+
+    it("doesn't say that it was paid after another error", async () => {
+      jest
+        .mocked(processPaymentIntents)
+        .mockRejectedValue(new Error("offline"));
+      await pay({ error: { type: "api_connection_error", message: "Oops." } });
+      const { textContent } = await screen.findByRole("alert");
+      expect(textContent).toContain("could not be confirmed");
+      expect(textContent).toContain("Oops.");
+      expect(textContent).not.toContain("gone through");
+    });
+
+    it("says so when it was paid but not recorded yet", async () => {
+      jest
+        .mocked(processPaymentIntents)
+        .mockRejectedValue(new Error("offline"));
+      await pay({});
+      expect((await screen.findByRole("alert")).textContent).toContain(
+        "appears to have gone through",
+      );
+      expect(processPaymentIntents).toHaveBeenCalledTimes(2);
+    });
+
+    it("finishes when it was paid", async () => {
+      await pay({});
+      await waitFor(() => expect(onFinished).toHaveBeenCalled());
+      expect(screen.queryByRole("alert")).toBeNull();
     });
   });
 

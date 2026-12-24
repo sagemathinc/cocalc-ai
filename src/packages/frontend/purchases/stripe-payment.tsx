@@ -108,6 +108,17 @@ function retryDelayFromError(err: unknown, fallbackMs: number): number {
   return fallbackMs;
 }
 
+// The server says that the payment still needs something from the person: the
+// card was declined, or the bank wants a confirmation. Waiting doesn't help.
+function isNotPaid(err: unknown): boolean {
+  return /status=requires_(payment_method|action|confirmation)\b/.test(
+    `${err}`,
+  );
+}
+
+const NOT_PAID =
+  "Your payment was not completed: your card was declined, or your bank wants you to confirm the payment. You can finish or cancel it in the payment status panel. Please do that before you try again.";
+
 async function processCreatedPaymentIntent(payment_intent?: string) {
   if (!payment_intent) {
     throw Error("payment intent was not returned by checkout");
@@ -122,6 +133,9 @@ async function processCreatedPaymentIntent(payment_intent?: string) {
       });
       return;
     } catch (err) {
+      if (isNotPaid(err)) {
+        throw Error(NOT_PAID);
+      }
       lastError = err;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
@@ -699,6 +713,13 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         },
       });
 
+      if (error?.type === "card_error" || error?.type === "validation_error") {
+        // Not paid, so there is nothing to process. The person can correct it
+        // and try again.
+        setMessage(error.message ?? NOT_PAID);
+        return;
+      }
+
       try {
         await processPaymentIntents({
           payment_intent_id: paymentIntent.id,
@@ -718,7 +739,11 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         } catch (err) {
           console.warn("still failing to process payment", err);
           setMessage(
-            `Your payment appears to have gone through, but CoCalc has not yet recorded it. Please close this dialog and check the payment status panel. ${err}`,
+            isNotPaid(err)
+              ? NOT_PAID
+              : error
+                ? `Your payment could not be confirmed. Please check the payment status panel before you try again. ${error.message ?? ""}`
+                : `Your payment appears to have gone through, but CoCalc has not yet recorded it. Please close this dialog and check the payment status panel. ${err}`,
           );
           return;
           // still failing -- a backend maintenance task does
@@ -731,11 +756,7 @@ function PaymentForm({ style, onFinished, paymentIntent }) {
         onFinished?.();
         return;
       }
-      if (error.type === "card_error" || error.type === "validation_error") {
-        setMessage(error.message);
-      } else {
-        setMessage("An unexpected error occurred.");
-      }
+      setMessage("An unexpected error occurred.");
     } finally {
       setIsSubmitting(false);
     }
