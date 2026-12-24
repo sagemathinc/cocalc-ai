@@ -4,6 +4,7 @@
  */
 
 import callHub from "@cocalc/conat/hub/call-hub";
+import getLogger from "@cocalc/backend/logger";
 import { isValidUUID } from "@cocalc/util/misc";
 import {
   ACCOUNT_CREDENTIAL_PROFILE_METADATA_KEY,
@@ -14,9 +15,15 @@ import {
 import { getMasterConatClient } from "../master-conat-client";
 import { getLocalHostId } from "../sqlite/hosts";
 import {
+  CredentialAccessError,
   CredentialRevokedError,
   credentialLookupError,
 } from "./credential-http-relay";
+
+const logger = getLogger("project-host:acp:anthropic-credential-relay");
+
+const KEY_CHECK_FAILED =
+  "Your Anthropic key could not be checked just now. Nothing was sent to Claude. Wait a minute, then send your message again. If this keeps happening, report it to the site administrator.";
 
 /**
  * The account's Anthropic API key, resolved now from the hub. It stays on the
@@ -94,7 +101,11 @@ export async function validateAnthropicAccountCredentialAuthority(args: {
   await getAnthropicAccountCredential(args);
 }
 
-/** Records the credential's use; throws when it is no longer this account's. */
+/**
+ * Records the credential's use. Throws CredentialRevokedError when the hub
+ * answers that it is no longer this account's; a call that failed says nothing
+ * about the credential itself.
+ */
 export async function touchAnthropicAccountCredential({
   projectId,
   accountId,
@@ -106,8 +117,7 @@ export async function touchAnthropicAccountCredential({
 }): Promise<void> {
   const client = getMasterConatClient();
   const host_id = getLocalHostId();
-  if (!client || !host_id)
-    throw Error("Anthropic credential is unavailable or revoked");
+  if (!client || !host_id) throw Error(KEY_CHECK_FAILED);
   let touched: unknown;
   try {
     touched = await callHub({
@@ -128,8 +138,14 @@ export async function touchAnthropicAccountCredential({
       ],
       timeout: 15_000,
     });
-  } catch {
-    touched = false;
+  } catch (err) {
+    const known = credentialLookupError(err);
+    if (known instanceof CredentialAccessError) throw known;
+    logger.warn("could not record the use of an Anthropic API key", `${err}`);
+    throw Error(KEY_CHECK_FAILED);
   }
-  if (!touched) throw Error("Anthropic credential is unavailable or revoked");
+  if (!touched)
+    throw new CredentialRevokedError(
+      "Anthropic credential is unavailable or revoked",
+    );
 }

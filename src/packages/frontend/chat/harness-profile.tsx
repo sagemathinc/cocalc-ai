@@ -29,6 +29,7 @@ import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { redux, useTypedRedux } from "@cocalc/frontend/app-framework";
 import type { ExternalCredentialInfo } from "@cocalc/conat/hub/api/system";
 import { CLAUDE_SUBSCRIPTION_KIND } from "@cocalc/util/ai/external-credential-profiles";
+import { onAgentSettingsRequest } from "./agent-settings-request";
 import { ClaudeProjectSecretModal } from "./claude-project-secret-modal";
 import type { AcpHarnessCredential } from "@cocalc/util/ai/runtime";
 import {
@@ -556,6 +557,11 @@ function HarnessRuntimeSummaryContent({
   }>();
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
+  // e.g. from a message whose turn failed on its sign-in
+  useEffect(() => {
+    if (disabled || !projectId || !threadKey) return;
+    return onAgentSettingsRequest(projectId, threadKey, () => setOpen(true));
+  }, [disabled, projectId, threadKey]);
   const [autoDiscovered, setAutoDiscovered] = useState(false);
   const generation = useRef(0);
   const [ignoredReported, setIgnoredReported] = useState<string>();
