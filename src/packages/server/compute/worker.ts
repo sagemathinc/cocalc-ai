@@ -2197,7 +2197,7 @@ export async function enforceComputeVolumeFunding({
       const uncharged = computeVolumeNeverCharged(volume);
       // (both at once: billing closed while another request waits; the older
       //  of the two ages, so neither hides the other)
-      const since = outstanding
+      const changing = outstanding
         ? Number.isFinite(stamped)
           ? volume.billing_state === "closed" && Number.isFinite(billedAt)
             ? Math.min(stamped, billedAt)
@@ -2205,9 +2205,11 @@ export async function enforceComputeVolumeFunding({
           : billedAt
         : recovering
           ? billedAt
-          : uncharged
-            ? volume.ready_at.valueOf()
-            : NaN;
+          : NaN;
+      // (and while nothing was ever charged, that is missing since it was ready,
+      //  whatever is requested, dropped or left without a time meanwhile)
+      const times = [changing, uncharged ? volume.ready_at.valueOf() : NaN];
+      const since = Math.min(...times.filter(Number.isFinite));
       const switching =
         Number.isFinite(since) && Date.now() - since > UNAPPLIED_TERMS_ALERT_MS;
       if (unapplied || switching) {

@@ -625,6 +625,50 @@ describe("a new volume whose first charge can't be opened", () => {
     expect(told(long.id)[0][0].body).toMatch(/first charge/);
   });
 
+  it.each([
+    "a switch was begun and dropped",
+    "a switch waits, without its time",
+    "a switch was asked for just now",
+  ])("admins are told of that also if %s", async (what) => {
+    const told = (id: string) =>
+      (adminAlert as jest.Mock).mock.calls.filter(([a]: any[]) =>
+        `${a?.body}`.includes(id),
+      );
+    for (const [hours, alerts] of [
+      [2, 1],
+      [0.5, 0],
+    ]) {
+      const { id } = await owing(hours);
+      if (what === "a switch was begun and dropped") {
+        (
+          spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+        ).mockImplementationOnce(down);
+        await expect(switchTo(id, "account-postpaid")).rejects.toThrow(
+          "unreachable",
+        );
+      } else {
+        await beginComputeVolumeFundingTransition(id, "account-postpaid");
+        if (what === "a switch waits, without its time") {
+          await getPool().query(
+            "UPDATE compute_volumes SET metadata=metadata #- '{billing,pending_since}' WHERE id=$1",
+            [id],
+          );
+        }
+      }
+      const { billing_state, billing_updated_at, metadata } = await row(id);
+      expect([billing_state, billing_updated_at]).toEqual([
+        "transitioning",
+        null,
+      ]);
+      expect(metadata.billing.pending_funding_mode ?? null).toBe(
+        what === "a switch was begun and dropped" ? null : "account-postpaid",
+      );
+      await enforceComputeVolumeFunding();
+      expect(told(id)).toHaveLength(alerts);
+      for (const [{ body }] of told(id)) expect(body).toMatch(/first charge/);
+    }
+  });
+
   it("isn't charged before it is ready", async () => {
     const { id } = await created("account-prepaid");
     expect(await sweep(id)).toEqual([]);
