@@ -103,8 +103,13 @@ type LiveRunRecords = Pick<
   "set" | "delete" | "getAll"
 >;
 
-type LiveRunWriterStore = LiveRunRecords &
-  Pick<DKV<JupyterLiveRunRecord>, "has" | "on">;
+type LiveRunWriterStore = LiveRunRecords & {
+  has: (key: string) => boolean;
+  on: (
+    event: "change",
+    listener: (change: { key: string; value?: unknown }) => void,
+  ) => unknown;
+};
 
 export interface JupyterLiveRunLimits {
   // of one run (all runs of a notebook that have ended: see prune below)
@@ -521,7 +526,10 @@ export function getJupyterLiveRun(
 // Without these there is no such run, for new and for older readers. The project
 // deletes the rest when a next run starts.
 export function forgetJupyterLiveRun(
-  store: Pick<DKV<JupyterLiveRunRecord>, "get" | "delete">,
+  store: {
+    get: (key: string) => JupyterLiveRunRecord | undefined;
+    delete: (key: string) => void;
+  },
   run: { path: string; run_id: string },
 ): void {
   const key = jupyterLiveRunKey(run);
