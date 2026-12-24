@@ -53,6 +53,7 @@ import {
   resolveCodexCompletionNotificationEnabled,
 } from "@cocalc/util/notification-preferences";
 import { readCodexSubscriptionSelection } from "./codex-subscription-selection";
+import { healedCodexSubscription } from "./codex-subscription-heal";
 import { fetchPaymentSelectionForSend } from "./payment-selection-store";
 import { healedHarnessCredential } from "./harness-credential-heal";
 import { lite } from "@cocalc/frontend/lite";
@@ -418,12 +419,17 @@ export async function processAcpLLM({
           ...(acpConfigOverride ?? {}),
         });
   // Use the latest choice, which may have been made on another device.
-  if (!isHarnessThread)
-    await fetchPaymentSelectionForSend({
+  if (!isHarnessThread) {
+    const target = {
       accountId: redux.getStore("account")?.get("account_id"),
       projectId: project_id,
       threadKey: thread_id,
-    });
+    };
+    // Guidance for a running turn is not paid for on its own: no waiting.
+    if (config.paymentSource === "subscription" && sendMode !== "immediate")
+      await healedCodexSubscription(target);
+    else await fetchPaymentSelectionForSend(target);
+  }
   const selectedCredentialId = readCodexSubscriptionSelection({
     accountId: redux.getStore("account")?.get("account_id"),
     projectId: project_id,
@@ -927,7 +933,7 @@ export async function resendCanceledAcpTurn({
           payment_source: paymentSource as CodexPaymentSourcePreference,
           credential_id:
             paymentSource === "subscription"
-              ? readCodexSubscriptionSelection({
+              ? await healedCodexSubscription({
                   accountId: redux.getStore("account")?.get("account_id"),
                   projectId: project_id,
                   threadKey: threadId,

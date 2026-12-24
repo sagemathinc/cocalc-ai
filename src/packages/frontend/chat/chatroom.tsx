@@ -107,6 +107,12 @@ import {
   writeCodexSubscriptionSelection,
 } from "./codex-subscription-selection";
 import {
+  chooseCodexSubscription,
+  healedCodexSubscription,
+  replacementCodexSubscription,
+  useHealedCodexSubscription,
+} from "./codex-subscription-heal";
+import {
   upsertAgentSessionRecord,
   type AgentSessionRecord,
 } from "./agent-session-index";
@@ -1441,7 +1447,8 @@ function ChatPanelContent({
   }, [account_id, project_id, selectionThreadKey]);
   const {
     paymentSource: codexPaymentSource,
-    loading: codexPaymentSourceLoading,
+    loading: codexPaymentSourceFetching,
+    error: codexPaymentSourceError,
     refresh: refreshCodexPaymentSource,
   } = useCodexPaymentSource({
     projectId: project_id,
@@ -1453,6 +1460,44 @@ function ChatPanelContent({
       !readOnly &&
       (isSelectedThreadAI || newThreadSetup.agentMode === "codex"),
   });
+  // A chosen subscription that is gone is replaced by the only one there is.
+  const codexSubscriptionHealing = useHealedCodexSubscription({
+    accountId: account_id,
+    projectId: project_id,
+    threadKey: selectionThreadKey,
+    preference: codexPaymentPreference,
+    credentialId: codexCredentialId,
+    paymentSource: codexPaymentSource,
+    loading: codexPaymentSourceFetching,
+    error: codexPaymentSourceError,
+  });
+  const codexPaymentSourceLoading =
+    codexPaymentSourceFetching || codexSubscriptionHealing;
+  // Signed in to, or picked to answer "which one?", in the chat on screen.
+  const chooseChatSubscription = (credentialId: string) => {
+    if (selectedThreadKey) {
+      chooseCodexSubscription({
+        actions,
+        accountId: account_id,
+        projectId: project_id,
+        threadKey: selectedThreadKey,
+        credentialId,
+        paymentSource: codexPaymentSource,
+      });
+    } else {
+      writeCodexSubscriptionSelection({
+        accountId: account_id,
+        projectId: project_id,
+        threadKey: "",
+        credentialId,
+      });
+      setNewThreadSetup((setup) => ({
+        ...setup,
+        codexConfig: { ...setup.codexConfig, paymentSource: "subscription" },
+      }));
+    }
+    refreshCodexPaymentSource();
+  };
   const fundedNewThreadSetup = reconcileNewThreadSetupWithSiteFundedPolicy({
     setup: newThreadSetup,
     paymentSource: codexPaymentSource,
@@ -2009,17 +2054,33 @@ function ChatPanelContent({
       !!reply_thread_id &&
       (existingThreadMetadata as { agent_runtime?: unknown } | undefined)
         ?.agent_runtime != null;
+    let paymentCredentialId =
+      paymentPreference === "subscription" ? codexCredentialId : undefined;
+    let submissionPaymentSource = codexPaymentSource;
     if (isCodexSubmit) {
       if (opts?.immediate !== true && !harnessThread) {
         try {
-          const verifiedSource = await fetchCodexPaymentSourceForSubmit({
+          let verifiedSource = await fetchCodexPaymentSourceForSubmit({
             projectId: project_id,
             preference: paymentPreference,
-            credentialId:
-              paymentPreference === "subscription"
-                ? codexCredentialId
-                : undefined,
+            credentialId: paymentCredentialId,
           });
+          if (
+            paymentPreference === "subscription" &&
+            replacementCodexSubscription(paymentCredentialId, verifiedSource)
+          ) {
+            paymentCredentialId = await healedCodexSubscription({
+              accountId: account_id,
+              projectId: project_id,
+              threadKey: reply_thread_id ?? "",
+            });
+            verifiedSource = await fetchCodexPaymentSourceForSubmit({
+              projectId: project_id,
+              preference: paymentPreference,
+              credentialId: paymentCredentialId,
+            });
+            submissionPaymentSource = verifiedSource;
+          }
           if (!reply_thread_id) {
             submissionNewThreadSetup =
               reconcileNewThreadSetupWithSiteFundedPolicy({
@@ -2061,7 +2122,7 @@ function ChatPanelContent({
       try {
         if (
           !harnessThread &&
-          isCodexPaymentSourceNeedsUserConfiguration(codexPaymentSource)
+          isCodexPaymentSourceNeedsUserConfiguration(submissionPaymentSource)
         ) {
           refreshCodexPaymentSource?.();
           setCodexPaymentConfigOpen(true);
@@ -2151,12 +2212,13 @@ function ChatPanelContent({
             actions.getCodexConfig?.(reply_thread_id) ??
             undefined)
           : undefined;
-    if (!reply_thread_id && codexCredentialId) {
+    const newThreadCredentialId = paymentCredentialId ?? codexCredentialId;
+    if (!reply_thread_id && newThreadCredentialId) {
       writeCodexSubscriptionSelection({
         accountId: account_id,
         projectId: project_id,
         threadKey: chatIdentity.thread_id,
-        credentialId: codexCredentialId,
+        credentialId: newThreadCredentialId,
       });
     }
     const pendingChatSend: PendingChatSend = {
@@ -2241,18 +2303,12 @@ function ChatPanelContent({
           fetchCodexPaymentSourceForSubmit({
             projectId: project_id,
             preference: paymentPreference,
-            credentialId:
-              paymentPreference === "subscription"
-                ? codexCredentialId
-                : undefined,
+            credentialId: paymentCredentialId,
           }),
         fetchUsageStatus: () =>
           getLiveCodexUsageStatus({
             projectId: project_id,
-            credentialId:
-              paymentPreference === "subscription"
-                ? codexCredentialId
-                : undefined,
+            credentialId: paymentCredentialId,
           }),
       })
         .then((needsAttention) => {
@@ -2752,6 +2808,7 @@ function ChatPanelContent({
             codexPaymentSource={codexPaymentSource}
             codexPaymentSourceLoading={codexPaymentSourceLoading}
             refreshCodexPaymentSource={refreshCodexPaymentSource}
+            onChooseCodexSubscription={chooseChatSubscription}
             onOpenCodexPaymentConfig={() => {
               refreshCodexPaymentSource?.();
               setCodexPaymentConfigOpen(true);
@@ -2761,6 +2818,7 @@ function ChatPanelContent({
             open={codexPaymentConfigOpen}
             projectId={project_id}
             refreshPaymentSource={refreshCodexPaymentSource}
+            onSubscriptionConnected={chooseChatSubscription}
             onClose={() => setCodexPaymentConfigOpen(false)}
           />
           <MembershipDetailsModal

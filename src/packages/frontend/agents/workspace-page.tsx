@@ -300,6 +300,7 @@ import {
   getCodexPaymentSourceOptions,
   useCodexPaymentSource,
 } from "@cocalc/frontend/chat/use-codex-payment-source";
+import { replacementCodexSubscription } from "@cocalc/frontend/chat/codex-subscription-heal";
 
 import {
   cachedAccountCodexModels,
@@ -883,6 +884,22 @@ function NewAgentPanel({
   } as Parameters<typeof useCodexPaymentSource>[0] & {
     credentialId?: string;
   });
+  const chooseSubscription = (credentialId: string) =>
+    setConfig((current) => ({
+      ...current,
+      paymentSource: "subscription",
+      credentialId,
+    }));
+  // The subscription remembered for this form may be gone by now.
+  const replacementSubscription =
+    paymentPreference === "subscription" &&
+    !paymentSourceLoading &&
+    !paymentSourceError
+      ? replacementCodexSubscription(config.credentialId, paymentSource)
+      : undefined;
+  useEffect(() => {
+    if (replacementSubscription) chooseSubscription(replacementSubscription);
+  }, [replacementSubscription]);
   const [signInOpen, setSignInOpen] = useState(false);
   const [claudeNeedsConnection, setClaudeNeedsConnection] = useState(false);
   // A sign-in requested before the Claude controls could start it.
@@ -2289,11 +2306,7 @@ function NewAgentPanel({
                   onUseClaude={() => chooseRuntime("claude-code")}
                   onSelect={(key) => {
                     if (key.startsWith("subscription:")) {
-                      setConfig((current) => ({
-                        ...current,
-                        paymentSource: "subscription",
-                        credentialId: key.slice("subscription:".length),
-                      }));
+                      chooseSubscription(key.slice("subscription:".length));
                     } else {
                       setConfig((current) => ({
                         ...current,
@@ -2518,6 +2531,7 @@ function NewAgentPanel({
           open
           projectId={projectId}
           refreshPaymentSource={() => refreshPaymentSource?.()}
+          onSubscriptionConnected={chooseSubscription}
           onClose={() => setSignInOpen(false)}
         />
       )}
