@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { getLogger } from "@cocalc/backend/logger";
 import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import getPool from "@cocalc/database/pool";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
@@ -17,7 +18,11 @@ import {
 } from "@cocalc/server/cluster-config";
 import { executeBillingAuthorityCommand } from "@cocalc/server/purchases/billing-authority/client";
 import { isBillingAuthorityEnabled } from "@cocalc/server/purchases/billing-authority/config";
-import { ComputeFundingError, fundingId } from "@cocalc/util/compute-funding";
+import {
+  ComputeFundingError,
+  fundingId,
+  isComputeFundingRefusal,
+} from "@cocalc/util/compute-funding";
 import type {
   CourseVmFundingSource,
   ComputeVmFundingBinding,
@@ -53,6 +58,8 @@ export {
   lookupComputeVmFundingLocal,
   getComputeVmFallbackDecisionLocal,
 };
+
+const logger = getLogger("compute:funding:vm-funding");
 
 interface VmFundingInternalApi {
   getComputeVmFallbackDecision(
@@ -750,8 +757,10 @@ export async function enqueueCourseFundingDeadlines(): Promise<void> {
   }
 }
 
-/** Called before the owner's personal funding policy. A payer outage cannot
- * prevent stopping, and it never authorizes falling back to the owner's money.
+/** Called before the owner's personal funding policy. A payer that doesn't answer
+ * doesn't stop a VM whose time is reserved, and can't keep it from stopping once that
+ * is over (enqueueCourseFundingDeadlines doesn't ask it). It never authorizes falling
+ * back to the owner's money.
  */
 export async function enforceCourseVmFunding(
   vm: ComputeVmRow,
@@ -770,8 +779,12 @@ export async function enforceCourseVmFunding(
   if (vm.stopped_at || vm.desired_state === "stopped") return;
   try {
     await requireCourseVmService(vm, false, true);
-  } catch {
-    return "stop";
+  } catch (err) {
+    if (isComputeFundingRefusal(err)) return "stop";
+    logger.warn("couldn't check the funding of a VM; it runs on", {
+      vm_id: vm.id,
+      err: `${err}`,
+    });
   }
 }
 
