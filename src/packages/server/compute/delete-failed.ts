@@ -43,10 +43,13 @@ function personalCharge(vm: ComputeVmRow, ranAt: RanAt): Charge | undefined {
       refund: Date.parse(unconfirmedDelete(vm)?.since ?? "") < end.valueOf(),
     };
   }
+  const runEnd = new Date(binding.authorized_until);
   const run =
     vm.stopped_at || owedStop(vm)
       ? ""
-      : `for it as running until it stops, at most until ${utc(new Date(binding.authorized_until))}, and from then on only `;
+      : Date.now() < runEnd.valueOf()
+        ? `for it as running until it stops, at most until ${utc(runEnd)}, and from then on only `
+        : "nothing more for running it, and once it has stopped only ";
   return {
     text: `Its owner is charged ${run}for its disk until it is gone, at most until ${utc(end)}, and never more than the limit that they approved.`,
     refund: true,

@@ -927,6 +927,22 @@ describe("vm list", () => {
   });
 });
 
+describe("when a VM or volume is deleted", () => {
+  const deadline = "2026-08-12T00:00:00.000Z";
+  const deletes_at = "2026-08-10T00:00:00.000Z";
+  for (const [name, expires] of [
+    ["vm list", (row: any) => vmListSummary([row])[0].expires],
+    ["vm start", (row: any) => vmLifecycleSummary(row).expires],
+    ["vm volume list", (row: any) => volumeListSummary([row])[0].expires],
+  ] as const)
+    it(`${name}: the date from the site, also if it is before the deadline`, () => {
+      assert.equal(expires({ deletes_at: null }), "never");
+      assert.equal(expires({ deletes_at }), deletes_at);
+      assert.equal(expires({ deletes_at, expires_at: deadline }), deletes_at);
+      assert.equal(expires({ expires_at: deadline }), deadline);
+    });
+});
+
 describe("vm wait", () => {
   it("retries transient hub socket failures but not provider failures", () => {
     assert.equal(
@@ -979,6 +995,7 @@ describe("vm volume list", () => {
           zone: "us-central1-a",
           attachment: "detached",
           vm: "",
+          expires: "never",
           monthly_usd: 5,
         },
       ],

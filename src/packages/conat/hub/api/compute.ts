@@ -163,6 +163,9 @@ export interface ComputeVm {
   updated_at: string | Date;
   ready_at?: string | Date | null;
   expires_at?: string | Date | null;
+  /** When CoCalc deletes it: at expires_at, or before if its owner's account can't
+   * pay for it and they were told. */
+  deletes_at?: string | null;
   stop_at?: string | Date | null;
   stop_after_minutes?: number | null;
   stop_generation?: number;
@@ -270,6 +273,9 @@ export interface ComputeVolume {
   ready_at?: string | Date | null;
   resized_at?: string | Date | null;
   detached_at?: string | Date | null;
+  /** When CoCalc deletes it, as its owner's account can't pay for it and they were
+   * told. */
+  deletes_at?: string | null;
   deleted_at?: string | Date | null;
   monthly_price_per_gb: string;
   authorized_monthly_cost: string;

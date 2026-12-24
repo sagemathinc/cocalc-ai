@@ -61,7 +61,8 @@ export async function killClaudeLoginProcesses(home: string): Promise<void> {
           killed.delete(pid);
       } catch (error) {
         if (
-          ["ENOENT", "ACP_WORKER_NOT_FOUND"].includes(
+          // ESRCH: it ended between opening and reading its stat
+          ["ENOENT", "ESRCH", "ACP_WORKER_NOT_FOUND"].includes(
             (error as NodeJS.ErrnoException).code ?? "",
           )
         )
