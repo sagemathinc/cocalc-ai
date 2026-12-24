@@ -1,9 +1,19 @@
 import { createHash } from "node:crypto";
+import getLogger from "@cocalc/backend/logger";
 import type { AcpRequest } from "@cocalc/conat/ai/acp/types";
 import type { AgentApi } from "@cocalc/conat/hub/api/agent";
 
+const logger = getLogger("lite:hub:acp:agent-delivery-authorization");
+
+// A check that fails (e.g., the hub is briefly unreachable while services
+// restart) is tried again after these delays, all within the time limit,
+// which stays below the 30s a client waits for the answer to a steer.
+const MEMBERSHIP_RETRY_DELAYS_MS = [1_000, 3_000];
+const MEMBERSHIP_CHECK_LIMIT_MS = 20_000;
+
 /** Whether an account may still use a project's agents (project-host:
- * owner or collaborator on its local project record). */
+ * owner or collaborator). Throws if that could not be determined; false
+ * means the account may not. */
 export type AcpProjectMembershipChecker = (opts: {
   account_id: string;
   project_id: string;
@@ -18,8 +28,44 @@ export function setAcpProjectMembershipChecker(
   projectMembershipChecker = checker;
 }
 
+// The checker's answer, or undefined if it kept failing.
+async function checkProjectMembership(
+  checker: AcpProjectMembershipChecker,
+  opts: { account_id: string; project_id: string },
+): Promise<boolean | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("membership check timed out")),
+      MEMBERSHIP_CHECK_LIMIT_MS,
+    );
+  });
+  const deadline = Date.now() + MEMBERSHIP_CHECK_LIMIT_MS;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await Promise.race([(async () => await checker(opts))(), limit]);
+      } catch (err) {
+        const delay = MEMBERSHIP_RETRY_DELAYS_MS[attempt];
+        const retry = delay != null && Date.now() + delay < deadline;
+        logger.warn("could not check project membership", {
+          ...opts,
+          attempt: attempt + 1,
+          retry,
+          err: `${err}`,
+        });
+        if (!retry) return undefined;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Work can wait (queued behind a turn, held by a restart, recovered after a
-// crash). Run it only if whoever sent it may still use the project now.
+// crash). Run it only if whoever sent it may still use the project now. A
+// check that keeps failing refuses too, but does not claim they were removed.
 async function assertSenderStillProjectMember(
   request: AcpRequest,
 ): Promise<void> {
@@ -27,13 +73,17 @@ async function assertSenderStillProjectMember(
   const account_id = `${request.account_id ?? ""}`.trim();
   const project_id =
     `${request.chat?.project_id ?? request.project_id ?? ""}`.trim();
-  let member = false;
-  if (account_id && project_id) {
-    try {
-      member = await projectMembershipChecker({ account_id, project_id });
-    } catch {
-      member = false;
-    }
+  const member =
+    account_id && project_id
+      ? await checkProjectMembership(projectMembershipChecker, {
+          account_id,
+          project_id,
+        })
+      : false;
+  if (member === undefined) {
+    throw new Error(
+      "Not run: CoCalc couldn't check your access to this project just now. Please send the message again.",
+    );
   }
   if (!member) {
     throw new Error(
