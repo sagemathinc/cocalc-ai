@@ -222,6 +222,27 @@ describe("project ownership transfer integration", () => {
     expect(hardDeleteProjectMock).not.toHaveBeenCalled();
   });
 
+  it("account deletion leaves the local row of a project that moved to another bay", async () => {
+    await seedAccounts();
+    const users = { [ACCOUNT_DELETING]: { group: "owner" } };
+    await seedProject({
+      project_id: OWNED_PROJECT,
+      title: "Moved",
+      users,
+      last_active: {},
+    });
+    await getPool().query(
+      "UPDATE projects SET owning_bay_id='bay-1' WHERE project_id=$1",
+      [OWNED_PROJECT],
+    );
+    const { disposeOwnedProjectsForAccountDeletion } =
+      await import("./ownership");
+    await expect(
+      disposeOwnedProjectsForAccountDeletion(ACCOUNT_DELETING),
+    ).resolves.toEqual([]);
+    expect(hardDeleteProjectMock).not.toHaveBeenCalled();
+  });
+
   it("account deletion transfers shared projects and refreshes old/new owner projections", async () => {
     await seedAccounts();
     const initialUsers = {

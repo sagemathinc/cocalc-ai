@@ -554,6 +554,7 @@ import {
   assertOwnershipRecipientLocal,
   getOwnershipUsageCountLocal,
 } from "@cocalc/server/projects/ownership-recipient";
+import { disposeOwnedProjectsLocal } from "@cocalc/server/projects/ownership";
 import {
   BAY_OPS_INTERNAL_AUTH,
   bootstrapCloudflareConfigurationOnSeed,
@@ -1499,6 +1500,8 @@ async function startAccountLocalService(): Promise<void> {
     },
     getOwnershipUsageCount: async ({ account_id }) =>
       await getOwnershipUsageCountLocal(account_id),
+    disposeOwnedProjects: async ({ account_id }) =>
+      await disposeOwnedProjectsLocal(account_id),
     assertProductAccessTrust: async ({ account_id, action }) => {
       await assertAccountTrustedForProductAccess(account_id, action);
     },

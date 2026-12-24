@@ -81,6 +81,19 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
     getClusterAccountsByIdsMock(...args),
 }));
 
+const disposeOwnedProjectsMock = jest.fn();
+jest.mock("@cocalc/server/inter-bay/fabric", () => ({
+  __esModule: true,
+  getInterBayFabricClient: () => "fabric",
+}));
+jest.mock("@cocalc/conat/inter-bay/api", () => ({
+  __esModule: true,
+  createInterBayAccountLocalClient: ({ dest_bay }) => ({
+    disposeOwnedProjects: async (opts) =>
+      await disposeOwnedProjectsMock(dest_bay, opts),
+  }),
+}));
+
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const assertOwnershipRecipientMock = jest.fn();
 jest.mock("./ownership-recipient", () => ({
@@ -520,8 +533,42 @@ describe("project ownership", () => {
     });
   });
 
+  it("disposes of the projects on other bays, and fails if one can't be reached", async () => {
+    const remote = {
+      project_id: PROJECT_ID,
+      action: "transferred",
+      new_owner_account_id: COLLABORATOR_ID,
+    };
+    poolQueryMock.mockImplementation(async (sql: string) => ({
+      rows: sql.includes("account_project_index")
+        ? [{ bay_id: "bay-1" }, { bay_id: "bay-2" }]
+        : [],
+    }));
+    disposeOwnedProjectsMock
+      .mockReset()
+      .mockImplementation(async (bay) => (bay === "bay-1" ? [remote] : []));
+    const { disposeOwnedProjectsForAccountDeletion } =
+      await import("./ownership");
+    await expect(
+      disposeOwnedProjectsForAccountDeletion(OWNER_ID),
+    ).resolves.toEqual([remote]);
+    for (const bay of ["bay-1", "bay-2"]) {
+      expect(disposeOwnedProjectsMock).toHaveBeenCalledWith(bay, {
+        account_id: OWNER_ID,
+      });
+    }
+
+    disposeOwnedProjectsMock.mockImplementation(async (bay) => {
+      if (bay === "bay-2") throw new Error("offline");
+      return [remote];
+    });
+    await expect(
+      disposeOwnedProjectsForAccountDeletion(OWNER_ID),
+    ).rejects.toThrow("bay bay-2: Error: offline");
+  });
+
   it("hard-deletes owner-only projects during account deletion", async () => {
-    poolQueryMock.mockResolvedValueOnce({
+    poolQueryMock.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({
       rows: [ownerOnlyProjectRow()],
     });
     hardDeleteProjectMock.mockResolvedValueOnce({
