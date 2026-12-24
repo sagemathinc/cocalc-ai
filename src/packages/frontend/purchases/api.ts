@@ -290,6 +290,8 @@ export async function createPaymentIntent(opts: {
   // admins can optionally set a different user account id to charge them
   user_account_id?: string;
   metadata?: { [key: string]: string };
+  // a uuid; calls with the same one are the same purchase
+  idempotency_key?: string;
 }): Promise<PaymentIntentSecret> {
   return await api("purchases/stripe/create-payment-intent", opts);
 }

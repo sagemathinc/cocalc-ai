@@ -66,6 +66,10 @@ describe("classifying by text, the last resort", () => {
       "Claude could not run this request. (ACP session/prompt, code -32603)",
       "error",
     ],
+    [
+      "Claude could not process this message. This was a temporary problem. Check the agent activity to see what finished. Wait a minute, then ask the agent to continue from there. If it keeps happening, report it to the site administrator with the diagnostic code below. (ACP session/prompt, code -32603)",
+      "error",
+    ],
   ])("%s", (text, kind) => {
     expect(turnFailureFromText(text).kind).toBe(kind);
   });

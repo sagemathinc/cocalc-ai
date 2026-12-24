@@ -173,6 +173,10 @@ test("restores into the very folder that is pushed later, never renaming it", ()
   const pull = sbCloudCommand({ op: "pull", ...vol });
   expect(pull).toMatch(/ pull --json --progress --to '\/home\/user'$/);
   expect(pull).not.toMatch(/\bmv\b/);
+  // sb-cloud's own check of the space is left out only after the hub's
+  expect(sbCloudCommand({ op: "pull", ...vol, fits: true })).toMatch(
+    / pull --json --progress --no-space-check --to '\/home\/user'$/,
+  );
   expect(sbCloudCommand({ op: "status", ...vol })).toMatch(
     / status --json '\/home\/user'$/,
   );
