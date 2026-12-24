@@ -1667,6 +1667,64 @@ describe("limits of an account whose project is on the other bay", () => {
   });
 });
 
+describe("account deletion with a project on the other bay", () => {
+  it("gives the project to its collaborator, on the project's bay", async () => {
+    const leaving = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "leaving",
+    });
+    const staying = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "staying",
+    });
+    leaving.client = await client(leaving);
+    staying.client = await client(staying);
+    const project_id = await createProject(staying.client, "stays-attached");
+    await invite(staying, leaving, project_id);
+    await staying.client.call("projects.transferProjectOwnership", {
+      project_id,
+      from_account_id: staying.account_id,
+      to_account_id: leaving.account_id,
+    });
+    assert.equal(await owningBay(project_id), ATTACHED);
+    // The list on the home bay may not have the project yet: it is updated a
+    // little later than the project.
+    await runInBay(
+      cluster,
+      SEED,
+      `await require("@cocalc/database/pool").default().query(
+         "DELETE FROM account_project_index WHERE account_id=$1 AND project_id=$2",
+         [${JSON.stringify(leaving.account_id)}, ${JSON.stringify(project_id)}]);`,
+    );
+
+    // only the part of the deletion about projects: the rest needs billing
+    const results = await runInBay(
+      cluster,
+      SEED,
+      `return await server("projects/ownership.js")
+         .disposeOwnedProjectsForAccountDeletion(${JSON.stringify(leaving.account_id)});`,
+    );
+    assert.deepEqual(results, [
+      {
+        project_id,
+        action: "transferred",
+        new_owner_account_id: staying.account_id,
+      },
+    ]);
+    const users = await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         "SELECT users FROM projects WHERE project_id=$1",
+         [${JSON.stringify(project_id)}]);
+       return rows[0].users;`,
+    );
+    assert.equal(users[staying.account_id].group, "owner");
+    assert.equal(users[leaving.account_id], undefined);
+  });
+});
+
 describe("a project managed from the other bay", () => {
   // Every call below is made by an account homed on the bay that does NOT
   // own the project, so each one crosses the fabric to the owner.
