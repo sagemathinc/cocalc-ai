@@ -9,6 +9,7 @@ import shlex
 import subprocess
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -270,6 +271,70 @@ class TestReportsTest(unittest.TestCase):
                 (Path(root) / 'packages-cli/attempt-0.json').read_text())
             self.assertEqual(metadata['elapsed_seconds'], 1.25)
             self.assertFalse(metadata['has_jest_report'])
+
+
+class ParallelFolderTest(unittest.TestCase):
+    """Commands that run at the same time must each use their own folder."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.packages = [str(self.root / name) for name in ("a", "b", "c")]
+        for package in self.packages:
+            os.mkdir(package)
+        # Each command is announced right before it starts. Holding all of them
+        # there until the last one arrives makes them really overlap.
+        barrier = threading.Barrier(len(self.packages))
+        self.folders_seen = []
+
+        def announced(*args):
+            barrier.wait(timeout=30)
+            self.folders_seen.append(os.getcwd())
+
+        patcher = patch.object(workspaces, "print", announced, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cwd = os.getcwd()
+        self.addCleanup(os.chdir, self.cwd)
+
+    def check_process_folder(self):
+        self.assertEqual(self.folders_seen, [self.cwd] * len(self.packages))
+        self.assertEqual(os.getcwd(), self.cwd)
+
+    def test_parallel_pnpm_runs_once_in_every_package(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        log = self.root / "log"
+        fake = bin_dir / "pnpm"
+        fake.write_text(f'#!/bin/sh\necho "$(pwd -P) $*" >> {shlex.quote(str(log))}\n')
+        fake.chmod(0o755)
+        path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        with patch.dict(os.environ, {"PATH": path}), \
+                patch.object(workspaces, "packages", return_value=self.packages):
+            workspaces.pnpm(
+                SimpleNamespace(args=["run", "depcheck"], parallel=True))
+        self.assertEqual(sorted(log.read_text().splitlines()),
+                         [f"{package} run depcheck" for package in self.packages])
+        self.check_process_folder()
+
+    def test_run_returns_the_output_of_its_own_folder(self):
+        output = workspaces.thread_map(lambda path: workspaces.run("pwd", path),
+                                       self.packages, 3)
+        self.assertEqual([out.strip() for out in output], self.packages)
+        self.check_process_folder()
+
+
+class CommandFailureTest(unittest.TestCase):
+
+    def test_failure_names_the_folder(self):
+        with tempfile.TemporaryDirectory() as root, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(RuntimeError, root):
+                workspaces.cmd("exit 3", root)
+            workspaces.cmd("exit 3", root, noerr=True)
+            self.assertIn(f"Error executing 'exit 3' in '{root}'",
+                          out.getvalue())
 
 
 class BuildOutputsTest(unittest.TestCase):
