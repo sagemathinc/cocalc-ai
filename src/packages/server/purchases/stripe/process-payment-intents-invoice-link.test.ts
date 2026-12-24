@@ -9,6 +9,7 @@ const mockCurrentStripeSite = jest.fn();
 const mockCreateCredit = jest.fn();
 const mockRecordCapturedPayment = jest.fn();
 const mockFulfillCapturedPayment = jest.fn();
+const mockReleaseCapturedPayment = jest.fn();
 const mockFulfillmentClient = { query: jest.fn() };
 const mockApplyMembershipChange = jest.fn();
 const mockSend = jest.fn();
@@ -46,6 +47,8 @@ jest.mock("../captured-payment", () => ({
   recordCapturedPayment: (...args: any[]) => mockRecordCapturedPayment(...args),
   fulfillCapturedPayment: (...args: any[]) =>
     mockFulfillCapturedPayment(...args),
+  releaseCapturedPayment: (...args: any[]) =>
+    mockReleaseCapturedPayment(...args),
 }));
 
 jest.mock("../membership-change", () => ({
@@ -248,6 +251,54 @@ describe("processPaymentIntents invoice-payment links", () => {
         invoice_id: "in_123",
         processed: "true",
       }),
+    });
+  });
+
+  it.each(["membership_change_refused", "captured_payment_released"])(
+    "turns a payment into ordinary credit after %s, and is done with it",
+    async (code) => {
+      mockFulfillCapturedPayment.mockRejectedValueOnce(
+        Object.assign(new Error("already subscribed to pro"), { code }),
+      );
+      await expect(
+        processPaymentIntents({
+          account_id: "acct-1",
+          payment_intent_id: "pi_123",
+          strict: true,
+        }),
+      ).resolves.toBe(1);
+      expect(mockReleaseCapturedPayment).toHaveBeenCalledWith({
+        account_id: "acct-1",
+        payment_id: "pi_123",
+        purpose: MEMBERSHIP_CHANGE,
+        reason: "already subscribed to pro",
+      });
+      expect(stripe.paymentIntents.update).toHaveBeenLastCalledWith("pi_123", {
+        metadata: expect.objectContaining({
+          credit_id: 101,
+          processed: "true",
+        }),
+      });
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      const [{ subject, body }] = mockSend.mock.calls[0];
+      expect(subject).toBe("Your $46.66 Payment Is Now Account Credit");
+      expect(body).toContain("Nothing was bought with this payment");
+      expect(mockAdminAlert).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps the money of a payment reserved after any other error", async () => {
+    mockFulfillCapturedPayment.mockRejectedValueOnce(new Error("no answer"));
+    await expect(
+      processPaymentIntents({
+        account_id: "acct-1",
+        payment_intent_id: "pi_123",
+        strict: true,
+      }),
+    ).rejects.toThrow("no answer");
+    expect(mockReleaseCapturedPayment).not.toHaveBeenCalled();
+    expect(stripe.paymentIntents.update).not.toHaveBeenCalledWith("pi_123", {
+      metadata: expect.objectContaining({ processed: "true" }),
     });
   });
 

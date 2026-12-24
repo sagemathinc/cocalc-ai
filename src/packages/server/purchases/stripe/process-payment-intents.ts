@@ -11,6 +11,7 @@ import createCredit from "@cocalc/server/purchases/create-credit";
 import {
   recordCapturedPayment,
   fulfillCapturedPayment,
+  releaseCapturedPayment,
 } from "../captured-payment";
 import type { PoolClient } from "@cocalc/database/pool";
 import { LineItem } from "@cocalc/util/stripe/types";
@@ -1132,6 +1133,7 @@ ${await support()}`;
   paymentIntent.metadata.credit_id = credit_id;
 
   let reason = "add credit to your account";
+  let released = false;
   try {
     if (paymentIntent.metadata.purpose == SUBSCRIPTION_RENEWAL) {
       reason = `renew a subscription (id=${paymentIntent.metadata.subscription_id})`;
@@ -1283,10 +1285,34 @@ ${await support()}`;
       });
     }
   } catch (err) {
-    // There basically should never be a case where any of the above fails.  But multiple
-    // transactions happening at once, or bugs, etc. could maybe lead to a case where
-    // cocalc refuses to fully process the transaction.  Communicate this.
-    const body = `
+    if (
+      needsFulfillment &&
+      ["membership_change_refused", "captured_payment_released"].includes(
+        err?.code,
+      )
+    ) {
+      // E.g. a second payment for the same membership. Trying again is no use,
+      // so the money must not stay reserved for it.
+      await releaseCapturedPayment({
+        account_id,
+        payment_id: paymentIntent.id,
+        purpose,
+        reason: err.message,
+      });
+      released = true;
+      await notifyReleasedPayment({
+        account_id,
+        payment_intent_id: paymentIntent.id,
+        amount,
+        credit_id,
+        reason,
+        err,
+      });
+    } else {
+      // There basically should never be a case where any of the above fails.  But multiple
+      // transactions happening at once, or bugs, etc. could maybe lead to a case where
+      // cocalc refuses to fully process the transaction.  Communicate this.
+      const body = `
 You made a payment of ${moneyToCurrency(amount)}, which has been successfully processed by our
 payment processor, and a credit of ${moneyToCurrency(amount)} has been added to your
 account (purchase id=${credit_id}).   You made this payment to ${reason}, but something
@@ -1299,8 +1325,8 @@ ${
 }
 
 - Account Balance: ${moneyToCurrency(
-      moneyRound2Down(toDecimal(await getBalance({ account_id }))),
-    )}
+        moneyRound2Down(toDecimal(await getBalance({ account_id }))),
+      )}
 
 - Your payments: ${await url("settings", "payments")}
 
@@ -1308,22 +1334,23 @@ ${
 
 ${await support()}
 `;
-    try {
-      await send({
-        to_ids: [account_id],
-        subject: `Possible Issue Processing ${moneyToCurrency(amount)} Payment`,
-        body,
+      try {
+        await send({
+          to_ids: [account_id],
+          subject: `Possible Issue Processing ${moneyToCurrency(amount)} Payment`,
+          body,
+        });
+      } catch (messageErr) {
+        logger.debug(
+          `WARNING: unable to send payment processing issue notification for ${paymentIntent.id} -- ${messageErr}`,
+        );
+      }
+      adminAlert({
+        subject: "Issue Processing a User Payment",
+        body: `There was an error processing payment intent id ${paymentIntent.id} for the user with account_id=${account_id}.\n\n## Message sent to user:\n\n${body}`,
       });
-    } catch (messageErr) {
-      logger.debug(
-        `WARNING: unable to send payment processing issue notification for ${paymentIntent.id} -- ${messageErr}`,
-      );
+      throw err;
     }
-    adminAlert({
-      subject: "Issue Processing a User Payment",
-      body: `There was an error processing payment intent id ${paymentIntent.id} for the user with account_id=${account_id}.\n\n## Message sent to user:\n\n${body}`,
-    });
-    throw err;
   }
 
   // make metadata so we won't consider this payment intent ever again
@@ -1334,6 +1361,9 @@ ${await support()}
     metadata: paymentIntent.metadata,
   });
   await refreshAccountBalanceAndPublishBestEffort({ account_id });
+  if (released) {
+    return credit_id;
+  }
 
   try {
     const receipt = {
@@ -1362,6 +1392,51 @@ ${await support()}
   }
 
   return credit_id;
+}
+
+// Tell the person, and the admins, that nothing was bought. Never throws.
+async function notifyReleasedPayment({
+  account_id,
+  payment_intent_id,
+  amount,
+  credit_id,
+  reason,
+  err,
+}: {
+  account_id: string;
+  payment_intent_id: string;
+  amount: MoneyValue;
+  credit_id: number;
+  reason: string;
+  err: Error;
+}): Promise<void> {
+  try {
+    const body = `
+You made a payment of ${moneyToCurrency(amount)} to ${reason}. This was not possible: ${err.message}.
+
+Nothing was bought with this payment. The whole amount is now credit on your account
+(purchase id=${credit_id}), and you can use it for any purchase.
+
+- Your purchases: ${await url("settings", "purchases")}
+
+- Your payments: ${await url("settings", "payments")}
+
+${await support()}
+`;
+    await send({
+      to_ids: [account_id],
+      subject: `Your ${moneyToCurrency(amount)} Payment Is Now Account Credit`,
+      body,
+    });
+    adminAlert({
+      subject: "User Payment Turned Into Account Credit",
+      body: `The purchase of payment intent id ${payment_intent_id} for the user with account_id=${account_id} was refused, and trying again is no use. Its money is ordinary account credit now.\n\n## Message sent to user:\n\n${body}`,
+    });
+  } catch (messageErr) {
+    logger.debug(
+      `WARNING: unable to send notification that payment ${payment_intent_id} was released -- ${messageErr}`,
+    );
+  }
 }
 
 export async function markStatementPaidByPurchase({
