@@ -401,6 +401,7 @@ describe("StripePayment", () => {
         lineItems: [{ description: "Pro membership, annual", amount: 1440 }],
         purpose: "membership-change",
         metadata: undefined,
+        idempotency_key: expect.any(String),
       });
       expect(processPaymentIntents).toHaveBeenCalledWith({
         payment_intent_id: "pi_123",
@@ -438,6 +439,83 @@ describe("StripePayment", () => {
     expect(textContent).not.toContain("gone through");
     expect(processPaymentIntents).toHaveBeenCalledTimes(1);
     expect(onFinished).not.toHaveBeenCalled();
+  });
+
+  describe("the key of a one-click purchase", () => {
+    const keys = () =>
+      jest
+        .mocked(createPaymentIntent)
+        .mock.calls.map(([{ idempotency_key }]) => idempotency_key);
+
+    const purchase = (amount = 1440) => (
+      <StripePayment
+        description="Membership change"
+        lineItems={[{ description: "Pro membership, annual", amount }]}
+        purpose="membership-change"
+      />
+    );
+
+    async function buy(n: number) {
+      const button = (await screen.findByText("Buy Now With 1-Click")).closest(
+        "button",
+      ) as HTMLButtonElement;
+      await waitFor(() => expect(button.disabled).toBe(false));
+      fireEvent.click(button);
+      await waitFor(() => {
+        expect(createPaymentIntent).toHaveBeenCalledTimes(n);
+        expect(button.disabled).toBe(false);
+      });
+    }
+
+    beforeEach(() => {
+      mockStripeEnabled = true;
+      jest.mocked(getPaymentMethods).mockResolvedValue({ data: [{}] } as any);
+      jest
+        .mocked(createPaymentIntent)
+        .mockResolvedValue({ payment_intent: "pi_123" } as any);
+    });
+
+    it.each([
+      new Error("API server is down -- try again later"),
+      Object.assign(new Error("unclear"), {
+        billing_authority_status: "uncertain",
+      }),
+    ])(
+      "stays the same after '%s', and changes when it is done",
+      async (err) => {
+        jest.mocked(createPaymentIntent).mockRejectedValueOnce(err);
+        render(purchase());
+        await buy(1);
+        await buy(2);
+        await buy(3);
+        const [first, second, third] = keys();
+        expect(first).toMatch(/^[0-9a-f-]{36}$/);
+        expect(second).toBe(first);
+        expect(third).not.toBe(first);
+      },
+    );
+
+    it.each([
+      Object.assign(new Error("address"), { code: "payment_not_started" }),
+      Object.assign(new Error("failed"), {
+        billing_authority_status: "failed",
+      }),
+    ])("changes after '%s', since nothing was charged", async (err) => {
+      jest.mocked(createPaymentIntent).mockRejectedValueOnce(err);
+      render(purchase());
+      await buy(1);
+      await buy(2);
+      expect(keys()[1]).not.toBe(keys()[0]);
+    });
+
+    it("changes with what is bought", async () => {
+      jest.mocked(createPaymentIntent).mockRejectedValue(new Error("offline"));
+      const { rerender } = render(purchase());
+      await buy(1);
+      rerender(purchase(20));
+      await buy(2);
+      expect(keys()[1]).not.toBe(keys()[0]);
+    });
   });
 
   describe("paying with the card form", () => {

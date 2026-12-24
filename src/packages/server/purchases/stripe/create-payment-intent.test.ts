@@ -545,7 +545,10 @@ describe("createPaymentIntent", () => {
         lineItems,
         requireAddress: true,
       }),
-    ).rejects.toThrow("Name and address are required");
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("Name and address are required"),
+      code: "payment_not_started",
+    });
 
     expect(stripe.invoices.update).not.toHaveBeenCalled();
   });
@@ -624,7 +627,10 @@ describe("createPaymentIntent", () => {
           purpose: "auto-balance",
           lineItems,
         }),
-      ).rejects.toThrow("could not calculate tax");
+      ).rejects.toMatchObject({
+        message: expect.stringContaining("could not calculate tax"),
+        code: "payment_not_started",
+      });
       expect(stripe.invoices.create).toHaveBeenCalled();
       expect(stripe.invoices.update).not.toHaveBeenCalledWith("in_123", {
         automatic_tax: { enabled: false },

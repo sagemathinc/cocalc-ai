@@ -16,10 +16,11 @@ import {
   useStripe,
   useElements,
 } from "@stripe/react-stripe-js";
-import type {
-  CheckoutSessionSecret,
-  LineItem,
-  CustomerSessionSecret,
+import {
+  type CheckoutSessionSecret,
+  type LineItem,
+  type CustomerSessionSecret,
+  PAYMENT_NOT_STARTED,
 } from "@cocalc/util/stripe/types";
 import {
   useCallback,
@@ -119,6 +120,32 @@ function isNotPaid(err: unknown): boolean {
 const NOT_PAID =
   "Your payment was not completed: your card was declined, or your bank wants you to confirm the payment. You can finish or cancel it in the payment status panel. Please do that before you try again.";
 
+// Whether it is certain that this purchase didn't charge anything and won't.
+function isNothingCharged(err: any): boolean {
+  return (
+    err?.code === PAYMENT_NOT_STARTED ||
+    ["failed", "canceled", "expired"].includes(err?.billing_authority_status)
+  );
+}
+
+// The key of the current purchase. It stays the same while we don't know how
+// the purchase ended, so that another try can't charge a second time.
+function usePurchaseKey() {
+  const current = useRef<{ purchase: string; key: string } | null>(null);
+  return {
+    get: (purchase: object): string => {
+      const s = JSON.stringify(purchase);
+      if (current.current?.purchase !== s) {
+        current.current = { purchase: s, key: uuid() };
+      }
+      return current.current.key;
+    },
+    reset: () => {
+      current.current = null;
+    },
+  };
+}
+
 async function processCreatedPaymentIntent(payment_intent?: string) {
   if (!payment_intent) {
     throw Error("payment intent was not returned by checkout");
@@ -134,7 +161,7 @@ async function processCreatedPaymentIntent(payment_intent?: string) {
       return;
     } catch (err) {
       if (isNotPaid(err)) {
-        throw Error(NOT_PAID);
+        throw Object.assign(Error(NOT_PAID), { code: PAYMENT_NOT_STARTED });
       }
       lastError = err;
       const remainingMs = deadline - Date.now();
@@ -214,6 +241,7 @@ function StripePaymentInner({
   const visitorCountry = useTypedRedux("customize", "country");
   const { runFreshAuthAction, freshAuthModalProps } = useFreshAuthAction();
   const safeLineItems = lineItems ?? [];
+  const purchaseKey = usePurchaseKey();
 
   useEffect(() => {
     if (!stripeEnabled) {
@@ -305,20 +333,28 @@ function StripePaymentInner({
                       setLoading(true);
                       onSubmittingChange?.(true);
                       await runFreshAuthAction(async () => {
-                        const paymentIntent = await createPaymentIntent({
+                        const purchase = {
                           description,
                           lineItems: safeLineItems,
                           purpose,
                           metadata,
+                        };
+                        const paymentIntent = await createPaymentIntent({
+                          ...purchase,
+                          idempotency_key: purchaseKey.get(purchase),
                         });
                         await processCreatedPaymentIntent(
                           paymentIntent.payment_intent,
                         );
+                        purchaseKey.reset();
                         await onFinished?.(
                           stripeToMoney(totalStripe).toNumber(),
                         );
                       });
                     } catch (err) {
+                      if (isNothingCharged(err)) {
+                        purchaseKey.reset();
+                      }
                       setError(`${err}`);
                     } finally {
                       onSubmittingChange?.(false);

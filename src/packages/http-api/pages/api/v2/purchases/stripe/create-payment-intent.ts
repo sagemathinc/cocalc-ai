@@ -11,6 +11,7 @@ import {
 } from "@cocalc/server/auth/auth-sessions";
 import { requireDangerousSessionAuth } from "@cocalc/server/conat/api/dangerous-session-auth";
 import throttle from "@cocalc/util/api/throttle";
+import { isValidUUID } from "@cocalc/util/misc";
 import { assertPaymentCheckoutAllowed } from "@cocalc/server/launch/kill-switches";
 import { assertInteractivePaymentPurpose } from "@cocalc/server/purchases/stripe/util";
 
@@ -27,12 +28,31 @@ export default async function handle(req, res) {
   }
 }
 
+// With the same key, a purchase that is sent again (no answer, or not one that
+// the browser understands) is the same purchase, for us and for Stripe.
+function repeatable(account_id: string, idempotency_key?: string) {
+  if (idempotency_key == null) return {};
+  return {
+    idempotency_key,
+    idempotencyKeyPrefix: `interactive-payment:${account_id}:${idempotency_key}`,
+  };
+}
+
 async function get(req) {
   if (req.header("Authorization")) {
     throw Error("API keys are not allowed to modify Stripe billing details");
   }
-  const { user_account_id, lineItems, purpose, description, metadata } =
-    getParams(req);
+  const {
+    user_account_id,
+    lineItems,
+    purpose,
+    description,
+    metadata,
+    idempotency_key,
+  } = getParams(req);
+  if (idempotency_key != null && !isValidUUID(idempotency_key)) {
+    throw Error("idempotency_key must be a uuid");
+  }
   await assertPaymentCheckoutAllowed();
   let result;
   if (user_account_id) {
@@ -65,6 +85,7 @@ async function get(req) {
       description,
       purpose,
       metadata,
+      ...repeatable(user_account_id, idempotency_key),
     });
   } else {
     const account_id = await getAccountId(req);
@@ -88,6 +109,7 @@ async function get(req) {
       purpose,
       metadata,
       requireAddress: true,
+      ...repeatable(account_id, idempotency_key),
     });
   }
   return { success: true, ...(result ?? {}) };
