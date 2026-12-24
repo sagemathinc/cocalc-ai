@@ -32,7 +32,7 @@
 // The owning bay is authoritative: call these only there.
 
 import { randomUUID } from "node:crypto";
-import getPool from "@cocalc/database/pool";
+import getPool, { type PoolClient } from "@cocalc/database/pool";
 import {
   assertAccountNotRehoming,
   assertAccountWriteOnHomeBay,
@@ -48,7 +48,7 @@ import {
   type HubHeadUnknown,
   type HubHeadVolume,
 } from "./hub-head";
-import type { SaveWaitsFor } from "./policy";
+import { endUnpaidTime, type SaveWaitsFor } from "./policy";
 import {
   sanitizeSbCloudText,
   useSbCloudRestored,
@@ -66,6 +66,9 @@ import {
 /** deleting: without a password, its R2 objects being removed */
 export type CloudVolumeState = "new" | "ready" | "error" | "deleting";
 
+/** Null in the row: its server was released, but not by a final save. */
+export type ReleasedBecause = "saved" | "discarded" | "no-credit";
+
 /** A volume's row, without its password. The columns are described in
  * util/db-schema/compute-cloud-volumes.ts. */
 export interface CloudVolume extends HubHeadVolume {
@@ -81,6 +84,7 @@ export interface CloudVolume extends HubHeadVolume {
   restored_instance: string | null;
   last_restored_instance: string | null;
   released_instance: string | null;
+  released_because: ReleasedBecause | null;
   last_restore_at: Date | null;
   push_started_at: Date | null;
   /** permits to create the repository so far: the number of the latest */
@@ -89,6 +93,8 @@ export interface CloudVolume extends HubHeadVolume {
   push_attempt: number;
   /** the server it started on */
   push_instance: string | null;
+  /** the last one that was confirmed as a save */
+  push_confirmed_attempt: number | null;
   /** tries in a row, of its saves or of its start, that led to nothing */
   attempts: number;
   /** the server they were made on */
@@ -96,13 +102,36 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
-  /** the size of the files in the save of head_generation, if known: see
+  /** what the files in the save of head_generation need on a disk, if known: see
    * homeBytesOf */
   home_bytes: number | null;
+  /** the server whose final save is under way; the next four are about it */
+  stop_instance: string | null;
+  stop_id: string | null;
+  stop_requested_at: Date | null;
+  stop_attempt_at: Date | null;
+  /** tries of that final save */
+  stop_attempts: number;
+  stop_paid_until: Date | null;
+  /** the owner agreed to lose what isn't saved, knowing of this last good save */
+  discard_agreed_at: Date | null;
+  discard_agreed_by: string | null;
+  discard_shown_save_at: Date | null;
+  /** time that nobody paid for, see countUnpaidTime (policy.ts) */
+  unpaid_day: string | null;
+  unpaid_ms: number;
+  unpaid_usd: number;
+  unpaid_usd_per_hour: number;
+  unpaid_instance: string | null;
+  unpaid_counted_at: Date | null;
+  /** the day (unpaid_day) whose one try beyond the limit was made */
+  unpaid_try_day: string | null;
   /** the server that began to start from restore_started_snapshot, or with an
    * empty folder (null): see startCloudVolumeRestore */
   restore_started_instance: string | null;
   restore_started_snapshot: string | null;
+  /** the room for /home on that server's disk */
+  disk_room_bytes: number | null;
   restore_failed_instance: string | null;
   restore_failed_at: Date | null;
   restore_failures: number;
@@ -118,10 +147,13 @@ export interface CloudVolume extends HubHeadVolume {
 const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   region, key_file, state, head_snapshot, head_generation, first_saved_at,
   restored_instance,
-  last_restored_instance, released_instance, last_restore_at, push_started_at,
-  init_attempt, push_attempt, push_instance, attempts, attempts_instance,
-  save_failing_since, save_waits_for, home_bytes, restore_started_instance,
-  restore_started_snapshot, restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
+  last_restored_instance, released_instance, released_because, last_restore_at, push_started_at,
+  init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
+  save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
+  stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
+  unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
+  restore_started_instance, restore_started_snapshot, disk_room_bytes,
+  restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
   error`;
 
@@ -137,8 +169,14 @@ function fromRow(row: any): CloudVolume {
     pushed_bytes_since_measured: int(row.pushed_bytes_since_measured),
     init_attempt: Number(row.init_attempt ?? 0),
     push_attempt: Number(row.push_attempt ?? 0),
+    push_confirmed_attempt: int(row.push_confirmed_attempt),
     attempts: Number(row.attempts ?? 0),
+    stop_attempts: Number(row.stop_attempts ?? 0),
     home_bytes: int(row.home_bytes),
+    disk_room_bytes: int(row.disk_room_bytes),
+    unpaid_ms: Number(row.unpaid_ms ?? 0),
+    unpaid_usd: Number(row.unpaid_usd ?? 0),
+    unpaid_usd_per_hour: Number(row.unpaid_usd_per_hour ?? 0),
     restore_failures: Number(row.restore_failures ?? 0),
   };
 }
@@ -225,7 +263,7 @@ function permitted(volume: CloudVolume, instance: string): PermittedVolume {
 
 // ---- writes
 
-const NOW = Symbol("the database's NOW()");
+export const NOW = Symbol("the database's NOW()");
 
 type Updates = Partial<
   Record<
@@ -241,7 +279,7 @@ type Updates = Partial<
       // (a hint, written by learnCloudVolumeKeyFile alone)
       | "key_file"
     >,
-    string | number | null | typeof NOW
+    string | number | Date | null | typeof NOW
   >
 >;
 
@@ -256,15 +294,18 @@ interface VmNow {
   wanted: boolean;
 }
 
-/** Update a volume only if `applies` holds for it, and for its VM, as they are
+/** For volumes.ts and final-save.ts alone.
+ * Update a volume only if `applies` holds for it, and for its VM, as they are
  * now: both rows are locked while `applies` and `updates` read them. Under a
  * work lease, only while the lease is held (else ComputeWorkLeaseLostError).
  * Like updateComputeVmIf (../db.ts). `instance` is the server the write is
  * about. Returns the volume as written, or as found when it didn't apply. */
-async function updateCloudVolumeIf(
+export async function updateCloudVolumeIf(
   { id, instance }: { id: string; instance: string },
   applies: (volume: CloudVolume, vm: VmNow) => boolean,
   updates: (volume: CloudVolume) => Updates,
+  /** what else belongs to this change: both are written, or neither */
+  also?: (volume: CloudVolume, db: PoolClient) => Promise<unknown>,
 ): Promise<{
   volume: CloudVolume | undefined;
   vm: VmNow;
@@ -309,9 +350,10 @@ async function updateCloudVolumeIf(
         WHERE id=$1${lease.clause} RETURNING ${COLUMNS}`,
       [id, ...values, ...lease.values],
     );
-    const row = requireFencedResourceUpdate(written.rows[0]);
+    const volume = fromRow(requireFencedResourceUpdate(written.rows[0]));
+    await also?.(volume, client);
     await client.query("COMMIT");
-    return { volume: fromRow(row), vm, applied: true };
+    return { volume, vm, applied: true };
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -634,6 +676,8 @@ export async function startCloudVolumeRestore(
   id: string,
   instance: string,
   snapshot: string | null,
+  /** for /home on its disk, if known */
+  disk_room_bytes: number | null = null,
 ): Promise<"started" | "superseded" | "other-version"> {
   const { volume, vm, applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -644,6 +688,7 @@ export async function startCloudVolumeRestore(
     () => ({
       restore_started_instance: instance,
       restore_started_snapshot: snapshot,
+      disk_room_bytes,
     }),
   );
   if (applied) return "started";
@@ -688,7 +733,7 @@ export async function recordCloudVolumeEmptyStart(
   );
 }
 
-/** The size of the files in the save `head`: known only of the one that the hub
+/** What the files in the save `head` need on a disk: known only of the one that the hub
  * confirmed last. A newer one can have another size. */
 export function homeBytesOf(
   volume: Pick<CloudVolume, "head_generation" | "head_snapshot" | "home_bytes">,
@@ -731,6 +776,7 @@ async function recordServerStart(
       restored_instance: instance,
       last_restored_instance: instance,
       released_instance: null,
+      released_because: null,
       last_restore_at: NOW,
       head_generation: r2.kind === "head" ? r2.generation : null,
       head_snapshot: r2.kind === "head" ? r2.snapshot : null,
@@ -837,6 +883,24 @@ export async function startCloudVolumeSave(
     : undefined;
 }
 
+/** What a push has stored, though it couldn't be confirmed as a save: it costs storage
+ * all the same. Only if it isn't confirmed again with the same start. */
+export async function countUnconfirmedPush(
+  id: string,
+  instance: string,
+  bytes_added: number,
+): Promise<void> {
+  if (!bytes_added) return;
+  await updateCloudVolumeIf(
+    { id, instance },
+    (v, vm) => mayWrite(v, vm, instance),
+    (v) => ({
+      pushed_bytes_since_measured:
+        (v.pushed_bytes_since_measured ?? 0) + bytes_added,
+    }),
+  );
+}
+
 /** The push built from `start` succeeded, as the VM reports it: record it as a
  * save, but only if the hub itself reads the same HEAD in R2. May be repeated with
  * the same `start`: it is recorded once. */
@@ -853,7 +917,7 @@ export async function confirmCloudVolumeSave(
     /** the push says that the folder is what `reported` has, so it saved nothing */
     unchanged?: boolean;
     bytes_added: number;
-    /** the size of all files saved, if the VM reported it */
+    /** what the files take on the disk, if it could be measured */
     home_bytes?: number | null;
     duration_ms: number;
   },
@@ -898,12 +962,15 @@ export async function confirmCloudVolumeSave(
     (v, vm) =>
       mayWrite(v, vm, instance) &&
       isLatest(v) &&
+      // (one that saved nothing leaves the rest of the row as it was)
+      v.push_confirmed_attempt !== push.attempt &&
       !mayBeEmpty(v) &&
       // the hub's last save is still the one this push started from
       v.head_generation === push.head_generation &&
       v.head_snapshot === push.head_snapshot,
     (v) => ({
       ...firstSavedAt(v),
+      push_confirmed_attempt: push.attempt,
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,
@@ -913,6 +980,10 @@ export async function confirmCloudVolumeSave(
       // (known already, if it is the same save)
       home_bytes: homeBytesOf(v, r2) ?? home_bytes,
       emptied_at: null,
+      // (the owner agreed to go back to the save before this one)
+      discard_agreed_at: null,
+      discard_agreed_by: null,
+      discard_shown_save_at: null,
       ...ALL_WELL,
     }),
   );
@@ -1003,6 +1074,9 @@ export async function recordCloudVolumeEmptied(
  * hold is released, never a successor's. Returns whether it had one. */
 export async function releaseCloudVolumeInstance(
   instance: string,
+  because: ReleasedBecause | null = null,
+  applies: (volume: CloudVolume) => boolean = () => true,
+  also?: Parameters<typeof updateCloudVolumeIf>[3],
 ): Promise<boolean> {
   const { vm_id } = parseCloudHomeInstance(instance);
   const volume = await getVmCloudVolume(vm_id);
@@ -1010,8 +1084,14 @@ export async function releaseCloudVolumeInstance(
   // (also once the VM has another server, or is deleted)
   const { applied } = await updateCloudVolumeIf(
     { id: volume.id, instance },
-    (v) => v.restored_instance === instance,
-    () => ({ restored_instance: null, released_instance: instance }),
+    (v) => v.restored_instance === instance && applies(v),
+    (v) => ({
+      restored_instance: null,
+      released_instance: instance,
+      released_because: because,
+      ...endUnpaidTime(v, instance, Date.now()),
+    }),
+    also,
   );
   return applied;
 }

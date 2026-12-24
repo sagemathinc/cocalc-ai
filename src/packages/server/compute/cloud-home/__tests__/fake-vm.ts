@@ -8,7 +8,7 @@
 // "volume" in a folder. So the check of the folder, the secrets on tmpfs and the
 // order of the commands are the real ones. No SSH, no R2, no provider.
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -34,7 +34,7 @@ import {
 } from "../volumes";
 
 const SB_CLOUD = String.raw`#!/usr/bin/env python3
-import hashlib, json, os, shutil, sys, time
+import hashlib, json, os, shutil, signal, sys, time
 r2 = os.path.dirname(os.path.abspath(__file__))
 def path(name): return os.path.join(r2, name)
 def read(name, default=None):
@@ -45,6 +45,12 @@ def write(name, value):
     with open(path(name), "w") as f: json.dump(value, f)
 def end(code, **result):
     print(json.dumps({"key_file": "c" * 64, **result})); sys.exit(code)
+# (whether another run hasn't ended yet)
+try:
+    os.kill(int(open(path("running")).read()), 0)
+    write("overlapped", True)
+except (FileNotFoundError, ProcessLookupError, ValueError): pass
+open(path("running"), "w").write(str(os.getpid()))
 creds = dict(l.strip().split("=", 1) for l in open(os.environ["SBCLOUD_CREDS"]) if "=" in l)
 password = open(os.environ["SBCLOUD_PASSWORD_FILE"]).read()
 op, args = sys.argv[1], sys.argv[2:]
@@ -54,6 +60,7 @@ with open(path("runs"), "a") as f:
                         "key_file": os.environ.get("SBCLOUD_KEY_FILE")}) + "\n")
 said = read("says", {}).get(op)
 if said:
+    if said.get("stubborn"): signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if said.get("sleep"): time.sleep(said["sleep"])
     sys.stderr.write(said.get("stderr", ""))
     if said.get("stdout") is not None: print(said["stdout"])
@@ -79,8 +86,10 @@ def tree(top):
 if op == "push":
     if head and (not os.path.exists(base) or open(base).read() != head["snapshot"]):
         end(3, error="stale", head=head)
-    if not os.listdir(folder): end(1, refused="empty-folder")
-    # (as the real one: nothing is new, so HEAD stays as it is)
+    # (all this as the real one does it: an empty folder is refused only where it would
+    # replace something, and if nothing is new, HEAD stays as it is)
+    if head and not os.listdir(folder) and os.listdir(path(head["snapshot"])):
+        end(1, refused="empty-folder")
     if head and tree(folder) == tree(path(head["snapshot"])):
         end(0, head=head, unchanged=True, summary={"data_added": 0, "total_bytes_processed": size()})
     generation = (head or {"generation": 0})["generation"] + 1
@@ -168,11 +177,23 @@ export class FakeR2 {
     const lines = readFileSync(file, "utf8").trim().split("\n");
     return lines.map((line) => JSON.parse(line));
   }
+  /** Two ran at once, some time. */
+  get overlapped(): boolean {
+    return !!this.json("overlapped");
+  }
   /** From now on `op` prints this and exits so. {} ends it. */
   say(
     says: Record<
       string,
-      { exit?: number; stdout?: string; stderr?: string; sleep?: number }
+      {
+        exit?: number;
+        stdout?: string;
+        stderr?: string;
+        /** seconds, before it does anything */
+        sleep?: number;
+        /** SIGTERM doesn't end it */
+        stubborn?: boolean;
+      }
     >,
   ) {
     writeFileSync(join(this.dir, "says"), JSON.stringify(says));
@@ -206,6 +227,11 @@ export class FakeServer implements CloudHomeServer {
   readonly commands: string[] = [];
   readonly progress: object[] = [];
   readonly installs: number[] = [];
+  /** how often the user's processes were ended */
+  quiesced = 0;
+  /** The connection is lost so many ms after a command began. The command goes on, as
+   * on a real VM. */
+  dropAfterMs?: number;
   /** Called before each command: may throw, or answer instead. */
   intercept?: (
     command: string,
@@ -237,6 +263,10 @@ export class FakeServer implements CloudHomeServer {
   get files(): string[] {
     return readdirSync(this.home).sort();
   }
+  /** what /home takes on the disk */
+  get homeBytes(): number {
+    return parseInt(execFileSync("du", ["-s", "-B1", this.home]).toString());
+  }
   shell = {
     run: async (
       command: string,
@@ -247,7 +277,15 @@ export class FakeServer implements CloudHomeServer {
       } = {},
     ): Promise<VmShellResult> => {
       this.commands.push(command);
-      const instead = await this.intercept?.(command);
+      let instead = await this.intercept?.(command);
+      // Never run here: it would end the processes of whoever runs the tests.
+      // (sbCloudRunCommand ends only the process group that it started itself)
+      const others = command.replace("os.killpg(run.pid, signal.SIGKILL)", "");
+      if (!instead && /sudo|authorized_keys|kill/i.test(others)) {
+        if (!command.includes("quiesce:")) throw new Error("not in a test");
+        this.quiesced += 1;
+        instead = {};
+      }
       if (instead) {
         return {
           exit_code: 0,
@@ -277,10 +315,15 @@ export class FakeServer implements CloudHomeServer {
           },
         });
         let [stdout, stderr] = ["", ""];
-        const timer = setTimeout(
-          () => process.kill(-child.pid!, "SIGKILL"),
-          opts.timeoutMs ?? 60_000,
-        );
+        // Only the hub's SSH client ends then, not what runs on the VM.
+        const lost = (exit_code: number, stderr: string) => () => {
+          for (const io of child.stdio) io?.destroy();
+          resolve({ exit_code, stdout, stdout_cut: false, stderr });
+        };
+        const timer = setTimeout(lost(128, ""), opts.timeoutMs ?? 60_000);
+        const drop = this.dropAfterMs
+          ? setTimeout(lost(255, "connection lost\n"), this.dropAfterMs)
+          : undefined;
         child.stdout.on("data", (chunk) => (stdout += chunk));
         child.stderr.on("data", (chunk) => {
           stderr += chunk;
@@ -288,6 +331,7 @@ export class FakeServer implements CloudHomeServer {
         });
         child.on("close", (code) => {
           clearTimeout(timer);
+          clearTimeout(drop);
           resolve({
             exit_code: code ?? 128,
             stdout,
@@ -366,3 +410,18 @@ export async function auditActions(volume_id: string): Promise<string[]> {
   );
   return rows.map(({ action }) => action);
 }
+
+/** Time goes by, for the rows and so for the hub. */
+export const elapse = (vm: { id: string }, ms: number) => {
+  const columns = [
+    "stop_attempt_at",
+    "stop_paid_until",
+    "push_started_at",
+    "last_push_error_at",
+    "last_push_at",
+    "last_restore_at",
+    "unpaid_counted_at",
+  ];
+  const set = columns.map((c) => `${c} = ${c} - interval '${ms} milliseconds'`);
+  return setVolume(vm, set.join(", "));
+};

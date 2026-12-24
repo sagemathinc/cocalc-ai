@@ -141,7 +141,12 @@ Table({
     },
     released_instance: {
       type: "string",
-      desc: "The VM instance whose copy was released at stop: saved by its final push.",
+      desc: "The VM instance whose copy was released last: it saves no more, and its /home is given up.",
+    },
+    released_because: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Why released_instance was released: 'saved' by its final push, or its unsaved changes were given up: 'discarded' (the owner agreed), 'no-credit' (nobody paid). Null: not by a final save.",
     },
     restore_failed_instance: {
       type: "string",
@@ -156,13 +161,67 @@ Table({
       type: "string",
       desc: "The VM instance whose final save (before stop) the stop_* fields describe.",
     },
+    stop_id: {
+      type: "uuid",
+      desc: "Names that stop. The same instance can have several, one after a cancelled one: the owner agrees to lose changes for only one of them.",
+    },
     stop_requested_at: {
       type: "timestamp",
       desc: "When the final save for stop_instance was first attempted; its time budget counts from here.",
     },
     stop_attempt_at: {
       type: "timestamp",
-      desc: "When the final save was last attempted.",
+      desc: "When the final save was last attempted. Null: not yet, or not since nobody pays.",
+    },
+    stop_attempts: {
+      type: "integer",
+      desc: "How often it was attempted for stop_instance. Unlike `attempts`, the saves that are made while a stop waits don't reset it.",
+    },
+    stop_paid_until: {
+      type: "timestamp",
+      desc: "Until when somebody pays for stop_instance, as it was known at the last look. Null: without an end, or not known. If the next look comes later, its unpaid time began here.",
+    },
+    discard_agreed_at: {
+      type: "timestamp",
+      desc: "When the owner agreed that stop_instance is stopped although its final save failed. Void once the stop is cancelled.",
+    },
+    discard_agreed_by: { type: "uuid", desc: "The account that agreed." },
+    discard_shown_save_at: {
+      type: "timestamp",
+      desc: "The time of the last good save that the owner was shown when agreeing; null: that there is none.",
+    },
+    unpaid_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The UTC day (YYYY-MM-DD) that unpaid_ms and unpaid_usd count for. Time that goes on over midnight counts for the day it began.",
+    },
+    unpaid_ms: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How long the VM's servers ran on that day for a final save while nobody paid for them (limit: cloud-home/policy.ts).",
+    },
+    unpaid_usd: {
+      type: "number",
+      pg_type: "DOUBLE PRECISION",
+      desc: "The price of that time in USD.",
+    },
+    unpaid_usd_per_hour: {
+      type: "number",
+      pg_type: "DOUBLE PRECISION",
+      desc: "What unpaid_instance costs, as it was counted last (0: not known). Its time is counted up to its end with this.",
+    },
+    unpaid_instance: {
+      type: "string",
+      desc: "The VM instance whose unpaid time was counted last.",
+    },
+    unpaid_counted_at: {
+      type: "timestamp",
+      desc: "Its time is counted up to here, and goes on being counted. Null: somebody pays.",
+    },
+    unpaid_try_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The unpaid_day on which a try got more time than was left of the limit. There is one such try a day.",
     },
     last_restore_at: { type: "timestamp" },
     push_started_at: {
@@ -191,6 +250,11 @@ Table({
       type: "string",
       desc: "The VM instance on which the push push_attempt was started.",
     },
+    push_confirmed_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The push_attempt that was last confirmed as a save: each is recorded once, however often it is confirmed.",
+    },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {
       type: "integer",
@@ -214,10 +278,15 @@ Table({
       type: "string",
       desc: "The save that restore_started_instance starts from. Null: an empty folder.",
     },
+    disk_room_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The room for /home on the disk of restore_started_instance before anything was restored. Null: not known.",
+    },
     home_bytes: {
       type: "integer",
       pg_type: "BIGINT",
-      desc: "The size of all files in the save of head_generation, as they are on a disk (not what R2 stores): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
+      desc: "What the files in the save of head_generation need on a disk, measured on the server right after its push (a file with several hard links counts once, a sparse one without its holes): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
     },
     save_failing_since: {
       type: "timestamp",

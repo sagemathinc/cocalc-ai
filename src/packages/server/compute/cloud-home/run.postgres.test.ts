@@ -9,9 +9,13 @@
 import {
   cpSync,
   existsSync,
+  linkSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -28,8 +32,14 @@ import {
   volumeOf,
 } from "./__tests__/fake-vm";
 import { ComputeWorkLeaseLostError } from "../work-lease";
-import { cloudHomeSaveHealth, nextSaveAt, SAVE_INTERVAL_MS } from "./policy";
+import {
+  cloudHomeSaveHealth,
+  nextSaveAt,
+  SAVE_INTERVAL_MS,
+  SAVE_OVERDUE_MS,
+} from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
+import { sbCloudRunCommand } from "./vm-commands";
 
 useCloudHomeDatabase();
 
@@ -38,6 +48,11 @@ const SAVED = { kind: "saved" };
 const start = (server: FakeServer) => restoreCloudHome(server, placement);
 const ops = (volume: FakeR2) => volume.runs.map(({ op }) => op);
 const SNAP = "ab".repeat(32);
+/** The stand-in has another save, which isn't in a folder. */
+const newHead = (volume: FakeR2) => {
+  volume.head = { generation: volume.head!.generation + 1, snapshot: SNAP };
+  return volume.head;
+};
 const OPENING = { kind: "unknown", reason: "opening" } as const;
 
 /** A VM whose first server started with an empty /home and saved one file. */
@@ -219,7 +234,7 @@ describe("starting", () => {
     const { vm, volume, server } = await saved();
     await setVolume(vm, "home_bytes=100000000000");
     const next = await nextServer(vm, volume);
-    let room = "109999999999\n0\n";
+    let room = "109999999999\n0\t/home/user\n";
     next.intercept = (command) =>
       command.startsWith("df ") ? { stdout: room } : undefined;
     const outcome = await start(next);
@@ -243,8 +258,8 @@ describe("starting", () => {
   });
 
   test("the size comes from the save, and the room from the real disk", async () => {
-    const { vm, volume } = await saved();
-    expect((await volumeOf(vm)).home_bytes).toBe("hello".length);
+    const { vm, volume, server } = await saved();
+    expect((await volumeOf(vm)).home_bytes).toBe(server.homeBytes);
     await setVolume(vm, "home_bytes=1000000000000000");
     const next = await nextServer(vm, volume);
     expect(await start(next)).toMatchObject({
@@ -258,6 +273,121 @@ describe("starting", () => {
       kind: "failed",
       message: expect.stringContaining("could not be read"),
     });
+  });
+
+  test("the size is what the files need on a disk, not their length", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("big", "x".repeat(3_000_000));
+    linkSync(join(server.home, "big"), join(server.home, "the same"));
+    writeFileSync(join(server.home, "holes"), "x");
+    truncateSync(join(server.home, "holes"), 1e12);
+    // (the stand-in copies files whole, and this one is large)
+    volume.say({
+      push: { exit: 0, stdout: JSON.stringify({ head: newHead(volume) }) },
+    });
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    const { home_bytes } = await volumeOf(vm);
+    expect(home_bytes).toBe(server.homeBytes);
+    expect(home_bytes).toBeGreaterThanOrEqual(3_000_000);
+    expect(home_bytes).toBeLessThan(4_000_000);
+  });
+
+  test("sb-cloud's own check of the space is left out only if the hub made one", async () => {
+    const { vm, volume } = await saved();
+    await start(await nextServer(vm, volume));
+    await setVolume(vm, "home_bytes=NULL");
+    await start(await nextServer(vm, volume));
+    expect(
+      volume.runs
+        .filter(({ op }) => op === "pull")
+        .map(({ args }) => args.includes("--no-space-check")),
+    ).toEqual([true, false]);
+  });
+
+  test("what is mounted inside /home isn't saved, so its size doesn't count", async () => {
+    const { vm, volume, server } = await saved();
+    const next = await nextServer(vm, volume);
+    expect(await start(next)).toEqual(RESTORED);
+    for (const { commands } of [server, next]) {
+      const measured = commands.filter((c) => c.includes("du -s"));
+      expect(measured.length).toBeGreaterThan(0);
+      for (const c of measured) expect(c).toContain("du -s -x -B1 /home/user");
+    }
+  });
+
+  test("a save whose size can't be measured is a save", async () => {
+    const { vm, volume, server } = await saved();
+    for (const instead of [
+      { stdout: "?" },
+      { stdout: "0" },
+      { exit_code: 1 },
+      // (du prints what it could count, also if that isn't all)
+      { stdout: "4096\t/home/user\n", exit_code: 1 },
+      "throw",
+    ]) {
+      server.write("more.txt", JSON.stringify(instead));
+      server.intercept = (command) => {
+        if (!command.startsWith("du ")) return;
+        if (typeof instead === "string") throw new Error("connection lost");
+        return instead;
+      };
+      expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+      expect(await volumeOf(vm)).toMatchObject({
+        home_bytes: null,
+        attempts: 0,
+        error: null,
+      });
+    }
+    // measured the next time, also if nothing changed; and then no more
+    server.intercept = undefined;
+    const measured = () =>
+      server.commands.filter((c) => c.startsWith("du ")).length;
+    const before = measured();
+    for (let i = 0; i < 2; i++) {
+      expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+      expect((await volumeOf(vm)).home_bytes).toBe(server.homeBytes);
+    }
+    expect(measured()).toBe(before + 1);
+    expect(volume.head!.generation).toBe(6);
+  });
+
+  test("a /home that grew too large for the next start is told while the VM runs", async () => {
+    const { vm, volume } = await saved();
+    // (measured on the new server, before anything is on its disk)
+    const next = await nextServer(vm, volume);
+    let used = 1_000;
+    next.intercept = (command) =>
+      command.startsWith("df ")
+        ? { stdout: "50000000000\n0\n" }
+        : command.startsWith("du ")
+          ? { stdout: `${used}\n` }
+          : undefined;
+    expect(await start(next)).toEqual(RESTORED);
+    const told = async () =>
+      cloudHomeSaveHealth(await volumeOf(vm)).needs_larger_disk;
+    const save = async (bytes: number) => {
+      used = bytes;
+      next.write("more.txt", `${bytes}`);
+      expect(await saveCloudHome(next, "timer")).toEqual(SAVED);
+    };
+    await save(45_454_545_454);
+    expect(await told()).toBeNull();
+    // all saves work, and still
+    await save(45_454_545_455);
+    expect(await told()).toEqual({
+      home_bytes: 45_454_545_455,
+      needed_bytes: 50_000_000_001,
+      room_bytes: 50_000_000_000,
+    });
+    // the next start says the same
+    const third = await nextServer(vm, volume);
+    third.intercept = next.intercept;
+    expect(await start(third)).toMatchObject({
+      kind: "failed",
+      message: expect.stringContaining("larger disk"),
+    });
+    // (the room is that of the new server: nothing is known of the old one's)
+    expect(await told()).toBeNull();
   });
 
   test("a newer save that the hub couldn't confirm isn't measured by the size of the one before", async () => {
@@ -286,7 +416,7 @@ describe("starting", () => {
     expect(await start(third)).toEqual(RESTORED);
     // until a save is confirmed; a restore of that one keeps its size
     expect(await saveCloudHome(third, "timer")).toEqual(SAVED);
-    const home_bytes = "hello".length + "more.txt".length;
+    const home_bytes = third.homeBytes;
     expect(await volumeOf(vm)).toMatchObject({ home_bytes });
     expect(await start(await nextServer(vm, volume))).toEqual(RESTORED);
     expect(await volumeOf(vm)).toMatchObject({ home_bytes });
@@ -302,7 +432,6 @@ describe("starting", () => {
       message:
         "Restoring /home failed: the saved /home doesn't fit on this server's disk",
     });
-    expect(next.commands.some((c) => c.startsWith("df "))).toBe(false);
   });
 
   test("a pull that failed: no empty /home, no save, and not again on this server", async () => {
@@ -541,12 +670,12 @@ describe("credentials", () => {
 
 describe("saving", () => {
   test("records the save the hub read in R2", async () => {
-    const { vm, volume } = await saved();
+    const { vm, volume, server } = await saved();
     expect(await volumeOf(vm)).toMatchObject({
       head_generation: 1,
       head_snapshot: volume.head!.snapshot,
       last_push_bytes: 7,
-      home_bytes: 5,
+      home_bytes: server.homeBytes,
       attempts: 0,
     });
   });
@@ -564,7 +693,7 @@ describe("saving", () => {
         attempts: 0,
         last_push_bytes: 0,
         pushed_bytes_since_measured: 7,
-        home_bytes: 5,
+        home_bytes: server.homeBytes,
       });
       expect(v.last_push_at!.valueOf()).toBeGreaterThan(
         first.last_push_at!.valueOf(),
@@ -605,8 +734,12 @@ describe("saving", () => {
       last_good_save_at: good,
       failing_since: expect.any(Date),
       why: message,
+      overdue: false,
+      stop_id: null,
+      stop_fails: false,
       lasting: false,
       waits_for: null,
+      needs_larger_disk: null,
     });
     // it stays the time of the first one
     await setVolume(
@@ -632,14 +765,17 @@ describe("saving", () => {
 
   test("a folder that isn't the restored one is refused, and only the owner's request tries again", async () => {
     const { vm, volume, server } = await saved();
-    rmSync(join(server.home, "notes.txt"));
+    renameSync(server.home, `${server.home}-before`);
+    mkdirSync(server.home);
+    server.write("notes.txt", "hello");
     expect(await saveCloudHome(server, "timer")).toMatchObject({
       kind: "failed",
       message: expect.stringContaining("isn't the folder"),
     });
     expect(volume.files).toEqual(["notes.txt"]);
     expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "owner" });
-    server.write("back.txt");
+    rmSync(server.home, { recursive: true });
+    renameSync(`${server.home}-before`, server.home);
     const before = server.commands.length;
     expect(await saveCloudHome(server, "timer")).toEqual({ kind: "waiting" });
     expect(server.commands).toHaveLength(before);
@@ -669,17 +805,23 @@ describe("saving", () => {
     });
   });
 
-  test("someone else's save isn't overwritten, and nobody's request tries again", async () => {
+  test("someone else's save isn't overwritten, and only a stop tries again", async () => {
     const { vm, volume, server } = await saved();
     volume.head = { generation: 9, snapshot: SNAP };
     expect(await saveCloudHome(server, "owner")).toMatchObject({
       kind: "failed",
       message: expect.stringContaining("somewhere else"),
     });
-    for (const trigger of ["timer", "owner", "stop"] as const) {
+    for (const trigger of ["timer", "owner"] as const) {
       expect(await saveCloudHome(server, trigger)).toEqual({ kind: "waiting" });
     }
     expect(ops(volume)).toEqual(["init", "push", "push"]);
+    // (an operator may have repaired it; if not, it is refused again)
+    expect(await saveCloudHome(server, "stop")).toMatchObject({
+      kind: "failed",
+    });
+    expect(ops(volume)).toEqual(["init", "push", "push", "push"]);
+    expect(volume.head).toEqual({ generation: 9, snapshot: SNAP });
     expect(await volumeOf(vm)).toMatchObject({
       save_waits_for: "operator",
       head_generation: 1,
@@ -713,6 +855,39 @@ describe("saving", () => {
     expect(cloudHomeSaveHealth(v).failing_since).toBeTruthy();
   });
 
+  test("an empty folder never gets as far as sb-cloud, so none is 'unchanged'", async () => {
+    const EMPTY =
+      "Saving /home failed: /home is empty, and an empty /home isn't saved";
+    const { vm, volume, server } = await saved();
+    const before = await volumeOf(vm);
+    rmSync(join(server.home, "notes.txt"));
+    // sb-cloud refuses to save it over the files. But if HEAD is empty already (made
+    // while the files went, and the hub died before it could record it), sb-cloud says
+    // that nothing changed
+    for (const headIsEmpty of [false, true]) {
+      if (headIsEmpty) {
+        const { snapshot } = newHead(volume);
+        mkdirSync(join(volume.dir, snapshot));
+        writeFileSync(join(server.dir, "state", "home", "base"), snapshot);
+      }
+      await setVolume(vm, "save_waits_for = NULL");
+      expect(await saveCloudHome(server, "timer")).toEqual({
+        kind: "failed",
+        message: EMPTY,
+      });
+      expect(await volumeOf(vm)).toMatchObject({
+        save_waits_for: "owner",
+        head_generation: 1,
+        last_push_at: before.last_push_at,
+      });
+    }
+    expect(ops(volume)).toEqual(["init", "push"]);
+    // the next file is saved
+    server.write("new.txt");
+    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+    expect((await volumeOf(vm)).head_generation).toBe(3);
+  });
+
   test("a save that R2 doesn't show isn't one", async () => {
     const { vm, volume, server } = await saved();
     volume.hubReads = { kind: "head", generation: 7, snapshot: SNAP };
@@ -738,6 +913,12 @@ describe("saving", () => {
     });
     const paused = await volumeOf(vm);
     expect(paused).toMatchObject({ attempts: 0 });
+    // what it stored costs storage (7 bytes a push), and no save for so long is told
+    expect(paused.pushed_bytes_since_measured).toBe(14);
+    expect(cloudHomeSaveHealth(paused).overdue).toBe(false);
+    expect(
+      cloudHomeSaveHealth(paused, Date.now() + SAVE_OVERDUE_MS),
+    ).toMatchObject({ overdue: true, lasting: true, failing_since: null });
     // the next one as usual: not at once, and not after the pause
     expect(nextSaveAt(paused)!.valueOf()).toBe(
       paused.push_started_at!.valueOf() + SAVE_INTERVAL_MS,
@@ -767,7 +948,8 @@ describe("saving", () => {
     expect(await volumeOf(vm)).toMatchObject({
       head_generation: 2,
       head_snapshot: volume.head!.snapshot,
-      home_bytes: "hello".length + "more.txt".length,
+      home_bytes: server.homeBytes,
+      pushed_bytes_since_measured: 14,
     });
   });
 
@@ -778,11 +960,13 @@ describe("saving", () => {
     expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "operator" });
   });
 
-  test("one that takes too long is ended, and failed", async () => {
+  test("one that takes too long is ended on the VM too, and failed", async () => {
     const { vm, volume, server } = await saved();
-    volume.say({ push: { sleep: 5 } });
-    expect(await saveCloudHome(server, "stop", 1500)).toMatchObject({
+    server.write("more.txt");
+    volume.say({ push: { sleep: 30 } });
+    expect(await saveCloudHome(server, "stop", 2500)).toEqual({
       kind: "failed",
+      message: "Saving /home failed: it took longer than 1 min",
     });
     expect(await volumeOf(vm)).toMatchObject({
       attempts: 1,
@@ -817,6 +1001,86 @@ describe("saving", () => {
         emptied_at: null,
       });
     }
+  });
+
+  test("one that was killed on the VM says so", async () => {
+    const { server } = await saved();
+    server.intercept = (command) =>
+      command.includes(" push ") ? { exit_code: 137 } : undefined;
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      message: expect.stringContaining("no memory was left"),
+    });
+  });
+
+  test("after a lost connection, the next save waits until the earlier one has ended", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt");
+    volume.say({ push: { sleep: 3 } });
+    server.intercept = (command) => {
+      server.dropAfterMs = command.includes(" push ") ? 1000 : undefined;
+    };
+    expect(await saveCloudHome(server, "timer")).toEqual({
+      kind: "failed",
+      message: "Saving /home failed: connection lost",
+    });
+    expect(volume.head!.generation).toBe(1);
+    server.intercept = undefined;
+    server.dropAfterMs = undefined;
+    volume.say({});
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    // the first one went on to its end, and the second found nothing new
+    expect(volume.overlapped).toBe(false);
+    expect(await volumeOf(vm)).toMatchObject({
+      head_generation: 2,
+      last_push_bytes: 0,
+      error: null,
+    });
+    expect(volume.files).toContain("more.txt");
+    expect(existsSync(join(server.run, "home"))).toBe(false);
+  });
+
+  test("one that hangs, also if it ignores being ended, holds up only its own time", async () => {
+    const { volume, server } = await saved();
+    server.write("more.txt");
+    volume.say({ push: { sleep: 60, stubborn: true } });
+    server.intercept = (command) => {
+      server.dropAfterMs = command.includes(" push ") ? 1000 : undefined;
+    };
+    expect(await saveCloudHome(server, "timer", 10_000)).toMatchObject({
+      kind: "failed",
+    });
+    server.intercept = undefined;
+    server.dropAfterMs = undefined;
+    volume.say({});
+    // not within its time
+    expect(await saveCloudHome(server, "timer", 3000)).toEqual({
+      kind: "failed",
+      message:
+        "Saving /home failed: an earlier save or restore is still running",
+    });
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.overlapped).toBe(false);
+  });
+
+  test("a run that lost what started it still holds up the next one", async () => {
+    const { server } = await firstServer();
+    // (its parent is the program of sbCloudRunCommand)
+    server.write(
+      "orphan.sh",
+      'kill -9 "$PPID"; sleep 3; echo ended > "$HOME/log"',
+    );
+    const run = (command: string) =>
+      server.shell.run(sbCloudRunCommand("home", command, 20), {
+        stdin: JSON.stringify({ creds: "x", password: "x" }),
+      });
+    server.dropAfterMs = 1000;
+    await run('. "$HOME/orphan.sh"');
+    server.dropAfterMs = undefined;
+    expect(server.files).not.toContain("log");
+    expect(await run('cat "$HOME/log"')).toMatchObject({
+      exit_code: 0,
+      stdout: expect.stringMatching(/ended\n$/),
+    });
   });
 
   test("a failure of a server that was replaced meanwhile isn't recorded", async () => {
