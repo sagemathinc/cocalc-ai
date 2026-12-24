@@ -1814,10 +1814,13 @@ export function createProjectJupyterOps<Ctx, Project extends ProjectIdentity>(
           continue;
         }
         selectedRunId = snapshot.run_id;
+        if (!follow) {
+          stopAt ??= snapshot.last_seq ?? snapshot.batches.at(-1)?.seq ?? 0;
+        }
         const nextBatches = getUnseenJupyterLiveRunBatches(
           snapshot,
           seenBatchIds,
-        );
+        ).filter(({ seq }) => stopAt == null || seq <= stopAt);
         if ((snapshot.first_seq ?? 1) > lastSeq + 1) {
           // It isn't kept anymore. Say so instead of leaving it out silently.
           lastSeq = snapshot.first_seq! - 1;
@@ -1832,11 +1835,8 @@ export function createProjectJupyterOps<Ctx, Project extends ProjectIdentity>(
         if (snapshot.done === true) {
           return;
         }
-        if (!follow) {
-          stopAt ??= snapshot.last_seq ?? lastSeq;
-          if (lastSeq >= stopAt) {
-            return;
-          }
+        if (stopAt != null && lastSeq >= stopAt) {
+          return;
         }
         if (!follow || snapshot.ended) {
           // Only what isn't here yet is missing. That is a matter of moments.

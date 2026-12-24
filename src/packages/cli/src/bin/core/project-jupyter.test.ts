@@ -323,7 +323,51 @@ test("one look at a run that goes on shows what there is, and ends", async () =>
       return look === 1 ? [1] : [];
     },
   });
-  assert.equal(shown[0], "1");
+  assert.deepEqual(shown, ["1"]);
+});
+
+test("one look at a run doesn't show later output instead of what was dropped", async () => {
+  const shown = await liveView({
+    follow: false,
+    limits: { maxBatches: 2 },
+    next: ({ look, add }) => {
+      assert.ok(look < 20);
+      if (look === 1) {
+        add("1");
+        return [1];
+      }
+      add("2", "3", "4");
+    },
+  });
+  assert.deepEqual(shown, ["MISSING"]);
+});
+
+test("one look at a run of an older project shows all that there is", async () => {
+  const batch = (seq: number) => ({
+    ...{ path: "/home/user/demo.ipynb", run_id: "r", id: `r:${seq}`, seq },
+    ...{ sent_at_ms: 1, mesgs: [{ content: { text: `${seq}` } }] },
+  });
+  const run = {
+    ...{ path: "/home/user/demo.ipynb", run_id: "r", updated_at_ms: 1 },
+    batches: [batch(1), batch(2)],
+  };
+  const ops = createProjectJupyterOps({
+    resolveProjectConatClient: async () => ({
+      project: { project_id: "p", title: "" },
+      client: { dkv: async () => ({ getAll: () => ({ run }), close() {} }) },
+    }),
+  } as any);
+  const { iter } = await ops.projectJupyterLiveRunSession({
+    ctx: undefined,
+    path: run.path,
+    follow: false,
+  });
+  const shown: any[] = [];
+  for await (const mesgs of iter) shown.push(...mesgs);
+  assert.deepEqual(
+    shown.map(({ content }) => content.text),
+    ["1", "2"],
+  );
 });
 
 test("getUnseenJupyterLiveRunBatches returns unseen batches in seq order", () => {
