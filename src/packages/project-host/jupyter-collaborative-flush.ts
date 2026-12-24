@@ -380,6 +380,8 @@ export async function flushJupyterNotebook({
         parsed,
         blob_store,
       );
+      // (comparing also loads the images pasted into text cells)
+      if (authority == "conflict") await room.take();
       if (
         authority == "conflict" &&
         missing.length == 0 &&

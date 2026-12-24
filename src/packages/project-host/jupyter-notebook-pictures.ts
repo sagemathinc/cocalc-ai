@@ -173,11 +173,15 @@ export function pictureReferences(doc: DBDocument): Set<string> {
 }
 
 // The pictures that are in an .ipynb file itself, by their sha1.  add is told
-// the size of each before it is kept, and check before it is even decoded.
+// the size of each before it is kept; skip says of a size whether it is too
+// large to even decode.
 function picturesInFile(
   ipynb: any,
   wanted: Set<string>,
-  { check, add }: { check: (bytes: number) => void; add: typeof check },
+  {
+    skip,
+    add,
+  }: { skip: (bytes: number) => boolean; add: (bytes: number) => void },
 ) {
   const found = new Map<string, Uint8Array>();
   if (!Array.isArray(ipynb?.cells)) return found;
@@ -188,12 +192,16 @@ function picturesInFile(
         if (type !== "text/html" && !isPictureType(type)) continue;
         const text = Array.isArray(value) ? value.join("") : value;
         if (typeof text !== "string") continue;
-        check(
-          Buffer.byteLength(
-            text,
-            isJupyterBase64MimeType(type) ? "base64" : "utf8",
-          ),
-        );
+        if (
+          skip(
+            Buffer.byteLength(
+              text,
+              isJupyterBase64MimeType(type) ? "base64" : "utf8",
+            ),
+          )
+        ) {
+          continue;
+        }
         const bytes = outputBlobBytes(text, type);
         const hash = sha1(bytes);
         if (!wanted.has(hash) || found.has(hash)) continue;
@@ -230,18 +238,25 @@ export async function loadNotebookPictures({
 }): Promise<{ blob_store: BlobStore; missing: string[] }> {
   const wanted = pictureReferences(doc);
   let pictureBytes = 0;
-  const check = (bytes: number) => {
-    if (bytes > MAX_NOTEBOOK_PICTURES_BYTES) {
-      throw new NotebookPicturesTooLarge(notebook_path, bytes, fileBytes);
-    }
-  };
+  const tooLarge = (bytes: number) =>
+    new NotebookPicturesTooLarge(notebook_path, bytes, fileBytes);
   const add = (bytes: number) => {
     pictureBytes += bytes;
-    check(pictureBytes);
+    if (pictureBytes > MAX_NOTEBOOK_PICTURES_BYTES) {
+      throw tooLarge(pictureBytes);
+    }
+  };
+  // The largest picture in the file that is over the limit by itself.  Maybe
+  // the history doesn't have it anymore: then it doesn't matter.
+  let skipped = 0;
+  const skip = (bytes: number) => {
+    if (bytes <= MAX_NOTEBOOK_PICTURES_BYTES) return false;
+    skipped = Math.max(skipped, bytes);
+    return true;
   };
   if (wanted.size) await room?.take();
   const found = wanted.size
-    ? picturesInFile(onDisk, wanted, { check, add })
+    ? picturesInFile(onDisk, wanted, { skip, add })
     : new Map<string, Uint8Array>();
   const missing: string[] = [];
   for (const hash of wanted) {
@@ -249,12 +264,17 @@ export async function loadNotebookPictures({
     // The store can't tell a size without sending the bytes, so they are
     // counted one picture at a time.
     const bytes = await store?.get(hash);
-    if (bytes == null) {
+    // (users of the project can put anything there)
+    if (!(bytes instanceof Uint8Array)) {
       missing.push(hash);
       continue;
     }
     add(bytes.byteLength);
     found.set(hash, bytes);
+  }
+  if (missing.length && skipped) {
+    // it may well be the one in the file that was skipped
+    throw tooLarge(skipped);
   }
   const text = (hash: string, encoding: "base64" | "utf8") => {
     const bytes = found.get(hash);

@@ -523,6 +523,43 @@ describe("collecting a notebook with a picture in an output", () => {
     expect((await onDisk()) === before).toBe(true);
   });
 
+  it("counts on after a value in the store that isn't bytes", async () => {
+    const { flush, onDisk } = await closedNotebook();
+    const before = await onDisk();
+    const values: any[] = [
+      "text",
+      new Uint8Array(MAX_NOTEBOOK_PICTURES_BYTES + 1),
+    ];
+    await expect(
+      flush({ get: async () => values.shift(), close: () => {} }),
+    ).rejects.toMatchObject({ name: "NotebookPicturesTooLarge" });
+    expect(await onDisk()).toBe(before);
+  });
+
+  it("doesn't mind a large picture in the file that the history no longer has", async () => {
+    const { flush, onDisk } = await closedNotebook({
+      save: (exported) => {
+        exported.cells[0].source = ["older"];
+        exported.cells[0].outputs.push({
+          output_type: "display_data",
+          metadata: {},
+          data: {
+            "image/png": Buffer.alloc(MAX_NOTEBOOK_PICTURES_BYTES + 3).toString(
+              "base64",
+            ),
+          },
+        });
+        return JSON.stringify(exported);
+      },
+      savedLongAgo: true,
+    });
+    await flush();
+    const text = await onDisk();
+    expect(text.length).toBeLessThan(10_000);
+    expect(text).toContain("plot()");
+    expect(text).toContain(PNG.toString("base64"));
+  });
+
   it("collects a file that is newer on disk without looking for pictures", async () => {
     const { flush, onDisk, touch } = await closedNotebook();
     await touch(new Date(Date.now() + 3600_000));
