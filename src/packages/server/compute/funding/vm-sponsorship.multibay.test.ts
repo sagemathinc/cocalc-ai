@@ -107,6 +107,12 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
     mockHomes.has(account_id)
       ? { account_id, home_bay_id: mockHomes.get(account_id) }
       : undefined,
+  // The real query on the current bay's own database, loaded when first used:
+  // it finds the account's row only on its home bay.
+  localAccountRowIfHomedHere: (...args) =>
+    jest
+      .requireActual("@cocalc/server/inter-bay/accounts")
+      .localAccountRowIfHomedHere(...args),
   updateClusterAccountHomeBay: async ({ account_id, home_bay_id }) => {
     mockHomes.set(account_id, home_bay_id);
   },
