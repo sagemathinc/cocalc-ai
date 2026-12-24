@@ -42,6 +42,7 @@ import { tags } from "@lezer/highlight";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import { loadCodeMirrorLanguage } from "./codemirror-languages";
 import {
+  changesBetween,
   CodeMirrorEditJournal,
   type CodeMirrorJournalBatch,
 } from "./edit-journal";
@@ -121,6 +122,10 @@ function cursorPosition(view: EditorView): string {
   return `Ln ${line.number}, Col ${head - line.from + 1}`;
 }
 
+function labelExtension(ariaLabel: string): Extension {
+  return EditorView.contentAttributes.of({ "aria-label": ariaLabel });
+}
+
 const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
   function CodeMirrorEditor(
     {
@@ -149,6 +154,7 @@ const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
     const cleanDocumentRef = useRef<Text | undefined>(undefined);
     const suppressJournalRef = useRef(false);
     const journalRef = useRef(new CodeMirrorEditJournal(initialValue));
+    const labelCompartmentRef = useRef(new Compartment());
     const languageCompartmentRef = useRef(new Compartment());
     const lineNumbersCompartmentRef = useRef(new Compartment());
     const readOnlyCompartmentRef = useRef(new Compartment());
@@ -175,11 +181,9 @@ const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
       () => ({
         acknowledgeJournal: (value) => {
           const view = viewRef.current;
-          if (view && view.state.doc.toString() !== value) {
-            view.dispatch({
-              changes: { from: 0, to: view.state.doc.length, insert: value },
-            });
-          }
+          const changes =
+            view && changesBetween(view.state.doc.toString(), value);
+          if (changes) view.dispatch({ changes });
           journalRef.current.reset(value);
           if (view) cleanDocumentRef.current = view.state.doc;
           callbacksRef.current.onDirtyChange(false);
@@ -198,16 +202,14 @@ const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
         rebaseValue: (base, value) => {
           const view = viewRef.current;
           initialValueRef.current = value;
-          if (view && view.state.doc.toString() !== value) {
+          const changes =
+            view && changesBetween(view.state.doc.toString(), value);
+          if (changes) {
             suppressJournalRef.current = true;
             try {
               view.dispatch({
                 annotations: Transaction.addToHistory.of(false),
-                changes: {
-                  from: 0,
-                  to: view.state.doc.length,
-                  insert: value,
-                },
+                changes,
               });
             } finally {
               suppressJournalRef.current = false;
@@ -269,8 +271,8 @@ const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
           ...historyKeymap,
           indentWithTab,
         ]),
+        labelCompartmentRef.current.of(labelExtension(ariaLabel)),
         EditorView.contentAttributes.of({
-          "aria-label": ariaLabel,
           "aria-multiline": "true",
           autocapitalize: "off",
           autocomplete: "off",
@@ -316,6 +318,15 @@ const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
         viewRef.current = undefined;
         view.destroy();
       };
+    }, []);
+
+    // E.g. a notebook cell has a new position. Its text has to stay.
+    useEffect(() => {
+      viewRef.current?.dispatch({
+        effects: labelCompartmentRef.current.reconfigure(
+          labelExtension(ariaLabel),
+        ),
+      });
     }, [ariaLabel]);
 
     useEffect(() => {
@@ -352,6 +363,9 @@ const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, Props>(
     }, [wrap]);
 
     useEffect(() => {
+      // The parent got this value from `rebaseValue`, or this is the first one.
+      // It may contain unsaved changes, so it isn't a new clean document.
+      if (initialValueRef.current === initialValue) return;
       initialValueRef.current = initialValue;
       const view = viewRef.current;
       if (!view) return;

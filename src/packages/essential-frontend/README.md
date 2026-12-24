@@ -298,6 +298,13 @@ collaboration, serializes writes per document, bounds patch and notebook sizes,
 and rejects stale disk baselines. It does not poll, proxy through the hub, or
 introduce a second history store.
 
+The answer to a save can get lost although the save was carried out. The client
+therefore keeps the finished request and repeats exactly that one until it has a
+definite answer. What was typed since then stays in the editor as an unsaved
+change on top of the answer and is saved under the next number. A number is
+never used for a second request, since the service would take that for a
+repetition and ignore its changes.
+
 The client checks journal-service availability once per project-host connection
 and caches the result. During a rolling deployment, an older host safely falls
 back to the existing optimistic disk write rather than making editing

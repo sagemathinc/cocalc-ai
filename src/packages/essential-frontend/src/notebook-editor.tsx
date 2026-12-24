@@ -18,6 +18,7 @@ import type { KernelStatus } from "@cocalc/conat/project/api/jupyter";
 import {
   editJournalAvailable,
   saveNotebookJournal,
+  type NotebookJournalSaveRequest,
 } from "@cocalc/conat/project/edit-journal";
 import { syncdbPath } from "@cocalc/util/jupyter/names";
 import { checked_notebook_three_way_merge } from "@cocalc/util/jupyter/merge";
@@ -34,6 +35,14 @@ import CodeMirrorEditor, {
   type CodeMirrorEditorHandle,
   type CodeMirrorShortcut,
 } from "./codemirror-editor";
+import {
+  isRefusedSave,
+  JournalSaves,
+  SaveNeedsReview,
+  UNCONFIRMED_MERGE,
+  UNCONFIRMED_SAVE,
+  wasSavedBeforeConflict,
+} from "./journal-saves";
 import type { UltraliteSession } from "./session";
 import {
   NotebookMarkdownCell,
@@ -97,6 +106,20 @@ function normalizeNotebook(notebook: NotebookDocument): NotebookDocument {
 
 function serializeNotebook(notebook: NotebookDocument): string {
   return `${JSON.stringify(notebook, null, 1)}\n`;
+}
+
+/** Whether two notebooks have the same cells with the same text. The service
+ * writes the rest, e.g. the metadata, in its own way. */
+function sameCells(left: string, right: string): boolean {
+  const key = (contents: string) =>
+    JSON.stringify(
+      parseNotebook(contents).cells.map((cell) => [
+        cell.id,
+        cell.cell_type,
+        cellInput(cell),
+      ]),
+    );
+  return key(left) === key(right);
 }
 
 function boundedText(value: unknown): string {
@@ -284,6 +307,8 @@ function NotebookEditor(
   const [dirty, setDirty] = useState(false);
   const [editRevision, setEditRevision] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const [refusedRevision, setRefusedRevision] = useState<number>();
   const [running, setRunning] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [mergeNeedsReview, setMergeNeedsReview] = useState(false);
@@ -311,8 +336,7 @@ function NotebookEditor(
   const pendingCellRebases = useRef(
     new Map<string, { base: string; value: string }>(),
   );
-  const journalId = useRef(crypto.randomUUID());
-  const journalSequence = useRef(0);
+  const saves = useRef(new JournalSaves<NotebookJournalSaveRequest>());
   const completedLiveRunIds = useRef(new Set<string>());
   const directRunId = useRef<string | undefined>(undefined);
   const dirtyRef = useRef(dirty);
@@ -321,8 +345,10 @@ function NotebookEditor(
   const projectApi = useRef<
     Awaited<ReturnType<UltraliteSession["openProjectApi"]>>["api"] | undefined
   >(undefined);
+  const notebookRef = useRef(notebook);
   dirtyRef.current = dirty;
   runningRef.current = running;
+  notebookRef.current = notebook;
   const runningCellIndex = notebook.cells.findIndex(
     ({ id }) => id === runningCell,
   );
@@ -418,6 +444,9 @@ function NotebookEditor(
           local: notebook,
           remote: remoteNotebook,
         });
+        if (!result.clean && saves.current.unconfirmed) {
+          return { clean: false, message: UNCONFIRMED_MERGE };
+        }
         if (!result.clean) {
           setConflict(true);
           setError(
@@ -429,6 +458,10 @@ function NotebookEditor(
             message:
               "Automatic notebook merging was unsafe. Your draft was retained unchanged.",
           };
+        }
+        if (remoteContents !== baseContents) {
+          saves.current.abandon();
+          setUnconfirmed(false);
         }
         const remoteCells = new Map(
           remoteNotebook.cells.flatMap((cell) =>
@@ -478,66 +511,181 @@ function NotebookEditor(
     markEdited();
   };
 
-  const saveCandidate = async (candidate: NotebookDocument) => {
-    const contents = serializeNotebook(candidate);
-    let savedContents = contents;
-    let savedNotebook = candidate;
-    let savedWithJournal = false;
+  const openJournal = async () => {
     if (
-      project.host_id &&
-      session.accountId &&
-      typeof session.openProjectHost === "function"
+      !project.host_id ||
+      !session.accountId ||
+      typeof session.openProjectHost !== "function"
     ) {
-      const opened = await session.openProjectHost(
-        project.project_id,
-        project.host_id,
+      return;
+    }
+    const { client } = await session.openProjectHost(
+      project.project_id,
+      project.host_id,
+    );
+    const target = {
+      client,
+      account_id: session.accountId,
+      project_id: project.project_id,
+    };
+    if (!(await editJournalAvailable(target))) return;
+    return async (request: NotebookJournalSaveRequest) =>
+      (await saveNotebookJournal({ ...target, request })).contents;
+  };
+
+  // `sent` was saved, and `saved` is the file now. Changes since then, e.g. of
+  // the text or the order of cells, stay in the draft as unsaved ones.
+  const acceptSaved = (
+    sent: string,
+    saved: string,
+    local: NotebookDocument,
+  ): { notebook: NotebookDocument; unsaved: boolean } => {
+    const localContents = serializeNotebook(local);
+    const savedNotebook = parseNotebook(saved);
+    if (localContents === sent) {
+      for (const cell of savedNotebook.cells) {
+        if (!cell.id) continue;
+        cellEditors.current.get(cell.id)?.acknowledgeJournal(cellInput(cell));
+      }
+      setBaseContents(saved);
+      setNotebook(savedNotebook);
+      setDirty(false);
+      setConflict(false);
+      setMergeNeedsReview(false);
+      onSaved?.(savedNotebook, saved);
+      return { notebook: savedNotebook, unsaved: false };
+    }
+    const result = checked_notebook_three_way_merge({
+      base: parseNotebook(sent),
+      local: parseNotebook(localContents),
+      remote: savedNotebook,
+    });
+    if (!result.clean) {
+      setBaseContents(sent);
+      throw new SaveNeedsReview(
+        "Your earlier changes were saved. Somebody else changed the same cell or notebook setting as your later changes, so these can't be merged automatically. Your draft is unchanged; use Full CoCalc to resolve the conflict.",
+        true,
       );
-      const cell_patches = candidate.cells.flatMap((cell) => {
-        if (!cell.id) return [];
-        const batch = cellEditors.current.get(cell.id)?.getJournalBatch();
-        return batch ? [{ cell_id: cell.id, patch: batch.patch }] : [];
-      });
-      if (
-        await editJournalAvailable({
-          client: opened.client,
-          account_id: session.accountId,
-          project_id: project.project_id,
-        })
-      ) {
-        const response = await saveNotebookJournal({
-          client: opened.client,
-          account_id: session.accountId,
-          project_id: project.project_id,
+    }
+    const savedCells = new Map(
+      savedNotebook.cells.map((cell) => [cell.id, cell] as const),
+    );
+    for (const cell of result.merged.cells) {
+      if (!cell.id) continue;
+      cellEditors.current
+        .get(cell.id)
+        ?.rebaseValue(
+          sourceText(savedCells.get(cell.id)?.source),
+          cellInput(cell),
+        );
+    }
+    setBaseContents(saved);
+    setNotebook(cloneNotebook(result.merged));
+    setDirty(result.dirty);
+    setConflict(false);
+    setMergeNeedsReview(false);
+    onSaved?.(savedNotebook, saved);
+    if (result.dirty && saved !== sent && !sameCells(saved, sent)) {
+      throw new SaveNeedsReview(
+        "Your earlier changes were saved, together with changes of somebody else. Review the result, then save your later changes.",
+        false,
+      );
+    }
+    return { notebook: result.merged, unsaved: result.dirty };
+  };
+
+  const saveCandidate = async (
+    draft: NotebookDocument,
+  ): Promise<{
+    contents: string;
+    notebook: NotebookDocument;
+    unsaved: boolean;
+  }> => {
+    // A repeated save has to find the same cells again.
+    if (notebook.cells.some(({ id }) => !id)) setNotebook(draft);
+    const saver = saves.current;
+    const repeated = saver.unconfirmed;
+    let candidate = draft;
+    let currentBase = baseContents;
+    let sending = repeated;
+    let shown = notebookRef.current;
+    // Cells can be added, moved and deleted while the answer is awaited.
+    const latest = () =>
+      notebookRef.current === shown
+        ? candidate
+        : normalizeNotebook(notebookRef.current);
+    try {
+      const journal = await openJournal();
+      if (repeated && journal) {
+        currentBase = await saver.send(repeated, journal);
+        const accepted = acceptSaved(repeated.sent, currentBase, latest());
+        if (!accepted.unsaved) return { contents: currentBase, ...accepted };
+        candidate = normalizeNotebook(accepted.notebook);
+        shown = notebookRef.current;
+      }
+      const contents = serializeNotebook(candidate);
+      if (journal) {
+        const cell_patches = candidate.cells.flatMap((cell) => {
+          if (!cell.id) return [];
+          const batch = cellEditors.current.get(cell.id)?.getJournalBatch();
+          return batch ? [{ cell_id: cell.id, patch: batch.patch }] : [];
+        });
+        sending = {
           request: {
             path,
-            base_sha256: await sha256Text(baseContents),
-            journal_id: journalId.current,
-            sequence: journalSequence.current,
+            base_sha256: await sha256Text(currentBase),
+            ...saver.nextBatch(),
             contents,
             cell_patches,
           },
-        });
-        journalSequence.current += 1;
-        savedContents = response.contents;
-        savedNotebook = parseNotebook(savedContents);
-        savedWithJournal = true;
-        for (const cell of savedNotebook.cells) {
-          if (!cell.id) continue;
-          cellEditors.current.get(cell.id)?.acknowledgeJournal(cellInput(cell));
-        }
+          sent: contents,
+        };
+        const saved = await saver.send(sending, journal);
+        return { contents: saved, ...acceptSaved(contents, saved, latest()) };
       }
-    }
-    if (!savedWithJournal) {
-      await filesystem.writeFileIfUnchanged(path, contents, baseContents, true);
+      await filesystem.writeFileIfUnchanged(path, contents, currentBase, true);
+      saver.abandon();
       for (const editor of cellEditors.current.values()) editor.markClean();
+      setBaseContents(contents);
+      setNotebook(candidate);
+      setDirty(false);
+      setConflict(false);
+      setMergeNeedsReview(false);
+      onSaved?.(candidate, contents);
+      return { contents, notebook: candidate, unsaved: false };
+    } catch (err: any) {
+      if (err?.code === "ETAG_MISMATCH") {
+        saver.abandon();
+        if (sending && wasSavedBeforeConflict(err)) {
+          setBaseContents(sending.sent);
+        }
+      } else if (isRefusedSave(err)) {
+        setRefusedRevision(editRevision);
+      }
+      throw err;
+    } finally {
+      setUnconfirmed(saver.unconfirmed != null);
     }
-    setBaseContents(savedContents);
-    setNotebook(savedNotebook);
-    setDirty(false);
-    setConflict(false);
-    setMergeNeedsReview(false);
-    onSaved?.(savedNotebook, savedContents);
-    return savedContents;
+  };
+
+  /** Shows the result of a save that is done, but needs a look. */
+  const showReview = (err: SaveNeedsReview) => {
+    if (err.conflict) {
+      recordUltraliteOutcome("notebook_execute", "save_conflict");
+      setConflict(true);
+      onExternalConflict?.();
+      setError(err.message);
+    } else {
+      setMergeNeedsReview(true);
+      setNotice(err.message);
+    }
+  };
+
+  const saveError = (err: any): string => {
+    const message = err instanceof Error ? err.message : `${err}`;
+    return saves.current.unconfirmed
+      ? `${UNCONFIRMED_SAVE} (${message})`
+      : message;
   };
 
   const save = async () => {
@@ -546,7 +694,7 @@ function NotebookEditor(
       saving ||
       running ||
       conflict ||
-      externalChanged ||
+      (externalChanged && !saves.current.unconfirmed) ||
       !dirty
     ) {
       return;
@@ -555,10 +703,14 @@ function NotebookEditor(
     setError(undefined);
     setNotice(undefined);
     try {
-      await saveCandidate(normalizeNotebook(notebook));
-      setNotice("Notebook saved.");
+      const { unsaved } = await saveCandidate(normalizeNotebook(notebook));
+      if (!unsaved) setNotice("Notebook saved.");
       recordUltraliteOutcome("notebook_execute", "file_save");
     } catch (err: any) {
+      if (err instanceof SaveNeedsReview) {
+        showReview(err);
+        return;
+      }
       recordUltraliteFailure("notebook_execute", err);
       if (err?.code === "ETAG_MISMATCH") {
         setConflict(true);
@@ -567,10 +719,10 @@ function NotebookEditor(
       }
       setError(
         err?.code === "ETAG_MISMATCH"
-          ? "This notebook changed on the server. Your draft was not written; reload it or resolve the conflict in full CoCalc."
-          : err instanceof Error
-            ? err.message
-            : `${err}`,
+          ? wasSavedBeforeConflict(err)
+            ? "Your changes up to the last save were written, and then this notebook changed on the server. Your draft is unchanged; reload it or resolve the conflict in full CoCalc."
+            : "This notebook changed on the server. Your draft was not written; reload it or resolve the conflict in full CoCalc."
+          : saveError(err),
       );
     } finally {
       setSaving(false);
@@ -582,8 +734,9 @@ function NotebookEditor(
       !saving &&
       !running &&
       !conflict &&
-      !externalChanged &&
+      (!externalChanged || unconfirmed) &&
       !mergeNeedsReview &&
+      refusedRevision !== editRevision &&
       !readOnly,
     revision: editRevision,
     save,
@@ -799,17 +952,27 @@ function NotebookEditor(
     let completed = false;
     let detached = false;
     try {
+      let candidate = normalizeNotebook(notebookCandidate);
+      let currentBase = baseContents;
+      let resolved = false;
+      const cellIds = indexes.map((index) => candidate.cells[index]?.id);
+      if (saves.current.unconfirmed) {
+        // The newer notebook on the server may be our own.
+        const saved = await saveCandidate(candidate);
+        candidate = normalizeNotebook(saved.notebook);
+        currentBase = saved.contents;
+        resolved = true;
+      }
       const latest = asText(
         (await filesystem.readFile(path, "utf8")) as string | Uint8Array,
       );
-      if (latest !== baseContents) {
+      if (latest !== currentBase) {
         throw Object.assign(new Error("Notebook changed on the server."), {
           code: "ETAG_MISMATCH",
         });
       }
-      const candidate = normalizeNotebook(notebookCandidate);
       const candidateContents = serializeNotebook(candidate);
-      if (dirty || candidateContents !== baseContents) {
+      if (!resolved && (dirty || candidateContents !== currentBase)) {
         await saveCandidate(candidate);
       } else {
         setNotebook(candidate);
@@ -837,8 +1000,8 @@ function NotebookEditor(
       await client.socket.waitUntilReady(30_000);
       setKernelStatus("running");
       directRunId.current = runId;
-      const inputs = indexes
-        .map((index) => candidate.cells[index])
+      const inputs = cellIds
+        .map((id) => candidate.cells.find((cell) => cell.id === id)!)
         .filter((cell) => cell?.cell_type === "code")
         .map((cell) => ({ id: cell.id!, input: cellInput(cell) }));
       const iterator = await client.run(inputs, {
@@ -894,6 +1057,11 @@ function NotebookEditor(
       recordEssentialDiagnostic("notebook", "run_completed");
       recordUltraliteOutcome("notebook_execute", "notebook_execute");
     } catch (err: any) {
+      if (err instanceof SaveNeedsReview) {
+        showReview(err);
+        setKernelStatus("idle");
+        return;
+      }
       recordEssentialDiagnostic("notebook", "run_failed", {
         accepted,
         ...essentialDiagnosticErrorDetails(err),
@@ -917,9 +1085,7 @@ function NotebookEditor(
       setError(
         err?.code === "ETAG_MISMATCH"
           ? "This notebook changed on the server. Nothing was executed or overwritten; reload before continuing."
-          : err instanceof Error
-            ? err.message
-            : `${err}`,
+          : saveError(err),
       );
     } finally {
       if (directRunId.current === runId) directRunId.current = undefined;
@@ -989,7 +1155,7 @@ function NotebookEditor(
     .map((cell, index) => (cell.cell_type === "code" ? index : -1))
     .filter((index) => index >= 0);
   const codeLanguage = notebookCodeLanguage(notebook);
-  const diskBlocked = conflict || externalChanged;
+  const diskBlocked = conflict || (externalChanged && !unconfirmed);
   const toggleLineNumbers = () => {
     setLineNumbers((current) => {
       const next = !current;

@@ -17,7 +17,11 @@ export interface CodeMirrorJournalBatch {
   patch: CompressedPatch;
 }
 
-function changesBetween(base: string, value: string): ChangeSet | undefined {
+/** The smallest changes, so that a cursor outside of them stays in place. */
+export function changesBetween(
+  base: string,
+  value: string,
+): ChangeSet | undefined {
   if (base === value) return;
   const changes: Array<{ from: number; to: number; insert: string }> = [];
   let cursor = 0;
