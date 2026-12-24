@@ -417,24 +417,27 @@ the last good save.
 - **From when it counts.** While a paid stop waits, the end of the paid time is stored
   (`stop_paid_until`), and the time to call again is never later than that. The unpaid time
   counts from there, however late the call comes, and also if the stop is cancelled or the
-  owner agrees to it before anybody looked. If somebody has added credit by then, nothing
-  was unpaid.
+  owner agrees to it before anybody looked. Whoever ends the stop asks first who pays. If
+  somebody has added credit by then, nothing was unpaid. If that can't be found out, only
+  the time counts that was known to be unpaid before.
 - **Midnight.** A stop that goes on over midnight stays with the day when its unpaid time
   began.
 - **One extra try a day.** A second stop on the same day goes on where the first one ended.
   If the time is used up, it still gets one try of at most 10 minutes (and at most $5), so
   that a save that works is made. That is once per VM and day (`unpaid_try_day`), else each
-  small credit that is added and used up would bring another one. After that the server
-  stops at once when nobody pays. A try that begins just before the credit ends goes on
+  small credit that is added and used up would bring another one. **After that, a further
+  stop on that day that nobody pays for ends without any try**, and what changed since the
+  timer's last good save is lost. The owner has to be told so in advance. A try that begins just before the credit ends goes on
   after it for as long.
 - **Nobody can say who pays:** the server isn't stopped, and that is asked again within
-  2 minutes.
+  2 minutes. An error, or no answer within 10 seconds, is the same.
 
 This relies on the caller: a server that nobody pays for must not be started again.
 
 ### What the caller must do
 
-- say how long the server is paid (`paidTimeLeft`) and what it costs its payer;
+- say how long the server is paid (`paidTimeLeft`; `undefined` if that can't be found out)
+  and what it costs its payer;
 - answer `stillWanted` under the lock that a start takes. After that, a start waits
   until the server is deleted, or until the result isn't `stop`. It is asked before the
   first `stop`, also when the owner has agreed or nobody pays: the owner may have started
@@ -451,7 +454,8 @@ This relies on the caller: a server that nobody pays for must not be started aga
   throws, because "nothing to save" would allow a deletion;
 - keep the deletion of a volume apart from a normal stop: a volume that is being deleted
   has nothing to save, and is not let go;
-- tell the owner, and the admins, when changes were lost (`because: "no-credit"`).
+- tell the owner, and the admins, when changes were lost (`because: "no-credit"`), and the
+  owner in advance that this can happen (see [the limit](#the-limit-without-credit)).
 
 ## Notices
 
