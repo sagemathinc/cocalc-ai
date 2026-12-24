@@ -39,7 +39,7 @@ jest.mock("@cocalc/server/messages/send", () => ({
   url: jest.fn(async () => "https://example.test/settings/payments"),
 }));
 
-import { __test__ } from "./maintain-auto-balance";
+import maintainAutoBalance, { __test__ } from "./maintain-auto-balance";
 
 const ACCOUNT_ID = "11111111-1111-4111-8111-111111111111";
 const PERIODS = ["day", "week", "month"] as const;
@@ -109,4 +109,107 @@ describe("automatic deposit rolling limits", () => {
       expect(result.reason).toContain("threshold of $100.00 would be exceeded");
     },
   );
+});
+
+describe("a round that handles only some of the accounts", () => {
+  const A = "11111111-1111-4111-8111-111111111111";
+  const B = "22222222-2222-4222-8222-222222222222";
+  const C = "33333333-3333-4333-8333-333333333333";
+  let auto_balances: { [account_id: string]: any };
+
+  // The accounts whose balance is low, and what is written back.
+  beforeEach(() => {
+    jest.clearAllMocks();
+    auto_balances = { [A]: config("day"), [B]: config("day") };
+    getBalanceMock.mockResolvedValue(5);
+    getAllOpenPaymentsMock.mockResolvedValue({ data: [] });
+    createPaymentIntentMock.mockResolvedValue({});
+    sendMock.mockResolvedValue(undefined);
+    queryMock.mockImplementation(async (sql: string, params: any[] = []) => {
+      if (sql.includes("UPDATE")) {
+        const [account_id, reason] = params;
+        const time = sql.includes("'time'") ? params.at(-1) : undefined;
+        Object.assign(auto_balances[account_id], {
+          reason,
+          ...(time != null ? { time } : {}),
+        });
+        return { rows: [] };
+      }
+      if (sql.includes("purchases.cost IS NULL")) return { rows: [] };
+      if (sql.includes("service='auto-credit'")) {
+        // A is at its limit
+        return {
+          rows: params[0] === A ? [{ time: new Date(), cost: -100 }] : [],
+        };
+      }
+      return {
+        rows: Object.entries(auto_balances).map(
+          ([account_id, auto_balance]) => ({
+            account_id,
+            auto_balance: { ...auto_balance },
+          }),
+        ),
+      };
+    });
+  });
+
+  const deposits = () =>
+    createPaymentIntentMock.mock.calls.map(([{ account_id }]) => account_id);
+
+  it("goes on with the next account when the first is at its limit", async () => {
+    await maintainAutoBalance({ max_accounts: 1 });
+    expect(auto_balances[A].reason).toContain("would be exceeded");
+    expect(deposits()).toEqual([]);
+    await maintainAutoBalance({ max_accounts: 1 });
+    expect(deposits()).toEqual([B]);
+  });
+
+  it("goes on with the next account when the first gives an error", async () => {
+    getBalanceMock.mockImplementation(async ({ account_id }) => {
+      if (account_id === A) throw new Error("x".repeat(5000));
+      return 5;
+    });
+    await maintainAutoBalance({ max_accounts: 1 });
+    expect(auto_balances[A].reason).toMatch(/^ERROR: /);
+    expect(auto_balances[A].reason.length).toBe(1024);
+    await maintainAutoBalance({ max_accounts: 1 });
+    expect(deposits()).toEqual([B]);
+  });
+
+  it("takes the longest not tried first, and before it who was never tried", async () => {
+    auto_balances = {
+      [A]: { ...config("day"), time: 2000 },
+      [B]: { ...config("day"), time: 1000 },
+      [C]: config("day"),
+    };
+    await maintainAutoBalance({ max_accounts: 2 });
+    expect(deposits()).toEqual([C, B]);
+  });
+
+  it("handles several accounts, and one deposit that fails doesn't stop it", async () => {
+    auto_balances = { [B]: config("day"), [C]: config("day") };
+    createPaymentIntentMock.mockRejectedValueOnce(new Error("card declined"));
+    await maintainAutoBalance({ max_accounts: 25 });
+    expect(deposits()).toEqual([B, C]);
+    expect(auto_balances[B].reason).toContain("card declined");
+    expect(auto_balances[C].reason).toContain("Deposit");
+  });
+
+  it("starts with no further account when the time is up", async () => {
+    auto_balances = { [B]: config("day"), [C]: config("day") };
+    const now = jest.spyOn(Date, "now");
+    try {
+      let t = 1_000_000;
+      now.mockImplementation(() => t);
+      createPaymentIntentMock.mockImplementation(async () => {
+        t += 30_000;
+      });
+      await maintainAutoBalance({ max_accounts: 25, max_ms: 30_000 });
+      expect(deposits()).toEqual([B]);
+      await maintainAutoBalance({ max_accounts: 25, max_ms: 30_000 });
+      expect(deposits()).toEqual([B, C]);
+    } finally {
+      now.mockRestore();
+    }
+  });
 });

@@ -21,9 +21,28 @@ import { billingAccountsTable } from "@cocalc/server/purchases/billing-account";
 
 const logger = getLogger("purchase:maintain-auto-balance");
 
+// Longest not tried first, never tried before all others. So an account that
+// can't get a deposit now (at its limit, an open payment, an error) doesn't keep
+// the others waiting when a round only handles some of the accounts.
+function longestNotTriedFirst(auto_balances: {
+  [account_id: string]: AutoBalance;
+}): string[] {
+  const time = (account_id: string) =>
+    Number(auto_balances[account_id].time) || 0;
+  return Object.keys(auto_balances).sort(
+    (a, b) => time(a) - time(b) || a.localeCompare(b),
+  );
+}
+
 export default async function maintainAutoBalance({
   max_accounts = Number.POSITIVE_INFINITY,
-}: { max_accounts?: number } = {}) {
+  max_ms = Number.POSITIVE_INFINITY,
+}: {
+  max_accounts?: number;
+  // start with no further account after this time
+  max_ms?: number;
+} = {}) {
+  const started = Date.now();
   logger.debug("maintainAutoBalance");
   const pool = getPool();
   const accountTable = billingAccountsTable();
@@ -87,7 +106,14 @@ export default async function maintainAutoBalance({
   const limit = Number.isFinite(max_accounts)
     ? Math.max(0, Math.floor(max_accounts))
     : Number.POSITIVE_INFINITY;
-  for (const account_id of [...accounts].sort().slice(0, limit)) {
+  for (const account_id of longestNotTriedFirst(auto_balances).slice(
+    0,
+    limit,
+  )) {
+    if (Date.now() - started >= max_ms) {
+      logger.debug("maintainAutoBalance: out of time; the rest is next");
+      break;
+    }
     try {
       await registerBillingAuthorityAccount(account_id);
       const { reason, status } = await update({
@@ -123,10 +149,11 @@ export default async function maintainAutoBalance({
         await pool.query(
           `
           UPDATE ${accountTable}
-            SET auto_balance = auto_balance || jsonb_build_object('reason', $2::text)
+            SET auto_balance = auto_balance || jsonb_build_object('reason', $2::text, 'time', $3::numeric)
             WHERE account_id = $1
           `,
-          [account_id, `ERROR: ${err}`],
+          // a longer reason would make auto_balance invalid
+          [account_id, `ERROR: ${err}`.slice(0, 1024), Date.now()],
         );
       } catch (_err) {}
     }
