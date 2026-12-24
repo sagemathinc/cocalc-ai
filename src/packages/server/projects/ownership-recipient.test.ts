@@ -5,6 +5,8 @@ const remoteUsage = jest.fn();
 const directory = jest.fn();
 const remote = jest.fn();
 const remoteStatus = jest.fn();
+const connect = jest.fn();
+const hardDeleteProject = jest.fn();
 const remoteClient = jest.fn((_opts: any) => ({
   getOwnershipRecipientStatus: remoteStatus,
   assertOwnershipRecipient: remote,
@@ -12,7 +14,19 @@ const remoteClient = jest.fn((_opts: any) => ({
 }));
 jest.mock("@cocalc/database/pool", () => ({
   __esModule: true,
-  default: () => ({ query }),
+  default: () => ({ query, connect }),
+}));
+jest.mock("@cocalc/server/projects/hard-delete", () => ({
+  hardDeleteProject: (...args) => hardDeleteProject(...args),
+}));
+jest.mock("@cocalc/server/project-host/control", () => ({
+  syncProjectUsersOnHost: jest.fn(),
+}));
+jest.mock("@cocalc/server/account/feed", () => ({
+  publishAccountFeedEventBestEffort: jest.fn(),
+}));
+jest.mock("@cocalc/server/account/project-feed", () => ({
+  publishProjectAccountFeedEventsBestEffort: jest.fn(),
 }));
 jest.mock("@cocalc/server/bay-config", () => ({
   getConfiguredBayId: () => "home",
@@ -47,6 +61,7 @@ import {
   getOwnershipRecipientStatus,
   getOwnershipRecipientStatusLocal,
 } from "./ownership-recipient";
+import { disposeOwnedProjectsForAccountDeletion } from "./ownership";
 
 const opts = {
   account_id: "recipient",
@@ -180,6 +195,60 @@ describe("the status of an account", () => {
     remoteStatus.mockResolvedValue("active");
     await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
   });
+
+  it.each(["deleted", "active", "banned"])(
+    "is an error if two bays say that they are its home, also if both say %s",
+    async (status) => {
+      directory.mockResolvedValue(null);
+      query.mockResolvedValue({
+        rows: [
+          {
+            home_bay_id: "home",
+            deleted: status === "deleted",
+            banned: status === "banned",
+          },
+        ],
+      });
+      remoteStatus.mockResolvedValue(status);
+      await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
+    },
+  );
+
+  it.each([undefined, null, "", "other"])(
+    "is an error if its home bay answers %j",
+    async (status) => {
+      directory.mockResolvedValue({ home_bay_id: "remote" });
+      remoteStatus.mockResolvedValue(status);
+      await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("known");
+    },
+  );
+
+  it.each(["deleted", "active"])(
+    "stops the deletion of the owner's account if two bays say %s: the project isn't transferred or deleted",
+    async (status) => {
+      const owner = "11111111-1111-4111-8111-111111111111";
+      const collaborator = "22222222-2222-4222-8222-222222222222";
+      const project = {
+        project_id: "33333333-3333-4333-8333-333333333333",
+        users: {
+          [owner]: { group: "owner" },
+          [collaborator]: { group: "collaborator" },
+        },
+      };
+      directory.mockResolvedValue(null);
+      query.mockImplementation(async (sql: string) => ({
+        rows: sql.includes("FROM accounts")
+          ? [{ home_bay_id: "home", deleted: status === "deleted" }]
+          : [project],
+      }));
+      remoteStatus.mockResolvedValue(status);
+      await expect(
+        disposeOwnedProjectsForAccountDeletion(owner),
+      ).rejects.toThrow(`the status of account ${collaborator} isn't known`);
+      expect(hardDeleteProject).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    },
+  );
 
   it("is an error when it isn't known", async () => {
     directory.mockResolvedValue({ home_bay_id: "remote" });

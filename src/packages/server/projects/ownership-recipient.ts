@@ -140,16 +140,19 @@ export async function getOwnershipRecipientStatus(
       bays.add(bay_id);
     }
   }
-  const answers = new Set(
-    await Promise.all(
-      [...bays].map((bay_id) =>
-        getOwnershipRecipientStatusOnBay(account_id, bay_id),
-      ),
+  // One reply per bay. Two bays that both claim the account are an error, also
+  // if they say the same.
+  const replies = await Promise.all(
+    [...bays].map((bay_id) =>
+      getOwnershipRecipientStatusOnBay(account_id, bay_id),
     ),
   );
-  answers.delete("not-home");
+  const answers = replies.filter((status) => status !== "not-home");
   const [status] = answers;
-  if (answers.size !== 1 || status === "not-home") {
+  if (
+    answers.length !== 1 ||
+    !["active", "banned", "deleted"].includes(status)
+  ) {
     throw new Error(
       `the status of account ${account_id} isn't known; try again later`,
     );
