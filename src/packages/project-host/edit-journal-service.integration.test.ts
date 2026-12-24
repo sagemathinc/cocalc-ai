@@ -23,6 +23,7 @@ import {
 } from "@cocalc/backend/conat/test/sync-doc/setup";
 import { editJournalSubject } from "@cocalc/conat/project/edit-journal";
 import { make_patch } from "@cocalc/util/dmp";
+import { syncdbPath } from "@cocalc/util/jupyter/names";
 import { initProjectEditJournalService } from "./edit-journal-service";
 
 const mockFs: { service?: string } = {};
@@ -36,8 +37,17 @@ jest.mock("@cocalc/conat/files/fs", () => {
   };
 });
 
-// the service's own documents
+// the service's own documents, and which were reconciled with the disk
 const mockDocuments: any[] = [];
+const mockReconciled: any[] = [];
+const mockTrack = (doc: any) => {
+  mockDocuments.push(doc);
+  const { reconcileTrustedDisk } = doc;
+  doc.reconcileTrustedDisk = async () => {
+    mockReconciled.push(doc);
+    await reconcileTrustedDisk();
+  };
+};
 jest.mock("@cocalc/sync/editor/string/sync", () => {
   const actual = jest.requireActual("@cocalc/sync/editor/string/sync");
   return {
@@ -45,7 +55,20 @@ jest.mock("@cocalc/sync/editor/string/sync", () => {
     SyncString: class extends actual.SyncString {
       constructor(opts: any) {
         super(opts);
-        if (opts.trustedAccountId) mockDocuments.push(this);
+        if (opts.trustedAccountId) mockTrack(this);
+      }
+    },
+  };
+});
+
+jest.mock("@cocalc/sync/editor/db", () => {
+  const actual = jest.requireActual("@cocalc/sync/editor/db");
+  return {
+    ...actual,
+    SyncDB: class extends actual.SyncDB {
+      constructor(opts: any) {
+        super(opts);
+        if (opts.trustedAccountId) mockTrack(this);
       }
     },
   };
@@ -209,14 +232,68 @@ describe("a save that fails in the edit history", () => {
       return commit.call(session, next, opts);
     };
     try {
-      await expect(save()).rejects.toThrow(/^not saved: the edit history/);
+      await expect(save()).rejects.toThrow(
+        /^Not saved. Your change is only on this page/,
+      );
     } finally {
       session.commit = commit;
       doc.patchflowCodec.makePatch = makePatch;
     }
     expect(await read(FILE)).toBe(old);
     // the light editor repeats a save that failed, with the same number
-    await expect(save()).rejects.toThrow(/^not saved: an earlier attempt/);
+    await expect(save()).rejects.toThrow(/^Not saved. An earlier attempt/);
     expect(await read(FILE)).toBe(old);
+  });
+});
+
+describe("the file of the edit history", () => {
+  it("is reconciled with the history for a text file, not for a notebook", async () => {
+    const { fs, context } = project();
+    const save = { journal_id: "j", sequence: 0 };
+    const text = "one\n";
+    await fs.writeFile("a.txt", text);
+    await handlers.saveText.call(context(0), {
+      ...save,
+      path: "a.txt",
+      base_sha256: sha256(text),
+      patch: make_patch(text, "one\ntwo\n"),
+    });
+    const textDocument = mockDocuments.at(-1);
+
+    const cell = { cell_type: "raw", id: "c0", metadata: {}, source: "one" };
+    const notebook = {
+      cells: [cell],
+      metadata: {},
+      nbformat: 4,
+      nbformat_minor: 5,
+    };
+    const base = JSON.stringify(notebook);
+    await fs.writeFile("a.ipynb", base);
+    // left over from an older version
+    const old = '{"type":"cell","id":"old","input":"old"}';
+    await fs.mkdir(
+      syncdbPath("a.ipynb").split("/").slice(0, -1).join("/") || ".",
+      {
+        recursive: true,
+      },
+    );
+    await fs.writeFile(syncdbPath("a.ipynb"), old);
+    await handlers.saveNotebook.call(context(0), {
+      ...save,
+      path: "a.ipynb",
+      base_sha256: sha256(base),
+      contents: JSON.stringify({
+        ...notebook,
+        cells: [{ ...cell, source: "two" }],
+      }),
+      cell_patches: [],
+    });
+    const notebookDocument = mockDocuments.at(-1);
+
+    expect(notebookDocument).not.toBe(textDocument);
+    expect(mockReconciled).toContain(textDocument);
+    expect(mockReconciled).not.toContain(notebookDocument);
+    expect(notebookDocument.get({ type: "cell" }).size).toBe(1);
+    expect(`${await fs.readFile(syncdbPath("a.ipynb"), "utf8")}`).toBe(old);
   });
 });

@@ -237,13 +237,13 @@ describe("a commit after which the document isn't what was to be saved", () => {
     try {
       await expect(
         a.commitExactPatch(make_patch(both, next), { meta }),
-      ).rejects.toThrow(/^not saved: the edit history has not become/);
+      ).rejects.toThrow(/^Not saved. Your change is only on this page/);
     } finally {
       session.commit = commit;
       a.patchflowCodec.makePatch = makePatch;
     }
     expect(a.to_str()).toBe(session.getDocument().to_str());
-    const damaged = /^not saved: an earlier attempt of this save is damaged/;
+    const damaged = /^Not saved. An earlier attempt of this save is damaged/;
     expect(() => a.hasEditJournalCommit(journal(0))).toThrow(damaged);
     expect(a.hasEditJournalCommit(journal(1))).toBe(false);
     // also after a restart, by the recorded hash

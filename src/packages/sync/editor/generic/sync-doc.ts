@@ -5864,7 +5864,7 @@ export class SyncDoc extends EventEmitter {
         this.doc = session.getDocument() as Document;
         this.last = this.doc;
         throw new Error(
-          "not saved: the edit history has not become what was to be saved; the file was left as it is",
+          "Not saved. Your change is only on this page: copy it, then reload the page and check the file before you go on.",
         );
       }
     }
@@ -5909,7 +5909,7 @@ export class SyncDoc extends EventEmitter {
       session.verifyValue(time) !== "mismatch";
     if (entries.some(isGood)) return true;
     throw new Error(
-      "not saved: an earlier attempt of this save is damaged in the edit history; the file was left as it is",
+      "Not saved. An earlier attempt of this save is damaged in the edit history. Your change is only on this page: copy it, then reload the page and check the file before you go on. Earlier versions are in TimeTravel.",
     );
   };
 
