@@ -15,6 +15,10 @@ import {
 } from "@cocalc/util/ai/external-credential-profiles";
 import { getMasterConatClient } from "../master-conat-client";
 import { getLocalHostId } from "../sqlite/hosts";
+import {
+  CredentialRevokedError,
+  credentialLookupError,
+} from "./credential-http-relay";
 import { packClaudeSubscriptionToken } from "./claude-subscription-token";
 
 // Connected Claude subscriptions per account. A token cannot reveal its Claude
@@ -67,6 +71,8 @@ export async function getClaudeSubscriptionCredential(options: {
       },
     ],
     timeout: 15_000,
+  }).catch((err) => {
+    throw credentialLookupError(err);
   });
   if (
     credential?.id !== credentialId ||
@@ -74,7 +80,9 @@ export async function getClaudeSubscriptionCredential(options: {
       CLAUDE_SUBSCRIPTION_PROFILE_ID ||
     typeof credential.payload !== "string"
   )
-    throw Error("Claude subscription credential is unavailable or revoked");
+    throw new CredentialRevokedError(
+      "Claude subscription credential is unavailable or revoked",
+    );
   // A long-lived token cannot read its account's email or plan.
   const identity =
     credential.metadata[ACCOUNT_CREDENTIAL_IDENTITY_METADATA_KEY];

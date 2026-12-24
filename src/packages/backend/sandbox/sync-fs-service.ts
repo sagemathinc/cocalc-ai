@@ -1,6 +1,6 @@
 import { watch as chokidarWatch, type FSWatcher } from "chokidar";
 import { lstat } from "node:fs/promises";
-import { readWatchedFileUtf8 } from "./safe-read";
+import { readWatchedFile, readWatchedFileUtf8 } from "./safe-read";
 import { EventEmitter } from "events";
 import { dirname } from "path";
 import { createHash } from "node:crypto";
@@ -9,6 +9,17 @@ import {
   hasNonEmptyPatch,
   type ExternalChange,
 } from "./sync-fs-watch";
+import {
+  DELETED,
+  FILE_TIME_TOLERANCE_MS,
+  isTextOf,
+  newerSavedFile,
+  sha256,
+  TextHistory,
+  type HistoryMessage,
+  type SavedFile,
+  type WrittenFile,
+} from "./saved-file";
 import { AStream } from "@cocalc/conat/sync/astream";
 import "@cocalc/conat/sync-doc/install";
 import { patchesStreamName } from "@cocalc/conat/sync/synctable-stream";
@@ -21,6 +32,10 @@ import {
 } from "@cocalc/sync/patchflow";
 import { type SyncDoc } from "@cocalc/sync";
 import {
+  readFileProof,
+  SAVED_FILE_CHECKPOINT,
+} from "@cocalc/sync/editor/generic/file-proof";
+import {
   comparePatchId,
   decodePatchId,
   encodePatchId,
@@ -30,6 +45,32 @@ import {
 } from "patchflow";
 import { trackBackendWatcher } from "../watcher-debug";
 import getLogger from "@cocalc/backend/logger";
+import { compressPatch, DiffMatchPatch } from "@cocalc/util/dmp";
+import { isEqual } from "lodash";
+import LRU from "lru-cache";
+
+const dmp = new DiffMatchPatch({ diffTimeout: 0.5 });
+
+interface TakeInOptions {
+  // the file was deleted (if it is still missing)
+  deleted?: boolean;
+  // for a page that is waiting to save
+  forPage?: boolean;
+  // Do nothing if it isn't known what was in the file before.
+  opening?: boolean;
+}
+
+export type TakeInResult =
+  // there is no file, or no document for it, or nothing is known (opening)
+  | { status: "none" }
+  // the history has what is in the file
+  | { status: "known" }
+  // the history has it now, as this entry
+  | { status: "taken"; sha256: string; entry: PatchId; seq: number }
+  // It isn't known which version of the document was in the file before.
+  // Nothing was done; a page gets some time to keep both texts.
+  | { status: "unproven"; sha256: string }
+  | { status: "failed" };
 
 export interface WatchEvent {
   path: string;
@@ -85,6 +126,8 @@ export type SyncFsServiceOptions = {
   // Snapshots of paths nobody watches are deleted after this long.
   snapshotTtlMs?: number;
   snapshotPruneIntervalMs?: number;
+  // See leaveToPage.
+  leftToPageMs?: number;
 };
 
 const logger = getLogger("sandbox:sync-fs-service");
@@ -102,6 +145,11 @@ const STREAM_HEAD_FORMAT_VERSION = 2;
 const MAX_RECENT_RELEASES = 32;
 const DEBOUNCE_MS = 250; // coalesce rapid events
 const SUPPRESS_TTL_MS = 5_000; // suppress self-inflicted fs events briefly
+const SAVED_FILE_TTL_MS = 90 * 24 * 60 * 60_000;
+const HISTORY_TIMEOUT_MS = 15_000;
+const LEFT_TO_PAGE_MS = 30_000;
+// How long the save of an older page can be on its way.
+const OLD_PAGE_SAVE_MS = 60_000;
 
 type StreamInfo = {
   heads: Set<PatchId>;
@@ -321,6 +369,11 @@ export class SyncFsService extends EventEmitter {
   private pathStates: Map<string, PathState> = new Map();
   private patchWriters: Map<string, AStream<any>> = new Map();
   private streamInfo: Map<string, StreamInfo> = new Map();
+  private takingIn = new Map<string, Promise<unknown>>();
+  private leftToPage = new Map<string, NodeJS.Timeout>();
+  // the records that this process wrote (their hashes)
+  private recorded = new LRU<string, string>({ max: 1000 });
+  private readonly leftToPageMs: number;
   private suppressOnce: Map<string, SuppressWriteMarker> = new Map();
   private conatClient?: any;
   private readonly clientId: string;
@@ -383,6 +436,7 @@ export class SyncFsService extends EventEmitter {
       opts?.snapshotTtlMs ??
         envNumber("COCALC_SYNC_FS_SNAPSHOT_TTL_MS", DEFAULT_SNAPSHOT_TTL_MS),
     );
+    this.leftToPageMs = opts?.leftToPageMs ?? LEFT_TO_PAGE_MS;
     this.snapshotPruneIntervalMs = Math.max(
       1_000,
       opts?.snapshotPruneIntervalMs ?? this.snapshotTtlMs,
@@ -613,6 +667,47 @@ export class SyncFsService extends EventEmitter {
         requireComplete: true,
       });
       const hasHistory = heads.length > 0 || maxVersion > 0;
+      const isText = this.isTextMeta(meta);
+      const lastSeq = this.streamInfo.get(string_id)?.lastSeq ?? 0;
+      if (hasHistory && isText) {
+        const { status } = await this.takeIn(path, meta, { opening: true });
+        if (status === "failed") return false;
+        if (status !== "none") return true;
+      }
+      // What is in the file now, for the next time.
+      let headsFit = true;
+      const written = this.store.getWrittenFile(path);
+      const recordOpened = (
+        bytes: Buffer,
+        entry?: { entry: PatchId; seq: number },
+      ) => {
+        if (!isText) return;
+        // the value of the history at heads, or the file after the difference
+        const value = this.store.get(path)?.content ?? "";
+        if (
+          !Buffer.from(value, "utf8").equals(bytes) ||
+          (!entry && !headsFit)
+        ) {
+          // The history doesn't have these bytes, or it isn't known at which
+          // version: the file has another text and an older time than the
+          // history, or it isn't valid UTF-8. That it was opened doesn't make
+          // it a save, so the next save has to ask.
+          return;
+        }
+        this.setSavedFile(
+          path,
+          {
+            sha256: sha256(bytes),
+            epoch: meta.history_epoch ?? 0,
+            seq: entry ? entry.seq : lastSeq,
+            time: Date.now(),
+            ...(entry
+              ? { version: "entry" as const, heads: [entry.entry] }
+              : { version: "seq" as const, heads }),
+          },
+          written,
+        );
+      };
       if (hasHistory) {
         // Reconstruct the current document from the patch stream (respecting
         // snapshots) to avoid emitting orphaned/incorrect patches when the
@@ -634,6 +729,15 @@ export class SyncFsService extends EventEmitter {
           return false;
         } else {
           this.store.setContent(path, current);
+          if (isText) {
+            // Somebody can have typed between reading the heads and the text.
+            const now = await this.getStreamHeads({
+              project_id: meta.project_id,
+              string_id,
+              path: meta.syncPath,
+            });
+            headsFit = isEqual([...now.heads].sort(), [...heads].sort());
+          }
         }
       } else {
         // Explicitly reset to an empty baseline when stream history is empty.
@@ -652,13 +756,19 @@ export class SyncFsService extends EventEmitter {
             maxTimeMs,
           });
         }
+        if (isText) {
+          const bytes = await readWatchedFile(path, meta.containmentBase);
+          recordOpened(bytes);
+        }
         return true;
       }
 
+      let bytes: Buffer | undefined;
       let diskContent: string;
       let forceDiff = false;
       try {
-        diskContent = await readWatchedFileUtf8(path, meta.containmentBase);
+        bytes = await readWatchedFile(path, meta.containmentBase);
+        diskContent = bytes.toString("utf8");
       } catch (err: any) {
         if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
           throw err;
@@ -680,13 +790,16 @@ export class SyncFsService extends EventEmitter {
       );
       if (hasNonEmptyPatch(change.patch)) {
         const payload: ExternalChange = { ...change, deleted: false };
-        if (
-          !(await this.appendPatch({ ...meta, string_id }, "change", payload, {
-            expectedHeads: heads,
-          }))
-        ) {
-          return false;
-        }
+        const entry = await this.appendPatch(
+          { ...meta, string_id },
+          "change",
+          payload,
+          { expectedHeads: heads },
+        );
+        if (!entry) return false;
+        if (bytes != null) recordOpened(bytes, entry);
+      } else if (bytes != null) {
+        recordOpened(bytes);
       }
       return true;
     } catch (err) {
@@ -713,6 +826,8 @@ export class SyncFsService extends EventEmitter {
   }
 
   close(): void {
+    for (const timer of this.leftToPage.values()) clearTimeout(timer);
+    this.leftToPage.clear();
     this.closed = true;
     activeServices.delete(this);
     if (this.pruneTimer != null) {
@@ -788,6 +903,7 @@ export class SyncFsService extends EventEmitter {
     if (!suppress) return;
     this.clearSuppress(path);
     const hash = this.sha256(content);
+    this.store.setWrittenFile(path, { sha256: hash, time: Date.now() });
     const until = Date.now() + SUPPRESS_TTL_MS;
     const timer = setTimeout(() => {
       this.suppressOnce.delete(path);
@@ -795,9 +911,385 @@ export class SyncFsService extends EventEmitter {
     this.suppressOnce.set(path, { timer, hash, until });
   }
 
+  getSavedFile(path: string): SavedFile | undefined {
+    return this.store.getSavedFile(path);
+  }
+
+  forgetWrittenFile(path: string): void {
+    const written = this.store.getWrittenFile(path);
+    if (written != null) this.store.deleteWrittenFile(path, written);
+  }
+
+  // written = what the store had as written when the file had these bytes
+  setSavedFile(path: string, saved: SavedFile, written?: WrittenFile): void {
+    this.store.setSavedFile(path, saved);
+    // What was written before is of no interest anymore.
+    if (written != null) this.store.deleteWrittenFile(path, written);
+    this.recorded.set(path, saved.sha256);
+    const left = this.leftToPage.get(path);
+    if (left != null) {
+      clearTimeout(left);
+      this.leftToPage.delete(path);
+    }
+  }
+
+  /**
+   * Take what is in the file into the history, if it isn't there yet.
+   *
+   * This is the one way for the text of a file on disk into the history of a
+   * document: for the watcher, for opening, for a deleted file, and for a save
+   * that finds other bytes than the last save left. The difference is made
+   * from the last version of the document that is known to have been in the
+   * file, and the new entry has that version as its parent. So patchflow
+   * merges it with what was typed since, and the same change can't come in
+   * twice.
+   */
+  async takeIn(
+    path: string,
+    meta: WatchMeta,
+    opts: TakeInOptions = {},
+  ): Promise<TakeInResult> {
+    const previous = this.takingIn.get(path) ?? Promise.resolve();
+    const run = previous
+      .catch(() => {})
+      .then(() =>
+        this.withBusyPath(path, () => this.takeInNow(path, meta, opts)),
+      );
+    this.takingIn.set(path, run);
+    try {
+      return await run;
+    } finally {
+      if (this.takingIn.get(path) === run) this.takingIn.delete(path);
+    }
+  }
+
+  private async takeInNow(
+    path: string,
+    meta0: WatchMeta,
+    { deleted, forPage, opening }: TakeInOptions,
+  ): Promise<TakeInResult> {
+    const meta = this.normalizeMeta(path, meta0);
+    if (!this.canInitMeta(meta)) return { status: "none" };
+    const epoch = meta.history_epoch ?? 0;
+
+    // Whatever is written after this was not read below. (The time of a file
+    // can be a few ms behind the clock.)
+    const time = Date.now() - 10;
+    let bytes: Buffer = Buffer.alloc(0);
+    let mtimeMs = Date.now();
+    const deletedEvent = deleted;
+    let written = this.store.getWrittenFile(path);
+    for (let i = 0; ; i++) {
+      try {
+        mtimeMs = Number((await lstat(path)).mtimeMs);
+        bytes = await readWatchedFile(path, meta.containmentBase);
+        deleted = false; // or it is back already
+      } catch (err: any) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+        // Only an explicit event means that the file was deleted.
+        if (!deletedEvent) return { status: "none" };
+        bytes = Buffer.alloc(0);
+        deleted = true;
+      }
+      // The two must belong together: read again if a page wrote meanwhile.
+      const now = this.store.getWrittenFile(path);
+      if (now?.sha256 === written?.sha256 && now?.time === written?.time) break;
+      if (i >= 5) return { status: "failed" };
+      written = now;
+    }
+    const hash = deleted ? DELETED : sha256(bytes);
+    const record = this.store.getSavedFile(path);
+    let saved = record?.epoch === epoch ? record : undefined;
+    if (saved?.sha256 === hash) {
+      if (written != null) this.store.deleteWrittenFile(path, written);
+      return { status: "known" };
+    }
+    const text = bytes.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(bytes)) {
+      logger.warn("sync-fs not taking in a file that isn't valid UTF-8", {
+        path: meta.syncPath,
+      });
+      return { status: "unproven", sha256: hash };
+    }
+
+    // The host itself wrote these bytes for a page, and nothing has come into
+    // the history from the file since. That it was a save is only certain if
+    // the history has this text, since an agent can write in the same way.
+    const writtenNow = !deleted && written?.sha256 === hash;
+    // Or it wrote others after the last known save, and then a program changed
+    // the file.
+    const writtenBefore =
+      written != null &&
+      written.sha256 !== hash &&
+      written.sha256 !== saved?.sha256
+        ? written
+        : undefined;
+
+    // The text of the last known version, without reading the history: only
+    // if this process recorded it, so that no entry can be missing.
+    const snapshot = this.store.get(path)?.content;
+    let base =
+      writtenBefore == null &&
+      saved?.version != null &&
+      saved.heads != null &&
+      this.recorded.get(path) === saved.sha256 &&
+      snapshot != null &&
+      isTextOf(snapshot, saved)
+        ? { text: snapshot, heads: saved.heads }
+        : undefined;
+    let unproven = false;
+    if (base == null) {
+      const lastProof = await this.readSavedFileProof(meta);
+      const proof = lastProof?.epoch === epoch ? lastProof : undefined;
+      if (writtenNow && proof?.sha256 === hash) {
+        // The save of an older page, whatever else was saved meanwhile.
+        saved = { ...proof, time };
+        this.setSavedFile(path, saved, written);
+        this.store.setContent(path, text);
+        return { status: "known" };
+      }
+      saved = newerSavedFile(saved, proof);
+      if (saved?.sha256 === hash) {
+        this.setSavedFile(path, saved, written);
+        this.store.setContent(path, text);
+        return { status: "known" };
+      }
+      const history = await this.readTextHistory(meta);
+      const lastSaveAt =
+        saved != null ? history.timeOfSeq(saved.seq) : undefined;
+      if (
+        writtenBefore != null &&
+        // not if the last save has something newer, e.g. since the project was
+        // on another host in between
+        (lastSaveAt == null ||
+          lastSaveAt <= writtenBefore.time + FILE_TIME_TOLERANCE_MS)
+      ) {
+        // If that was the save of an older page, it is what was in the file.
+        const { sha256, time } = writtenBefore;
+        if (proof?.sha256 === sha256) {
+          saved = { ...proof, time };
+        } else {
+          const state = history.hadAt(sha256, time, {
+            toleranceMs: OLD_PAGE_SAVE_MS,
+          });
+          if (state != null) saved = { sha256, epoch, time, ...state };
+        }
+      }
+      // From a save after all, by a page that doesn't tell the host its
+      // version? Such a save leaves a proof, but only a moment later. A file
+      // with an older time than the last known save was put back with its old
+      // time (a restored snapshot): its text was in the history then too.
+      const savedAt =
+        saved != null && saved === proof
+          ? (history.timeOfSeq(saved.seq) ?? Infinity)
+          : saved?.time;
+      if (writtenNow || (!deleted && (savedAt == null || mtimeMs > savedAt))) {
+        const state = history.hadAt(
+          hash,
+          mtimeMs,
+          writtenNow
+            ? // An older page can save an older version than somebody else did
+              // just before, and later than it was typed.
+              { toleranceMs: OLD_PAGE_SAVE_MS }
+            : {
+                afterSeq:
+                  saved != null ? history.seqOfLastSave(saved) : undefined,
+              },
+        );
+        if (state != null) {
+          this.setSavedFile(
+            path,
+            { sha256: hash, epoch, time: Date.now(), ...state },
+            written,
+          );
+          this.store.setContent(path, text);
+          return { status: "known" };
+        }
+      }
+      const found = history.findTakenIn(hash, saved);
+      if (found != null) {
+        this.recordTakenIn(path, {
+          hash,
+          text,
+          epoch,
+          time,
+          written,
+          ...found,
+        });
+        return { status: "taken", sha256: hash, ...found };
+      }
+      if (saved == null && opening) return { status: "none" };
+      base = saved != null ? history.textOf(saved) : undefined;
+      if (base == null) {
+        if (this.leaveToPage(path, meta, forPage)) {
+          return { status: "unproven", sha256: hash };
+        }
+        // Nobody can say which version was in the file. Then the text of the
+        // file becomes the newest version; what was typed stays in the
+        // history.
+        unproven = true;
+        base = history.current();
+        if (base == null) return { status: "failed" };
+      }
+    }
+
+    const change: ExternalChange = {
+      patch: compressPatch(dmp.patch_make(base.text, text)),
+      content: text,
+      hash,
+      deleted: !!deleted,
+    };
+    const entry = await this.appendPatch(
+      meta,
+      deleted ? "delete" : "change",
+      change,
+      {
+        parents: base.heads,
+        disk: {
+          sha256: hash,
+          ...(unproven || saved == null ? {} : { base: saved.sha256 }),
+        },
+      },
+    );
+    if (!entry) return { status: "failed" };
+    this.recordTakenIn(path, {
+      hash,
+      text,
+      epoch,
+      time,
+      written,
+      ...entry,
+    });
+    this.emitEvent({ path, type: deleted ? "delete" : "change", change });
+    return { status: "taken", sha256: hash, ...entry };
+  }
+
+  private recordTakenIn(
+    path: string,
+    {
+      hash,
+      text,
+      epoch,
+      time,
+      written,
+      entry,
+      seq,
+    }: {
+      hash: string;
+      text: string;
+      epoch: number;
+      time: number;
+      written: WrittenFile | undefined;
+      entry: PatchId;
+      seq: number;
+    },
+  ): void {
+    this.setSavedFile(
+      path,
+      { sha256: hash, epoch, seq, version: "entry", heads: [entry], time },
+      written,
+    );
+    if (hash === DELETED) {
+      this.store.markDeleted(path);
+    } else {
+      this.store.setContent(path, text);
+    }
+  }
+
+  /**
+   * Without a proven version only the page can keep both the text of the file
+   * and that of the person who saves: it adds the one and then the other to
+   * the history, in one step. Meanwhile nobody else may add the text of the
+   * file, also if it changes again. If no page does it in time, e.g. since the
+   * tab was closed, the file is taken in after all.
+   */
+  private leaveToPage(
+    path: string,
+    meta: WatchMeta,
+    forPage: boolean | undefined,
+  ): boolean {
+    const left = this.leftToPage.get(path);
+    if (!forPage) return left != null;
+    if (left != null) clearTimeout(left);
+    const timer = setTimeout(() => {
+      this.leftToPage.delete(path);
+      if (this.closed) return;
+      this.takeIn(path, meta).catch((err) => this.emit("error", err));
+    }, this.leftToPageMs);
+    timer.unref?.();
+    this.leftToPage.set(path, timer);
+    return true;
+  }
+
+  // Text documents only: for structured ones the watcher works as before.
+  private isTextMeta(meta?: WatchMeta): boolean {
+    return (
+      this.canInitMeta(meta) &&
+      meta.doctype?.type === "string" &&
+      !meta.doctype.patch_format
+    );
+  }
+
+  private async withStream<T>(
+    meta: { project_id: string; syncPath: string },
+    fn: (stream: AStream<any>) => Promise<T>,
+  ): Promise<T> {
+    const string_id = this.syncStringId(meta);
+    const stream = await this.getPatchWriter({
+      project_id: meta.project_id,
+      string_id,
+      path: meta.syncPath,
+    });
+    try {
+      return await fn(stream);
+    } finally {
+      if (!this.hasActivePathForStringId(string_id)) {
+        this.closeStreamState(string_id);
+      }
+    }
+  }
+
+  // What the page that saved last says about its save (see file-proof.ts).
+  private async readSavedFileProof(meta: {
+    project_id: string;
+    syncPath: string;
+  }): Promise<SavedFile | undefined> {
+    const checkpoints = await this.withStream(
+      meta,
+      async (stream) => await stream.getCheckpoints(),
+    );
+    const proof = readFileProof(checkpoints?.[SAVED_FILE_CHECKPOINT]);
+    if (proof == null) return;
+    const { sha256, epoch, seq } = proof;
+    return { sha256, epoch, seq, version: "seq", time: 0 };
+  }
+
+  private async readTextHistory(meta: {
+    project_id: string;
+    syncPath: string;
+  }): Promise<TextHistory> {
+    return await this.withStream(meta, async (stream) => {
+      const messages: HistoryMessage[] = [];
+      for await (const { mesg, seq } of stream.getAll({
+        timeout: HISTORY_TIMEOUT_MS,
+      })) {
+        messages.push({ mesg, seq });
+      }
+      return new TextHistory(messages);
+    });
+  }
+
   async recordLocalDelete(path: string): Promise<void> {
     let change: ExternalChange = { deleted: true, content: "", hash: "" };
     const meta = this.pathStates.get(path)?.meta;
+    if (meta != null && this.isTextMeta(meta)) {
+      try {
+        await this.takeIn(path, meta, { deleted: true });
+      } catch (err) {
+        this.emit("error", err);
+      }
+      return;
+    }
     const codec = this.resolveCodec(meta);
     try {
       const computed = await this.externalChange(
@@ -925,6 +1417,15 @@ export class SyncFsService extends EventEmitter {
       async () => {
         this.debounceTimers.delete(path);
         const meta = this.pathStates.get(path)?.meta;
+        if (meta != null && this.isTextMeta(meta)) {
+          this.clearSuppress(path);
+          try {
+            await this.takeIn(path, meta, { deleted: event === "unlink" });
+          } catch (err) {
+            this.emit("error", err);
+          }
+          return;
+        }
         const codec = this.resolveCodec(meta);
         if (event === "unlink") {
           try {
@@ -1233,6 +1734,7 @@ export class SyncFsService extends EventEmitter {
     this.snapshotPruneRunning = true;
     let total = 0;
     try {
+      this.store.pruneSavedFiles(Date.now() - SAVED_FILE_TTL_MS);
       // Other processes using the same store (the ACP worker) refresh their
       // watches on the same schedule; one not seen for three intervals died.
       const watchedSince = Date.now() - 3 * this.snapshotPruneIntervalMs;
@@ -1431,10 +1933,16 @@ export class SyncFsService extends EventEmitter {
     change: ExternalChange,
     {
       expectedHeads,
+      parents: givenParents,
+      disk,
     }: {
       expectedHeads?: PatchId[];
+      // the version that the change was made from, if not the newest one
+      parents?: PatchId[];
+      // what was in the file, see TextHistory.findTakenIn
+      disk?: { sha256: string; base?: string };
     } = {},
-  ): Promise<boolean> {
+  ): Promise<{ entry: PatchId; seq: number } | false> {
     if (this.closed) {
       return false;
     }
@@ -1458,11 +1966,14 @@ export class SyncFsService extends EventEmitter {
       // different stream heads. Applying it now can duplicate the entire file.
       return false;
     }
-    const parents = heads;
-    const parentMaxMs =
-      parents.length > 0
-        ? Math.max(...parents.map((t) => this.timeMs(t)))
-        : maxTimeMs;
+    const parents = givenParents ?? heads;
+    const parentMaxMs = Math.max(
+      ...(parents.length > 0
+        ? parents.map((t) => this.timeMs(t))
+        : [maxTimeMs]),
+      // later than everything it is merged with
+      ...(givenParents != null ? [maxTimeMs] : []),
+    );
     const timeMs = Math.max(Date.now(), parentMaxMs + 1);
     const time = encodePatchId(timeMs, this.clientId);
     const version = Math.max(maxVersion, 0) + 1;
@@ -1484,6 +1995,9 @@ export class SyncFsService extends EventEmitter {
     } else {
       obj.meta = change.deleted ? { deleted: true } : undefined;
       obj.patch = JSON.stringify(change.patch ?? []);
+    }
+    if (disk != null) {
+      obj.meta = { ...obj.meta, disk };
     }
     if (meta.doctype?.patch_format) {
       obj.format = meta.doctype.patch_format;
@@ -1530,7 +2044,7 @@ export class SyncFsService extends EventEmitter {
           parents,
         });
       }
-      return true;
+      return { entry: time, seq };
     } catch (err) {
       if (process.env.SYNC_FS_DEBUG) {
         console.log("sync-fs appendPatch error", err);

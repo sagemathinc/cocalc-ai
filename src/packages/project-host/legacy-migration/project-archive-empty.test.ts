@@ -8,6 +8,7 @@
 // project's current files alone.
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -29,6 +30,26 @@ process.env.COCALC_PROJECT_ARCHIVE_MAX_FILE_BYTES = "1024";
 
 jest.mock("@cocalc/backend/data", () => ({ data: join(tmp, "data") }));
 jest.mock("../lro/stream", () => ({ publishLroEvent: async () => {} }));
+// Node reports "premature close" if tar ends first, which is a matter of timing:
+// so that it happens each time, for the test that asks for it.
+let closesEarly = false;
+jest.mock("node:stream/promises", () => {
+  const { PassThrough } = jest.requireActual("node:stream");
+  const actual = jest.requireActual("node:stream/promises");
+  return {
+    ...actual,
+    pipeline: async (...args: any[]) => {
+      await actual.pipeline(...args);
+      // (only the one that reads the archive's file)
+      if (!closesEarly || args[0].path == null) return;
+      // (an error made by Node itself)
+      const dest = new PassThrough();
+      const early = actual.pipeline(new PassThrough(), dest);
+      dest.destroy();
+      await early;
+    },
+  };
+});
 
 import { createLegacyProjectArchiveHandlers } from "./project-archive";
 
@@ -90,6 +111,18 @@ describe("legacy project restore of an archive with no files", () => {
       mkdirSync(join(src, ".smc", "local_hub"), { recursive: true });
       writeFileSync(join(src, ".smc", "local_hub", "local_hub.port"), "6000\n");
     });
+    const files = archiveOf((src) => {
+      writeFileSync(join(src, "a.dat"), randomBytes(1000));
+      // (many, so that the middle is far from both ends)
+      for (let i = 0; i < 1000; i++) {
+        writeFileSync(join(src, `file-${i}.dat`), randomBytes(1000));
+      }
+    });
+    const middle = Math.floor(files.length / 2);
+    archives.files = files;
+    archives.cut = files.subarray(0, middle);
+    archives.damaged = Buffer.from(files);
+    archives.damaged.fill(0xff, middle, middle + 4096);
     server = createServer((req, res) => {
       const archive = archives[`${req.url}`.slice(1)];
       res.writeHead(200, { "content-length": archive.length });
@@ -115,6 +148,17 @@ describe("legacy project restore of an archive with no files", () => {
     writeFileSync(join(home, "new-work.txt"), "keep me\n");
     projectSnapshots.length = 0;
     backupExempt.length = 0;
+    closesEarly = false;
+  });
+
+  it("restores an archive that tar has read before Node is done with it", async () => {
+    closesEarly = true;
+    expect(
+      await handlers.restoreProjectArchive({
+        project_id: "00000000-0000-4000-8000-000000000137",
+        download: { url: `${base}/empty` } as any,
+      }),
+    ).toMatchObject({ file_count: 0, empty_archive: true });
   });
 
   it.each(["empty", "state"])(
@@ -159,4 +203,27 @@ describe("legacy project restore of an archive with no files", () => {
     expect(projectSnapshots).toEqual([]);
     expect(backupExempt).toEqual([]);
   });
+
+  it.each([
+    // Which error comes is a matter of timing: tar's own, or, if tar was done
+    // before it was ended, the decompressor's.
+    ["cut", /tar failed with code|unexpected end of file/],
+    ["damaged", /tar failed with code/],
+  ])(
+    "fails for the %s archive, leaving the home alone",
+    async (name, error) => {
+      const restore = async (archive: string) =>
+        await handlers.restoreProjectArchive({
+          project_id: "00000000-0000-4000-8000-000000000136",
+          download: { url: `${base}/${archive}` } as any,
+        });
+      await expect(restore(name)).rejects.toThrow(error);
+      expect(readdirSync(home).sort()).toEqual([".snapshots", "new-work.txt"]);
+      expect(projectSnapshots).toEqual([]);
+      expect(backupExempt).toEqual([]);
+      // the same archive whole is restored
+      expect(await restore("files")).toMatchObject({ file_count: 1001 });
+      expect(existsSync(join(home, "a.dat"))).toBe(true);
+    },
+  );
 });

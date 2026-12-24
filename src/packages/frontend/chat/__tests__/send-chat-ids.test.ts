@@ -18,9 +18,17 @@ import {
   writeCodexSubscriptionSelection,
 } from "../codex-subscription-selection";
 import {
+  readClaudePoolSelection,
   readHarnessCredentialSelection,
+  writeClaudePoolSelection,
   writeHarnessCredentialSelection,
 } from "../harness-credential-selection";
+import {
+  createMemoryPaymentApiForTests,
+  fetchPaymentSelectionForSend,
+  holdSavesForTests,
+  resetPaymentSelectionStoreForTests,
+} from "../payment-selection-store";
 
 jest.mock("@cocalc/frontend/alerts", () => ({
   alert_message: jest.fn(),
@@ -1490,6 +1498,133 @@ describe("deleteThread identity targeting", () => {
         threadKey: copied,
       }),
     ).toEqual(credential);
+  });
+
+  describe("forking a Claude chat whose payment choice is being saved", () => {
+    const accountId = "00000000-1000-4000-8000-000000000001";
+    const target = { accountId, projectId: "proj-1", threadKey: "source" };
+    const claude = { ...target, provider: "claude-code" as const };
+    const credential = (n: number) =>
+      ({
+        version: 1,
+        provider: "anthropic",
+        mode: "account-subscription",
+        credentialId: `00000000-1000-4000-8000-00000000000${n}`,
+      }) as const;
+    const pick = (what: number | "auto") =>
+      what === "auto"
+        ? writeClaudePoolSelection(target)
+        : writeHarnessCredentialSelection({
+            ...target,
+            credential: credential(what),
+          });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    let server: ReturnType<typeof createMemoryPaymentApiForTests>;
+    let held: ReturnType<typeof holdSavesForTests>;
+    let controlAcp: jest.Mock;
+    let actions: any;
+    beforeEach(() => {
+      server = createMemoryPaymentApiForTests();
+      resetPaymentSelectionStoreForTests(server);
+      held = holdSavesForTests(server);
+      actions = makeActions();
+      actions.getThreadMetadata = jest.fn().mockReturnValue({
+        agent_kind: "acp",
+        agent_session_id: "claude-source",
+        agent_runtime: {
+          version: 1,
+          kind: "acp",
+          profile: {
+            version: 2,
+            kind: "acp",
+            id: "claude-code",
+            revision: "0.119.0",
+            cwd: "/home/user",
+            executionPolicy: "full-access",
+            credentialMode: "project-managed",
+          },
+        },
+      });
+      controlAcp = jest
+        .fn()
+        .mockResolvedValue({ ok: true, forked_session_id: "claude-copy" });
+      (webapp_client as any).conat_client = { controlAcp };
+    });
+    afterEach(() => resetPaymentSelectionStoreForTests());
+    const fork = () =>
+      actions.forkThread({ threadKey: "source", title: "copy", isAI: true });
+
+    it.each([2, "auto"] as const)(
+      "waits, and forks nothing if the first default (%s) is refused",
+      async (what) => {
+        pick(what);
+        const forked = fork();
+        forked.catch(() => {});
+        await settle();
+        expect(controlAcp).not.toHaveBeenCalled();
+        held.forEach(({ refuse }) => refuse());
+        await expect(forked).rejects.toThrow("Nothing was copied");
+        expect(controlAcp).not.toHaveBeenCalled();
+        expect(actions.syncdb.set).not.toHaveBeenCalled();
+        // Told: the next one is a copy of what the page shows now.
+        await fork();
+        expect(controlAcp).toHaveBeenCalledTimes(1);
+        expect(controlAcp.mock.calls[0][0].harness_credential?.mode).toBe(
+          "project-secret",
+        );
+        // That is what follows from no choice, and not made one by the fork.
+        expect(server.rows.size).toBe(0);
+      },
+    );
+
+    it("a choice refused before, that nobody was told about, blocks it too", async () => {
+      pick(2);
+      held.forEach(({ save }) => save());
+      await settle();
+      held.length = 0;
+      pick(3);
+      held.forEach(({ refuse }) => refuse());
+      await settle();
+      await expect(fork()).rejects.toThrow("Nothing was copied");
+      expect(controlAcp).not.toHaveBeenCalled();
+      await fork();
+      expect(controlAcp.mock.calls[0][0].harness_credential).toEqual(
+        credential(2),
+      );
+    });
+
+    it("the fork has the choice once it is saved, also Auto", async () => {
+      // The account's default is another one.
+      pick(2);
+      held.forEach(({ save }) => save());
+      await settle();
+      for (const what of [3, "auto"] as const) {
+        held.length = 0;
+        controlAcp.mockClear();
+        pick(what);
+        const forked = fork();
+        await settle();
+        expect(controlAcp).not.toHaveBeenCalled();
+        held.forEach(({ save }) => save());
+        await settle();
+        // The fork's own save.
+        held.forEach(({ save }) => save());
+        const copy = { ...claude, threadKey: await forked };
+        await fetchPaymentSelectionForSend(copy);
+        if (what === "auto") {
+          expect(readClaudePoolSelection(copy)).toMatchObject({
+            mode: "subscription-pool",
+          });
+        } else {
+          expect(controlAcp.mock.calls[0][0].harness_credential).toEqual(
+            credential(what),
+          );
+          expect(readHarnessCredentialSelection(copy)).toEqual(
+            credential(what),
+          );
+        }
+      }
+    });
   });
 
   it("a rejected or ambiguous Claude fork creates no empty replacement conversation", async () => {
