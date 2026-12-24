@@ -22,14 +22,19 @@ import {
 } from "./run-input";
 import {
   canonicalJupyterLiveRunPath,
+  getJupyterLiveRun,
   jupyterLiveRunKey,
   jupyterLiveRunPage,
+  JupyterLiveRunWriter,
   openJupyterLiveRunStore,
   jupyterLiveRunSubject,
+  pruneJupyterLiveRuns,
+  splitJupyterLiveRunMessages,
   type JupyterLiveRunBatch,
-  type JupyterLiveRunSnapshot,
+  type JupyterLiveRunLimits,
   type JupyterLiveRunPage,
 } from "@cocalc/conat/project/jupyter/live-run";
+import { DataEncoding, decode, encode } from "@cocalc/conat/core/codec";
 const MAX_MSGS_PER_SECOND = parseInt(
   process.env.COCALC_JUPYTER_MAX_MSGS_PER_SECOND ?? "20",
 );
@@ -52,6 +57,8 @@ const MAX_ACTIVE_SOCKETS = parsePositiveInt(
 );
 const logger = getLogger("conat:project:jupyter:run-code");
 const LIVE_RUN_REPLAY_GRACE_MS = 60_000;
+// How long an encoded large batch is kept, while somebody reads it in pieces.
+const FRAGMENT_CACHE_MS = 15_000;
 
 function getSubject({ project_id }: { project_id: string }) {
   return `jupyter.project-${project_id}.0`;
@@ -258,6 +265,7 @@ export function jupyterServer({
   getKernelStatus,
   maxActiveRuns = MAX_ACTIVE_RUNS,
   maxActiveSockets = MAX_ACTIVE_SOCKETS,
+  liveRunLimits,
 }: {
   client: ConatClient;
   project_id: string;
@@ -267,6 +275,8 @@ export function jupyterServer({
   getKernelStatus: (opts: { path: string }) => Promise<KernelStatus>;
   maxActiveRuns?: number;
   maxActiveSockets?: number;
+  // how much is kept for those who connect later
+  liveRunLimits?: Partial<JupyterLiveRunLimits>;
 }) {
   const subject = getSubject({ project_id });
   const server: ConatSocketServer = client.socket.listen(subject, {
@@ -278,6 +288,24 @@ export function jupyterServer({
   let activeRuns = 0;
   let activeSockets = 0;
   let activeReplayReads = 0;
+  // Reading a large batch in pieces must not encode all of it for each piece.
+  let largeBatch: { id: string; data: Uint8Array } | undefined;
+  let largeBatchTimer: ReturnType<typeof setTimeout> | undefined;
+  const encodeBatch = (batch: JupyterLiveRunBatch): Uint8Array => {
+    const id = `${batch.path}\n${batch.id}`;
+    if (largeBatch?.id !== id) {
+      largeBatch = {
+        id,
+        data: encode({ encoding: DataEncoding.MsgPack, mesg: batch }),
+      };
+    }
+    clearTimeout(largeBatchTimer);
+    largeBatchTimer = setTimeout(() => {
+      largeBatch = undefined;
+    }, FRAGMENT_CACHE_MS);
+    largeBatchTimer.unref?.();
+    return largeBatch.data;
+  };
   const runInputs = new Map<string, JupyterRunInput>();
   const inputKey = (path: unknown, runId: unknown) => {
     if (
@@ -296,6 +324,8 @@ export function jupyterServer({
   server.once("closed", () => {
     for (const input of runInputs.values()) input.close();
     runInputs.clear();
+    clearTimeout(largeBatchTimer);
+    largeBatch = undefined;
   });
 
   server.on("connection", (socket: ServerSocket) => {
@@ -364,13 +394,17 @@ export function jupyterServer({
             path,
           });
           try {
-            const snapshot = store.get(
-              jupyterLiveRunKey({ path, run_id: data.run_id }),
-            );
+            const snapshot = getJupyterLiveRun(store, data.run_id);
             mesg.respondSync(
               snapshot == null
                 ? null
-                : jupyterLiveRunPage(snapshot, data.after_seq, data.limit),
+                : jupyterLiveRunPage(
+                    snapshot,
+                    data.after_seq,
+                    data.limit,
+                    data.fragment_offset,
+                    encodeBatch,
+                  ),
             );
           } finally {
             store.close();
@@ -452,6 +486,8 @@ export function jupyterServer({
             noHalt,
             limit,
             moreOutput: moreOutput[path],
+            liveRunLimits,
+            isActiveRun: (id) => runInputs.has(inputKey(path, id)),
             stdin: (prompt: JupyterInputPrompt) => {
               const result = input.request(prompt);
               const request = input.get()!;
@@ -523,7 +559,25 @@ async function handleRequest({
   noHalt,
   limit,
   moreOutput,
+  liveRunLimits,
+  isActiveRun,
   stdin,
+}: {
+  client: ConatClient;
+  project_id: string;
+  run_id: string;
+  socket: ServerSocket;
+  run: JupyterCodeRunner;
+  outputHandler?: CreateOutputHandler;
+  mirrorOutputHandler: boolean;
+  path: string;
+  cells: InputCell[];
+  noHalt?: boolean;
+  limit?: number;
+  moreOutput: { [id: string]: any[] };
+  liveRunLimits?: Partial<JupyterLiveRunLimits>;
+  isActiveRun: (run_id: string) => boolean;
+  stdin?: (prompt: JupyterInputPrompt) => Promise<string>;
 }) {
   const startedAt = Date.now();
   let firstMesgAt: number | null = null;
@@ -549,24 +603,29 @@ async function handleRequest({
     project_id,
     path: liveRunPath,
   });
-  const liveRunKey = jupyterLiveRunKey({ path: liveRunPath, run_id });
+  // In the background: a run doesn't wait for this.
+  void pruneJupyterLiveRuns(liveRunStore, isActiveRun, liveRunLimits).catch(
+    (err) => {
+      logger.debug("deleting output of earlier runs failed", {
+        path,
+        error: `${err}`,
+      });
+    },
+  );
   const runner = await run({ path, cells, noHalt, socket, run_id, stdin });
   const output: OutputMessage[] = [];
   // The limit is for each cell: with one count for the whole run, "Run All"
   // showed no output at all of the cells after the limit was reached.
   const visibleCount = new Map<string, number>();
   const atLimit = new Set<string>();
-  let batchSeq = 0;
-  let liveRunSnapshot: JupyterLiveRunSnapshot = {
-    path: liveRunPath,
-    run_id,
-    batches: [],
-    updated_at_ms: Date.now(),
-  };
   for (const cell of cells) {
     moreOutput[cell.id] = [];
   }
-  liveRunStore.set(liveRunKey, liveRunSnapshot);
+  const liveRun = new JupyterLiveRunWriter(
+    liveRunStore,
+    { path: liveRunPath, run_id },
+    liveRunLimits,
+  );
   logger.debug(
     `handleRequest to evaluate ${cells.length} cells with limit=${limit} for path=${path}`,
   );
@@ -575,40 +634,16 @@ async function handleRequest({
   let unhandledClientWriteError: any = undefined;
   let writeQueue: Promise<void> = Promise.resolve();
   let livePublishQueue: Promise<void> = Promise.resolve();
-  const writeLiveRunSnapshot = (opts?: { done?: boolean }) => {
-    liveRunSnapshot = {
-      ...liveRunSnapshot,
-      updated_at_ms: Date.now(),
-      done: opts?.done ?? liveRunSnapshot.done,
-    };
-    liveRunStore.set(liveRunKey, liveRunSnapshot);
-  };
-  const publishLiveBatch = (mesgs: OutputMessage[]) => {
-    if (mesgs.length == 0) {
-      return;
-    }
+  // returns the sequence number
+  const publishLiveBatch = (mesgs: OutputMessage[]): number => {
     if (firstLivePublishAt == null) {
       firstLivePublishAt = Date.now();
     }
-    const batch: JupyterLiveRunBatch = {
-      path: liveRunPath,
-      run_id,
-      seq: ++batchSeq,
-      id: `${run_id}:${batchSeq}`,
-      mesgs,
-      sent_at_ms: Date.now(),
-    };
-    liveRunSnapshot = {
-      ...liveRunSnapshot,
-      batches: [...liveRunSnapshot.batches, batch],
-      updated_at_ms: batch.sent_at_ms,
-      done: false,
-    };
-    liveRunStore.set(liveRunKey, liveRunSnapshot);
+    const batch = liveRun.add(mesgs);
     livePublishQueue = livePublishQueue.then(async () => {
       await client.publish(liveRunSubject, batch);
     });
-    return livePublishQueue;
+    return batch.seq;
   };
   const writeBatchToClient = async (
     mesgs: OutputMessage[],
@@ -617,10 +652,22 @@ async function handleRequest({
     if (mesgs.length == 0) {
       return;
     }
+    // (so that each of them fits into a page when it is read again, except if
+    // a single output is larger)
+    for (const part of splitJupyterLiveRunMessages(
+      coalesceOutputBatch(mesgs),
+    )) {
+      await writePartToClient(part, opts);
+    }
+  };
+  const writePartToClient = async (
+    coalescedMesgs: OutputMessage[],
+    opts?: { fastLane?: boolean },
+  ) => {
     totalBatches += 1;
-    const coalescedMesgs = coalesceOutputBatch(mesgs);
-    void publishLiveBatch(coalescedMesgs);
-    const headers = { [JUPYTER_BATCH_SEQUENCE_HEADER]: batchSeq };
+    const headers = {
+      [JUPYTER_BATCH_SEQUENCE_HEADER]: publishLiveBatch(coalescedMesgs),
+    };
     if (socket.state == "closed") {
       return;
     }
@@ -790,7 +837,7 @@ async function handleRequest({
     activeHandler?.done();
     throttle.flush();
     await writeQueue;
-    writeLiveRunSnapshot({ done: true });
+    liveRun.finish();
     if (socket.state != "closed") {
       socket.write(null);
     }
@@ -803,13 +850,13 @@ async function handleRequest({
     });
   } catch (err) {
     summaryError = `${err}`;
-    writeLiveRunSnapshot({ done: true });
+    liveRun.finish();
     throw err;
   } finally {
     throttle.close();
-    const cleanupTimer = setTimeout(() => {
+    const cleanupTimer = setTimeout(async () => {
       try {
-        liveRunStore.delete(liveRunKey);
+        await liveRun.remove();
       } catch {
         // ignore cleanup failures for ephemeral replay state
       } finally {
@@ -961,16 +1008,53 @@ export class JupyterClient {
     options: { after_seq?: number; limit?: number } = {},
     requestOptions?: { timeout?: number },
   ): Promise<JupyterLiveRunPage | null> => {
-    const { data } = await this.socket.request(
-      {
-        cmd: "get-run",
-        path: this.path,
-        run_id,
-        ...options,
-      },
-      requestOptions,
-    );
-    return data;
+    const read = async (
+      fragment_offset: number,
+    ): Promise<JupyterLiveRunPage | null> => {
+      const { data } = await this.socket.request(
+        {
+          cmd: "get-run",
+          path: this.path,
+          run_id,
+          ...options,
+          fragment_offset,
+        },
+        requestOptions,
+      );
+      return data;
+    };
+    let page = await read(0);
+    if (page?.fragment == null) return page;
+    // The next batch is larger than a page: get all of it.
+    const { seq, total } = page.fragment;
+    const data = new Uint8Array(total);
+    let received = 0;
+    while (true) {
+      const fragment = page?.fragment;
+      if (
+        page == null ||
+        fragment == null ||
+        fragment.seq !== seq ||
+        fragment.total !== total ||
+        fragment.offset !== received ||
+        fragment.data.length === 0 ||
+        received + fragment.data.length > total
+      ) {
+        throw Error("run replay of a large output was interrupted");
+      }
+      data.set(fragment.data, received);
+      received += fragment.data.length;
+      if (received === total) break;
+      page = await read(received);
+    }
+    const { fragment: _, ...rest } = page;
+    // (has_more: there can be more after it, which the next page tells)
+    return {
+      ...rest,
+      batches: [decode({ encoding: DataEncoding.MsgPack, data })],
+      next_seq: seq,
+      has_more: true,
+    };
   };
 
   getKernelStatus = async (options?: {

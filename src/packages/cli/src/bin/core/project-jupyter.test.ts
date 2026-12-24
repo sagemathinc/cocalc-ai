@@ -191,6 +191,39 @@ test("selectJupyterLiveRunSnapshot can target a specific run id", () => {
   assert.equal(selected?.run_id, "run-2");
 });
 
+test("selectJupyterLiveRunSnapshot puts the records of a run together", () => {
+  const path = "/home/user/demo.ipynb";
+  const run = { path, run_id: "run", updated_at_ms: 1 };
+  const part = (seq: number) => ({
+    ...run,
+    part: seq,
+    done: true,
+    batches: [
+      { path, run_id: "run", id: `run:${seq}`, seq, sent_at_ms: 1, mesgs: [] },
+    ],
+  });
+  const head = {
+    ...run,
+    batches: [],
+    first_seq: 9,
+    last_seq: 11,
+    bytes: 1,
+    done: false,
+  };
+  const all = { "run\n10": part(10), "run\n11": part(11), "run\n9": part(9) };
+  const selected = selectJupyterLiveRunSnapshot({
+    path,
+    all: { ...all, run: head },
+  });
+  assert.deepEqual(
+    selected?.batches.map(({ seq }) => seq),
+    [9, 10, 11],
+  );
+  assert.equal(selected?.first_seq, 9);
+  assert.equal(selected?.done, false);
+  assert.equal(selectJupyterLiveRunSnapshot({ path, all }), undefined);
+});
+
 test("getUnseenJupyterLiveRunBatches returns unseen batches in seq order", () => {
   const seen = new Set<string>(["run:2"]);
   const batches = getUnseenJupyterLiveRunBatches(

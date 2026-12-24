@@ -13,6 +13,7 @@ import {
 } from "@cocalc/conat/project/jupyter/run-code";
 import {
   canonicalJupyterLiveRunPath,
+  jupyterLiveRuns,
   openJupyterLiveRunStore,
   type JupyterLiveRunBatch,
   type JupyterLiveRunSnapshot,
@@ -407,11 +408,14 @@ export function selectJupyterLiveRunSnapshot({
   runId?: string;
 }): JupyterLiveRunSnapshot | undefined {
   const canonicalPath = canonicalJupyterLiveRunPath(path);
-  const snapshots = Object.values(all)
-    .map((value) => toPlainValue(value) as JupyterLiveRunSnapshot | undefined)
-    .filter(
-      (value): value is JupyterLiveRunSnapshot => value?.path === canonicalPath,
-    );
+  const records: Record<string, JupyterLiveRunSnapshot> = {};
+  for (const key in all) {
+    const value = toPlainValue(all[key]) as JupyterLiveRunSnapshot | undefined;
+    if (value?.path === canonicalPath) {
+      records[key] = value;
+    }
+  }
+  const snapshots = jupyterLiveRuns(records);
   if (runId != null && runId !== "") {
     return snapshots.find((snapshot) => snapshot.run_id === runId);
   }
@@ -1769,6 +1773,7 @@ export function createProjectJupyterOps<Ctx, Project extends ProjectIdentity>(
 
     async function* iter(): AsyncIterable<OutputMessage[]> {
       const seenBatchIds = new Set<string>();
+      let lastSeq = 0;
       for (;;) {
         const snapshot = selectJupyterLiveRunSnapshot({
           all: store.getAll() as Record<string, JupyterLiveRunSnapshot>,
@@ -1793,8 +1798,24 @@ export function createProjectJupyterOps<Ctx, Project extends ProjectIdentity>(
           snapshot,
           seenBatchIds,
         );
+        if ((snapshot.first_seq ?? 1) > lastSeq + 1) {
+          // Say so instead of leaving it out silently.
+          lastSeq = snapshot.first_seq! - 1;
+          yield [
+            {
+              id: nextBatches[0]?.mesgs.find(({ id }) => id != null)?.id,
+              run_id: snapshot.run_id,
+              msg_type: "stream",
+              content: {
+                name: "stderr",
+                text: "[Some earlier output of this run is not kept for the live view anymore. It is in the notebook.]\n",
+              },
+            },
+          ];
+        }
         for (const batch of nextBatches) {
           seenBatchIds.add(batch.id);
+          lastSeq = Math.max(lastSeq, batch.seq);
           yield batch.mesgs as OutputMessage[];
         }
         if (!follow || snapshot.done === true) {

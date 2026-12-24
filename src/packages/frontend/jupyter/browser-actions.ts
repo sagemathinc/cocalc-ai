@@ -89,6 +89,9 @@ import {
 import {
   canonicalJupyterLiveRunPath,
   jupyterLiveRunKey,
+  getJupyterLiveRun,
+  jupyterLiveRunKeys,
+  jupyterLiveRuns,
   openJupyterLiveRunStore,
   jupyterLiveRunSubject,
   type JupyterLiveRunBatch,
@@ -380,6 +383,8 @@ export class JupyterActions extends JupyterActions0 {
     }
   >();
   private ignoredLiveRunIds = new globalThis.Map<string, number>();
+  // Runs that this tab started, while it gets their output directly.
+  private localRunIds = new globalThis.Set<string>();
   private liveRunCompletionReplayIds = new globalThis.Map<string, number>();
   // Cells of local runs that lost their connection, until the run's end is seen.
   private liveRunCompletionReplayCells = new globalThis.Map<string, string[]>();
@@ -970,9 +975,7 @@ export class JupyterActions extends JupyterActions0 {
     }
     let snapshot: JupyterLiveRunSnapshot | undefined;
     try {
-      snapshot = liveRunStore.get(
-        jupyterLiveRunKey({ path: this.liveRunPath, run_id: runId }),
-      );
+      snapshot = getJupyterLiveRun(liveRunStore, runId);
     } catch (err) {
       if (this.forgetClosedLiveRunStore(err)) {
         return;
@@ -983,6 +986,9 @@ export class JupyterActions extends JupyterActions0 {
       snapshot?.path === this.liveRunPath &&
       Array.isArray(snapshot?.batches)
     ) {
+      if (this.usePersistentIfOutputDropped(snapshot)) {
+        return;
+      }
       const batches = [...snapshot.batches].sort(
         (a, b) =>
           Number.parseInt(`${a.seq ?? 0}`, 10) -
@@ -1051,6 +1057,37 @@ export class JupyterActions extends JupyterActions0 {
       }
     }
     this.scheduleLiveRunGapRepair(runId, nextOrder.nextSeq, 250);
+  };
+
+  // The project doesn't keep all output of a very long run for replay. If some
+  // that this tab doesn't have is gone, then show what the project saves in the
+  // notebook, instead of waiting for it or leaving it out.
+  private usePersistentIfOutputDropped = (
+    snapshot: JupyterLiveRunSnapshot,
+  ): boolean => {
+    const { run_id: runId, first_seq } = snapshot;
+    const nextSeq = this.liveRunBatchOrder.get(runId)?.nextSeq ?? 1;
+    if (first_seq == null || first_seq <= nextSeq) {
+      return false;
+    }
+    this.runDebug("liveRun.replay.dropped", { runId, first_seq, nextSeq });
+    if (this.localRunIds.has(runId)) {
+      this.liveRunBatchOrder.delete(runId);
+      this.rememberIgnoredLiveRunId(runId);
+      return true;
+    }
+    const cellIds = [...(this.liveRunCompletionReplayCells.get(runId) ?? [])];
+    this.closeLiveRunContext(runId, "stream_end", {
+      preferPersistent: true,
+      refreshKernelStatus: true,
+    });
+    for (const id of cellIds) {
+      this.clearRunCellOverlay(id);
+    }
+    // (also if there was no context)
+    this.liveRunBatchOrder.delete(runId);
+    this.rememberCompletedLiveRunId(runId);
+    return true;
   };
 
   private closeLiveRunContext = (
@@ -1301,16 +1338,17 @@ export class JupyterActions extends JupyterActions0 {
       return;
     }
     const staleSnapshotKeys = new Set<string>();
-    let liveRunSnapshots: Record<string, JupyterLiveRunSnapshot>;
+    let records: Record<string, JupyterLiveRunSnapshot>;
     try {
-      liveRunSnapshots = liveRunStore.getAll();
+      records = liveRunStore.getAll();
     } catch (err) {
       if (this.forgetClosedLiveRunStore(err)) {
         return;
       }
       throw err;
     }
-    const snapshots0 = Object.values(liveRunSnapshots).filter((snapshot) => {
+    const liveRunSnapshots = jupyterLiveRuns(records);
+    const snapshots0 = liveRunSnapshots.filter((snapshot) => {
       const runId = `${snapshot?.run_id ?? ""}`.trim();
       const needsCompletionReplay =
         runId !== "" &&
@@ -1340,12 +1378,9 @@ export class JupyterActions extends JupyterActions0 {
       const kernelState = this.get_runtime_setting("kernel_state");
       if (backendState !== "running" || kernelState === "idle") {
         for (const snapshot of oldActiveSnapshots) {
-          staleSnapshotKeys.add(
-            jupyterLiveRunKey({
-              path: this.liveRunPath,
-              run_id: snapshot.run_id,
-            }),
-          );
+          for (const key of jupyterLiveRunKeys(records, snapshot.run_id)) {
+            staleSnapshotKeys.add(key);
+          }
         }
       }
     }
@@ -1371,6 +1406,9 @@ export class JupyterActions extends JupyterActions0 {
       )
       .sort((a, b) => a.updated_at_ms - b.updated_at_ms);
     for (const snapshot of snapshots) {
+      if (this.usePersistentIfOutputDropped(snapshot)) {
+        continue;
+      }
       const batches = [...snapshot.batches].sort(
         (a, b) =>
           Number.parseInt(`${a.seq ?? 0}`, 10) -
@@ -1393,7 +1431,7 @@ export class JupyterActions extends JupyterActions0 {
       this.clearStaleActiveRuntimeCellState();
     }
     const present = new Set<string>();
-    for (const snapshot of Object.values(liveRunSnapshots)) {
+    for (const snapshot of liveRunSnapshots) {
       if (
         snapshot?.path === this.liveRunPath &&
         typeof snapshot?.run_id === "string" &&
@@ -4055,6 +4093,7 @@ export class JupyterActions extends JupyterActions0 {
     if (this.isClosed()) {
       return;
     }
+    this.localRunIds.add(runId);
     const runStartedAt = Date.now();
     let cellsPrepared = 0;
     let ackAt: number | null = null;
@@ -4550,6 +4589,7 @@ export class JupyterActions extends JupyterActions0 {
         });
       }
       if (this.isClosed()) return;
+      this.localRunIds.delete(runId);
       if (runTransportLost) {
         // Remove local queue bookkeeping without writing a false "done" state.
         // Live-run replay or the runtime-state snapshot remains authoritative.
