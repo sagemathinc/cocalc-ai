@@ -606,6 +606,18 @@ async function expectSettled(vm: ComputeVmRow, at: number) {
 const alertsOf = (vm: ComputeVmRow) =>
   (vm.metadata.pending_alerts ?? []).map((a: any) => a.subject);
 
+/** When the next try of a delete that failed is due: a minute ago, or in a minute, by
+ * the clock of the database (which isn't always the faked one). */
+async function setNextTry(vm: ComputeVmRow, when: "due" | "later") {
+  const { rowCount } = await getPool().query(
+    `UPDATE compute_vms SET metadata=jsonb_set(metadata, '{unconfirmed_delete,retry_at}',
+       to_jsonb(NOW() + $2::int * interval '1 minute'))
+     WHERE id=$1 AND metadata->'unconfirmed_delete' ? 'retry_at'`,
+    [vm.id, when === "due" ? -1 : 1],
+  );
+  expect(rowCount).toBe(1);
+}
+
 async function selectedForReconcile(vm: ComputeVmRow) {
   await getPool().query("DELETE FROM compute_resource_work");
   await enqueueComputeReconciliation(1000);
@@ -3514,6 +3526,7 @@ describe("a stop that the provider does not confirm", () => {
           work(vm, at === first + HOUR - 1 ? "reconcile" : "delete", at),
         ).rejects.toThrow(stopFails);
         await alertUnconfirmedComputeStops();
+        await setNextTry(vm, "due");
         expect(await selectedForReconcile(vm)).toBe(true);
       }
       expect(await noted(vm)).toEqual({ since: new Date(first).toISOString() });
@@ -3783,6 +3796,7 @@ describe("a stop that the provider does not confirm", () => {
         expect(await alertsQueued(vm)).toEqual([]);
         for (const hours of [1, 2, 30]) {
           if (reason === "it expired") {
+            await setNextTry(vm, "due");
             expect(await enqueueExpiredComputeVms()).toBe(1);
           }
           await refused(vm, stoppedAt + hours * HOUR);
@@ -3811,11 +3825,9 @@ describe("a stop that the provider does not confirm", () => {
         if (reason === "it expired") {
           // (its expiry comes again, once the next try is due, and doesn't take
           // the request back)
+          await setNextTry(vm, "later");
           expect(await enqueueExpiredComputeVms()).toBe(0);
-          await getPool().query(
-            "UPDATE compute_vms SET metadata=metadata #- '{unconfirmed_delete,retry_at}' WHERE id=$1",
-            [vm.id],
-          );
+          await setNextTry(vm, "due");
           expect(await enqueueExpiredComputeVms()).toBe(1);
         }
         const at = stoppedAt + 31 * HOUR;
@@ -5140,13 +5152,10 @@ describe("a deleted VM whose billing was not closed", () => {
       expect(await wait(deletedAt + 10 * MINUTE)).toBe(MINUTE);
       expect(await wait(deletedAt + HOUR)).toBe(6 * MINUTE);
       expect(await wait(deletedAt + 2 * HOUR)).toBe(10 * MINUTE);
-      // (its next try was due, by the clock of the database, and then isn't)
-      await getPool().query("DELETE FROM compute_resource_work");
-      expect(await enqueueComputeReconciliation()).toBe(1);
-      await getPool().query("DELETE FROM compute_resource_work");
-      const now = Math.floor(realNow());
-      expect(await wait(now)).toBe(10 * MINUTE);
-      expect(await enqueueComputeReconciliation()).toBe(0);
+      await setNextTry(vm, "due");
+      expect(await selectedForReconcile(vm)).toBe(true);
+      await setNextTry(vm, "later");
+      expect(await selectedForReconcile(vm)).toBe(false);
       await getPool().query(
         "UPDATE compute_vms SET expires_at=NOW() - interval '1 day' WHERE id=$1",
         [vm.id],
