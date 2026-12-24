@@ -229,7 +229,8 @@ export async function initProjectEditJournalService(client: Client) {
               path: syncdbPath(path),
             });
       await doc.wait_until_ready();
-      await doc.reconcileTrustedDisk();
+      // (the history of a notebook has no file of its own on disk)
+      if (kind === "text") await doc.reconcileTrustedDisk();
       const opened = { doc, filesystem };
       documents.set(key, opened);
       opening.delete(key);

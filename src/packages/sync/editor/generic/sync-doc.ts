@@ -5785,6 +5785,10 @@ export class SyncDoc extends EventEmitter {
     });
   };
 
+  // Commits of commitExactPatch after which the document was not what was to
+  // be saved.
+  private failedExactCommits = new Set<PatchId>();
+
   /**
    * Commit a patch that was computed from an editor operation log.
    *
@@ -5831,14 +5835,38 @@ export class SyncDoc extends EventEmitter {
     // Session.commit normally asks the codec to diff current and next.  The
     // editor already supplied that exact patch, so substitute it for this one
     // synchronous call and immediately restore the codec.
+    // Only for that diff: with several heads (somebody else edited at the same
+    // time) the commit also records how these merge, by diffs of its own.
+    // With the supplied patch in their place, all but one of the heads would
+    // be dropped from the document.
     const makePatch = codec.makePatch;
-    codec.makePatch = () => patch;
+    codec.makePatch = (from: Document, to: Document) =>
+      to === next &&
+      this.documentsEqual(codec.applyPatch(from, patch) as Document, next)
+        ? patch
+        : makePatch(from, to);
     let env: PatchEnvelope;
     try {
       this.emitUserChange();
       env = session.commit(next, { meta, source });
     } finally {
       codec.makePatch = makePatch;
+    }
+    const isSaved = () =>
+      this.documentsEqual(session.getDocument() as Document, next);
+    if (!isSaved()) {
+      // Must not happen.  Put it right with an ordinary commit, before
+      // anybody else's edit can come in between.
+      this.failedExactCommits.add(env.time);
+      env = session.commit(next, { meta, source });
+      if (!isSaved()) {
+        this.failedExactCommits.add(env.time);
+        this.doc = session.getDocument() as Document;
+        this.last = this.doc;
+        throw new Error(
+          "not saved: the edit history has not become what was to be saved; the file was left as it is",
+        );
+      }
     }
     this.doc = next;
     this.last = next;
@@ -5850,6 +5878,10 @@ export class SyncDoc extends EventEmitter {
     return env;
   };
 
+  // Whether the history has this save.  Throws if it only has a failed attempt
+  // of it (see commitExactPatch): then repeating the save can't be answered
+  // with "already saved".  Such an attempt is known by its recorded hash, also
+  // after a restart, or if it has none, as long as this document is open.
   hasEditJournalCommit = ({
     journalId,
     sequence,
@@ -5858,9 +5890,10 @@ export class SyncDoc extends EventEmitter {
     sequence: number;
   }): boolean => {
     if (!this.patchflowReady()) return false;
-    return this.requirePatchflowSession()
+    const session = this.requirePatchflowSession();
+    const entries = session
       .history({ includeSnapshots: false })
-      .some((entry) => {
+      .filter((entry) => {
         const journal = entry.meta?.essential_edit_journal;
         return (
           journal != null &&
@@ -5870,6 +5903,14 @@ export class SyncDoc extends EventEmitter {
           journal.sequence === sequence
         );
       });
+    if (entries.length == 0) return false;
+    const isGood = ({ time }: { time: PatchId }) =>
+      !this.failedExactCommits.has(time) &&
+      session.verifyValue(time) !== "mismatch";
+    if (entries.some(isGood)) return true;
+    throw new Error(
+      "not saved: an earlier attempt of this save is damaged in the edit history; the file was left as it is",
+    );
   };
 
   reconcileTrustedDisk = async (): Promise<void> => {
