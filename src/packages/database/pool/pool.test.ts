@@ -462,7 +462,7 @@ describe("session-bound clients", () => {
     expect(end).toHaveBeenCalledTimes(1);
     expect(mockLogged).toEqual([
       [
-        "failed to release a PostgreSQL session lock after the work",
+        "failed to release a PostgreSQL session lock after the work; the lock may have been lost earlier",
         {
           lockKey: "unlock-failure",
           code: undefined,
@@ -664,7 +664,7 @@ describe("session-bound clients", () => {
 
       expect(end).toHaveBeenCalledTimes(1);
       expect(mockLogged).toContainEqual([
-        "failed to release a PostgreSQL session lock after the work",
+        "failed to release a PostgreSQL session lock after the work; the lock may have been lost earlier",
         {
           lockKey: "lost-during-unlock",
           code: "57P01",

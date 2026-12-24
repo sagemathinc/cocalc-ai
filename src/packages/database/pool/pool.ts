@@ -354,10 +354,13 @@ export async function withSessionAdvisoryLock<T>({
             lockKey,
           ]);
         } catch (err) {
-          L.warn("failed to release a PostgreSQL session lock after the work", {
-            lockKey,
-            ...errorSummary(err),
-          });
+          L.warn(
+            "failed to release a PostgreSQL session lock after the work; the lock may have been lost earlier",
+            {
+              lockKey,
+              ...errorSummary(err),
+            },
+          );
         }
       }
     }
