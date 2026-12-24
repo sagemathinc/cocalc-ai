@@ -9,6 +9,7 @@ import type {
   JupyterSaveIpynbCondition,
   JupyterSaveIpynbResult,
 } from "@cocalc/conat/files/fs";
+import { embedCoCalcBlobImages } from "@cocalc/jupyter/ipynb/blob-attachments";
 import {
   importJupyterIpynb as importFilesystemJupyterIpynb,
   MAX_JUPYTER_IPYNB_CELLS,
@@ -51,6 +52,24 @@ export async function importJupyterIpynb({
     project_id,
     ipynb,
     blobStore,
+  });
+}
+
+// The notebook as saveJupyterIpynb writes it over the file previousIpynb:
+// with the images pasted into text cells as attachments.
+export async function portableJupyterIpynb({
+  project_id,
+  ipynb,
+  previousIpynb,
+}: {
+  project_id: string;
+  ipynb: object;
+  previousIpynb: any;
+}): Promise<any> {
+  return await embedCoCalcBlobImages({
+    ipynb,
+    previousIpynb,
+    loadBlob: async (uuid) => await blobStore.loadBlob({ project_id, uuid }),
   });
 }
 
