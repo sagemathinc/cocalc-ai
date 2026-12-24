@@ -774,6 +774,16 @@ lineReader.on("line", (line) => {
           id: message.id,
           error: { code: -32000, message: "secret rejection details" },
         });
+      // As the Claude adapter reports a 5xx that outlasted its own retries.
+      if (text === "reject-server_error" || text === "reject-overloaded")
+        return send({
+          id: message.id,
+          error: {
+            code: -32603,
+            message: "Internal error: API Error: 503 secret detail",
+            data: { errorKind: text.slice("reject-".length) },
+          },
+        });
       if (text === "killed") {
         // As the Claude adapter reports its child being OOM-killed.
         process.stderr.write(

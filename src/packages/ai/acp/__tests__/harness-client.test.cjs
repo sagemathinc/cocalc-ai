@@ -3459,6 +3459,34 @@ test("provider rejection is distinct from ambiguous delivery and is redacted", a
     },
   );
 });
+for (const kind of ["server_error", "overloaded"])
+  test(`a prompt that failed with ${kind} asks to send it again, not to sign in`, async (t) => {
+    const client = await start(
+      t,
+      ["--claude-adapter", "--subscription-status"],
+      undefined,
+      [],
+      undefined,
+      undefined,
+      {},
+      true,
+    );
+    await client.open();
+    await assert.rejects(
+      client.prompt(`reject-${kind}`, async () => {}),
+      (error) => {
+        assert.equal(error.code, "rejected");
+        assert.match(error.message, /temporary problem/);
+        assert.match(error.message, /send your message again/);
+        assert.match(error.message, /ACP session\/prompt, code -32603/);
+        assert.doesNotMatch(
+          error.message,
+          /sign[- ]?in|reconnect|subscription|agent activity|secret/i,
+        );
+        return true;
+      },
+    );
+  });
 test("an agent process killed mid-turn is reported as killed, not as a generic rejection", async (t) => {
   const client = await start(t);
   await client.open();

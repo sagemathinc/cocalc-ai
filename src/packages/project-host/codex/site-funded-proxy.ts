@@ -147,7 +147,9 @@ function relayRefusal(err: unknown): {
     return {
       status: 403,
       message:
-        "The credential selected for this chat can no longer be used. Nothing was sent. Reconnect it, or select another one, in the agent settings.",
+        // The Claude adapter asks to sign in again for a 403 only if its text
+        // has the word "revoked"; without it nobody is offered to reconnect.
+        "The credential selected for this chat is revoked or can no longer be used. Nothing was sent. Reconnect it, or select another one, in the agent settings.",
       reason: "revoked",
     };
   if (err instanceof CredentialAccessError)

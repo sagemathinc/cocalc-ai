@@ -855,7 +855,10 @@ export class AcpHarnessClient {
   }
 
   private rejectionMessage(error: unknown, method: RequestMethod): string {
-    const { code, data } = error as { code: number; data?: { cwd?: unknown } };
+    const { code, data } = error as {
+      code: number;
+      data?: { cwd?: unknown; errorKind?: unknown };
+    };
     const subscription = this.subscription();
     const agent = this.agentName();
     let recovery: string;
@@ -878,6 +881,13 @@ export class AcpHarnessClient {
     ) {
       recovery =
         "The working directory is unavailable. Use the folder control to select an existing project directory, then retry.";
+    } else if (
+      method === "session/prompt" &&
+      (data?.errorKind === "server_error" || data?.errorKind === "overloaded")
+    ) {
+      // Claude Code has already retried by itself, for a few minutes.
+      recovery =
+        "This was a temporary problem. Wait a minute, then send your message again. If it keeps happening, report it to the site administrator with the diagnostic code below.";
     } else if (
       method === "session/set_mode" ||
       method === "session/set_config_option"

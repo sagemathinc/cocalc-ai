@@ -202,13 +202,13 @@ describe("provider relay sessions on the project-reachable proxy", () => {
       "revoked",
       () => new CredentialRevokedError("internal-detail-xyz"),
       403,
-      /can no longer be used.*Reconnect it/,
+      /\brevoked\b.*can no longer be used.*Reconnect it/,
     ],
     [
       "refused to this project",
       () => new CredentialAccessError(),
       403,
-      /may not use the credential.*Select another/,
+      /^(?!.*(revoked|reconnect)).*may not use the credential.*Select another/i,
     ],
     [
       "not looked up (a hub timeout)",
