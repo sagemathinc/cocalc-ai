@@ -263,7 +263,7 @@ describe("project membership at execution", () => {
       .mockResolvedValue(true);
     setAcpProjectMembershipChecker(checker);
     const result = authorizeAgentDeliveryExecution(human(), api);
-    await jest.advanceTimersByTimeAsync(1_000);
+    await jest.advanceTimersByTimeAsync(500);
     await expect(result).resolves.toBeUndefined();
     expect(checker).toHaveBeenCalledTimes(2);
     // No timer is left behind.
@@ -281,7 +281,7 @@ describe("project membership at execution", () => {
     const refused = expect(
       authorizeAgentDeliveryExecution(human(), api),
     ).rejects.toThrow("no longer a collaborator");
-    await jest.advanceTimersByTimeAsync(1_000);
+    await jest.advanceTimersByTimeAsync(500);
     await refused;
   });
 
@@ -294,22 +294,25 @@ describe("project membership at execution", () => {
     const refused = expect(
       authorizeAgentDeliveryExecution(human(), api),
     ).rejects.toThrow(COULD_NOT_CHECK);
-    await jest.advanceTimersByTimeAsync(4_000);
+    await jest.advanceTimersByTimeAsync(2_000);
     await refused;
     expect(checker).toHaveBeenCalledTimes(3);
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  test("a membership check that never answers refuses within the time limit", async () => {
+  test("retries that get no answer end at the time limit", async () => {
     jest.useFakeTimers();
-    const checker = jest.fn(() => new Promise<boolean>(() => {}));
+    const checker = jest
+      .fn<Promise<boolean>, []>()
+      .mockRejectedValueOnce(new Error("hub unavailable"))
+      .mockReturnValue(new Promise<boolean>(() => {}));
     setAcpProjectMembershipChecker(checker);
     const refused = expect(
       authorizeAgentDeliveryExecution(human(), api),
     ).rejects.toThrow(COULD_NOT_CHECK);
-    await jest.advanceTimersByTimeAsync(20_000);
+    await jest.advanceTimersByTimeAsync(5_000);
     await refused;
-    expect(checker).toHaveBeenCalledTimes(1);
+    expect(checker).toHaveBeenCalledTimes(2);
   });
 
   test("a real no is not tried again, and a message without an account is refused", async () => {

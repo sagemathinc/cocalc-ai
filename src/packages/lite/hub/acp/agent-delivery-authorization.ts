@@ -6,10 +6,10 @@ import type { AgentApi } from "@cocalc/conat/hub/api/agent";
 const logger = getLogger("lite:hub:acp:agent-delivery-authorization");
 
 // A check that fails (e.g., the hub is briefly unreachable while services
-// restart) is tried again after these delays, all within the time limit,
-// which stays below the 30s a client waits for the answer to a steer.
-const MEMBERSHIP_RETRY_DELAYS_MS = [1_000, 3_000];
-const MEMBERSHIP_CHECK_LIMIT_MS = 20_000;
+// restart) is tried again after these delays. All of that takes at most the
+// time limit, counted from the first failure, so that a turn doesn't hang.
+const MEMBERSHIP_RETRY_DELAYS_MS = [500, 1_500];
+const MEMBERSHIP_RETRY_LIMIT_MS = 5_000;
 
 /** Whether an account may still use a project's agents (project-host:
  * owner or collaborator). Throws if that could not be determined; false
@@ -33,31 +33,39 @@ async function checkProjectMembership(
   checker: AcpProjectMembershipChecker,
   opts: { account_id: string; project_id: string },
 ): Promise<boolean | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const limit = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error("membership check timed out")),
-      MEMBERSHIP_CHECK_LIMIT_MS,
-    );
-  });
-  const deadline = Date.now() + MEMBERSHIP_CHECK_LIMIT_MS;
+  const failed = (attempt: number, err: unknown) =>
+    logger.warn("could not check project membership", {
+      ...opts,
+      attempt,
+      err: `${err}`,
+    });
   try {
-    for (let attempt = 0; ; attempt++) {
+    return await checker(opts);
+  } catch (err) {
+    failed(1, err);
+  }
+  let over = false;
+  const retry = async (): Promise<boolean | undefined> => {
+    for (const [i, ms] of MEMBERSHIP_RETRY_DELAYS_MS.entries()) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      if (over) return undefined;
       try {
-        return await Promise.race([(async () => await checker(opts))(), limit]);
+        return await checker(opts);
       } catch (err) {
-        const delay = MEMBERSHIP_RETRY_DELAYS_MS[attempt];
-        const retry = delay != null && Date.now() + delay < deadline;
-        logger.warn("could not check project membership", {
-          ...opts,
-          attempt: attempt + 1,
-          retry,
-          err: `${err}`,
-        });
-        if (!retry) return undefined;
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        failed(i + 2, err);
       }
     }
+    return undefined;
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      over = true;
+      resolve(undefined);
+    }, MEMBERSHIP_RETRY_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([retry(), limit]);
   } finally {
     clearTimeout(timer);
   }

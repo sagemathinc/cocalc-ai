@@ -1146,6 +1146,22 @@ describe("project-host Conat auth", () => {
       expect(mockConfirmProjectMemberWithOwningBay).toHaveBeenCalledTimes(2);
     });
 
+    it("refuses when the bay gives no answer, as when it says no", async () => {
+      mockGetRow.mockReturnValue(undefined);
+      mockConfirmProjectMemberWithOwningBay.mockResolvedValue({
+        ...bay(false),
+        unanswered: true,
+      });
+      const { isAllowed } = createProjectHostConatAuth({ host_id });
+      for (let i = 0; i < 2; i++) {
+        await expect(
+          isAllowed({ user: { account_id }, type: "pub", subject: fsSubject }),
+        ).resolves.toBe(false);
+      }
+      // That refusal is kept briefly too: the bay is not asked again at once.
+      expect(mockConfirmProjectMemberWithOwningBay).toHaveBeenCalledTimes(1);
+    });
+
     it("does not use a bay answer after a newer collaborator list is stored", async () => {
       // The bay's list (revision 5) still has the account; it is confirmed.
       mockGetRow.mockReturnValue({
