@@ -1,3 +1,5 @@
+import type { NoFundingReason } from "./compute-unfunded-deletion";
+
 export const LOW_CREDIT_NOTIFICATIONS = "low_credit_notifications";
 export const LOW_CREDIT_THRESHOLD_USD = "low_credit_threshold_usd";
 export const LOW_COURSE_CREDIT_NOTIFICATIONS =
@@ -18,16 +20,29 @@ export interface ComputeResourceNotice {
   resource_kind: "vm" | "volume";
   resource_name: string;
   action: "stop" | "delete";
-  /** scheduled: a course's disk is deleted at delete_at (only this has the
-   * three fields after it) */
+  /** scheduled: it will be deleted, as its owner's account, or the course that paid for
+   * it, can't pay for it. Only this has the fields down to no_reservation: for the
+   * owner's account no_funding (the reasons) and keep_days, for a course recipient */
   phase: "requested" | "completed" | "scheduled";
+  no_funding?: NoFundingReason[];
+  /** how long it is kept after this notice at least. The home bay decides about the
+   * date (see the receipt). */
+  keep_days?: number;
+  /** the date that the owner was told before, if any; for a course the date itself */
   delete_at?: string;
   recipient?: "student" | "instructor";
   /** The course never had a reservation for it: more credit doesn't help. */
   no_reservation?: boolean;
   observed_at: string;
-  /** Why CoCalc stopped it, when not the user or a schedule. */
-  reason?: "spot_price_above_max";
+  /** Why CoCalc stopped or deleted it, when not the user or a schedule. */
+  reason?: "spot_price_above_max" | "no_funding";
+}
+
+/** Of a "scheduled" notice: when it was stored and the date that it says. The same
+ * for each try to send it. */
+export interface ComputeResourceReceipt {
+  delivered_at: string;
+  delete_at: string;
 }
 
 export function lowCreditThreshold(

@@ -92,6 +92,8 @@ import {
   type PatchWriteRequest,
   type RemoveDirOptions,
   type RemoveOptions,
+  type SaveSyncedFileOptions,
+  type SaveSyncedFileResult,
 } from "@cocalc/conat/files/fs";
 export { type CopyOptions };
 import { ConatError } from "@cocalc/conat/core/client";
@@ -127,6 +129,7 @@ import {
   removeSnapshotStoreLater,
 } from "./sync-fs-watch";
 export { SyncFsWatchStore };
+import { sha256 } from "./saved-file";
 import { SyncFsService } from "./sync-fs-service";
 import { runNativeFsTask } from "./native-fs-limit";
 import { withPathLocks } from "./path-lock";
@@ -489,6 +492,7 @@ const INTERNAL_METHODS = new Set([
   "_lockFile",
   "lastOnDisk",
   "lastOnDiskHash",
+  "readFileIgnoringLock",
   "openAt2Roots",
   "openAt2InitErrors",
   "openAt2ModeLogged",
@@ -2902,6 +2906,13 @@ export class SandboxedFilesystem {
     if (lock) {
       this._lockFile(p, lock);
     }
+    return await this.readFileIgnoringLock(path, encoding);
+  };
+
+  private readFileIgnoringLock = async (
+    path: string,
+    encoding?: any,
+  ): Promise<string | Buffer> => {
     const openAt2Target = await this.getOpenAt2PathTarget(path);
     let openReadFd: number | null = null;
     if (
@@ -3869,7 +3880,7 @@ export class SandboxedFilesystem {
         this.lastOnDiskHash.set(`${p}-${sha1(patched)}`, true);
       }
       if (saveLast) {
-        void this.notifySyncFsLocalWrite(path, patched);
+        await this.notifySyncFsLocalWrite(path, patched);
       }
       return;
     }
@@ -3878,7 +3889,7 @@ export class SandboxedFilesystem {
       if (typeof data === "string") {
         this.lastOnDisk.set(p, data);
         this.lastOnDiskHash.set(`${p}-${sha1(data)}`, true);
-        void this.notifySyncFsLocalWrite(path, data);
+        await this.notifySyncFsLocalWrite(path, data);
       }
       return;
     }
@@ -4040,6 +4051,123 @@ export class SandboxedFilesystem {
       },
       saveLast,
     );
+  };
+
+  /*
+  Save the text of a synced text file, but only over bytes that the document's
+  history already has. Anything else on disk was written from the outside (a
+  terminal, an agent, a restore) and isn't in the document yet; then nothing
+  is written and the answer is "outside".
+
+  The decision and the write are one step under the path's lock. (A program in
+  the project doesn't take that lock: what it writes in the moment between the
+  two is still lost.)
+  */
+  saveSyncedFile = async (
+    path: string,
+    data: string | PatchWriteRequest,
+    options: SaveSyncedFileOptions,
+  ): Promise<SaveSyncedFileResult> => {
+    this.assertWritable(path);
+    const { sha256: hash, epoch, seq, proven, heads } = options;
+    const recordPath = await this.canonicalSyncFsPath(path);
+    const saved = (): SaveSyncedFileResult => {
+      globalSyncFsService.forgetWrittenFile(recordPath);
+      const record = globalSyncFsService.getSavedFile(recordPath);
+      if (
+        !proven &&
+        record?.sha256 === hash &&
+        record.epoch === epoch &&
+        record.version != null
+      ) {
+        // it is known already which version these bytes are
+        return { status: "saved" };
+      }
+      globalSyncFsService.setSavedFile(recordPath, {
+        sha256: hash,
+        epoch,
+        seq,
+        ...(proven ? { version: "seq" as const, heads } : {}),
+        time: Date.now(),
+      });
+      return { status: "saved" };
+    };
+    const attempt = async (): Promise<
+      SaveSyncedFileResult | { status: "unknown" }
+    > => {
+      let current: Buffer | undefined;
+      try {
+        current = (await this.readFileIgnoringLock(path)) as Buffer;
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      if (current != null) {
+        const disk = sha256(current);
+        if (disk === hash) return saved();
+        const record = globalSyncFsService.getSavedFile(recordPath);
+        if (record?.sha256 !== disk || record.epoch !== epoch) {
+          return { status: "unknown" };
+        }
+        if (record.version === "entry" && seq < record.seq) {
+          // An outside change that is in the history, but not in this text.
+          return { status: "outside", sha256: disk, entry: record.heads?.[0] };
+        }
+      }
+      let text: string;
+      if (typeof data === "string") {
+        text = data;
+      } else {
+        if (current == null || sha256(current) !== data.sha256) {
+          return { status: "resend" };
+        }
+        const [patched, clean] = apply_patch(
+          (typeof data.patch === "string"
+            ? JSON.parse(data.patch)
+            : data.patch) as CompressedPatch,
+          current.toString("utf8"),
+        );
+        if (!clean) return { status: "resend" };
+        text = patched;
+      }
+      if (sha256(text) !== hash) {
+        if (typeof data !== "string") return { status: "resend" };
+        const err: NodeJS.ErrnoException = new Error(
+          "the text to save doesn't have the given hash",
+        );
+        err.code = "EINVAL";
+        throw err;
+      }
+      await this.writeFileUnlocked(path, text, true);
+      return saved();
+    };
+
+    // Reading the history takes too long for doing it while the path is
+    // locked, so the file can change again meanwhile.
+    for (let i = 0; i < 3; i++) {
+      const result = await this.withMutationLocks([path], attempt);
+      if (result.status !== "unknown") return result;
+      const taken = await globalSyncFsService.takeIn(
+        recordPath,
+        {
+          // never from the caller: the history is this project's
+          project_id: this.host,
+          syncPath: await this.canonicalSyncIdentityPath(path),
+          history_epoch: epoch,
+          doctype: { type: "string" },
+          containmentBase: await this.watchContainmentBase(path),
+        },
+        { forPage: true },
+      );
+      if (taken.status === "unproven") {
+        return { status: "outside", sha256: taken.sha256 };
+      }
+      if (taken.status === "failed") break;
+    }
+    const err: NodeJS.ErrnoException = new Error(
+      "the file changes on disk, and it was not possible to compare it with the document's history",
+    );
+    err.code = "EAGAIN";
+    throw err;
   };
 
   // Heartbeat indicating a client is actively editing this path.

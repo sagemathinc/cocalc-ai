@@ -5,7 +5,10 @@ import { withAccountRehomeWriteFence } from "@cocalc/server/accounts/rehome-fenc
 import { endAllSignInSessions } from "@cocalc/server/auth/auth-sessions";
 import { deleteBlobsForAccountDeletion } from "@cocalc/server/membership/blob-limits";
 import { cleanupSiteLicenseAccessForAccountDeletion } from "@cocalc/server/membership/account-deletion";
-import { disposeOwnedProjectsForAccountDeletion } from "@cocalc/server/projects/ownership";
+import {
+  assertCanDisposeOwnedProjects,
+  disposeOwnedProjectsForAccountDeletion,
+} from "@cocalc/server/projects/ownership";
 import { deleteRootfsImagesForAccountDeletion } from "@cocalc/server/rootfs/catalog";
 import { deleteShareViewsForAccount } from "@cocalc/server/public-directory-shares/views";
 import {
@@ -48,6 +51,10 @@ export default async function deleteAccount(
   if (!isValidUUID(account_id)) {
     throw Error(`invalid account_id=${account_id}`);
   }
+
+  // Before subscriptions are canceled and sessions ended below: a bay that is
+  // down or too old would stop the deletion in the middle.
+  await assertCanDisposeOwnedProjects(account_id);
 
   const revokedBeforeMs = Date.now();
 

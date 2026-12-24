@@ -67,6 +67,11 @@ import type {
 // Statements created, and statement emails sent, per maintenance round (every
 // 5 minutes), well within a command's TTL: 25 per round is up to 7200 a day.
 const STATEMENTS_PER_ROUND = 25;
+// Most accounts are only looked at, which is quick.  The time limit is far below
+// the 2 minutes that a maintenance command may take, since the last account can
+// still need a slow call to Stripe.
+const AUTO_BALANCE_ACCOUNTS_PER_ROUND = 25;
+const AUTO_BALANCE_MAX_MS = 30_000;
 
 type HubApiExecutor = (call: BillingAuthorityHubApiCall) => Promise<unknown>;
 let hubApiExecutor: HubApiExecutor | undefined;
@@ -249,7 +254,10 @@ async function dispatchMaintenance(
     case "automatic-payments":
       return await maintainAutomaticPayments({ max_statements: 1 });
     case "auto-balance":
-      return await maintainAutoBalance({ max_accounts: 1 });
+      return await maintainAutoBalance({
+        max_accounts: AUTO_BALANCE_ACCOUNTS_PER_ROUND,
+        max_ms: AUTO_BALANCE_MAX_MS,
+      });
     case "payment-intents":
       return await maintainPaymentIntents({ max_payment_intents: 1 });
     case "statements":

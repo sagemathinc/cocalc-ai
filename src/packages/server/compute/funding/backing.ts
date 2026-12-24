@@ -44,13 +44,18 @@ export interface FundingHold {
   remaining_usd: string;
 }
 
+type FundingProviderReadiness = DedicatedHostProviderReadiness & {
+  /** The payment provider couldn't be asked. */
+  unknown?: boolean;
+};
+
 const fundingTransactions = new WeakMap<
   PoolClient,
   {
     payer: string;
     epoch: string;
     policy?: AccountLocalDedicatedHostAdmissionSnapshot;
-    providerReadiness?: DedicatedHostProviderReadiness;
+    providerReadiness?: FundingProviderReadiness;
     policyError?: unknown;
   }
 >();
@@ -95,7 +100,7 @@ export function fundingAdmissionSnapshot(
 export function fundingProviderReadinessSnapshot(
   client: PoolClient,
   payer: string,
-): DedicatedHostProviderReadiness {
+): FundingProviderReadiness {
   requireFundingAccountTransaction(client, payer);
   const state = fundingTransactions.get(client)!;
   if (!state.providerReadiness)
@@ -129,7 +134,7 @@ export async function withFundingAccountTransaction<T>(
   // Policy failure blocks new authorization, not settlement or replay of work
   // already authorized. Provider and seed-bay calls finish before BEGIN.
   let policy: AccountLocalDedicatedHostAdmissionSnapshot | undefined;
-  let providerReadiness: DedicatedHostProviderReadiness = {
+  let providerReadiness: FundingProviderReadiness = {
     has_payment_method: false,
   };
   let policyError: unknown;
@@ -148,8 +153,9 @@ export async function withFundingAccountTransaction<T>(
       },
       () => {
         // Stripe readiness is relevant only to ordinary postpaid admission.
-        // Treat an outage as not ready without discarding prepaid policy.
-        providerReadiness = { has_payment_method: false };
+        // An outage isn't an answer: it authorizes nothing, and is no refusal
+        // either. The prepaid policy goes on without it.
+        providerReadiness = { has_payment_method: false, unknown: true };
       },
     ),
   ]);

@@ -6,13 +6,18 @@
 import { DEFAULT_IPYNB } from "@cocalc/jupyter/ipynb/import-from-ipynb";
 import { deep_copy, sha1 } from "@cocalc/util/misc";
 
-// Cell ids for an empty notebook's initial import from its .ipynb file.
+// Cell ids for loading a notebook from its .ipynb file.
 // Cells without an id in the file otherwise get a random id in each client,
 // so two clients that import the same file at once each add a copy of every
-// cell (a doubled notebook, a customer report).  Ids derived from each
+// cell (a doubled notebook, a customer report), or of the cells that a
+// program just added to the file of an open notebook.  Ids derived from each
 // cell's position and content are the same in every client, so concurrent
 // imports write the same cells.  Ids in the file are kept (a repeated id
 // only for its first cell).
+//
+// In a live notebook that has cells, a cell without an id in the file still
+// takes the id of the live cell at its position (see IPynbImporter._cell_id):
+// the ids from here are only used for cells beyond those.
 //
 // This follows IPynbImporter: the cells of a file before nbformat 4 are in
 // its worksheets, which the importer appends after any top-level cells (it

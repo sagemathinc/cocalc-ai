@@ -2669,6 +2669,7 @@ async function assertHostCredentialProjectAccess({
         return reference.owning_bay_id ?? getConfiguredBayId();
       }
     }
+    // Project hosts match this text (credentialLookupError, HUB_REASON_PATTERNS).
     throw new Error("host is not authorized for this credential project");
   }
   return rows[0]?.owning_bay_id ?? getConfiguredBayId();
@@ -7242,6 +7243,8 @@ async function cancelHostOpsPreemptedByDestructiveAction(host_id: string) {
       status: "canceled",
       error:
         "canceled because a destructive host operation was requested for this host",
+      // It may have ended since it was listed; then its ending stays.
+      if_status: ["queued", "running"],
     });
     // Not awaited: the cancel is stored.
     void publishStoredLroSummary(updated);

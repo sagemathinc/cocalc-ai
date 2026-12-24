@@ -129,14 +129,18 @@ Pull and push:
 
 Results:
 
-- A save counts only if sb-cloud reports success with a newer HEAD, and nothing
-  in its output speaks against it: any failure marker, unreadable files, skipped
-  files. That wins over exit 0, and a marker counts by being there, also as
-  `null`.
-- Every push that succeeds makes a new generation of HEAD, also when no file
-  changed. So a success that still names the HEAD before the push isn't a save
-  (`pushConfirmed`, `confirmCloudVolumeSave`), and a push that is repeated has to be
-  confirmed by its own, newer HEAD.
+- A save counts only if sb-cloud reports success with a newer HEAD, or that nothing
+  changed since HEAD (next point), and nothing in its output speaks against it: any
+  failure marker, unreadable files, skipped files. That wins over exit 0, and a marker
+  counts by being there, also as `null`.
+- A push that saves something makes a new generation of HEAD. One that finds nothing
+  new says `"unchanged": true` and names HEAD as it is, after reading it again. That
+  is a good save too: `/home` is what R2 has. `confirmCloudVolumeSave` accepts it only
+  for exactly the save the hub confirmed last, or a newer one that the hub couldn't
+  confirm at the time, and only if the hub reads the same HEAD in R2. It adds no
+  bytes. A success that names the HEAD before the push without saying `unchanged`
+  isn't a save. Each push is recorded once, however often it is confirmed
+  (`push_confirmed_attempt`).
 - Output that was cut is a failure, never a success, and is never retried,
   whatever the exit code, and also if the run was killed later: the next run would
   print as much. Only exit 5 still says that HEAD is broken. `vm-ssh.ts` keeps the
@@ -149,7 +153,8 @@ Results:
 - Any other failure says nothing about the volume or its password; an sb-cloud
   without `key_problem` doesn't say when the password is wrong. Nothing here
   retries by itself. A caller that does must count its attempts, stop when
-  `sbCloudRetryMayHelp` says so, and alert then.
+  `sbCloudRetryMayHelp` says so, and alert then. (The timer's saves go on once an
+  hour after that, see [Restoring and saving](#restoring-and-saving).)
 - No failure means that a volume is new. Neither does `"head": null`, which
   `status` also reports for a repository that exists but has no save, and for a
   bucket or name without any repository. It may not even open the repository, so
@@ -159,7 +164,9 @@ Results:
   behind that HEAD doesn't name.
 
 `--fail-on-empty` protects a saved home from being replaced by an empty one. It
-doesn't refuse an empty _first_ save.
+refuses only that: an empty _first_ save is made, and if HEAD is empty already, the push
+says `unchanged`. So the check before a push refuses every empty folder, before sb-cloud
+runs (see [What the check before a push covers](#what-the-check-before-a-push-covers)).
 
 SSH: nothing may call `vm-ssh.ts` before its host keys are pinned.
 
@@ -199,7 +206,8 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   the hub's process. After a restart of the hub, or for a repeated push, start
   again. Each is numbered on the row (`push_attempt`, `init_attempt`), and only the
   latest one can be recorded. That doesn't stop an older command that is still on its
-  way to the VM: the caller must run one at a time.
+  way to the VM: the caller must run one at a time, and on the VM a run waits until an
+  earlier one has ended ([Restoring and saving](#restoring-and-saving)).
 - An init is recorded only by `recordCloudVolumeInitialized`, after the hub has read
   once more that there is no HEAD. Both init functions say what to do if they didn't
   permit or record it. `superseded`: stop, the VM has another server, is being
@@ -213,6 +221,11 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   push, after the hub has read the same HEAD as the VM reported. Only the server
   that restored the volume may save it, and only its latest push counts. Call it only
   for a push whose outcome is `ok`.
+- Which save a server starts from, or that it starts with an empty folder, is recorded
+  before anything is put on its disk (`startCloudVolumeRestore`). A later try on the
+  same server may only use the same one. If HEAD is another one by then, the restore
+  fails, and the next start is a new server: a pull over the files of an older save
+  could leave those that were deleted since.
 - A server's start is recorded by `recordCloudVolumeRestore`, or by
   `recordCloudVolumeEmptyStart` if it starts with an empty folder. The hub reads HEAD
   once more for both: it must still be what was restored, or still not exist.
@@ -256,6 +269,292 @@ development only, and refused with `NODE_ENV=production`. The hub also needs
 `setpriv`, `prlimit` and a private tmpfs. `startHubSbCloudRunner` checks all of this
 when the hub's worker starts, before any credential is made.
 
+## Restoring and saving
+
+`run.ts` has the steps on a VM: `restoreCloudHome` on a new server, `saveCloudHome`
+from then on. Nothing calls them yet. Each makes one try and records how it ended.
+Only one of them may run for a VM at a time: that is up to the caller. `nextSaveAt`
+doesn't say it: during a long save its time is already past.
+
+**All of `/home/user` is saved**, caches included. There is no list of files to leave
+out.
+
+**Restore.** The VM may become ready only after `restored`. That answer is about this
+server at that moment. So the write that makes the VM ready must check, on the locked
+row, that the VM still has this server and is meant to run. Everything else means that
+there is no `/home` yet, never an empty one:
+
+- `not-yet`: R2 couldn't be asked yet, or the volume takes long to open. Nothing is
+  known to be wrong. Show the VM as still starting, and ask again, not before
+  `retry_at`. The tries are counted on the row, and too many become `failed`;
+- `failed`: stop the VM and show the message. The same server isn't tried again; the
+  next start is a new server;
+- `superseded`: the VM has another server now, or is being deleted. Do nothing.
+
+Before the pull, what the files take on a disk (`home_bytes`, measured on the server with
+`du` right after the last save) is compared with the room on this one. There must be room for them and a tenth more, at least 2 GB. Otherwise nothing
+is restored, and the message says how much room is needed. If the size isn't known
+(the hub never confirmed that save; the size of an older one says nothing about it),
+the tool's own check remains. It also refuses before it changes anything, but asks for
+no room to spare. If the hub's check was made, the tool's is left out
+(`--no-space-check`): it counts the holes of sparse files, so it can refuse what fits.
+
+So a home can be saved well and still be too large for the next start on a disk of the same
+size. The room on the server's disk is recorded at its start (`disk_room_bytes`), and
+`cloudHomeSaveHealth` says after each save whether that would be so (`needs_larger_disk`).
+The owner must be told while the VM still runs.
+
+**One run at a time, with an end of its own** (`sbCloudRunCommand`). The hub's SSH
+connection can be lost, or end at its time limit, while sb-cloud goes on. So the limit is
+also kept on the VM, up to half a minute shorter than the hub's, and then the whole
+process group is killed. A run holds a lock until everything it started has ended. The next
+one waits for that within its own time. It doesn't end the earlier one, because what that
+saves is needed too.
+
+A push may be killed at any moment: HEAD moves in one step. Only if that happens in the
+instant between that step and sb-cloud's own note of it does the next push take HEAD for
+someone else's (exit 3), and an operator has to look.
+
+**Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
+asks. The 15 minutes count from the end of the last save, or from the start of a push
+if the hub couldn't confirm it or never learned how it ended. One save may take up to an
+hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a
+row once an hour.
+They don't end, because each saves what changed since: a storage that was down for two
+hours must not end all saving. But a failure that doesn't pass by itself ends them, and
+the row says who has to act (`save_waits_for`):
+
+| `save_waits_for` | Why                                                                                                                                              | What tries again                                     |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
+| `owner`          | a file is too large, `/home` is empty or isn't the restored folder                                                                               | the owner's request, and the final save              |
+| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it |
+
+A confirmed save ends both, and so does a restore on a new server. After looking at a
+volume whose VM still runs, an operator lets it save again in the database of the
+volume's owning bay:
+
+```sql
+UPDATE compute_cloud_volumes
+   SET save_waits_for = NULL, attempts = 0
+ WHERE id = '<volume id>';
+```
+
+A push that worked but that the hub couldn't check yet is `unconfirmed`: not a save,
+and not a failure. The next save comes at the usual time, also while the hub's own look
+at R2 is paused for longer. It saves what changed since, or finds nothing new, and
+confirming it covers the earlier one. Too many in a row count as a failure. What it has
+stored is counted at once (`pushed_bytes_since_measured`), since it costs storage.
+
+**What the owner is told** is in `cloudHomeSaveHealth`: from the first failed save on,
+since when saves fail, why (without anything secret), and when the last good save was.
+`lasting` says when that isn't enough and the owner and the admins must be notified:
+after 5 failures in a row, if someone has to act, or if nothing was saved for 2 hours
+(`overdue`: no save has to have failed for that, the hub may be unable to check any). It is
+read from the row, so a
+notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
+Before any VM gets a cloud `/home`, the notices must exist: one file that is too large ends
+all timed saves, and without a notice the owner learns of it only at the stop.
+
+## The final save
+
+Before a server is deleted, `finalSaveCloudHome` (`final-save.ts`) makes one try to save
+`/home`. It ends the user's programs first, and lets nobody but the hub in, so that
+nothing changes while it is saved. Before that it waits for an earlier save that still
+runs, because ending the user's programs would end that one too. **Only the answer `stop`
+allows the server to be deleted.** Nothing calls it yet.
+
+What it can't end is what doesn't run as the VM's user: a program started with `sudo`,
+and a container. If one of them writes to `/home` during the last save, those last
+changes may be missing from it. The owner must be told so where stopping a VM is
+explained: end them first.
+
+| What failed          | Someone pays for the server                                                                                                   | Nobody pays for it                                                                                |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop                   |
+| the owner can fix    | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | The same: it may be repaired in that time                                                         |
+| only an operator can | The same, and the admins are told at once                                                                                     | The same, and the admins are told at once that they have that time, and again when it has stopped |
+
+Every stop begins with one real try, also if the volume waited for someone before: the
+cause may be repaired by now. For the same reason there is one real try once nobody pays
+any more, however long the stop has waited before. Nothing is given up without it, but see
+[the limit](#the-limit-without-credit) for a second one on the same day.
+
+The disk of a stopped server isn't kept for a save that failed: not every provider can do
+that. So what isn't saved within that time is lost, whoever caused the failure. The last
+good save is kept.
+
+**`stop` is final.** `/home` is let go then: this server saves no more and must not be
+used again. So the answer stays the same whatever comes after it, `stillWanted` isn't
+asked any more, and `cancelFinalSave` says `too-late`: a start waits until the server is
+deleted, and gets a new one. Why it was let go is written with it
+(`released_because`), and if changes were lost, so is the audit event: without that record
+nothing is given up.
+
+The tries of a stop are counted by themselves (`stop_attempts`): a save that works while
+the stop waits doesn't begin the count anew. If the owner asked for that save while the
+server is paid, the next try is due at once: whoever has repaired the cause doesn't go on
+paying until it would be. A save by the timer doesn't do that. After 5 of them, or if the stop takes 2 hours
+for whatever reason, `cloudHomeSaveHealth` says
+`stop_fails`, and the owner and the admins must be told that the VM still runs and costs.
+
+In every case the last good save is kept.
+
+**The owner's agreement** (`agreeToLoseUnsaved`) stops a paid server although its save
+fails. The owner must be shown the time of the last good save, and it is stored what
+time that was (`discard_shown_save_at`), and for which stop it was shown (`stop_id`;
+`cloudHomeSaveHealth` has both). If one of them isn't the right one any more, nothing is
+stored, and the owner has to be asked again. An agreement holds for the stop that is
+under way and until the next good save, and for nothing else. So whatever cancels a stop
+must call `cancelFinalSave`.
+
+### The limit without credit
+
+It is per VM and UTC day (`UNPAID_MAX_MS`, `UNPAID_MAX_USD`), and counts all time that the
+server runs for its final save while nobody pays: the first try, the waits and the time that
+a hub was down, also if the save works in the end or the stop is cancelled. A try is ended
+when the limit is reached. So on an expensive server a large save may not be finished: $5
+are 15 minutes of a server that costs $20 an hour. Its owner then loses what changed since
+the last good save.
+
+- **From when it counts.** While a paid stop waits, the end of the paid time is stored
+  (`stop_paid_until`), and the time to call again is never later than that. The unpaid time
+  counts from there, however late the call comes, and also if the stop is cancelled or the
+  owner agrees to it before anybody looked. Whoever ends the stop asks first who pays. If
+  somebody has added credit by then, nothing was unpaid. If that can't be found out, only
+  the time counts that was known to be unpaid before.
+- **Midnight.** A stop that goes on over midnight stays with the day when its unpaid time
+  began.
+- **One extra try a day.** A second stop on the same day goes on where the first one ended.
+  If the time is used up, it still gets one try of at most 10 minutes (and at most $5), so
+  that a save that works is made. That is once per VM and day (`unpaid_try_day`), else each
+  small credit that is added and used up would bring another one. **After that, a further
+  stop on that day that nobody pays for ends without any try**, and what changed since the
+  timer's last good save is lost. The owner is told so in advance (`no-last-save`, see
+  [Notices](#notices)). A try that begins just before the credit ends goes on
+  after it for as long.
+- **Nobody can say who pays:** the server isn't stopped, and that is asked again within
+  2 minutes. An error, or no answer within 10 seconds, is the same.
+
+This relies on the caller: a server that nobody pays for must not be started again.
+
+### What the caller must do
+
+- say how long the server is paid (`paidTimeLeft`; `undefined` if that can't be found out)
+  and what it costs its payer;
+- answer `stillWanted` under the lock that a start takes. After that, a start waits
+  until the server is deleted, or until the result isn't `stop`. It is asked before the
+  first `stop`, also when the owner has agreed or nobody pays: the owner may have started
+  the VM again since. If a `cancelFinalSave` comes in between all the same, the server keeps
+  `/home`, and the result is `cancelled`;
+- after `keep-running`, let the user in again. The timer's saves go on. After a failed
+  try, the next one begins with a save that throws nobody out, and only if that works
+  the user's programs are ended again;
+- give `cancelFinalSave` its `paidTimeLeft` too. After it, let the user in again if it
+  says `cancelled`, and delete the server if it says `too-late`;
+- check before it deletes a disk that the volume's `restored_instance` isn't its server,
+  whatever the answer was;
+- call only for a VM that has a cloud `/home`, and for its present server. Anything else
+  throws, because "nothing to save" would allow a deletion;
+- keep the deletion of a volume apart from a normal stop: a volume that is being deleted
+  has nothing to save, and is not let go;
+- tell the owner, and the admins, when changes were lost (`because: "no-credit"`), and the
+  owner in advance that this can happen (see [the limit](#the-limit-without-credit)).
+
+## Deleting the server
+
+A stop keeps nothing but the cloud `/home`, also on a provider whose other stopped VMs
+keep their boot disk. `deleteCloudHomeServer` (`delete-server.ts`) deletes the server and
+that disk. Nothing calls it yet.
+
+- It refuses while a server still has `/home` (`restored_instance`). Only the final save,
+  or whoever records that the server was lost, lets go of it
+  (`releaseCloudVolumeInstance`).
+- The server is deleted by its recorded id, and is gone only if the provider itself says
+  so, in the account it was created in. The account is checked once, on the credentials
+  that are then used for everything. An unknown account is refused. A second server with the VM's name is never
+  deleted.
+- The disk is looked up by its recorded id and by its name, so one that a failed start
+  left is found too. A recorded disk with another name isn't deleted.
+- `left`: the server is gone, its disk isn't. The disk still costs money, so the caller
+  must call again, and must not say that the VM is stopped.
+- **Before every start, too:** a new server may be created only after `gone`. Otherwise it
+  would get the old disk by its name, and the restore would mix the files of two saves.
+- **After `gone`, read the VM again.** The row that the caller had still has the id of the
+  deleted disk, and a server created from it would ask for that disk.
+- **Before a create makes the disk, its account must be on the VM's row.** Today it is
+  recorded right before the server is created (`provider_create`), and Nebius makes the
+  boot disk before that. If the very first start fails in between, the disk is there and
+  its account isn't recorded, so this refuses. The PR that calls it has to record the
+  account first, and test that case.
+- **One at a time.** It looks at the VM and its volume once, before it deletes anything. If
+  a restore reports after that look that it is done, a server that has just got `/home` is
+  deleted, and every later call refuses, because the volume says that this server has it.
+  So for the whole time, from the look to the answer, only one worker may work on the VM,
+  or the volume needs a mark that makes such a report fail. This is up to the caller.
+
+## Notices
+
+`tellCloudHomeOwners` (`notices.ts`) tells owners, and the admins, what is wrong with a
+cloud `/home` before they stop the VM. It is one pass over the next 200 volumes of this
+bay, meant for a maintenance task of every minute or so. Nothing runs it yet.
+
+| Notice         | When                                                                                                                                          | Again                                                           | Admins too                                                             |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours                                                     | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
+| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays                                                    | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
+| `no-last-save` | the day's extra try is used, and somebody pays again: a further unpaid stop may have none                                                     | no, once for each such day                                      | no                                                                     |
+| `changes-lost` | it was stopped without that save (it failed, or there was no time left for a try) because nobody paid, or by an agreement not the owner's own | no                                                              | if nobody paid                                                         |
+| `larger-disk`  | the next start needs a larger disk than the VM has                                                                                            | no, once for each server                                        | no                                                                     |
+
+Everything is decided from the volume's row, and what was told is noted there
+(`owner_told`), for the owner only after it was delivered. So a hub that was down, or a
+notice that couldn't be sent, makes a notice later. What has passed by then isn't told any
+more, except lost changes. It goes to the owner's home bay, where the same one is stored once. Each
+says when the last good save was, why it fails, and who has to do something.
+
+- **Lost changes** are kept in a field of their own (`lost_changes`), written together with
+  `released_because`: the VM's next start clears that, and nobody may have been reached until
+  then. Each loss has what was true at the time, and stays until its owner was told, also if
+  the VM is deleted or the volume detached from it. Only the deletion of the volume ends that.
+  That the admins were told is noted on each loss (`admins_told`), and each has its own
+  subject: a second alert with the same one within a day would be dropped.
+- **The admins** are told by themselves, before the owner, and that is noted by itself: if the
+  owner's bay doesn't answer for days, they don't hear the same again. If their message can't
+  be stored, it is not repeated.
+- **A bay that doesn't answer** is left alone for the rest of the pass, so it costs one wait
+  (5 s) and not one for each of its owners. So is the directory that knows the home bays; this
+  bay's own accounts don't need it. An answer that is an error is about one notice,
+  and holds up no other. In each hub process only one pass goes on at a time.
+
+The texts send the owner to the VM's page to save, or to stop without a save.
+
+## On the VM's page
+
+Each VM that has a cloud `/home` comes with its state (`cloud_home` of `ComputeVm`, made by
+`cloud-home/status.ts` from the volume's row). It is about the VM's present server; an
+earlier one's failures aren't shown. The list says when `/home` was last saved. If saves fail
+and that lasts, or a stop waits for one, there is an alert with the reason and who has to do
+something. Everyone who sees the VM sees that; only its owner has the buttons:
+
+- **Save now** (`saveVmHome`) notes the time (`save_requested_at`) and returns. From then on
+  `nextSaveAt` says that a save is due, until one was tried: the next push clears the time
+  when it starts, and so does a save that fails before its push could start. One that is
+  under way when the owner asks doesn't, however it ends: it may lack the latest changes.
+  Whoever runs the timer must give `saveCloudHome` the
+  trigger `owner` if `saveRequested` says so: only that also tries what waits for the owner.
+  While a stop waits, a save that worked also makes its next try due, and the page says that
+  the VM is being stopped. It is refused if only an operator can help; then the page offers a support request.
+- **Stop without saving** (`stopVmWithoutSaving`) is offered while a stop waits because its
+  save fails. The owner first sees when the last good save was and that all later changes are
+  lost. The stop and that time are sent along, so if either has changed, it is refused
+  (`agreeToLoseUnsaved`). It needs a fresh sign-in, like deleting a VM, and an agent can't
+  do it for its owner. The VM's reconcile is queued,
+  but not if one is queued already or runs. So a stop that waits must look at the row at
+  least every minute, whatever `try_again_at` says.
+
+Until the restores and saves are connected to a VM's start and stop, no VM has a cloud
+`/home`, and nothing of this is shown.
+
 ## What the check before a push covers
 
 Right before a push the VM checks that `/home/user` is still the folder this
@@ -297,6 +596,45 @@ A PR that puts these on a VM must first settle:
   that person can read. Only a new volume does.
 
 The credential for the hub's own reading of HEAD (`verify`) is always read-only.
+
+## Storage: size and price
+
+`runCloudStorageMeter` (`storage-meter.ts`) measures each saved volume once a day and
+records what the next day costs, one row per volume and UTC day in
+`compute_cloud_volume_storage_days`. It buys nothing yet, and nothing runs it yet.
+
+- **The size** is the sum of the volume's objects in R2 (1 GB is 10^9 bytes):
+  compressed and encrypted, with its history. It is read with a credential that can
+  only read, and only this volume. A list that isn't whole is an error, never a
+  smaller size.
+- **The billed size** is never above the measured one. It goes down at once, and up
+  only by at least 1 GB and 10%, or in a new month. So there are few changes, and
+  each can be one purchase.
+- **The price** is the site setting `managed_vm_home_usd_per_gb_month`. Only
+  `getCloudHomeUsdPerGbMonth` reads it; whatever charges, estimates or shows it asks
+  there, and a client gets it from the hub. It has no default. While it is empty or
+  invalid there is no price: sizes are measured, but no day is recorded, so nothing is
+  billed for that time, also not later. That alerts if there are volumes.
+- **Nothing is retroactive.** A day's row is written before the day begins and never
+  changed. It keeps its size and price. A new price counts from the first day that
+  has no row yet.
+- **A day without a row isn't billed**, now or later. If a volume can't be measured,
+  its last size and the time of it stay, `measure_error` says why, and it is tried
+  again after an hour. `alertUnmeteredCloudVolumes` alerts once the last size is 36
+  hours old.
+
+`getCloudVolumeStorageBilling` is the one place that says what a volume costs in an
+interval. It leaves out the time before the volume's `charge_from`, which nothing sets
+yet, after its deletion was requested, and after its VM was deleted: nothing can attach
+a /home that stayed. Whether the VM runs makes no difference, as for a disk.
+
+An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, with
+"Show hidden") or with
+`cocalc admin settings set managed_vm_home_usd_per_gb_month --value-file <file>`. It
+goes to every bay.
+
+Before anything is charged, every bay must run the meter several times an hour, and
+the alert as a task of its own.
 
 ## Deleting a volume
 

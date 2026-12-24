@@ -11,6 +11,7 @@ import {
 import * as db from "./db";
 import * as provider from "./provider";
 import * as funding from "./funding/vm-funding";
+import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
 import { recoverTerminalCourseVmFunding } from "./funding/vm-worker-recovery";
 import { recoverTerminalCourseVolumeFunding } from "./funding/volume-recovery";
 import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-worker";
@@ -39,6 +40,7 @@ jest.mock("./scheduled-stop", () => ({
   enqueueScheduledComputeStops: jest.fn(async () => {}),
 }));
 jest.mock("./funding/vm-funding");
+jest.mock("./funding/vm-restart");
 jest.mock("./funding/vm-worker-recovery");
 jest.mock("./funding/volume-funding");
 jest.mock("./funding/volume-recovery");
@@ -246,6 +248,25 @@ it("claims work while egress and provider inventory calls are pending, preservin
   }
 });
 
+it("looks for abandoned restarts every five minutes, also if one look fails", async () => {
+  const release = jest
+    .mocked(releaseAbandonedCourseRestarts)
+    .mockRejectedValueOnce(new Error("no database"));
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(4 * 60_000);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(
+      jest.mocked(recoverTerminalCourseVmFunding).mock.calls.length,
+    ).toBeGreaterThan(10);
+    await jest.advanceTimersByTimeAsync(2 * 60_000);
+    expect(release).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
 it("closes the billing of deleted VMs in a locked pass of its own that never overlaps itself", async () => {
   let release!: () => void;
   const blocked = new Promise<undefined>((resolve) => {
@@ -404,9 +425,10 @@ it.each([true, false])(
     jest.mocked(getPool).mockReturnValue({ query } as any);
     jest.mocked(volumes.getComputeVolumeById).mockResolvedValue(volume);
     jest.mocked(volumeFunding.hasCourseVolumeFunding).mockReturnValue(true);
+    const refusal = Error("Protected storage");
     jest
       .mocked(volumeFunding.requireCourseVolumeService)
-      .mockRejectedValue(Error("Protected storage"));
+      .mockRejectedValue(refusal);
     jest
       .mocked(provider.inspectProviderComputeVolume)
       .mockResolvedValue(
@@ -417,7 +439,10 @@ it.each([true, false])(
       resource_id: volume.id,
       action: "reconcile_volume",
     } as any);
-    expect(volumeFunding.endCourseVolumeService).toHaveBeenCalledWith(volume);
+    expect(volumeFunding.courseVolumeCheckFailed).toHaveBeenCalledWith(
+      volume,
+      refusal,
+    );
     expect(provider.inspectProviderComputeVolume).toHaveBeenCalledWith(volume);
     expect(provider.ensureProviderComputeVolume).not.toHaveBeenCalled();
     expect(provider.resizeProviderComputeVolume).not.toHaveBeenCalled();

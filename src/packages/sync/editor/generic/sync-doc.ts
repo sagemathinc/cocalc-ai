@@ -76,7 +76,12 @@ import type {
 import { sha256Utf8 } from "@cocalc/util/sha256-utf8";
 import { isTestClient, patch_cmp } from "./util";
 import mergeDeep from "@cocalc/util/immutable-deep-merge";
-import { type Filesystem, type Stats } from "@cocalc/conat/files/fs";
+import {
+  saveSyncedText,
+  type Filesystem,
+  type SaveSyncedFileResult,
+  type Stats,
+} from "@cocalc/conat/files/fs";
 import { getLogger } from "@cocalc/conat/logger";
 import * as remote from "./remote";
 import type { JSONValue } from "@cocalc/util/types";
@@ -114,6 +119,25 @@ const fallbackCursorPresence = new PatchflowMemoryPresenceAdapter();
 const DEBUG = false;
 const BACKEND_FS_WATCH_DISABLED_EXTENSIONS = new Set(["chat", "sage-chat"]);
 const DEFAULT_BACKEND_FS_WATCH_TIMEOUT_MS = 20_000;
+
+// For saving a text document (see writeTextFile).
+const SAVE_TEXT_TRIES = 3;
+const SAVE_TEXT_WAIT_MS = 10_000;
+const COULD_NOT_SAVE = "The file couldn't be saved, please try again.";
+const NOT_SAVED_YET =
+  "Your text wasn't saved yet; keep this tab open until the connection is back.";
+const FILE_KEEPS_CHANGING =
+  "The file keeps changing on disk. Your text is safe in the history, but the file wasn't saved.";
+const NOT_TEXT =
+  "The file on disk isn't valid UTF-8 text, so it wasn't overwritten. Your text is safe in the history, but the file wasn't saved.";
+
+// An older file server answers so to a method that it doesn't have.
+function isMissingMethod(err: any): boolean {
+  return (
+    err?.code === "ENOSYS" ||
+    `${err?.message ?? err}`.includes("saveSyncedFile not defined")
+  );
+}
 
 export type State = "init" | "ready" | "closed";
 export type DataServer = "project" | "database";
@@ -5785,110 +5809,6 @@ export class SyncDoc extends EventEmitter {
     });
   };
 
-  /**
-   * Commit a patch that was computed from an editor operation log.
-   *
-   * This is deliberately restricted to server-owned documents with a
-   * trustedAccountId.  It avoids reconstructing the next document and then
-   * running diff-match-patch over it again: Patchflow persists the supplied
-   * patch verbatim while still applying normal branch merge semantics.
-   */
-  commitExactPatch = async (
-    patch: unknown,
-    {
-      meta,
-      source = "essential-edit-journal",
-    }: {
-      meta?: { [key: string]: JSONValue };
-      source?: string;
-    } = {},
-  ): Promise<PatchEnvelope | undefined> => {
-    if (!this.trustedAccountId) {
-      throw new Error(
-        "commitExactPatch is only available to a trusted server-owned SyncDoc",
-      );
-    }
-    this.assert_is_ready("commitExactPatch");
-    if (this.historyReadOnly) {
-      throw new Error("this document only reads its history");
-    }
-    if (this.historyTransition != null) {
-      throw new Error(
-        "the edit history was reset; nothing more is committed to this session",
-      );
-    }
-    const session = this.requirePatchflowSession();
-    const codec = this.patchflowCodec;
-    if (codec == null || this.patches_table == null) {
-      throw new Error("patchflow must be initialized before committing");
-    }
-    const current = session.getDocument() as Document;
-    const next = codec.applyPatch(current, patch) as Document;
-    if (this.documentsEqual(current, next)) {
-      return;
-    }
-
-    // Session.commit normally asks the codec to diff current and next.  The
-    // editor already supplied that exact patch, so substitute it for this one
-    // synchronous call and immediately restore the codec.
-    const makePatch = codec.makePatch;
-    codec.makePatch = () => patch;
-    let env: PatchEnvelope;
-    try {
-      this.emitUserChange();
-      env = session.commit(next, { meta, source });
-    } finally {
-      codec.makePatch = makePatch;
-    }
-    this.doc = next;
-    this.last = next;
-    const myPatches = (this.my_patches = this.my_patches ?? {});
-    myPatches[env.time] = { time: env.time } as Patch;
-    await this.patches_table.save();
-    this.snapshotIfNecessary();
-    this.touchProject();
-    return env;
-  };
-
-  hasEditJournalCommit = ({
-    journalId,
-    sequence,
-  }: {
-    journalId: string;
-    sequence: number;
-  }): boolean => {
-    if (!this.patchflowReady()) return false;
-    return this.requirePatchflowSession()
-      .history({ includeSnapshots: false })
-      .some((entry) => {
-        const journal = entry.meta?.essential_edit_journal;
-        return (
-          journal != null &&
-          typeof journal === "object" &&
-          !Array.isArray(journal) &&
-          journal.journal_id === journalId &&
-          journal.sequence === sequence
-        );
-      });
-  };
-
-  reconcileTrustedDisk = async (): Promise<void> => {
-    if (!this.trustedAccountId) {
-      throw new Error(
-        "reconcileTrustedDisk is only available to a trusted server-owned SyncDoc",
-      );
-    }
-    const syncFsReconcile = (this.fs as any)?.syncFsReconcile;
-    if (typeof syncFsReconcile !== "function") {
-      throw new Error("filesystem does not support sync-fs reconciliation");
-    }
-    await syncFsReconcile(this.path, {
-      project_id: this.project_id,
-      history_epoch: this.history_epoch,
-      doctype: this.doctype,
-    });
-  };
-
   // valueOnDisk = value of the file on disk, if known.  If there's an
   // event indicating  what was on disk may have changed, this
   // this.valueOnDisk is deleted until the new version is loaded.
@@ -5955,6 +5875,11 @@ export class SyncDoc extends EventEmitter {
     }
     if (this.historyTransition != null) return;
 
+    if (this.savesSyncedText() && (await this.writeTextFile())) {
+      return;
+    }
+    if (this.isClosed() || this.historyTransition != null) return;
+
     const value = this.to_str();
     // in the same synchronous step as value (see captureFileProof)
     const proof = this.captureFileProof(value);
@@ -5975,14 +5900,25 @@ export class SyncDoc extends EventEmitter {
       });
       if (this.isClosed()) return;
     } catch (err) {
-      if (err.code == "EACCES") {
-        try {
-          // update read only knowledge -- that may have caused save error.
-          await this.stat();
-        } catch {}
-      }
+      await this.checkReadOnlyAfter(err);
       throw err;
     }
+    await this.wroteFile(value, proof);
+  };
+
+  private checkReadOnlyAfter = async (err: any): Promise<void> => {
+    if (err?.code != "EACCES") return;
+    try {
+      // update read only knowledge -- that may have caused save error.
+      await this.stat();
+    } catch {}
+  };
+
+  // value was written to the file
+  private wroteFile = async (
+    value: string,
+    proof?: FileProof,
+  ): Promise<void> => {
     if (this.isClosed()) return;
     this.diskBaselineRequestId += 1;
     this.isDeleted = false;
@@ -5995,6 +5931,188 @@ export class SyncDoc extends EventEmitter {
     await this.publishFileProof(proof);
     if (this.isClosed()) return;
     this.emit("save-to-disk");
+  };
+
+  // The file server doesn't have saveSyncedFile yet (older than this page).
+  private fileServerWithoutSyncedSave = false;
+
+  // Whether saving asks the file server if the file was changed from the
+  // outside: for text documents that it watches. For the others (chats,
+  // notebooks and other structured documents) the text in the file isn't what
+  // the history consists of.
+  private savesSyncedText = (): boolean =>
+    !this.fileServerWithoutSyncedSave &&
+    typeof this.fs.saveSyncedFile === "function" &&
+    this.doctype?.type === "string" &&
+    this.doctype.patch_format == null &&
+    this.shouldUseBackendFsWatch();
+
+  /*
+  Save a text document, but never over a change that something else than
+  CoCalc made to the file and that this document doesn't have yet (see
+  saveSyncedFile in @cocalc/backend/sandbox). Such a change is taken into the
+  document first, then the save is tried again.
+
+  Returns false if the file server is too old for this.
+  */
+  private writeTextFile = async (): Promise<boolean> => {
+    const stopped = () => this.isClosed() || this.historyTransition != null;
+    // the other text is only in the history, not in what was saved
+    let keptBoth = false;
+    for (let i = 0; i < SAVE_TEXT_TRIES; i++) {
+      await this.remotePatchesApplied();
+      if (stopped()) return true;
+      // The next statements up to the first await are one synchronous step
+      // (see captureFileProof).
+      this.commitDraft();
+      const value = this.to_str();
+      const proof = this.captureFileProof(value);
+      const seq = proof?.seq ?? this.dstream().receivedThroughSeq();
+      const sha256 = proof?.sha256 ?? sha256Utf8(value)!.sha256;
+      const heads = this.requirePatchflowSession().getHeads();
+      const epoch = this.history_epoch ?? 0;
+      // what is written to the file must be in the history before
+      await this.historySaved();
+      if (stopped()) return true;
+
+      this.last_save_to_disk_time = new Date();
+      this.emit("before-save-to-disk");
+      let result: SaveSyncedFileResult;
+      try {
+        result = await saveSyncedText(this.fs, this.path, value, {
+          sha256,
+          epoch,
+          seq,
+          proven: proof != null,
+          heads: proof != null ? heads : undefined,
+          baseContents: this.valueOnDisk,
+        });
+      } catch (err) {
+        if (isMissingMethod(err)) {
+          this.fileServerWithoutSyncedSave = true;
+          return false;
+        }
+        await this.checkReadOnlyAfter(err);
+        throw err;
+      }
+      if (stopped()) return true;
+      if (result.status === "saved") {
+        await this.wroteFile(value, proof);
+        if (keptBoth) {
+          this.client.alert_message?.({
+            title: "File changed outside CoCalc",
+            message: `The file ${this.path} was changed outside CoCalc. Your text was saved; the other text is in TimeTravel.`,
+            type: "info",
+          });
+        }
+        return true;
+      }
+      if (result.status !== "outside") {
+        throw new Error(COULD_NOT_SAVE);
+      }
+      if (result.entry != null) {
+        await this.waitForVersion(result.entry);
+      } else if (await this.keepBothTexts(result.sha256)) {
+        keptBoth = true;
+      }
+      if (stopped()) return true;
+    }
+    await this.historySaved();
+    if (stopped()) return true;
+    throw new Error(FILE_KEEPS_CHANGING);
+  };
+
+  // Wait until everything typed so far is stored on the server. Without a
+  // connection save() goes on trying, so say at some time what is the case.
+  private historySaved = async (): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(NOT_SAVED_YET)),
+        SAVE_TEXT_WAIT_MS,
+      );
+    });
+    try {
+      await Promise.race([this.save(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Remote patches are applied in a microtask after they were received.
+  private remotePatchesApplied = async (): Promise<void> => {
+    const deadline = Date.now() + SAVE_TEXT_WAIT_MS;
+    while (this.remotePatchesPending && !this.isClosed()) {
+      if (Date.now() > deadline) throw new Error(COULD_NOT_SAVE);
+      await delay(1);
+    }
+  };
+
+  // Wait until this document has the given version, which is in the history.
+  private waitForVersion = async (version: PatchId): Promise<void> => {
+    const deadline = Date.now() + SAVE_TEXT_WAIT_MS;
+    while (!this.isClosed() && this.historyTransition == null) {
+      if (this.patchflowVersions()?.includes(version)) return;
+      if (Date.now() > deadline) throw new Error(COULD_NOT_SAVE);
+      await delay(50);
+    }
+  };
+
+  // The file has a text that isn't in the history, and nobody knows from which
+  // version of the document it was made. So the two can't be merged. Keep
+  // both: first the text of the file becomes a version, then the text of this
+  // document, in one synchronous step, so that everybody ends with the latter.
+  // Returns false if the file has changed again.
+  private keepBothTexts = async (hash: string): Promise<boolean> => {
+    const bytes = (await this.fs.readFile(this.path)) as Uint8Array;
+    if (this.isClosed() || this.historyTransition != null) return false;
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        bytes,
+      );
+    } catch {
+      throw new Error(NOT_TEXT);
+    }
+    if (sha256Utf8(text)?.sha256 !== hash) return false;
+    await this.remotePatchesApplied();
+    if (this.isClosed() || this.historyTransition != null) return false;
+
+    this.commitDraft();
+    const seq = this.dstream().receivedThroughSeq();
+    const mine = this.doc;
+    this.doc = this._from_str(text);
+    const added = this.commit({
+      file: true,
+      allowDuplicate: true,
+      meta: { disk: { sha256: hash } },
+    });
+    this.doc = mine;
+    if (!added) {
+      throw new Error(COULD_NOT_SAVE);
+    }
+    this.commitDraft();
+    await this.historySaved();
+    // The next save says up to which seq it has everything, so wait for the
+    // two versions to come back. Without them it would only be asked again.
+    const deadline = Date.now() + SAVE_TEXT_WAIT_MS;
+    while (
+      !this.isClosed() &&
+      this.dstream().receivedThroughSeq() < seq + 2 &&
+      Date.now() < deadline
+    ) {
+      await delay(10);
+    }
+    return true;
+  };
+
+  // What isn't in the history must not get into the file (see save_to_disk).
+  private commitDraft = (): void => {
+    if (this.documentsEqual(this.doc, this.last)) return;
+    this.commit();
+    if (!this.documentsEqual(this.doc, this.last)) {
+      throw new Error(COULD_NOT_SAVE);
+    }
   };
 
   /* Initiates a save of file to disk, then waits for the
@@ -6018,7 +6136,11 @@ export class SyncDoc extends EventEmitter {
     // Persist the live draft to Patchflow before writing its serialized form
     // to disk. Otherwise a failed history commit followed by a disk write is
     // observed by sync-fs as a destructive edit made by "The Filesystem".
-    await this.save();
+    if (this.savesSyncedText()) {
+      await this.historySaved();
+    } else {
+      await this.save();
+    }
     // the transition may have begun while save() waited (CORR-H1B2-1)
     if (this.historyTransition != null || this.isClosed()) return;
     if (

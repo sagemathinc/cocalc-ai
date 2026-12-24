@@ -6,27 +6,39 @@ import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { receiveComputeResourceNotice } from "@cocalc/server/notifications/compute-resource";
-import type { ComputeResourceNotice } from "@cocalc/util/compute-notifications";
+import type {
+  ComputeResourceNotice,
+  ComputeResourceReceipt,
+} from "@cocalc/util/compute-notifications";
 
 const logger = getLogger("compute:funding:resource-notices");
 let cursor = "00000000-0000-0000-0000-000000000000";
 
-/** Returns when the notice is stored at the account's home bay. Sending it again
- * with the same id changes nothing. */
+/** To the owner's home bay, where a notice with the same id is stored once. */
 export async function sendComputeResourceNotice(
   notice: ComputeResourceNotice,
-): Promise<void> {
+): Promise<ComputeResourceReceipt | undefined> {
   const { home_bay_id: home } = await resolveAccountHomeBay({
     account_id: notice.account_id,
   });
-  if (home === getConfiguredBayId()) await receiveComputeResourceNotice(notice);
-  else
-    await createInterBayAccountLocalClient({
-      client: getInterBayFabricClient(),
-      dest_bay: home,
-      timeout: 5000,
-    }).computeFundingReceiveResourceNotice(notice);
+  if (home === getConfiguredBayId())
+    return await receiveComputeResourceNotice(notice);
+  return await createInterBayAccountLocalClient({
+    client: getInterBayFabricClient(),
+    dest_bay: home,
+    timeout: 5000,
+  }).computeFundingReceiveResourceNotice(notice);
 }
+
+/** Work with this payload stops or deletes what its owner's account can't pay
+ * for: they are told once it is done (not that it was requested), also if this work
+ * failed and other work did it. A stop has the VM's `stop_generation` too: a stop after
+ * a later request of its owner isn't this one. Earlier such work doesn't have the
+ * payload, so nothing is told about that. */
+export const NO_FUNDING_WORK = {
+  no_funding: true,
+  funding_notice_requested: true,
+};
 
 /** Work is durable before notification delivery starts. Never GC undelivered
  * funded work if work-queue retention is introduced. No provider action waits
@@ -42,25 +54,35 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     action: string;
     state: string;
     idempotency_key: string;
+    no_funding: boolean;
     created_at: Date;
     updated_at: Date;
     completed_at: Date | null;
+    confirmed: boolean;
   }>(
-    `SELECT w.id,w.resource_id,w.resource_kind,w.action,w.state,w.idempotency_key,w.created_at,w.updated_at,
+    `SELECT * FROM (SELECT w.id,w.payload,w.resource_id,w.resource_kind,w.action,w.state,w.idempotency_key,
+    (w.payload->>'no_funding' IS NOT DISTINCT FROM 'true') AS no_funding,w.created_at,w.updated_at,
     COALESCE(v.owner_account_id,d.owner_account_id) AS account_id,
     COALESCE(v.name,d.name,'') AS resource_name,
-    CASE WHEN w.action='stop' THEN v.stopped_at ELSE COALESCE(v.deleted_at,d.deleted_at) END AS completed_at
+    c.completed_at,
+    (w.state='done' OR w.payload->>'no_funding' IS NOT DISTINCT FROM 'true')
+      AND c.completed_at IS NOT NULL AND c.completed_at>=w.created_at
+      AND (w.action<>'stop' OR w.payload->>'stop_generation' IS NULL
+        OR w.payload->>'stop_generation'=COALESCE(v.stop_generation,0)::text) AS confirmed
     FROM compute_resource_work w
     LEFT JOIN compute_vms v ON w.resource_kind='vm' AND v.id=w.resource_id
     LEFT JOIN compute_volumes d ON w.resource_kind='volume' AND d.id=w.resource_id
+    CROSS JOIN LATERAL (SELECT CASE WHEN w.action='stop' THEN v.stopped_at
+      ELSE COALESCE(v.deleted_at,d.deleted_at) END AS completed_at) c
     WHERE COALESCE(v.owning_bay_id,d.owning_bay_id)=$1 AND w.id>$2
       AND w.action IN ('stop','delete','delete_volume')
       AND (w.idempotency_key LIKE 'course-%' OR w.idempotency_key LIKE 'volume-funding-stop:%'
         OR (w.action='stop' AND w.idempotency_key LIKE 'spot-price-stop:%')
-        OR COALESCE(v.metadata#>'{billing,course_funding}',d.metadata#>'{billing,course_funding}') IS NOT NULL)
-      AND CASE WHEN w.state='done' THEN w.payload->>'funding_notice_completed' IS DISTINCT FROM 'true'
-        ELSE w.payload->>'funding_notice_requested' IS DISTINCT FROM 'true' END
-    ORDER BY w.id LIMIT 25`,
+        OR w.payload->>'no_funding'='true'
+        OR COALESCE(v.metadata#>'{billing,course_funding}',d.metadata#>'{billing,course_funding}') IS NOT NULL)) work
+    WHERE CASE WHEN state='done' OR confirmed THEN payload->>'funding_notice_completed' IS DISTINCT FROM 'true'
+        ELSE payload->>'funding_notice_requested' IS DISTINCT FROM 'true' END
+    ORDER BY id LIMIT 25`,
     [getConfiguredBayId(), cursor],
   );
   cursor =
@@ -71,17 +93,14 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     try {
       // A work item may complete as a no-op after its generation is superseded.
       // Never call that a confirmed stop/deletion without a resource timestamp.
-      if (
-        row.state === "done" &&
-        (!row.completed_at || row.completed_at < row.created_at)
-      ) {
+      if (row.state === "done" && !row.confirmed) {
         await getPool().query(
           "UPDATE compute_resource_work SET payload=COALESCE(payload,'{}') || '{\"funding_notice_completed\":true}'::jsonb WHERE id=$1",
           [row.id],
         );
         continue;
       }
-      const phase = row.state === "done" ? "completed" : "requested";
+      const phase = row.confirmed ? "completed" : "requested";
       // Multiple intents (timer, funding sweep, manual stop) can converge on
       // the same provider-confirmed edge. Emit its completion only once.
       const edge =
@@ -102,7 +121,9 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         ...(row.action === "stop" &&
         row.idempotency_key.startsWith("spot-price-stop:")
           ? { reason: "spot_price_above_max" as const }
-          : {}),
+          : row.no_funding
+            ? { reason: "no_funding" as const }
+            : {}),
         observed_at: (phase === "completed"
           ? row.completed_at!
           : row.created_at

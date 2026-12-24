@@ -41,6 +41,7 @@ import {
   to_int,
   to_trimmed_str,
 } from "./site-defaults";
+import { isCloudHomePrice } from "../consts/cloud-home-price";
 
 // A spend limit is a non-negative amount; empty (or 0) disables it.
 const hyperstackSpendLimitValid = (value): boolean =>
@@ -300,6 +301,7 @@ export type SiteSettingsExtrasKeys =
   | "managed_vm_home_r2_access_key_id"
   | "managed_vm_home_buckets"
   | "managed_vm_home_sb_cloud_sha256"
+  | "managed_vm_home_usd_per_gb_month"
   | "blob_storage_heading"
   | "blob_storage_backend"
   | "blob_r2_bucket"
@@ -1704,6 +1706,18 @@ export const EXTRAS: SettingsExtras = {
     show: cloudflare_self_mode,
     hidden: true,
   },
+  managed_vm_home_usd_per_gb_month: {
+    name: "Managed VM /home: storage price (USD per GB-month)",
+    desc: "In development: not used yet. What 1 GB (10^9 bytes) of a cloud /home costs for a month of 730 hours. Its size is what is stored: compressed and encrypted, with its history. A change applies from tomorrow or the day after (a day's price is recorded on the day before), never to time that has passed. More than 0, with at most 6 decimals. Empty (or invalid): there is no price, and storage isn't billed, also not later.",
+    default: "",
+    valid: (val) => !`${val ?? ""}`.trim() || isCloudHomePrice(val),
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 66,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
   blob_storage_heading: {
     name: "Public Blob Storage",
     desc: "Storage and delivery settings for public immutable image blobs.",
@@ -2200,7 +2214,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_unfunded_volume_delete_days: {
     name: "Managed Compute VMs: Unfunded Volume Deletion Days",
-    desc: "Delete detached persistent home volumes that remain unfunded for this many days. Admin alerts begin immediately.",
+    desc: "Delete detached persistent home volumes that remain unfunded this many days after their owner was told (at least 1). They are told again 7 days and 1 day before. Admin alerts begin immediately.",
     default: "30",
     to_val: toFloat,
     valid: onlyPosFloat,
@@ -2210,7 +2224,7 @@ export const EXTRAS: SettingsExtras = {
   },
   compute_vm_unfunded_volume_max_exposure_usd: {
     name: "Managed Compute VMs: Unfunded Volume Maximum Exposure USD",
-    desc: "Delete a detached unfunded persistent home volume early when its estimated retained-storage exposure reaches this amount.",
+    desc: "Fewer days until an unfunded persistent home volume is deleted, if storing it would cost more than this amount by then (at least 1 day).",
     default: "100",
     to_val: toFloat,
     valid: onlyPosFloat,

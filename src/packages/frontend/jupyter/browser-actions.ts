@@ -137,7 +137,10 @@ import {
   parseRunBatchSeq,
   type RunBatchOrderState,
 } from "./run-batch-order";
-import { ensureProjectRunningForJupyter } from "./project-start";
+import {
+  ensureProjectRunningForJupyter,
+  ProjectNotRunningError,
+} from "./project-start";
 import { getProjectStartPolicyBlockFromError } from "@cocalc/frontend/projects/runtime-start-policy";
 import { classifyProjectReadinessUxSegment } from "@cocalc/frontend/project/project-start-warning";
 import {
@@ -2945,7 +2948,10 @@ export class JupyterActions extends JupyterActions0 {
       try {
         await this.waitUntilProjectIsRunning();
       } catch (err) {
-        if (getProjectStartPolicyBlockFromError(err)) {
+        if (
+          getProjectStartPolicyBlockFromError(err) ||
+          (!autostart && err instanceof ProjectNotRunningError)
+        ) {
           return;
         }
         throw err;
@@ -4515,9 +4521,11 @@ export class JupyterActions extends JupyterActions0 {
       ) {
         refuse(
           this.whyDropped(run) ??
-            (connecting
-              ? NOT_CONNECTED // (or the project didn't start)
-              : `The code did not run, because of an error: ${err instanceof Error ? err.message : err}`),
+            (err instanceof ProjectNotRunningError
+              ? `The code did not run. ${err.message}`
+              : connecting
+                ? NOT_CONNECTED // (or the project's start failed)
+                : `The code did not run, because of an error: ${err instanceof Error ? err.message : err}`),
         );
       }
     } finally {
@@ -4614,7 +4622,13 @@ export class JupyterActions extends JupyterActions0 {
 
   refreshKernelStatus = async ({ autostart = false } = {}) => {
     if (autostart || this.shouldWaitForProjectForPassiveJupyterWork()) {
-      await this.waitUntilProjectIsRunning();
+      try {
+        await this.waitUntilProjectIsRunning();
+      } catch (err) {
+        // (nobody has asked for this: there just is no kernel)
+        if (!autostart && err instanceof ProjectNotRunningError) return;
+        throw err;
+      }
     } else {
       return;
     }
@@ -5304,13 +5318,10 @@ export class JupyterActions extends JupyterActions0 {
   loadFromDisk = async ({
     diskRead,
     expectedRtcVersion,
-    deterministicCellIds = false,
     skipIf,
   }: {
     diskRead?: DiskIpynbRead;
     expectedRtcVersion?: string;
-    // Loading into an empty live notebook: see withDeterministicCellIds.
-    deterministicCellIds?: boolean;
     // Checked after the (slow) import, just before the live cells are
     // replaced.
     skipIf?: () => boolean;
@@ -5323,10 +5334,9 @@ export class JupyterActions extends JupyterActions0 {
       this.runDebug("ipynb.load.empty");
       return;
     }
-    let { ipynb } = await this.syncdb.fs.jupyterImportIpynb!(read.ipynb);
-    if (deterministicCellIds) {
-      ipynb = withDeterministicCellIds(ipynb);
-    }
+    const imported = await this.syncdb.fs.jupyterImportIpynb!(read.ipynb);
+    // Every open tab loads a change of the file, often at the same moment.
+    const ipynb = withDeterministicCellIds(imported.ipynb);
     if (
       expectedRtcVersion != null &&
       (this.hasPendingIpynbChanges() ||
@@ -5656,7 +5666,6 @@ export class JupyterActions extends JupyterActions0 {
         if (await this.diskIsIpynbSave(read, patchSeq)) return;
         await this.loadFromDisk({
           diskRead: read,
-          deterministicCellIds: intoEmptyRtc,
           skipIf: hydratedByPeer,
         });
       }

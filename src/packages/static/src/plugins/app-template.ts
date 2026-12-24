@@ -27,13 +27,6 @@ function replaceExactlyOnce(
 }
 
 export function renderAppTemplate(entry = "unknown"): string {
-  if (entry === "ultralite") {
-    return replaceExactlyOnce(
-      readFileSync(resolve(__dirname, "../ultralite.html"), "utf8"),
-      "<!-- cocalc-appearance-placeholder -->",
-      appearanceHeadHtml("essential"),
-    );
-  }
   const template = replaceExactlyOnce(
     readFileSync(resolve(__dirname, "../app.html"), "utf8"),
     "</head>",

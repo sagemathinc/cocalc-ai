@@ -1068,6 +1068,18 @@ export const TABLE_OWNERSHIP = {
     },
   ),
 
+  ...entries(["compute_cloud_volume_storage_days"], {
+    ownership: "stable-bay",
+    authority: "local",
+    portability: "stable",
+    secondary_reference_fields: {
+      owner_account_id:
+        "Who owned the volume; account rehome does not relocate its meter.",
+    },
+    notes:
+      "The meter of a cloud /home volume lives on the bay that owns the volume, and stays there as a billing record when the volume is gone.",
+  }),
+
   ...entries(["compute_egress_meter_intervals"], {
     ownership: "account-home",
     authority: "owner_account_id",

@@ -1170,6 +1170,8 @@ async function waitForChildLroCompletion({
       stream.on("change", handleChange);
       stream.on("closed", handleClosed);
       handleChange();
+      // The stream already had the end: start no timers, nothing would stop them.
+      if (done) return;
     }
 
     pollId = setInterval(() => {
