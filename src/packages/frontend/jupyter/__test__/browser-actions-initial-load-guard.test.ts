@@ -238,6 +238,88 @@ describe("Jupyter browser actions before the initial load settles", () => {
     });
   });
 
+  describe("a program adds cells to the file of an open notebook", () => {
+    // What one tab writes to the live notebook, which has these cells.
+    const load = async (liveIds: string[], cells: object[], opts = {}) => {
+      const actions = createActions({ realSetToIpynb: true });
+      const written: any[] = [];
+      actions.store.get_cell_list = () => ({ toJS: () => liveIds });
+      actions.clear_all_runtime_cell_state = jest.fn();
+      actions.ensure_backend_kernel_setup = jest.fn();
+      actions.syncdb = {
+        fs: { jupyterImportIpynb: jest.fn(async (ipynb) => ({ ipynb })) },
+        get_one: jest.fn(() => ({ type: "cell" })),
+        delete: jest.fn(),
+        set: jest.fn((obj) => {
+          if (obj.type === "cell") written.push(obj);
+        }),
+        commit: jest.fn(),
+        save: jest.fn(async () => {}),
+        has_uncommitted_changes: () => false,
+        newestVersion: () => "v1",
+      };
+      actions.diskContentMatchesRtc = jest.fn(async (diskRead) => ({
+        matches: false,
+        diskRead,
+      }));
+      actions.diskIsIpynbSave = jest.fn(async () => false);
+      actions.markIpynbSaved = jest.fn();
+      await actions.watchLoadFromDisk({
+        diskRead: {
+          bytes: 100,
+          text: "{}",
+          ipynb: { nbformat: 4, nbformat_minor: 4, metadata: {}, cells },
+        },
+        ...opts,
+      });
+      return written.map(({ id, input }) => [id, input]);
+    };
+    const cell = (source: string, id?: string) => ({
+      cell_type: "code",
+      metadata: {},
+      outputs: [],
+      source,
+      ...(id != null ? { id } : {}),
+    });
+
+    it.each([
+      ["while it is open", {}],
+      ["before it is opened", { initial: true }],
+    ])("they get the same ids in every tab: %s", async (_when, opts) => {
+      const file = [cell("1"), cell("2"), cell("new"), cell("new")];
+      const a = await load(["one", "two"], file, opts);
+      const b = await load(["one", "two"], file, opts);
+      expect(a).toEqual(b);
+      expect(a.map(([, input]) => input)).toEqual(["1", "2", "new", "new"]);
+      // the cells that were there keep their ids
+      expect(a.slice(0, 2).map(([id]) => id)).toEqual(["one", "two"]);
+      expect(new Set(a.map(([id]) => id)).size).toBe(4);
+    });
+
+    it("ids in the file are kept, wherever the new cell is", async () => {
+      const cells = await load(
+        ["one", "two"],
+        [cell("1", "one"), cell("new"), cell("2", "two")],
+      );
+      expect(cells[0]).toEqual(["one", "1"]);
+      expect(cells[2]).toEqual(["two", "2"]);
+      expect(cells).toEqual(
+        await load(
+          ["one", "two"],
+          [cell("1", "one"), cell("new"), cell("2", "two")],
+        ),
+      );
+    });
+
+    it("an added cell keeps its id when the file changes again", async () => {
+      const file = [cell("1"), cell("new")];
+      const first = (await load(["one"], file)).map(([id]) => id);
+      const again = await load(first, [...file, cell("newer")]);
+      expect(again.slice(0, 2).map(([id]) => id)).toEqual(first);
+      expect(new Set(again.map(([id]) => id)).size).toBe(3);
+    });
+  });
+
   it("does not undo or redo before the initial source settled", () => {
     const actions = createActions();
     const undo = jest.fn();
