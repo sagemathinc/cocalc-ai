@@ -31,6 +31,10 @@ export const FINAL_SAVE_RETRY_MS = 2 * MINUTE;
  * UTC day. Whichever comes first. */
 export const UNPAID_MAX_MS = 60 * MINUTE;
 export const UNPAID_MAX_USD = 5;
+/** The first try of a stop gets this (or what UNPAID_MAX_USD pays for, if that is less)
+ * also if an earlier stop has used up the time of the day: nothing is given up without a
+ * real try. */
+export const FIRST_TRY_MS = 10 * MINUTE;
 
 /** Who has to do something before a save is worth another try:
  * - owner: something about /home itself. Only the owner's own request tries again;
@@ -106,6 +110,8 @@ export interface CloudHomeSaveHealth {
   /** Nothing has been saved for SAVE_OVERDUE_MS, also if no save has failed: the hub
    * couldn't check any, or made none */
   overdue: boolean;
+  /** the stop that is under way, for agreeToLoseUnsaved (final-save.ts) */
+  stop_id: string | null;
   /** The VM is to be stopped, and its final save doesn't get done, also if other saves
    * work meanwhile: it runs on, and its owner pays */
   stop_fails: boolean;
@@ -153,9 +159,10 @@ export function cloudHomeSaveHealth(
   // (a new server has just got what was saved, or an empty folder)
   const since = latest(v.last_push_at, v.last_restore_at);
   const overdue = !!since && now - since.valueOf() >= SAVE_OVERDUE_MS;
+  const stopping =
+    v.stop_instance !== null && v.stop_instance === v.restored_instance;
   const stop_fails =
-    v.stop_instance !== null &&
-    v.stop_instance === v.restored_instance &&
+    stopping &&
     (v.stop_attempts >= RETRY_MAX_ATTEMPTS ||
       // (whatever holds it up, also if nothing is tried)
       now - (v.stop_requested_at?.valueOf() ?? now) >= SAVE_OVERDUE_MS);
@@ -165,6 +172,7 @@ export function cloudHomeSaveHealth(
     // (stored without anything secret, see errorText in volumes.ts)
     why: failing ? v.error : null,
     overdue,
+    stop_id: stopping ? v.stop_id : null,
     stop_fails,
     lasting:
       overdue ||
@@ -182,6 +190,7 @@ type UnpaidTime = Pick<
   | "unpaid_day"
   | "unpaid_ms"
   | "unpaid_usd"
+  | "unpaid_usd_per_hour"
   | "unpaid_instance"
   | "unpaid_counted_at"
 >;
@@ -214,10 +223,32 @@ export function countUnpaidTime(
     unpaid_day: day,
     unpaid_ms: (sameDay ? v.unpaid_ms : 0) + Math.round(more),
     unpaid_usd: (sameDay ? v.unpaid_usd : 0) + usd,
+    unpaid_usd_per_hour: usd_per_hour > 0 ? usd_per_hour : 0,
     unpaid_instance: instance,
     unpaid_counted_at: unpaid_ms === null ? null : new Date(now),
   };
 }
+
+/** The unpaid time ends now, with the stop or without: whatever ended it, what was used
+ * since it was counted last counts too. Nothing if no such time was under way. */
+export function endUnpaidTime(
+  v: UnpaidTime,
+  now: number,
+): UnpaidTime | Record<string, never> {
+  const { unpaid_instance: instance, unpaid_usd_per_hour: usd_per_hour } = v;
+  return instance && v.unpaid_counted_at
+    ? countUnpaidTime(v, { instance, unpaid_ms: null, usd_per_hour, now })
+    : {};
+}
+
+/** Whether the owner has agreed to lose what isn't saved: only if the save that was
+ * shown is still the last good one. */
+export const discardAgreed = (
+  v: Pick<CloudVolume, "discard_agreed_at" | "discard_shown_save_at"> &
+    Parameters<typeof lastGoodSaveAt>[0],
+): boolean =>
+  !!v.discard_agreed_at &&
+  v.discard_shown_save_at?.valueOf() === lastGoodSaveAt(v)?.valueOf();
 
 /** How much longer (ms) the VM may run unpaid. If its price isn't known, only the
  * time counts. */
@@ -232,9 +263,26 @@ export function unpaidTimeLeft(v: UnpaidTime, usd_per_hour: number): number {
   );
 }
 
+/** How long (ms) a try that begins now may take if nobody pays. */
+export const unpaidTryTime = (
+  v: UnpaidTime & Pick<CloudVolume, "stop_attempt_at">,
+  usd_per_hour: number,
+): number =>
+  Math.max(
+    unpaidTimeLeft(v, usd_per_hour),
+    v.stop_attempt_at
+      ? 0
+      : Math.min(
+          FIRST_TRY_MS,
+          unpaidTimeLeft({ ...v, unpaid_ms: 0, unpaid_usd: 0 }, usd_per_hour),
+        ),
+  );
+
 /** What to do about a server that is to be deleted and whose /home isn't saved yet:
- * try to save it, give up and stop, or wait (without a time: until a save has worked
- * or the owner has agreed). It gives up only if nobody pays for it. */
+ * try to save it, stop, or wait (without a time: until a save has worked or the owner has
+ * agreed). It stops only if nobody pays for it. Then what isn't saved is given up, but
+ * not if the save waits for an operator: that isn't the owner's fault, so the disk is
+ * kept until a person has looked. */
 export function finalSaveStep(
   v: SaveState &
     UnpaidTime &
@@ -244,19 +292,18 @@ export function finalSaveStep(
     usd_per_hour,
     now,
   }: { unpaid: boolean; usd_per_hour: number; now: number },
-): "try" | "stop" | { wait_until?: Date } {
-  const end = now + unpaidTimeLeft(v, usd_per_hour);
-  if (unpaid && end <= now) return "stop";
+): "try" | "stop" | "keep-disk" | { wait_until?: Date } {
   const tried = v.stop_attempt_at;
-  // (the first try is made also if the timer's saves wait for the owner)
-  if (v.save_waits_for === "operator" || (v.save_waits_for && tried)) {
-    return unpaid ? "stop" : {};
+  // (whatever the timer's saves wait for: it may be repaired by now)
+  if (!tried) return "try";
+  const end = now + unpaidTimeLeft(v, usd_per_hour);
+  if (unpaid && (v.save_waits_for || end <= now)) {
+    return v.save_waits_for === "operator" ? "keep-disk" : "stop";
   }
+  if (v.save_waits_for) return {};
   // (not v.attempts: a save that worked in between resets that)
   const soon = unpaid || v.stop_attempts < RETRY_MAX_ATTEMPTS;
-  const at = tried
-    ? after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS)
-    : new Date(now);
+  const at = after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS);
   if (at.valueOf() <= now) return "try";
   return { wait_until: unpaid && at.valueOf() > end ? new Date(end) : at };
 }

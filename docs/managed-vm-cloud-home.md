@@ -324,10 +324,10 @@ They don't end, because each saves what changed since: a storage that was down f
 hours must not end all saving. But a failure that doesn't pass by itself ends them, and
 the row says who has to act (`save_waits_for`):
 
-| `save_waits_for` | Why                                                                                                                                              | What tries again                        |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- |
-| `owner`          | a file is too large, `/home` is empty or isn't the restored folder                                                                               | the owner's request, and the final save |
-| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | nothing. A person at CoCalc looks at it |
+| `save_waits_for` | Why                                                                                                                                              | What tries again                                     |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
+| `owner`          | a file is too large, `/home` is empty or isn't the restored folder                                                                               | the owner's request, and the final save              |
+| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it |
 
 A confirmed save ends both, and so does a restore on a new server. After looking at a
 volume whose VM still runs, an operator lets it save again in the database of the
@@ -360,49 +360,97 @@ all timed saves, and without a notice the owner learns of it only at the stop.
 Before a server is deleted, `finalSaveCloudHome` (`final-save.ts`) makes one try to save
 `/home`. It ends the user's programs first, and lets nobody but the hub in, so that
 nothing changes while it is saved. Before that it waits for an earlier save that still
-runs, because ending the user's programs would end that one too. **Only the answer `stop` allows the server to be
-deleted.** Nothing calls it yet.
+runs, because ending the user's programs would end that one too. **Only the answer `stop`
+allows the server to be deleted.** Nothing calls it yet.
 
-| What failed | Someone pays for the server                                                                                                   | Nobody pays for it                                                              |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| may pass    | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop |
-| doesn't     | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | Stop at once: more time wouldn't help                                           |
+What it can't end is what doesn't run as the VM's user: a program started with `sudo`,
+and a container. If one of them writes to `/home` during the last save, those last
+changes may be missing from it. The owner must be told so where stopping a VM is
+explained: end them first.
+
+| What failed          | Someone pays for the server                                                                                                   | Nobody pays for it                                                              |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop |
+| the owner can fix    | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | Stop at once: more time wouldn't help                                           |
+| only an operator can | The same, and the admins are told at once                                                                                     | `stop-keep-disk` at once, and the admins are told                               |
+
+Every stop begins with one real try, also if the volume waited for someone before: the
+cause may be repaired by now.
+
+**`stop-keep-disk`**: the server is stopped, but nothing is given up. Its disk must be
+kept until a person has looked, because that failure isn't the owner's fault. `/home`
+isn't let go, so if the server is started again with that disk (after `cancelFinalSave`),
+it goes on where it was. Once the cause is repaired, the statement in
+[Restoring and saving](#restoring-and-saving) lets it save again. If nothing on the disk
+is worth keeping, or it was saved by hand, an operator gives it up in the owner's place,
+in the database of the volume's owning bay. The next `finalSaveCloudHome` then answers
+`stop`, and it is on record who did that:
+
+```sql
+UPDATE compute_cloud_volumes
+   SET discard_agreed_at = NOW(),
+       discard_agreed_by = '<your account id>',
+       discard_shown_save_at = COALESCE(
+         last_push_at,
+         CASE WHEN head_generation IS NOT NULL THEN last_restore_at END)
+ WHERE id = '<volume id>'
+   AND restored_instance = stop_instance;
+```
+
+**`stop` is final.** `/home` is let go then: this server saves no more and must not be
+used again. So the answer stays the same whatever comes after it, `stillWanted` isn't
+asked any more, and `cancelFinalSave` says `too-late`: a start waits until the server is
+deleted, and gets a new one. Why it was let go is written with it
+(`released_because`), and if changes were lost, so is the audit event: without that record
+nothing is given up.
 
 The tries of a stop are counted by themselves (`stop_attempts`): a save that works while
 the stop waits doesn't begin the count anew. After 5 of them, or if the stop takes 2 hours
 for whatever reason, `cloudHomeSaveHealth` says
 `stop_fails`, and the owner and the admins must be told that the VM still runs and costs.
 
-In every case the last good save is kept. The second row also holds if the volume already
-waited for an operator before the stop: then nothing is tried, but that isn't "nothing to
-save".
+In every case the last good save is kept.
 
 **The owner's agreement** (`agreeToLoseUnsaved`) stops a paid server although its save
 fails. The owner must be shown the time of the last good save, and it is stored what
-time that was (`discard_shown_save_at`). If it isn't the right one any more, nothing is
+time that was (`discard_shown_save_at`), and for which stop it was shown (`stop_id`;
+`cloudHomeSaveHealth` has both). If one of them isn't the right one any more, nothing is
 stored, and the owner has to be asked again. An agreement holds for the stop that is
-under way and for nothing else. So whatever cancels a stop must call `cancelFinalSave`.
+under way and until the next good save, and for nothing else. So whatever cancels a stop
+must call `cancelFinalSave`.
 
 **The limit without credit** is per VM and UTC day (`UNPAID_MAX_MS`, `UNPAID_MAX_USD`).
 It counts all time that the server runs for its final save while nobody pays: the first
-try, the waits and the time that a hub was down. A try is ended when the limit is
+try, the waits and the time that a hub was down, also if the save works in the end or the
+stop is cancelled. A try is ended when the limit is
 reached. So on an expensive server a large save may not be finished: $5 are 15 minutes
 of a server that costs $20 an hour. Its owner then loses what changed since the last
 good save. A second stop on the same day goes on where the first one ended, so breaking
-saves again and again gains nothing. A stop that goes on over midnight stays with the
+saves again and again gains nothing: it gets one try of at most 10 minutes (and at most
+$5), so that a save that works is made in any case. A stop that goes on over midnight stays with the
 day it began. If it can't be found out whether someone pays, the server isn't stopped.
 
 What the caller must do:
 
 - say how long the server is paid (`paidTimeLeft`) and what it costs its payer;
 - answer `stillWanted` under the lock that a start takes. After that, a start waits
-  until the server is deleted, or until the result isn't `stop`. It is asked before every
-  `stop`, also when the owner has agreed or nobody pays: the owner may have started the VM
-  again since. If a `cancelFinalSave` comes in between all the same, the server keeps
+  until the server is deleted, or until the result isn't `stop`. It is asked before the
+  first `stop`, also when the owner has agreed or nobody pays: the owner may have started
+  the VM again since. If a `cancelFinalSave` comes in between all the same, the server keeps
   `/home`, and the result is `cancelled`;
 - after `keep-running`, let the user in again. The timer's saves go on. After a failed
   try, the next one begins with a save that throws nobody out, and only if that works
   the user's programs are ended again;
+- after `cancelFinalSave`, let the user in again if it says `cancelled`, and delete the
+  server if it says `too-late`;
+- after `stop-keep-disk`, stop the server at the provider and keep its disk. Call again
+  once an operator has given it up;
+- check before it deletes a disk that the volume's `restored_instance` isn't its server,
+  whatever the answer was;
+- call only for a VM that has a cloud `/home`, and for its present server. Anything else
+  throws, because "nothing to save" would allow a deletion;
+- keep the deletion of a volume apart from a normal stop: a volume that is being deleted
+  has nothing to save, and is not let go;
 - tell the owner, and the admins, when changes were lost (`because: "no-credit"`).
 
 ## What the check before a push covers

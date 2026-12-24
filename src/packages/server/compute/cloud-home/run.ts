@@ -131,8 +131,10 @@ async function onVm(
   { shell }: CloudHomeServer,
   command: string,
   what: string,
+  most = COMMAND_TIMEOUT_MS,
 ): Promise<string> {
-  const r = await shell.run(command, { timeoutMs: COMMAND_TIMEOUT_MS });
+  const timeoutMs = Math.max(1, Math.min(COMMAND_TIMEOUT_MS, most));
+  const r = await shell.run(command, { timeoutMs });
   if (r.exit_code !== 0) {
     throw new Error(`could not ${what}: ${r.stderr.trim().slice(-300)}`);
   }
@@ -157,6 +159,7 @@ async function runSbCloud(
 ): Promise<VmShellResult> {
   const { r2, shell, mint = mintCloudVolumeCredentials } = server;
   const { role } = volume;
+  const end = Date.now() + timeoutMs;
   const about = {
     bucket: volume.bucket,
     volume_id: volume.id,
@@ -173,11 +176,13 @@ async function runSbCloud(
   });
   try {
     const { account_id } = r2;
+    // (what comes before it is part of its time)
+    const left = Math.max(1, end - Date.now());
     const result = await shell.run(
-      sbCloudRunCommand(role, command(), runSeconds(timeoutMs)),
+      sbCloudRunCommand(role, command(), runSeconds(left)),
       {
         stdin: vmSecretsInput({ account_id, credentials, password }),
-        timeoutMs,
+        timeoutMs: left,
         onStderr: progressListener(server),
       },
     );
@@ -461,7 +466,8 @@ async function restore(
 }
 
 /** What /home takes on the disk. (Files that go away meanwhile don't matter.) */
-const HOME_SIZE_COMMAND = `du -s -B1 ${CLOUD_HOME_FOLDER} | cut -f1`;
+// (no pipe: it would hide that du could not count everything)
+const HOME_SIZE_COMMAND = `du -s -B1 ${CLOUD_HOME_FOLDER}`;
 
 /** What the files just saved need on a disk, as this one has them. It isn't measured
  * again if that very save is known. Null if it can't be: no reason for a save to fail. */
@@ -469,16 +475,23 @@ async function sizeOfHome(
   server: CloudHomeServer,
   volume: CloudVolume,
   head: { generation?: number; snapshot?: string } | undefined,
+  timeLeft: number,
 ): Promise<number | null> {
   const { generation, snapshot } = head ?? {};
   if (generation !== undefined && snapshot !== undefined) {
     const known = homeBytesOf(volume, { generation, snapshot });
     if (known !== null) return known;
   }
+  if (timeLeft <= 0) return null;
   try {
-    const out = await onVm(server, HOME_SIZE_COMMAND, "measure /home");
+    const out = await onVm(
+      server,
+      HOME_SIZE_COMMAND,
+      "measure /home",
+      timeLeft,
+    );
     // (0: not even the folder itself was counted, so it says nothing)
-    return /^\d+$/.test(out.trim()) ? Number(out) || null : null;
+    return Number(/^(\d+)\s/.exec(out)?.[1]) || null;
   } catch (err) {
     if (err instanceof ComputeWorkLeaseLostError) throw err;
     logger.warn("cloud /home: its size could not be measured", {
@@ -493,16 +506,16 @@ async function sizeOfHome(
  * of the save isn't known, sb-cloud's own check remains: it changes nothing either, but
  * asks for no room to spare. */
 async function roomForHome(server: CloudHomeServer): Promise<number | null> {
-  // (what is in the folder counts too: an earlier try may have restored it)
+  // (what is in the folder counts too: an earlier try may have restored it. What du
+  // can't count is only less room than there is)
   const out = await onVm(
     server,
-    `df -B1 --output=avail ${CLOUD_HOME_FOLDER} | tail -n 1 && ${HOME_SIZE_COMMAND}`,
+    `df -B1 --output=avail ${CLOUD_HOME_FOLDER} | tail -n 1 && { ${HOME_SIZE_COMMAND} || true; }`,
     "look at the free space on the disk",
   );
-  const numbers = out.trim().split(/\s+/).map(Number);
-  return numbers.length === 2 && numbers.every(Number.isSafeInteger)
-    ? numbers[0] + numbers[1]
-    : null;
+  const numbers = /^\s*(\d+)\s+(\d+)\s/.exec(out);
+  const room = numbers ? Number(numbers[1]) + Number(numbers[2]) : NaN;
+  return Number.isSafeInteger(room) ? room : null;
 }
 
 // ---- save
@@ -513,14 +526,16 @@ export type SaveOutcome =
    * next save, at the usual time, confirms this one too. */
   | { kind: "unconfirmed" }
   | { kind: "failed"; message: string }
-  /** someone has to act first (save_waits_for): nothing was tried. It doesn't mean
-   * that there is nothing to save */
+  /** someone has to act first (save_waits_for): nothing was tried, which a final save
+   * always is. It doesn't mean that there is nothing to save */
   | { kind: "waiting" }
   /** this server has nothing to save there, or no longer */
   | { kind: "not-this-server" };
 
 /** One save of /home from the server that restored it. `trigger`: the timer, the
- * owner's request, or the final save before the server is deleted. */
+ * owner's request, or the final save before the server is deleted.
+ * All that runs on the VM ends within `timeoutMs`. Only the hub's own look at R2 can
+ * come after that: up to 8 minutes, if it has to wait for its turn (hub-run.ts). */
 export async function saveCloudHome(
   server: CloudHomeServer,
   trigger: "timer" | "owner" | "stop",
@@ -533,7 +548,7 @@ export async function saveCloudHome(
   }
   const { id, save_waits_for } = volume;
   if (
-    save_waits_for === "operator" ||
+    (save_waits_for === "operator" && trigger !== "stop") ||
     (save_waits_for === "owner" && trigger === "timer")
   ) {
     return { kind: "waiting" };
@@ -558,14 +573,20 @@ export async function saveCloudHome(
   };
   try {
     const began = Date.now();
-    await onVm(server, HOME_SCRUB_COMMAND, "remove SSH host keys from /home");
+    const timeLeft = () => began + timeoutMs - Date.now();
+    await onVm(
+      server,
+      HOME_SCRUB_COMMAND,
+      "remove SSH host keys from /home",
+      timeLeft(),
+    );
     const start = await startCloudVolumeSave(id, instance);
     if (!start) return { kind: "not-this-server" };
     const outcome = classifySbCloudResult(
       await runSbCloud(server, volume, () => sbCloudPushCommand(start), {
         reason: trigger === "stop" ? "stop" : "refresh",
         permission: "object-read-write",
-        timeoutMs,
+        timeoutMs: Math.max(1, timeLeft()),
       }),
     );
     const duration_ms = Date.now() - began;
@@ -589,7 +610,7 @@ export async function saveCloudHome(
         reported: outcome.head,
         unchanged: outcome.unchanged,
         bytes_added,
-        home_bytes: await sizeOfHome(server, volume, outcome.head),
+        home_bytes: await sizeOfHome(server, volume, outcome.head, timeLeft()),
         duration_ms,
       },
       readHead,

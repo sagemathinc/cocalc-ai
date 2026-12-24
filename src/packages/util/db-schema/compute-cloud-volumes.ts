@@ -141,7 +141,12 @@ Table({
     },
     released_instance: {
       type: "string",
-      desc: "The VM instance whose copy was released at stop: saved by its final push.",
+      desc: "The VM instance whose copy was released last: it saves no more, and its /home is given up.",
+    },
+    released_because: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Why released_instance was released: 'saved' by its final push, or its unsaved changes were given up: 'discarded' (the owner agreed), 'no-credit' (nobody paid). Null: not by a final save.",
     },
     restore_failed_instance: {
       type: "string",
@@ -155,6 +160,10 @@ Table({
     stop_instance: {
       type: "string",
       desc: "The VM instance whose final save (before stop) the stop_* fields describe.",
+    },
+    stop_id: {
+      type: "uuid",
+      desc: "Names that stop. The same instance can have several, one after a cancelled one: the owner agrees to lose changes for only one of them.",
     },
     stop_requested_at: {
       type: "timestamp",
@@ -191,6 +200,11 @@ Table({
       type: "number",
       pg_type: "DOUBLE PRECISION",
       desc: "The price of that time in USD.",
+    },
+    unpaid_usd_per_hour: {
+      type: "number",
+      pg_type: "DOUBLE PRECISION",
+      desc: "What unpaid_instance costs, as it was counted last (0: not known). Its time is counted up to its end with this.",
     },
     unpaid_instance: {
       type: "string",

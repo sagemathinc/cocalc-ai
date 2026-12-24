@@ -234,7 +234,7 @@ describe("starting", () => {
     const { vm, volume, server } = await saved();
     await setVolume(vm, "home_bytes=100000000000");
     const next = await nextServer(vm, volume);
-    let room = "109999999999\n0\n";
+    let room = "109999999999\n0\t/home/user\n";
     next.intercept = (command) =>
       command.startsWith("df ") ? { stdout: room } : undefined;
     const outcome = await start(next);
@@ -310,6 +310,8 @@ describe("starting", () => {
       { stdout: "?" },
       { stdout: "0" },
       { exit_code: 1 },
+      // (du prints what it could count, also if that isn't all)
+      { stdout: "4096\t/home/user\n", exit_code: 1 },
       "throw",
     ]) {
       server.write("more.txt", JSON.stringify(instead));
@@ -335,7 +337,7 @@ describe("starting", () => {
       expect((await volumeOf(vm)).home_bytes).toBe(server.homeBytes);
     }
     expect(measured()).toBe(before + 1);
-    expect(volume.head!.generation).toBe(5);
+    expect(volume.head!.generation).toBe(6);
   });
 
   test("a /home that grew too large for the next start is told while the VM runs", async () => {
@@ -722,6 +724,7 @@ describe("saving", () => {
       failing_since: expect.any(Date),
       why: message,
       overdue: false,
+      stop_id: null,
       stop_fails: false,
       lasting: false,
       waits_for: null,
@@ -791,17 +794,23 @@ describe("saving", () => {
     });
   });
 
-  test("someone else's save isn't overwritten, and nobody's request tries again", async () => {
+  test("someone else's save isn't overwritten, and only a stop tries again", async () => {
     const { vm, volume, server } = await saved();
     volume.head = { generation: 9, snapshot: SNAP };
     expect(await saveCloudHome(server, "owner")).toMatchObject({
       kind: "failed",
       message: expect.stringContaining("somewhere else"),
     });
-    for (const trigger of ["timer", "owner", "stop"] as const) {
+    for (const trigger of ["timer", "owner"] as const) {
       expect(await saveCloudHome(server, trigger)).toEqual({ kind: "waiting" });
     }
     expect(ops(volume)).toEqual(["init", "push", "push"]);
+    // (an operator may have repaired it; if not, it is refused again)
+    expect(await saveCloudHome(server, "stop")).toMatchObject({
+      kind: "failed",
+    });
+    expect(ops(volume)).toEqual(["init", "push", "push", "push"]);
+    expect(volume.head).toEqual({ generation: 9, snapshot: SNAP });
     expect(await volumeOf(vm)).toMatchObject({
       save_waits_for: "operator",
       head_generation: 1,

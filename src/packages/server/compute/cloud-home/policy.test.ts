@@ -6,6 +6,7 @@
 import {
   cloudHomeSaveHealth,
   countUnpaidTime,
+  endUnpaidTime,
   finalSaveStep,
   lastGoodSaveAt,
   nextSaveAt,
@@ -13,6 +14,7 @@ import {
   saveWaitsFor,
   spareBytes,
   unpaidTimeLeft,
+  unpaidTryTime,
 } from "./policy";
 import type { SbCloudOutcome } from "./sb-cloud";
 import type { CloudVolume } from "./volumes";
@@ -145,6 +147,7 @@ describe("what the owner is told", () => {
       failing_since: null,
       why: null,
       overdue: false,
+      stop_id: null,
       stop_fails: false,
       lasting: false,
       waits_for: null,
@@ -156,6 +159,7 @@ describe("what the owner is told", () => {
       failing_since: at(20),
       why: "no network",
       overdue: false,
+      stop_id: null,
       stop_fails: false,
       lasting: false,
       waits_for: null,
@@ -232,6 +236,7 @@ describe("time that nobody pays for", () => {
     unpaid_day: null,
     unpaid_ms: 0,
     unpaid_usd: 0,
+    unpaid_usd_per_hour: 0,
     unpaid_instance: null,
     unpaid_counted_at: null,
   };
@@ -255,6 +260,7 @@ describe("time that nobody pays for", () => {
       unpaid_day: "2026-01-01",
       unpaid_ms: 0,
       unpaid_usd: 0,
+      unpaid_usd_per_hour: 6,
       unpaid_instance: "vm:g1",
       unpaid_counted_at: new Date(noon),
     });
@@ -283,6 +289,20 @@ describe("time that nobody pays for", () => {
     expect(count(second, 210, { instance: "vm:g2" }).unpaid_ms).toBe(
       30 * MINUTE,
     );
+  });
+
+  test("ends with the stop: what was used since the last count counts, once", () => {
+    const began = count(none, 0);
+    const now = noon + 20 * MINUTE;
+    const ended = { ...began, ...endUnpaidTime(began, now) };
+    expect(ended).toMatchObject({
+      unpaid_ms: 20 * MINUTE,
+      unpaid_counted_at: null,
+    });
+    // (at the price that was counted last)
+    expect(ended.unpaid_usd).toBeCloseTo(2);
+    expect(endUnpaidTime(ended, now + MINUTE)).toEqual({});
+    expect(endUnpaidTime(none, now)).toEqual({});
   });
 
   test("a new day is new, but midnight gives a stop under way no more", () => {
@@ -326,7 +346,11 @@ describe("time that nobody pays for", () => {
       for (const unpaid of [true, false]) {
         expect(step({}, unpaid)).toBe("try");
         expect(step({ attempts: 9 }, unpaid)).toBe("try");
-        expect(step({ save_waits_for: "owner" }, unpaid)).toBe("try");
+        for (const save_waits_for of ["owner", "operator"]) {
+          expect(step({ save_waits_for }, unpaid)).toBe("try");
+        }
+        // also if an earlier stop has used up the time
+        expect(step({ unpaid_usd: 5 }, unpaid)).toBe("try");
       }
     });
 
@@ -354,27 +378,38 @@ describe("time that nobody pays for", () => {
       expect(step(last, true)).toBe("try");
       expect(step({ ...last, unpaid_ms: 60 * MINUTE }, true)).toBe("stop");
       expect(step({ ...last, unpaid_usd: 5 }, true)).toBe("stop");
-      // before the first try too
-      expect(step({ unpaid_usd: 5 }, true)).toBe("stop");
       expect(step({ ...tried(99), unpaid_ms: 59.5 * MINUTE }, true)).toEqual({
         wait_until: new Date(now + MINUTE / 2),
       });
       expect(step(tried(99), true)).toEqual({ wait_until: at(101) });
     });
 
-    test("nothing is tried that can't work: paid it waits, unpaid it stops", () => {
-      const waits = (save_waits_for: string, fields = {}) => ({
-        save_waits_for,
-        ...fields,
-      });
-      for (const [fields, unpaid, result] of [
-        [waits("operator"), false, {}],
-        [waits("operator"), true, "stop"],
-        [waits("owner", tried(10)), false, {}],
-        [waits("owner", tried(10)), true, "stop"],
-      ] as const) {
-        expect(step(fields, unpaid)).toEqual(result);
+    test("nothing is tried again that can't work: paid it waits, unpaid it stops", () => {
+      const used = { unpaid_ms: 60 * MINUTE };
+      for (const [save_waits_for, result] of [
+        ["owner", "stop"],
+        // (not the owner's fault)
+        ["operator", "keep-disk"],
+      ]) {
+        const v = { ...tried(10), save_waits_for };
+        expect(step(v, false)).toEqual({});
+        expect(step({ ...v, ...used }, false)).toEqual({});
+        expect(step(v, true)).toBe(result);
+        expect(step({ ...v, ...used }, true)).toBe(result);
       }
+    });
+
+    test("how long a try may take", () => {
+      const minutes = (fields: object, usd_per_hour: number) =>
+        unpaidTryTime({ ...v, ...fields }, usd_per_hour) / MINUTE;
+      expect(minutes({}, 1)).toBe(60);
+      expect(minutes({}, 100)).toBeCloseTo(3);
+      // the first one never gets more than a first stop of the day would, nor nothing
+      const used = { unpaid_ms: 55 * MINUTE, unpaid_usd: 5 };
+      expect(minutes(used, 1)).toBe(10);
+      expect(minutes(used, 100)).toBeCloseTo(3);
+      expect(minutes({ ...used, ...tried(10) }, 1)).toBe(0);
+      expect(minutes({ ...used, unpaid_usd: 1, ...tried(10) }, 1)).toBe(5);
     });
   });
 });
