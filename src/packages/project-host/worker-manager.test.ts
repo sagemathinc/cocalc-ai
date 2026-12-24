@@ -1,8 +1,11 @@
+import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { setConatPassword } from "@cocalc/backend/data";
 import {
   __test__,
   configureProjectHostAcpWorkerLauncher,
+  ensureProjectHostAcpWorkerRunning,
   partitionManageableProjectHostAcpWorkers,
   partitionExpectedProjectHostAcpWorkers,
   registeredManageableProjectHostAcpWorkers,
@@ -2157,6 +2160,39 @@ describe("workers started by Lite's starter", () => {
     const signaled = kill.mock.calls.filter(([, signal]) => signal !== 0);
     expect(signaled).toEqual([[lite, "SIGTERM"]]);
     expect(mockStopAcpWorker).not.toHaveBeenCalled();
+  });
+
+  it("never gives their mark to a worker of its own", async () => {
+    configureProjectHostAcpWorkerLauncher({
+      entryPoint: "/opt/cocalc/project-host/bundles/current/main/index.js",
+    });
+    __test__.resetProjectHostAcpWorkerSpawnBackoff();
+    setConatPassword("test-password");
+    jest.spyOn(fs, "readdirSync").mockReturnValue([] as any);
+    // No worker is recorded: the pid file of this machine isn't read.
+    jest.spyOn(fs, "readFileSync").mockImplementation(() => {
+      throw Error("ENOENT");
+    });
+    jest.spyOn(fs, "rmSync").mockImplementation(() => {});
+    jest.spyOn(fs, "mkdirSync").mockImplementation((() => undefined) as any);
+    jest.spyOn(fs, "openSync").mockReturnValue(99);
+    jest.spyOn(fs, "closeSync").mockImplementation(() => {});
+    jest.spyOn(fs, "writeFileSync").mockImplementation(() => {});
+    const spawn = jest
+      .spyOn(childProcess, "spawn")
+      .mockReturnValue({ pid: 1403, unref: () => {} } as any);
+    const before = process.env.COCALC_LITE_ACP_WORKER;
+    process.env.COCALC_LITE_ACP_WORKER = "1";
+    try {
+      await expect(ensureProjectHostAcpWorkerRunning()).resolves.toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.COCALC_LITE_ACP_WORKER;
+      else process.env.COCALC_LITE_ACP_WORKER = before;
+      __test__.resetProjectHostAcpWorkerSpawnBackoff();
+    }
+    const env = (spawn.mock.calls[0] as any[])[2].env;
+    expect(env.COCALC_PROJECT_HOST_ACP_WORKER).toBe("1");
+    expect(env.COCALC_LITE_ACP_WORKER).toBeUndefined();
   });
 });
 

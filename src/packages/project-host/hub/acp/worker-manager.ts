@@ -1601,6 +1601,8 @@ function spawnProjectHostAcpWorker({
   const stdout = openSync(ACP_WORKER_LOG_FILE, "a");
   const env = {
     ...process.env,
+    // Marks a worker started by Lite's starter, see terminateLiteStartedWorkers.
+    COCALC_LITE_ACP_WORKER: undefined,
     CONAT_SERVER: conatServer,
     DATA: data,
     COCALC_DATA: data,
