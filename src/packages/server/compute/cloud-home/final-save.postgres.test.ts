@@ -201,15 +201,25 @@ describe("a save that works", () => {
   });
 
   test("one that doesn't end in time is a failed try, and nobody is thrown out", async () => {
-    const { vm, server } = await saved();
-    server.intercept = (command) =>
-      command.startsWith("python3") ? { exit_code: 96 } : undefined;
-    expect(await finalSave(server)).toMatchObject({ action: "keep-running" });
-    expect(server.quiesced).toBe(0);
-    expect(await volumeOf(vm)).toMatchObject({
-      error: "Saving /home failed: an earlier save or restore is still running",
-      stop_attempts: 1,
-    });
+    for (const [exit_code, error] of [
+      [96, "an earlier save or restore is still running"],
+      [
+        127,
+        "it could not be found out whether an earlier save still runs: no python3",
+      ],
+    ] as const) {
+      const { vm, server } = await saved();
+      server.intercept = (command) =>
+        command.startsWith("python3")
+          ? { exit_code, stderr: "no python3\n" }
+          : undefined;
+      expect(await finalSave(server)).toMatchObject({ action: "keep-running" });
+      expect(server.quiesced).toBe(0);
+      expect(await volumeOf(vm)).toMatchObject({
+        error: `Saving /home failed: ${error}`,
+        stop_attempts: 1,
+      });
+    }
   });
 });
 

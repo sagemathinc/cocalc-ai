@@ -36,7 +36,7 @@ import {
   updateCloudVolumeIf,
   type CloudVolume,
 } from "./volumes";
-import { sbCloudRunsEndedCommand } from "./vm-commands";
+import { EARLIER_RUN_EXIT, sbCloudRunsEndedCommand } from "./vm-commands";
 import type { VmShellResult } from "./vm-ssh";
 
 const logger = getLogger("server:compute:cloud-home:final-save");
@@ -260,6 +260,8 @@ export async function agreeToLoseUnsaved({
     : { kind: "no-stop" };
 }
 
+const endOf = (stderr: string) => stderr.trim().slice(-300);
+
 /** One step on the server before the final save. If it doesn't work, that is a failed
  * save. */
 async function onServer(
@@ -298,7 +300,10 @@ const earlierRunsEnded = async (
     id,
     sbCloudRunsEndedCommand("home", runSeconds(timeoutMs)),
     timeoutMs,
-    () => EARLIER_RUN,
+    ({ exit_code, stderr }) =>
+      exit_code === EARLIER_RUN_EXIT
+        ? EARLIER_RUN
+        : `it could not be found out whether an earlier save still runs: ${endOf(stderr)}`,
   );
 
 /** Nothing of the user's may write to /home while it is saved for the last time. */
@@ -313,7 +318,7 @@ const endUserProcesses = async (
     quiesceUserCommand(controllerPublicKey),
     QUIESCE_TIMEOUT_MS,
     ({ stderr }) =>
-      `the programs that run on the server could not be ended: ${stderr.trim().slice(-300)}`,
+      `the programs that run on the server could not be ended: ${endOf(stderr)}`,
   );
 
 type Finished = "saved" | "discarded" | "no-credit";
