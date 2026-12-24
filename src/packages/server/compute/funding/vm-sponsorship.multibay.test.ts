@@ -12,6 +12,8 @@ import {
   createInterBayAccountLocalClient,
   createInterBayProjectReferenceHandler,
 } from "@cocalc/conat/inter-bay/api";
+import { createInterBayAccountFactsHandler } from "@cocalc/conat/inter-bay/account-facts";
+import { accountFactsHome } from "@cocalc/server/accounts/account-facts-service";
 import { resolveProjectBayDirect } from "@cocalc/server/inter-bay/directory";
 import { handleProjectReferenceGet } from "@cocalc/server/inter-bay/project-control";
 import {
@@ -256,6 +258,17 @@ describePg(
                     .mockPolicySource()
                     .getDedicatedHostAdmissionSnapshotForAccount(account_id);
                 }),
+            },
+          }),
+        );
+        handlers.push(
+          createInterBayAccountFactsHandler({
+            client: fabric,
+            bay_id: bay,
+            impl: {
+              ...accountFactsHome,
+              isAdmin: (opts) =>
+                onBay(bay, () => accountFactsHome.isAdmin(opts)),
             },
           }),
         );
@@ -1195,8 +1208,8 @@ describePg(
           issued_at_s: Math.floor(Date.now() / 1000) - 5,
           expires_at_s: Math.floor(Date.now() / 1000) + 600,
         };
+        // An agent's call carries its credential instead of an account.
         const agentStop = {
-          account_id: f.student,
           agent_auth,
           id_or_name: f.vm.id,
           idempotency_key: randomUUID(),
