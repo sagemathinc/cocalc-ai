@@ -245,10 +245,10 @@ describe("commercial order creation", () => {
 
   it("creates a GBP order when GBP is chosen as the currency", async () => {
     // Fields are found by label: searching this large form by role is slow. The
-    // USD test above checks the roles.
+    // USD test above checks their roles, except for the currency.
     render(<ReceivableOrderCreate onBack={jest.fn()} onCreated={jest.fn()} />);
 
-    fireEvent.mouseDown(screen.getByLabelText("Currency"));
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Currency" }));
     fireEvent.click(await screen.findByText("GBP"));
     // The labels follow the currency a moment later.
     const subtotal = await screen.findByLabelText(
