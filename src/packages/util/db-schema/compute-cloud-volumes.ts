@@ -206,6 +206,33 @@ Table({
       type: "timestamp",
       desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
     },
+    restore_started_instance: {
+      type: "string",
+      desc: "The server that began to start from a save, or with an empty folder, before anything was put on its disk. It may only ever start from that one: another save would be mixed with its files.",
+    },
+    restore_started_snapshot: {
+      type: "string",
+      desc: "The save that restore_started_instance starts from. Null: an empty folder.",
+    },
+    home_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The size of all files in the save of head_generation, as they are on a disk (not what R2 stores): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
+    },
+    save_failing_since: {
+      type: "timestamp",
+      desc: "When the first of the failed saves since the last good one failed. Null: the last one worked.",
+    },
+    save_waits_for: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Who must act before a failed save is tried again: owner (tried again when the owner asks), operator (not at all). Null: it is tried again by itself.",
+    },
+    attempts: {
+      type: "integer",
+      desc: "Tries in a row that led to nothing on attempts_instance: saves that failed or couldn't be confirmed, or reads of HEAD at its start.",
+    },
+    attempts_instance: { type: "string", desc: "See attempts." },
     emptied_at: {
       type: "timestamp",
       desc: "When a push saved an empty folder over the last confirmed save (HEAD in R2 then moved to a version without files). Until the next confirmed save, a restore doesn't accept a HEAD newer than head_generation.",
