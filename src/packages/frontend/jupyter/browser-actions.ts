@@ -137,7 +137,10 @@ import {
   parseRunBatchSeq,
   type RunBatchOrderState,
 } from "./run-batch-order";
-import { ensureProjectRunningForJupyter } from "./project-start";
+import {
+  ensureProjectRunningForJupyter,
+  ProjectNotRunningError,
+} from "./project-start";
 import { getProjectStartPolicyBlockFromError } from "@cocalc/frontend/projects/runtime-start-policy";
 import { classifyProjectReadinessUxSegment } from "@cocalc/frontend/project/project-start-warning";
 import {
@@ -2945,7 +2948,10 @@ export class JupyterActions extends JupyterActions0 {
       try {
         await this.waitUntilProjectIsRunning();
       } catch (err) {
-        if (getProjectStartPolicyBlockFromError(err)) {
+        if (
+          getProjectStartPolicyBlockFromError(err) ||
+          (!autostart && err instanceof ProjectNotRunningError)
+        ) {
           return;
         }
         throw err;
@@ -4515,9 +4521,11 @@ export class JupyterActions extends JupyterActions0 {
       ) {
         refuse(
           this.whyDropped(run) ??
-            (connecting
-              ? NOT_CONNECTED // (or the project didn't start)
-              : `The code did not run, because of an error: ${err instanceof Error ? err.message : err}`),
+            (err instanceof ProjectNotRunningError
+              ? `The code did not run. ${err.message}`
+              : connecting
+                ? NOT_CONNECTED // (or the project's start failed)
+                : `The code did not run, because of an error: ${err instanceof Error ? err.message : err}`),
         );
       }
     } finally {
@@ -4614,7 +4622,13 @@ export class JupyterActions extends JupyterActions0 {
 
   refreshKernelStatus = async ({ autostart = false } = {}) => {
     if (autostart || this.shouldWaitForProjectForPassiveJupyterWork()) {
-      await this.waitUntilProjectIsRunning();
+      try {
+        await this.waitUntilProjectIsRunning();
+      } catch (err) {
+        // (nobody has asked for this: there just is no kernel)
+        if (!autostart && err instanceof ProjectNotRunningError) return;
+        throw err;
+      }
     } else {
       return;
     }

@@ -8,6 +8,22 @@ import {
   throwProjectStartPolicyBlock,
 } from "@cocalc/frontend/projects/runtime-start-policy";
 
+/** For so long (ms) the project may be seen neither running nor starting before a
+ * start counts as over: during a restart it is briefly stopped. */
+export const NO_START_MS = 10_000;
+
+/** No start of the project is under way: waiting for it would never end. */
+export class ProjectNotRunningError extends Error {
+  constructor() {
+    super(
+      "The project isn't running and could not be started. Start the project, then try again.",
+    );
+    this.name = "ProjectNotRunningError";
+  }
+}
+
+/** Starts the project if need be, and waits until it runs, or the editor is closed.
+ * Throws if it can't be started, or if a start that was under way ends without it. */
 export async function ensureProjectRunningForJupyter({
   redux,
   project_id,
@@ -24,7 +40,7 @@ export async function ensureProjectRunningForJupyter({
       start_project: (
         project_id: string,
         opts?: { autostart?: boolean; waitForStart?: boolean },
-      ) => Promise<void> | void;
+      ) => Promise<unknown> | void;
     };
   };
   project_id: string;
@@ -36,11 +52,17 @@ export async function ensureProjectRunningForJupyter({
     return { initialState: "running", started: false, wasRunning: true };
   }
   const store = redux.getStore("projects");
+  // (whether the last look got an answer: a new project has no state yet)
+  let answered = false;
   const getFreshProjectState = async (): Promise<string | undefined> => {
     try {
-      return (await (getProjectState ?? defaultGetProjectState)(project_id))
-        ?.state;
+      const fresh = await (getProjectState ?? defaultGetProjectState)(
+        project_id,
+      );
+      answered = true;
+      return fresh?.state;
     } catch {
+      answered = false;
       return undefined;
     }
   };
@@ -66,10 +88,12 @@ export async function ensureProjectRunningForJupyter({
     }
     await redux
       .getActions("projects")
-      // (throws if the start fails: else this would wait below for good)
+      // (throws if the start fails. But it also just returns if it starts nothing,
+      //  e.g. as the project's host is down, or the store is behind and says "running")
       .start_project(project_id, { autostart: true, waitForStart: true });
     started = true;
   }
+  let idleSince: number | undefined;
   await until(
     async () => {
       if (isClosed()) return true;
@@ -80,6 +104,20 @@ export async function ensureProjectRunningForJupyter({
         (freshState == null && store.get_state(project_id) == "running")
       ) {
         return true;
+      }
+      if (
+        // (e.g. there is no connection)
+        !answered ||
+        freshState === "starting" ||
+        // (another part of this page has just asked for a start)
+        store.get_state(project_id) === "starting"
+      ) {
+        idleSince = undefined;
+      } else {
+        idleSince ??= Date.now();
+        if (Date.now() - idleSince >= NO_START_MS) {
+          throw new ProjectNotRunningError();
+        }
       }
       await waitForProjectStoreChangeOrTimeout(store);
       return false;
@@ -102,8 +140,6 @@ async function waitForProjectStoreChangeOrTimeout(store): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 500));
     return;
   }
-  await Promise.race([
-    once(store as any, "change"),
-    new Promise((resolve) => setTimeout(resolve, 500)),
-  ]);
+  // (a timeout, or a store that is closed, is just the time for another look)
+  await once(store as any, "change", 500).catch(() => {});
 }
