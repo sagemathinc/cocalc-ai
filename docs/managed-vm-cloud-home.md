@@ -492,8 +492,30 @@ says when the last good save was, why it fails, and who has to do something.
   bay's own accounts don't need it. An answer that is an error is about one notice,
   and holds up no other. In each hub process only one pass goes on at a time.
 
-The texts send the owner to the VM's page to save, or to stop without a save. That page
-must offer both before anything runs this.
+The texts send the owner to the VM's page to save, or to stop without a save.
+
+## On the VM's page
+
+Each VM that has a cloud `/home` comes with its state (`cloud_home` of `ComputeVm`, made by
+`cloud-home/status.ts` from the volume's row). It is about the VM's present server; an
+earlier one's failures aren't shown. The list says when `/home` was last saved. If saves fail
+and that lasts, or a stop waits for one, there is an alert with the reason and who has to do
+something. Everyone who sees the VM sees that; only its owner has the buttons:
+
+- **Save now** (`saveVmHome`) notes the time (`save_requested_at`) and returns. From then on
+  `nextSaveAt` says that a save is due, until one was tried: one that was begun after that, or
+  that failed before it could begin. Whoever runs the timer must give `saveCloudHome` the
+  trigger `owner` if `saveRequested` says so: only that also tries what waits for the owner.
+  It is refused if only an operator can help; then the page offers a support request.
+- **Stop without saving** (`stopVmWithoutSaving`) is offered while a stop waits because its
+  save fails. The owner first sees when the last good save was and that all later changes are
+  lost. The stop and that time are sent along, so if either has changed, it is refused
+  (`agreeToLoseUnsaved`). An agent can't do this for its owner. The VM's reconcile is queued,
+  but not if one is queued already or runs. So a stop that waits must look at the row at
+  least every minute, whatever `try_again_at` says.
+
+Until the restores and saves are connected to a VM's start and stop, no VM has a cloud
+`/home`, and nothing of this is shown.
 
 ## What the check before a push covers
 

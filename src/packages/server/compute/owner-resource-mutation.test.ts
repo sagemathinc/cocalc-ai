@@ -17,6 +17,7 @@ const mockAuth = jest.fn();
 const mockQuery = jest.fn();
 const mockStop = jest.fn();
 const mockExtend = jest.fn();
+const mockCloudHome = jest.fn();
 let mockBay = "home";
 let mockMulti = true;
 jest.mock("@cocalc/server/bay-config", () => ({
@@ -56,6 +57,8 @@ jest.mock("./owner-resource-routing", () => ({
 jest.mock("@cocalc/server/conat/api/compute", () => ({
   stopVm: (r) => mockStop(r),
   extendVmAutoStop: (r) => mockExtend(r),
+  saveVmHome: (r) => mockCloudHome("saveVmHome", r),
+  stopVmWithoutSaving: (r) => mockCloudHome("stopVmWithoutSaving", r),
 }));
 
 const account_id = randomUUID(),
@@ -205,6 +208,28 @@ it("routes an auto-stop extension by the VM's owner, with the generation the cal
     [id, account_id, "resource"],
   );
 });
+it.each(["saveVmHome", "stopVmWithoutSaving"] as const)(
+  "runs %s of a cloud /home on the VM's bay, with what the owner was shown",
+  async (method) => {
+    const opts = {
+      account_id,
+      id_or_name: vm.name,
+      stop_id: randomUUID(),
+      last_good_save_at: "2026-12-24T08:00:00.123Z",
+      idempotency_key: randomUUID(),
+    };
+    await routeComputeOwnerMutation(method, opts);
+    const request = mockMutate.mock.calls[0][0];
+    expect(request).toMatchObject({
+      method,
+      opts: { ...opts, id_or_name: id },
+    });
+    mockBay = "resource";
+    mockCloudHome.mockResolvedValue(vm);
+    await computeOwnerMutationOnBay(request);
+    expect(mockCloudHome.mock.calls).toEqual([[method, request.opts]]);
+  },
+);
 it.each(["missing", "wrong-home", "unknown-method"])(
   "rejects %s at private dispatch",
   async (cause) => {

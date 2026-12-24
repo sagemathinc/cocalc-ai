@@ -116,6 +116,8 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
+  /** when the owner last asked for a save, see saveRequested (policy.ts) */
+  save_requested_at: Date | null;
   /** what the files in the save of head_generation need on a disk, if known: see
    * homeBytesOf */
   home_bytes: number | null;
@@ -167,7 +169,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   restored_instance,
   last_restored_instance, released_instance, released_because, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
-  save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
+  save_failing_since, save_waits_for, save_requested_at, home_bytes, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
@@ -207,6 +209,18 @@ export async function getVmCloudVolume(
     [vm_id],
   );
   return rows.map(fromRow)[0];
+}
+
+/** Of those of these VMs that have one. */
+export async function getVmCloudVolumes(
+  vm_ids: string[],
+): Promise<CloudVolume[]> {
+  if (!vm_ids.length) return [];
+  const { rows } = await getPool().query(
+    `SELECT ${COLUMNS} FROM compute_cloud_volumes WHERE vm_id = ANY($1::uuid[])`,
+    [vm_ids],
+  );
+  return rows.map(fromRow);
 }
 
 /** This bay's volumes by id, except those that are being deleted, each with its VM, or the

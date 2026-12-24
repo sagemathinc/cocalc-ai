@@ -307,6 +307,10 @@ Table({
       pg_type: "VARCHAR(16)",
       desc: "Who must act before a failed save is tried again: owner (tried again when the owner asks), operator (not at all). Null: it is tried again by itself.",
     },
+    save_requested_at: {
+      type: "timestamp",
+      desc: "When the owner last asked for a save. It is due until one was tried after that (cloud-home/policy.ts).",
+    },
     attempts: {
       type: "integer",
       desc: "Tries in a row that led to nothing on attempts_instance: saves that failed or couldn't be confirmed, or reads of HEAD at its start.",

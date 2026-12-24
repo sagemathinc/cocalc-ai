@@ -65,6 +65,7 @@ type SaveState = Pick<
   | "last_restore_at"
   | "last_push_error_at"
   | "push_started_at"
+  | "save_requested_at"
 >;
 
 const after = (time: Date | null, ms: number) =>
@@ -73,10 +74,27 @@ const after = (time: Date | null, ms: number) =>
 const latest = (...times: (Date | null)[]): Date | null =>
   times.reduce((a, b) => (!a || (b && b > a) ? b : a), null);
 
+/** The owner asked for a save, and none has been tried since: neither begun, nor failed
+ * before it could begin. A new server doesn't owe what was asked of an earlier one. */
+export function saveRequested(v: SaveState): boolean {
+  const { save_requested_at: at } = v;
+  const tried = latest(
+    v.push_started_at,
+    v.last_push_error_at,
+    v.last_restore_at,
+  );
+  return !!at && (!tried || at > tried);
+}
+
 /** When a running VM's /home is saved next. Undefined: not until someone acts.
+ * If `saveRequested`, it must be saved with the trigger "owner": the timer's doesn't try
+ * what waits for the owner.
  * Not whether a save still runs: during a long one this time is already past. The
  * caller must see to it that there is only one. */
 export function nextSaveAt(v: SaveState): Date | undefined {
+  if (v.save_waits_for !== "operator" && saveRequested(v)) {
+    return v.save_requested_at!;
+  }
   if (v.save_waits_for) return undefined;
   if (!v.save_failing_since) {
     // (push_started_at: also after a push that the hub couldn't confirm, or whose

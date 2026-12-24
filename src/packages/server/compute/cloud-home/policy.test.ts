@@ -10,6 +10,7 @@ import {
   finalSaveStep,
   lastGoodSaveAt,
   nextSaveAt,
+  saveRequested,
   SAVE_OVERDUE_MS,
   saveWaitsFor,
   spareBytes,
@@ -29,7 +30,30 @@ const running = {
   last_restore_at: at(0),
   push_started_at: at(9),
   last_push_error_at: null,
+  save_requested_at: null,
 } as const;
+
+test("a save that the owner asked for is due until one was tried", () => {
+  const asked = { ...running, save_requested_at: at(12) };
+  expect(saveRequested(running)).toBe(false);
+  expect(saveRequested(asked)).toBe(true);
+  expect(nextSaveAt(asked)).toEqual(at(12));
+  // (one that failed before it could begin was a try too, and a new server owes nothing)
+  for (const tried of [
+    "push_started_at",
+    "last_push_error_at",
+    "last_restore_at",
+  ]) {
+    expect(saveRequested({ ...asked, [tried]: at(12) })).toBe(false);
+    expect(saveRequested({ ...asked, [tried]: at(11) })).toBe(true);
+  }
+  const failing = { ...asked, save_failing_since: at(9), attempts: 5 };
+  expect(nextSaveAt(failing)).toEqual(at(12));
+  expect(nextSaveAt({ ...failing, save_waits_for: "owner" })).toEqual(at(12));
+  expect(
+    nextSaveAt({ ...failing, save_waits_for: "operator" }),
+  ).toBeUndefined();
+});
 
 test("a running VM is saved every 15 minutes, counted from its restore at first", () => {
   expect(nextSaveAt(running)).toEqual(at(25));
