@@ -242,9 +242,9 @@ function isLost(k: string, began: number, providers: AgentPaymentProvider[]) {
   );
 }
 
-const lostError = () =>
+const lostError = (what = "Not sent", then = "send again") =>
   Error(
-    "Not sent: your choice of how this chat is paid could not be saved. Check it, then send again.",
+    `${what}: your choice of how this chat is paid could not be saved. Check it, then ${then}.`,
   );
 
 function isDraft(threadKey?: string) {
@@ -727,13 +727,42 @@ export async function requireSavedPaymentSelection(
 ): Promise<void> {
   if (!forAccount(opts.accountId) || !opts.projectId || isDraft(opts.threadKey))
     return;
-  const k = key(opts.projectId, opts.threadKey!);
+  await requireSaved(
+    key(opts.projectId, opts.threadKey!),
+    opts.provider ? [opts.provider] : [],
+    lostError,
+  );
+}
+
+/**
+ * The same before a conversation is forked, copied or started fresh, so the
+ * new one is paid as this one is shown to be.
+ */
+export async function requireSavedPaymentSelectionToCopy(
+  opts: Conversation,
+): Promise<void> {
+  if (!forAccount(opts.accountId) || !opts.projectId || isDraft(opts.threadKey))
+    return;
+  await requireSaved(
+    key(opts.projectId, opts.threadKey!),
+    ["claude-code", "codex"],
+    () => lostError("Nothing was copied", "try again"),
+  );
+  // Until it is loaded again, a refused choice is still in the cache.
+  await reloadPaymentSelection(opts);
+}
+
+async function requireSaved(
+  k: string,
+  providers: AgentPaymentProvider[],
+  error: () => Error,
+): Promise<void> {
   const began = ++writeSeq;
   await whenSaved(k);
-  if (!isLost(k, began, opts.provider ? [opts.provider] : [])) return;
+  if (!isLost(k, began, providers)) return;
   const own = refused.get(k);
   if (own) own.told ??= ++writeSeq;
-  throw lostError();
+  throw error();
 }
 
 /** Fresh server read for one conversation, used right before a send. */

@@ -238,6 +238,7 @@ import {
   FreshConversationModal,
   type FreshConversationMode,
 } from "./fresh-conversation-modal";
+import { startFreshConversation } from "./start-fresh-conversation";
 import { cachedAgentNameContext } from "./name-context";
 import { useRetainedWorkspaces } from "./use-retained-workspaces";
 import { useBoundAgentAccount } from "./use-bound-account";
@@ -4255,24 +4256,7 @@ export function MyAgentsWorkspacePage({
       await chatActions.syncdb?.save();
       return;
     }
-    const next = await personalAgentApi().startFreshConversation({
-      project_id: agent.endpoint.project_id,
-      agent_id: agent.endpoint.agent_id,
-      expected_thread_id: agent.thread_id,
-    });
-    // The server keeps the payment choice; refresh the cached copy.
-    await copyPaymentSelection({
-      accountId,
-      from: {
-        project_id: agent.endpoint.project_id,
-        thread_id: agent.thread_id,
-      },
-      to: {
-        project_id: agent.endpoint.project_id,
-        thread_id: next.thread_id,
-        path: agent.path,
-      },
-    });
+    await startFreshConversation(agent, accountId);
     refreshNamedAgents();
     selectAgentId(agent.endpoint.agent_id);
   }
