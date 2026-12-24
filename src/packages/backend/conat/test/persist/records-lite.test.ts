@@ -29,6 +29,8 @@ import {
 } from "@cocalc/backend/conat/persist-durability";
 
 const BOOT = "11111111-2222-4333-8444-555555555555";
+const COPY_FIRST =
+  "copy out anything you typed into a text file meanwhile, and reload this page";
 
 let root: string;
 let dataDir: string;
@@ -238,6 +240,7 @@ describe("the call that chooses it", () => {
       const problem = durability.litePersistProblem();
       expect(problem).toContain("can't store changes safely");
       expect(problem).toContain("Text files look empty");
+      expect(problem).toContain(COPY_FIRST);
       expect(problem).toContain(base);
       expect(durability.persistStartupCheck()).toMatchObject({
         ok: false,
@@ -259,6 +262,7 @@ describe("the call that chooses it", () => {
       const problem = durability.litePersistProblem(() => false);
       expect(problem).toContain("python3");
       expect(problem).toContain("Text files look empty");
+      expect(problem).toContain(COPY_FIRST);
     });
   });
 });

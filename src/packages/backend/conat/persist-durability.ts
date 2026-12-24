@@ -879,8 +879,10 @@ export function persistStartupCheck(): StartupResult {
 // is empty and lets them type, but nothing of it reaches the file
 const LITE_MEANWHILE =
   "As long as this lasts, notebooks and chats show what is in their files, but can't be changed. Text files look empty, and what you type there is lost; the files themselves aren't changed.";
-// a page that was open doesn't recover by itself
-const LITE_AGAIN = "start CoCalc again and reload this page";
+// a page that was open doesn't recover by itself, and shows what was typed
+// only until it's reloaded
+const LITE_AGAIN =
+  "start CoCalc again, copy out anything you typed into a text file meanwhile, and reload this page";
 
 function liteMessage(reason?: string): string {
   const files = /^NOFILE soft limit (\S+) is below (\d+)/.exec(reason ?? "");
