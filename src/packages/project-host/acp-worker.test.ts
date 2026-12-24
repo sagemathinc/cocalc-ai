@@ -8,6 +8,7 @@ const setConatPasswordMock = jest.fn();
 const setConatClientMock = jest.fn();
 const disposeAcpAgentsMock = jest.fn(async () => {});
 const runDetachedAcpQueueWorkerMock = jest.fn(async () => {});
+const configureAcpDetachedWorkerRunningMock = jest.fn();
 const setAcpAdmissionLimitsProviderMock = jest.fn();
 const setAgentMemoryContextProviderMock = jest.fn();
 const setAcpSessionPublisherOverrideMock = jest.fn();
@@ -98,6 +99,8 @@ jest.mock("@cocalc/conat/client", () => ({
 }));
 
 jest.mock("@cocalc/lite/hub/acp", () => ({
+  configureAcpDetachedWorkerRunning: (...args: any[]) =>
+    configureAcpDetachedWorkerRunningMock(...args),
   acpAdmissionLimitsFromEffectiveLimits: (...args: any[]) =>
     acpAdmissionLimitsFromEffectiveLimitsMock(...args),
   disposeAcpAgents: (...args: any[]) => disposeAcpAgentsMock(...args),
@@ -285,6 +288,20 @@ describe("project-host ACP worker runtime wiring", () => {
     });
     expect(publishActiveAcpSessionsMock).toHaveBeenCalledTimes(1);
     expect(runDetachedAcpQueueWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("never starts another worker when code wakes one for new work", async () => {
+    const { main } = await import("./acp-worker");
+
+    await main();
+
+    expect(configureAcpDetachedWorkerRunningMock).toHaveBeenCalledTimes(1);
+    const ensureRunning =
+      configureAcpDetachedWorkerRunningMock.mock.calls[0][0];
+    await expect(ensureRunning({ force: true })).resolves.toBe(true);
+    expect(
+      configureAcpDetachedWorkerRunningMock.mock.invocationCallOrder[0],
+    ).toBeLessThan(runDetachedAcpQueueWorkerMock.mock.invocationCallOrder[0]);
   });
 
   it("installs ACP admission limit lookup backed by actor-account effective limits", async () => {
