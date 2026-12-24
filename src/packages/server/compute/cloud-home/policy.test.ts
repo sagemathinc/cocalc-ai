@@ -294,15 +294,19 @@ describe("time that nobody pays for", () => {
   test("ends with the stop: what was used since the last count counts, once", () => {
     const began = count(none, 0);
     const now = noon + 20 * MINUTE;
-    const ended = { ...began, ...endUnpaidTime(began, now) };
+    const ended = { ...began, ...endUnpaidTime(began, "vm:g1", now) };
     expect(ended).toMatchObject({
       unpaid_ms: 20 * MINUTE,
       unpaid_counted_at: null,
     });
     // (at the price that was counted last)
     expect(ended.unpaid_usd).toBeCloseTo(2);
-    expect(endUnpaidTime(ended, now + MINUTE)).toEqual({});
-    expect(endUnpaidTime(none, now)).toEqual({});
+    expect(endUnpaidTime(ended, "vm:g1", now + MINUTE)).toEqual({});
+    expect(endUnpaidTime(none, "vm:g1", now)).toEqual({});
+    // (of a server that vanished: only what was counted)
+    expect(endUnpaidTime(began, "vm:g2", now)).toEqual({
+      unpaid_counted_at: null,
+    });
   });
 
   test("a new day is new, but midnight gives a stop under way no more", () => {
@@ -384,18 +388,17 @@ describe("time that nobody pays for", () => {
       expect(step(tried(99), true)).toEqual({ wait_until: at(101) });
     });
 
-    test("nothing is tried again that can't work: paid it waits, unpaid it stops", () => {
+    test("what waits for somebody waits while it is paid, and else is tried like any other", () => {
       const used = { unpaid_ms: 60 * MINUTE };
-      for (const [save_waits_for, result] of [
-        ["owner", "stop"],
-        // (not the owner's fault)
-        ["operator", "keep-disk"],
-      ]) {
+      for (const save_waits_for of ["owner", "operator"]) {
         const v = { ...tried(10), save_waits_for };
         expect(step(v, false)).toEqual({});
         expect(step({ ...v, ...used }, false)).toEqual({});
-        expect(step(v, true)).toBe(result);
-        expect(step({ ...v, ...used }, true)).toBe(result);
+        expect(step(v, true)).toBe("try");
+        expect(step({ ...v, ...tried(99) }, true)).toEqual({
+          wait_until: at(101),
+        });
+        expect(step({ ...v, ...used }, true)).toBe("stop");
       }
     });
 

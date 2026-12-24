@@ -171,15 +171,15 @@ Table({
     },
     stop_attempt_at: {
       type: "timestamp",
-      desc: "When the final save was last attempted.",
+      desc: "When the final save was last attempted. Null: not yet, or not since nobody pays.",
     },
     stop_attempts: {
       type: "integer",
       desc: "How often it was attempted for stop_instance. Unlike `attempts`, the saves that are made while a stop waits don't reset it.",
     },
-    keep_disk_at: {
+    stop_paid_until: {
       type: "timestamp",
-      desc: "When stop_instance was to be stopped with its disk kept, because only an operator could remove what made its final save fail. Stays, also once that is repaired, until the stop is cancelled, a save works, or its unsaved changes are given up by agreement.",
+      desc: "Until when somebody pays for stop_instance, as it was known at the last look. Null: without an end, or not known. If the next look comes later, its unpaid time began here.",
     },
     discard_agreed_at: {
       type: "timestamp",

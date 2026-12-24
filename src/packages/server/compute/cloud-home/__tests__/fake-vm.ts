@@ -415,6 +415,7 @@ export async function auditActions(volume_id: string): Promise<string[]> {
 export const elapse = (vm: { id: string }, ms: number) => {
   const columns = [
     "stop_attempt_at",
+    "stop_paid_until",
     "push_started_at",
     "last_push_error_at",
     "last_push_at",

@@ -467,7 +467,8 @@ async function restore(
 
 /** What /home takes on the disk. (Files that go away meanwhile don't matter.) */
 // (no pipe: it would hide that du could not count everything)
-const HOME_SIZE_COMMAND = `du -s -B1 ${CLOUD_HOME_FOLDER}`;
+// (-x: what is mounted inside /home isn't saved either)
+const HOME_SIZE_COMMAND = `du -s -x -B1 ${CLOUD_HOME_FOLDER}`;
 
 /** What the files just saved need on a disk, as this one has them. It isn't measured
  * again if that very save is known. Null if it can't be: no reason for a save to fail. */

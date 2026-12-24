@@ -304,6 +304,17 @@ describe("starting", () => {
     ).toEqual([true, false]);
   });
 
+  test("what is mounted inside /home isn't saved, so its size doesn't count", async () => {
+    const { vm, volume, server } = await saved();
+    const next = await nextServer(vm, volume);
+    expect(await start(next)).toEqual(RESTORED);
+    for (const { commands } of [server, next]) {
+      const measured = commands.filter((c) => c.includes("du -s"));
+      expect(measured.length).toBeGreaterThan(0);
+      for (const c of measured) expect(c).toContain("du -s -x -B1 /home/user");
+    }
+  });
+
   test("a save whose size can't be measured is a save", async () => {
     const { vm, volume, server } = await saved();
     for (const instead of [

@@ -31,7 +31,7 @@ export const FINAL_SAVE_RETRY_MS = 2 * MINUTE;
  * UTC day. Whichever comes first. */
 export const UNPAID_MAX_MS = 60 * MINUTE;
 export const UNPAID_MAX_USD = 5;
-/** The first try of a stop gets this (or what UNPAID_MAX_USD pays for, if that is less)
+/** The first try of a stop, and the first one since nobody pays, gets this (or what UNPAID_MAX_USD pays for, if that is less)
  * also if an earlier stop has used up the time of the day: nothing is given up without a
  * real try. */
 export const FIRST_TRY_MS = 10 * MINUTE;
@@ -229,16 +229,19 @@ export function countUnpaidTime(
   };
 }
 
-/** The unpaid time ends now, with the stop or without: whatever ended it, what was used
- * since it was counted last counts too. Nothing if no such time was under way. */
+/** The unpaid time of this server ends now, with the stop or without: whatever ended it,
+ * what was used since it was counted last counts too. Nothing if no such time was under
+ * way. If it was that of an earlier server, which went without an end, nobody knows for
+ * how long it ran, so nothing more counts. */
 export function endUnpaidTime(
   v: UnpaidTime,
+  instance: string,
   now: number,
-): UnpaidTime | Record<string, never> {
-  const { unpaid_instance: instance, unpaid_usd_per_hour: usd_per_hour } = v;
-  return instance && v.unpaid_counted_at
-    ? countUnpaidTime(v, { instance, unpaid_ms: null, usd_per_hour, now })
-    : {};
+): Partial<UnpaidTime> {
+  if (!v.unpaid_counted_at) return {};
+  if (v.unpaid_instance !== instance) return { unpaid_counted_at: null };
+  const { unpaid_usd_per_hour: usd_per_hour } = v;
+  return countUnpaidTime(v, { instance, unpaid_ms: null, usd_per_hour, now });
 }
 
 /** Whether the owner has agreed to lose what isn't saved: only if the save that was
@@ -280,9 +283,7 @@ export const unpaidTryTime = (
 
 /** What to do about a server that is to be deleted and whose /home isn't saved yet:
  * try to save it, stop, or wait (without a time: until a save has worked or the owner has
- * agreed). It stops only if nobody pays for it. Then what isn't saved is given up, but
- * not if the save waits for an operator: that isn't the owner's fault, so the disk is
- * kept until a person has looked. */
+ * agreed). It stops only if nobody pays for it, and then what isn't saved is given up. */
 export function finalSaveStep(
   v: SaveState &
     UnpaidTime &
@@ -292,15 +293,14 @@ export function finalSaveStep(
     usd_per_hour,
     now,
   }: { unpaid: boolean; usd_per_hour: number; now: number },
-): "try" | "stop" | "keep-disk" | { wait_until?: Date } {
+): "try" | "stop" | { wait_until?: Date } {
   const tried = v.stop_attempt_at;
   // (whatever the timer's saves wait for: it may be repaired by now)
   if (!tried) return "try";
   const end = now + unpaidTimeLeft(v, usd_per_hour);
-  if (unpaid && (v.save_waits_for || end <= now)) {
-    return v.save_waits_for === "operator" ? "keep-disk" : "stop";
-  }
-  if (v.save_waits_for) return {};
+  if (unpaid && end <= now) return "stop";
+  // (unpaid it is tried again all the same: somebody may repair it in that time)
+  if (v.save_waits_for && !unpaid) return {};
   // (not v.attempts: a save that worked in between resets that)
   const soon = unpaid || v.stop_attempts < RETRY_MAX_ATTEMPTS;
   const at = after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS);

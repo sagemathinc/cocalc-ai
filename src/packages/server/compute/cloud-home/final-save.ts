@@ -7,8 +7,7 @@
 // it fails (docs/managed-vm-cloud-home.md: "The final save"):
 // - while someone pays for the server, it runs on until a save works, or until the
 //   owner agrees to lose what isn't saved, knowing when the last good save was;
-// - while nobody does, it gets a limited time per VM and day, and then it stops. Its
-//   disk is kept if the save fails for a reason that only an operator can remove.
+// - while nobody does, it gets a limited time per VM and day, and then it stops.
 // The last good save is kept in every case. Once /home is let go, that is final: the
 // server saves no more, so it must not be used again.
 
@@ -80,15 +79,8 @@ export type FinalSaveResult =
       because: ReleasedBecause | "nothing-to-save";
       last_good_save_at: Date | null;
     }
-  /** Nobody pays, and the save fails for a reason that only an operator can remove. Stop
-   * the server, but its disk must be kept until a person has looked: the admins are told,
-   * and the docs say what they can do. It still has /home: started again with that disk
-   * (after cancelFinalSave), it goes on where it was. The answer stays the same, also once
-   * the cause is repaired, until that start, a good save, or an agreement to give up what
-   * isn't saved. */
-  | { action: "stop-keep-disk"; last_good_save_at: Date | null }
-  /** Keep the server, let its user in again, and call this again then. Without a time:
-   * once a save has worked or the owner has agreed. */
+  /** Keep the server, let its user in again, and call this again then, or sooner if
+   * a save has worked or the owner has agreed. Without a time: only then. */
   | { action: "keep-running"; try_again_at?: Date }
   /** stillWanted said no, or cancelFinalSave came before the end. Don't delete it. */
   | { action: "cancelled" };
@@ -118,48 +110,66 @@ export async function finalSaveCloudHome(
     (await wanted())
       ? await letGo(instance, stop_id, because)
       : { action: "cancelled" };
-  const keepDisk = async (): Promise<FinalSaveResult> => {
-    if (!(await wanted())) return { action: "cancelled" };
-    const v = await update(id, instance, (v) =>
-      v.stop_id === stop_id &&
-      !v.keep_disk_at &&
-      v.save_waits_for === "operator"
-        ? // (the server costs nothing any more)
-          { keep_disk_at: NOW, ...endUnpaidTime(v, Date.now()) }
-        : {},
-    );
-    if (v.stop_id !== stop_id) return { action: "cancelled" };
-    return v.keep_disk_at
-      ? { action: "stop-keep-disk", last_good_save_at: lastGoodSaveAt(v) }
-      : // (a save has worked meanwhile)
-        { action: "keep-running", try_again_at: new Date() };
-  };
   if (discardAgreed(volume)) return await finish("discarded");
-  if (volume.keep_disk_at) {
-    if (volume.save_waits_for === "operator") alertAdmins(volume, true);
-    return await keepDisk();
-  }
 
   // (it reads the row also if nothing is counted: a try has changed that)
-  const count = async (paid: number | undefined, unpaid_ms: number) =>
-    await update(id, instance, (v) =>
-      paid === undefined || v.stop_id !== stop_id
-        ? {}
-        : countUnpaidTime(v, {
+  const count = async (
+    paid: number | undefined,
+    unpaid_ms: number,
+    ofThisTry = false,
+  ) =>
+    await update(id, instance, (v) => {
+      if (paid === undefined || v.stop_id !== stop_id) return {};
+      const now = Date.now();
+      if (paid > 0) {
+        return {
+          ...countUnpaidTime(v, {
             instance,
-            unpaid_ms: paid > 0 ? null : unpaid_ms,
+            unpaid_ms: null,
             usd_per_hour,
-            now: Date.now(),
+            now,
           }),
-    );
-  const step = async (paid: number | undefined, unpaid_ms: number) => {
-    volume = await count(paid, unpaid_ms);
+          stop_paid_until: Number.isFinite(paid) ? new Date(now + paid) : null,
+        };
+      }
+      const begins = v.unpaid_instance !== instance || !v.unpaid_counted_at;
+      // (this look can come long after the last one, as after a hub was down)
+      const since = v.stop_paid_until
+        ? Math.max(0, now - v.stop_paid_until.valueOf())
+        : 0;
+      return {
+        ...countUnpaidTime(v, {
+          instance,
+          unpaid_ms: Math.max(unpaid_ms, since),
+          usd_per_hour,
+          now,
+        }),
+        // Nothing is given up without a try since nobody pays: what made the
+        // earlier ones fail may be long repaired.
+        ...(begins && !ofThisTry ? { stop_attempt_at: null } : {}),
+      };
+    });
+  const step = async (
+    paid: number | undefined,
+    unpaid_ms: number,
+    ofThisTry = false,
+  ) => {
+    volume = await count(paid, unpaid_ms, ofThisTry);
+    const now = Date.now();
     const unpaid = paid !== undefined && paid <= 0;
-    return finalSaveStep(volume, { unpaid, usd_per_hour, now: Date.now() });
+    const next = finalSaveStep(volume, { unpaid, usd_per_hour, now });
+    if (typeof next === "string" || unpaid || paid === undefined) return next;
+    if (paid === Infinity) return next;
+    // (when the paid time ends, that has to be looked at)
+    const wait = next.wait_until?.valueOf() ?? Infinity;
+    return { wait_until: new Date(Math.min(wait, now + paid)) };
   };
+  const cancelled = () => volume.stop_id !== stop_id;
   const began = Date.now();
   const paid = await paidTimeLeft();
+  let paidNow = paid;
   let next = await step(paid, 0);
+  if (cancelled()) return { action: "cancelled" };
   if (next === "try") {
     // Everything on the VM ends when the paid time and the unpaid time do.
     const end =
@@ -178,11 +188,13 @@ export async function finalSaveCloudHome(
       Math.max(0, Date.now() - began - (paid ?? Infinity));
     // Its user may be at work on what is wrong. So after a failed try, while the
     // server is paid, a save that throws nobody out has to work first.
-    const gently = !!volume.stop_attempt_at && paid !== 0;
-    volume = await update(id, instance, ({ stop_attempts }) => ({
-      stop_attempt_at: NOW,
-      stop_attempts: stop_attempts + 1,
-    }));
+    const gently = volume.stop_attempts > 0 && paid !== 0;
+    volume = await update(id, instance, (v) =>
+      v.stop_id === stop_id
+        ? { stop_attempt_at: NOW, stop_attempts: v.stop_attempts + 1 }
+        : {},
+    );
+    if (cancelled()) return { action: "cancelled" };
     if (
       (!gently || (await save("timer"))) &&
       (await inTime((ms) => earlierRunsEnded(server, id, ms)))
@@ -194,31 +206,33 @@ export async function finalSaveCloudHome(
         (await save("stop"));
       if (saved || !stop) {
         // (what began before is counted when the server or the stop is given up)
-        if (unpaidSince()) await count(0, unpaidSince());
+        if (unpaidSince()) await count(0, unpaidSince(), true);
         return saved ? await finish("saved") : { action: "cancelled" };
       }
     }
-    next = await step(await paidTimeLeft(), unpaidSince());
+    paidNow = await paidTimeLeft();
+    next = await step(paidNow, unpaidSince(), true);
+    if (cancelled()) return { action: "cancelled" };
   }
   if (volume.save_waits_for === "operator") {
-    alertAdmins(volume, next === "keep-disk");
+    alertAdmins(volume, paidNow !== undefined && paidNow <= 0);
   }
   if (next === "stop") return await finish("no-credit");
-  if (next === "keep-disk") return await keepDisk();
   return {
     action: "keep-running",
     try_again_at: next === "try" ? new Date() : next.wait_until,
   };
 }
 
-function alertAdmins(v: CloudVolume, stops: boolean) {
+function alertAdmins(v: CloudVolume, unpaid: boolean) {
   void adminAlert({
-    subject: `The cloud /home of a VM can't be saved: volume ${v.id}`,
+    // (another one than while it was paid: that may have been sent today)
+    subject: `The cloud /home of a VM can't be saved${unpaid ? ", and it stops within an hour" : ""}: volume ${v.id}`,
     body: `The VM ${v.vm_id} is to be stopped, and the final save of its cloud /home fails for a reason that only an operator can remove. ${
-      stops
-        ? "Nobody pays for the server, so it stops, and its disk is kept"
-        : "It runs on"
-    } until somebody acts. See "The final save" in docs/managed-vm-cloud-home.md.`,
+      unpaid
+        ? "Nobody pays for it, so in an hour at most it stops, and what changed since the last good save is lost, unless that is repaired before"
+        : "It runs on until somebody acts"
+    }. See "The final save" in docs/managed-vm-cloud-home.md.`,
     dedupMinutes: ALERT_AGAIN_MINUTES,
     dedupBySubject: true,
   });
@@ -256,18 +270,18 @@ async function update(
 }
 
 /** (for whatever ends a stop, or comes before one) */
-const noStop = (v: CloudVolume) => ({
+const noStop = (v: CloudVolume, instance: string) => ({
   stop_instance: null,
   stop_id: null,
   stop_requested_at: null,
   stop_attempt_at: null,
   stop_attempts: 0,
-  keep_disk_at: null,
+  stop_paid_until: null,
   discard_agreed_at: null,
   discard_agreed_by: null,
   discard_shown_save_at: null,
   // (what was used stays counted, but the server's further life isn't a stop)
-  ...endUnpaidTime(v, Date.now()),
+  ...endUnpaidTime(v, instance, Date.now()),
 });
 
 /** What an earlier stop left, also an agreement, isn't about this server's stop. */
@@ -282,7 +296,7 @@ async function beginStop(instance: string): Promise<CloudVolume> {
     v.stop_instance === instance
       ? {}
       : {
-          ...noStop(v),
+          ...noStop(v, instance),
           stop_instance: instance,
           stop_id: randomUUID(),
           stop_requested_at: NOW,
@@ -309,7 +323,7 @@ export async function cancelFinalSave(
       v.stop_instance === instance &&
       // (not another stop that began since)
       v.stop_id === found.stop_id,
-    noStop,
+    (v) => noStop(v, instance),
   );
   if (applied) return "cancelled";
   return volume && letGoBefore(volume, instance) ? "too-late" : "no-stop";
@@ -443,11 +457,7 @@ async function letGo(
     v.restored_instance === instance &&
     v.stop_instance === instance &&
     v.stop_id === stop_id;
-  const holds = (v: CloudVolume) =>
-    because === "discarded"
-      ? discardAgreed(v)
-      : because === "saved" ||
-        (v.save_waits_for !== "operator" && !v.keep_disk_at);
+  const holds = (v: CloudVolume) => because !== "discarded" || discardAgreed(v);
   const released = await releaseCloudVolumeInstance(
     instance,
     because,
