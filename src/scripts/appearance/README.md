@@ -112,8 +112,8 @@ node scripts/appearance/audit-signed-in.mjs \
   --output .local/dark-mode/signed-in-final
 ```
 
-The runner covers account, notification, admin, project settings/files, and
-Essential routes at desktop and mobile widths in Light and Dark. It writes a
+The runner covers account, notification, admin, and project
+settings/files routes at desktop and mobile widths in Light and Dark. It writes a
 JSON capture report after every route. On exit it attempts to set the account-wide
 appearance to `--restore-mode` (`light` by default); it does not read the prior
 preference. Before starting, record that preference and pass `--restore-mode`

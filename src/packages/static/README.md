@@ -1,8 +1,8 @@
 # CoCalc's static frontend assets
 
 This package builds the browser entry points and assets with Rspack. The full
-frontend source lives in `@cocalc/frontend`; Essential source lives in
-`@cocalc/essential-frontend`. The hub serves the compiled static files.
+frontend source lives in `@cocalc/frontend`. The hub serves the compiled static
+files.
 
 ## Development
 
@@ -61,24 +61,9 @@ For development bundle analysis, use `pnpm analyze:dev` and inspect
 Use the current `build` and `watch` commands rather than the legacy
 `webpack-prod` script.
 
-Bundle graph checks are available through `pnpm check-bundle-guards`; the
-Essential-specific check is `pnpm check-ultralite-budgets`. These build and
-inspect assets. They do not validate a live site's behavior or measured user
-latency.
-
-## Essential browser integration tests
-
-With the local hub running and a designated development project, run:
-
-```sh
-pnpm essential:test:e2e
-```
-
-This is a live integration test: it creates a hidden notebook fixture, obtains
-authenticated browser state, and executes through Chromium and a real project
-kernel. It retains a Playwright trace and diagnostics on failure. Check the
-selected environment first; `COCALC_ESSENTIAL_E2E_BASE_URL` and
-`COCALC_ESSENTIAL_E2E_PROJECT_ID` override the discovered targets.
+Bundle graph checks are available through `pnpm check-bundle-guards`. These
+build and inspect assets. They do not validate a live site's behavior or
+measured user latency.
 
 ## Changes in other packages
 

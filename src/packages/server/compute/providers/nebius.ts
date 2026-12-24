@@ -394,7 +394,10 @@ fi
       );
     }
   },
-  deleteVm: async (runtime, creds) => {
+  deleteVm: async (runtime, creds, assertGone) => {
+    await nebiusProvider.deleteInstanceOnly(runtime, creds);
+    await assertGone();
+    // (now only its boot disk is left)
     await nebiusProvider.deleteHost(runtime, creds, {
       preserveDataDisk: true,
     });
@@ -406,6 +409,10 @@ fi
   },
   deleteInstanceOnly: async (runtime, creds) => {
     await nebiusProvider.deleteInstanceOnly(runtime, creds);
+  },
+  bootDisk: {
+    find: async (disk, creds) => await nebiusProvider.findDisks(disk, creds),
+    delete: async (id, creds) => await nebiusProvider.deleteDiskById(id, creds),
   },
   scopeAccount: (creds) => creds?.parentId || undefined,
   instanceNamesUniquePer: "account",
