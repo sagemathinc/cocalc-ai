@@ -59,7 +59,7 @@ const addVolume = async (vm_id: string, restored_instance: string | null) =>
     [randomUUID(), vm_id, randomUUID(), restored_instance],
   );
 const row = async (id: string) => (await getComputeVmById(id))!;
-const run = async (id: string) => await deleteCloudHomeServer(await row(id));
+const run = deleteCloudHomeServer;
 
 test("never while a server has /home, this one or an earlier one", async () => {
   const id = await makeVm();
@@ -80,6 +80,11 @@ test("never while a server has /home, this one or an earlier one", async () => {
 
 test("never for a VM whose /home is on that disk", async () => {
   await expect(run(await makeVm())).rejects.toThrow("no /home in the cloud");
+  expect(mockDelete).not.toHaveBeenCalled();
+});
+
+test("not a VM that doesn't exist", async () => {
+  await expect(run(randomUUID())).rejects.toThrow("no such VM");
   expect(mockDelete).not.toHaveBeenCalled();
 });
 

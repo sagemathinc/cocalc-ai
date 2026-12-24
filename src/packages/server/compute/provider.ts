@@ -1122,22 +1122,30 @@ export async function deleteProviderComputeServerForGood(
   const name = vm.boot_disk_id;
   if (!name) throw new Error("the VM's boot disk has no name");
   const recorded = vm.metadata?.runtime?.diskIds?.boot || undefined;
+  // Everything below uses these credentials, and no others: the configured account can
+  // change at any moment, so only what was checked here is known to be the right one.
   const { creds } = await context(vm.provider, scope.region);
+  const account = adapter.scopeAccount(creds);
+  if (!scope.account || account !== scope.account) {
+    throw new Error(
+      `the server was created in provider account '${scope.account ?? "unknown"}', and the configured one is '${account ?? "none"}': nothing is deleted`,
+    );
+  }
   const id = vm.provider_instance_id;
   if (!providerInstanceIdIsProvisional(vm)) {
-    const instance = { ...scope, instance_id: id };
-    // (it also checks the account, before anything is deleted)
-    if (await providerComputeInstanceExists(vm, instance)) {
+    const exists = async () => await adapter.instanceExists(id, scope, creds);
+    if (await exists()) {
       await adapter.deleteInstanceOnly(runtimeFor(vm), creds);
-      if (await providerComputeInstanceExists(vm, instance)) {
+      if (await exists()) {
         throw new Error(`server '${id}' still exists after its deletion`);
       }
     }
   }
-  const other = await findProviderComputeInstanceIdByName(vm, scope);
+  const server = providerComputeInstanceName(vm);
+  const other = await adapter.findInstanceIdByName(server, scope, creds, []);
   if (other) {
     throw new Error(
-      `another server, '${other}', has the name '${providerComputeInstanceName(vm)}': nothing more is deleted`,
+      `another server, '${other}', has the name '${server}': nothing more is deleted`,
     );
   }
 

@@ -50,18 +50,25 @@ const api = (what: string, items: Map<string, Item>) => {
 
 const mockInstances = api("instances", instances);
 const mockDisks = api("disks", disks);
+/** the configured project; `mockProjects` are the answers before that */
 let mockProject: string | undefined = "project-1";
+const mockProjects: string[] = [];
+/** the projects in which something was asked */
+const mockAsked = new Set<unknown>();
 jest.mock("@cocalc/cloud/nebius/client", () => ({
   NebiusClient: class {
     readonly instances = mockInstances;
     readonly disks = mockDisks;
-    parentId = () => mockProject;
+    constructor(private readonly creds: { parentId?: string }) {
+      mockAsked.add(creds.parentId);
+    }
+    parentId = () => this.creds.parentId;
     async [Symbol.asyncDispose]() {}
   },
 }));
 jest.mock("@cocalc/server/cloud/provider-context", () => ({
   getProviderContext: jest.fn(async () => ({
-    creds: { parentId: mockProject },
+    creds: { parentId: mockProjects.shift() ?? mockProject },
   })),
 }));
 jest.mock("./config", () => ({
@@ -97,6 +104,8 @@ const GONE = { boot_disk: "gone" };
 
 beforeEach(() => {
   mockProject = "project-1";
+  mockProjects.length = 0;
+  mockAsked.clear();
   for (const map of [instances, disks, fails]) map.clear();
   calls.length = 0;
   add(instances, "i-other", "cocalc-box2");
@@ -173,8 +182,32 @@ test("in another account, or an unknown one, nothing is asked or deleted", async
   }
   mockProject = undefined;
   await expect(run()).rejects.toThrow("account");
+  // (nor if neither is known)
+  await expect(run(vm(), { ...scope, account: undefined })).rejects.toThrow(
+    "account",
+  );
   expect(calls).toEqual([]);
 });
+
+test.each([
+  ["with the id of its server", {}],
+  ["whose create gave no id", { provider_instance_id: "cocalc-box" }],
+])(
+  "the project is configured anew meanwhile, for a VM %s: only one is ever used",
+  async (_, row) => {
+    if (row.provider_instance_id) instances.delete("i-own");
+    // first the wrong one, though all later answers would be right
+    mockProjects.push("project-2");
+    await expect(run(vm({}, row))).rejects.toThrow("account 'project-1'");
+    expect(mockAsked.size).toBe(0);
+    expect(calls).toEqual([]);
+    // first the right one
+    mockProjects.push("project-1");
+    mockProject = "project-2";
+    expect(await run(vm({}, row))).toEqual(GONE);
+    expect([...mockAsked]).toEqual(["project-1"]);
+  },
+);
 
 test("another server with the VM's name isn't deleted, nor the disk it may use", async () => {
   add(instances, "i-second", "cocalc-box");
