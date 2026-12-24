@@ -33,6 +33,7 @@ jest.mock("../remote-kernel-check", () => ({
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { JupyterActions } from "../browser-actions";
 import { NBGraderActions } from "../nbgrader/actions";
+import { ProjectNotRunningError } from "../project-start";
 import { whyNotRunOnKernel } from "../remote-kernel-check";
 
 const VM = "reflect-vm"; // the kernel
@@ -171,6 +172,38 @@ describe("JupyterActions run queue cleanup", () => {
     open(true);
     await run;
     expect(actions.getJupyterClient).toHaveBeenCalled();
+  });
+
+  it("drops a run, and says why, if the project isn't running and wasn't started", async () => {
+    const { actions, state } = gateActions();
+    actions.waitUntilProjectIsRunning = jest.fn(async () => {
+      throw new ProjectNotRunningError();
+    });
+    actions.runQueue.push([["a"], {}]);
+    await actions.runCells(["a"]);
+    expect(actions.getJupyterClient).not.toHaveBeenCalled();
+    expect(actions.runQueue).toHaveLength(0);
+    expect(state().get("pendingCells").has("a")).toBe(false);
+    expect(state().get("kernel_error")).toBe(
+      "The code did not run. The project isn't running and could not be started. Start the project, then try again.",
+    );
+  });
+
+  it("what nobody asked for ends quietly then, but not for another error", async () => {
+    const { actions } = gateActions();
+    let error: Error = new ProjectNotRunningError();
+    actions.waitUntilProjectIsRunning = jest.fn(async () => {
+      throw error;
+    });
+    for (const work of ["refreshKernelStatus", "fetch_jupyter_kernels"]) {
+      error = new ProjectNotRunningError();
+      await actions[work]();
+      await expect(actions[work]({ autostart: true })).rejects.toBe(error);
+      error = new Error("another one");
+      await expect(actions[work]()).rejects.toBe(error);
+    }
+    expect(actions.getJupyterClient).not.toHaveBeenCalled();
+    expect(actions.set_kernel_error).not.toHaveBeenCalled();
   });
 
   it("drops a run (and the runs queued behind it) when the gate declines", async () => {

@@ -16,7 +16,10 @@ export async function harnessOwner(pid = process.pid): Promise<string> {
   try {
     stat = await readFile(`/proc/${pid}/stat`, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+    // (ESRCH: it ended between opening and reading the file)
+    if (
+      ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")
+    )
       throw Object.assign(Error("ACP worker process is gone"), {
         code: "ACP_WORKER_NOT_FOUND",
       });

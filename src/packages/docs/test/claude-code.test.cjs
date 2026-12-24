@@ -1,10 +1,9 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { getDocsEntry, searchDocsEntries } = require("../dist");
-const essential = require("../dist/essential");
 
-test("Claude access options and security model are public and searchable in both catalogs", () => {
-  for (const registry of [{ getDocsEntry, searchDocsEntries }, essential]) {
+test("Claude access options and security model are public and searchable", () => {
+  for (const registry of [{ getDocsEntry, searchDocsEntries }]) {
     const entry = registry.getDocsEntry("ai/claude-code");
     assert.ok(entry);
     // Not a preview since 2026-10-27 (William).

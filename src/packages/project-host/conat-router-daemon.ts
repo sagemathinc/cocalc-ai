@@ -12,6 +12,11 @@ import { resolveProjectHostId } from "./host-id";
 import { startStandaloneProjectHostConatRouter } from "./conat-router";
 import { startConatRouterTrafficMetricsLoop } from "./conat-router-metrics";
 import { startEventLoopStallMonitor } from "./event-loop-stalls";
+import {
+  startProcessResourceLogger,
+  toMB,
+  unsentFields,
+} from "./process-resources";
 import { getProjectHostMasterConatToken } from "./master-conat-token";
 import { resolveProjectHostPreferredMasterConatServer } from "./master-conat-server";
 import { setMasterConatClient } from "./master-status";
@@ -101,6 +106,17 @@ export async function main(): Promise<ProjectHostConatRouterDaemonContext> {
     conatServer,
     systemClient: localSystemClient,
   });
+  const stopProcessResourceLogger = startProcessResourceLogger({
+    name: "conat-router",
+    counts: () => {
+      const { connections, largestBytes } = conatServer.getUnsentCounts();
+      return {
+        connections,
+        ...unsentFields(conatServer),
+        largest_unsent_mb: toMB(largestBytes),
+      };
+    },
+  });
   logger.info("project-host conat router daemon ready", {
     hostId,
     host,
@@ -119,6 +135,7 @@ export async function main(): Promise<ProjectHostConatRouterDaemonContext> {
       stopTrafficMetricsLoop();
       stopManagedEgressLoop();
       stopEventLoopStallMonitor();
+      stopProcessResourceLogger();
       setMasterConatClient(undefined);
       try {
         localSystemClient?.close?.();

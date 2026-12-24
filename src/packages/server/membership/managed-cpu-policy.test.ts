@@ -5,7 +5,7 @@
 
 const getProjectUsageAccountIdMock = jest.fn();
 const getManagedCpuUsageForAccountMock = jest.fn();
-const resolveMembershipForAccountMock = jest.fn();
+const resolveRuntimeMembershipMock = jest.fn();
 
 jest.mock("./project-usage", () => ({
   getProjectUsageAccountId: (...args: any[]) =>
@@ -17,9 +17,9 @@ jest.mock("./managed-cpu", () => ({
     getManagedCpuUsageForAccountMock(...args),
 }));
 
-jest.mock("./resolve", () => ({
-  resolveMembershipForAccount: (...args: any[]) =>
-    resolveMembershipForAccountMock(...args),
+jest.mock("./runtime-resolution", () => ({
+  resolveRuntimeMembership: (...args: any[]) =>
+    resolveRuntimeMembershipMock(...args),
 }));
 
 describe("getManagedProjectCpuPolicy", () => {
@@ -34,13 +34,13 @@ describe("getManagedProjectCpuPolicy", () => {
     await expect(
       getManagedProjectCpuPolicy({ project_id: "project-1" }),
     ).resolves.toEqual({ allowed: true });
-    expect(resolveMembershipForAccountMock).not.toHaveBeenCalled();
+    expect(resolveRuntimeMembershipMock).not.toHaveBeenCalled();
     expect(getManagedCpuUsageForAccountMock).not.toHaveBeenCalled();
   });
 
   it("blocks starts when the 5-hour CPU budget is already over limit", async () => {
     getProjectUsageAccountIdMock.mockResolvedValue("account-1");
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "free",
       source: "free",
       entitlements: {
@@ -69,7 +69,7 @@ describe("getManagedProjectCpuPolicy", () => {
       managed_cpu_5h_seconds: 4000,
       cpu_5h_seconds: 3600,
     });
-    expect(resolveMembershipForAccountMock).toHaveBeenCalledWith("account-1");
+    expect(resolveRuntimeMembershipMock).toHaveBeenCalledWith("account-1");
     expect(getManagedCpuUsageForAccountMock).toHaveBeenCalledWith({
       account_id: "account-1",
       limit5h: 3600,
@@ -78,7 +78,7 @@ describe("getManagedProjectCpuPolicy", () => {
   });
 
   it("uses explicitly attributed account when provided", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "standard",
       source: "subscription",
       entitlements: {},
@@ -139,7 +139,7 @@ describe("getManagedProjectCpuPolicy", () => {
   });
 
   it("coalesces and briefly caches identical account policy checks", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "standard",
       source: "subscription",
       effective_limits: {
@@ -162,7 +162,7 @@ describe("getManagedProjectCpuPolicy", () => {
     ]);
     expect(second).toEqual(first);
     await expect(getManagedProjectCpuPolicy(options)).resolves.toEqual(first);
-    expect(resolveMembershipForAccountMock).toHaveBeenCalledTimes(1);
+    expect(resolveRuntimeMembershipMock).toHaveBeenCalledTimes(1);
     expect(getManagedCpuUsageForAccountMock).toHaveBeenCalledTimes(1);
   });
 });
