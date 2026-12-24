@@ -46,6 +46,13 @@ export async function readWatchedFileUtf8(
   path: string,
   containmentBase?: string,
 ): Promise<string> {
+  return (await readWatchedFile(path, containmentBase)).toString("utf8");
+}
+
+export async function readWatchedFile(
+  path: string,
+  containmentBase?: string,
+): Promise<Buffer> {
   const handle = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -71,7 +78,7 @@ export async function readWatchedFileUtf8(
         throw err;
       }
     }
-    return await handle.readFile("utf8");
+    return await handle.readFile();
   } finally {
     await handle.close();
   }

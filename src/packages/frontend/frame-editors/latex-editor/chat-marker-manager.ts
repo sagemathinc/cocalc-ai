@@ -1991,7 +1991,7 @@ export class ChatMarkerManager {
       const fs = this.actions._get_project_actions()?.fs?.();
       if (
         typeof fs?.readFile !== "function" ||
-        typeof fs?.writeFileDelta !== "function"
+        typeof fs?.writeFileIfUnchanged !== "function"
       ) {
         return false;
       }
@@ -2002,10 +2002,9 @@ export class ChatMarkerManager {
           : ((raw as any)?.toString?.("utf8") ?? `${raw ?? ""}`);
       const newText = removeMarkersForHash(text, hash);
       if (newText !== text) {
-        await fs.writeFileDelta(path, newText, {
-          baseContents: text,
-          minLength: 0,
-        });
+        // Fails if somebody else changed the file since it was read; then
+        // nothing is written and the marker is still there.
+        await fs.writeFileIfUnchanged(path, newText, text);
       }
       const verifiedRaw = await fs.readFile(path, "utf8");
       const verifiedText =
