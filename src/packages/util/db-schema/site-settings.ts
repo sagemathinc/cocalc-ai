@@ -6,7 +6,7 @@
 // These site-settings are visible to any user (read-only)
 // They contain information like the site's name, contact email addresses, etc.
 
-import { site_settings_conf } from "./site-defaults";
+import { course_retention_switch, site_settings_conf } from "./site-defaults";
 import { EXTRAS as site_settings_extras } from "./site-settings-extras";
 import { isSecretSetting } from "../secret-settings";
 import { keys } from "../misc";
@@ -37,7 +37,10 @@ async function instead_of_query(db, opts: any, cb: Function): Promise<void> {
         const rows = result.rows ?? [];
         const data = rows.map((row) => {
           const secret = isSecretSetting(row.name);
-          const value = row.value ?? "";
+          let value = row.value ?? "";
+          // (its id is only for the server)
+          if (row.name === "compute_vm_course_retention_enabled")
+            value = course_retention_switch(value) ? "yes" : "no";
           return {
             name: row.name,
             value: secret ? "" : value,

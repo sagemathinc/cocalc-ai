@@ -53,6 +53,73 @@ describe("compute resource notices", () => {
     expect(body).not.toContain("spot price");
   });
 
+  const courseDisk = {
+    ...notice,
+    action: "delete" as const,
+    phase: "scheduled" as const,
+    delete_at: "2026-12-05T12:34:56.000Z",
+  };
+
+  it("tells the student and the instructor when a course's disk is deleted", async () => {
+    for (const recipient of ["student", "instructor"] as const)
+      await receiveComputeResourceNotice({ ...courseDisk, recipient });
+    const [student, instructor] = createGraph.mock.calls.map(
+      ([arg]: any) => arg.input.payload_json,
+    );
+    for (const { title, body_markdown } of [student, instructor]) {
+      expect(title).toContain("gpu-box");
+      expect(body_markdown).toContain("keeps it until 2026-12-05 12:34 UTC");
+      expect(body_markdown).toContain("add credit to the course allowance");
+    }
+    expect(student.body_markdown).toContain("move it to your own funding");
+    expect(student.action_link).toBe("/hosts?tab=vms");
+    // nobody chooses which disk goes if the credit is enough for some
+    expect(instructor.body_markdown).toContain(
+      "those with the earliest date are deleted first",
+    );
+    expect(instructor.body_markdown).toContain("doesn't hold up the others");
+    // it isn't in the instructor's list of VMs
+    expect(instructor.action_link).toBeUndefined();
+    expect(instructor.body_markdown).not.toContain("your own funding");
+  });
+
+  it("offers only support for a disk that never had a course reservation", async () => {
+    for (const recipient of ["student", "instructor"] as const) {
+      await receiveComputeResourceNotice({
+        ...courseDisk,
+        recipient,
+        no_reservation: true,
+      });
+      const { body_markdown } = (createGraph.mock.lastCall as any)[0].input
+        .payload_json;
+      expect(body_markdown).toContain("keeps it until 2026-12-05 12:34 UTC");
+      expect(body_markdown).toContain("contact support");
+      expect(body_markdown).not.toMatch(/add credit|move it to/);
+    }
+  });
+
+  it("rejects a scheduled deletion without date or recipient, and these for anything else", async () => {
+    const recipient = "student" as const;
+    for (const bad of [
+      courseDisk,
+      { ...courseDisk, recipient: "admin" },
+      { ...courseDisk, recipient, delete_at: undefined },
+      { ...courseDisk, recipient, delete_at: "soon" },
+      { ...courseDisk, recipient, action: "stop" },
+      { ...notice, recipient },
+      { ...notice, delete_at: courseDisk.delete_at },
+      { ...notice, no_reservation: true },
+      // (what belongs to one that the owner's own account can't pay for)
+      { ...courseDisk, recipient, keep_days: 1 },
+      { ...courseDisk, recipient, no_funding: ["balance"] },
+      { ...courseDisk, recipient, reason: "no_funding" },
+    ])
+      await expect(receiveComputeResourceNotice(bad as any)).rejects.toThrow(
+        "Invalid resource notice",
+      );
+    expect(createGraph).not.toHaveBeenCalled();
+  });
+
   it("rejects unknown reasons and reasons on other actions", async () => {
     for (const bad of [
       { ...notice, reason: "other" },
@@ -165,6 +232,7 @@ describe("compute resource notices", () => {
       { ...scheduled, no_funding: [] },
       { ...scheduled, no_funding: ["other"] },
       { ...scheduled, reason: "no_funding" },
+      { ...scheduled, no_reservation: true },
       { ...notice, delete_at: scheduled.delete_at },
       { ...notice, keep_days: 1 },
       { ...notice, no_funding: scheduled.no_funding },

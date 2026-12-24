@@ -44,9 +44,6 @@ jest.mock("./widgets/frame/relay", () => ({
 jest.mock("@cocalc/frontend/hosts/navigation", () => ({
   openHostsPage: jest.fn(),
 }));
-jest.mock("@cocalc/frontend/project/compute-vms", () => ({
-  providerErrorSummary: (error: string) => error,
-}));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
     runFreshAuthAction: jest.fn(),

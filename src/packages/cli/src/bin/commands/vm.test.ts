@@ -94,6 +94,7 @@ describe("course VM funding flags", () => {
       pool,
       "--funding-grant",
       grant,
+      "--accept-course-retention",
     ]);
     assert.deepEqual(createCalls[0].funding_source, {
       kind: "course",
@@ -101,6 +102,25 @@ describe("course VM funding flags", () => {
       pool_id: pool,
       grant_id: grant,
     });
+    // the version of the terms that this CLI shows
+    assert.equal(createCalls[0].accept_course_retention, 2);
+  });
+  it("creates no course VM without accepting how long its disk is kept", async () => {
+    const funding = ["--funding-payer", payer, "--funding-pool", pool];
+    for (const [args, error] of [
+      [[...funding, "--funding-grant", grant], /30 days.*then deletes it/],
+      [["--accept-course-retention"], /requires the course funding payer/],
+    ] as const) {
+      const { program, createCalls } = harness();
+      await assert.rejects(
+        program.parseAsync(["node", "cocalc", "vm", "create", "x", ...args]),
+        error,
+      );
+      assert.equal(createCalls.length, 0);
+    }
+    const { program, createCalls } = harness();
+    await program.parseAsync(["node", "cocalc", "vm", "create", "mine"]);
+    assert.equal(createCalls[0].accept_course_retention, undefined);
   });
   it("rejects incomplete funding before any create request", async () => {
     const { program, createCalls } = harness();
