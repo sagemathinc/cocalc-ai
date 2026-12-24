@@ -433,6 +433,7 @@ export async function checkPersonalVmFunding(
       payer_account_id: opts.account_id,
       lane: binding.lane,
       for_service: true,
+      already_reserved: true,
     });
     assertComputeFundingServicePolicy(policy, {
       authorized_usd: reservation.authorized_usd,

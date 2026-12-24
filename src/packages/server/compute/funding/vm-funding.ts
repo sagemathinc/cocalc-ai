@@ -110,8 +110,20 @@ export async function payerApi(payer: string): Promise<VmFundingInternalApi> {
         await execute("compute-funding-lookup", opts),
       reserveComputeVmFunding: async (opts) =>
         await execute("compute-funding-reserve", opts),
-      checkComputeVmFunding: async (opts) =>
-        await execute("compute-funding-check", opts),
+      checkComputeVmFunding: async (opts) => {
+        try {
+          return await execute("compute-funding-check", opts);
+        } catch (err) {
+          // It refuses, before the check runs, an account whose billing is
+          // frozen, or that is banned or deleted.
+          if ((err as { status?: unknown })?.status === 423)
+            throw new ComputeFundingError(
+              "funding_unavailable",
+              "Billing is restricted for this funding account.",
+            );
+          throw err;
+        }
+      },
       settleComputeVmFunding: async (opts) =>
         await execute("compute-funding-settle", opts),
     };

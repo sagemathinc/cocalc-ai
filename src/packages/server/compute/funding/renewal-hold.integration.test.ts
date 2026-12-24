@@ -41,7 +41,10 @@ import {
 } from "./volume-funding";
 import * as exposure from "./exposure";
 import { elapse, observeRunning } from "./__tests__/elapse";
-import { setPolicy } from "./__tests__/policy-source";
+import {
+  setPolicy,
+  setPolicyReadinessFailure,
+} from "./__tests__/policy-source";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 
@@ -94,7 +97,10 @@ afterAll(async () => {
 
 const GB_HOUR = 0.05 / 730; // 0.05 per GB-month
 
-async function course(amount_usd: string) {
+async function course(
+  amount_usd: string,
+  lane: "prepaid" | "postpaid" = "prepaid",
+) {
   const payer = randomUUID();
   const student = randomUUID();
   fixtures.add(payer, student);
@@ -116,7 +122,7 @@ async function course(amount_usd: string) {
         course_project_id: randomUUID(),
         course_instance_id: randomUUID(),
         currency: "USD",
-        lane: "prepaid",
+        lane,
         amount_usd,
         allow_overcommit: false,
         starts_at: new Date(Date.now() - 1000).toISOString(),
@@ -200,8 +206,10 @@ async function vmFixture(
   storage: number,
   amount_usd = "10",
   provider: "gcp" | "nebius" = "nebius",
+  lane: "prepaid" | "postpaid" = "prepaid",
+  of?: Course,
 ) {
-  const c = await course(amount_usd);
+  const c = of ?? (await course(amount_usd, lane));
   const id = randomUUID();
   await insertVm(c, id, {
     provider,
@@ -511,6 +519,30 @@ describe("a payer that doesn't answer", () => {
     expect(await action()).toBeUndefined();
     await elapse([f.payer, f.student], 6);
     expect(await action()).toBe("stop");
+  });
+
+  it("nor does a payment provider that doesn't, but one that says the payer has no payment method", async () => {
+    const f = await vmFixture(1, 0.01, "10", "nebius", "postpaid");
+    const action = async () => await enforceCourseVmFunding(await f.read());
+    setPolicyReadinessFailure(f.payer, new Error("timeout"));
+    try {
+      for (const minutes of [0, 15.5]) {
+        await elapse([f.payer, f.student], minutes);
+        expect(await action()).toBeUndefined();
+      }
+      // (nothing new is authorized)
+      await expect(
+        vmFixture(1, 0.01, "10", "nebius", "postpaid", f),
+      ).rejects.toMatchObject({ code: "funding_unavailable" });
+      // (it can't be renewed)
+      await elapse([f.payer, f.student], 5);
+      expect(await action()).toBe("stop");
+    } finally {
+      setPolicyReadinessFailure(f.payer);
+    }
+    const g = await vmFixture(1, 0.01, "10", "nebius", "postpaid");
+    setPolicy(g.payer, { has_payment_method: false });
+    expect(await enforceCourseVmFunding(await g.read())).toBe("stop");
   });
 
   it("isn't one that refuses: that ends at once", async () => {
