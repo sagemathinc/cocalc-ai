@@ -30,6 +30,20 @@ can go wrong, so that you can decide whether it suits your work.
 | How long does a start take? | Creating the server, plus about 2 to 3 minutes to restore 30 GB. See [How long it takes](#how-long-it-takes). |
 | Is it a backup? | **No.** See [It is not a backup](#it-is-not-a-backup). |
 
+## Is it right for you?
+
+| Good fit | Better with something else |
+| --- | --- |
+| You need a GPU, and take it wherever one is available | You always use the same machine in the same region |
+| Up to about 100 GB in your home | Several hundred GB, or many starts a day |
+| Courses, notebooks, fine-tuning smaller models | Several machines that must share files at the same time |
+| You stop the VM when you don't use it | Databases that can't lose anything if a server fails |
+
+**An example:** a class fine-tunes small language models in Jupyter notebooks,
+with PyTorch and Hugging Face. Each home has 20 to 30 GB. GPUs of one kind in one
+region would run out, so each VM starts where one is free, and is ready a few
+minutes later with the same files.
+
 ## How it works
 
 1. **Start.** CoCalc creates a server and copies \`/home/user\` from R2 to its
@@ -70,10 +84,10 @@ save**. At those speeds:
   same total size.
 - The VM page shows the progress of a restore, and how long the last save took.
 
-**To keep it fast,** leave data that you can download again out of
-\`/home/user\`, and delete old checkpoints. For a home of hundreds of GB that you
-start every day, a provider's own persistent disk is the better choice: it
-starts faster, but only in one place.
+**To keep it fast,** keep what you use at most starts in \`/home/user\`, and leave
+out what you rarely need and can download again. Delete old checkpoints. For a
+home of hundreds of GB that you start every day, a provider's own persistent disk
+is the better choice: it starts faster, but only in one place.
 
 ## What is kept, and what isn't
 
@@ -84,7 +98,7 @@ starts faster, but only in one place.
 | Python environments in your home (venv, uv, conda, \`pip install --user\`) | Docker images and containers |
 | Notebooks, checkpoints, downloaded models | Running programs and the contents of memory |
 
-**Caches count too.** Everything in \`/home/user\` is saved, also download
+**Caches count too.** Everything in \`/home/user\` is saved, including download
 caches, which can grow to many GB. To keep a cache out of the drive, put it on
 the server's own disk, where it is erased at every stop. For example, in
 \`~/.bashrc\`:
@@ -95,20 +109,30 @@ export UV_CACHE_DIR=/var/tmp/uv-cache
 ~~~
 
 The packages you installed in your home are still kept. Hugging Face models are
-in \`~/.cache/huggingface\`. Keeping them is often worthwhile, as restoring a
-model from the drive is usually no slower than downloading it again.
+in \`~/.cache/huggingface\`. Keep the models that you use at most starts:
+restoring one from the drive is usually no slower than downloading it again.
+Delete the others, as each of them makes every start slower.
 
 ## Install software at every start
 
 A new server has a fresh operating system. There are two ways to have your
 software on it:
 
-**Install into your home.** It is then saved and restored with everything else:
+**Install into your home.** It is then saved and restored with everything else.
+For Python, we recommend [uv](https://docs.astral.sh/uv/) with a Python of its
+own:
 
 ~~~sh
-python3 -m venv ~/venv
-~/venv/bin/pip install torch transformers
+curl -LsSf https://astral.sh/uv/install.sh | sh
+~/.local/bin/uv venv --managed-python --python 3.12 ~/venv
+~/.local/bin/uv pip install --python ~/venv/bin/python torch transformers
 ~~~
+
+Python itself is then in your home too. An environment made with
+\`python3 -m venv\` uses the Python of the operating system instead, and can break
+when the next server has another version of it. Compiled programs and packages
+also need the same kind of processor: what you installed on an x86-64 server
+doesn't run on an ARM server.
 
 **Use the startup script** for anything that must go elsewhere. It works like the
 startup script of a CoCalc project, at the same place:
@@ -148,11 +172,19 @@ A save can fail: a full disk, a file that can't be read, a network problem.
   need them.
 - **When the money runs out,** CoCalc keeps trying to save for at most 1 hour or
   $5 of server time per VM and day, whichever comes first, and then stops the
-  server, also if the save fails. The drive then has the last good save, and
-  changes after it are lost.
+  server, even if no save has succeeded. The drive then has the last good save,
+  and changes after it are lost. If the limit is already used up, one more stop on
+  that day gets a single try, of at most 10 minutes or $5.
+- **On an expensive server, that limit is short.** At $25 an hour, $5 pays for 12
+  minutes. That is enough for the usual save at a stop, but maybe not for a
+  hundred GB of new files. Before your credit runs out, click **Save /home now**
+  and wait until it is done, or add credit.
 - **If the server itself is lost,** for example because its hardware failed, the
-  next start restores the last good save. You usually lose at most about 15
-  minutes of work, more if saves were failing or postponed.
+  next start restores the last good save, and you lose what changed after it. A
+  save begins about 15 minutes after the last one ended, and counts only when it
+  is complete. So you usually lose at most 15 minutes of work plus the time that a
+  save takes. That is longer after you wrote a lot, such as a large checkpoint,
+  and if saves were failing or postponed.
 
 A save made while programs are writing can contain a half-written file. The save
 at a stop doesn't have this problem, as your programs are stopped first. When you
@@ -160,12 +192,12 @@ train a model, keep at least the last two checkpoints.
 
 ## It is not a backup
 
-Cloud drive is not backed up. It is one copy of your files, like any disk.
+The cloud drive is not backed up. It is one copy of your files, like any disk.
 
 - The drive keeps its last 3 complete saves, so that a broken save never leaves
   it without a good one. That isn't a history you can browse: if you delete a
   file, the next save records that it is gone.
-- Anyone with access to the VM can delete files, also by mistake.
+- Anyone with access to the VM can delete files, even by mistake.
 - Copy what you can't lose to your CoCalc project or elsewhere, for example:
 
 ~~~sh
@@ -175,7 +207,7 @@ cocalc vm rsync -a my-vm:/home/user/results/ ./results/
 ## Where the data is, and who can read it
 
 - **At rest:** in a Cloudflare R2 bucket in one region. The region is chosen when
-  the VM is created (by default the one nearest the VM) and doesn't change, also
+  the VM is created (by default the one nearest the VM) and doesn't change, even
   if the VM later runs elsewhere. A start far from that region can be slower.
 - **While the VM runs:** also unencrypted on the server's own disk, at the
   provider and in the region where you started it, as with any VM.
@@ -198,8 +230,11 @@ cocalc vm rsync -a my-vm:/home/user/results/ ./results/
 - You pay for storage while the VM runs and while it is stopped, until you delete
   the VM, as with a persistent disk.
 - There is no charge for the data transferred by saves and restores.
-- There is a limit to the size of a drive. Above it, saves while the VM runs stop,
-  and the VM page says so.
+- The size of a drive is limited. The limit depends on your membership. Above it,
+  the saves while the VM runs stop, and the VM page says so. **The save at a stop
+  is still made,** so a normal stop loses nothing. But until then nothing new is
+  saved: if the server fails, you lose everything since the last good save. So
+  delete what you don't need.
 
 ## How it is deleted
 
@@ -210,23 +245,12 @@ drive's key in its live database at once, and removes the stored data afterward.
 If CoCalc deletes the VM, for example at a deletion deadline that you set, the
 drive stays, and you still pay for it, until you delete it yourself.
 
-If nobody pays for a drive any more, it isn't kept forever. CoCalc tells you before
-it deletes anything. For a course that can no longer pay, the drive is kept for 30
-more days, and the student and the instructor are told three times.
-
-## Is it right for you?
-
-| Good fit | Better with something else |
-| --- | --- |
-| You need a GPU, and take it wherever one is available | You always use the same machine in the same region |
-| Up to about 100 GB in your home | Several hundred GB, or many starts a day |
-| Courses, notebooks, fine-tuning smaller models | Several machines that must share files at the same time |
-| You stop the VM when you don't use it | Databases that can't lose the last 15 minutes if a server fails |
-
-**An example:** a class fine-tunes small language models in Jupyter notebooks,
-with PyTorch and Hugging Face. Each home has 20 to 30 GB. GPUs of one kind in one
-region would run out, so each VM starts where one is free, and is ready a few
-minutes later with the same files.
+If nobody pays for a drive any more, it isn't kept forever. As for other disks, the
+time begins with a notification to you that has the date of the deletion and says
+what you can do. You get another one 7 days before and 1 day before, if the time is
+that long. Nothing is deleted once your account can pay for it again. For a course
+that can no longer pay, the drive is kept for 30 more days, and the student and the
+instructor are told three times.
 
 ## Read the code
 

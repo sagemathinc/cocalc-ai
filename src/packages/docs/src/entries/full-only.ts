@@ -29,7 +29,7 @@ export const FULL_ONLY_ENTRIES: DocsEntry[] = [
     body: CLOUD_DRIVE_BODY.trim(),
     category: "Projects",
     id: "projects.cloud-drive",
-    lastReviewed: "2026-12-23",
+    lastReviewed: "2026-12-24",
     noActionReason:
       "Reference page about how a drive works; it is chosen in the form that creates a VM.",
     requiredFeatures: ["compute-vms"],
