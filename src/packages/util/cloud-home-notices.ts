@@ -25,18 +25,20 @@ export interface CloudHomeNotice {
   id: string;
   account_id: string;
   vm_id: string;
+  /** as it is now, or was when the VM was deleted; it can be empty */
   vm_name: string;
   kind: CloudHomeNoticeKind;
-  /** null: nothing was ever saved */
+  /** null: nothing was ever saved. For changes-lost: as it was then */
   last_good_save_at: string | null;
   /** what the VM's page says about it too */
   why: string | null;
   /** who has to do something before a save is worth another try */
   waits_for: "owner" | "operator" | null;
-  /** nobody pays for the VM now, or did when it was stopped */
+  /** nobody pays for the VM now */
   unpaid: boolean;
-  /** its final save was tried in this stop */
-  tried: boolean;
+  /** for changes-lost: when the VM was stopped, whether because nobody paid, and whether
+   * its final save was tried in that stop */
+  lost: { at: string; unpaid: boolean; tried: boolean } | null;
   /** for larger-disk */
   sizes: {
     home_bytes: number;

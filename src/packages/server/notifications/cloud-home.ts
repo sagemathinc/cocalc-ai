@@ -18,10 +18,12 @@ const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
 
 function words(notice: CloudHomeNotice): { title: string; body: string } {
-  const { vm_name, last_good_save_at, why, waits_for, unpaid, tried, sizes } =
+  const { vm_name, last_good_save_at, why, waits_for, unpaid, lost, sizes } =
     notice;
-  const vm = `your VM "${vm_name}"`;
-  const reason = why ? ` The reason: \`${why.replace(/[`\s]+/g, " ")}\`.` : "";
+  // (neither is markdown)
+  const asIs = (text: string) => `\`${text.replace(/[`\s]+/g, " ").trim()}\``;
+  const vm = vm_name.trim() ? `your VM ${asIs(vm_name)}` : "your VM";
+  const reason = why ? ` The reason: ${asIs(why)}.` : "";
   const last = last_good_save_at
     ? `The last good save was at ${utc(last_good_save_at)}.`
     : "Nothing was ever saved.";
@@ -49,28 +51,28 @@ function words(notice: CloudHomeNotice): { title: string; body: string } {
           };
     case "no-last-save":
       return {
-        title: `If your credit runs out again today, your VM stops without a last save: ${vm_name}`,
+        title: `If your credit runs out again today, your VM may stop without a last save: ${vm_name}`,
         body: `Your account couldn't pay for ${vm} today, and CoCalc has used up the extra time that a VM gets each day to save its /home without credit. If your credit runs out again before midnight UTC, the VM may be stopped without a last save, and changes since the last good save are lost. ${last} To avoid that, add enough credit, or stop the VM while you still have some: then its /home is saved first.`,
       };
     case "changes-lost":
       return {
         title: `Changes on your VM are lost: ${vm_name}`,
-        body: `CoCalc stopped ${vm} without a last save of its /home${
-          tried
+        body: `On ${utc(lost!.at)}, CoCalc stopped ${vm} without a last save of its /home${
+          lost!.tried
             ? ", which had failed."
-            : unpaid
+            : lost!.unpaid
               ? ". Your account couldn't pay for the VM any more, and the extra time that a VM gets each day to save without credit was used up."
               : "."
         } ${
           last_good_save_at
-            ? `Changes after ${utc(last_good_save_at)} are lost. Everything that was saved until then is kept, and is there again when you start the VM.`
-            : "Nothing was ever saved, so the VM's next start begins with an empty /home."
+            ? `Changes after ${utc(last_good_save_at)} are lost. Everything that was saved until then is kept: if you start the VM again, it is there.`
+            : "Nothing had been saved before, so nothing of that /home is left."
         } If you have questions, contact support.`,
       };
     case "larger-disk":
       return {
         title: `Your VM's next start needs a larger disk: ${vm_name}`,
-        body: `The /home of ${vm} takes ${gb(sizes!.home_bytes)}. To start the VM again, its disk needs room for ${gb(sizes!.needed_bytes)}, and it has ${gb(sizes!.room_bytes)}. Nothing is wrong now, and everything is saved. Before you start the VM the next time, choose a larger disk, or delete files that you don't need while it still runs.`,
+        body: `The last good save of the /home of ${vm} takes ${gb(sizes!.home_bytes)}. To start the VM again with it, the VM's disk needs room for ${gb(sizes!.needed_bytes)}, and it has ${gb(sizes!.room_bytes)}. The VM that runs now isn't affected. Before you start the VM the next time, choose a larger disk, or delete files that you don't need while it still runs.`,
       };
   }
 }
@@ -81,16 +83,20 @@ function check(notice: CloudHomeNotice) {
   }
   const text = (x: unknown, most: number) =>
     typeof x === "string" && x.length <= most;
-  const { sizes, last_good_save_at, why, waits_for } = notice;
+  const { sizes, last_good_save_at, why, waits_for, lost } = notice;
+  const isTime = (x: unknown) =>
+    typeof x === "string" && Number.isFinite(Date.parse(x));
   if (
     !CLOUD_HOME_NOTICES.includes(notice.kind) ||
     !text(notice.vm_name, 200) ||
     (why !== null && !text(why, 500)) ||
     ![null, "owner", "operator"].includes(waits_for) ||
     typeof notice.unpaid !== "boolean" ||
-    typeof notice.tried !== "boolean" ||
-    (last_good_save_at !== null &&
-      !Number.isFinite(Date.parse(last_good_save_at))) ||
+    (last_good_save_at !== null && !isTime(last_good_save_at)) ||
+    (notice.kind === "changes-lost" &&
+      (!isTime(lost?.at) ||
+        typeof lost?.unpaid !== "boolean" ||
+        typeof lost.tried !== "boolean")) ||
     (notice.kind === "larger-disk" &&
       ![sizes?.home_bytes, sizes?.needed_bytes, sizes?.room_bytes].every(
         Number.isFinite,

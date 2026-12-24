@@ -49,7 +49,7 @@ import {
   type HubHeadUnknown,
   type HubHeadVolume,
 } from "./hub-head";
-import { endUnpaidTime, type SaveWaitsFor } from "./policy";
+import { endUnpaidTime, lastGoodSaveAt, type SaveWaitsFor } from "./policy";
 import {
   sanitizeSbCloudText,
   useSbCloudRestored,
@@ -69,6 +69,17 @@ export type CloudVolumeState = "new" | "ready" | "error" | "deleting";
 
 /** Null in the row: its server was released, but not by a final save. */
 export type ReleasedBecause = "saved" | "discarded" | "no-credit";
+
+/** A server was stopped without its final save, and its owner hadn't agreed to that. */
+export interface LostChanges {
+  instance: string;
+  because: "discarded" | "no-credit";
+  /** that save was tried in this stop */
+  tried: boolean;
+  /** as it was then */
+  last_good_save_at: string | null;
+  at: string;
+}
 
 /** A volume's row, without its password. The columns are described in
  * util/db-schema/compute-cloud-volumes.ts. */
@@ -120,6 +131,8 @@ export interface CloudVolume extends HubHeadVolume {
   discard_shown_save_at: Date | null;
   /** by kind of notice, see notices.ts */
   owner_told: { [kind: string]: { episode: string; at: string } } | null;
+  /** those that the owner hasn't been told yet */
+  lost_changes: LostChanges[] | null;
   /** time that nobody paid for, see countUnpaidTime (policy.ts) */
   unpaid_day: string | null;
   unpaid_ms: number;
@@ -154,7 +167,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
   save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
-  owner_told, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
+  owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
@@ -194,8 +207,8 @@ export async function getVmCloudVolume(
   return rows.map(fromRow)[0];
 }
 
-/** This bay's volumes by id, except those that are being deleted, each with its VM (null:
- * deleted). */
+/** This bay's volumes by id, except those that are being deleted, each with its VM's name,
+ * also if that is deleted, and its present server (null: deleted). */
 export async function listCloudVolumes({
   after,
   limit,
@@ -205,32 +218,35 @@ export async function listCloudVolumes({
 }): Promise<
   {
     volume: CloudVolume;
-    vm: { name: string; instance: string } | null;
+    vm_name: string;
+    instance: string | null;
   }[]
 > {
   const { rows } = await getPool().query(
-    `SELECT v.*, vm.name AS vm_name, vm.instance_generation AS vm_generation
-       FROM (SELECT ${COLUMNS} FROM compute_cloud_volumes
+    `SELECT v.*, vm.name AS vm_name,
+            CASE WHEN vm.deleted_at IS NULL AND vm.id=v.vm_id
+                 THEN vm.instance_generation END AS vm_generation
+       FROM (SELECT ${COLUMNS}, detached_from_vm_id FROM compute_cloud_volumes
               WHERE owning_bay_id=$1 AND state <> 'deleting'
                 AND ($2::uuid IS NULL OR id > $2)
               ORDER BY id LIMIT $3) v
-       LEFT JOIN compute_vms vm ON vm.id=v.vm_id AND vm.deleted_at IS NULL
+       LEFT JOIN compute_vms vm ON vm.id=COALESCE(v.vm_id, v.detached_from_vm_id)
       ORDER BY v.id`,
     [getConfiguredBayId(), after, limit],
   );
-  return rows.map(({ vm_name, vm_generation, ...row }) => ({
-    volume: fromRow(row),
-    vm:
-      vm_generation == null
-        ? null
-        : {
-            name: vm_name ?? "",
-            instance: cloudHomeInstance({
+  return rows.map(
+    ({ vm_name, vm_generation, detached_from_vm_id: _, ...row }) => ({
+      volume: fromRow(row),
+      vm_name: vm_name ?? "",
+      instance:
+        vm_generation == null
+          ? null
+          : cloudHomeInstance({
               id: row.vm_id,
               instance_generation: Number(vm_generation),
             }),
-          },
-  }));
+    }),
+  );
 }
 
 /** A VM's server (instance): `<vm id>:g<generation>`. */
@@ -1111,6 +1127,26 @@ export async function recordCloudVolumeEmptied(
   return applied;
 }
 
+/** What the owner has to be told of this release. The next start clears `released_*`, and
+ * nobody may have been reached until then. */
+function lostChanges(
+  v: CloudVolume,
+  instance: string,
+  because: ReleasedBecause | null,
+): Updates {
+  if (because === null || because === "saved") return {};
+  if (because === "discarded" && v.discard_agreed_by === v.owner_account_id)
+    return {};
+  const lost: LostChanges = {
+    instance,
+    because,
+    tried: v.stop_instance === instance && v.stop_attempts > 0,
+    last_good_save_at: lastGoodSaveAt(v)?.toISOString() ?? null,
+    at: new Date().toISOString(),
+  };
+  return { lost_changes: JSON.stringify([...(v.lost_changes ?? []), lost]) };
+}
+
 /** This server's copy is done with: saved by the final push, or lost with the
  * server. No server may save until the next one has restored. Only its own
  * hold is released, never a successor's. Returns whether it had one. */
@@ -1131,6 +1167,7 @@ export async function releaseCloudVolumeInstance(
       restored_instance: null,
       released_instance: instance,
       released_because: because,
+      ...lostChanges(v, instance, because),
       ...endUnpaidTime(v, instance, Date.now()),
     }),
     also,

@@ -21,15 +21,19 @@ import {
 } from "./__tests__/fake-vm";
 import { tellCloudHomeOwners } from "./notices";
 import { restoreCloudHome, saveCloudHome } from "./run";
+import { releaseCloudVolumeInstance, type ReleasedBecause } from "./volumes";
 
 let mockHome: string | undefined;
+let mockHomeOf: ((account_id: string) => string) | undefined;
 const mockRemote = jest.fn();
 jest.mock("@cocalc/server/messages/admin-alert");
 jest.mock("@cocalc/server/bay-directory", () => ({
   ...jest.requireActual("@cocalc/server/bay-directory"),
-  resolveAccountHomeBay: async () => ({
+  resolveAccountHomeBay: async ({ account_id }) => ({
     home_bay_id:
-      mockHome ?? require("@cocalc/server/bay-config").getConfiguredBayId(),
+      mockHomeOf?.(account_id) ??
+      mockHome ??
+      require("@cocalc/server/bay-config").getConfiguredBayId(),
   }),
 }));
 jest.mock("@cocalc/server/inter-bay/fabric", () => ({
@@ -50,6 +54,7 @@ const alerts = () =>
 
 beforeEach(async () => {
   mockHome = undefined;
+  mockHomeOf = undefined;
   mockRemote.mockReset();
   jest.mocked(adminAlert).mockReset();
   // (each test has only its own volumes)
@@ -67,6 +72,14 @@ async function saved() {
   s.server.write("notes.txt", "hello");
   expect(await saveCloudHome(s.server, "timer")).toEqual({ kind: "saved" });
   return s;
+}
+
+/** Its server is stopped, by a final save that ended so. */
+async function stopped(
+  { server }: { server: { instance: string } },
+  because: ReleasedBecause,
+) {
+  expect(await releaseCloudVolumeInstance(server.instance, because)).toBe(true);
 }
 
 /** all that this owner was told, in order */
@@ -212,7 +225,7 @@ describe("a stop that can't save", () => {
     const [{ title, text }, ...more] = await told(vm);
     expect(more).toEqual([]);
     expect(title).toBe("Your VM isn't stopped yet: gpu-1");
-    expect(text).toContain('Your VM "gpu-1" is to be stopped');
+    expect(text).toContain("Your VM `gpu-1` is to be stopped");
     expect(text).toContain("you go on paying");
     expect(text).toContain("stop the VM without that save");
     expect(alerts()).toHaveLength(1);
@@ -241,7 +254,8 @@ describe("a stop that can't save", () => {
   });
 
   test("unpaid, and only an operator can repair it: the same, and its end is told too", async () => {
-    const { vm } = await saved();
+    const s = await saved();
+    const { vm } = s;
     const unpaid = "unpaid_instance=restored_instance, unpaid_counted_at=NOW()";
     await setVolume(
       vm,
@@ -253,29 +267,22 @@ describe("a stop that can't save", () => {
     expect(text).not.toContain("Nothing is lost");
     // (final-save.ts has told the admins)
     expect(alerts()).toEqual([]);
-    await setVolume(
-      vm,
-      `released_instance=restored_instance, restored_instance=NULL,
-       released_because='no-credit'`,
-    );
+    await stopped(s, "no-credit");
     await tellCloudHomeOwners();
     expect(await kinds(vm)).toEqual(["stop-waits", "changes-lost"]);
   });
 
   test("lost changes are told once, unless the owner agreed to lose them", async () => {
-    const release = (because: string, more = "") =>
-      `released_instance=restored_instance, restored_instance=NULL,
-       released_because='${because}'${more}`;
     const lost = await saved();
-    await setVolume(lost.vm, release("no-credit"));
-    const by = (account: string) =>
-      release("discarded", `, discard_agreed_by=${account}`);
+    await stopped(lost, "no-credit");
     const agreed = await saved();
-    await setVolume(agreed.vm, by("owner_account_id"));
+    await setVolume(agreed.vm, "discard_agreed_by=owner_account_id");
+    await stopped(agreed, "discarded");
     const byUs = await saved();
-    await setVolume(byUs.vm, by("gen_random_uuid()"));
+    await setVolume(byUs.vm, "discard_agreed_by=gen_random_uuid()");
+    await stopped(byUs, "discarded");
     const fine = await saved();
-    await setVolume(fine.vm, release("saved"));
+    await stopped(fine, "saved");
     for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
     const [{ kind, text }, ...more] = await told(lost.vm);
     expect(more).toEqual([]);
@@ -313,24 +320,102 @@ describe("a stop that can't save", () => {
       "without a last save of its /home. Changes",
       "credit",
     ],
-  ])(
+  ] as const)(
     "lost changes are told with what became of the last save: %s",
     async (_, because, row, says, not) => {
-      const { vm } = await saved();
-      await setVolume(vm, STOP);
-      await setVolume(
-        vm,
-        `${row}, released_instance=restored_instance, restored_instance=NULL,
-         released_because='${because}'`,
-      );
+      const s = await saved();
+      await setVolume(s.vm, STOP);
+      await setVolume(s.vm, row);
+      await stopped(s, because);
       await tellCloudHomeOwners();
-      const [{ kind, text }, ...more] = await told(vm);
+      const [{ text }, ...more] = await told(s.vm);
       expect(more).toEqual([]);
-      expect(kind).toBe("changes-lost");
       expect(text).toContain(says);
       expect(text).not.toContain(not);
     },
   );
+
+  test("lost changes are told as they were, also after the VM was started again", async () => {
+    const s = await saved();
+    const { vm, volume } = s;
+    await setVolume(vm, `${STOP}, last_push_at='2026-01-02 03:04Z'`);
+    await stopped(s, "no-credit");
+    mockHome = "another-bay";
+    mockRemote.mockRejectedValue(new Error("no reply"));
+    await tellCloudHomeOwners();
+    const next = await nextServer(vm, volume);
+    await restoreCloudHome(next, placement);
+    next.write("notes.txt", "more");
+    expect(await saveCloudHome(next, "timer")).toEqual({ kind: "saved" });
+    expect((await volumeOf(vm)).released_because).toBe(null);
+    await tellCloudHomeOwners();
+    expect(await told(vm)).toEqual([]);
+    mockHome = undefined;
+    for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
+    const [{ kind, text }, ...more] = await told(vm);
+    expect(more).toEqual([]);
+    expect(kind).toBe("changes-lost");
+    expect(text).toContain(FAILED);
+    expect(text).toContain("Changes after 2026-01-02 03:04 UTC are lost");
+    expect((await volumeOf(vm)).lost_changes).toBe(null);
+    // (the admins didn't have to wait, and heard it once)
+    expect(alerts()).toHaveLength(1);
+  });
+
+  test("two stops that lost changes, before the owner could be told of the first", async () => {
+    const s = await saved();
+    await stopped(s, "no-credit");
+    mockHome = "another-bay";
+    mockRemote.mockRejectedValue(new Error("no reply"));
+    await tellCloudHomeOwners();
+    const next = await nextServer(s.vm, s.volume);
+    await restoreCloudHome(next, placement);
+    await stopped({ server: next }, "no-credit");
+    for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
+    expect(alerts()).toHaveLength(2);
+    // the second one arrives first
+    mockRemote.mockReset();
+    mockRemote.mockRejectedValueOnce(new Error("no reply"));
+    await tellCloudHomeOwners();
+    const waiting = (await volumeOf(s.vm)).lost_changes!;
+    expect(waiting.map(({ instance }) => instance)).toEqual([
+      s.server.instance,
+    ]);
+    await tellCloudHomeOwners();
+    await tellCloudHomeOwners();
+    const ids = mockRemote.mock.calls.map(([, { id }]) => id);
+    expect(ids).toEqual([ids[0], ids[1], ids[0]]);
+    expect(ids[1]).not.toBe(ids[0]);
+    expect((await volumeOf(s.vm)).lost_changes).toBe(null);
+  });
+
+  test("lost changes of a VM that is deleted, or whose volume was detached", async () => {
+    const gone = await saved();
+    await stopped(gone, "no-credit");
+    await getPool().query(
+      "UPDATE compute_vms SET deleted_at=NOW() WHERE id=$1",
+      [gone.vm.id],
+    );
+    const detached = await saved();
+    await stopped(detached, "no-credit");
+    await setVolume(detached.vm, "detached_from_vm_id=vm_id, vm_id=NULL");
+    for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
+    for (const { vm } of [gone, detached]) {
+      const [{ kind, text }, ...more] = await told(vm);
+      expect(more).toEqual([]);
+      expect(kind).toBe("changes-lost");
+      expect(text).toContain("CoCalc stopped your VM `gpu-1` without");
+      expect(text).toContain("if you start the VM again");
+    }
+    const { rows } = await getPool().query(
+      `SELECT payload_json->>'resource_id' AS id FROM notification_events e
+         JOIN notification_targets t USING (event_id)
+        WHERE t.target_account_id=$1`,
+      [detached.vm.owner],
+    );
+    expect(rows).toEqual([{ id: detached.vm.id }]);
+    expect(alerts()).toHaveLength(2);
+  });
 
   test("after the day's extra try: told in advance, once the VM is paid again", async () => {
     const { vm } = await saved();
@@ -364,27 +449,20 @@ describe("a stop that can't save", () => {
     expect(text).toContain("before midnight UTC");
     expect(text).toContain("The last good save was at");
     expect(alerts()).toEqual([]);
-    // another day, on which the same happened
+    // (so another such day is told again)
     const { owner_told, unpaid_try_day } = await volumeOf(vm);
     expect(owner_told!["no-last-save"]!.episode).toBe(unpaid_try_day);
-    await setVolume(
-      vm,
-      `owner_told=jsonb_set(owner_told, '{no-last-save,episode}', '"2026-01-01"')`,
-    );
-    await tellCloudHomeOwners();
-    expect(await kinds(vm)).toEqual(["no-last-save", "no-last-save"]);
   });
 
   test("lost changes of a VM that was never saved", async () => {
     const { vm, server } = await firstServer();
     await restoreCloudHome(server, placement);
-    await setVolume(
-      vm,
-      `released_instance=restored_instance, restored_instance=NULL,
-       released_because='no-credit'`,
-    );
+    await stopped({ server }, "no-credit");
     await tellCloudHomeOwners();
-    expect((await told(vm))[0].text).toContain("begins with an empty /home");
+    const [{ text }] = await told(vm);
+    expect(text).toContain("Nothing had been saved before");
+    // (it has no name)
+    expect(text).toContain("CoCalc stopped your VM without");
   });
 });
 
@@ -402,6 +480,36 @@ test("a /home that needs a larger disk is told once for each server", async () =
   expect(alerts()).toEqual([]);
 });
 
+test("one that needs a larger disk and can't be saved is told both, without a contradiction", async () => {
+  const { vm } = await saved();
+  await setVolume(
+    vm,
+    `home_bytes=48000000000, disk_room_bytes=50000000000, ${FAILING}`,
+  );
+  await tellCloudHomeOwners();
+  const notices = await told(vm);
+  expect(notices.map(({ kind }) => kind).sort()).toEqual([
+    "larger-disk",
+    "save-fails",
+  ]);
+  const { text } = notices.find(({ kind }) => kind === "larger-disk")!;
+  expect(text).toContain("The last good save of the /home of your VM `gpu-1`");
+  expect(text).not.toMatch(/nothing is wrong|everything is saved/i);
+});
+
+test("a VM's name is shown as it is", async () => {
+  const { vm } = await saved();
+  await getPool().query("UPDATE compute_vms SET name=$2 WHERE id=$1", [
+    vm.id,
+    "a`b **c** [d](e)",
+  ]);
+  await setVolume(vm, FAILING);
+  await tellCloudHomeOwners();
+  expect((await told(vm))[0].text).toContain(
+    "your VM `a b **c** [d](e)` isn't",
+  );
+});
+
 describe("delivery", () => {
   test("goes to the owner's home bay, and is repeated until it got there", async () => {
     const { vm } = await saved();
@@ -409,7 +517,10 @@ describe("delivery", () => {
     mockHome = "another-bay";
     mockRemote.mockRejectedValueOnce(new Error("no reply"));
     await tellCloudHomeOwners();
-    expect((await volumeOf(vm)).owner_told).toBe(null);
+    // (only that the admins were)
+    expect(Object.keys((await volumeOf(vm)).owner_told!)).toEqual([
+      "save-fails:admins",
+    ]);
     await tellCloudHomeOwners();
     await tellCloudHomeOwners();
     expect(mockRemote.mock.calls.map(([bay]) => bay)).toEqual([
@@ -447,7 +558,69 @@ describe("delivery", () => {
     expect(mockRemote).toHaveBeenCalledTimes(4);
     const accounts = mockRemote.mock.calls.map(([, n]) => n.account_id);
     expect(new Set(accounts)).toEqual(new Set(vms.map(({ owner }) => owner)));
-    expect(alerts()).toHaveLength(4);
+    expect(alerts()).toHaveLength(3);
+  });
+
+  test("a bay that doesn't answer is left alone for the rest of the pass, others aren't", async () => {
+    const vms: { id: string; owner: string }[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { vm } = await saved();
+      await setVolume(vm, FAILING);
+      vms.push(vm);
+    }
+    const failing = async (code?: number | string) => {
+      mockRemote.mockReset();
+      mockRemote.mockRejectedValue(Object.assign(new Error("x"), { code }));
+      mockHome = "another-bay";
+      await tellCloudHomeOwners();
+      return mockRemote.mock.calls.length;
+    };
+    for (const silent of [408, 499, 503, "CONNECTION_LOST"])
+      expect(await failing(silent)).toBe(1);
+    // an answer: another owner's notice can still be right
+    for (const answer of [undefined, 403, "23505"])
+      expect(await failing(answer)).toBe(3);
+    // (each volume's alert was sent once in all these passes)
+    expect(alerts()).toHaveLength(3);
+    // one owner's bay is silent, the others' isn't
+    mockRemote.mockReset();
+    mockRemote.mockImplementation(async (bay) => {
+      if (bay === "silent") throw Object.assign(new Error("x"), { code: 408 });
+    });
+    const { rows } = await getPool().query(
+      "SELECT vm_id FROM compute_cloud_volumes ORDER BY id",
+    );
+    const first = vms.find(({ id }) => id === rows[0].vm_id)!.owner;
+    mockHomeOf = (account_id) =>
+      account_id === first ? "silent" : "another-bay";
+    await tellCloudHomeOwners();
+    expect(mockRemote.mock.calls.map(([bay]) => bay)).toEqual([
+      "silent",
+      "another-bay",
+      "another-bay",
+    ]);
+  });
+
+  test("only one pass goes on at a time", async () => {
+    const { vm } = await saved();
+    await setVolume(vm, FAILING);
+    mockHome = "another-bay";
+    let answer!: () => void;
+    let asked!: () => void;
+    const isAsked = new Promise<void>((done) => (asked = done));
+    mockRemote.mockImplementation(async () => {
+      asked();
+      await new Promise<void>((done) => (answer = done));
+    });
+    const pass = tellCloudHomeOwners();
+    await isAsked;
+    // (also with other arguments)
+    const another = tellCloudHomeOwners({ limit: 5 });
+    await new Promise((done) => setTimeout(done, 200));
+    expect(mockRemote).toHaveBeenCalledTimes(1);
+    answer();
+    await Promise.all([pass, another]);
+    expect(mockRemote).toHaveBeenCalledTimes(1);
   });
 
   test("the receiving bay refuses what isn't a notice, or is another account's", async () => {
@@ -463,7 +636,9 @@ describe("delivery", () => {
       { why: "w".repeat(501) },
       { waits_for: "nobody" },
       { unpaid: "no" },
-      { tried: undefined },
+      { kind: "changes-lost", lost: null },
+      { kind: "changes-lost", lost: { at: "x", unpaid: true, tried: true } },
+      { kind: "changes-lost", lost: { at: "2026-01-01", unpaid: true } },
       { last_good_save_at: "yesterday" },
       { kind: "larger-disk", sizes: null },
     ]) {

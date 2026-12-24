@@ -473,10 +473,21 @@ bay, meant for a maintenance task of every minute or so. Nothing runs it yet.
 | `larger-disk`  | the next start needs a larger disk than the VM has                                                                                            | no, once for each server                                        | no                                                                     |
 
 Everything is decided from the volume's row, and what was told is noted there
-(`owner_told`) after it was delivered. So a hub that was down, or a notice that couldn't
-be sent, makes a notice later, but loses none. It goes to the owner's home bay, where the
-same one is stored once. Each says when the last good save was, why it fails, and who has
-to do something.
+(`owner_told`), for the owner only after it was delivered. So a hub that was down, or a
+notice that couldn't be sent, makes a notice later, but loses none, unless the volume is
+deleted first. It goes to the owner's home bay, where the same one is stored once. Each
+says when the last good save was, why it fails, and who has to do something.
+
+- **Lost changes** are kept in a field of their own (`lost_changes`), written together with
+  `released_because`: the VM's next start clears that, and nobody may have been reached until
+  then. Each loss has what was true at the time, and stays until its owner was told, also if
+  the VM is deleted or the volume detached from it.
+- **The admins** are told by themselves, before the owner, and that is noted by itself: if the
+  owner's bay doesn't answer for days, they don't hear the same again. If their message can't
+  be stored, it is not repeated.
+- **A bay that doesn't answer** is left alone for the rest of the pass, so it costs one wait
+  (5 s) and not one for each of its owners. An answer that is an error is about one notice,
+  and holds up no other. In each hub process only one pass goes on at a time.
 
 The texts send the owner to the VM's page to save, or to stop without a save. That page
 must offer both before anything runs this.

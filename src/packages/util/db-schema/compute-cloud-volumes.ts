@@ -193,7 +193,12 @@ Table({
     owner_told: {
       type: "map",
       pg_type: "JSONB",
-      desc: "What its owner was told last, for each kind of notice: {kind: {episode, at}} (cloud-home/notices.ts).",
+      desc: "What its owner was told last, for each kind of notice, and the admins (kind:admins): {kind: {episode, at}} (cloud-home/notices.ts).",
+    },
+    lost_changes: {
+      type: "array",
+      pg_type: "JSONB",
+      desc: "Stops without a final save that the owner didn't agree to and hasn't been told yet: [{instance, because, tried, last_good_save_at, at}]. Written with released_because, and unlike that kept when the VM starts again.",
     },
     unpaid_day: {
       type: "string",
