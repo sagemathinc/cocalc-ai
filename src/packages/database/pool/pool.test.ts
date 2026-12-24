@@ -641,6 +641,38 @@ describe("session-bound clients", () => {
       expect(end).toHaveBeenCalledTimes(1);
     });
 
+    it("only logs it when the work was already finished", async () => {
+      const { pgMock, poolModule, breakConnection } = await loadLocked();
+      const end = jest.fn().mockResolvedValue(undefined);
+      pgMock.__setClientImpls({
+        query: jest.fn(async (sql: string) => {
+          if (sql.includes("pg_try_advisory_lock")) {
+            return { rows: [{ locked: true }] };
+          }
+          breakConnection();
+          throw connectionError;
+        }),
+        end,
+      });
+
+      await expect(
+        poolModule.withSessionAdvisoryLock({
+          lockKey: "lost-during-unlock",
+          fn: async () => "result",
+        }),
+      ).resolves.toBe("result");
+
+      expect(end).toHaveBeenCalledTimes(1);
+      expect(mockLogged).toContainEqual([
+        "failed to release a PostgreSQL session lock after the work",
+        {
+          lockKey: "lost-during-unlock",
+          code: "57P01",
+          err: connectionError.message,
+        },
+      ]);
+    });
+
     it("keeps the error of work that failed", async () => {
       const { poolModule, end, breakConnection } = await loadLocked();
       const workError = new Error("protected work failed");
