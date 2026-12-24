@@ -136,6 +136,7 @@ it.each(["switch", "preserve"] as const)(
     api.previewVmPersonalFunding.mockImplementation(async ({ terms }) => ({
       terms,
       hourly_usd: "0.1",
+      stopped_hourly_usd: "0.0137",
       protected_storage_usd: "0.5",
       egress_cap_usd: "0.05",
       available_usd: "10",
@@ -167,16 +168,27 @@ it.each(["switch", "preserve"] as const)(
       name: "Personal storage: Student data",
     });
     expect(region).toHaveTextContent("Home volume hourly rate");
-    expect(region).toHaveTextContent("Latest storage deletion");
+    expect(
+      screen.getByRole("region", { name: "Personal funding preview" }),
+    ).toHaveTextContent("Hourly rate while stopped$0.0137");
+    expect(
+      screen.getByText(/also beyond this limit and after the end time/),
+    ).toBeVisible();
     expect(region).toHaveTextContent(
       "Deleting the VM does not delete this disk",
     );
     if (funding_action === "preserve") {
       expect(region).toHaveTextContent("outside this VM cap");
       expect(region).toHaveTextContent("does not extend or cancel");
+      expect(region).toHaveTextContent("Latest storage deletion");
       expect(region).toHaveTextContent("Existing policy; unchanged");
-    } else
+    } else {
+      expect(region).not.toHaveTextContent("Latest storage deletion");
       expect(region).toHaveTextContent("Storage uses the same personal cap");
+      expect(region).toHaveTextContent(
+        "this disk is charged to your account until you delete it",
+      );
+    }
     await user.click(screen.getByRole("button", { name: "Authorize" }));
     expect(
       api.proposeVmPersonalFunding.mock.calls[0][0].terms.home_volume_ids,

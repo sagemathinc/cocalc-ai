@@ -40,11 +40,16 @@ import { mapParallelLimit } from "@cocalc/util/async-utils";
 import {
   normalizeVmFundingSource,
   hasCourseVmFunding,
+  hasPersonalVmFunding,
   denyCourseVmMutation,
   reserveCourseVmLaunch,
   requireCourseVmService,
   publicVmFundingStatus,
 } from "@cocalc/server/compute/funding/vm-funding";
+import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "@cocalc/server/compute/funding/personal-stopped";
 import {
   createStopSchedule,
   extendScheduledVmStop,
@@ -2815,9 +2820,20 @@ async function requestState(opts: {
   if (opts.desired_state === "running") {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
-  const vm = await resolveOwned(accountId, opts.id_or_name);
+  let vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    if (hasPersonalVmFunding(vm) && vm.state === "stopped") {
+      // Its limit was for the run that ended: it starts as any other VM of its
+      // owner's. Usually that is done already, by the worker.
+      const ordinary = await endPersonalVmFunding(vm.id);
+      if (!ordinary)
+        throw new Error(
+          "This VM's last run is still being settled. That can take several minutes after a stop: try again soon.",
+        );
+      vm = ordinary;
+      if (vm.home_volume_id) await endPersonalVolumeFunding(vm.home_volume_id);
+    }
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {

@@ -3,6 +3,7 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 
+import { PERSONAL_VM_STOPPED_RULE } from "@cocalc/util/compute-vm-funding";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import type { Server } from "node:http";
@@ -626,9 +627,11 @@ describe("isolated financial browser approval", () => {
             resource_generation: 7,
             funding_epoch: "epoch-9",
             hourly_usd: "0.125",
+            stopped_hourly_usd: "0.0137",
             protected_storage_usd: "0.75",
             egress_cap_usd: "0.50",
             storage_delete_at: "2099-10-04T12:00:00Z",
+            ...(action === "none" ? { expires_at: "2099-11-05" } : {}),
             home_volumes:
               action === "none"
                 ? []
@@ -665,10 +668,14 @@ describe("isolated financial browser approval", () => {
         "version-9",
         "epoch-9",
         "2099-10-01",
-        "2099-10-04",
         "Revocation",
+        PERSONAL_VM_STOPPED_RULE,
+        "USD 0.0137",
+        action === "none" ? "2099-11-05" : "None is set",
       ])
         expect(body).toContain(text);
+      // (the end of what is reserved: nothing is deleted then)
+      expect(body).not.toContain("2099-10-04");
       if (action === "none") expect(body).toContain("No separate home volume");
       else {
         expect(body).toContain(volume_id);

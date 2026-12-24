@@ -41,6 +41,7 @@ import {
 import type { FundingApprovalListenerConfig } from "./approval-config";
 import type { CourseFundingApprovals, FundingIntent } from "./approvals";
 import type { CourseFundingDraft } from "@cocalc/util/compute-funding";
+import { PERSONAL_VM_STOPPED_RULE } from "@cocalc/util/compute-vm-funding";
 import type {
   FundingApprovalIdentity,
   CourseFundingApprovalTerms,
@@ -236,10 +237,10 @@ function fundingReview(
       if (r === "course_expired") return "Course sponsorship expired";
       throw new Error("Unknown personal funding trigger");
     });
-    return `<p>This authorizes charges to your personal account, not the course payer. The additional lifetime cap includes compute, egress and protected storage. Reaching the cap or end time stops personal compute; it does not authorize another payment source.</p>
+    return `<p>This authorizes charges to your personal account, not the course payer. The additional cap includes compute, egress and protected storage. Reaching the cap or end time stops the VM; it does not authorize another payment source.</p>
       <dl><dt>Personal payer and VM owner</dt><dd>${identity(review.payer)}</dd>
       <dt>VM</dt><dd>${escapeHtml(vm.vm_name)}<br>${escapeHtml(vm.vm_id)}</dd>
-      <dt>Maximum additional personal charges</dt><dd>${usd(terms.cap_usd)}</dd>
+      <dt>Maximum additional personal charges until the VM has stopped</dt><dd>${usd(terms.cap_usd)}</dd>
       <dt>Funding lane</dt><dd>${terms.lane === "prepaid" ? "Prepaid personal account balance" : "Approved personal postpaid capacity"}</dd>
       <dt>Activation</dt><dd>${terms.activation === "immediate" ? "Switch to personal funding now" : "Automatic fallback only for the reasons below"}</dd>
       <dt>Eligible fallback reasons</dt><dd>${reasons.length ? reasons.map(escapeHtml).join("; ") : "None; this is an immediate switch"}</dd>
@@ -253,8 +254,11 @@ function fundingReview(
       <dt>Approval expires (UTC)</dt><dd>${escapeHtml(intent.expires_at)}</dd>
       <dt>Status</dt><dd>${intent.status}</dd></dl>
       <p>Revocation, account suspension, and ambiguous billing are not eligible fallback reasons. This consent is bound to the displayed VM generation and funding epoch; it cannot authorize a different resource.</p>
-      <h2>Storage And Deletion</h2><p>Stopping compute does not stop all storage charges. VM storage deletion deadline (UTC): ${escapeHtml(vm.storage_delete_at)}. No automatic backup or file synchronization protects VM-only data. Saved project notebooks and outputs remain; unsaved memory and deleted VM-only data do not.</p>
-      ${vm.home_volumes.length ? `<h2>Home Volumes</h2><p>Deleting the VM does not delete them. Each disk keeps its own retention deadline.</p>${vm.home_volumes.map((v) => `<section aria-label="${escapeHtml(v.name)}"><dl><dt>Volume</dt><dd>${escapeHtml(v.name)}</dd><dt>Volume ID</dt><dd>${escapeHtml(v.id)}</dd><dt>Funding</dt><dd>${v.funding_action === "preserve" ? "Unchanged personal funding, outside this VM cap. This approval does not extend or cancel the disk's existing agreement." : "New personal storage funding within this combined cap; exhausted or cancelled funding can end it earlier."}</dd><dt>USD per hour</dt><dd>${escapeHtml(v.hourly_usd)}</dd><dt>Latest deletion (UTC)</dt><dd>${v.storage_delete_at ? escapeHtml(v.storage_delete_at) : "Existing policy; no new deletion deadline is created by this approval."}</dd></dl></section>`).join("")}` : "<p>No separate home volume is authorized by this consent.</p>"}`;
+      <h2>Storage And Deletion</h2><p>${escapeHtml(PERSONAL_VM_STOPPED_RULE)}</p>
+      <dl>${vm.stopped_hourly_usd ? `<dt>Price of the stopped VM's disk per hour</dt><dd>USD ${escapeHtml(vm.stopped_hourly_usd)}</dd>` : ""}
+      <dt>Automatic deletion (UTC)</dt><dd>${vm.expires_at ? escapeHtml(vm.expires_at) : "None is set"}</dd></dl>
+      <p>No automatic backup or file synchronization protects VM-only data. Saved project notebooks and outputs remain; unsaved memory and deleted VM-only data do not.</p>
+      ${vm.home_volumes.length ? `<h2>Home Volumes</h2><p>Deleting the VM does not delete them.</p>${vm.home_volumes.map((v) => `<section aria-label="${escapeHtml(v.name)}"><dl><dt>Volume</dt><dd>${escapeHtml(v.name)}</dd><dt>Volume ID</dt><dd>${escapeHtml(v.id)}</dd><dt>Funding</dt><dd>${v.funding_action === "preserve" ? "Unchanged personal funding, outside this VM cap. This approval does not extend or cancel the disk's existing agreement." : "New personal storage funding, within this combined cap while the VM runs. Once the VM has stopped or is deleted, the disk is charged to your personal account until you delete it, also beyond the cap."}</dd><dt>USD per hour</dt><dd>${escapeHtml(v.hourly_usd)}</dd>${v.funding_action === "preserve" ? `<dt>Latest deletion (UTC)</dt><dd>${v.storage_delete_at ? escapeHtml(v.storage_delete_at) : "Existing policy; no new deletion deadline is created by this approval."}</dd>` : ""}</dl></section>`).join("")}` : "<p>No separate home volume is authorized by this consent.</p>"}`;
   }
   const poolChange = "action" in intent.terms ? review.pool_change : undefined;
   if ("action" in intent.terms && !poolChange)

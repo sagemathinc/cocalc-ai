@@ -51,7 +51,13 @@ export async function installPersonalVmFunding(
   home?: { volume: ComputeVolumeRow; binding: ComputeVmFundingBinding },
 ): Promise<void> {
   if (home)
-    await applyPersonalVolumeBinding(db, home.volume, home.binding, cutover);
+    await applyPersonalVolumeBinding(
+      db,
+      home.volume,
+      home.binding,
+      cutover,
+      vm.id,
+    );
   const old = vm.metadata.billing.course_funding;
   const oldEgress = vm.metadata.billing.egress ?? {};
   const history = [

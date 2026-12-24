@@ -49,6 +49,7 @@ export function publicComputeVmMetadata(
   if (billing != null && typeof billing === "object") {
     const {
       course_funding: _courseFunding,
+      past_course_funding: _pastCourseFunding,
       // what its owner's account can't pay for, and what they were told about it
       enforcement: _enforcement,
       ...publicBilling

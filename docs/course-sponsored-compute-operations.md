@@ -194,7 +194,7 @@ differ. The existing operation key is preserved across forwarding and retry.
 2. Run the payer audit and identify the reservation/resource UUID holding credit.
 3. Inspect the resource on its owning bay, its current provider identity and
    generation, metering timestamp, financial stop, and the end of its storage
-   reserve (for personal funding: its storage deletion deadline).
+   reserve.
 4. Compare the provider's observed state with the durable operation and billing
    history. Resolve lost replies through the existing worker's idempotent retry
    path, not by creating a replacement VM under the same identity.
@@ -446,8 +446,9 @@ SELECT kind, id, state, desired_state, source, other_source,
 ```
 
 4. Any row or error stops the upgrade, also if a user asked for the deletion. A row
-   can be right: a deletion at the deadline of **personal** funding (`source` is
-   `personal`) still happens with this rule. **Do not start the old version again to
+   can be right: a home volume that its owner kept on its own with **personal** funding
+   (`source` is `personal`) is still deleted at its deadline with this rule. A VM is not,
+   nor a home volume that moved with it. **Do not start the old version again to
    finish a deletion:** its sweeps run first, and can queue the deletion of other
    resources whose funding ended meanwhile. Keep everything stopped, let a developer
    decide on each row and correct only that one, and run the query again. A row may
@@ -504,7 +505,26 @@ A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
 A closed pool cannot be reopened. The owner can also switch a kept resource to
 personal funding, or delete it. A user's deletion, an explicit VM deletion
-deadline and personal funding deadlines still delete.
+deadline, and the deadline of a home volume that its owner kept on its own with
+personal funding still delete.
+
+**A VM that its owner continued with personal funding** runs within the limit and until
+the end time that they approved. Once it has stopped, it is an ordinary VM of its owner's:
+
+- The worker stores the end of the agreement (`ended_at` in
+  `metadata.billing.course_funding`), settles the agreement's reservations and those of
+  the course up to that time, and releases what they still hold. Then it moves the
+  agreement to `metadata.billing.past_course_funding`, and the usual stopped charge
+  begins at that same time. Until then the VM can't be started.
+- That takes about a minute, but on a provider with charged network use as long as it
+  takes to measure that use (about as long as after any stop). It is tried again every
+  minute if a payer's bay doesn't answer. Nothing is deleted meanwhile, and the time is
+  charged once it is done.
+- A home volume that moved with the VM (`with_vm`) follows in the same way, also if the
+  VM is deleted.
+- A version without this rule deletes such a VM, and its volume, 72 hours after the
+  funding of its last run. **Never go back to one** while a VM or volume with personal
+  funding exists. (It leaves those alone that are ordinary already.)
 
 **Turning course funding on.** Three settings are off by default: _Limit How Long
 Course Disks Are Kept_ (`compute_vm_course_retention_enabled`), _Course Compute: New

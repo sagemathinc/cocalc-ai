@@ -89,19 +89,20 @@ test("offers support for a kept disk whose course funding was never set up", () 
   expect(screen.getByRole("alert")).not.toHaveTextContent(/add credit/);
 });
 
-test("shows when personal funding deletes the disk", () => {
-  const { storage_funded_until, ...rest } = funding;
+test("says what happens to a personally funded VM once it has stopped", () => {
+  const { storage_funded_until: _until, ...rest } = funding;
   render(
     <VmFundingStatus
       funding={{
         ...rest,
         source: { kind: "personal", consent_id: "consent" },
-        storage_delete_at: storage_funded_until,
       }}
       now={now}
     />,
   );
-  expect(screen.getByText("Storage deletion deadline")).toBeTruthy();
+  expect(
+    screen.getByText(/it is like any other VM that you pay for/),
+  ).toBeTruthy();
   expect(screen.queryByText("Storage reserve ends")).toBeNull();
 });
 
@@ -122,7 +123,7 @@ test("shows resource funding deadlines and preserves the notebook distinction", 
   expect(screen.getByText("Runtime authorized until")).toBeTruthy();
   expect(screen.getByText("Storage reserve ends")).toBeTruthy();
   expect(screen.getByText(/the VM is kept for a limited time/)).toBeTruthy();
-  expect(screen.queryByText("Storage deletion deadline")).toBeNull();
+  expect(screen.queryByText(/any other VM that you pay for/)).toBeNull();
   expect(screen.getByText("$0.12")).toBeTruthy();
   expect(screen.queryByText("$1.02")).toBeNull();
   expect(

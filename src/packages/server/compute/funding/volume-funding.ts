@@ -13,7 +13,6 @@ import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import type { ComputeVolumeRow } from "../types";
 import { getComputeVolumeById } from "../volume-db";
 import {
-  fundingEndDeletes,
   normalizeVmFundingSource,
   payerApi,
   requireSponsoredVmAdmission,
@@ -25,6 +24,18 @@ const logger = getLogger("compute:funding:volume-funding");
 
 export const volumeFunding = (v: ComputeVolumeRow) =>
   v.metadata.billing.course_funding;
+
+/** The end of its funding deletes only a disk that its owner paid for on its own,
+ * until a time that they chose ("Retain with my credit"). What a course paid for is
+ * kept for a limited time, and what came with a VM that its owner continued goes on
+ * like any other volume they pay for (personal-stopped.ts). */
+const fundingEndDeletes = (volume: ComputeVolumeRow): boolean =>
+  courseVolumeBinding(volume).source.kind === "personal" &&
+  !volumeFunding(volume).with_vm;
+
+/** ... so its agreement is over, and only its settlement is left. */
+const agreementEnded = (volume: ComputeVolumeRow): boolean =>
+  volumeFunding(volume).ended_at != null;
 
 export function hasCourseVolumeFunding(
   volume: Pick<ComputeVolumeRow, "metadata">,
@@ -137,9 +148,9 @@ export function publicVolumeFundingStatus(
       ? volumeFundingDeadline(volume, "authorized_until")
       : undefined,
     stop_at: all.length ? volumeFundingDeadline(volume, "stop_at") : undefined,
-    ...(all.length
+    ...(all.length && !data.with_vm
       ? {
-          [fundingEndDeletes(all[0])
+          [fundingEndDeletes(volume)
             ? ("storage_delete_at" as const)
             : ("storage_funded_until" as const)]: volumeFundingDeadline(
             volume,
@@ -229,6 +240,7 @@ export async function requireCourseVolumeService(
 ): Promise<void> {
   if (!hasCourseVolumeFunding(volume)) return;
   assertCourseVolumeAttachable(volume);
+  if (agreementEnded(volume)) return;
   for (const binding of volumeFundingBindings(volume)) {
     const api = await payerApi(binding.payer_account_id);
     const request = { account_id: binding.payer_account_id, binding, dispatch };
@@ -320,7 +332,8 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
   )
     return;
   volume = current;
-  const end = volume.deleted_at ?? current.meter_as_of;
+  const ended = volume.deleted_at ?? volumeFunding(volume).ended_at;
+  const end = new Date(ended ?? current.meter_as_of);
   const protectedAt =
     volumeFunding(volume).service_ended_at ??
     volumeFundingDeadline(volume, "stop_at");
@@ -383,7 +396,7 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
       running_started_at: start?.toISOString() ?? null,
       running_until: runEnd.toISOString(),
       stopped_until: runEnd < end ? end.toISOString() : undefined,
-      deleted: volume.deleted_at != null,
+      deleted: ended != null,
     });
     spent = spent.plus(result.charged_usd);
     if (result.committed_usd == null) commitmentKnown = false;
@@ -408,13 +421,19 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
 export async function endCourseVolumeService(
   volume: ComputeVolumeRow,
 ): Promise<void> {
-  if (!hasCourseVolumeFunding(volume) || !volumeFunding(volume).binding) return;
+  if (
+    !hasCourseVolumeFunding(volume) ||
+    !volumeFunding(volume).binding ||
+    agreementEnded(volume)
+  )
+    return;
   const epoch = volumeFunding(volume).funding_epoch;
   await getPool().query(
     `UPDATE compute_volumes SET
     metadata=jsonb_set(metadata,'{billing,course_funding,service_ended_at}',to_jsonb(LEAST(clock_timestamp(),$3::timestamptz))),updated_at=NOW()
     WHERE id=$1 AND metadata#>>'{billing,course_funding,funding_epoch}'=$2
       AND metadata#>>'{billing,course_funding,service_ended_at}' IS NULL
+      AND metadata#>>'{billing,course_funding,ended_at}' IS NULL
       AND metadata#>>'{billing,course_funding,binding,authorized_until}'=$4
       AND COALESCE(metadata#>'{billing,course_funding,growth}','[]'::jsonb)=$5::jsonb`,
     [
@@ -450,7 +469,7 @@ export async function endCourseVolumeService(
     ],
   );
   if (
-    fundingEndDeletes(courseVolumeBinding(volume)) &&
+    fundingEndDeletes(volume) &&
     new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
       Date.now()
   )

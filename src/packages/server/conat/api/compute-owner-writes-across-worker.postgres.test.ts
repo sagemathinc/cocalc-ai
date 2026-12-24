@@ -33,7 +33,11 @@ import {
 import { stopProviderComputeVm } from "@cocalc/server/compute/provider";
 import { reconcileDedicatedHostPurchaseSessionForAccount } from "@cocalc/server/project-host/spend";
 import adminAlert from "@cocalc/server/messages/admin-alert";
-import { extendVmAutoStop, setVmFundingMode } from "./compute";
+import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "@cocalc/server/compute/funding/personal-stopped";
+import { extendVmAutoStop, setVmFundingMode, startVm } from "./compute";
 
 // runs once, while the owner's request is being authorized
 let duringAuthorization: (() => Promise<void>) | undefined;
@@ -102,6 +106,12 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
   ...jest.requireActual("@cocalc/server/project-host/spend"),
   reconcileDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
   closeDedicatedHostPurchaseSessionForAccount: jest.fn(async () => {}),
+}));
+
+// (its own tests are in vm-personal.integration.test.ts)
+jest.mock("@cocalc/server/compute/funding/personal-stopped", () => ({
+  endPersonalVmFunding: jest.fn(),
+  endPersonalVolumeFunding: jest.fn(async () => true),
 }));
 
 const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
@@ -349,6 +359,53 @@ postgresIt(
   },
   30_000,
 );
+
+it("a stopped VM that its owner continued from a course starts as an ordinary one, once its last run is settled", async () => {
+  const vm = await insertVm({
+    state: "stopped",
+    desired_state: "stopped",
+    metadata: {
+      billing: {
+        stopped_rate: rate,
+        running_rates: { on_demand: rate },
+        course_funding: {
+          source: { kind: "personal", consent_id: randomUUID() },
+          funding_epoch: randomUUID(),
+          binding: {},
+        },
+      },
+    },
+  });
+  const start = () =>
+    startVm({
+      account_id: vm.owner_account_id,
+      id_or_name: vm.id,
+      idempotency_key: `start-${vm.id}`,
+    });
+  const queued = async () =>
+    (
+      await getPool().query(
+        "SELECT action FROM compute_resource_work WHERE resource_id=$1",
+        [vm.id],
+      )
+    ).rows.map((row) => row.action);
+  jest.mocked(endPersonalVmFunding).mockResolvedValueOnce(undefined);
+  await expect(start()).rejects.toThrow("still being settled");
+  expect(await queued()).toEqual([]);
+  expect((await getComputeVmById(vm.id))!.desired_state).toBe("stopped");
+  const home_volume_id = randomUUID();
+  jest.mocked(endPersonalVmFunding).mockImplementationOnce(async (id) => {
+    await getPool().query(
+      "UPDATE compute_vms SET metadata=metadata #- '{billing,course_funding}' WHERE id=$1",
+      [id],
+    );
+    return { ...(await getComputeVmById(id))!, home_volume_id };
+  });
+  await start();
+  expect(endPersonalVolumeFunding).toHaveBeenCalledWith(home_volume_id);
+  expect((await getComputeVmById(vm.id))!.desired_state).toBe("running");
+  expect(await queued()).toEqual(["reconcile"]);
+});
 
 it("an auto-stop extension that waited for fresh auth does not restart a VM that stopped meanwhile", async () => {
   const stop_at = new Date(Date.now() + 10 * 60_000);

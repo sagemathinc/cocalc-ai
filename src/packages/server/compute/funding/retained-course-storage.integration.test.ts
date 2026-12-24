@@ -907,30 +907,39 @@ it("still deletes a course VM at the deadline its user set", async () => {
   expect((await f.read()).desired_state).toBe("deleted");
 });
 
-it("still deletes what was paid for personally when its funding ends", async () => {
+it("still deletes a disk that was paid for personally on its own when its funding ends, and no VM", async () => {
   const vm = await vmFixture();
   await endOfFunding(vm);
   const volume = await volumeFixture();
+  const withVm = await volumeFixture();
   // Only the kind of the source decides; the deadlines are local state.
   for (const [table, id] of [
     ["compute_vms", vm.id],
     ["compute_volumes", volume.id],
+    ["compute_volumes", withVm.id],
   ])
     await getPool().query(
       `UPDATE ${table} SET metadata=jsonb_set(metadata,'{billing,course_funding,binding,source,kind}','"personal"') WHERE id=$1`,
       [id],
     );
-  await elapse([vm.student, volume.student], 80 * HOUR);
-  expect(await enforceCourseVmFunding(await vm.read())).toBe("delete");
+  // (it came with a VM that its owner continued)
+  await getPool().query(
+    `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,with_vm}',to_jsonb($2::text)) WHERE id=$1`,
+    [withVm.id, vm.id],
+  );
+  await elapse([vm.student, volume.student, withVm.student], 80 * HOUR);
+  expect(await enforceCourseVmFunding(await vm.read())).toBeUndefined();
   await enqueueCourseFundingDeadlines();
   await enqueueCourseVolumeDeadlines();
-  expect(await work(vm.id)).toEqual(["stop", "delete"]);
+  expect(await work(vm.id)).toEqual(["stop"]);
   expect(await work(volume.id)).toEqual(["delete_volume"]);
-  expect((await vm.read()).desired_state).toBe("deleted");
+  expect(await work(withVm.id)).toEqual([]);
+  expect((await vm.read()).desired_state).toBe("stopped");
   expect((await volume.read()).desired_state).toBe("deleted");
-  expect(publicVmFundingStatus(await vm.read())).toHaveProperty(
-    "storage_delete_at",
-  );
+  expect((await withVm.read()).desired_state).toBe("ready");
+  const status = publicVmFundingStatus(await vm.read());
+  expect(status).not.toHaveProperty("storage_delete_at");
+  expect(status).not.toHaveProperty("storage_funded_until");
   // (in SQL too: what is paid for personally is not in the alert)
   expect(await retained(volume)).toBeUndefined();
 });

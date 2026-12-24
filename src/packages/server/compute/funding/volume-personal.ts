@@ -396,12 +396,14 @@ export async function switchVolumePersonalFunding(
   return result;
 }
 
-/** Called only under the owning volume's row and metering locks. */
+/** Called only under the owning volume's row and metering locks. `vmId`: it came with
+ * that VM, under the same approval. */
 export async function applyPersonalVolumeBinding(
   db: PoolClient,
   volume: ComputeVolumeRow,
   binding: ComputeVmFundingBinding,
   cutover: Date,
+  vmId?: string,
 ): Promise<void> {
   const previous = volumeFunding(volume);
   const history = volumeFundingBindings(volume).map((old) => {
@@ -430,6 +432,7 @@ export async function applyPersonalVolumeBinding(
         funding_epoch: binding.funding_epoch,
         binding,
         started_at: cutover.toISOString(),
+        with_vm: vmId,
         history: [...(previous.history ?? []), ...history],
       },
     ],

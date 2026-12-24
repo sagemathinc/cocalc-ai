@@ -9,6 +9,7 @@ import type {
   VmPersonalFundingApi,
   VmPersonalFundingTerms,
 } from "@cocalc/util/compute-vm-funding";
+import { PERSONAL_VM_STOPPED_RULE } from "@cocalc/util/compute-vm-funding";
 import {
   fundingAmount,
   fundingDate,
@@ -210,7 +211,9 @@ Terms JSON (all fields required):
   activation               "immediate" or "fallback"
   fallback_reasons         [] for immediate; otherwise course_exhausted and/or course_expired
 
-The cap includes compute, egress and protected storage. Review the returned
+The cap includes compute, egress and protected storage.
+${PERSONAL_VM_STOPPED_RULE}
+Review the returned
 terms and costs; only the isolated browser approval page can authorize them.
 Include the attached course-funded home volume in home_volume_ids. Automatic
 fallback requires the VM and its home disk to use the same course allowance.

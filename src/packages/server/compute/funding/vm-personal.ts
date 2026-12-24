@@ -27,7 +27,7 @@ import {
 } from "./vm-personal-cutover";
 import { randomUUID } from "node:crypto";
 import { getLogger } from "@cocalc/backend/logger";
-import { payerApi } from "./vm-funding";
+import { hasCourseVmFunding, payerApi } from "./vm-funding";
 import {
   reservePersonalVmInTransaction,
   reservePersonalVolumeInTransaction,
@@ -523,7 +523,8 @@ export async function reviewVm(
                     end.valueOf() + VM_FUNDING_STORAGE_MS,
                   ).toISOString(),
                 }
-              : volume.metadata.billing.course_funding?.binding
+              : !volume.metadata.billing.course_funding?.with_vm &&
+                  volume.metadata.billing.course_funding?.binding
                     ?.storage_delete_at
                 ? {
                     storage_delete_at:
@@ -553,6 +554,7 @@ export async function previewPersonalVmFunding(
   return {
     terms,
     hourly_usd: review.hourly_usd,
+    stopped_hourly_usd: review.stopped_hourly_usd,
     protected_storage_usd: review.protected_storage_usd,
     egress_cap_usd: review.egress_cap_usd,
     available_usd: policy.available_backing_usd,
@@ -970,7 +972,9 @@ async function closeEndedPersonalConsents(): Promise<void> {
               ? ""
               : "AND (a.home_bay_id IS NULL OR BTRIM(a.home_bay_id)='' OR a.home_bay_id=$1)"
           })
-      AND (v.desired_state='deleted' OR v.deleted_at IS NOT NULL OR (c.terms->>'ends_at')::timestamptz<=clock_timestamp())
+      AND (v.desired_state='deleted' OR v.deleted_at IS NOT NULL OR (c.terms->>'ends_at')::timestamptz<=clock_timestamp()
+        -- (its VM has stopped since, and is an ordinary one: personal-stopped.ts)
+        OR (c.state='active' AND v.metadata#>'{billing,course_funding}' IS NULL))
     ORDER BY c.id LIMIT 20`,
     [getConfiguredBayId(), closedConsentCursor],
   );
@@ -999,7 +1003,9 @@ async function closeEndedPersonalConsents(): Promise<void> {
             [
               consent.id,
               consent.version,
-              (vm.desired_state === "deleted" || vm.deleted_at != null) &&
+              (vm.desired_state === "deleted" ||
+                vm.deleted_at != null ||
+                (consent.state === "active" && !hasCourseVmFunding(vm))) &&
                 !retainedVolumes.length,
             ],
           );
