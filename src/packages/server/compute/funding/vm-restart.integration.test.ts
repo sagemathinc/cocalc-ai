@@ -22,7 +22,10 @@ import {
 import * as vmFunding from "./vm-funding";
 import { courseVmBinding, meterCourseVm, payerApi } from "./vm-funding";
 import { settleComputeVmFundingLocal } from "./vm-settlement";
-import { prepareCourseVmRestart } from "./vm-restart";
+import {
+  prepareCourseVmRestart,
+  releaseAbandonedCourseRestarts,
+} from "./vm-restart";
 import { restartClock } from "./restart-clock";
 import * as exposure from "./exposure";
 import { fundingResourceFixtures } from "./__tests__/resource-fixtures";
@@ -117,12 +120,19 @@ async function stoppedCourseVm() {
     pricing_snapshot: { provider: "nebius" },
     requested_until: new Date(Date.now() + 25 * 60_000).toISOString(),
   });
-  await checkComputeVmFundingLocal({ account_id: payer, binding, dispatch: true });
+  await checkComputeVmFundingLocal({
+    account_id: payer,
+    binding,
+    dispatch: true,
+  });
   await getPool().query(
     "UPDATE compute_funding_reservations SET dispatched_at=NOW()-interval '1 minute' WHERE id=$1",
     [binding.reservation_id],
   );
-  const rate = { hourly_cost_usd: "6", pricing_snapshot: { provider: "nebius" } };
+  const rate = {
+    hourly_cost_usd: "6",
+    pricing_snapshot: { provider: "nebius" },
+  };
   await getPool().query(
     `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,funding_mode,state,desired_state,stop_generation,boot_disk_id,provider,instance_generation,metadata,effective_pricing_model,desired_pricing_model)
     VALUES ($1,$2,$3,'restart-test',$1::uuid::text || '.example',2,'account-prepaid','ready','running',1,'retained-disk','nebius',1,$4,'spot','spot')`,
@@ -283,14 +293,18 @@ it("lets the same key retry after its authorization expired, releasing the old r
   const oldBinding = await reserveComputeVmFundingLocal(old);
   await expire(oldBinding);
   const before = await reservedTotals(f);
-  const authorized = Number((await reservation(oldBinding.reservation_id)).authorized_usd);
+  const authorized = Number(
+    (await reservation(oldBinding.reservation_id)).authorized_usd,
+  );
   const real = await payerApi(f.payer);
   const order: string[] = [];
   await stubPayer(f.payer, {
     settleComputeVmFunding: async (opts) => {
       const result = await real.settleComputeVmFunding(opts);
       // The confirmation is observed while the VM still holds the old request.
-      order.push(`settle:${(await storedPending(f.vmId)).request.funding_epoch}`);
+      order.push(
+        `settle:${(await storedPending(f.vmId)).request.funding_epoch}`,
+      );
       return result;
     },
     reserveComputeVmFunding: async (opts) => {
@@ -373,7 +387,9 @@ it("refuses an old prepared restart after its replacement, at apply and at dispa
   ).rejects.toThrow("VM service authorization has ended.");
   const vmAfter = (await getComputeVmById(f.vmId))!;
   expect(vmAfter.instance_generation).toBe(1);
-  expect((await reservation(first!.binding.reservation_id)).dispatched_at).toBeNull();
+  expect(
+    (await reservation(first!.binding.reservation_id)).dispatched_at,
+  ).toBeNull();
 });
 
 it("releases only an expired, undispatched, unspent sponsored reservation", async () => {
@@ -464,7 +480,11 @@ it("treats a recent pending restart without a reservation as in flight", async (
   const old = restartRequest(f, new Date(Date.now() + 22 * 60_000));
   await storePending(f.vmId, operation, old);
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("Another sponsored restart is pending.");
   expect((await storedPending(f.vmId)).request.funding_epoch).toBe(
     old.funding_epoch,
@@ -489,7 +509,11 @@ it("never treats a failed lookup or a non-time barrier failure as absence", asyn
     },
   });
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("payer bay unreachable");
   expect(JSON.stringify(await storedPending(f.vmId))).toBe(stored);
   jest.restoreAllMocks();
@@ -499,7 +523,11 @@ it("never treats a failed lookup or a non-time barrier failure as absence", asyn
     },
   });
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("Billing is restricted for this funding account.");
   expect(JSON.stringify(await storedPending(f.vmId))).toBe(stored);
 });
@@ -550,7 +578,11 @@ it("recognises a billing-authority payer's deadline refusal and nothing looser",
     ),
   });
   await expect(
-    prepareCourseVmRestart((await getComputeVmById(f.vmId))!, randomUUID(), null),
+    prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    ),
   ).rejects.toThrow("almost");
   expect(JSON.stringify(await storedPending(f.vmId))).toBe(stored);
   jest.restoreAllMocks();
@@ -648,3 +680,129 @@ postgresIt(
   },
   30_000,
 );
+
+describe("a restart that is prepared, not applied and never tried again", () => {
+  // (it is looked at once its requested time is well over)
+  const later = (minutes = 31) => {
+    const at = Date.now() + minutes * 60_000;
+    jest.spyOn(restartClock, "now").mockImplementation(() => at);
+  };
+  const abandoned = async () => {
+    const f = await stoppedCourseVm();
+    const before = await reservedTotals(f);
+    const prepared = await prepareCourseVmRestart(
+      (await getComputeVmById(f.vmId))!,
+      randomUUID(),
+      null,
+    );
+    const { binding } = prepared!;
+    expect((await reservedTotals(f)).pool).toBeGreaterThan(before.pool);
+    return { f, before, binding };
+  };
+
+  it.each(["stopped", "deleted"])(
+    "gives the money back once it has expired (%s VM)",
+    async (state) => {
+      const { f, before, binding } = await abandoned();
+      if (state === "deleted")
+        await getPool().query(
+          "UPDATE compute_vms SET state='deleted',desired_state='deleted',deleted_at=NOW() WHERE id=$1",
+          [f.vmId],
+        );
+      await expire(binding);
+      later();
+      await releaseAbandonedCourseRestarts();
+      expect(await reservedTotals(f)).toEqual(before);
+      const row = await reservation(binding.reservation_id);
+      expect(row).toMatchObject({ state: "settled", dispatched_at: null });
+      expect(Number(row.spent_usd)).toBe(0);
+      expect(await storedPending(f.vmId)).toBeUndefined();
+      // (and only once)
+      await releaseAbandonedCourseRestarts();
+      expect(await reservedTotals(f)).toEqual(before);
+    },
+  );
+
+  it("not while it could still be applied", async () => {
+    const { f, binding } = await abandoned();
+    const held = await reservedTotals(f);
+    const asked = jest.spyOn(vmFunding, "payerApi");
+    for (const minutes of [0, 24, 29]) {
+      later(minutes);
+      await releaseAbandonedCourseRestarts();
+    }
+    expect(asked).not.toHaveBeenCalledWith(f.payer);
+    // (nor by the payer, if this bay's clock is ahead)
+    later();
+    await releaseAbandonedCourseRestarts();
+    expect(asked).toHaveBeenCalledWith(f.payer);
+    expect(await reservedTotals(f)).toEqual(held);
+    expect((await reservation(binding.reservation_id)).state).toBe("reserved");
+    expect(await storedPending(f.vmId)).toBeDefined();
+  });
+
+  it("not one that was applied: it is the VM's funding", async () => {
+    const f = await stoppedCourseVm();
+    const vm = (await getComputeVmById(f.vmId))!;
+    const operation = randomUUID();
+    const prepared = await prepareCourseVmRestart(vm, operation, null);
+    await requestScheduledVmState({
+      vm,
+      desired_state: "running",
+      actor_kind: "owner",
+      idempotency_key: operation,
+      prepared_funding: prepared,
+    });
+    const held = await reservedTotals(f);
+    later();
+    await releaseAbandonedCourseRestarts();
+    expect(await reservedTotals(f)).toEqual(held);
+    expect(courseVmBinding((await getComputeVmById(f.vmId))!)).toMatchObject({
+      reservation_id: prepared!.binding.reservation_id,
+    });
+  });
+
+  it("stays, if the payer can't be asked or doesn't confirm; the next pass does it", async () => {
+    const { f, before, binding } = await abandoned();
+    await expire(binding);
+    later();
+    const held = await reservedTotals(f);
+    for (const overrides of [
+      {
+        lookupComputeVmFunding: async () => {
+          throw new Error("the payer's bay can't be reached");
+        },
+      },
+      { lookupComputeVmFunding: async () => undefined },
+      { settleComputeVmFunding: async () => ({}) as any },
+    ]) {
+      await stubPayer(f.payer, overrides);
+      await releaseAbandonedCourseRestarts();
+      jest.mocked(vmFunding.payerApi).mockRestore();
+      expect(await reservedTotals(f)).toEqual(held);
+      expect(await storedPending(f.vmId)).toBeDefined();
+    }
+    await releaseAbandonedCourseRestarts();
+    expect(await reservedTotals(f)).toEqual(before);
+  });
+
+  it("leaves a request that has replaced it meanwhile", async () => {
+    const { f, before, binding } = await abandoned();
+    await expire(binding);
+    later();
+    const next = restartRequest(f, new Date(Date.now() + 25 * 60_000));
+    const real = await payerApi(f.payer);
+    await stubPayer(f.payer, {
+      settleComputeVmFunding: async (opts) => {
+        const result = await real.settleComputeVmFunding(opts);
+        await storePending(f.vmId, randomUUID(), next);
+        return result;
+      },
+    });
+    await releaseAbandonedCourseRestarts();
+    expect(await reservedTotals(f)).toEqual(before);
+    expect((await storedPending(f.vmId)).request.funding_epoch).toBe(
+      next.funding_epoch,
+    );
+  });
+});
