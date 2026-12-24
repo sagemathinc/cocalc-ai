@@ -180,7 +180,10 @@ import { getCatalog as getHostCatalog } from "./hosts";
 import { loadNebiusInstanceTypes } from "@cocalc/server/cloud/providers";
 import { getNebiusMinimumBootDiskGb } from "@cocalc/server/cloud/host-util";
 import { getManagedVmProjectSshPublicKey } from "@cocalc/server/projects/managed-vm-ssh-config";
-import { publicComputeVmMetadata } from "@cocalc/server/compute/public";
+import {
+  publicComputeVmMetadata,
+  publicDeletesAt,
+} from "@cocalc/server/compute/public";
 import {
   deleteFailedText,
   deleteNeedsSupport,
@@ -524,6 +527,7 @@ async function publicVmWithTiming(
     ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
     ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
     ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
+    deletes_at: publicDeletesAt(vm),
     funding_status: publicVmFundingStatus(vm),
     operating_system: vm.operating_system ?? "linux",
     operating_system_version: vm.operating_system_version ?? "ubuntu-24.04",
@@ -570,6 +574,7 @@ function publicVolume(volume: ComputeVolumeRow): ComputeVolume {
   return {
     ...result,
     metadata: publicComputeVmMetadata(volume.metadata),
+    deletes_at: publicDeletesAt(volume),
     funding_source: status?.source,
     funding_status: status,
   };

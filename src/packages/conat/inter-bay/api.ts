@@ -4006,7 +4006,10 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
   >;
   computeFundingReceiveResourceNotice: (
     opts: import("@cocalc/util/compute-notifications").ComputeResourceNotice,
-  ) => Promise<void>;
+  ) => Promise<
+    | import("@cocalc/util/compute-notifications").ComputeResourceReceipt
+    | undefined
+  >;
   computeFundingGetOwnedPools: (opts: {
     account_id: string;
   }) => Promise<

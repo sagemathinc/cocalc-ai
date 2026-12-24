@@ -52,6 +52,8 @@ import {
   updateComputeVmIf,
   updateComputeVmEgressMetadata,
   updateComputeVm,
+  updateComputeVmWith,
+  withLockedComputeVm,
 } from "./db";
 import {
   ComputeWorkLeaseLostError,
@@ -70,7 +72,15 @@ import {
   computeVmDnsLabelIsOwned,
 } from "./resource-names";
 import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-worker";
-import { deliverComputeResourceNotices } from "./funding/resource-notices";
+import {
+  deliverComputeResourceNotices,
+  NO_FUNDING_WORK,
+} from "./funding/resource-notices";
+import {
+  advanceUnfundedDeletion,
+  UNTOLD_ALERT_MS,
+  unfundedDeletionIsDue,
+} from "./funding/unfunded-deletion";
 import {
   hasCourseVmFunding,
   hasPersonalVmFunding,
@@ -203,6 +213,7 @@ import {
   getDedicatedHostPolicySnapshotForAccount,
   selectDedicatedHostFundingLane,
 } from "@cocalc/server/project-host/admission";
+import { noFundingReasons } from "@cocalc/server/project-host/funding-policy";
 import {
   DEDICATED_HOST_BILLING_DISK_GRACE_HOURS,
   evaluateDedicatedHostBillingEnforcement,
@@ -214,7 +225,6 @@ import {
   getComputeVolumeById,
   listComputeVolumesForInventory,
   recordComputeVolumeFundingSwitch,
-  setComputeVolumeBillingEnforcement,
   markComputeVolumeTermsApplied,
   nextDeletedComputeVolumeWithUnclosedBilling,
   nextVolumeTermsTime,
@@ -224,6 +234,7 @@ import {
   confirmComputeVolumeSize,
   healComputeVolumeEqualModePending,
   updateComputeVolume,
+  changeComputeVolumeEnforcement,
   withLockedComputeVolume,
 } from "./volume-db";
 import type { ComputeVolumeUpdates } from "./volume-db";
@@ -1401,7 +1412,12 @@ async function transitionVmFunding(
         billing_state: "transitioning",
         billing_updated_at: new Date(),
       },
-      () => ({ funding_mode: target, pending_funding_mode: null }),
+      // (and what was told and decided about the funding before is over)
+      () => ({
+        funding_mode: target,
+        pending_funding_mode: null,
+        enforcement: undefined,
+      }),
     ))!;
   }
   await reconcileVmBilling(
@@ -1500,12 +1516,436 @@ function vmHourlyRate(vm: ComputeVmRow): string {
   return rate.hourly_cost_usd;
 }
 
+type FundingSnapshot = Awaited<
+  ReturnType<typeof getDedicatedHostPolicySnapshotForAccount>
+>;
+/** One sweep's snapshots, by account and funding mode (also if it can't be read, so
+ * that this doesn't take its time again for each of its VMs and volumes). */
+type FundingSnapshots = Map<string, Promise<FundingSnapshot>>;
+
+/** What the account that pays for it has, and whether it can pay now. */
+async function accountFunding(
+  resource: ComputeVmRow | ComputeVolumeRow,
+  snapshots: FundingSnapshots,
+) {
+  const funding_mode_override = resource.funding_mode as
+    | "account-prepaid"
+    | "account-postpaid";
+  const key = `${resource.owner_account_id}:${funding_mode_override}`;
+  let found = snapshots.get(key);
+  if (!found) {
+    found = getDedicatedHostPolicySnapshotForAccount({
+      account_id: resource.owner_account_id,
+      funding_mode_override,
+    });
+    snapshots.set(key, found);
+  }
+  const snapshot = applyDedicatedHostFundingModeOverride(
+    await found,
+    funding_mode_override,
+  );
+  const lane = fundingLane(resource)!;
+  return {
+    snapshot,
+    lane,
+    lane_allowed: selectDedicatedHostFundingLane(snapshot) === lane,
+  };
+}
+
+async function vmFunding(vm: ComputeVmRow, snapshots: FundingSnapshots) {
+  const { snapshot, lane, lane_allowed } = await accountFunding(vm, snapshots);
+  const hourly_cost_usd = vmHourlyRate(vm);
+  return {
+    decision: evaluateDedicatedHostBillingEnforcement({
+      snapshot,
+      funding_lane: lane,
+      hourly_cost_usd,
+      lane_allowed,
+    }),
+    reasons: noFundingReasons(snapshot, lane, hourly_cost_usd),
+  };
+}
+
+const VM_BLOCKED = "stopped_billing_blocked";
+
+const DELETING_UNFUNDED = "deprovision_pending";
+// a look at the account is used for a deletion only for so long
+const FUNDING_LOOK_MS = 10_000;
+
+/** Since when it can't be paid: this time ends with a payment, and a later one has
+ * another beginning. */
+const unfundedSince = (
+  kind: "vm" | "volume",
+  enforcement: Record<string, any> | undefined,
+): string | undefined =>
+  (kind === "vm" ? enforcement?.blocked_at : enforcement?.first_detected_at) ??
+  undefined;
+
+/** Changes what is stored about a VM or volume that can't be paid, on the locked row
+ * as it is now: only if that is still about the same time without funding (`since`;
+ * undefined if there was none), owner and funding, and it isn't being deleted. So a
+ * sweep that read it earlier doesn't undo what another hub, or its owner, did since. */
+async function changeEnforcement(
+  kind: "vm" | "volume",
+  { id, funding_mode, owner_account_id }: ComputeVmRow | ComputeVolumeRow,
+  since: string | undefined,
+  change: (current: Record<string, any>) => Record<string, any> | undefined,
+): Promise<Record<string, any> | undefined> {
+  const decide = (row: ComputeVmRow | ComputeVolumeRow) => {
+    const enforcement = row.metadata?.billing?.enforcement;
+    return !row.deleted_at &&
+      row.desired_state !== "deleted" &&
+      row.owner_account_id === owner_account_id &&
+      row.funding_mode === funding_mode &&
+      unfundedSince(kind, enforcement) === since
+      ? change(enforcement ?? {})
+      : undefined;
+  };
+  if (kind === "volume")
+    return await changeComputeVolumeEnforcement(id, decide);
+  let enforcement: Record<string, any> | undefined;
+  const { applied } = await updateComputeVmIf(
+    id,
+    (row) => !!(enforcement = decide(row)),
+    ({ metadata }) => ({
+      metadata: { ...metadata, billing: { ...metadata?.billing, enforcement } },
+    }),
+  );
+  return applied ? enforcement : undefined;
+}
+
+/** The account can pay for the VM (perhaps not for long): a time without funding is
+ * over, with its notices and its date. */
+async function vmIsFunded(
+  vm: ComputeVmRow,
+  since: string | undefined,
+  decision: Awaited<ReturnType<typeof vmFunding>>["decision"],
+) {
+  const now = new Date().toISOString();
+  await changeEnforcement("vm", vm, since, (current) =>
+    decision.action === "none"
+      ? { state: "ok", recovered_at: now }
+      : {
+          ...decision,
+          first_detected_at: current.first_detected_at ?? now,
+        },
+  );
+}
+
+/** (as vmIsFunded) */
+const volumeIsFunded = async (
+  volume: ComputeVolumeRow,
+  since: string | undefined,
+) =>
+  await changeEnforcement("volume", volume, since, () => ({
+    state: "ok",
+    recovered_at: new Date().toISOString(),
+  }));
+
+/** (for advanceUnfundedDeletion) */
+const changeDeletion =
+  (
+    kind: "vm" | "volume",
+    resource: ComputeVmRow | ComputeVolumeRow,
+    since: string,
+  ): Parameters<typeof advanceUnfundedDeletion>[0]["change"] =>
+  async (next) =>
+    (
+      await changeEnforcement(kind, resource, since, (current) => {
+        const deletion = next(current.deletion);
+        return deletion && { ...current, deletion };
+      })
+    )?.deletion;
+
+/** A VM or volume whose account can't be looked at is left as it is, and so are its
+ * notices and its date. If it can't be paid, its owner isn't told either: an admin is,
+ * after some days. */
+async function fundingUnknown(
+  kind: "vm" | "volume",
+  resource: ComputeVmRow | ComputeVolumeRow,
+  err: unknown,
+) {
+  const { id, owner_account_id } = resource;
+  logger.warn("couldn't check whether a VM or volume can be paid", {
+    kind,
+    id,
+    err,
+  });
+  const since = unfundedSince(kind, resource.metadata?.billing?.enforcement);
+  if (!since) return;
+  try {
+    // (gone with the next look that works: that writes all of the enforcement)
+    const enforcement = await changeEnforcement(
+      kind,
+      resource,
+      since,
+      (current) => ({
+        ...current,
+        unknown_since: current.unknown_since ?? new Date().toISOString(),
+      }),
+    );
+    if (
+      enforcement &&
+      Date.now() - Date.parse(enforcement.unknown_since) >= UNTOLD_ALERT_MS
+    )
+      void adminAlert({
+        subject: `The account of an unfunded ${kind === "vm" ? "VM" : "home volume"} can't be checked: ${id}`,
+        body: `Account ${owner_account_id} couldn't pay for it since ${since}, and since ${enforcement.unknown_since} that can't be checked, nor can its owner be told: ${err}. It is kept, at the site's risk, until that works.`,
+        dedupMinutes: 24 * 60,
+        dedupBySubject: true,
+      });
+  } catch (err) {
+    logger.warn("couldn't note that a funding check failed", { kind, id, err });
+  }
+}
+
+/** Deletes it, as its owner's account can't pay for it since then. Decided on the row
+ * as it is, after a new look at the account, and in one commit with the work: if
+ * another sweep saw that it was paid, or it was started, or its funding changes, it is
+ * kept. The account's home may be another bay, so the look at it can't be in that
+ * transaction. It comes last, and if the row can't be had soon after it, the next
+ * sweep looks again. */
+async function deleteUnfundedVm(
+  { id, funding_mode, owner_account_id }: ComputeVmRow,
+  since: string,
+): Promise<void> {
+  const deletable = (vm: ComputeVmRow) => {
+    const { enforcement, pending_funding_mode } = vm.metadata?.billing ?? {};
+    return (
+      vm.state === "stopped" &&
+      vm.desired_state === "stopped" &&
+      !vm.deleted_at &&
+      vm.owner_account_id === owner_account_id &&
+      vm.funding_mode === funding_mode &&
+      !hasCourseVmFunding(vm) &&
+      !pending_funding_mode &&
+      enforcement?.blocked_at === since &&
+      unfundedDeletionIsDue(enforcement.deletion)
+    );
+  };
+  const vm = await getComputeVmById(id);
+  if (!vm || !deletable(vm)) return;
+  const looked = Date.now();
+  const { decision } = await vmFunding(vm, new Map());
+  if (decision.action !== "request_drain")
+    return await vmIsFunded(vm, since, decision);
+  await withLockedComputeVm(id, async (client, row) => {
+    if (!row || !deletable(row) || Date.now() - looked > FUNDING_LOOK_MS)
+      return;
+    const { billing } = row.metadata;
+    const work = await enqueueComputeWork(
+      {
+        resource_id: id,
+        action: "delete",
+        idempotency_key: `billing-delete:${id}:${billing.enforcement.deletion.delete_at}`,
+        payload: NO_FUNDING_WORK,
+      },
+      { client },
+    );
+    // (an earlier one isn't done yet: after it)
+    if (!work) return;
+    await updateComputeVmWith(client, id, {
+      desired_state: "deleted",
+      state: "deleting",
+      metadata: {
+        ...row.metadata,
+        billing: {
+          ...billing,
+          enforcement: { ...billing.enforcement, state: DELETING_UNFUNDED },
+        },
+      },
+    });
+  });
+}
+
+/** (as deleteUnfundedVm; and it is kept if a VM has it, or has reserved it) */
+async function deleteUnfundedVolume(
+  { id, funding_mode, owner_account_id }: ComputeVolumeRow,
+  since: string,
+): Promise<void> {
+  const deletable = (volume: ComputeVolumeRow) => {
+    const { enforcement, pending_funding_mode } =
+      volume.metadata?.billing ?? {};
+    return (
+      !volume.deleted_at &&
+      volume.desired_state !== "deleted" &&
+      !volume.attached_vm_id &&
+      volume.attachment_state === "detached" &&
+      volume.owner_account_id === owner_account_id &&
+      volume.funding_mode === funding_mode &&
+      !hasCourseVolumeFunding(volume) &&
+      !pending_funding_mode &&
+      enforcement?.first_detected_at === since &&
+      unfundedDeletionIsDue(enforcement.deletion)
+    );
+  };
+  const volume = await getComputeVolumeById(id);
+  if (!volume || !deletable(volume)) return;
+  const looked = Date.now();
+  if ((await accountFunding(volume, new Map())).lane_allowed) {
+    await volumeIsFunded(volume, since);
+    return;
+  }
+  await withLockedComputeVolume(id, async (client, row) => {
+    if (!deletable(row) || Date.now() - looked > FUNDING_LOOK_MS) return;
+    const work = await enqueueComputeWork(
+      {
+        resource_kind: "volume",
+        resource_id: id,
+        action: "delete_volume",
+        idempotency_key: `billing-delete-volume:${id}:${row.metadata!.billing.enforcement.deletion.delete_at}`,
+        payload: NO_FUNDING_WORK,
+      },
+      { client },
+    );
+    if (!work) return;
+    await updateComputeVolume(
+      id,
+      { desired_state: "deleted", state: "deleting" },
+      { client },
+    );
+    await changeComputeVolumeEnforcement(
+      id,
+      ({ metadata }) => ({
+        ...metadata!.billing.enforcement,
+        state: DELETING_UNFUNDED,
+      }),
+      { client },
+    );
+  });
+}
+
+/** It is being deleted because its owner's account couldn't pay for it. */
+const deletingUnfunded = (volume: ComputeVolumeRow) =>
+  volume.metadata?.billing?.enforcement?.state === DELETING_UNFUNDED;
+
+/** A volume that is to be deleted. An admin is told if that isn't done a day after it
+ * was asked for. If it is for lack of money, it is tried again 10 minutes after the last
+ * try, only here. (Any other is tried again by its reconciliation.) */
+async function deleteVolumeAgain(volume: ComputeVolumeRow) {
+  const {
+    rows: [{ since, late, recent }],
+  } = await getPool().query<{
+    since: Date | null;
+    late: boolean | null;
+    recent: boolean | null;
+  }>(
+    `SELECT MIN(created_at) AS since,
+            MIN(created_at) < NOW() - INTERVAL '1 day' AS late,
+            MAX(updated_at) > NOW() - INTERVAL '10 minutes' AS recent
+       FROM compute_resource_work
+      WHERE resource_id=$1 AND action='delete_volume'`,
+    [volume.id],
+  );
+  if (late)
+    void adminAlert({
+      subject: `A home volume isn't deleted yet: ${volume.id}`,
+      body: `Volume ${volume.id} ('${volume.name}', owner ${volume.owner_account_id}, ${volume.provider} ${volume.region}) is to be deleted since ${new Date(since!).toISOString()}. Its disk may still cost money. Attachment state: ${volume.attachment_state}${volume.attachment_state === "detached" ? "" : " (it is only deleted once it is known to be detached)"}; last error: ${`${volume.error ?? "none"}`.slice(0, 1000)}.`,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+    });
+  if (
+    recent ||
+    !deletingUnfunded(volume) ||
+    volume.attached_vm_id ||
+    volume.attachment_state !== "detached"
+  )
+    return;
+  await enqueueComputeWork({
+    resource_kind: "volume",
+    resource_id: volume.id,
+    action: "delete_volume",
+    idempotency_key: `delete-volume-again:${volume.id}:${Date.now()}`,
+    payload: NO_FUNDING_WORK,
+  });
+}
+
+/** What happens to a VM that its owner's account pays for, if it can't. */
+async function enforceAccountVmFunding(
+  vm: ComputeVmRow,
+  snapshots: FundingSnapshots,
+): Promise<void> {
+  const { decision, reasons } = await vmFunding(vm, snapshots);
+  const previous = vm.metadata?.billing?.enforcement;
+  const before = unfundedSince("vm", previous);
+  if (decision.action !== "request_drain") {
+    if (
+      decision.action !== "none" ||
+      (previous?.state && previous.state !== "ok")
+    )
+      await vmIsFunded(vm, before, decision);
+    return;
+  }
+  const now = new Date().toISOString();
+  const stopped = vm.state === "stopped";
+  // (it was started since: its account could pay then, so this is a new time)
+  const restarted = vm.desired_state === "running";
+  const { vm: blocked, applied } = await updateComputeVmIf(
+    vm.id,
+    // (not if its owner has started, stopped or deleted it since it was read)
+    (row) =>
+      sameRequest(vm, row) &&
+      row.state === vm.state &&
+      row.owner_account_id === vm.owner_account_id &&
+      row.funding_mode === vm.funding_mode &&
+      unfundedSince("vm", row.metadata?.billing?.enforcement) === before,
+    ({ metadata }) => {
+      const current = metadata?.billing?.enforcement;
+      const same = current?.state === VM_BLOCKED && !restarted;
+      return {
+        desired_state: "stopped",
+        state: stopped ? "stopped" : "stopping",
+        metadata: {
+          ...metadata,
+          billing: {
+            ...metadata?.billing,
+            enforcement: {
+              ...decision,
+              state: VM_BLOCKED,
+              first_detected_at: current?.first_detected_at ?? now,
+              blocked_at: (same && current.blocked_at) || now,
+              stopped_at: stopped
+                ? (current?.stopped_at ?? now)
+                : current?.stopped_at,
+              deletion: same ? current.deletion : undefined,
+            },
+          },
+        },
+      };
+    },
+  );
+  if (!applied) return;
+  const { blocked_at: since, deletion } = blocked!.metadata.billing.enforcement;
+  if (!stopped) {
+    if (vm.state !== "stopping")
+      await enqueueComputeWork({
+        resource_id: vm.id,
+        action: "stop",
+        idempotency_key: `billing-stop:${vm.id}:${since}`,
+        payload: {
+          ...NO_FUNDING_WORK,
+          stop_generation: blocked!.stop_generation ?? 0,
+        },
+      });
+    return;
+  }
+  // Only now, at the lower rate of a stopped VM, is it known that its disk
+  // can't be paid: what is left of a balance can last for weeks.
+  const advanced = await advanceUnfundedDeletion({
+    kind: "vm",
+    resource: vm,
+    since,
+    days: DEDICATED_HOST_BILLING_DISK_GRACE_HOURS / 24,
+    reasons,
+    deletion,
+    change: changeDeletion("vm", vm, since),
+  });
+  if (unfundedDeletionIsDue(advanced)) await deleteUnfundedVm(vm, since);
+}
+
 export async function enforceComputeVmFunding() {
   const rows = await listComputeVmsForBillingEnforcement();
-  const snapshots = new Map<
-    string,
-    Awaited<ReturnType<typeof getDedicatedHostPolicySnapshotForAccount>>
-  >();
+  const snapshots: FundingSnapshots = new Map();
   for (const vm of rows) {
     if (hasCourseVmFunding(vm)) {
       if (!vm.metadata?.billing?.course_funding?.binding) continue;
@@ -1569,99 +2009,76 @@ export async function enforceComputeVmFunding() {
       logger.error("compute VM has invalid funding mode", { vm_id: vm.id });
       continue;
     }
-    const snapshotKey = `${vm.owner_account_id}:${fundingMode}`;
-    let snapshot = snapshots.get(snapshotKey);
-    if (!snapshot) {
-      snapshot = await getDedicatedHostPolicySnapshotForAccount({
-        account_id: vm.owner_account_id,
-        funding_mode_override: fundingMode,
-      });
-      snapshots.set(snapshotKey, snapshot);
-    }
-    const effectiveSnapshot = applyDedicatedHostFundingModeOverride(
-      snapshot,
-      fundingMode,
-    );
-    const lane = fundingLane(vm)!;
-    const decision = evaluateDedicatedHostBillingEnforcement({
-      snapshot: effectiveSnapshot,
-      funding_lane: lane,
-      hourly_cost_usd: vmHourlyRate(vm),
-      lane_allowed: selectDedicatedHostFundingLane(effectiveSnapshot) === lane,
-    });
-    const previous = vm.metadata?.billing?.enforcement;
-    const now = new Date();
-    if (decision.action === "none") {
-      if (previous?.state && previous.state !== "ok") {
-        await updateVmPatchingBilling(vm.id, {}, () => ({
-          enforcement: { state: "ok", recovered_at: now.toISOString() },
-        }));
-      }
-      continue;
-    }
-    if (decision.action === "mark_at_risk") {
-      await updateVmPatchingBilling(vm.id, {}, () => ({
-        enforcement: {
-          ...decision,
-          first_detected_at: previous?.first_detected_at ?? now.toISOString(),
-        },
-      }));
-      continue;
-    }
-    const deprovisionAfter =
-      previous?.deprovision_after ??
-      new Date(
-        now.getTime() + DEDICATED_HOST_BILLING_DISK_GRACE_HOURS * 60 * 60_000,
-      ).toISOString();
-    if (
-      vm.state === "stopped" &&
-      new Date(deprovisionAfter).getTime() <= now.getTime()
-    ) {
-      await updateVmPatchingBilling(
-        vm.id,
-        { desired_state: "deleted", state: "deleting" },
-        () => ({
-          enforcement: {
-            ...decision,
-            state: "deprovision_pending",
-            deprovision_after: deprovisionAfter,
-          },
-        }),
-      );
-      await enqueueComputeWork({
-        resource_id: vm.id,
-        action: "delete",
-        idempotency_key: `billing-delete:${vm.id}:${deprovisionAfter}`,
-      });
-      continue;
-    }
-    await updateVmPatchingBilling(
-      vm.id,
-      {
-        desired_state: "stopped",
-        state: vm.state === "stopped" ? "stopped" : "stopping",
-      },
-      () => ({
-        enforcement: {
-          ...decision,
-          state: "stopped_billing_blocked",
-          first_detected_at: previous?.first_detected_at ?? now.toISOString(),
-          stopped_at:
-            vm.state === "stopped"
-              ? (previous?.stopped_at ?? now.toISOString())
-              : previous?.stopped_at,
-          deprovision_after: deprovisionAfter,
-        },
-      }),
-    );
-    if (vm.state !== "stopped" && vm.state !== "stopping") {
-      await enqueueComputeWork({
-        resource_id: vm.id,
-        action: "stop",
-        idempotency_key: `billing-stop:${vm.id}:${deprovisionAfter}`,
-      });
+    try {
+      await enforceAccountVmFunding(vm, snapshots);
+    } catch (err) {
+      await fundingUnknown("vm", vm, err);
     }
   }
+}
+
+/** What happens to a home volume that its owner's account pays for, if it can't. */
+async function enforceAccountVolumeFunding(
+  volume: ComputeVolumeRow,
+  config: Pick<
+    Awaited<ReturnType<typeof getComputeVmConfig>>,
+    "unfunded_volume_delete_days" | "unfunded_volume_max_exposure_usd"
+  >,
+  snapshots: FundingSnapshots,
+): Promise<void> {
+  const { snapshot, lane, lane_allowed } = await accountFunding(
+    volume,
+    snapshots,
+  );
+  const previous = volume.metadata?.billing?.enforcement;
+  const before = unfundedSince("volume", previous);
+  if (lane_allowed) {
+    if (previous?.state === "unfunded") await volumeIsFunded(volume, before);
+    return;
+  }
+  const now = Date.now();
+  const since = before ?? new Date(now).toISOString();
+  const hourlyCost = Number(
+    volume.metadata?.billing?.rate?.hourly_cost_usd ?? 0,
+  );
+  const exposureUsd =
+    (hourlyCost * Math.max(0, now - Date.parse(since))) / 3_600_000;
+  const enforcement = await changeEnforcement(
+    "volume",
+    volume,
+    before,
+    (current) => ({
+      state: "unfunded",
+      first_detected_at: since,
+      estimated_exposure_usd: exposureUsd.toFixed(6),
+      deletion: current.deletion,
+    }),
+  );
+  if (!enforcement) return;
+  const deletion = await advanceUnfundedDeletion({
+    kind: "volume",
+    resource: volume,
+    since,
+    // (fewer if the cost reaches the limit before, but at least one)
+    days: Math.max(
+      1,
+      Math.min(
+        config.unfunded_volume_delete_days,
+        config.unfunded_volume_max_exposure_usd / (24 * hourlyCost),
+      ),
+    ),
+    reasons: noFundingReasons(snapshot, lane, hourlyCost),
+    deletion: enforcement.deletion,
+    change: changeDeletion("volume", volume, since),
+  });
+  void adminAlert({
+    subject: `Managed compute volume is unfunded: ${volume.name}`,
+    body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. ${deletion?.delete_at ? `Automatic deletion is scheduled for ${deletion.delete_at}, once its owner got each notice.` : "Automatic deletion is scheduled once its owner is told."} Attachment state: ${volume.attachment_state}.`,
+    dedupMinutes: 4 * 60,
+    dedupBySubject: true,
+  });
+  if (unfundedDeletionIsDue(deletion))
+    await deleteUnfundedVolume(volume, since);
 }
 
 // (a new rate still unapplied this long after it took effect: an operator is
@@ -1675,10 +2092,7 @@ export async function enforceComputeVolumeFunding({
     listComputeVolumesForInventory(),
     getComputeVmConfig(),
   ]);
-  const snapshots = new Map<
-    string,
-    Awaited<ReturnType<typeof getDedicatedHostPolicySnapshotForAccount>>
-  >();
+  const snapshots: FundingSnapshots = new Map();
   for (const volume of volumes) {
     if (!isComputeVolumeV2(volume)) continue;
     // (whatever a live volume's billing still owes, queued again here too,
@@ -1751,6 +2165,19 @@ export async function enforceComputeVolumeFunding({
       }
       continue;
     }
+    // (nothing is told, decided or recorded about one that is being deleted: its
+    //  deletion does the rest)
+    if (volume.desired_state === "deleted") {
+      try {
+        await deleteVolumeAgain(volume);
+      } catch (err) {
+        logger.warn("couldn't look after the deletion of a volume", {
+          volume_id: volume.id,
+          err,
+        });
+      }
+      continue;
+    }
     if (fundingMode === "site-funded") {
       if (
         volume.ready_at &&
@@ -1778,80 +2205,10 @@ export async function enforceComputeVolumeFunding({
       });
       continue;
     }
-    const snapshotKey = `${volume.owner_account_id}:${fundingMode}`;
-    let snapshot = snapshots.get(snapshotKey);
-    if (!snapshot) {
-      snapshot = await getDedicatedHostPolicySnapshotForAccount({
-        account_id: volume.owner_account_id,
-        funding_mode_override: fundingMode,
-      });
-      snapshots.set(snapshotKey, snapshot);
-    }
-    const effectiveSnapshot = applyDedicatedHostFundingModeOverride(
-      snapshot,
-      fundingMode,
-    );
-    const lane = fundingLane(volume)!;
-    const laneAllowed =
-      selectDedicatedHostFundingLane(effectiveSnapshot) === lane;
-    const previous = volume.metadata?.billing?.enforcement;
-    if (laneAllowed) {
-      if (previous?.state === "unfunded") {
-        // (only the enforcement state, on the current row: an older
-        //  snapshot of the rest is never written back)
-        await setComputeVolumeBillingEnforcement(volume.id, {
-          state: "ok",
-          recovered_at: new Date().toISOString(),
-        });
-      }
-      continue;
-    }
-    const now = new Date();
-    const firstDetected = new Date(
-      previous?.first_detected_at ?? now.toISOString(),
-    );
-    const deleteAfter = new Date(
-      previous?.delete_after ??
-        firstDetected.getTime() +
-          config.unfunded_volume_delete_days * 24 * 60 * 60_000,
-    );
-    const hourlyCost = Number(
-      volume.metadata?.billing?.rate?.hourly_cost_usd ?? 0,
-    );
-    const exposureUsd =
-      (hourlyCost * Math.max(0, now.getTime() - firstDetected.getTime())) /
-      3_600_000;
-    const shouldDelete =
-      now >= deleteAfter ||
-      exposureUsd >= config.unfunded_volume_max_exposure_usd;
-    const enforcement = {
-      state: "unfunded",
-      first_detected_at: firstDetected.toISOString(),
-      delete_after: deleteAfter.toISOString(),
-      estimated_exposure_usd: exposureUsd.toFixed(6),
-    };
-    await setComputeVolumeBillingEnforcement(volume.id, enforcement);
-    void adminAlert({
-      subject: `Managed compute volume is unfunded: ${volume.name}`,
-      body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. Automatic deletion is scheduled by ${deleteAfter.toISOString()} or at $${config.unfunded_volume_max_exposure_usd.toFixed(2)} exposure. Attachment state: ${volume.attachment_state}.`,
-      dedupMinutes: 4 * 60,
-      dedupBySubject: true,
-    });
-    if (
-      shouldDelete &&
-      !volume.attached_vm_id &&
-      volume.attachment_state === "detached"
-    ) {
-      await updateComputeVolume(volume.id, {
-        desired_state: "deleted",
-        state: "deleting",
-      });
-      await enqueueComputeWork({
-        resource_kind: "volume",
-        resource_id: volume.id,
-        action: "delete_volume",
-        idempotency_key: `billing-delete-volume:${volume.id}:${deleteAfter.toISOString()}`,
-      });
+    try {
+      await enforceAccountVolumeFunding(volume, config, snapshots);
+    } catch (err) {
+      await fundingUnknown("volume", volume, err);
     }
   }
 }
@@ -2184,26 +2541,32 @@ export async function reconcileComputeProviderInventory() {
       },
       COMPUTE_ORPHAN_GRACE_MS,
       async (row) => {
-        if (!row.stopped_at) {
-          await stopOrphanProviderComputeInstance({
-            provider: instance.provider,
-            resource_id: instance.instance_id,
-            resource_name: instance.name,
-            region: instance.region,
-            zone: instance.zone,
-          });
-          await updateComputeOrphan(row.id, {
-            state: "stopped",
-            stopped_at: new Date(),
-            last_error: null,
-          });
-          return;
-        }
-        if (
+        const deletable =
           row.observation_count >= 2 &&
-          row.eligible_delete_at &&
-          row.eligible_delete_at <= new Date()
-        ) {
+          !!row.eligible_delete_at &&
+          row.eligible_delete_at <= new Date();
+        if (!row.stopped_at) {
+          const stopped = await stopOrphanProviderComputeInstance(
+            {
+              provider: instance.provider,
+              resource_id: instance.instance_id,
+              resource_name: instance.name,
+              region: instance.region,
+              zone: instance.zone,
+            },
+            { beforeDelete: deletable },
+          );
+          if (stopped) {
+            await updateComputeOrphan(row.id, {
+              state: "stopped",
+              stopped_at: new Date(),
+              last_error: null,
+            });
+            return;
+          }
+          // (in error, and it may be deleted: below)
+        }
+        if (deletable) {
           await deleteOrphanProviderComputeInstance({
             provider: instance.provider,
             resource_id: instance.instance_id,
@@ -5583,7 +5946,8 @@ async function noteUnconfirmedDelete(vm: ComputeVmRow, err: unknown) {
   );
 }
 
-/** Whether a stop just before the VM's delete is to be recorded as the end of its run.
+/** Whether what the VM's delete does first (its stop, or else the end of its instance)
+ * is to be recorded as the end of its run.
  * Its billing state can be behind (e.g. "pending", if the worker was lost after it
  * opened the charge). But a VM that never got ready was never charged, and one whose
  * billing is closed has no charge open: none is begun by its delete. */
@@ -5609,14 +5973,27 @@ async function remove(vm: ComputeVmRow) {
     vm = await billWhileDeleting(vm, settleStop);
   }
   let stoppedAt: Date | undefined;
+  // Recorded at once, and settled now: the steps after it can take long, or be tried
+  // again for days. A time that is known already stays.
+  const runEnded = async (at: Date) => {
+    if (runEndsWithDelete(vm)) {
+      ({ vm } = await recordStop(vm, observedStopAt(vm) ?? at));
+      vm = await billWhileDeleting(vm, settleStop);
+    }
+    // (what the delete waits for now, if it fails, isn't the stop)
+    vm = await withoutStopNote(vm);
+  };
   if (
     getManagedComputeProviderCapabilities(vm.provider).stopBeforeDelete &&
     // (once the provider has deleted it, only the rest is left)
     !vmDeletedAt(vm)
   ) {
     try {
-      await stopProviderComputeVm(vm);
-      stoppedAt = new Date();
+      const stopped = await stopProviderComputeVm(vm, {
+        beforeDelete: deletableUnstopped(vm),
+      });
+      // (else it is in error, and is deleted without a confirmed stop)
+      if (stopped !== false) stoppedAt = new Date();
     } catch (err) {
       rethrowLeaseLoss(err);
       // An instance that can't be stopped can still be deleted: a stop that
@@ -5637,17 +6014,9 @@ async function remove(vm: ComputeVmRow) {
         err: `${err}`.slice(0, 300),
       });
     }
-    // The run ends when the provider's stop returned, not with the delete, and is
-    // settled now: the steps after it can take long, or be tried again for days.
-    // (Without a stop it ends at the deletion.)
-    if (stoppedAt) {
-      if (runEndsWithDelete(vm)) {
-        ({ vm } = await recordStop(vm, observedStopAt(vm) ?? stoppedAt));
-        vm = await billWhileDeleting(vm, settleStop);
-      }
-      // (what the delete waits for now, if it fails, isn't the stop)
-      vm = await withoutStopNote(vm);
-    }
+    // The run ends when the provider's stop returned, not with the delete.
+    // (Without a stop it ends when the instance is gone.)
+    if (stoppedAt) await runEnded(stoppedAt);
     await renewCurrentComputeWorkLease();
   }
   // Projects that can't be reached must not hold up the delete: each may take
@@ -5662,7 +6031,7 @@ async function remove(vm: ComputeVmRow) {
   if (!vmDeletedAt(vm)) {
     vm = await observeVmPhase(vm, "provider_delete", async () => {
       try {
-        await deleteProviderComputeVm(vm);
+        await deleteProviderComputeVm(vm, () => runEnded(new Date()));
       } catch (err) {
         await noteUnconfirmedDelete(vm, err);
         throw err;
@@ -6600,6 +6969,18 @@ export async function handleComputeWork(row: ComputeWorkRow) {
         throw err;
       }
     }
+    // The deletion for lack of money has its own work, and its own time to be tried
+    // again (deleteVolumeAgain): other work, also if it was queued before, doesn't
+    // delete it. (Once it is deleted, that only closes its billing.)
+    if (
+      volume.desired_state === "deleted" &&
+      !volume.deleted_at &&
+      deletingUnfunded(volume) &&
+      ["provision_volume", "resize_volume", "reconcile_volume"].includes(
+        row.action,
+      )
+    )
+      return;
     switch (row.action) {
       case "provision_volume":
         return await provisionVolume(volume);
