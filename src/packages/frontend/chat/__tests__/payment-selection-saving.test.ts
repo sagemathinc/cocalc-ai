@@ -13,6 +13,10 @@ import {
   resetPaymentSelectionStoreForTests,
   writePaymentSelection,
 } from "../payment-selection-store";
+import {
+  readHarnessCredentialSelection,
+  writeHarnessCredentialSelection,
+} from "../harness-credential-selection";
 
 const A = "00000000-1000-4000-8000-00000000000a";
 const B = "00000000-1000-4000-8000-00000000000b";
@@ -172,4 +176,200 @@ it("a copied chat gets the choice that is still being saved", async () => {
   expect(saved("copy")).toBe(B);
   await fetchPaymentSelectionForSend({ ...target, threadKey: "copy" });
   expect(chosen("copy")).toBe(B);
+});
+
+const outcome = (sent: Promise<void>) =>
+  sent.then(
+    () => "sent",
+    () => "stopped",
+  );
+
+it("a refused choice stops every message that waited for it", async () => {
+  void choose(B);
+  const sends = [1, 2, 3].map(() =>
+    outcome(fetchPaymentSelectionForSend(target)),
+  );
+  await settle();
+  // Pressed again after the refusal, but before anything was said about it.
+  held[0].refuse();
+  sends.push(outcome(fetchPaymentSelectionForSend(target)));
+  expect(await Promise.all(sends)).toEqual(Array(4).fill("stopped"));
+  expect(await outcome(fetchPaymentSelectionForSend(target))).toBe("sent");
+  expect(chosen()).toBe(A);
+});
+
+it("messages that waited go when a later choice is saved", async () => {
+  void choose(B);
+  const first = outcome(fetchPaymentSelectionForSend(target));
+  void choose(C);
+  const second = outcome(fetchPaymentSelectionForSend(target));
+  held[0].refuse();
+  await settle();
+  held[1].save();
+  expect(await Promise.all([first, second])).toEqual(["sent", "sent"]);
+  expect(chosen()).toBe(C);
+});
+
+it("an automatic replacement that is refused is not called the person's choice", async () => {
+  void writePaymentSelection({
+    ...target,
+    provider: "codex",
+    selection: selection(B),
+    automatic: true,
+  });
+  const sent = outcome(fetchPaymentSelectionForSend(target));
+  held[0].refuse();
+  expect(await sent).toBe("sent");
+});
+
+it("an automatic replacement does not hide that the person's choice was refused", async () => {
+  void choose(B);
+  void writePaymentSelection({
+    ...target,
+    provider: "codex",
+    selection: selection(C),
+    automatic: true,
+  });
+  held[0].refuse();
+  await settle();
+  held[1].save();
+  expect(await outcome(fetchPaymentSelectionForSend(target))).toBe("stopped");
+});
+
+describe("a copied chat", () => {
+  const from = { project_id: "p", thread_id: "t" };
+  const to = { project_id: "p", thread_id: "copy" };
+  const copyTarget = { ...target, threadKey: "copy" };
+
+  it.each([false, true])(
+    "stops once if the original's choice was refused (strict: %s)",
+    async (strict) => {
+      void choose(B);
+      const copied = outcome(
+        copyPaymentSelection({ accountId: "acct", from, to, strict }),
+      );
+      const sent = outcome(fetchPaymentSelectionForSend(copyTarget));
+      held[0].refuse();
+      expect(await copied).toBe(strict ? "stopped" : "sent");
+      expect(await sent).toBe("stopped");
+      await fetchPaymentSelectionForSend(copyTarget);
+      expect(chosen("copy")).toBe(A);
+      expect(saved("copy")).toBe(A);
+    },
+  );
+
+  it.each([false, true])(
+    "stops once if the copy was refused (strict: %s)",
+    async (strict) => {
+      server.copyPaymentSelection = async () => {
+        await settle();
+        throw Error("refused");
+      };
+      const copied = outcome(
+        copyPaymentSelection({ accountId: "acct", from, to, strict }),
+      );
+      const sent = outcome(fetchPaymentSelectionForSend(copyTarget));
+      expect(await copied).toBe(strict ? "stopped" : "sent");
+      expect(await sent).toBe("stopped");
+      await fetchPaymentSelectionForSend(copyTarget);
+      expect(chosen("copy")).toBeUndefined();
+    },
+  );
+
+  it("does not show a choice of the original that was refused before", async () => {
+    void choose(B);
+    held[0].refuse();
+    await settle();
+    const copied = copyPaymentSelection({ accountId: "acct", from, to });
+    expect(chosen("copy")).toBeUndefined();
+    await copied;
+    await fetchPaymentSelectionForSend(copyTarget);
+    expect(chosen("copy")).toBe(A);
+  });
+});
+
+// It is saved as the account's default, and the chat follows it.
+describe("the first Claude credential of an account", () => {
+  const claude = { ...target, provider: "claude-code" as const };
+  const credential = (credentialId: string) => ({
+    version: 1 as const,
+    provider: "anthropic" as const,
+    mode: "account-subscription" as const,
+    credentialId,
+  });
+  const pick = (id = B, threadKey = "t") =>
+    writeHarnessCredentialSelection({
+      ...target,
+      threadKey,
+      credential: credential(id),
+    });
+  const send = (threadKey = "t") =>
+    outcome(fetchPaymentSelectionForSend({ ...claude, threadKey }));
+  const isDefault = (i: number) => i === 1;
+
+  it.each([
+    ["first", [1, 0]],
+    ["last", [0, 1]],
+  ])(
+    "stops the message if the default is refused, answered %s",
+    async (_name, order) => {
+      pick();
+      expect(held).toHaveLength(2);
+      const sends = [send(), send()];
+      for (const i of order) {
+        if (isDefault(i)) held[i].refuse();
+        else held[i].save();
+        await settle();
+      }
+      expect(await Promise.all(sends)).toEqual(["stopped", "stopped"]);
+    },
+  );
+
+  it("stops it too if only clearing the chat's own choice is refused", async () => {
+    pick();
+    const sent = send();
+    held[1].save();
+    held[0].refuse();
+    expect(await sent).toBe("stopped");
+  });
+
+  it("is saved when chosen again after the refusal", async () => {
+    pick();
+    held[0].save();
+    held[1].refuse();
+    await settle();
+    pick();
+    expect(held).toHaveLength(4);
+    held[2].save();
+    held[3].save();
+    expect(await send()).toBe("sent");
+    expect(readHarnessCredentialSelection(target)).toMatchObject({
+      credentialId: B,
+    });
+  });
+
+  it("stops a message in another chat only if it waited for that default", async () => {
+    pick();
+    const waited = send("other");
+    held[0].save();
+    held[1].refuse();
+    expect(await waited).toBe("stopped");
+    expect(await send("other")).toBe("sent");
+    expect(await send()).toBe("stopped");
+  });
+
+  it("does not matter to a chat with its own choice made since", async () => {
+    pick(B);
+    pick(C);
+    const sent = send();
+    expect(held).toHaveLength(2);
+    held[1].refuse();
+    held[0].save();
+    await settle();
+    held[2].save();
+    expect(await sent).toBe("sent");
+    expect(readHarnessCredentialSelection(target)).toMatchObject({
+      credentialId: C,
+    });
+  });
 });

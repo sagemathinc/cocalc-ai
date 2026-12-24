@@ -115,17 +115,21 @@ export function writeHarnessCredentialSelection({
   projectId,
   threadKey,
   credential,
+  automatic,
 }: {
   accountId?: string;
   projectId: string;
   threadKey: string;
   credential: AcpHarnessCredential;
+  /** Not chosen by the person. */
+  automatic?: boolean;
 }): void {
   writeClaudeSelection({
     accountId,
     projectId,
     threadKey,
     selection: selectionFromHarnessCredential(credential),
+    automatic,
   });
 }
 
@@ -134,28 +138,33 @@ function writeClaudeSelection({
   projectId,
   threadKey,
   selection,
+  automatic,
 }: {
   accountId?: string;
   projectId: string;
   threadKey: string;
   selection: ClaudePaymentSelection;
+  automatic?: boolean;
 }): void {
   const fallback = readPaymentDefault({ accountId, provider: "claude-code" });
   // The first credential chosen becomes the account default, so agents that
   // follow the default have one; later choices never change it implicitly.
   if (fallback == null) {
-    void setPaymentDefault({
-      accountId,
-      provider: "claude-code",
-      selection,
-      onlyIfAbsent: true,
-    });
     void writePaymentSelection({
       accountId,
       projectId,
       threadKey,
       provider: "claude-code",
       selection: null,
+      automatic,
+    });
+    // Last, so that saving the line above doesn't count as saving the choice.
+    void setPaymentDefault({
+      accountId,
+      provider: "claude-code",
+      selection,
+      onlyIfAbsent: true,
+      ...(automatic ? {} : { chosenIn: { projectId, threadKey } }),
     });
     return;
   }
@@ -169,5 +178,6 @@ function writeClaudeSelection({
     threadKey,
     provider: "claude-code",
     selection: followsDefault ? null : selection,
+    automatic,
   });
 }

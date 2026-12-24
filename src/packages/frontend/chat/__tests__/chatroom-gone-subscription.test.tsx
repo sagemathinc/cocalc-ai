@@ -318,7 +318,8 @@ it("keeps the message in the box when the subscription signed in to is not saved
   act(() => screen.getByRole("button", { name: "signed in" }).click());
   let sent: any;
   act(() => {
-    sent = composer.on_send("hello");
+    // Pressed twice: told once.
+    sent = Promise.all([composer.on_send("hello"), composer.on_send("hello")]);
   });
   await act(async () => {
     held[0].refuse();

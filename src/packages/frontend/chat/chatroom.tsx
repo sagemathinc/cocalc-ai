@@ -1984,6 +1984,9 @@ function ChatPanelContent({
     return resolveFromThreadKey(selectedThreadKey);
   }
 
+  // Messages waiting for the payment choice to be saved.
+  const waitingToSendRef = useRef(new Set<string>());
+
   async function sendMessage(
     extraInput?: string,
     opts?: { immediate?: boolean; postOnly?: boolean },
@@ -2059,6 +2062,10 @@ function ChatPanelContent({
       paymentPreference === "subscription" ? codexCredentialId : undefined;
     let submissionPaymentSource = codexPaymentSource;
     if (isCodexSubmit) {
+      // Send was pressed again while the same message waits.
+      const waiting = `${reply_thread_id ?? ""}:${rawSendingText}`;
+      if (waitingToSendRef.current.has(waiting)) return;
+      waitingToSendRef.current.add(waiting);
       try {
         // Chosen a moment ago, and maybe not saved yet.
         await requireSavedPaymentSelection({
@@ -2070,6 +2077,8 @@ function ChatPanelContent({
         antdMessage.error(`${(err as Error).message}`);
         refreshCodexPaymentSource?.();
         return;
+      } finally {
+        waitingToSendRef.current.delete(waiting);
       }
       if (opts?.immediate !== true && !harnessThread) {
         try {

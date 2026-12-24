@@ -112,6 +112,7 @@ async function replaceGoneSubscription(
       projectId,
       threadKey,
       credentialId: next,
+      automatic: true,
     });
     return next;
   } catch {
