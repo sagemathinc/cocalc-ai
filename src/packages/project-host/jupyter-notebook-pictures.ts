@@ -156,15 +156,16 @@ function isPictureType(type: string): boolean {
   );
 }
 
-// The sha1's in the outputs of a notebook's live history.
-function pictureReferences(doc: DBDocument): Set<string> {
-  const refs = new Set<string>();
+// The sha1's in the outputs of a notebook's live history, and how often each is
+// there: the .ipynb file has the bytes every time.
+function pictureReferences(doc: DBDocument): Map<string, number> {
+  const refs = new Map<string, number>();
   doc.get({ type: "cell" })?.forEach((value: any) => {
     const cell = value?.toJS instanceof Function ? value.toJS() : value;
     for (const message of Object.values<any>(cell?.output ?? {})) {
       for (const [type, data] of Object.entries<any>(message?.data ?? {})) {
         if (isPictureType(type) && typeof data === "string" && isSha1(data)) {
-          refs.add(data);
+          refs.set(data, (refs.get(data) ?? 0) + 1);
         }
       }
     }
@@ -173,15 +174,18 @@ function pictureReferences(doc: DBDocument): Set<string> {
 }
 
 // The pictures that are in an .ipynb file itself, by their sha1.  add is told
-// the size of each before it is kept; skip says of a size whether it is too
+// of each and its size before it is kept; skip says of a size whether it is too
 // large to even decode.
 function picturesInFile(
   ipynb: any,
-  wanted: Set<string>,
+  wanted: Map<string, number>,
   {
     skip,
     add,
-  }: { skip: (bytes: number) => boolean; add: (bytes: number) => void },
+  }: {
+    skip: (bytes: number) => boolean;
+    add: (hash: string, bytes: number) => void;
+  },
 ) {
   const found = new Map<string, Uint8Array>();
   if (!Array.isArray(ipynb?.cells)) return found;
@@ -205,7 +209,7 @@ function picturesInFile(
         const bytes = outputBlobBytes(text, type);
         const hash = sha1(bytes);
         if (!wanted.has(hash) || found.has(hash)) continue;
-        add(bytes.length);
+        add(hash, bytes.length);
         found.set(hash, bytes);
       }
     }
@@ -240,8 +244,9 @@ export async function loadNotebookPictures({
   let pictureBytes = 0;
   const tooLarge = (bytes: number) =>
     new NotebookPicturesTooLarge(notebook_path, bytes, fileBytes);
-  const add = (bytes: number) => {
-    pictureBytes += bytes;
+  // A picture is loaded once, but counts as often as it is in the outputs.
+  const add = (hash: string, bytes: number) => {
+    pictureBytes += bytes * (wanted.get(hash) ?? 1);
     if (pictureBytes > MAX_NOTEBOOK_PICTURES_BYTES) {
       throw tooLarge(pictureBytes);
     }
@@ -259,7 +264,7 @@ export async function loadNotebookPictures({
     ? picturesInFile(onDisk, wanted, { skip, add })
     : new Map<string, Uint8Array>();
   const missing: string[] = [];
-  for (const hash of wanted) {
+  for (const hash of wanted.keys()) {
     if (found.has(hash)) continue;
     // The store can't tell a size without sending the bytes, so they are
     // counted one picture at a time.
@@ -269,7 +274,7 @@ export async function loadNotebookPictures({
       missing.push(hash);
       continue;
     }
-    add(bytes.byteLength);
+    add(hash, bytes.byteLength);
     found.set(hash, bytes);
   }
   if (missing.length && skipped) {

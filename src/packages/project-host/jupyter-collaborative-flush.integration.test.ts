@@ -293,6 +293,8 @@ describe("collecting a notebook with a picture in an output", () => {
     save,
     savedLongAgo = false,
     pasted = false,
+    picture = PNG,
+    shown = 1,
   }: {
     // are the pictures in the blob store?
     store?: boolean;
@@ -300,7 +302,11 @@ describe("collecting a notebook with a picture in an output", () => {
     savedLongAgo?: boolean;
     // is there also a text cell with an image pasted into it?
     pasted?: boolean;
+    picture?: Buffer;
+    // how many cells show the picture (the file has only the first of them)
+    shown?: number;
   } = {}) {
+    const pictureSha1 = createHash("sha1").update(picture).digest("hex");
     const project_id = uuid();
     const fs: any = client.fs({ project_id, service: server.service });
     await fs.mkdir("hw", { recursive: true });
@@ -329,13 +335,21 @@ describe("collecting a notebook with a picture in an output", () => {
       output: {
         0: { name: "stdout", text: "a\nb\n" },
         1: {
-          data: { "image/png": PNG_SHA1, "text/plain": "<Figure>" },
+          data: { "image/png": pictureSha1, "text/plain": "<Figure>" },
           exec_count: 3,
         },
         2: { data: { iframe: HTML_SHA1 }, exec_count: 3 },
       },
     };
     live.set(cell);
+    for (let n = 1; n < shown; n++) {
+      live.set({
+        ...cell,
+        id: `again${n}`,
+        pos: 1 + n,
+        output: { 0: cell.output[1] },
+      });
+    }
     if (pasted) {
       live.set({
         type: "cell",
@@ -353,7 +367,7 @@ describe("collecting a notebook with a picture in an output", () => {
         name: `jupyter${DEFAULT_PROJECT_RUNTIME_HOME}/${NOTEBOOK}`,
         project_id,
       });
-      await blobs.set(PNG_SHA1, PNG);
+      await blobs.set(pictureSha1, picture);
       await blobs.set(HTML_SHA1, Buffer.from(HTML));
       blobs.close();
     }
@@ -372,7 +386,7 @@ describe("collecting a notebook with a picture in an output", () => {
         language_info: { name: "python", version: "3.12.3" },
         blob_store: {
           getBase64: (sha1) =>
-            sha1 === PNG_SHA1 ? PNG.toString("base64") : null,
+            sha1 === pictureSha1 ? picture.toString("base64") : null,
           getString: (sha1) => (sha1 === HTML_SHA1 ? HTML : null),
         },
       });
@@ -612,6 +626,63 @@ describe("collecting a notebook with a picture in an output", () => {
     await expect(flush(store)).rejects.toThrow(/over the limit/);
     expect(store.asked.length).toBe(2);
     expect(await onDisk()).toBe(before);
+  });
+
+  describe("a picture shown by three cells", () => {
+    // a store that has the picture with the given size, and the small frame
+    function pictureStore(bytes: number) {
+      const get = jest.fn(async (hash: string) =>
+        hash === PNG_SHA1 ? new Uint8Array(bytes) : Buffer.from(HTML),
+      );
+      return { get, close: () => {} };
+    }
+    const third = Math.floor(MAX_NOTEBOOK_PICTURES_BYTES / 3);
+    const asked = ({ get }: ReturnType<typeof pictureStore>) =>
+      get.mock.calls.filter(([hash]) => hash === PNG_SHA1).length;
+
+    it("counts three times, though it is loaded once", async () => {
+      const { flush, onDisk } = await closedNotebook({ shown: 3 });
+      const before = await onDisk();
+      const store = pictureStore(third + 1);
+      await expect(flush(store)).rejects.toThrow(
+        /at least 32\.0 MB, over the limit/,
+      );
+      expect(asked(store)).toBe(1);
+      expect(await onDisk()).toBe(before);
+    });
+
+    it("is saved in all three below the limit", async () => {
+      const { flush, onDisk } = await closedNotebook({ shown: 3 });
+      const bytes = third - 1024;
+      const store = pictureStore(bytes);
+      await flush(store);
+      expect(asked(store)).toBe(1);
+      const lengths = JSON.parse(await onDisk()).cells.flatMap(({ outputs }) =>
+        outputs
+          .filter(({ data }) => data?.["image/png"])
+          .map(({ data }) => Buffer.byteLength(data["image/png"], "base64")),
+      );
+      expect(lengths).toEqual([bytes, bytes, bytes]);
+    });
+
+    it("counts three times when it comes from the file", async () => {
+      const { flush, onDisk } = await closedNotebook({
+        shown: 3,
+        picture: Buffer.alloc(third + 1, 7),
+        store: false,
+        save: (exported) => {
+          exported.cells[0].source = ["older"];
+          return JSON.stringify(exported);
+        },
+        savedLongAgo: true,
+      });
+      const before = await onDisk();
+      const store = pictureStore(1);
+      await expect(flush(store)).rejects.toThrow(/over the limit/);
+      expect(asked(store)).toBe(0);
+      expect(store.get).not.toHaveBeenCalled();
+      expect((await onDisk()) === before).toBe(true);
+    });
   });
 
   it("loads the pictures of one notebook at a time, over all projects", async () => {
