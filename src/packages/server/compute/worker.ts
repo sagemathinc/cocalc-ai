@@ -377,7 +377,8 @@ function previousSiteFundedVmUsageKind(
 ): "running" | "stopped" {
   if (vm.billing_state === "site-funded-running") return "running";
   if (vm.billing_state === "site-funded-stopped") return "stopped";
-  return fallback;
+  // (since a funding switch that was interrupted)
+  return switchedWhile(vm) ?? fallback;
 }
 
 async function recordSiteFundedVmInterval(
@@ -566,6 +567,14 @@ async function recordStop(
   return { vm: row ?? vm, stoppedAt: owed ? new Date(owed.at) : at };
 }
 
+const withSwitchedWhileStopped = (row: ComputeVmRow): ComputeVmRow => ({
+  ...row,
+  metadata: {
+    ...row.metadata,
+    billing: { ...row.metadata?.billing, switched_while: "stopped" },
+  },
+});
+
 /** Settles the stop that is owed, if any: before any other change of the VM's
  * billing, and before a new run. Every step can be repeated, also by several
  * workers at once (the ledger refuses the ones that come too late); a failure
@@ -586,12 +595,15 @@ async function settleStop(vm: ComputeVmRow): Promise<ComputeVmRow> {
     (row) => ({
       // Refused: a running charge was opened after this stop. Recorded as
       // such: if the VM is not running again, the next pass ends it, with an
-      // alert. (Or the billing was interrupted, and still is.)
+      // alert. (Or a funding switch was interrupted, and still is: the VM is
+      // stopped for its next try.)
       ...(billed ??
         (INTERRUPTED_BILLING_STATES.includes(row.billing_state)
           ? {}
           : { billing_state: "running" })),
-      metadata: withoutOwedStop(row),
+      metadata: withoutOwedStop(
+        switchedWhile(row) ? withSwitchedWhileStopped(row) : row,
+      ),
       ...(row.desired_state === "running"
         ? {}
         : { stopped_at: row.stopped_at ?? at }),
@@ -658,18 +670,22 @@ function observedStopAt(vm: ComputeVmRow): Date | undefined {
   return at > runStartedAt(vm) ? new Date(at) : undefined;
 }
 
-/** Billed as stopped, also in the middle of a funding switch, which then says
- * so in its first write (billing_state itself is that of the switch). */
-const billedAsStopped = (vm: ComputeVmRow) =>
+/** In the middle of a funding switch (billing_state is then that of the
+ * switch): what was billed, as the switch says in its first write. */
+const switchedWhile = (vm: ComputeVmRow): "running" | "stopped" | undefined =>
   INTERRUPTED_BILLING_STATES.includes(vm.billing_state)
-    ? vm.metadata?.billing?.switched_while === "stopped"
-    : `${vm.billing_state ?? ""}`.endsWith("stopped");
+    ? vm.metadata?.billing?.switched_while
+    : undefined;
+
+/** Billed as running, or as stopped: also in the middle of a funding switch. */
+const billedAs = (vm: ComputeVmRow, state: "running" | "stopped") =>
+  `${switchedWhile(vm) ?? vm.billing_state ?? ""}`.endsWith(state);
 
 /** A VM that doesn't run yet since it was stopped, although it may be meant to
  * (a Spot VM may have to wait for capacity). Its running charge begins with the
  * run itself. */
 const notRunningYet = (vm: ComputeVmRow) =>
-  vm.state !== "ready" && billedAsStopped(vm);
+  vm.state !== "ready" && billedAs(vm, "stopped");
 
 // A VM found stopped whose run ended without its stop being recorded: the
 // worker was lost, or failed, between the provider's stop and that write.
@@ -680,6 +696,16 @@ function stopUnrecorded(vm: ComputeVmRow): boolean {
     (hasCourseVmFunding(vm) || stoppedBillingUnsettled(vm))
   );
 }
+
+/** The provider stopped a VM that is meant to run (a Spot preemption), or the
+ * owner started it again before its unrecorded stop was found. That run ended
+ * then, however long it takes until the VM runs again: only its disk is charged
+ * meanwhile. */
+const runEndedUnasked = (vm: ComputeVmRow) =>
+  !!observedStopAt(vm) &&
+  billedAs(vm, "running") &&
+  !hasCourseVmFunding(vm) &&
+  stopUnrecorded(vm);
 
 export const STOP_UNCONFIRMED_ALERT_MS = 60 * 60_000;
 
@@ -823,7 +849,7 @@ async function reconcileVmBilling(
   if (
     billingState === "running" &&
     vm.funding_mode !== "site-funded" &&
-    billedAsStopped(vm)
+    billedAs(vm, "stopped")
   ) {
     // Not "stopped" from before the charge is opened: if the worker is lost
     // before the write below, the charge is still found, and ended.
@@ -5156,6 +5182,9 @@ async function start(vm: ComputeVmRow) {
   // (a stop still owed is of the run before this one)
   await settleStop(vm);
   let observed = await inspectAndRecordProviderComputeVm(vm);
+  // (nor is it started before the end of a run found only now is charged)
+  if (runEndedUnasked(vm))
+    vm = await settleStop((await recordStop(vm, observedStopAt(vm)!)).vm);
   let disposition = providerStartDisposition(observed.status);
   if (disposition === "provision") return await provision(vm);
   if (disposition === "wait") return;
@@ -6362,17 +6391,8 @@ async function reconcile(vm: ComputeVmRow) {
     await tellWaitingProjects(vm, waiting);
     return;
   }
-  const endedAt = observedStopAt(vm);
-  if (
-    endedAt &&
-    `${vm.billing_state ?? ""}`.endsWith("running") &&
-    !hasCourseVmFunding(vm) &&
-    stopUnrecorded(vm)
-  ) {
-    // The provider stopped the VM (a Spot preemption), or the owner started it
-    // again before its unrecorded stop was found. That run ended then, however
-    // long it takes until the VM runs again: only its disk is charged meanwhile.
-    ({ vm } = await recordStop(vm, endedAt));
+  if (runEndedUnasked(vm)) {
+    ({ vm } = await recordStop(vm, observedStopAt(vm)!));
     try {
       vm = await settleStop(vm);
     } catch (err) {

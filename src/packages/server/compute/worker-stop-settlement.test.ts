@@ -59,7 +59,10 @@ import {
   INCOMPLETE_STOP_RETRY_LIMIT,
 } from "./provider-change-modes";
 import type { ComputeVmRow } from "./types";
-import { ComputeWorkLeaseLostError } from "./work-lease";
+import {
+  ComputeWorkLeaseLostError,
+  runWithComputeWorkLease,
+} from "./work-lease";
 import {
   alertUnconfirmedComputeStops,
   closeDeletedComputeVmBilling,
@@ -67,6 +70,7 @@ import {
   enforceComputeVmFunding,
   handleComputeWork,
   meterComputeVmPublicEgress,
+  processComputeWorkWithLease,
   startComputeVmWorker,
 } from "./worker";
 
@@ -603,6 +607,42 @@ async function workOf(vm: ComputeVmRow) {
   return rows;
 }
 
+/** One piece of work as the worker does it, from its queue: an error is
+ * recorded, not thrown. Returns the work's state. */
+async function leasedWork(
+  vm: ComputeVmRow,
+  action: string,
+  at: number,
+  payload: Record<string, any> = {},
+) {
+  setTime(at);
+  const lease = { id: randomUUID(), worker_id: "worker-1", attempt: 1 };
+  await getPool().query(
+    `INSERT INTO compute_resource_work (id, resource_kind, resource_id, action,
+       idempotency_key, payload, state, attempt, locked_by, locked_at, created_at, updated_at)
+     VALUES ($1,'vm',$2,$3,$1::uuid::text,$4,'in_progress',1,'worker-1',NOW(),NOW(),NOW())`,
+    [lease.id, vm.id, action, payload],
+  );
+  await runWithComputeWorkLease(lease, () =>
+    processComputeWorkWithLease(
+      {
+        ...lease,
+        resource_kind: "vm",
+        resource_id: vm.id,
+        action,
+        idempotency_key: lease.id,
+        payload,
+      } as any,
+      "worker-1",
+    ),
+  );
+  const { rows } = await getPool().query(
+    "SELECT state FROM compute_resource_work WHERE id=$1",
+    [lease.id],
+  );
+  return rows[0].state;
+}
+
 /** The real worker, with its own selection of the VMs to reconcile, until
  * all work that is due is done. */
 async function workerLoop(vm: ComputeVmRow) {
@@ -1022,6 +1062,255 @@ describe.each(["gcp", "nebius"] as const)(
         }
       },
       120_000,
+    );
+
+    // (the switch is lost at any step while the VM runs; only then it stops)
+    it.each([
+      ["account-prepaid", "account-postpaid"],
+      ["account-prepaid", "site-funded"],
+      ["site-funded", "account-prepaid"],
+    ] as const)(
+      "that ran when its switch from %s to %s was lost: charged as running only until it stopped",
+      async (from, to) => {
+        const at = stoppedAt - 10 * MINUTE;
+        const newVm = async () => {
+          jest.useRealTimers();
+          await getPool().query("DELETE FROM compute_vms");
+          instance = "running";
+          startRefused = createRefused = undefined;
+          const vm = await spotVm(
+            from === "site-funded"
+              ? { funding_mode: from, billing_state: "site-funded-running" }
+              : {},
+          );
+          steps.length = 0;
+          return vm;
+        };
+        const ranUntil = async (vm: ComputeVmRow) =>
+          Math.max(
+            ...(await ledger(vm))
+              .filter(({ state }) => state === "running")
+              .map(({ to }) => to ?? Infinity),
+            ...(await usage(vm))
+              .filter(([kind]) => kind === "running")
+              .map((row) => row[2] as number),
+          );
+        await switchFunding(await newVm(), at, to);
+        const total = steps.length;
+        for (let n = 1; n <= total; n += 1) {
+          const vm = await newVm();
+          lostBefore = n;
+          await expect(switchFunding(vm, at, to)).rejects.toThrow(WORKER_LOST);
+          lostBefore = 0;
+          interrupt();
+          await work(vm, "reconcile", stoppedAt).catch(() => {});
+          expect(await ranUntil(vm)).toBeLessThanOrEqual(stoppedAt);
+          await switchFunding(vm, stoppedAt + 20 * MINUTE, to);
+          expect(await ranUntil(vm)).toBeLessThanOrEqual(stoppedAt);
+          expect(await getComputeVmById(vm.id)).toMatchObject({
+            funding_mode: to,
+            billing_state:
+              to === "site-funded" ? "site-funded-stopped" : "stopped",
+          });
+        }
+      },
+      120_000,
+    );
+
+    // A switch that fails, rather than being lost, isn't tried again by itself.
+    // The provider stops the VM before the switch (which doesn't see it) or
+    // after it; the next to look at the VM is a reconcile, or a start.
+    const NO_SWITCH = "nothing";
+    it.each(
+      ["the close", "the opening", NO_SWITCH].flatMap((fails) =>
+        (["before", "after"] as const).flatMap((when) =>
+          (["reconcile", "start"] as const).map(
+            (look) => [fails, when, look] as const,
+          ),
+        ),
+      ),
+    )(
+      "that ran at a switch in which %s failed, stopped %s it, found by a %s: charged as running until its end, and from its next run",
+      async (fails, when, look) => {
+        const vm = await spotVm();
+        const at = stoppedAt + (when === "before" ? 5 : -5) * MINUTE;
+        if (when === "before") interrupt();
+        if (fails !== NO_SWITCH) {
+          onStep = (name) => {
+            billingFails =
+              name ===
+              (fails === "the close"
+                ? "closeDedicatedHostPurchaseSessionForAccount"
+                : "reconcileDedicatedHostPurchaseSessionForAccount");
+          };
+          await expect(switchFunding(vm, at)).rejects.toThrow(
+            "home bay unreachable",
+          );
+          onStep = undefined;
+          billingFails = false;
+          expect(["transitioning", "closed"]).toContain(
+            (await getComputeVmById(vm.id))!.billing_state,
+          );
+        }
+        if (when === "after") interrupt();
+        const found = stoppedAt + 10 * MINUTE;
+        const back = look === "start" ? found : found + HOUR;
+        if (look === "start") {
+          startRefused = createRefused = undefined;
+          // (its last work failed: a start does nothing for a ready VM)
+          await getPool().query(
+            "UPDATE compute_vms SET state='failed' WHERE id=$1",
+            [vm.id],
+          );
+        }
+        await work(vm, look, found).catch(() => {});
+        const runs = async () =>
+          (await ledger(vm))
+            .filter(({ state, from, to }) => state === "running" && from !== to)
+            .map(({ from, to }) => [from, to]);
+        // (GCP reports when it stopped. The old funding may be closed already.)
+        const seen = provider === "gcp" ? stoppedAt : found;
+        const first = [opened, fails === "the opening" ? at : seen];
+        expect(await runs()).toEqual(
+          look === "start" ? [first, [back, null]] : [first],
+        );
+        if (look === "reconcile") {
+          // the switch is asked for again, still without capacity
+          if (fails !== NO_SWITCH) {
+            await switchFunding(vm, found + 10 * MINUTE);
+            expect(await runs()).toEqual([first]);
+          }
+          startRefused = createRefused = undefined;
+          await work(vm, "start", back);
+          expect(await runs()).toEqual([first, [back, null]]);
+        }
+      },
+      60_000,
+    );
+
+    // As the worker leaves it: the switch's work failed, so the VM is "failed"
+    // too, and nothing queues the switch again.
+    it.each(
+      ["the close", "the write after it", "the opening"].flatMap((fails) =>
+        (["before", "after"] as const).map((when) => [fails, when] as const),
+      ),
+    )(
+      "that ran at a switch whose work failed in %s, and stopped %s it: the next look ends its run, without another switch",
+      async (fails, when) => {
+        const vm = await spotVm();
+        const at = stoppedAt + (when === "before" ? 5 : -5) * MINUTE;
+        if (when === "before") interrupt();
+        const close = "closeDedicatedHostPurchaseSessionForAccount";
+        onStep = (name) => {
+          billingFails =
+            name ===
+            (fails === "the close"
+              ? close
+              : fails === "the opening"
+                ? "reconcileDedicatedHostPurchaseSessionForAccount"
+                : undefined);
+          if (fails === "the write after it" && name === close)
+            beforeLockedWrite = async () => {
+              beforeLockedWrite = undefined;
+              throw new Error("no database");
+            };
+        };
+        expect(
+          await leasedWork(vm, "funding_transition", at, {
+            funding_mode: "account-postpaid",
+          }),
+        ).toBe("failed");
+        onStep = undefined;
+        billingFails = false;
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          state: "failed",
+          desired_state: "running",
+          billing_state:
+            fails === "the write after it" ? "closed" : "transitioning",
+          metadata: { billing: { switched_while: "running" } },
+        });
+        if (when === "after") interrupt();
+        const found = stoppedAt + 10 * MINUTE;
+        await leasedWork(vm, "reconcile", found);
+        const seen = provider === "gcp" ? stoppedAt : found;
+        const runs = async () =>
+          (await ledger(vm))
+            .filter(({ state, from, to }) => state === "running" && from !== to)
+            .map(({ from, to }) => [from, to]);
+        const first = [[opened, fails === "the close" ? seen : at]];
+        expect(await runs()).toEqual(first);
+        // (the ledger refuses a stop from before the close; that it stopped is
+        //  noted all the same)
+        const row = (await getComputeVmById(vm.id))!;
+        expect(row.metadata.pending_stop_settlement).toBeUndefined();
+        expect(
+          row.billing_state === "stopped" ||
+            row.metadata.billing.switched_while === "stopped",
+        ).toBe(true);
+        // a switch asked for later, still without capacity
+        await leasedWork(vm, "funding_transition", found + HOUR, {
+          funding_mode: "account-postpaid",
+        });
+        expect(await runs()).toEqual(first);
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          funding_mode: "account-postpaid",
+          billing_state: "stopped",
+        });
+      },
+      60_000,
+    );
+
+    it("is not started before the end of its run, found only then, is charged", async () => {
+      const vm = await spotVm({ state: "failed" });
+      interrupt();
+      startRefused = createRefused = undefined;
+      billingFails = true;
+      await expect(work(vm, "start", stoppedAt + 10 * MINUTE)).rejects.toThrow(
+        "home bay unreachable",
+      );
+      expect(runsSent).toBe(0);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        metadata: { pending_stop_settlement: { at: expect.any(String) } },
+      });
+    });
+
+    // (the instance is started again, or a new one is created)
+    it.each(["stopped", "missing"] as const)(
+      "whose switch to the site's cost was lost, and that runs again (its instance is %s) before anything else: recorded as stopped until then",
+      async (gone) => {
+        const vm = await spotVm();
+        interrupt();
+        await work(vm, "reconcile", stoppedAt).catch(() => {});
+        // (the row says that the site pays, but nothing more was billed)
+        const at = stoppedAt + HOUR;
+        let closed = false;
+        onStep = (name) => {
+          if (name === "closeDedicatedHostPurchaseSessionForAccount") {
+            if (closed) billingFails = true;
+            closed = true;
+          }
+        };
+        await expect(switchFunding(vm, at, "site-funded")).rejects.toThrow(
+          "home bay unreachable",
+        );
+        onStep = undefined;
+        billingFails = false;
+        expect(await getComputeVmById(vm.id)).toMatchObject({
+          funding_mode: "site-funded",
+          billing_state: "transitioning",
+        });
+        instance = gone;
+        startRefused = createRefused = undefined;
+        const back = at + 10 * MINUTE;
+        await work(vm, "start", back);
+        const next = back + 10 * MINUTE;
+        setTime(next);
+        await enforceComputeVmFunding();
+        expect((await usage(vm)).filter((row) => row[1] !== row[2])).toEqual([
+          ["stopped", at, back],
+          ["running", back, next],
+        ]);
+      },
     );
 
     it("whose switch was lost, and then runs again: charged as running from then", async () => {
