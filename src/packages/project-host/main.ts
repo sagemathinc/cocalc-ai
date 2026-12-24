@@ -202,7 +202,6 @@ import {
 } from "@cocalc/project-runner/run/runtime-uid-monitor";
 import { initProjectDocumentActivityService } from "./document-activity-service";
 import { initProjectChatSessionService } from "./project-chat-session-service";
-import { initProjectEditJournalService } from "./edit-journal-service";
 import { initProjectArchiveInfoService } from "./archive-info-service";
 import {
   getProjectHostEventLoopStallStatus,
@@ -1568,7 +1567,6 @@ export async function main(
   );
   const artifactCatalog = startArtifactCatalog(artifactCatalogFilesystem);
   const fsServer = await initFsServer({ client: conatClient });
-  const editJournalService = await initProjectEditJournalService(conatClient);
 
   logger.info("HTTP static + customize + API wiring");
   await initHttp({ app, conatClient });
@@ -1765,7 +1763,6 @@ export async function main(
     // Keep the catalog's exclusive lease until process exit: filesystem calls
     // already in flight may still complete after the service stops accepting.
     artifactCatalog.stop();
-    editJournalService?.close?.();
     stopProvisionedInventoryReporter();
     projectTouchService?.close?.();
     projectStorageInfoService?.close?.();

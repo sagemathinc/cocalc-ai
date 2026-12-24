@@ -245,6 +245,17 @@ export interface ManagedComputeProviderAdapter {
   /** Delete only the instance, keeping its disks and address. Providers
    * without this cannot replace an instance. */
   deleteInstanceOnly?(runtime: HostRuntime, creds: any): Promise<void>;
+  /** For providers whose stopped VMs keep their boot disk, and only for
+   * deleteProviderComputeServerForGood, which has the rules. */
+  readonly bootDisk?: {
+    /** The disks with this id, or exactly this name. Throws when the provider can't
+     * be asked or can't see where they would be: never "none" then. */
+    find(
+      disk: { id?: string; name: string },
+      creds: any,
+    ): Promise<{ id: string; name: string }[]>;
+    delete(id: string, creds: any): Promise<void>;
+  };
   /** Install the managed SSH key set on a running Linux or Windows VM. */
   ensureSshAccess(
     vm: ComputeVmRow,
