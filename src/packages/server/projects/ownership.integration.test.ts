@@ -194,6 +194,34 @@ describe("project ownership transfer integration", () => {
     await getPool().end();
   });
 
+  it("account deletion skips deleted collaborators", async () => {
+    await seedAccounts();
+    await getPool().query(
+      "UPDATE accounts SET deleted=TRUE WHERE account_id=$1",
+      [EXISTING_OWNER],
+    );
+    await seedProject({
+      project_id: OWNED_PROJECT,
+      title: "The newest collaborator is gone",
+      users: {
+        [ACCOUNT_DELETING]: { group: "owner" },
+        [TRANSFER_TARGET]: { group: "collaborator" },
+        [EXISTING_OWNER]: { group: "collaborator" },
+      },
+      last_active: {
+        [TRANSFER_TARGET]: "2026-05-16T12:20:00.000Z",
+        [EXISTING_OWNER]: "2026-05-16T12:40:00.000Z",
+      },
+    });
+    const { disposeOwnedProjectsForAccountDeletion } =
+      await import("./ownership");
+    await disposeOwnedProjectsForAccountDeletion(ACCOUNT_DELETING);
+    expect((await projectUsers(OWNED_PROJECT))[TRANSFER_TARGET]?.group).toBe(
+      "owner",
+    );
+    expect(hardDeleteProjectMock).not.toHaveBeenCalled();
+  });
+
   it("account deletion transfers shared projects and refreshes old/new owner projections", async () => {
     await seedAccounts();
     const initialUsers = {

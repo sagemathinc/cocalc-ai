@@ -74,6 +74,13 @@ jest.mock("@cocalc/backend/logger", () => ({
   })),
 }));
 
+const getClusterAccountsByIdsMock = jest.fn();
+jest.mock("@cocalc/server/inter-bay/accounts", () => ({
+  __esModule: true,
+  getClusterAccountsByIds: (...args: any[]) =>
+    getClusterAccountsByIdsMock(...args),
+}));
+
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const assertOwnershipRecipientMock = jest.fn();
 jest.mock("./ownership-recipient", () => ({
@@ -127,6 +134,11 @@ describe("project ownership", () => {
     publishProjectAccountFeedEventsBestEffortMock.mockResolvedValue(undefined);
     syncProjectUsersOnHostMock.mockResolvedValue(undefined);
     assertOwnershipRecipientMock.mockReset().mockResolvedValue(undefined);
+    getClusterAccountsByIdsMock
+      .mockReset()
+      .mockImplementation(async (account_ids: string[]) =>
+        account_ids.map((account_id) => ({ account_id })),
+      );
   });
 
   function mockLockedProject(overrides: Record<string, any> = {}) {
@@ -393,7 +405,7 @@ describe("project ownership", () => {
   it("chooses the most recently active collaborator for ownership transfer", async () => {
     const { chooseProjectOwnershipTransferTarget } =
       await import("./ownership");
-    expect(
+    await expect(
       chooseProjectOwnershipTransferTarget(
         {
           [OWNER_ID]: { group: "owner" },
@@ -406,13 +418,13 @@ describe("project ownership", () => {
           [COLLABORATOR_ID]: "2026-05-16T11:00:00.000Z",
         },
       ),
-    ).toBe(OTHER_COLLABORATOR_ID);
+    ).resolves.toBe(OTHER_COLLABORATOR_ID);
   });
 
   it("uses account id as the transfer tie-breaker when activity is unavailable", async () => {
     const { chooseProjectOwnershipTransferTarget } =
       await import("./ownership");
-    expect(
+    await expect(
       chooseProjectOwnershipTransferTarget(
         {
           [OWNER_ID]: { group: "owner" },
@@ -421,7 +433,91 @@ describe("project ownership", () => {
         },
         OWNER_ID,
       ),
-    ).toBe(COLLABORATOR_ID);
+    ).resolves.toBe(COLLABORATOR_ID);
+  });
+
+  describe("a new owner", () => {
+    const choose = async (
+      accounts: { account_id: string; banned?: boolean }[],
+    ) => {
+      getClusterAccountsByIdsMock.mockResolvedValue(accounts);
+      const { chooseProjectOwnershipTransferTarget } =
+        await import("./ownership");
+      // OTHER_COLLABORATOR_ID was active last
+      return await chooseProjectOwnershipTransferTarget(
+        {
+          [OWNER_ID]: { group: "owner" },
+          [COLLABORATOR_ID]: { group: "collaborator" },
+          [OTHER_COLLABORATOR_ID]: { group: "collaborator" },
+        },
+        OWNER_ID,
+        {
+          [OTHER_COLLABORATOR_ID]: "2026-05-16T12:00:00.000Z",
+          [COLLABORATOR_ID]: "2026-05-16T11:00:00.000Z",
+        },
+      );
+    };
+
+    it("is never a deleted account", async () => {
+      expect(await choose([{ account_id: COLLABORATOR_ID }])).toBe(
+        COLLABORATOR_ID,
+      );
+      expect(await choose([])).toBeUndefined();
+    });
+
+    it("is a banned account only if there is nobody else", async () => {
+      const banned = { account_id: OTHER_COLLABORATOR_ID, banned: true };
+      expect(await choose([banned, { account_id: COLLABORATOR_ID }])).toBe(
+        COLLABORATOR_ID,
+      );
+      expect(await choose([banned])).toBe(OTHER_COLLABORATOR_ID);
+    });
+
+    it("is needed to leave: a project isn't deleted instead of transferred", async () => {
+      getClusterAccountsByIdsMock.mockResolvedValue([]);
+      poolQueryMock.mockResolvedValueOnce({
+        rows: [
+          projectRow({
+            [OWNER_ID]: { group: "owner" },
+            [COLLABORATOR_ID]: { group: "collaborator" },
+          }),
+        ],
+      });
+      const { leaveOrDeleteProjectForAccount } = await import("./ownership");
+      await expect(
+        leaveOrDeleteProjectForAccount({
+          account_id: OWNER_ID,
+          project_id: PROJECT_ID,
+        }),
+      ).resolves.toMatchObject({
+        action: "error",
+        error: expect.stringContaining("collaborators"),
+      });
+      expect(hardDeleteProjectMock).not.toHaveBeenCalled();
+    });
+
+    it("is not chosen, and nothing is deleted, if the accounts can't be looked up", async () => {
+      getClusterAccountsByIdsMock.mockRejectedValue(new Error("seed offline"));
+      poolQueryMock.mockResolvedValueOnce({
+        rows: [
+          projectRow({
+            [OWNER_ID]: { group: "owner" },
+            [COLLABORATOR_ID]: { group: "collaborator" },
+          }),
+        ],
+      });
+      const { leaveOrDeleteProjectForAccount } = await import("./ownership");
+      await expect(
+        leaveOrDeleteProjectForAccount({
+          account_id: OWNER_ID,
+          project_id: PROJECT_ID,
+        }),
+      ).resolves.toMatchObject({
+        action: "error",
+        error: expect.stringContaining("seed offline"),
+      });
+      expect(hardDeleteProjectMock).not.toHaveBeenCalled();
+    });
   });
 
   it("hard-deletes owner-only projects during account deletion", async () => {
