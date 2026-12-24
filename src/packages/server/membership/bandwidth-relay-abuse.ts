@@ -15,7 +15,7 @@ import {
   getProjectOwnerAccountId,
   getProjectUserAccountIds,
 } from "./project-usage";
-import { resolveMembershipForAccount } from "./resolve";
+import { resolveRuntimeMembership } from "./runtime-resolution";
 
 const logger = getLogger("server:membership:bandwidth-relay-abuse");
 const DEFAULT_NEW_ACCOUNT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -164,7 +164,7 @@ export async function handleProjectBandwidthRelayEvidence({
   const [account, membership, ownerAccountId, projectUserAccountIds] =
     await Promise.all([
       getClusterAccountById(account_id),
-      resolveMembershipForAccount(account_id),
+      resolveRuntimeMembership(account_id),
       getProjectOwnerAccountId(project_id),
       getProjectUserAccountIds(project_id),
     ]);
