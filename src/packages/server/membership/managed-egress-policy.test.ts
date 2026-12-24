@@ -6,7 +6,7 @@
 const getProjectUsageAccountIdMock = jest.fn();
 const getManagedEgressUsageForAccountMock = jest.fn();
 const getManagedEgressCategoryUsageForAccountMock = jest.fn();
-const resolveMembershipForAccountMock = jest.fn();
+const resolveRuntimeMembershipMock = jest.fn();
 const getManagedEgressCategoryBlockedUntilMock = jest.fn();
 const maybeNotifyManagedEgressLimitMock = jest.fn();
 
@@ -26,9 +26,9 @@ jest.mock("@cocalc/server/notifications/managed-egress", () => ({
     maybeNotifyManagedEgressLimitMock(...args),
 }));
 
-jest.mock("./resolve", () => ({
-  resolveMembershipForAccount: (...args: any[]) =>
-    resolveMembershipForAccountMock(...args),
+jest.mock("./runtime-resolution", () => ({
+  resolveRuntimeMembership: (...args: any[]) =>
+    resolveRuntimeMembershipMock(...args),
 }));
 
 describe("getManagedProjectEgressPolicy", () => {
@@ -52,13 +52,13 @@ describe("getManagedProjectEgressPolicy", () => {
       category: "file-download",
       allowed: true,
     });
-    expect(resolveMembershipForAccountMock).not.toHaveBeenCalled();
+    expect(resolveRuntimeMembershipMock).not.toHaveBeenCalled();
     expect(getManagedEgressUsageForAccountMock).not.toHaveBeenCalled();
   });
 
   it("blocks managed egress when the 5-hour window is already over limit", async () => {
     getProjectUsageAccountIdMock.mockResolvedValue("account-1");
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {
@@ -91,7 +91,7 @@ describe("getManagedProjectEgressPolicy", () => {
       managed_egress_5h_bytes: 1200,
       egress_5h_bytes: 1000,
     });
-    expect(resolveMembershipForAccountMock).toHaveBeenCalledWith("account-1");
+    expect(resolveRuntimeMembershipMock).toHaveBeenCalledWith("account-1");
     expect(getManagedEgressUsageForAccountMock).toHaveBeenCalledWith({
       account_id: "account-1",
       limit5h: 1000,
@@ -100,7 +100,7 @@ describe("getManagedProjectEgressPolicy", () => {
   });
 
   it("uses the explicitly attributed account when provided", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {},
@@ -133,9 +133,7 @@ describe("getManagedProjectEgressPolicy", () => {
       managed_egress_7d_bytes: 300,
     });
     expect(getProjectUsageAccountIdMock).not.toHaveBeenCalled();
-    expect(resolveMembershipForAccountMock).toHaveBeenCalledWith(
-      "collaborator-1",
-    );
+    expect(resolveRuntimeMembershipMock).toHaveBeenCalledWith("collaborator-1");
     expect(getManagedEgressUsageForAccountMock).toHaveBeenCalledWith({
       account_id: "collaborator-1",
       limit5h: 1000,
@@ -144,7 +142,7 @@ describe("getManagedProjectEgressPolicy", () => {
   });
 
   it("allows account-attributed interactive egress without a project id", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {
@@ -254,7 +252,7 @@ describe("getManagedProjectEgressPolicy", () => {
   });
 
   it("uses a per-account control-plane override instead of the site default", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {},
@@ -295,7 +293,7 @@ describe("getManagedProjectEgressPolicy", () => {
 
   it("fails, rather than silently applying the site default, if membership lookup fails", async () => {
     // e.g. 108 GB used under a 200 GB override: the 100 GB default would block
-    resolveMembershipForAccountMock.mockRejectedValue(new Error("db down"));
+    resolveRuntimeMembershipMock.mockRejectedValue(new Error("db down"));
     getManagedEgressCategoryUsageForAccountMock.mockResolvedValue({
       bytes_5h: 0,
       bytes_7d: 108_000_000_000,
@@ -309,7 +307,7 @@ describe("getManagedProjectEgressPolicy", () => {
       }),
     ).rejects.toThrow("db down");
     // not cached: the next check retries
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {},
@@ -324,7 +322,7 @@ describe("getManagedProjectEgressPolicy", () => {
   });
 
   it("waits for the latest recovery when both control-plane windows are exceeded", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "free",
       source: "default",
       entitlements: {},
@@ -378,7 +376,7 @@ describe("getManagedProjectEgressPolicy", () => {
 
   it("uses the fixed membership window reset as blocked_until and notifies the shared pool", async () => {
     const resetAt = new Date("2026-10-19T00:00:00.000Z");
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {},
@@ -415,7 +413,7 @@ describe("getManagedProjectEgressPolicy", () => {
   });
 
   it("coalesces and briefly caches identical account policy checks", async () => {
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {},
@@ -447,14 +445,14 @@ describe("getManagedProjectEgressPolicy", () => {
     await expect(getManagedProjectEgressPolicy(options)).resolves.toEqual(
       first,
     );
-    expect(resolveMembershipForAccountMock).toHaveBeenCalledTimes(1);
+    expect(resolveRuntimeMembershipMock).toHaveBeenCalledTimes(1);
     expect(getManagedEgressUsageForAccountMock).toHaveBeenCalledTimes(1);
   });
 
   it("uses the later fixed reset when both shared windows are exceeded", async () => {
     const reset5h = new Date("2026-10-19T02:00:00.000Z");
     const reset7d = new Date("2026-10-23T00:00:00.000Z");
-    resolveMembershipForAccountMock.mockResolvedValue({
+    resolveRuntimeMembershipMock.mockResolvedValue({
       class: "pro",
       source: "subscription",
       entitlements: {},

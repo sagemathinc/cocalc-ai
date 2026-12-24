@@ -6,7 +6,7 @@
 import { getEffectiveMembershipUsageLimits } from "@cocalc/server/membership/effective-limits";
 import { getManagedCpuUsageForAccount } from "@cocalc/server/membership/managed-cpu";
 import { getProjectUsageAccountId } from "@cocalc/server/membership/project-usage";
-import { resolveMembershipForAccount } from "@cocalc/server/membership/resolve";
+import { resolveRuntimeMembership } from "@cocalc/server/membership/runtime-resolution";
 import LRU from "lru-cache";
 
 const POLICY_CACHE_TTL_MS = 30_000;
@@ -35,7 +35,7 @@ export interface ManagedProjectCpuPolicy {
 async function computeManagedProjectCpuPolicy(
   account_id: string,
 ): Promise<ManagedProjectCpuPolicy> {
-  const resolution = await resolveMembershipForAccount(account_id);
+  const resolution = await resolveRuntimeMembership(account_id);
   const effectiveLimits = getEffectiveMembershipUsageLimits(resolution);
   const cpu_5h_seconds = effectiveLimits.cpu_5h_seconds;
   const cpu_7d_seconds = effectiveLimits.cpu_7d_seconds;

@@ -1619,6 +1619,54 @@ describe("project conversations with members across bays", () => {
   });
 });
 
+describe("limits of an account whose project is on the other bay", () => {
+  it("come from the account's home bay", async () => {
+    const payer = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "payer",
+    });
+    const host = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "project-creator",
+    });
+    payer.client = await client(payer);
+    host.client = await client(host);
+    const project_id = await createProject(host.client, "paid-elsewhere");
+    await invite(host, payer, project_id);
+    await host.client.call("projects.transferProjectOwnership", {
+      project_id,
+      from_account_id: host.account_id,
+      to_account_id: payer.account_id,
+    });
+    assert.equal(await owningBay(project_id), ATTACHED);
+    await runInBay(
+      cluster,
+      SEED,
+      `const { setAccountEntitlementOverrideLocal } = server("membership/entitlement-overrides.js");
+       await setAccountEntitlementOverrideLocal({
+         account_id: ${JSON.stringify(payer.account_id)},
+         actor_account_id: ${JSON.stringify(payer.account_id)},
+         override: { usage_limits: {
+           cpu_5h_seconds: { mode: "set", value: 7654321 },
+           egress_5h_bytes: { mode: "set", value: 7654321000 },
+         } },
+         reason: "multibay limits test",
+       });`,
+    );
+    const limits = await runInBay(
+      cluster,
+      ATTACHED,
+      `const { getManagedProjectCpuPolicy } = server("membership/managed-cpu-policy.js");
+       const { getManagedProjectEgressPolicy } = server("membership/managed-egress-policy.js");
+       const project_id = ${JSON.stringify(project_id)};
+       const cpu = await getManagedProjectCpuPolicy({ project_id });
+       const egress = await getManagedProjectEgressPolicy({ project_id, category: "file-download" });
+       return [cpu.account_id, cpu.cpu_5h_seconds, egress.egress_5h_bytes];`,
+    );
+    assert.deepEqual(limits, [payer.account_id, 7654321, 7654321000]);
+  });
+});
+
 describe("account deletion with a project on the other bay", () => {
   it("gives the project to its collaborator, on the project's bay", async () => {
     const leaving = await createAccount(cluster, {

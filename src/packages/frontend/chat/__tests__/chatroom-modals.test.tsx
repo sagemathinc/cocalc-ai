@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { message } from "antd";
 import { ChatRoomModals, getDefaultForkName } from "../chatroom-modals";
 import userEvent from "@testing-library/user-event";
 
@@ -128,6 +129,37 @@ describe("chatroom fork modal defaults", () => {
     await waitFor(() => {
       expect(screen.queryByText("Fork chat")).toBeNull();
     });
+  });
+
+  it("says why a chat was not forked, and stays open", async () => {
+    const error = jest
+      .spyOn(message, "error")
+      .mockReturnValue(undefined as any);
+    const reason = "Nothing was copied: your choice could not be saved.";
+    let handlers: any;
+    render(
+      <ChatRoomModals
+        actions={
+          {
+            forkThread: jest.fn().mockRejectedValue(Error(reason)),
+            getThreadMetadata: jest.fn(() => ({})),
+          } as any
+        }
+        path="project/chat/test.chat"
+        onHandlers={(next) => {
+          handlers = next;
+        }}
+      />,
+    );
+    await waitFor(() => expect(handlers?.openForkModal).toBeDefined());
+    act(() => handlers.openForkModal("thread-1", "Original chat", true));
+    const button = await screen.findByRole("button", { name: "Fork" });
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith(`Failed to fork chat. ${reason}`),
+    );
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    error.mockRestore();
   });
 
   it("defaults Codex thread exports to including Codex context and shows a warning when disabled", async () => {
