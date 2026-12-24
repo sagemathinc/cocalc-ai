@@ -10,6 +10,8 @@ jest.mock("@cocalc/conat/project/jupyter/live-run", () => ({
     set: (key, value) => mockSnapshots.set(key, value),
     getAll: () => Object.fromEntries(mockSnapshots),
     delete: (key) => mockSnapshots.delete(key),
+    has: (key) => mockSnapshots.has(key),
+    on: () => {},
     close: () => {},
   }),
 }));
