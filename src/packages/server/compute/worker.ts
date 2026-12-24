@@ -241,6 +241,7 @@ import {
 import type { ComputeVolumeUpdates } from "./volume-db";
 import {
   computeVolumeBillingOwed,
+  computeVolumeNeverCharged,
   computeVolumeGrowthCancelled,
   computeVolumeGrowthPaused,
   computeVolumeTermsUnapplied,
@@ -1120,9 +1121,9 @@ async function reconcileVolumeBilling(volume: ComputeVolumeRow) {
 }
 
 /** The account's purchase for the volume's current terms, opened (or kept)
- * from when they began: ready_at for the first, the time of the change for any
- * later one, kept across retries. False if it was refused, as these terms are
- * over. */
+ * from when they began: the time of the change, kept across retries. The first one
+ * begins when it is opened. (If the reply to that was lost, it is kept as it is.)
+ * False if it was refused, as these terms are over. */
 async function openVolumePurchase(volume: ComputeVolumeRow): Promise<boolean> {
   const rate = volume.metadata?.billing?.rate;
   if (!rate?.hourly_cost_usd || !rate?.pricing_snapshot) {
@@ -1142,7 +1143,9 @@ async function openVolumePurchase(volume: ComputeVolumeRow): Promise<boolean> {
     funding_lane: fundingLane(volume),
     hourly_cost_usd: rate.hourly_cost_usd,
     pricing_snapshot: rate.pricing_snapshot,
-    started_at: volumeBillingTermsStart(volume),
+    started_at: computeVolumeNeverCharged(volume)
+      ? new Date()
+      : volumeBillingTermsStart(volume),
     terms_version: volumeBillingTermsVersion(volume),
   });
 }
@@ -1193,7 +1196,10 @@ export async function enqueueVolumeBillingFollowUps(volumeId: string) {
       idempotency_key: `switch:${volume.id}:${pending}:${Date.now()}`,
       payload: { funding_mode: pending },
     });
-  } else if (computeVolumeTermsUnbilled(volume)) {
+  } else if (
+    computeVolumeTermsUnbilled(volume) ||
+    computeVolumeNeverCharged(volume)
+  ) {
     await enqueueComputeWork({
       resource_kind: "volume",
       resource_id: volume.id,
@@ -1239,7 +1245,11 @@ async function closeVolumeBilling(
       : version;
   await renewCurrentComputeWorkLease();
   const site = volume.funding_mode === "site-funded";
-  if (!site && computeVolumeTermsUnbilled(volume)) {
+  if (
+    !site &&
+    computeVolumeTermsUnbilled(volume) &&
+    !computeVolumeNeverCharged(volume)
+  ) {
     // (what is still owed is charged first, from its own start: the time
     //  until `at` isn't left at the old rate, or uncharged. Refused if an
     //  earlier try has already ended these terms)
@@ -2184,7 +2194,7 @@ export async function enforceComputeVolumeFunding({
         volume.billing_state === "transitioning" ||
         volume.billing_state === "closed";
       // (a new volume whose first charge was never opened)
-      const uncharged = volume.billing_state === "pending";
+      const uncharged = computeVolumeNeverCharged(volume);
       // (both at once: billing closed while another request waits; the older
       //  of the two ages, so neither hides the other)
       const since = outstanding

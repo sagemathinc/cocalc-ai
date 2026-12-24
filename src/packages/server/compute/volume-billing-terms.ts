@@ -80,7 +80,7 @@ export function volumeFundingSwitchPending(volume: ComputeVolumeRow): boolean {
 export const VOLUME_BILLING_UNBILLED = "unbilled";
 
 /** The current terms have no purchase yet (nor, for the site, a record): a
- * new volume or rate, billing left closed, or a recorded switch (a requested one is
+ * new rate, billing left closed, or a recorded switch (a requested one is
  * "transitioning" too, but the old funding's purchase is still open). Nothing
  * is owed before the volume is ready, nor once a deleted volume's billing is
  * closed. */
@@ -89,16 +89,22 @@ export function computeVolumeTermsUnbilled(volume: ComputeVolumeRow): boolean {
   switch (volume.billing_state) {
     case "closed":
       return !volume.deleted_at;
-    case "pending": // (its first purchase couldn't be opened)
     case VOLUME_BILLING_UNBILLED:
       return true;
     case "transitioning":
-      // (or it was requested before the first purchase, which is still owed)
-      if (!volumeFundingSwitchPending(volume) || !volume.billing_updated_at)
-        return true;
+      if (!volumeFundingSwitchPending(volume)) return true;
   }
   return computeVolumeTermsUnapplied(volume);
 }
+
+/** Ready, and nothing was ever charged for it: its first purchase couldn't be opened
+ * yet. It begins when it is opened, and the time before isn't charged, since that
+ * delay isn't its owner's doing. So nothing is owed for it. */
+export const computeVolumeNeverCharged = (volume: ComputeVolumeRow): boolean =>
+  !!volume.ready_at &&
+  !volume.billing_updated_at &&
+  volume.funding_mode !== "site-funded" &&
+  !volume.metadata?.billing?.course_funding;
 
 /** A change of rate, size or funding that billing hasn't recorded yet. Only
  * the current terms and their start are kept, so another change now would

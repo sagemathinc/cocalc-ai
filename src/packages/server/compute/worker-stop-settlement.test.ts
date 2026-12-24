@@ -4358,6 +4358,67 @@ describe("a deleted VM whose billing was not closed", () => {
     },
   );
 
+  // The switch closed nothing: the charge that was open still is. Then the VM's stop
+  // can't be charged at first, and its disk is deleted a day after that.
+  it.each([
+    ["running", "on_demand"],
+    ["stopped", "on_demand"],
+    ["stopped", "spot"],
+  ])(
+    "deleted in the middle of a funding switch that found it %s (%s): its run ends once, at its first stop, its disk at the slow delete",
+    async (switched_while, pricing) => {
+      const vm = await runningVm("gcp", {
+        state: "ready",
+        desired_state: "running",
+        desired_pricing_model: pricing as any,
+        effective_pricing_model: pricing as any,
+        metadata: { billing: { running_rates: { [pricing]: rate("1") } } },
+      });
+      const stopped = switched_while === "stopped";
+      if (stopped) {
+        instance = "stopped";
+        if (pricing === "on_demand") {
+          await getPool().query(
+            "UPDATE compute_vms SET desired_state='stopped', state='stopping' WHERE id=$1",
+            [vm.id],
+          );
+          await work(vm, "stop", stoppedAt);
+        } else {
+          // (interrupted by the provider, and still without capacity)
+          await work(vm, "reconcile", stoppedAt);
+        }
+      }
+      billingFails = true;
+      expect(
+        await leasedWork(vm, "funding_transition", deletedAt - MINUTE, {
+          funding_mode: "account-postpaid",
+        }),
+      ).not.toBe("done");
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        funding_mode: "account-prepaid",
+        billing_state: "transitioning",
+        metadata: { billing: { switched_while } },
+      });
+      const gone = deletedAt + DAY;
+      duringDelete = () => setTime(gone);
+      await expect(remove(vm)).rejects.toThrow("home bay unreachable");
+      expect(await ledger(vm)).toHaveLength(stopped ? 2 : 1);
+      billingFails = false;
+      await work(vm, "delete", gone + HOUR);
+      expect(deletesSent).toBe(1);
+      expect(await getComputeVmById(vm.id)).toMatchObject({
+        state: "deleted",
+        billing_state: "closed",
+      });
+      expect(
+        (await ledger(vm)).map(({ state, from, to }) => ({ state, from, to })),
+      ).toEqual([
+        { state: "running", from: opened, to: stopped ? stoppedAt : deletedAt },
+        { state: "stopped", from: stopped ? stoppedAt : deletedAt, to: gone },
+      ]);
+    },
+  );
+
   it.each([
     ["asked for by a person, with a home volume", true, true],
     ["automatic, without a home volume", false, false],

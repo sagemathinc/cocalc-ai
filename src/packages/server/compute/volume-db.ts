@@ -884,7 +884,7 @@ export async function beginComputeVolumeFundingTransition(
        AND (funding_mode = $2
          OR metadata#>>'{billing,pending_funding_mode}' = $2
          OR ready_at IS NULL
-         OR (COALESCE(billing_state,'') NOT IN ('pending','transitioning','closed')
+         OR (COALESCE(billing_state,'') NOT IN ('transitioning','closed')
            AND COALESCE(metadata#>>'{billing,rate_since}','') IN
              ('',COALESCE(metadata#>>'{billing,rate_applied_since}',''))))
      RETURNING *`,

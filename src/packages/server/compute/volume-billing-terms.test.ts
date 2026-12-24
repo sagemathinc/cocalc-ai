@@ -5,6 +5,7 @@
 
 import {
   computeVolumeBillingOwed,
+  computeVolumeNeverCharged,
   computeVolumeTermsUnbilled,
   volumeBillingTermsStart,
   volumeBillingTermsVersion,
@@ -90,31 +91,10 @@ describe("what billing still owes", () => {
     ["a requested switch", {}, { ...applied, ...switching }, false, true],
     [
       "a requested switch, marked on the row",
-      { billing_state: "transitioning", billing_updated_at: t1 },
-      { ...applied, ...switching },
-      false,
-      true,
-    ],
-    [
-      "the same, before anything was charged",
       { billing_state: "transitioning" },
       { ...applied, ...switching },
-      true,
-      true,
-    ],
-    [
-      "a new volume, not charged yet",
-      { billing_state: "pending" },
-      {},
-      true,
-      true,
-    ],
-    [
-      "a new volume, not ready yet",
-      { billing_state: "pending", ready_at: null },
-      {},
       false,
-      false,
+      true,
     ],
     [
       "a recorded switch",
@@ -178,5 +158,31 @@ describe("what billing still owes", () => {
     // (a course volume's billing is its slices')
     volume.metadata.billing = { ...billing, course_funding: {} };
     expect(computeVolumeBillingOwed(volume)).toBe(false);
+  });
+});
+
+describe("computeVolumeNeverCharged", () => {
+  it.each([
+    ["ready, its first charge missing", {}, true],
+    ["on the account's credit", { funding_mode: "account-postpaid" }, true],
+    ["not ready yet", { ready_at: null }, false],
+    ["charged", { billing_updated_at: t1 }, false],
+    ["paid by the site", { funding_mode: "site-funded" }, false],
+    [
+      "paid by a course",
+      { metadata: { billing: { course_funding: {} } } },
+      false,
+    ],
+  ])("%s", (_what, set, never) => {
+    expect(
+      computeVolumeNeverCharged({
+        ready_at: t0,
+        billing_updated_at: null,
+        billing_state: "pending",
+        funding_mode: "account-prepaid",
+        metadata: { billing: {} },
+        ...set,
+      } as any),
+    ).toBe(never);
   });
 });
