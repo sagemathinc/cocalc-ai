@@ -287,6 +287,94 @@ describe("a stop that can't save", () => {
     expect(alerts()).toHaveLength(1);
   });
 
+  const FAILED = "without a last save of its /home, which had failed. Changes";
+  const USED_UP = "to save without credit was used up. Changes";
+  test.each([
+    ["it failed", "no-credit", "stop_attempts=1", FAILED, USED_UP],
+    [
+      "no time was left for one",
+      "no-credit",
+      "stop_attempts=0",
+      USED_UP,
+      FAILED,
+    ],
+    // (the tries of an earlier server's stop aren't this one's)
+    [
+      "an earlier one failed",
+      "no-credit",
+      "stop_instance='x'",
+      USED_UP,
+      FAILED,
+    ],
+    [
+      "someone else gave it up before",
+      "discarded",
+      "stop_attempts=0, discard_agreed_by=gen_random_uuid()",
+      "without a last save of its /home. Changes",
+      "credit",
+    ],
+  ])(
+    "lost changes are told with what became of the last save: %s",
+    async (_, because, row, says, not) => {
+      const { vm } = await saved();
+      await setVolume(vm, STOP);
+      await setVolume(
+        vm,
+        `${row}, released_instance=restored_instance, restored_instance=NULL,
+         released_because='${because}'`,
+      );
+      await tellCloudHomeOwners();
+      const [{ kind, text }, ...more] = await told(vm);
+      expect(more).toEqual([]);
+      expect(kind).toBe("changes-lost");
+      expect(text).toContain(says);
+      expect(text).not.toContain(not);
+    },
+  );
+
+  test("after the day's extra try: told in advance, once the VM is paid again", async () => {
+    const { vm } = await saved();
+    const day = (ago = 0) =>
+      `to_char((NOW() AT TIME ZONE 'UTC') - interval '${ago} days', 'YYYY-MM-DD')`;
+    const used = (ago = 0) =>
+      `unpaid_day=${day(ago)}, unpaid_try_day=${day(ago)}, unpaid_ms=3600000`;
+    const unpaid = "unpaid_instance=restored_instance, unpaid_counted_at=NOW()";
+    // the time of the day is used up, but the extra try is left
+    await setVolume(vm, `unpaid_day=${day()}, unpaid_ms=3600000`);
+    await tellCloudHomeOwners();
+    // that of yesterday doesn't matter
+    await setVolume(vm, used(1));
+    await tellCloudHomeOwners();
+    // the stop itself, which is told in its own words if its save fails
+    await setVolume(vm, `${STOP}, ${unpaid}, ${used()}`);
+    await tellCloudHomeOwners();
+    expect(await told(vm)).toEqual([]);
+    // credit was added, and the VM started again
+    await setVolume(
+      vm,
+      "stop_instance=NULL, stop_id=NULL, stop_attempts=0, unpaid_counted_at=NULL",
+    );
+    for (let i = 0; i < 2; i++) await tellCloudHomeOwners();
+    await toldBefore(vm, 23);
+    await tellCloudHomeOwners();
+    const [{ kind, title, text }, ...more] = await told(vm);
+    expect(more).toEqual([]);
+    expect(kind).toBe("no-last-save");
+    expect(title).toContain("If your credit runs out again today");
+    expect(text).toContain("before midnight UTC");
+    expect(text).toContain("The last good save was at");
+    expect(alerts()).toEqual([]);
+    // another day, on which the same happened
+    const { owner_told, unpaid_try_day } = await volumeOf(vm);
+    expect(owner_told!["no-last-save"]!.episode).toBe(unpaid_try_day);
+    await setVolume(
+      vm,
+      `owner_told=jsonb_set(owner_told, '{no-last-save,episode}', '"2026-01-01"')`,
+    );
+    await tellCloudHomeOwners();
+    expect(await kinds(vm)).toEqual(["no-last-save", "no-last-save"]);
+  });
+
   test("lost changes of a VM that was never saved", async () => {
     const { vm, server } = await firstServer();
     await restoreCloudHome(server, placement);
@@ -375,6 +463,7 @@ describe("delivery", () => {
       { why: "w".repeat(501) },
       { waits_for: "nobody" },
       { unpaid: "no" },
+      { tried: undefined },
       { last_good_save_at: "yesterday" },
       { kind: "larger-disk", sizes: null },
     ]) {

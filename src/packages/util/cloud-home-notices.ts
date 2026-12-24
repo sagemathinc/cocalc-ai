@@ -10,6 +10,8 @@ export const CLOUD_HOME_NOTICES = [
   "save-fails",
   /** its final save fails, so it isn't stopped yet */
   "stop-waits",
+  /** the next stop that day while nobody pays may be without any try to save it */
+  "no-last-save",
   /** it was stopped without that save, and changes are lost */
   "changes-lost",
   /** its next start would need a larger disk */
@@ -31,8 +33,10 @@ export interface CloudHomeNotice {
   why: string | null;
   /** who has to do something before a save is worth another try */
   waits_for: "owner" | "operator" | null;
-  /** nobody pays for the VM now */
+  /** nobody pays for the VM now, or did when it was stopped */
   unpaid: boolean;
+  /** its final save was tried in this stop */
+  tried: boolean;
   /** for larger-disk */
   sizes: {
     home_bytes: number;

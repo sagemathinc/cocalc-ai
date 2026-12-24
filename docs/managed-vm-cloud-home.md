@@ -427,7 +427,8 @@ the last good save.
   that a save that works is made. That is once per VM and day (`unpaid_try_day`), else each
   small credit that is added and used up would bring another one. **After that, a further
   stop on that day that nobody pays for ends without any try**, and what changed since the
-  timer's last good save is lost. The owner has to be told so in advance. A try that begins just before the credit ends goes on
+  timer's last good save is lost. The owner is told so in advance (`no-last-save`, see
+  [Notices](#notices)). A try that begins just before the credit ends goes on
   after it for as long.
 - **Nobody can say who pays:** the server isn't stopped, and that is asked again within
   2 minutes. An error, or no answer within 10 seconds, is the same.
@@ -463,12 +464,13 @@ This relies on the caller: a server that nobody pays for must not be started aga
 cloud `/home` before they stop the VM. It is one pass over the next 200 volumes of this
 bay, meant for a maintenance task of every minute or so. Nothing runs it yet.
 
-| Notice         | When                                                                                         | Again                                                           | Admins too                                                             |
-| -------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours    | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
-| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays   | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
-| `changes-lost` | it was stopped without that save because nobody paid, or by an agreement not the owner's own | no                                                              | if nobody paid                                                         |
-| `larger-disk`  | the next start needs a larger disk than the VM has                                           | no, once for each server                                        | no                                                                     |
+| Notice         | When                                                                                                                                          | Again                                                           | Admins too                                                             |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours                                                     | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
+| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays                                                    | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
+| `no-last-save` | the day's extra try is used, and somebody pays again: a further unpaid stop may have none                                                     | no, once for each such day                                      | no                                                                     |
+| `changes-lost` | it was stopped without that save (it failed, or there was no time left for a try) because nobody paid, or by an agreement not the owner's own | no                                                              | if nobody paid                                                         |
+| `larger-disk`  | the next start needs a larger disk than the VM has                                                                                            | no, once for each server                                        | no                                                                     |
 
 Everything is decided from the volume's row, and what was told is noted there
 (`owner_told`) after it was delivered. So a hub that was down, or a notice that couldn't

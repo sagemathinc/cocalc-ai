@@ -21,7 +21,11 @@ import type {
   CloudHomeNotice,
   CloudHomeNoticeKind,
 } from "@cocalc/util/cloud-home-notices";
-import { cloudHomeSaveHealth, type CloudHomeSaveHealth } from "./policy";
+import {
+  cloudHomeSaveHealth,
+  extraTryUsed,
+  type CloudHomeSaveHealth,
+} from "./policy";
 import { listCloudVolumes, type CloudVolume } from "./volumes";
 
 const logger = getLogger("server:compute:cloud-home:notices");
@@ -47,6 +51,7 @@ export function cloudHomeProblems(
   /** the VM's present server; null: it is deleted */
   instance: string | null,
   health: CloudHomeSaveHealth,
+  now = Date.now(),
 ): Due[] {
   const { waits_for } = health;
   if (v.restored_instance === null) {
@@ -89,6 +94,15 @@ export function cloudHomeProblems(
       admins: waits_for !== "owner",
     });
   }
+  // (while nobody pays it is too late to say so)
+  if (!unpaid && extraTryUsed(v, now)) {
+    due.push({
+      kind: "no-last-save",
+      episode: v.unpaid_try_day!,
+      lasts: false,
+      admins: false,
+    });
+  }
   if (health.needs_larger_disk) {
     due.push({
       kind: "larger-disk",
@@ -125,7 +139,8 @@ export async function tellCloudHomeOwners({
   for (const { volume, vm } of found) {
     const now = Date.now();
     const health = cloudHomeSaveHealth(volume, now);
-    for (const due of cloudHomeProblems(volume, vm?.instance ?? null, health)) {
+    const instance = vm?.instance ?? null;
+    for (const due of cloudHomeProblems(volume, instance, health, now)) {
       if (toldAlready(volume, due, now)) continue;
       if (due.admins) alertAdmins(volume, due);
       try {
@@ -174,7 +189,14 @@ function notice(
     last_good_save_at: health.last_good_save_at?.toISOString() ?? null,
     why: health.why?.slice(0, 500) ?? null,
     waits_for: health.waits_for,
-    unpaid: isUnpaid(v),
+    unpaid:
+      kind === "changes-lost"
+        ? v.released_because === "no-credit"
+        : isUnpaid(v),
+    // (it stays on the row until the next stop)
+    tried:
+      v.stop_attempts > 0 &&
+      v.stop_instance === (v.restored_instance ?? v.released_instance),
     sizes: health.needs_larger_disk,
   };
 }
@@ -200,7 +222,7 @@ const FOR_ADMINS: { [kind in CloudHomeNoticeKind]?: string } = {
   "stop-waits":
     "It is to be stopped, but its final save fails, so it runs on and costs.",
   "changes-lost":
-    "It was stopped because nobody paid, and its final save had failed: changes since the last good save are lost.",
+    "It was stopped because nobody paid, and without a final save (it failed, or the time for it was used up that day): changes since the last good save are lost.",
 };
 
 function alertAdmins(v: CloudVolume, { kind }: Due) {

@@ -276,6 +276,13 @@ export function unpaidTimeLeft(v: UnpaidTime, usd_per_hour: number): number {
 const extraTryLeft = (v: Pick<CloudVolume, "unpaid_day" | "unpaid_try_day">) =>
   v.unpaid_try_day !== v.unpaid_day;
 
+/** Whether an unpaid stop that begins now ends without a real try, or without any: the
+ * owner has to know that in advance. */
+export const extraTryUsed = (
+  v: Pick<CloudVolume, "unpaid_try_day">,
+  now: number,
+) => v.unpaid_try_day === utcDay(now);
+
 /** How long (ms) a try that begins now goes on once nobody pays, which is in `paid_ms`.
  * The first one of a stop, and one that begins while someone pays, is a real one in any
  * case: it gets FIRST_TRY_MS in all. If the day's time isn't enough for that, this is the

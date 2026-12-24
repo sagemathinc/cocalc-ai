@@ -18,7 +18,8 @@ const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
 
 function words(notice: CloudHomeNotice): { title: string; body: string } {
-  const { vm_name, last_good_save_at, why, waits_for, unpaid, sizes } = notice;
+  const { vm_name, last_good_save_at, why, waits_for, unpaid, tried, sizes } =
+    notice;
   const vm = `your VM "${vm_name}"`;
   const reason = why ? ` The reason: \`${why.replace(/[`\s]+/g, " ")}\`.` : "";
   const last = last_good_save_at
@@ -46,10 +47,21 @@ function words(notice: CloudHomeNotice): { title: string; body: string } {
             title: `Your VM isn't stopped yet: ${vm_name}`,
             body: `${vm[0].toUpperCase()}${vm.slice(1)} is to be stopped, but the last save of its /home fails.${reason} So that nothing is lost, **the VM runs on, and you go on paying for it**. ${last} ${next} If you don't need what changed since then, you can stop the VM without that save on its page.`,
           };
+    case "no-last-save":
+      return {
+        title: `If your credit runs out again today, your VM stops without a last save: ${vm_name}`,
+        body: `Your account couldn't pay for ${vm} today, and CoCalc has used up the extra time that a VM gets each day to save its /home without credit. If your credit runs out again before midnight UTC, the VM may be stopped without a last save, and changes since the last good save are lost. ${last} To avoid that, add enough credit, or stop the VM while you still have some: then its /home is saved first.`,
+      };
     case "changes-lost":
       return {
         title: `Changes on your VM are lost: ${vm_name}`,
-        body: `CoCalc stopped ${vm} without a last save of its /home, which had failed. ${
+        body: `CoCalc stopped ${vm} without a last save of its /home${
+          tried
+            ? ", which had failed."
+            : unpaid
+              ? ". Your account couldn't pay for the VM any more, and the extra time that a VM gets each day to save without credit was used up."
+              : "."
+        } ${
           last_good_save_at
             ? `Changes after ${utc(last_good_save_at)} are lost. Everything that was saved until then is kept, and is there again when you start the VM.`
             : "Nothing was ever saved, so the VM's next start begins with an empty /home."
@@ -76,6 +88,7 @@ function check(notice: CloudHomeNotice) {
     (why !== null && !text(why, 500)) ||
     ![null, "owner", "operator"].includes(waits_for) ||
     typeof notice.unpaid !== "boolean" ||
+    typeof notice.tried !== "boolean" ||
     (last_good_save_at !== null &&
       !Number.isFinite(Date.parse(last_good_save_at))) ||
     (notice.kind === "larger-disk" &&
