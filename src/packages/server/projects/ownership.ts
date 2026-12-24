@@ -12,9 +12,11 @@ import { assertProjectNotRehoming } from "@cocalc/database/postgres/project-reho
 import {
   createInterBayAccountLocalClient,
   type DisposedOwnedProject,
+  type InterBayAccountLocalApi,
 } from "@cocalc/conat/inter-bay/api";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { listConfiguredBaysAuthoritative } from "@cocalc/server/bay-directory";
 import { hardDeleteProject } from "@cocalc/server/projects/hard-delete";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { syncProjectUsersOnHost } from "@cocalc/server/project-host/control";
@@ -533,63 +535,82 @@ async function listOwnedProjectsForAccount(
   return rows;
 }
 
-// The other bays that own a project the account is in, from the project list
-// kept on the account's home bay.
-async function listOtherProjectBaysForAccount(
-  account_id: string,
-): Promise<string[]> {
-  const { rows } = await getPool().query<{ bay_id: string }>(
-    `
-      SELECT DISTINCT BTRIM(owning_bay_id) AS bay_id
-        FROM account_project_index
-       WHERE account_id=$1
-         AND COALESCE(NULLIF(BTRIM(owning_bay_id), ''), $2) <> $2
-       ORDER BY 1
-    `,
-    [account_id, getConfiguredBayId()],
+// Every other bay, and not only those in the account's project list: that list
+// is brought up to date a little later than the projects.
+async function listOtherBays(): Promise<string[]> {
+  const here = getConfiguredBayId();
+  return (await listConfiguredBaysAuthoritative())
+    .map(({ bay_id }) => bay_id)
+    .filter((bay_id) => bay_id !== here);
+}
+
+// Runs `f` for every other bay at the same time.
+async function onOtherBays<T>(
+  f: (client: InterBayAccountLocalApi) => Promise<T>,
+  timeout?: number,
+): Promise<{ values: T[]; errors: string[] }> {
+  const values: T[] = [];
+  const errors: string[] = [];
+  await Promise.all(
+    (await listOtherBays()).map(async (dest_bay) => {
+      try {
+        values.push(
+          await f(
+            createInterBayAccountLocalClient({
+              client: getInterBayFabricClient(),
+              dest_bay,
+              timeout,
+            }),
+          ),
+        );
+      } catch (err) {
+        errors.push(`bay ${dest_bay}: ${err}`);
+      }
+    }),
   );
-  return rows.map(({ bay_id }) => bay_id);
+  return { values, errors };
+}
+
+// Before anything else of an account deletion: every bay answers and knows
+// how to dispose of the account's projects. Changes nothing.
+export async function assertCanDisposeOwnedProjects(
+  account_id: string,
+): Promise<void> {
+  assertUuid(account_id, "account_id");
+  const { errors } = await onOtherBays(
+    async (client) =>
+      await client.disposeOwnedProjects({ account_id, check_only: true }),
+  );
+  if (errors.length > 0) {
+    throw new Error(
+      `the account can't be deleted now, and nothing was changed: ${errors.join("; ")}`,
+    );
+  }
 }
 
 // Runs on the account's home bay. Each bay disposes of the projects it owns.
-// Throws if anything is left, so that the account isn't marked deleted yet;
-// what is done already is not in the way of another try.
+// Throws if anything may be left, so that the account isn't marked deleted
+// yet. Projects that are done stay done, and another try does the others.
 export async function disposeOwnedProjectsForAccountDeletion(
   account_id: string,
 ): Promise<DisposedOwnedProject[]> {
   assertUuid(account_id, "account_id");
   const results: DisposedOwnedProject[] = [];
-  const errors: string[] = [];
-  const attempt = async (
-    dispose: () => Promise<DisposedOwnedProject[]>,
-    where?: string,
-  ) => {
-    try {
-      results.push(...(await dispose()));
-    } catch (err) {
-      errors.push(where ? `${where}: ${err}` : `${err}`);
-    }
-  };
-  const otherBays = await listOtherProjectBaysForAccount(account_id);
-  await attempt(async () => await disposeOwnedProjectsLocal(account_id));
-  await Promise.all(
-    otherBays.map(
-      async (dest_bay) =>
-        await attempt(
-          async () =>
-            await createInterBayAccountLocalClient({
-              client: getInterBayFabricClient(),
-              dest_bay,
-              timeout: REMOTE_DISPOSE_TIMEOUT_MS,
-            }).disposeOwnedProjects({ account_id }),
-          `bay ${dest_bay}`,
-        ),
-    ),
-  );
-  if (errors.length > 0) {
-    throw new Error(errors.join("; "));
+  const failed: string[] = [];
+  try {
+    results.push(...(await disposeOwnedProjectsLocal(account_id)));
+  } catch (err) {
+    failed.push(`${err}`);
   }
-  return results;
+  const { values, errors } = await onOtherBays(
+    async (client) => await client.disposeOwnedProjects({ account_id }),
+    REMOTE_DISPOSE_TIMEOUT_MS,
+  );
+  failed.push(...errors);
+  if (failed.length > 0) {
+    throw new Error(failed.join("; "));
+  }
+  return [...results, ...values.flat()];
 }
 
 // The projects of the account that this bay owns.

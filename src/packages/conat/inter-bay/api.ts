@@ -4238,8 +4238,11 @@ export interface InterBayAccountLocalApi
   assertOwnershipRecipient: (opts: OwnershipRecipientRequest) => Promise<void>;
   getOwnershipUsageCount: (opts: { account_id: string }) => Promise<number>;
   // Account deletion: transfer or delete the account's projects on this bay.
+  // With check_only it changes nothing: it shows that the bay is there and has
+  // this method.
   disposeOwnedProjects: (opts: {
     account_id: string;
+    check_only?: boolean;
   }) => Promise<DisposedOwnedProject[]>;
   getOwnershipRecipientStatus: (opts: {
     account_id: string;

@@ -1501,8 +1501,8 @@ async function startAccountLocalService(): Promise<void> {
     },
     getOwnershipUsageCount: async ({ account_id }) =>
       await getOwnershipUsageCountLocal(account_id),
-    disposeOwnedProjects: async ({ account_id }) =>
-      await disposeOwnedProjectsLocal(account_id),
+    disposeOwnedProjects: async ({ account_id, check_only }) =>
+      check_only ? [] : await disposeOwnedProjectsLocal(account_id),
     getOwnershipRecipientStatus: async ({ account_id }) =>
       await getOwnershipRecipientStatusLocal(account_id),
     assertProductAccessTrust: async ({ account_id, action }) => {

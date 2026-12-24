@@ -1638,10 +1638,16 @@ describe("account deletion with a project on the other bay", () => {
       from_account_id: staying.account_id,
       to_account_id: leaving.account_id,
     });
-    await eventually(() => listed(leaving.client, project_id), {
-      what: "the project in the new owner's list",
-    });
     assert.equal(await owningBay(project_id), ATTACHED);
+    // The list on the home bay may not have the project yet: it is updated a
+    // little later than the project.
+    await runInBay(
+      cluster,
+      SEED,
+      `await require("@cocalc/database/pool").default().query(
+         "DELETE FROM account_project_index WHERE account_id=$1 AND project_id=$2",
+         [${JSON.stringify(leaving.account_id)}, ${JSON.stringify(project_id)}]);`,
+    );
 
     // only the part of the deletion about projects: the rest needs billing
     const results = await runInBay(
