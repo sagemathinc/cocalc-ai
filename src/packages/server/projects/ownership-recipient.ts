@@ -7,7 +7,10 @@ import { resolveMembershipForAccount } from "@cocalc/server/membership/resolve";
 import { getEffectiveMembershipUsageLimits } from "@cocalc/server/membership/effective-limits";
 import { listUsageProjectsForAccount } from "@cocalc/server/membership/project-usage";
 import { listConfiguredBaysAuthoritative } from "@cocalc/server/bay-directory";
-import type { OwnershipRecipientRequest } from "@cocalc/conat/inter-bay/api";
+import type {
+  OwnershipRecipientRequest,
+  OwnershipRecipientStatus,
+} from "@cocalc/conat/inter-bay/api";
 
 export async function getOwnershipUsageCountLocal(account_id: string) {
   return (
@@ -86,4 +89,43 @@ export async function assertOwnershipRecipient(
       dest_bay: home,
     }).assertOwnershipRecipient(opts);
   }
+}
+
+// Only the account's home bay knows this: another bay can keep an old row of
+// an account that moved away, which never says that it was deleted there.
+// Throws if this isn't the home bay.
+export async function getOwnershipRecipientStatusLocal(
+  account_id: string,
+): Promise<OwnershipRecipientStatus> {
+  const { rows } = await getPool().query<{
+    deleted: boolean | null;
+    banned: boolean | null;
+    home_bay_id: string | null;
+  }>("SELECT deleted, banned, home_bay_id FROM accounts WHERE account_id=$1", [
+    account_id,
+  ]);
+  const row = rows[0];
+  if (!row) throw new Error(`account ${account_id} not found on its home bay`);
+  const home = `${row.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
+  if (home !== getConfiguredBayId()) {
+    throw new Error("account home changed; refresh and retry");
+  }
+  return row.deleted ? "deleted" : row.banned ? "banned" : "active";
+}
+
+// Throws if the home bay can't be asked.
+export async function getOwnershipRecipientStatus(
+  account_id: string,
+): Promise<OwnershipRecipientStatus> {
+  const account = await getClusterAccountById(account_id);
+  // deleting an account removes it from the directory
+  if (!account) return "deleted";
+  const home = `${account.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
+  if (home === getConfiguredBayId()) {
+    return await getOwnershipRecipientStatusLocal(account_id);
+  }
+  return await createInterBayAccountLocalClient({
+    client: getInterBayFabricClient(),
+    dest_bay: home,
+  }).getOwnershipRecipientStatus({ account_id });
 }

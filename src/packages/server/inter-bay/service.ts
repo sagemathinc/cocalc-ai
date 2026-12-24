@@ -552,6 +552,7 @@ import {
 } from "@cocalc/server/projects/course/reconcile-managed-project";
 import {
   assertOwnershipRecipientLocal,
+  getOwnershipRecipientStatusLocal,
   getOwnershipUsageCountLocal,
 } from "@cocalc/server/projects/ownership-recipient";
 import { disposeOwnedProjectsLocal } from "@cocalc/server/projects/ownership";
@@ -1502,6 +1503,8 @@ async function startAccountLocalService(): Promise<void> {
       await getOwnershipUsageCountLocal(account_id),
     disposeOwnedProjects: async ({ account_id }) =>
       await disposeOwnedProjectsLocal(account_id),
+    getOwnershipRecipientStatus: async ({ account_id }) =>
+      await getOwnershipRecipientStatusLocal(account_id),
     assertProductAccessTrust: async ({ account_id, action }) => {
       await assertAccountTrustedForProductAccess(account_id, action);
     },

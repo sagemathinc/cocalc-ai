@@ -10,6 +10,7 @@ const publishAccountFeedEventBestEffortMock = jest.fn();
 const syncProjectUsersOnHostMock = jest.fn();
 const hardDeleteProjectMock = jest.fn();
 jest.mock("./ownership-recipient", () => ({
+  ...jest.requireActual("./ownership-recipient"),
   assertOwnershipRecipient: jest.fn(async () => undefined),
 }));
 
