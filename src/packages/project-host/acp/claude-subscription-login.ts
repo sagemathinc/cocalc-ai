@@ -145,7 +145,9 @@ export class ClaudeSubscriptionLoginService {
     this.sessions.clear();
     const failed = results.find((result) => result.status === "rejected");
     if (failed != null)
-      throw Error("Claude sign-in cleanup failed", { cause: failed.reason });
+      throw Object.assign(Error("Claude sign-in cleanup failed"), {
+        cause: failed.reason,
+      });
   }
 
   constructor(
