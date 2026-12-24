@@ -4248,6 +4248,8 @@ export interface InterBayAccountLocalApi
   // this method.
   disposeOwnedProjects: (opts: {
     account_id: string;
+    // only for the log of the bay that is asked
+    source_bay_id?: string;
     check_only?: boolean;
   }) => Promise<DisposedOwnedProject[]>;
   getOwnershipRecipientStatus: (opts: {

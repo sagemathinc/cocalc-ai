@@ -558,8 +558,8 @@ describe("project ownership", () => {
         disposeOwnedProjectsForAccountDeletion(OWNER_ID),
       ).resolves.toEqual([remote]);
       expect(disposeOwnedProjectsMock.mock.calls).toEqual([
-        ["bay-1", { account_id: OWNER_ID }],
-        ["bay-2", { account_id: OWNER_ID }],
+        ["bay-1", { account_id: OWNER_ID, source_bay_id: "bay-0" }],
+        ["bay-2", { account_id: OWNER_ID, source_bay_id: "bay-0" }],
       ]);
     });
 

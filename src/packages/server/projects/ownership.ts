@@ -603,7 +603,11 @@ export async function disposeOwnedProjectsForAccountDeletion(
     failed.push(`${err}`);
   }
   const { values, errors } = await onOtherBays(
-    async (client) => await client.disposeOwnedProjects({ account_id }),
+    async (client) =>
+      await client.disposeOwnedProjects({
+        account_id,
+        source_bay_id: getConfiguredBayId(),
+      }),
     REMOTE_DISPOSE_TIMEOUT_MS,
   );
   failed.push(...errors);
@@ -616,6 +620,7 @@ export async function disposeOwnedProjectsForAccountDeletion(
 // The projects of the account that this bay owns.
 export async function disposeOwnedProjectsLocal(
   account_id: string,
+  source_bay_id: string = getConfiguredBayId(),
 ): Promise<DisposedOwnedProject[]> {
   assertUuid(account_id, "account_id");
   const rows = await listOwnedProjectsForAccount(account_id);
@@ -653,6 +658,15 @@ export async function disposeOwnedProjectsLocal(
       failed.push(`${row.project_id}: ${err}`);
     }
   }
+  log.info("disposed of the projects of an account that is being deleted", {
+    account_id,
+    source_bay_id,
+    transferred: results.filter(({ action }) => action === "transferred")
+      .length,
+    hard_deleted: results.filter(({ action }) => action === "hard_deleted")
+      .length,
+    failed: failed.length,
+  });
   if (failed.length > 0) {
     throw new Error(
       `failed to dispose ${failed.length} project(s) owned by deleted account ${account_id}: ${failed.join("; ")}`,
