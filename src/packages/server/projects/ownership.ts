@@ -12,11 +12,13 @@ import { assertProjectNotRehoming } from "@cocalc/database/postgres/project-reho
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { hardDeleteProject } from "@cocalc/server/projects/hard-delete";
-import { getClusterAccountsByIds } from "@cocalc/server/inter-bay/accounts";
 import { syncProjectUsersOnHost } from "@cocalc/server/project-host/control";
 import { isValidUUID } from "@cocalc/util/misc";
 import { v4 as uuid } from "uuid";
-import { assertOwnershipRecipient } from "./ownership-recipient";
+import {
+  assertOwnershipRecipient,
+  getOwnershipRecipientStatus,
+} from "./ownership-recipient";
 
 const log = getLogger("server:projects:ownership");
 
@@ -177,19 +179,15 @@ export async function chooseProjectOwnershipTransferTarget(
     excluding_account_id,
     lastActive,
   );
-  if (targets.length === 0) return;
-  // The directory has no deleted accounts. If it can't be asked, this throws,
-  // and the project stays as it is.
-  const banned = new Map(
-    (await getClusterAccountsByIds(targets)).map((account) => [
-      account.account_id,
-      account.banned === true,
-    ]),
-  );
-  return (
-    targets.find((account_id) => banned.get(account_id) === false) ??
-    targets.find((account_id) => banned.has(account_id))
-  );
+  // If an account's home bay can't be asked, this throws, and the project
+  // stays as it is.
+  let banned: string | undefined;
+  for (const account_id of targets) {
+    const status = await getOwnershipRecipientStatus(account_id);
+    if (status === "active") return account_id;
+    if (status === "banned") banned ??= account_id;
+  }
+  return banned;
 }
 
 async function publishOldOwnerRemoval({

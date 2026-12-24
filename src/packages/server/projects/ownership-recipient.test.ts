@@ -4,7 +4,9 @@ const usage = jest.fn();
 const remoteUsage = jest.fn();
 const directory = jest.fn();
 const remote = jest.fn();
+const remoteStatus = jest.fn();
 const remoteClient = jest.fn((_opts: any) => ({
+  getOwnershipRecipientStatus: remoteStatus,
   assertOwnershipRecipient: remote,
   getOwnershipUsageCount: remoteUsage,
 }));
@@ -42,6 +44,8 @@ jest.mock("@cocalc/conat/inter-bay/api", () => ({
 import {
   assertOwnershipRecipient,
   assertOwnershipRecipientLocal,
+  getOwnershipRecipientStatus,
+  getOwnershipRecipientStatusLocal,
 } from "./ownership-recipient";
 
 const opts = {
@@ -127,4 +131,54 @@ it("fails closed when a project-owning bay cannot report usage", async () => {
 it("allows a positive delta when cluster-wide allowance remains", async () => {
   await expect(assertOwnershipRecipientLocal(opts)).resolves.toBeUndefined();
   expect(remoteUsage).toHaveBeenCalled();
+});
+
+describe("the status of an account", () => {
+  it.each([
+    [{}, "active"],
+    [{ banned: true }, "banned"],
+    [{ deleted: true, banned: true }, "deleted"],
+  ])("is read from the row on its home bay: %j is %s", async (row, status) => {
+    query.mockResolvedValue({ rows: [{ home_bay_id: "home", ...row }] });
+    expect(await getOwnershipRecipientStatus("a")).toBe(status);
+  });
+
+  it("is 'deleted' when it moved away and was deleted there, though an old row is here", async () => {
+    // the old row still names the account, with its new home
+    directory.mockResolvedValue({ home_bay_id: "remote" });
+    query.mockResolvedValue({
+      rows: [{ deleted: false, banned: false, home_bay_id: "remote" }],
+    });
+    remoteStatus.mockResolvedValue("deleted");
+    expect(await getOwnershipRecipientStatus("a")).toBe("deleted");
+    expect(remoteClient).toHaveBeenCalledWith({
+      client: "fabric",
+      dest_bay: "remote",
+    });
+    expect(remoteStatus).toHaveBeenCalledWith({ account_id: "a" });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("is 'deleted' for an account that the directory doesn't have", async () => {
+    directory.mockResolvedValue(null);
+    expect(await getOwnershipRecipientStatus("a")).toBe("deleted");
+  });
+
+  it("is an error when it isn't known", async () => {
+    directory.mockResolvedValue({ home_bay_id: "remote" });
+    remoteStatus.mockRejectedValue(new Error("offline"));
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow("offline");
+    directory.mockRejectedValue(new Error("seed offline"));
+    await expect(getOwnershipRecipientStatus("a")).rejects.toThrow(
+      "seed offline",
+    );
+    query.mockResolvedValue({ rows: [{ home_bay_id: "remote" }] });
+    await expect(getOwnershipRecipientStatusLocal("a")).rejects.toThrow(
+      "home changed",
+    );
+    query.mockResolvedValue({ rows: [] });
+    await expect(getOwnershipRecipientStatusLocal("a")).rejects.toThrow(
+      "not found",
+    );
+  });
 });
