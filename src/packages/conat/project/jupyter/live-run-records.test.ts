@@ -38,9 +38,11 @@ function memoryStore() {
       if (opts?.ttl) ttls.set(key, opts.ttl);
       writes.push(key);
       records[key] = value;
+      for (const f of listeners) f({ key, value });
     },
     delete: (key: string) => {
       delete records[key];
+      for (const f of listeners) f({ key, value: undefined });
     },
     has: (key: string) => records[key] !== undefined,
     on: (_event: string, f: (change) => void) => {
@@ -172,44 +174,123 @@ describe("the records of a run", () => {
 describe("a run that goes on when the store is lost", () => {
   const older = (store) => store.records[runKey("r")];
 
-  it("shows what comes after it, and says what is missing", () => {
+  const from = (first: number, n: number) =>
+    Array.from({ length: n }, (_, i) => first + i);
+  const texts = (run: any) => run.batches.map((x) => x.mesgs[0].content.text);
+
+  it("is written again if it isn't too large, each batch once", () => {
     const { store, writer } = write(50);
+    const before = getJupyterLiveRun(store, "r")!.batches;
     // (this server doesn't tell)
     for (const key in store.records) delete store.records[key];
+    store.writes.length = 0;
     for (let i = 51; i <= 60; i++) writer.add([text(`${i}`)]);
-    const after = Array.from({ length: 10 }, (_, i) => 51 + i);
     const run = getJupyterLiveRun(store, "r")!;
-    expect(run).toMatchObject({ first_seq: 51, last_seq: 60, done: false });
-    expect(seqs(run)).toEqual(after);
-    // who has all before goes on, and who hasn't is told
-    expect(seqs(jupyterLiveRunPage(run, 50))).toEqual(after);
-    expect(() => jupyterLiveRunPage(run, 0)).toThrow("not kept anymore");
+    expect(run).toMatchObject({ first_seq: 1, last_seq: 60, done: false });
+    expect(texts(run)).toEqual(from(1, 60).map((i) => `${i}`));
+    // the same ones, so nobody shows them twice
+    expect(run.batches.slice(0, 50)).toEqual(before);
+    for (const seq of from(1, 60)) {
+      expect(store.writes.filter((key) => key === batchKey(seq)).length).toBe(
+        1,
+      );
+    }
+    expect(seqs(jupyterLiveRunPage(run, 50))).toEqual(from(51, 10));
     writer.finish();
     expect(getJupyterLiveRun(store, "r")).toMatchObject({ done: true });
-    // older readers have everything in one record
     expect(older(store)).toMatchObject({ done: true });
     expect(older(store).batches.length).toBe(60);
   });
 
-  it("is right also if there is no more output", async () => {
+  it("is written again also if there is no more output", async () => {
     const { store, writer } = write(50);
     store.lose();
     await Promise.resolve();
     const run = getJupyterLiveRun(store, "r")!;
-    expect(run).toMatchObject({ first_seq: 51, last_seq: 50, batches: [] });
-    expect(() => jupyterLiveRunPage(run, 0)).toThrow("not kept anymore");
-    expect(older(store).batches.length).toBeGreaterThan(0);
+    expect(run).toMatchObject({ first_seq: 1, last_seq: 50, done: false });
+    expect(seqs(run)).toEqual(from(1, 50));
+    expect(older(store).batches.length).toBe(50);
     writer.finish();
     expect(getJupyterLiveRun(store, "r")).toMatchObject({ done: true });
   });
 
-  it("has what was not saved yet", async () => {
+  it("only gets again what is lost", async () => {
     const { store } = write(50);
+    store.writes.length = 0;
     store.lose([headKey("r"), batchKey(49), batchKey(50)]);
     await Promise.resolve();
-    const run = getJupyterLiveRun(store, "r")!;
-    expect(run.first_seq).toBe(49);
-    expect(seqs(run)).toEqual([49, 50]);
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual(from(1, 50));
+    expect(store.writes).not.toContain(batchKey(49));
+  });
+
+  it("is complete if it is lost again while it is written again", async () => {
+    const { store, writer } = write(50);
+    store.lose([batchKey(49), batchKey(50)]);
+    await Promise.resolve();
+    // these two were saved in between, and the others were not yet
+    store.lose([
+      headKey("r"),
+      runKey("r"),
+      ...from(1, 48).map((i) => batchKey(i)),
+    ]);
+    await Promise.resolve();
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual(from(1, 50));
+    // and the other way round
+    store.lose(from(20, 31).map((i) => batchKey(i)));
+    store.lose([headKey("r")]);
+    writer.add([text("51")]);
+    await Promise.resolve();
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual(from(1, 51));
+  });
+
+  it("is there again at once if no batch is lost", async () => {
+    // (0: there is no output yet)
+    for (const n of [0, 3]) {
+      const { store } = write(n);
+      const batches = from(1, n).map((i) => batchKey(i));
+      for (const unsaved of [[], [headKey("r")], [runKey("r")]]) {
+        store.lose([...batches, ...unsaved]);
+        await Promise.resolve();
+        const run = getJupyterLiveRun(store, "r")!;
+        expect(run).toMatchObject({ first_seq: 1, last_seq: n, done: false });
+        expect(seqs(run)).toEqual(from(1, n));
+        expect(older(store).batches.length).toBe(n);
+      }
+    }
+  });
+
+  it("only comes back with more output if a page removed it because it hangs", async () => {
+    // (the writer looks at what is lost in a microtask)
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask"] });
+    const { store, writer } = write(3);
+    await jest.advanceTimersByTimeAsync(10_000);
+    forgetJupyterLiveRun(store, { path, run_id: "r" });
+    await Promise.resolve();
+    expect(getJupyterLiveRun(store, "r")).toBeUndefined();
+    expect(older(store)).toBeUndefined();
+    writer.add([text("4")]);
+    expect(seqs(getJupyterLiveRun(store, "r"))).toEqual(from(1, 4));
+    expect(older(store).batches.length).toBe(4);
+  });
+
+  it("says what is missing if it is too large to be written again", async () => {
+    const { store, writer } = write(600);
+    store.lose([headKey("r"), batchKey(599), batchKey(600)]);
+    await Promise.resolve();
+    let run = getJupyterLiveRun(store, "r")!;
+    expect(run).toMatchObject({ first_seq: 599, last_seq: 600, done: false });
+    expect(seqs(run)).toEqual([599, 600]);
+    store.lose();
+    await Promise.resolve();
+    run = getJupyterLiveRun(store, "r")!;
+    expect(run).toMatchObject({ first_seq: 601, last_seq: 600, batches: [] });
+    writer.add([text("601")]);
+    run = getJupyterLiveRun(store, "r")!;
+    // who has all before goes on, and who hasn't is told
+    expect(seqs(jupyterLiveRunPage(run, 600))).toEqual([601]);
+    expect(() => jupyterLiveRunPage(run, 0)).toThrow("not kept anymore");
+    writer.finish();
+    expect(getJupyterLiveRun(store, "r")).toMatchObject({ done: true });
   });
 
   it("is right for older readers also after what they get at most", async () => {
@@ -223,17 +304,20 @@ describe("a run that goes on when the store is lost", () => {
     expect(older(store).batches.length).toBe(501);
   });
 
-  it("is there again with its next output if it is lost twice", async () => {
-    const { store, writer } = write(50);
-    for (let i = 0; i < 2; i++) {
-      store.lose();
-      await Promise.resolve();
-    }
-    writer.add([text("51")]);
+  it("isn't written again after its end if older readers don't have all", async () => {
+    const { store, writer } = write(501);
+    writer.finish();
+    // 500, and that there is more: with the number of the one that is left out
+    const more = older(store).batches[500];
+    expect(more).toMatchObject({ seq: 501, mesgs: [{ more_output: true }] });
+    store.lose();
+    await Promise.resolve();
     const run = getJupyterLiveRun(store, "r")!;
-    expect(run.first_seq).toBe(51);
-    expect(seqs(run)).toEqual([51]);
-    expect(older(store).batches.length).toBeGreaterThan(0);
+    expect(run).toMatchObject({ first_seq: 502, last_seq: 501, batches: [] });
+    expect(batchKeys(store)).toEqual([]);
+    expect(() => jupyterLiveRunPage(run, 0)).toThrow("not kept anymore");
+    expect(older(store)).toMatchObject({ done: true });
+    expect(older(store).batches.length).toBe(501);
   });
 
   it("keeps each batch as it comes back from the store", () => {
@@ -256,6 +340,22 @@ describe("a run that goes on when the store is lost", () => {
     }
   });
 
+  it("isn't written again after a page or the next run removed it", async () => {
+    for (const byPage of [true, false]) {
+      const { store, writer } = write(5);
+      writer.finish();
+      if (byPage) {
+        forgetJupyterLiveRun(store, { path, run_id: "r" });
+      } else {
+        await pruneJupyterLiveRuns(store, () => false, { maxBatches: 1 });
+      }
+      await Promise.resolve();
+      store.lose();
+      await Promise.resolve();
+      expect(store.records).toEqual({});
+    }
+  });
+
   it("isn't written again after it is removed", async () => {
     const { store, writer } = write(5);
     writer.finish();
@@ -263,6 +363,24 @@ describe("a run that goes on when the store is lost", () => {
     store.lose();
     await Promise.resolve();
     expect(store.records).toEqual({});
+  });
+
+  it("isn't written again if it is removed right after it was lost", async () => {
+    const { store, writer } = write(5);
+    writer.finish();
+    store.lose();
+    await writer.remove();
+    await Promise.resolve();
+    expect(store.records).toEqual({});
+    // and by the next run, in the same moment
+    const next = write(5);
+    next.writer.finish();
+    next.store.lose([1, 2, 3].map((i) => batchKey(i)));
+    await pruneJupyterLiveRuns(next.store, () => false);
+    await Promise.resolve();
+    expect(getJupyterLiveRun(next.store, "r")).toBeUndefined();
+    expect(older(next.store)).toBeUndefined();
+    expect(batchKeys(next.store)).toEqual([]);
   });
 });
 

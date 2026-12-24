@@ -195,6 +195,10 @@ function dropBatch(store: LiveRunRecords, key: string): void {
   store.set(key, {}, { ttl: EXPIRE_MS });
 }
 
+function isDropped(record: JupyterLiveRunRecord): boolean {
+  return !("batch" in record || "batches" in record || "head" in record);
+}
+
 /*
 Pages and command lines from before each batch had its own record only read the
 single record. It has the same limit on outputs as when they were made. To write
@@ -265,6 +269,10 @@ class OlderReaders {
     clearTimeout(this.timer);
   };
 
+  // All batches of the run up to now, unless that is too much.
+  all = (): JupyterLiveRunBatch[] | undefined =>
+    this.omitted == null ? this.batches : undefined;
+
   // if it was lost with the store
   restore = (): void => {
     if (!this.store.has(jupyterLiveRunKey(this.run))) {
@@ -287,9 +295,9 @@ class OlderReaders {
   };
 }
 
-// Which key is gone from a store. All writers of a store have one listener
-// together: there is one for each run of the last minute.
-type LostListener = (key: string) => void;
+// Which key is gone from a store, or has no batch anymore. All writers of a store
+// have one listener together: there is one for each run of the last minute.
+type LostListener = (key: string, dropped: boolean) => void;
 const lostListeners = new WeakMap<LiveRunWriterStore, Set<LostListener>>();
 
 function onLost(store: LiveRunWriterStore, listener: LostListener) {
@@ -298,8 +306,9 @@ function onLost(store: LiveRunWriterStore, listener: LostListener) {
     const all = (listeners = new Set<LostListener>());
     lostListeners.set(store, all);
     store.on("change", ({ key, value }) => {
-      if (value !== undefined) return;
-      for (const f of all) f(key);
+      const record = value as JupyterLiveRunRecord | undefined;
+      if (record !== undefined && !isDropped(record)) return;
+      for (const f of all) f(key, record !== undefined);
     });
   }
   listeners.add(listener);
@@ -307,6 +316,14 @@ function onLost(store: LiveRunWriterStore, listener: LostListener) {
     listeners.delete(listener);
   };
 }
+
+// If the head of a run is gone, but none of its batches, and it didn't change for
+// this long, then probably a page removed it: they do that after 10 s if the
+// kernel is idle. Then only more output, or the end of the run, brings it back.
+// It is the same if the store lost it, and the batches are not saved yet or not
+// kept anymore (a large run, after a second loss): until then a new reader sees
+// no run at all.
+const FORGOTTEN_MS = 5000;
 
 export class JupyterLiveRunWriter {
   private readonly key: string;
@@ -317,6 +334,10 @@ export class JupyterLiveRunWriter {
   private lastSeq = 0;
   private ended = false;
   private checking = false;
+  private headWrittenAt = 0;
+  private forgotten = false;
+  // since it was looked at last
+  private lost = false;
   private readonly stopListening: () => void;
 
   constructor(
@@ -332,7 +353,7 @@ export class JupyterLiveRunWriter {
   }
 
   add = (mesgs: JupyterLiveRunMessage[]): JupyterLiveRunBatch => {
-    this.forgetLost();
+    this.repairLost();
     const seq = ++this.lastSeq;
     const data = encoded({
       ...this.run,
@@ -344,7 +365,7 @@ export class JupyterLiveRunWriter {
     // As it comes back from the store, without the values that are undefined
     // (each message about the start of a run or cell has some). The store takes
     // a record that comes back different for one that isn't saved yet, for as
-    // long as it is open, and then forgetLost would never see that it is lost.
+    // long as it is open, and then repairLost would never see that it is lost.
     const batch: JupyterLiveRunBatch = decode({
       encoding: DataEncoding.MsgPack,
       data,
@@ -378,50 +399,82 @@ export class JupyterLiveRunWriter {
   };
 
   finish = (): void => {
-    this.forgetLost();
+    this.repairLost();
     this.ended = true;
     this.writeHead();
     this.olderReaders.finish();
   };
 
   remove = async (): Promise<void> => {
-    this.stopListening();
-    this.kept = [];
-    this.olderReaders.close();
+    this.forget();
     await removeRuns(this.store, new Set([this.run.run_id]));
   };
 
   // The store is only in memory: when the server that has it starts again, it is
   // empty, except for what is not saved yet. (The server also drops the oldest
-  // records if a store is too large.) The head must not promise what is lost,
-  // or readers wait for it, and don't see what comes after it.
-  private forgetLost = (): boolean => {
+  // records if a store is too large.) What is lost is written again, if all of
+  // the run is still here for older readers. If not, the head must not promise
+  // what is lost, or readers wait for it, and don't see what comes after it.
+  private repairLost = (): boolean => {
     const isThere = ({ seq }) => this.store.has(batchKey(this.key, seq));
-    if (this.kept.length === 0 || isThere(this.kept[0])) return false;
-    let first = this.kept.length;
-    while (first > 0 && isThere(this.kept[first - 1])) first--;
-    for (const { bytes } of this.kept.splice(0, first)) {
+    if (this.kept.length === 0) return false;
+    // (all are looked at only after it was told: this is for each batch)
+    if (!this.lost && isThere(this.kept[0])) return false;
+    this.lost = false;
+    let end = this.kept.length;
+    while (end > 0 && isThere(this.kept[end - 1])) end--;
+    if (end === 0) return false;
+    const all = this.olderReaders.all();
+    if (all != null) {
+      for (const batch of this.kept.slice(0, end)) {
+        if (!isThere(batch)) {
+          // (the first one has number 1)
+          this.store.set(batchKey(this.key, batch.seq), {
+            batch: all[batch.seq - 1],
+          });
+        }
+      }
+      return true;
+    }
+    for (const { bytes } of this.kept.splice(0, end)) {
       this.bytes -= bytes;
     }
     return true;
   };
 
   // So that it is also right if there is no more output for a long time.
-  private handleLost = (key: string): void => {
-    if (
-      this.checking ||
-      this.kept.length === 0 ||
-      key !== batchKey(this.key, this.kept[0].seq)
-    ) {
-      return;
+  private handleLost = (key: string, dropped: boolean): void => {
+    if (key !== this.key && !key.startsWith(`${this.key}\n`)) return;
+    // (the head and the record for older readers have none)
+    const seq = Number(key.slice(this.key.length + 1));
+    if (seq >= 1) {
+      if (!(seq >= this.kept[0]?.seq)) return;
+      if (dropped) {
+        this.forget();
+        return;
+      }
+      this.lost = true;
     }
+    if (this.checking) return;
     // after all that is lost at the same time
     this.checking = true;
     queueMicrotask(() => {
       this.checking = false;
+      if (this.forgotten) return;
       try {
-        if (!this.forgetLost()) return;
-        this.writeHead();
+        const hasHead = () => this.store.has(headKey(this.key));
+        if (this.ended && !this.lost) {
+          if (!hasHead()) this.forget();
+          return;
+        }
+        if (this.repairLost()) {
+          this.writeHead();
+        } else if (Date.now() - this.headWrittenAt >= FORGOTTEN_MS) {
+          return;
+        } else if (!hasHead()) {
+          // it can be lost alone, if no batch was saved yet
+          this.writeHead();
+        }
         this.olderReaders.restore();
       } catch {
         // the store was closed meanwhile
@@ -429,7 +482,17 @@ export class JupyterLiveRunWriter {
     });
   };
 
+  // A page or the next run removed it from the store, after it ended. It must
+  // not come back when the store is lost.
+  private forget = (): void => {
+    this.forgotten = true;
+    this.stopListening();
+    this.kept = [];
+    this.olderReaders.close();
+  };
+
   private writeHead = (): void => {
+    this.headWrittenAt = Date.now();
     this.store.set(headKey(this.key), {
       head: {
         ...this.run,

@@ -1,7 +1,8 @@
 /*
 The output of a run that goes on is kept in memory by the persist server. When
-that server starts again, the output from before is lost, and who connects after
-that must get the rest, and be told that something is missing.
+that server starts again, the output from before is lost there. The project
+writes it again if it isn't too large. Otherwise who connects after that must get
+the rest, and be told that something is missing.
 
 pnpm test ./live-run-restart.test.ts
 */
@@ -51,14 +52,14 @@ describe("a run that goes on when the persist server starts again", () => {
     }
   };
 
-  it("has 50 batches", async () => {
+  it("has 600 batches", async () => {
     store = await open();
     writer = new JupyterLiveRunWriter(store, run);
-    add(50);
+    add(600);
     await store.save();
     await wait({ until: () => store.isStable() });
     const reader = await open();
-    expect(getJupyterLiveRun(reader, "r")!.batches.length).toBe(50);
+    expect(getJupyterLiveRun(reader, "r")!.batches.length).toBe(600);
     reader.close();
   });
 
@@ -68,16 +69,16 @@ describe("a run that goes on when the persist server starts again", () => {
     persistServer = createPersistServer({ client: connect() });
     await wait({
       timeout: 20_000,
-      until: () => getJupyterLiveRun(store, "r")?.first_seq === 51,
+      until: () => getJupyterLiveRun(store, "r")?.first_seq === 601,
     });
     await store.save();
     const reader = await open();
     const snapshot = getJupyterLiveRun(reader, "r")!;
-    expect(snapshot).toMatchObject({ first_seq: 51, batches: [] });
+    expect(snapshot).toMatchObject({ first_seq: 601, batches: [] });
     expect(() => jupyterLiveRunPage(snapshot, 0)).toThrow("not kept anymore");
-    // the one record for older readers has everything
+    // the one record for older readers is there, with what they get at most
     const old: any = reader.get(jupyterLiveRunKey(run));
-    expect(old.batches.length).toBeGreaterThan(0);
+    expect(old.batches.length).toBe(500);
     reader.close();
   }, 30_000);
 
@@ -88,11 +89,12 @@ describe("a run that goes on when the persist server starts again", () => {
     const reader = await open();
     const { batches, done } = getJupyterLiveRun(reader, "r")!;
     expect(batches.map(({ seq }) => seq)).toEqual(
-      Array.from({ length: 10 }, (_, i) => 51 + i),
+      Array.from({ length: 10 }, (_, i) => 601 + i),
     );
     expect(done).toBe(true);
     const old: any = reader.get(jupyterLiveRunKey(run));
-    expect(old.batches.length).toBe(60);
+    // (what they get at most, and that there is more)
+    expect(old.batches.length).toBe(501);
     expect(old.done).toBe(true);
     reader.close();
     store.close();
@@ -109,6 +111,12 @@ describe("a cell that goes on when the persist server starts again", () => {
   const project_id = uuid();
   const cells = [{ id: "c", input: "..." }];
   let persistServer, server, client, store: DKV<JupyterLiveRunRecord>;
+  const open = async () =>
+    await openJupyterLiveRunStore({
+      client: connect(),
+      project_id,
+      path: "b.ipynb",
+    });
   let goOn: () => void = () => {};
   const paused = new Promise<void>((resolve) => (goOn = resolve));
 
@@ -143,30 +151,41 @@ describe("a cell that goes on when the persist server starts again", () => {
         // who asked for the run is gone when the server starts again
       }
     })();
-    store = await openJupyterLiveRunStore({
-      client: connect(),
-      project_id,
-      path: "b.ipynb",
-    });
+    store = await open();
     await wait({ until: () => getJupyterLiveRun(store, "s")?.last_seq === 3 });
   });
 
-  it("does not promise what is lost", async () => {
+  it("has all of its output for a new reader", async () => {
+    const before = getJupyterLiveRun(store, "s")!.batches;
+    store.close();
     await restartServer();
     await persistServer.close();
     persistServer = createPersistServer({ client: connect() });
+    store = await open();
     await wait({
       timeout: 20_000,
-      until: () => getJupyterLiveRun(store, "s")?.first_seq === 4,
+      until: () => getJupyterLiveRun(store, "s")?.batches.length === 3,
     });
+    expect(getJupyterLiveRun(store, "s")!.batches).toEqual(before);
     goOn();
     await wait({
       timeout: 10_000,
       until: () => getJupyterLiveRun(store, "s")?.done === true,
     });
-    const { batches } = getJupyterLiveRun(store, "s")!;
-    const mesgs = batches.flatMap(({ mesgs }) => mesgs);
-    expect(mesgs[0]).toMatchObject({ content: { name: "b", text: "2" } });
+    const mesgs = getJupyterLiveRun(store, "s")!.batches.flatMap(
+      ({ mesgs }) => mesgs,
+    );
+    expect(
+      mesgs.filter(({ content }) => content).map(({ content }) => content.text),
+    ).toEqual(["1", "2"]);
+    expect(mesgs.map(({ msg_type }) => msg_type)).toEqual([
+      "run_start",
+      "cell_start",
+      "stream",
+      "stream",
+      "cell_done",
+      "run_done",
+    ]);
   }, 40_000);
 
   afterAll(async () => {
