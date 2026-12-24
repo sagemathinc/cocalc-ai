@@ -20,6 +20,7 @@ import { reconcileCodexConfigWithSiteFundedPolicy } from "./new-thread-funding";
 import {
   fetchPaymentSelectionForSend,
   isPaymentSelectionLoaded,
+  reloadPaymentSelection,
 } from "./payment-selection-store";
 import {
   fetchCodexPaymentSourceForSubmit,
@@ -71,15 +72,22 @@ export function codexSubscriptionsToChoose(
 
 /**
  * The subscription that pays for the conversation's next turn, replacing (and
- * saving the replacement for) one that is gone. Never fails: if the list
- * cannot be loaded, the choice stays and the host decides.
+ * saving the replacement for) one that is gone. If the list cannot be loaded,
+ * the choice stays and the host decides. Throws only if the person's own last
+ * choice could not be saved.
  */
 export async function healedCodexSubscription(
   target: Target,
 ): Promise<string | undefined> {
-  const { accountId, projectId, threadKey } = target;
   // Use the latest choice, which may have been made on another device.
   await fetchPaymentSelectionForSend(target);
+  return await replaceGoneSubscription(target);
+}
+
+async function replaceGoneSubscription(
+  target: Target,
+): Promise<string | undefined> {
+  const { accountId, projectId, threadKey } = target;
   const credentialId = readCodexSubscriptionSelection(target);
   if (!accountId || !projectId || !isPaymentSelectionLoaded(target))
     return credentialId;
@@ -148,9 +156,12 @@ export function useHealedCodexSubscription({
       return;
     }
     tried.current.add(key);
-    void healedCodexSubscription({ accountId, projectId, threadKey }).finally(
-      () => setFinished(key),
-    );
+    void (async () => {
+      const target = { accountId, projectId, threadKey };
+      await reloadPaymentSelection(target);
+      await replaceGoneSubscription(target);
+      setFinished(key);
+    })();
   }, [key]);
   return !!key && finished !== key;
 }

@@ -418,6 +418,8 @@ export async function processAcpLLM({
           ...(actions.getCodexConfig?.(thread_id) ?? {}),
           ...(acpConfigOverride ?? {}),
         });
+  // Shown like any other failure to start: the message stays, marked not sent.
+  let paymentError: unknown;
   // Use the latest choice, which may have been made on another device.
   if (!isHarnessThread) {
     const target = {
@@ -425,16 +427,22 @@ export async function processAcpLLM({
       projectId: project_id,
       threadKey: thread_id,
     };
-    // Guidance for a running turn is not paid for on its own: no waiting.
-    if (config.paymentSource === "subscription" && sendMode !== "immediate")
-      await healedCodexSubscription(target);
-    else await fetchPaymentSelectionForSend(target);
+    try {
+      // Guidance for a running turn is not paid for on its own: no waiting.
+      if (config.paymentSource === "subscription" && sendMode !== "immediate")
+        await healedCodexSubscription(target);
+      else await fetchPaymentSelectionForSend(target);
+    } catch (error) {
+      paymentError = error;
+    }
   }
-  const selectedCredentialId = readCodexSubscriptionSelection({
-    accountId: redux.getStore("account")?.get("account_id"),
-    projectId: project_id,
-    threadKey: thread_id,
-  });
+  const selectedCredentialId = paymentError
+    ? undefined
+    : readCodexSubscriptionSelection({
+        accountId: redux.getStore("account")?.get("account_id"),
+        projectId: project_id,
+        threadKey: thread_id,
+      });
   const claudeRuntime =
     runtime?.profile.version === 2 && runtime.profile.id === "claude-code";
   const harnessCredential: AcpHarnessCredential | undefined = !claudeRuntime
@@ -446,6 +454,9 @@ export async function processAcpLLM({
           accountId: redux.getStore("account")?.get("account_id"),
           projectId: project_id,
           threadKey: thread_id,
+        }).catch((error) => {
+          paymentError = error;
+          return undefined;
         });
   // Before every turn: with other collaborators here, a session paid by the
   // user's own subscription is usable by them; the user is told first.
@@ -629,6 +640,7 @@ export async function processAcpLLM({
   setState("sending");
   try {
     if (runtimeError) throw runtimeError;
+    if (paymentError) throw paymentError;
     await ensureChatStatePersisted();
     markCodexResponseTrace(user_message_id, "chat_state_persisted");
     const acpRequest = {

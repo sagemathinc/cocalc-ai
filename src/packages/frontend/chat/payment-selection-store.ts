@@ -72,6 +72,8 @@ export function resetPaymentSelectionStoreForTests(next?: Api) {
   defaultsLoaded = false;
   queue.clear();
   writes.clear();
+  saving.clear();
+  unsaved.clear();
   account = undefined;
 }
 
@@ -143,6 +145,23 @@ export function createMemoryPaymentApiForTests(): Api & {
   };
 }
 
+/**
+ * Tests only: saves wait, with nothing changed on the server, until each is let
+ * through or refused.
+ */
+export function holdSavesForTests(server: Api) {
+  const real = server.setPaymentSelections;
+  const held: Array<{ save: () => void; refuse: () => void }> = [];
+  server.setPaymentSelections = (opts) =>
+    new Promise((resolve, reject) =>
+      held.push({
+        save: () => resolve(real(opts)),
+        refuse: () => reject(Error("refused")),
+      }),
+    );
+  return held;
+}
+
 /** Tests only: put a selection in the cache as if loaded from the server. */
 export function seedPaymentSelectionForTests(opts: {
   accountId: string;
@@ -175,6 +194,12 @@ const queue = new Map<string, AgentPaymentTarget>();
 // Local changes since a load started win over that load's (older) result.
 const writes = new Map<string, number>();
 let writeSeq = 0;
+// Saves the server has not answered yet, the latest for each conversation (or
+// "defaults"). A load answered meanwhile may still have the old value.
+const saving = new Map<string, Promise<void>>();
+// Conversations whose last choice the server refused. The next turn there is
+// not sent, since the person may still believe in that choice.
+const unsaved = new Set<string>();
 let flushing: Promise<void> | undefined;
 
 const key = (project_id: string, thread_id: string) =>
@@ -197,11 +222,36 @@ function forAccount(accountId?: string): boolean {
     entries.clear();
     loaded.clear();
     drafts.clear();
+    unsaved.clear();
     defaults = {};
     defaultsLoaded = false;
     void migrateLocalStorage(accountId);
   }
   return true;
+}
+
+// Save after any earlier save for the same key, so the last choice made is also
+// the last one saved. Never rejects.
+function save(
+  k: string,
+  run: () => Promise<unknown>,
+  done: (err: unknown, latest: boolean) => void,
+): Promise<void> {
+  const forAccountId = account;
+  const finish = (err?: unknown) => {
+    const latest = saving.get(k) === promise;
+    if (latest) saving.delete(k);
+    // A load that started before now may have read the old value.
+    writes.set(k, ++writeSeq);
+    if (account === forAccountId) done(err, latest);
+  };
+  const previous = saving.get(k);
+  const promise: Promise<void> = (previous ? previous.then(run) : run()).then(
+    () => finish(),
+    (err) => finish(err ?? Error("not saved")),
+  );
+  saving.set(k, promise);
+  return promise;
 }
 
 const CODEX_PREFIX = "cocalc:codex-subscription:v1";
@@ -340,7 +390,9 @@ function apply(
   targets: AgentPaymentTarget[],
   startedAt: number,
 ) {
-  const fresh = (k: string) => (writes.get(k) ?? 0) <= startedAt;
+  const fresh = (k: string) =>
+    (writes.get(k) ?? 0) <= startedAt &&
+    !(saving.has(k) && (k === "defaults" || loaded.has(k)));
   const next = new Map<string, Entry>();
   for (const target of targets)
     next.set(key(target.project_id, target.thread_id), {});
@@ -467,28 +519,34 @@ export function writePaymentSelection(opts: {
   if (draft) return Promise.resolve();
   const client = api();
   if (!client) return Promise.resolve();
-  return client
-    .setPaymentSelections({
-      targets: [
-        {
-          project_id: opts.projectId,
-          thread_id: opts.threadKey!,
-          ...(opts.path ? { path: opts.path } : {}),
-          ...(opts.title ? { title: opts.title } : {}),
-        },
-      ],
-      selection: opts.selection,
-      provider: opts.provider,
-    })
-    .then(
-      () => {},
-      (err) => {
-        // Show the server's state again rather than a choice it never saved.
-        loaded.delete(k);
-        console.warn("could not save agent payment selection", err);
-        emit();
-      },
-    );
+  return save(
+    k,
+    () =>
+      client.setPaymentSelections({
+        targets: [
+          {
+            project_id: opts.projectId,
+            thread_id: opts.threadKey!,
+            ...(opts.path ? { path: opts.path } : {}),
+            ...(opts.title ? { title: opts.title } : {}),
+          },
+        ],
+        selection: opts.selection,
+        provider: opts.provider,
+      }),
+    (err, latest) => {
+      if (err == null) {
+        unsaved.delete(k);
+        return;
+      }
+      console.warn("could not save agent payment selection", err);
+      unsaved.add(k);
+      if (!latest) return;
+      // Show the server's state again rather than a choice it never saved.
+      loaded.delete(k);
+      emit();
+    },
+  );
 }
 
 export async function setPaymentDefault(opts: {
@@ -504,20 +562,24 @@ export async function setPaymentDefault(opts: {
   if (opts.selection) (defaults as any)[opts.provider] = opts.selection;
   else delete defaults[opts.provider];
   emit();
-  try {
-    await api()?.setPaymentSelections({
-      defaults: [opts.provider],
-      selection: opts.selection,
-      provider: opts.provider,
-      only_if_absent: opts.onlyIfAbsent,
-    });
-  } catch (err) {
-    defaultsLoaded = false;
-    console.warn("could not save agent payment default", err);
-  } finally {
-    // Another device may already have set it; show the server's value.
-    if (opts.onlyIfAbsent) defaultsLoaded = false;
-  }
+  const client = api();
+  if (!client) return;
+  await save(
+    "defaults",
+    () =>
+      client.setPaymentSelections({
+        defaults: [opts.provider],
+        selection: opts.selection,
+        provider: opts.provider,
+        only_if_absent: opts.onlyIfAbsent,
+      }),
+    (err) => {
+      if (err != null)
+        console.warn("could not save agent payment default", err);
+      // Another device may already have set it; show the server's value.
+      if (err != null || opts.onlyIfAbsent) defaultsLoaded = false;
+    },
+  );
 }
 
 /** Keep the choice when a conversation is forked, copied or started fresh. */
@@ -540,24 +602,77 @@ export async function copyPaymentSelection(opts: {
     writes.set(k, ++writeSeq);
     emit();
   } else loaded.delete(k);
-  try {
-    const client = api();
-    if (!client) throw Error("The payment service is unavailable");
-    await client.copyPaymentSelection({ from: opts.from, to: opts.to });
-  } catch (err) {
-    if (opts.strict) throw err;
-    console.warn("could not copy agent payment selection", err);
+  const client = api();
+  let error: unknown;
+  if (!client) error = Error("The payment service is unavailable");
+  else {
+    // Copy what was chosen last, also if that is still being saved.
+    const from = saving.get(key(opts.from.project_id, opts.from.thread_id));
+    await save(
+      k,
+      async () => {
+        await from;
+        return await client.copyPaymentSelection({
+          from: opts.from,
+          to: opts.to,
+        });
+      },
+      (err) => {
+        error = err;
+        // Not known here what was copied, so ask.
+        if (!source) loaded.delete(k);
+      },
+    );
   }
+  if (error == null) return;
+  if (opts.strict) throw error;
+  console.warn("could not copy agent payment selection", error);
 }
 
-/** Fresh server read for one conversation, used right before a send. */
-export async function fetchPaymentSelectionForSend(opts: {
+type Conversation = {
   accountId?: string;
   projectId?: string;
   threadKey?: string;
-}): Promise<void> {
+};
+
+// What was chosen here is on the server, or was refused by it.
+async function whenSaved(k: string): Promise<void> {
+  for (const name of [k, "defaults"])
+    while (saving.has(name)) await saving.get(name);
+}
+
+/**
+ * Wait until the choice made here is saved, before a turn is sent. Throws, once,
+ * if the server refused it: the turn would be paid by an earlier choice.
+ */
+export async function requireSavedPaymentSelection(
+  opts: Conversation,
+): Promise<void> {
   if (!forAccount(opts.accountId) || !opts.projectId || isDraft(opts.threadKey))
     return;
+  const k = key(opts.projectId, opts.threadKey!);
+  await whenSaved(k);
+  if (unsaved.delete(k))
+    throw Error(
+      "Not sent: your choice of how this chat is paid could not be saved. Check it, then send again.",
+    );
+}
+
+/** Fresh server read for one conversation, used right before a send. */
+export async function fetchPaymentSelectionForSend(
+  opts: Conversation,
+): Promise<void> {
+  await requireSavedPaymentSelection(opts);
+  await reloadPaymentSelection(opts);
+}
+
+/** Fresh server read for one conversation. Never throws. */
+export async function reloadPaymentSelection(
+  opts: Conversation,
+): Promise<void> {
+  if (!forAccount(opts.accountId) || !opts.projectId || isDraft(opts.threadKey))
+    return;
+  await whenSaved(key(opts.projectId, opts.threadKey!));
   const client = api();
   if (!client) return;
   const target = { project_id: opts.projectId, thread_id: opts.threadKey! };
@@ -577,11 +692,13 @@ export async function fetchPaymentSelectionForSend(opts: {
 
 /** Re-read everything cached, e.g. after another device changed it. */
 export function refreshPaymentSelections(): void {
-  for (const k of loaded) {
+  for (const k of [...loaded]) {
+    // The choice being saved is newer than anything the server has.
+    if (saving.has(k)) continue;
     const [project_id, ...rest] = k.split(":");
     schedule({ project_id, thread_id: rest.join(":") });
+    loaded.delete(k);
   }
-  loaded.clear();
   defaultsLoaded = false;
 }
 

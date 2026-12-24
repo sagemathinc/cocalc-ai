@@ -106,6 +106,7 @@ import {
   readCodexSubscriptionSelection,
   writeCodexSubscriptionSelection,
 } from "./codex-subscription-selection";
+import { requireSavedPaymentSelection } from "./payment-selection-store";
 import {
   chooseCodexSubscription,
   healedCodexSubscription,
@@ -2058,6 +2059,18 @@ function ChatPanelContent({
       paymentPreference === "subscription" ? codexCredentialId : undefined;
     let submissionPaymentSource = codexPaymentSource;
     if (isCodexSubmit) {
+      try {
+        // Chosen a moment ago, and maybe not saved yet.
+        await requireSavedPaymentSelection({
+          accountId: account_id,
+          projectId: project_id,
+          threadKey: reply_thread_id,
+        });
+      } catch (err) {
+        antdMessage.error(`${(err as Error).message}`);
+        refreshCodexPaymentSource?.();
+        return;
+      }
       if (opts?.immediate !== true && !harnessThread) {
         try {
           let verifiedSource = await fetchCodexPaymentSourceForSubmit({

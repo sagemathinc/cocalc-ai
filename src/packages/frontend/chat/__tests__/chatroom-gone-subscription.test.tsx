@@ -1,10 +1,12 @@
 /** @jest-environment jsdom */
 
 import { act, render, screen, waitFor } from "@testing-library/react";
+import { message } from "antd";
 import * as immutable from "immutable";
 import { ChatPanel } from "../chatroom";
 import {
   createMemoryPaymentApiForTests,
+  holdSavesForTests,
   resetPaymentSelectionStoreForTests,
 } from "../payment-selection-store";
 import { invalidateCodexPaymentSources } from "../use-codex-payment-source";
@@ -84,7 +86,7 @@ jest.mock("../use-chat-composer-draft", () => ({
     clearComposerDraft: jest.fn(),
   }),
   useChatComposerDraft: () => ({
-    input: "hello",
+    input: "",
     setInput,
     clearInput,
     clearComposerDraft,
@@ -305,3 +307,27 @@ it.each(["subscription", "auto", "account-api-key"])(
     expect(config.paymentSource).toBe("subscription");
   },
 );
+
+it("keeps the message in the box when the subscription signed in to is not saved", async () => {
+  connected = [OLD, mockNew];
+  render(panel());
+  await settled();
+  const held = holdSavesForTests(api);
+  const error = jest.spyOn(message, "error").mockReturnValue(undefined as any);
+  act(() => composer.onOpenCodexPaymentConfig());
+  act(() => screen.getByRole("button", { name: "signed in" }).click());
+  let sent: any;
+  act(() => {
+    sent = composer.on_send("hello");
+  });
+  await act(async () => {
+    held[0].refuse();
+    await sent;
+  });
+  expect(error.mock.calls).toEqual([
+    [expect.stringContaining("could not be saved")],
+  ]);
+  error.mockRestore();
+  expect(actions.sendChat).not.toHaveBeenCalled();
+  expect(clearInput).not.toHaveBeenCalled();
+});
