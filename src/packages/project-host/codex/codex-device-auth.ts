@@ -92,8 +92,8 @@ const DEVICE_AUTH_SYNCING_MAX_MS = Math.max(
   60_000,
   Number(process.env.COCALC_CODEX_DEVICE_AUTH_SYNCING_MAX_MS ?? 3 * 60 * 1000),
 );
-// How long a new sign-in waits for the one it replaces to end (a separate
-// host's run must be settled before its staging home is removed).
+// How long a new sign-in waits for the account's earlier ones to end (a
+// separate host's run must be settled before its staging home is removed).
 const DEVICE_AUTH_SUPERSEDE_WAIT_MS = 30_000;
 const DEVICE_AUTH_PRUNE_INTERVAL_MS = Math.max(
   10_000,
@@ -104,11 +104,28 @@ function isTerminal(state: DeviceAuthState): boolean {
   return state === "completed" || state === "failed" || state === "canceled";
 }
 
+// Session cleanups still running on this host, by account: until its end, each
+// can still hold the account's lease, also if its session has ended already.
+const cleanups = new Map<string, Set<Promise<void>>>();
+
+function trackCleanup(accountId: string, cleanup: Promise<void>): void {
+  const running = cleanups.get(accountId) ?? new Set();
+  cleanups.set(accountId, running);
+  running.add(cleanup);
+  const done = () => {
+    running.delete(cleanup);
+    if (running.size === 0 && cleanups.get(accountId) === running) {
+      cleanups.delete(accountId);
+    }
+  };
+  cleanup.then(done, done);
+}
+
 // Ends a session that is not finishing by itself (canceled, superseded or
 // timed out): stops its login, then removes its staging home and releases its
 // lease. A separate host's run must be settled first (container gone, staging
 // home the daemon's again); until then nothing removes the staging home.
-async function abandonSession(
+function abandonSession(
   session: DeviceAuthSession,
   state: "failed" | "canceled",
   error?: string,
@@ -116,6 +133,12 @@ async function abandonSession(
   session.state = state;
   if (error) session.error = error;
   session.updatedAt = Date.now();
+  const ended = stopSession(session);
+  trackCleanup(session.accountId, ended);
+  return ended;
+}
+
+async function stopSession(session: DeviceAuthSession): Promise<void> {
   if (session.separate) {
     session.separate.cancel();
     await session.separate.settled.catch(() => undefined);
@@ -277,7 +300,13 @@ function appendOutput(session: DeviceAuthSession, chunk: string): void {
   updateParsedHints(session);
 }
 
-async function cleanupPendingAuthHome(
+function cleanupPendingAuthHome(session: DeviceAuthSession): Promise<void> {
+  const cleanup = removePendingAuthHome(session);
+  trackCleanup(session.accountId, cleanup);
+  return cleanup;
+}
+
+async function removePendingAuthHome(
   session: DeviceAuthSession,
 ): Promise<void> {
   try {
@@ -318,26 +347,27 @@ export async function startCodexDeviceAuth(
     );
   }
   // A newer sign-in replaces one still waiting for its code (e.g. its dialog
-  // was closed); its lease is released before the new one is taken.
-  if (inProgress.length > 0) {
-    for (const session of inProgress) {
-      logger.info("superseding pending codex device auth", {
-        id: session.id,
-        projectId: session.projectId,
-        accountId,
-      });
-    }
+  // was closed).
+  for (const session of inProgress) {
+    logger.info("superseding pending codex device auth", {
+      id: session.id,
+      projectId: session.projectId,
+      accountId,
+    });
+    void abandonSession(
+      session,
+      "canceled",
+      "Replaced by a newer ChatGPT sign-in.",
+    );
+  }
+  // The cleanups of the replaced ones, and of those that ended just before
+  // (e.g. timed out), end before the new lease is asked for. If a release
+  // failed, the hub decides.
+  const running = cleanups.get(accountId);
+  if (running != null) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const ended = await Promise.race([
-      Promise.all(
-        inProgress.map((session) =>
-          abandonSession(
-            session,
-            "canceled",
-            "Replaced by a newer ChatGPT sign-in.",
-          ),
-        ),
-      ).then(() => true),
+      Promise.allSettled(running).then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), DEVICE_AUTH_SUPERSEDE_WAIT_MS);
       }),

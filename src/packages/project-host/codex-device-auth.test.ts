@@ -285,6 +285,28 @@ describe("codex device auth", () => {
       expect(second.login.cancel).not.toHaveBeenCalled();
     });
 
+    it("a new sign-in after a cancel waits until the canceled run is settled", async () => {
+      const first = separateLogin();
+      const { startCodexDeviceAuth, cancelCodexDeviceAuth } =
+        await import("./codex/codex-device-auth");
+      const a = await startCodexDeviceAuth("project-1", "account-1");
+      expect(cancelCodexDeviceAuth(a.id)).toBe(true);
+      separateLogin();
+      const pendingB = startCodexDeviceAuth("project-1", "account-1");
+      await flush();
+      expect(releaseCodexDeviceAuthLeaseMock).not.toHaveBeenCalled();
+      expect(acquireCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+
+      first.settled.resolve({ code: null, signal: "SIGTERM" });
+      expect((await pendingB).state).toBe("pending");
+      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+      expect(
+        releaseCodexDeviceAuthLeaseMock.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        acquireCodexDeviceAuthLeaseMock.mock.invocationCallOrder[1],
+      );
+    });
+
     it("refuses a new sign-in while the replaced run is still stopping", async () => {
       const first = separateLogin();
       const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
@@ -588,6 +610,62 @@ describe("codex device auth", () => {
       expect(getCodexDeviceAuthStatus(a.id)?.state).toBe("canceled");
       expect(second.kill).not.toHaveBeenCalled();
     });
+
+    // Ends the account's sign-in in each way that doesn't wait for its cleanup.
+    it.each([
+      [
+        "timed out",
+        async () => {
+          now += 21 * 60_000;
+        },
+      ],
+      [
+        "was canceled",
+        async ({ id, cancel }) => {
+          expect(cancel(id)).toBe(true);
+        },
+      ],
+      [
+        "failed",
+        async ({ proc }) => {
+          proc.emit("exit", 1, null);
+        },
+      ],
+    ] as [string, (x: any) => Promise<void>][])(
+      "a new sign-in waits for the lease of one that %s",
+      async (_, end) => {
+        const proc = new FakeProc();
+        spawnCodexInProjectContainerMock
+          .mockResolvedValueOnce({ proc })
+          .mockResolvedValueOnce({ proc: new FakeProc() });
+        const releasing = deferred<void>();
+        const release = deferred<void>();
+        releaseCodexDeviceAuthLeaseMock.mockImplementation(async () => {
+          releasing.resolve();
+          await release.promise;
+        });
+        const { startCodexDeviceAuth, cancelCodexDeviceAuth } =
+          await import("./codex/codex-device-auth");
+
+        const { id } = await startCodexDeviceAuth("project-1", "account-1");
+        await end({ id, proc, cancel: cancelCodexDeviceAuth });
+        const next = startCodexDeviceAuth("project-1", "account-1");
+        await releasing.promise;
+        await settle();
+        expect(acquireCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
+
+        // another account doesn't wait
+        spawnCodexInProjectContainerMock.mockResolvedValue({
+          proc: new FakeProc(),
+        });
+        await startCodexDeviceAuth("project-1", "account-2");
+        expect(acquireCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(2);
+
+        release.resolve();
+        await expect(next).resolves.toMatchObject({ state: "pending" });
+        expect(acquireCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(3);
+      },
+    );
 
     it("never touches another account's sign-in", async () => {
       const first = new FakeProc();
