@@ -3,7 +3,10 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 
-import { essentialRedirect } from "./essential-redirect";
+import type { AddressInfo } from "node:net";
+import express from "express";
+
+import initEssentialRedirect, { essentialRedirect } from "./essential-redirect";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const FILES = `/projects/${ID}/files/`;
@@ -19,7 +22,10 @@ test.each([
   ["/essential/docs/jupyter/use-jupyter", "/docs/jupyter/use-jupyter"],
   [P, FILES],
   [`${P}/terminal`, FILES],
+  [`${P}/settings`, `/projects/${ID}/settings`],
+  [`${P}/codex`, FILES],
   [`${P}/files`, FILES],
+  [`${P}/files/home/user/a%5Cb.txt`, `${FILES}home/user/a%5Cb.txt`],
   [`${P}/files/`, FILES],
   [`${P}/files/home/user/a.txt`, `${FILES}home/user/a.txt`],
   [`${P}/files/home/user/b/`, `${FILES}home/user/b/`],
@@ -68,5 +74,77 @@ test.each([
         : /^\/base\/(projects|docs)(\/|$)/,
     );
     expect(target).not.toMatch(/\/\/|\\|[\r\n]/);
+  }
+});
+
+const THREAD = "22222222-2222-4222-8222-222222222222";
+const CHAT = { path: "/home/user/a.chat", thread: THREAD };
+
+test("a conversation goes to its chat file and thread", () => {
+  const to = (query: Record<string, unknown>) =>
+    essentialRedirect(`${P}/codex/chat`, "/base", query);
+  const files = `/base${FILES}`;
+  expect(to(CHAT)).toBe(`${files}home/user/a.chat#thread=${THREAD}`);
+  expect(to({ ...CHAT, thread: "legacy-thread-0" })).toBe(
+    `${files}home/user/a.chat#thread=legacy-thread-0`,
+  );
+  // the query is already decoded: "%25" is part of the name
+  expect(to({ ...CHAT, path: "/home/user/50%25 off.chat" })).toBe(
+    `${files}home/user/50%2525%20off.chat#thread=${THREAD}`,
+  );
+  expect(to({ ...CHAT, path: "//evil.example.com//./../../b.chat" })).toBe(
+    `${files}b.chat#thread=${THREAD}`,
+  );
+  for (const query of [
+    {},
+    { path: CHAT.path },
+    { thread: THREAD },
+    { ...CHAT, path: [CHAT.path, CHAT.path] },
+    { ...CHAT, thread: [THREAD, THREAD] },
+    { ...CHAT, path: "/home/user/a.txt" },
+    { ...CHAT, thread: "" },
+    { ...CHAT, thread: "a#b" },
+    { ...CHAT, thread: "a&chat=1" },
+    { ...CHAT, thread: "a\r\nSet-Cookie: x" },
+    { ...CHAT, thread: `${THREAD}\n` },
+    { ...CHAT, thread: "a".repeat(201) },
+  ]) {
+    expect(to(query)).toBe(files);
+  }
+});
+
+test("through express, with a base path", async () => {
+  const app = express();
+  const router = express.Router();
+  initEssentialRedirect(router, "/base");
+  app.use("/base", router);
+  const server = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise((resolve) => server.once("listening", resolve));
+    const { port } = server.address() as AddressInfo;
+    const to = async (path: string) => {
+      const response = await fetch(`http://127.0.0.1:${port}/base${path}`, {
+        redirect: "manual",
+      });
+      return [response.status, response.headers.get("location")];
+    };
+    const query = "path=%2Fhome%2Fuser%2F50%25+off.chat";
+    expect(await to(`${P}/codex/chat?${query}&thread=${THREAD}`)).toEqual([
+      302,
+      `/base${FILES}home/user/50%25%20off.chat#thread=${THREAD}`,
+    ]);
+    expect(
+      await to(`${P}/codex/chat?${query}&thread=${THREAD}&thread=x`),
+    ).toEqual([302, `/base${FILES}`]);
+    expect(await to(`${P}/files/home/user/a%20b%23.txt`)).toEqual([
+      302,
+      `/base${FILES}home/user/a%20b%23.txt`,
+    ]);
+    expect(await to("/static/ultralite.html")).toEqual([302, "/base/projects"]);
+    expect(await to("/essential")).toEqual([302, "/base/projects"]);
+    expect((await to("/essentials"))[0]).toBe(404);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   }
 });

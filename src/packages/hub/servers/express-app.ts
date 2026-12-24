@@ -46,7 +46,7 @@ import initPublicHomeExperiment from "./app/public-home-experiment";
 import initCommercialQuotes from "./app/commercial-quotes";
 import initContentView from "./app/content-view";
 import initAppOpen from "./app/app-open";
-import { essentialRedirect } from "./app/essential-redirect";
+import initEssentialRedirect from "./app/essential-redirect";
 import initRootfsManifest from "./app/rootfs-manifest";
 import { getDatabase } from "./database";
 import initHttpServer from "./http";
@@ -538,12 +538,7 @@ async function initStatic(router) {
     }),
   );
   // The former light interface: its links go to the full app.
-  router.get(
-    ["/static/ultralite.html", /^\/essential(?:\/.*)?$/],
-    (req, res) => {
-      res.redirect(302, essentialRedirect(req.path, basePath));
-    },
-  );
+  initEssentialRedirect(router, basePath);
   router.use(
     [
       "/static/public-viewer.html",
