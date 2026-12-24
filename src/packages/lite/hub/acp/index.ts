@@ -174,6 +174,7 @@ import {
   logSaveDelayMs,
   type LogSaveLimits,
 } from "./log-save-policy";
+import { compactLivePreviewBatch } from "./live-preview-batch";
 import {
   applyQueuedUserMessageEditToRequest,
   getLatestQueuedUserMessageContent,
@@ -705,6 +706,12 @@ const ACP_LIVE_LOG_MAX_BYTES = envNumber(
   8 * 1024 * 1024,
 );
 const ACP_LIVE_LOG_MAX_MSGS = envNumber("COCALC_ACP_LIVE_LOG_MAX_MSGS", 5_000);
+// The most that may wait to be published to a live preview while the storage
+// service or the connection to it is slow; about this many characters.
+const ACP_LIVE_PREVIEW_MAX_WAITING = envNumber(
+  "COCALC_ACP_LIVE_PREVIEW_MAX_WAITING",
+  1024 * 1024,
+);
 const ACP_LOG_SAVE_LIMITS: LogSaveLimits = {
   minIntervalMs: ACP_LOG_CHECKPOINT_INTERVAL_MS,
   maxIntervalMs: envNumber(
@@ -2314,52 +2321,6 @@ function projectThreadKey(projectId: string, threadId: string): string {
   return JSON.stringify([projectId, threadId]);
 }
 
-function compactLivePreviewBatch(
-  batch: AcpStreamMessage[],
-): AcpStreamMessage[] {
-  const compacted: AcpStreamMessage[] = [];
-  let latestProjection: AcpStreamMessage | undefined;
-  const flushProjection = () => {
-    if (latestProjection == null) return;
-    compacted.push(latestProjection);
-    latestProjection = undefined;
-  };
-  for (const message of batch) {
-    if (
-      message.type === "event" &&
-      message.event.type === "message" &&
-      message.event.delta !== true
-    ) {
-      // These are cumulative projection snapshots. Intermediate snapshots in
-      // one transport batch carry no additional state and make the payload
-      // grow as batch size times transcript length.
-      latestProjection = message;
-      continue;
-    }
-    flushProjection();
-    const last = compacted[compacted.length - 1];
-    if (
-      message.type === "event" &&
-      message.event.type === "thinking" &&
-      last?.type === "event" &&
-      last.event.type === "thinking"
-    ) {
-      // Adjacent reasoning chunks are one block; send them as one event.
-      compacted[compacted.length - 1] = {
-        ...message,
-        event: {
-          ...message.event,
-          text: `${last.event.text ?? ""}${message.event.text ?? ""}`,
-        },
-      };
-      continue;
-    }
-    compacted.push(message);
-  }
-  flushProjection();
-  return compacted;
-}
-
 type StashedLimitNotice = {
   client: ConatClient;
   project_id: string;
@@ -2489,6 +2450,7 @@ export class ChatStreamWriter {
   private logSaveTimer?: NodeJS.Timeout;
   // The events the last successful save wrote (events is never mutated).
   private savedEvents?: AcpStreamMessage[];
+  private liveLogDrops = 0;
   private logBytes = 0;
   private savedLogBytes = 0;
   private logEventCount = 0;
@@ -3588,7 +3550,8 @@ export class ChatStreamWriter {
     if ((payload.seq ?? -1) >= this.seq) {
       this.seq = (payload.seq ?? -1) + 1;
     }
-    this.logBytes += jsonBytes(payload);
+    const bytes = jsonBytes(payload);
+    this.logBytes += bytes;
     this.logEventCount += 1;
     if (persist) {
       try {
@@ -3616,7 +3579,7 @@ export class ChatStreamWriter {
       // distinguish "turn acknowledged and running" from "still waiting for
       // the first text event".
       this.events = appendStreamMessage(this.events, payload);
-      this.publishLiveLog(payload);
+      this.publishLiveLog(payload, bytes);
       this.publishLivePreview(payload);
       this.commitNow(true);
       return;
@@ -3628,7 +3591,7 @@ export class ChatStreamWriter {
       return;
     }
     this.events = appendStreamMessage(this.events, payload);
-    this.publishLiveLog(payload);
+    this.publishLiveLog(payload, bytes);
     this.publishLivePreview(payload);
     if (payload.type === "event") {
       const { event } = payload;
@@ -4809,6 +4772,21 @@ export class ChatStreamWriter {
       ewmaAlpha: ACP_LIVE_LOG_BATCH_EWMA_ALPHA,
       latencyMultiplier: ACP_LIVE_LOG_BATCH_LATENCY_MULTIPLIER,
       maxItems: ACP_LIVE_LOG_BATCH_MAX_EVENTS,
+      // The stream would drop older messages than these anyway.  They are in
+      // the saved log.
+      maxWaitingBatches: ACP_LIVE_LOG_MAX_MSGS,
+      maxWaitingBytes: ACP_LIVE_LOG_MAX_BYTES,
+      onDropWaiting: (dropped) => {
+        this.liveLogDrops += 1;
+        if (this.liveLogDrops % 100 === 1) {
+          logger.warn("acp live log publish too slow; dropped the oldest", {
+            chatKey: this.chatKey,
+            path: this.metadata.path,
+            drops: this.liveLogDrops,
+            ...dropped,
+          });
+        }
+      },
       flush: async (batch) => {
         this.liveLogMessages += 1;
         if (
@@ -4869,6 +4847,8 @@ export class ChatStreamWriter {
       ewmaAlpha: ACP_LIVE_LOG_BATCH_EWMA_ALPHA,
       latencyMultiplier: ACP_LIVE_LOG_BATCH_LATENCY_MULTIPLIER,
       maxItems: ACP_LIVE_LOG_BATCH_MAX_EVENTS,
+      compact: (items) =>
+        compactLivePreviewBatch(items, ACP_LIVE_PREVIEW_MAX_WAITING),
       flush: async (batch) => {
         await this.publishLivePreviewBatch(batch);
       },
@@ -4900,22 +4880,18 @@ export class ChatStreamWriter {
   private async publishLivePreviewBatch(
     batch: AcpStreamMessage[],
   ): Promise<void> {
-    const compactedBatch = compactLivePreviewBatch(batch);
     let attempt = 0;
     while (true) {
       try {
         const stream = await this.getLivePreviewStream();
-        await stream.publish(
-          compactedBatch.length === 1 ? compactedBatch[0] : compactedBatch,
-        );
+        await stream.publish(batch.length === 1 ? batch[0] : batch);
         if (attempt > 0) {
           logger.info("live acp preview publish recovered", {
             chatKey: this.chatKey,
             path: this.metadata.path,
-            seqStart: compactedBatch[0]?.seq,
-            seqEnd: compactedBatch.at(-1)?.seq,
-            batchSize: compactedBatch.length,
-            sourceBatchSize: batch.length,
+            seqStart: batch[0]?.seq,
+            seqEnd: batch.at(-1)?.seq,
+            batchSize: batch.length,
             attempts: attempt + 1,
           });
         }
@@ -4939,10 +4915,9 @@ export class ChatStreamWriter {
         const details = {
           chatKey: this.chatKey,
           path: this.metadata.path,
-          seqStart: compactedBatch[0]?.seq,
-          seqEnd: compactedBatch.at(-1)?.seq,
-          batchSize: compactedBatch.length,
-          sourceBatchSize: batch.length,
+          seqStart: batch[0]?.seq,
+          seqEnd: batch.at(-1)?.seq,
+          batchSize: batch.length,
           attempt,
           retryMs,
           err,
@@ -4962,7 +4937,7 @@ export class ChatStreamWriter {
     }
   }
 
-  private publishLiveLog(event: AcpStreamMessage): void {
+  private publishLiveLog(event: AcpStreamMessage, bytes: number): void {
     if (this.closed) return;
     const shouldFlushNow =
       event.type === "status" ||
@@ -4970,6 +4945,7 @@ export class ChatStreamWriter {
       event.type === "error";
     this.liveLogBatcher.add(event, {
       flush: shouldFlushNow,
+      size: bytes,
     });
   }
 

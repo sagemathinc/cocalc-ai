@@ -5,8 +5,13 @@ Use this when individual events arrive quickly, but flushing each one
 independently would overload an async writer such as sqlite, a socket, or a
 remote RPC. The batcher keeps a minimum delay floor for low-latency updates,
 measures actual flush latency, and backs off toward a larger delay when the
-sink slows down. Immediate terminal events can still force a flush, and batch
-size / byte limits bound memory growth while the sink catches up.
+sink slows down. Immediate terminal events can still force a flush.
+
+Batches are flushed one at a time, in order. maxItems and maxBytes only say when
+a batch is full; they do not limit how many full batches wait while the sink is
+slow or stuck. For that, use compact (later items replace or join earlier ones,
+so that at most one batch waits) or maxWaitingBatches / maxWaitingBytes (the
+oldest waiting batches are dropped).
 */
 
 type AddToAdaptiveBatchOptions = {
@@ -19,8 +24,27 @@ export type AdaptiveAsyncBatcherSnapshot = {
   pendingBytes: number;
   timerScheduled: boolean;
   flushInFlight: boolean;
+  // Full batches that wait for the one being flushed.
+  waitingBatches: number;
+  waitingItems: number;
+  waitingBytes: number;
   estimatedLatencyMs?: number;
   nextDelayMs: number;
+};
+
+export type AdaptiveAsyncBatcherDropStats = {
+  batches: number;
+  items: number;
+  bytes: number;
+};
+
+type WaitingBatch<T> = {
+  items: T[];
+  bytes: number;
+  delayMs: number;
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (err: unknown) => void;
 };
 
 export type AdaptiveAsyncBatcherFlushStats = {
@@ -47,9 +71,13 @@ export function createAdaptiveAsyncBatcher<T>({
   latencyMultiplier = 2,
   maxItems = Number.POSITIVE_INFINITY,
   maxBytes = Number.POSITIVE_INFINITY,
+  maxWaitingBatches = Number.POSITIVE_INFINITY,
+  maxWaitingBytes = Number.POSITIVE_INFINITY,
   estimateSize,
+  compact,
   flush,
   onFlushComplete,
+  onDropWaiting,
   now = Date.now,
 }: {
   minDelayMs: number;
@@ -59,9 +87,16 @@ export function createAdaptiveAsyncBatcher<T>({
   latencyMultiplier?: number;
   maxItems?: number;
   maxBytes?: number;
+  // The newest waiting batch is always kept, however large it is.
+  maxWaitingBatches?: number;
+  maxWaitingBytes?: number;
   estimateSize?: (item: T) => number;
+  // Returns the items still worth flushing, in order. With this, a new batch
+  // joins the one that already waits, so it has to limit the total itself.
+  compact?: (items: T[]) => T[];
   flush: (items: T[]) => Promise<void>;
   onFlushComplete?: (stats: AdaptiveAsyncBatcherFlushStats) => void;
+  onDropWaiting?: (stats: AdaptiveAsyncBatcherDropStats) => void;
   now?: () => number;
 }): AdaptiveAsyncBatcher<T> {
   if (!(minDelayMs > 0)) {
@@ -85,6 +120,12 @@ export function createAdaptiveAsyncBatcher<T>({
   if (!(maxBytes >= 1)) {
     throw new Error("expected maxBytes >= 1");
   }
+  if (!(maxWaitingBatches >= 1)) {
+    throw new Error("expected maxWaitingBatches >= 1");
+  }
+  if (!(maxWaitingBytes >= 1)) {
+    throw new Error("expected maxWaitingBytes >= 1");
+  }
 
   let closed = false;
   let estimatedLatencyMs: number | undefined;
@@ -93,7 +134,10 @@ export function createAdaptiveAsyncBatcher<T>({
   let batchBytes = 0;
   let timer: NodeJS.Timeout | null = null;
   let scheduledDelayMs = 0;
-  let flushChain: Promise<void> = Promise.resolve();
+  // The newest full batch; it is done only after all batches before it.
+  let newest: Promise<void> = Promise.resolve();
+  const waiting: WaitingBatch<T>[] = [];
+  let waitingBytes = 0;
   let flushInFlight = false;
 
   function clampDelay(value: number): number {
@@ -131,47 +175,122 @@ export function createAdaptiveAsyncBatcher<T>({
     timer.unref?.();
   }
 
+  function sizeOf(item: T): number {
+    return Math.max(0, estimateSize?.(item) ?? 1);
+  }
+
+  function createWaitingBatch(delayMs: number): WaitingBatch<T> {
+    let resolve!: () => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { items: [], bytes: 0, delayMs, promise, resolve, reject };
+  }
+
+  function setWaitingItems(
+    entry: WaitingBatch<T>,
+    items: T[],
+    bytes: number,
+  ): void {
+    waitingBytes += bytes - entry.bytes;
+    entry.items = items;
+    entry.bytes = bytes;
+  }
+
+  function enqueue(items: T[], bytes: number, delayMs: number): Promise<void> {
+    const last = waiting[waiting.length - 1];
+    if (compact != null) {
+      const kept = compact(last == null ? items : last.items.concat(items));
+      const entry = last ?? createWaitingBatch(delayMs);
+      if (last == null) waiting.push(entry);
+      setWaitingItems(
+        entry,
+        kept,
+        kept.reduce((sum, item) => sum + sizeOf(item), 0),
+      );
+      return entry.promise;
+    }
+    const entry = createWaitingBatch(delayMs);
+    waiting.push(entry);
+    setWaitingItems(entry, items, bytes);
+    return entry.promise;
+  }
+
+  function dropOldestWaiting(): void {
+    const dropped = { batches: 0, items: 0, bytes: 0 };
+    while (
+      waiting.length > 1 &&
+      (waiting.length > maxWaitingBatches || waitingBytes > maxWaitingBytes)
+    ) {
+      const entry = waiting.shift()!;
+      waitingBytes -= entry.bytes;
+      dropped.batches += 1;
+      dropped.items += entry.items.length;
+      dropped.bytes += entry.bytes;
+      entry.resolve();
+    }
+    if (dropped.batches > 0) onDropWaiting?.(dropped);
+  }
+
+  async function flushWaiting(): Promise<void> {
+    if (flushInFlight) return;
+    flushInFlight = true;
+    try {
+      // Never call flush from within add().
+      await Promise.resolve();
+      while (waiting.length > 0) {
+        const entry = waiting.shift()!;
+        waitingBytes -= entry.bytes;
+        const started = now();
+        try {
+          try {
+            await flush(entry.items);
+          } finally {
+            const durationMs = Math.max(0, now() - started);
+            updateNextDelay(durationMs);
+            onFlushComplete?.({
+              batchSize: entry.items.length,
+              batchBytes: entry.bytes,
+              durationMs,
+              scheduledDelayMs: entry.delayMs,
+              estimatedLatencyMs,
+              nextDelayMs,
+            });
+          }
+          entry.resolve();
+        } catch (err) {
+          entry.reject(err);
+        }
+      }
+    } finally {
+      flushInFlight = false;
+    }
+  }
+
   async function flushBuffered(): Promise<void> {
     const pendingDelayMs = clearTimer();
-    if (batch.length === 0) {
-      await flushChain;
-      return;
+    if (batch.length > 0) {
+      const items = batch;
+      const itemsBytes = batchBytes;
+      batch = [];
+      batchBytes = 0;
+      newest = enqueue(items, itemsBytes, pendingDelayMs);
+      if (flushInFlight) {
+        dropOldestWaiting();
+      } else {
+        void flushWaiting();
+      }
     }
-    const items = batch;
-    const itemsBytes = batchBytes;
-    batch = [];
-    batchBytes = 0;
-
-    const continuation = flushChain
-      .catch(() => undefined)
-      .then(async () => {
-        const started = now();
-        flushInFlight = true;
-        try {
-          await flush(items);
-        } finally {
-          flushInFlight = false;
-          const durationMs = Math.max(0, now() - started);
-          updateNextDelay(durationMs);
-          onFlushComplete?.({
-            batchSize: items.length,
-            batchBytes: itemsBytes,
-            durationMs,
-            scheduledDelayMs: pendingDelayMs,
-            estimatedLatencyMs,
-            nextDelayMs,
-          });
-        }
-      });
-    flushChain = continuation;
-    await continuation;
+    await newest;
   }
 
   return {
     add(item: T, options?: AddToAdaptiveBatchOptions): void {
       if (closed) return;
       batch.push(item);
-      const size = options?.size ?? estimateSize?.(item) ?? 1;
+      const size = options?.size ?? sizeOf(item);
       batchBytes += Math.max(0, size);
       if (
         options?.flush ||
@@ -199,6 +318,9 @@ export function createAdaptiveAsyncBatcher<T>({
         pendingBytes: batchBytes,
         timerScheduled: timer != null,
         flushInFlight,
+        waitingBatches: waiting.length,
+        waitingItems: waiting.reduce((sum, { items }) => sum + items.length, 0),
+        waitingBytes,
         estimatedLatencyMs,
         nextDelayMs,
       };
