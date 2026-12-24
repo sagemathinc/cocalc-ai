@@ -3932,6 +3932,8 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "saveVmHome"
+  | "stopVmWithoutSaving"
   | "extendVmAutoStop"
   | "deleteVm"
   | "setVmTtl"

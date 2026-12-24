@@ -184,8 +184,18 @@ export async function finalSaveCloudHome(
         : {},
     );
     if (cancelled()) return { action: "cancelled" };
+    const saveGently = async () => {
+      if (!(await save("timer"))) return false;
+      // (the rest of this try comes after that save: status.ts)
+      await update(id, instance, (v) =>
+        v.stop_id === stop_id && v.stop_attempt_at
+          ? { stop_attempt_at: NOW }
+          : {},
+      );
+      return true;
+    };
     if (
-      (!gently || (await save("timer"))) &&
+      (!gently || (await saveGently())) &&
       (await inTime((ms) => earlierRunsEnded(server, id, ms)))
     ) {
       if (!(await wanted())) return { action: "cancelled" };

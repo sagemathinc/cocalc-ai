@@ -116,6 +116,8 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
+  /** when the owner last asked for a save, see saveRequested (policy.ts) */
+  save_requested_at: Date | null;
   /** what the files in the save of head_generation need on a disk, if known: see
    * homeBytesOf */
   home_bytes: number | null;
@@ -167,7 +169,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   restored_instance,
   last_restored_instance, released_instance, released_because, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
-  save_failing_since, save_waits_for, home_bytes, stop_instance, stop_id, stop_requested_at,
+  save_failing_since, save_waits_for, save_requested_at, home_bytes, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
@@ -207,6 +209,18 @@ export async function getVmCloudVolume(
     [vm_id],
   );
   return rows.map(fromRow)[0];
+}
+
+/** Of those of these VMs that have one. */
+export async function getVmCloudVolumes(
+  vm_ids: string[],
+): Promise<CloudVolume[]> {
+  if (!vm_ids.length) return [];
+  const { rows } = await getPool().query(
+    `SELECT ${COLUMNS} FROM compute_cloud_volumes WHERE vm_id = ANY($1::uuid[])`,
+    [vm_ids],
+  );
+  return rows.map(fromRow);
 }
 
 /** This bay's volumes by id, except those that are being deleted, each with its VM, or the
@@ -844,6 +858,8 @@ async function recordServerStart(
       restore_failed_instance: null,
       restore_failed_at: null,
       restore_failures: 0,
+      // (this server doesn't owe what was asked of an earlier one)
+      save_requested_at: null,
       ...ALL_WELL,
     }),
   );
@@ -930,6 +946,8 @@ export async function startCloudVolumeSave(
       push_started_at: NOW,
       push_attempt: push_attempt + 1,
       push_instance: instance,
+      // (it saves what is there now, which is all that was asked for)
+      save_requested_at: null,
     }),
   );
   // (committed by now)
@@ -972,6 +990,7 @@ export async function confirmCloudVolumeSave(
     bytes_added,
     home_bytes = null,
     duration_ms,
+    by_owner = false,
   }: {
     reported: ReportedHead | undefined;
     /** the push says that the folder is what `reported` has, so it saved nothing */
@@ -980,6 +999,8 @@ export async function confirmCloudVolumeSave(
     /** what the files take on the disk, if it could be measured */
     home_bytes?: number | null;
     duration_ms: number;
+    /** the owner asked for it */
+    by_owner?: boolean;
   },
   readHead: ReadHead = readCloudVolumeHeadOnHub,
 ): Promise<SaveResult> {
@@ -1044,6 +1065,14 @@ export async function confirmCloudVolumeSave(
       discard_agreed_at: null,
       discard_agreed_by: null,
       discard_shown_save_at: null,
+      // Whoever repaired what a paid stop waits for doesn't go on paying until its next
+      // try would be due. (Unpaid it is due every 2 minutes, and null would give more
+      // unpaid time.)
+      ...(by_owner &&
+      v.stop_instance === instance &&
+      !(v.unpaid_instance === instance && v.unpaid_counted_at)
+        ? { stop_attempt_at: null }
+        : {}),
       ...ALL_WELL,
     }),
   );
@@ -1085,13 +1114,16 @@ export async function countCloudVolumeAttempt(
 }
 
 /** A push from this server failed. Not for one that is only unconfirmed. `counted`:
- * countCloudVolumeAttempt has counted this try already. */
+ * countCloudVolumeAttempt has counted this try already. `asked`: the owner's request
+ * (save_requested_at) when this try began. It is over also if no push could start; a
+ * later one isn't. */
 export async function recordCloudVolumeSaveFailure(
   id: string,
   instance: string,
   error: string,
   waits_for: SaveWaitsFor | null = null,
   counted = false,
+  asked: Date | null = null,
 ): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -1101,6 +1133,9 @@ export async function recordCloudVolumeSaveFailure(
       ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
       ...(counted ? {} : oneMore(v, instance)),
       save_waits_for: waits_for,
+      ...(asked && v.save_requested_at?.valueOf() === asked.valueOf()
+        ? { save_requested_at: null }
+        : {}),
       error: errorText(error, "saving /home failed"),
     }),
   );

@@ -171,7 +171,7 @@ Table({
     },
     stop_attempt_at: {
       type: "timestamp",
-      desc: "When the final save was last attempted. Null: not yet, or not since nobody pays.",
+      desc: "When the final save was last attempted. Null: not yet, not since nobody pays, or not since the owner had it saved meanwhile: the next try is due.",
     },
     stop_attempts: {
       type: "integer",
@@ -306,6 +306,10 @@ Table({
       type: "string",
       pg_type: "VARCHAR(16)",
       desc: "Who must act before a failed save is tried again: owner (tried again when the owner asks), operator (not at all). Null: it is tried again by itself.",
+    },
+    save_requested_at: {
+      type: "timestamp",
+      desc: "When the owner asked for a save that wasn't tried since. The next push clears it when it starts, or a save that fails before that, unless it was asked for after that one began.",
     },
     attempts: {
       type: "integer",
