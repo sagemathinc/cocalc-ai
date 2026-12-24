@@ -394,7 +394,10 @@ fi
       );
     }
   },
-  deleteVm: async (runtime, creds) => {
+  deleteVm: async (runtime, creds, assertGone) => {
+    await nebiusProvider.deleteInstanceOnly(runtime, creds);
+    await assertGone();
+    // (now only its boot disk is left)
     await nebiusProvider.deleteHost(runtime, creds, {
       preserveDataDisk: true,
     });

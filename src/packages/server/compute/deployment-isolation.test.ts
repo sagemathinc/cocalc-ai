@@ -11,7 +11,7 @@ import {
   deleteOrphanProviderComputeAddress,
 } from "./provider";
 import { listManagedVmDnsRecords, deleteHostDns } from "../cloud/dns";
-import { observeComputeOrphan } from "./orphans";
+import { observeComputeOrphan, updateComputeOrphan } from "./orphans";
 import {
   managedComputeVmProviderName,
   computeVmDnsLabelPrefix,
@@ -87,6 +87,7 @@ it.each(["gcp", "nebius"])(
     expect(stopOrphanProviderComputeInstance).toHaveBeenCalledTimes(1);
     expect(stopOrphanProviderComputeInstance).toHaveBeenCalledWith(
       expect.objectContaining({ resource_name: own }),
+      { beforeDelete: false },
     );
     expect(observeComputeOrphan).toHaveBeenCalledTimes(3);
     expect(deleteOrphanProviderComputeInstance).not.toHaveBeenCalled();
@@ -100,3 +101,77 @@ it.each(["gcp", "nebius"])(
     expect(stopOrphanProviderComputeInstance).not.toHaveBeenCalled();
   },
 );
+
+describe("a leftover instance that can't be stopped", () => {
+  const past = new Date(Date.now() - 1000);
+  const future = new Date(Date.now() + 60_000);
+  const run = async (row: object) => {
+    jest.clearAllMocks();
+    process.env.COCALC_COMPUTE_DEPLOYMENT_ID = "isolated-19200";
+    const name = managedComputeVmProviderName("b".repeat(32), "development");
+    (listProviderComputeInventory as jest.Mock).mockResolvedValue({
+      instances: [
+        { provider: "nebius", name, instance_id: "id-left", region: "r" },
+      ],
+      disks: [],
+      addresses: [],
+    });
+    (listManagedVmDnsRecords as jest.Mock).mockResolvedValue([]);
+    (observeComputeOrphan as jest.Mock).mockResolvedValue({
+      id: "row",
+      ...row,
+    });
+    await reconcileComputeProviderInventory();
+    return {
+      deletes: (deleteOrphanProviderComputeInstance as jest.Mock).mock.calls
+        .length,
+      opts: (stopOrphanProviderComputeInstance as jest.Mock).mock.calls[0][1],
+      update: (updateComputeOrphan as jest.Mock).mock.calls[0][1],
+    };
+  };
+
+  it("may be deleted only when seen twice and after the grace time", async () => {
+    const stop = stopOrphanProviderComputeInstance as jest.Mock;
+    stop.mockRejectedValue(new Error("refused"));
+    for (const [observation_count, eligible_delete_at, beforeDelete] of [
+      [1, past, false],
+      [2, future, false],
+      [2, null, false],
+      [2, past, true],
+    ]) {
+      const { deletes, opts, update } = await run({
+        observation_count,
+        eligible_delete_at,
+      });
+      expect(deletes).toBe(0);
+      expect(opts).toEqual({ beforeDelete });
+      expect(update).toEqual({ state: "error", last_error: "Error: refused" });
+    }
+  });
+
+  it("in error, is deleted and not recorded as stopped; else it is deleted later", async () => {
+    const row = { observation_count: 2, eligible_delete_at: past };
+    const stop = stopOrphanProviderComputeInstance as jest.Mock;
+    stop.mockResolvedValue(true);
+    expect(await run(row)).toMatchObject({
+      deletes: 0,
+      update: { state: "stopped", stopped_at: expect.any(Date) },
+    });
+    stop.mockResolvedValue(false);
+    const { deletes, update } = await run(row);
+    expect(deletes).toBe(1);
+    expect(update).toEqual({
+      state: "deleted",
+      resolved_at: expect.any(Date),
+      last_error: null,
+    });
+    // (it still exists)
+    (deleteOrphanProviderComputeInstance as jest.Mock).mockRejectedValueOnce(
+      new Error("still exists"),
+    );
+    expect((await run(row)).update).toEqual({
+      state: "error",
+      last_error: "Error: still exists",
+    });
+  });
+});
