@@ -26,6 +26,7 @@ jest.mock("@cocalc/cloud", () => ({
     listInstances: jest.fn(),
     stopHost: jest.fn(),
     deleteHost: jest.fn(),
+    getInstance: jest.fn(), // (gone)
   })),
   NebiusProvider: jest.fn(() => ({
     listInstances: jest.fn(),
@@ -33,6 +34,7 @@ jest.mock("@cocalc/cloud", () => ({
     listPublicAddresses: jest.fn(),
     stopHost: jest.fn(),
     deleteHost: jest.fn(),
+    getInstance: jest.fn(), // (gone)
     releasePublicAddress: jest.fn(),
     deletePersistentDisk: jest.fn(),
   })),
@@ -328,6 +330,8 @@ it.each(["gcp", "nebius"] as const)(
       expect.anything(),
       { preserveDataDisk: true },
     );
+    // (then it must be gone)
+    expect(adapter.getInstance).toHaveBeenCalledTimes(1);
     await expect(
       deleteOrphanProviderComputeBootDisk({
         provider,

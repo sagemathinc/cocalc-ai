@@ -1024,12 +1024,14 @@ export async function enqueueComputeEmergencyStops(limit = 100) {
     `UPDATE compute_vms
      SET desired_state='stopped', updated_at=NOW(),
          error='site-wide emergency stop requested'
-     WHERE id IN (
+     -- (an array: as a subquery it can be run again for each row, and then take
+     --  more than the limit)
+     WHERE id = ANY(ARRAY(
        SELECT id FROM compute_vms
        WHERE deleted_at IS NULL AND desired_state='running'
          AND ${COMPUTE_VM_V2_SQL}
        ORDER BY updated_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
-     )
+     ))
      RETURNING id`,
     [limit],
   );
