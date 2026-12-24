@@ -197,6 +197,8 @@ The cloud drive is not backed up. It is one copy of your files, like any disk.
 - The drive keeps its last 3 complete saves, so that a broken save never leaves
   it without a good one. That isn't a history you can browse: if you delete a
   file, the next save records that it is gone.
+- Someone with sudo on the VM can also delete the earlier saves. The 3 saves
+  protect against a broken save, not against an attacker.
 - Anyone with access to the VM can delete files, even by mistake.
 - Copy what you can't lose to your CoCalc project or elsewhere, for example:
 
@@ -220,6 +222,8 @@ cocalc vm rsync -a my-vm:/home/user/results/ ./results/
   Anyone with sudo on the VM can read the drive's storage credential and its
   password. The password does not expire, so give sudo only to people you trust
   with everything on the drive, including its earlier versions.
+  Without a valid credential, the password doesn't give access to the storage,
+  but it still opens any copy of the stored files that was made earlier.
 
 ## What it costs
 
@@ -240,6 +244,7 @@ cocalc vm rsync -a my-vm:/home/user/results/ ./results/
 
 Deleting a VM deletes its drive. This can't be undone: CoCalc destroys the
 drive's key in its live database at once, and removes the stored data afterward.
+Older backups of the database still have the key, encrypted, until they expire.
 **To keep your files, stop the VM instead of deleting it.**
 
 If CoCalc deletes the VM, for example at a deletion deadline that you set, the
