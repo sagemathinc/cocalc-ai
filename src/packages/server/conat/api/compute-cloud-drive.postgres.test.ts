@@ -396,7 +396,10 @@ test("it is deleted only together with its drive, and only if its owner says so"
   }
   expect((await getComputeVmById(vm.id))!.desired_state).toBe("running");
   await del(true);
-  expect((await getComputeVmById(vm.id))!.desired_state).toBe("deleted");
+  const { desired_state, metadata } = (await getComputeVmById(vm.id))!;
+  expect(desired_state).toBe("deleted");
+  // (so no start by its owner can take the VM's delete back: the drive's can't be)
+  expect(metadata).not.toHaveProperty("delete_unsent");
   expect(await drive(id)).toMatchObject({
     state: "deleting",
     password_encrypted: null,
@@ -410,7 +413,10 @@ test("it is deleted only together with its drive, and only if its owner says so"
 test("a VM without one is deleted as before", async () => {
   const vm = await create({ cloud_home: undefined });
   await deleteVm({ account_id: owner, id_or_name: vm.id, ...sameKey() });
-  expect((await getComputeVmById(vm.id))!.desired_state).toBe("deleted");
+  expect(await getComputeVmById(vm.id)).toMatchObject({
+    desired_state: "deleted",
+    metadata: { delete_unsent: true },
+  });
 });
 
 test("it gets no time at which it is deleted later either", async () => {
