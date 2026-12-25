@@ -9,6 +9,7 @@ import type { ComputeVolumeRow } from "../types";
 import { getComputeVolumeById } from "../volume-db";
 import {
   endPersonalVolumeFunding,
+  ownersAgreement,
   VOLUME_LAST_STRETCH_SQL,
 } from "./personal-stopped";
 import { payerApi } from "./vm-funding";
@@ -112,8 +113,12 @@ export async function recoverTerminalCourseVolumeFunding(): Promise<void> {
   for (const row of rows) {
     try {
       const volume = await recoverCourseVolumeFunding(row);
-      if (!(await endPersonalVolumeFunding(volume.id)))
-        await meterCourseVolume(volume);
+      if (
+        ownersAgreement(volume) &&
+        (await endPersonalVolumeFunding(volume.id))
+      )
+        continue;
+      await meterCourseVolume(volume);
     } catch (err) {
       logger.warn("terminal volume funding remains pending", {
         volume_id: row.id,

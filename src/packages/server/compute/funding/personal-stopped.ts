@@ -49,6 +49,14 @@ export const VOLUME_LAST_STRETCH_SQL = `(deleted_at IS NOT NULL
   AND COALESCE(metadata#>>'{billing,course_funding,ended_at}',
     metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<deleted_at)`;
 
+/** Its owner pays for it by an agreement: only then there is one to end below. A course's
+ * VM or volume is settled without asking, so that no failure of that keeps it from being
+ * settled. */
+export const ownersAgreement = ({
+  metadata,
+}: Pick<ComputeVmRow | ComputeVolumeRow, "metadata">): boolean =>
+  metadata?.billing?.course_funding?.binding?.source?.kind === "personal";
+
 /** Ends the agreement of a stopped VM, or of a deleted one. Returns the VM as an ordinary one, whose
  * stopped charge is owed since the end of the agreement (settleStop opens it), or
  * nothing if that has to wait: it isn't stopped, its owner is just switching it to

@@ -8,7 +8,11 @@ import { getLogger } from "@cocalc/backend/logger";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import type { ComputeVmRow } from "../types";
 import { COMPUTE_VM_V2_SQL } from "../contract";
-import { endPersonalVmFunding, VM_LAST_STRETCH_SQL } from "./personal-stopped";
+import {
+  endPersonalVmFunding,
+  ownersAgreement,
+  VM_LAST_STRETCH_SQL,
+} from "./personal-stopped";
 import { meterCourseVm, payerApi } from "./vm-funding";
 
 const logger = getLogger("compute:funding:worker-recovery");
@@ -104,8 +108,9 @@ export async function recoverTerminalCourseVmFunding(): Promise<void> {
   for (const row of rows) {
     try {
       const vm = await recoverExistingCourseVmFunding(row);
-      if (vm?.deleted_at && !(await endPersonalVmFunding(vm.id)))
-        await meterCourseVm(vm, true);
+      if (!vm?.deleted_at) continue;
+      if (ownersAgreement(vm) && (await endPersonalVmFunding(vm.id))) continue;
+      await meterCourseVm(vm, true);
     } catch (err) {
       logger.warn("terminal VM funding remains pending", {
         vm_id: row.id,
