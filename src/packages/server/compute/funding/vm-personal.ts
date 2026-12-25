@@ -548,13 +548,10 @@ export async function reviewVm(
                     end.valueOf() + VM_FUNDING_STORAGE_MS,
                   ).toISOString(),
                 }
-              : !volume.metadata.billing.course_funding?.with_vm &&
-                  volume.metadata.billing.course_funding?.binding
-                    ?.storage_delete_at
+              : volume.metadata.billing.course_funding?.binding
+                    ?.storage_delete_at && unmarkedVolume(volume)
                 ? {
-                    [unmarkedVolume(volume)
-                      ? "charged_until"
-                      : "storage_delete_at"]:
+                    charged_until:
                       volume.metadata.billing.course_funding.binding
                         .storage_delete_at,
                   }

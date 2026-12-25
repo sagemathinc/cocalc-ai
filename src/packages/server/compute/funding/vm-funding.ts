@@ -553,9 +553,10 @@ async function meterLockedVm(
     settled &&= nothingHeld(committed_usd);
   }
   // (the agreement of a VM continued by its owner ends once the VM has stopped: see
-  // personal-stopped.ts. Nothing is charged by it for the time after that)
+  // personal-stopped.ts. Nothing is charged by it for the time after that, also if the VM
+  // is deleted then)
   const until =
-    deletedAt ?? vm.metadata.billing.course_funding.ended_at ?? undefined;
+    vm.metadata.billing.course_funding.ended_at ?? deletedAt ?? undefined;
   const timing = interval(vm.instance_generation);
   const result = await (
     await payerApi(binding.payer_account_id)

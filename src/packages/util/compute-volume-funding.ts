@@ -27,9 +27,11 @@ export interface ComputeVolumeFundingStatus {
   protected_storage_usd?: string;
   authorized_until?: string;
   stop_at?: string;
-  /** personal funding: when the volume is deleted */
+  /** only from an earlier version: when the volume is deleted */
   storage_delete_at?: string;
-  /** course funding: the end of the storage reserve; the volume is kept */
+  /** personal funding of a volume without a VM: PERSONAL_VOLUME_KEPT_RULE was approved */
+  after_end?: "kept";
+  /** the end of the storage reserve; the volume is kept */
   storage_funded_until?: string;
   /** the course can't pay for the volume: CoCalc keeps it until then */
   retained_until?: string;
