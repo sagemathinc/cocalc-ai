@@ -343,10 +343,14 @@ function appendStreamMessageMutable(
       ...last,
       event: {
         ...last.event,
-        text: joinStreamText(last.event.text, nextEvent.text, {
-          preferParagraphBreaks:
-            isDeltaTextEvent(last.event) || isDeltaTextEvent(nextEvent),
-        }),
+        // Two pieces with nothing between them are parts of one message.
+        text:
+          isDeltaTextEvent(last.event) && isDeltaTextEvent(nextEvent)
+            ? last.event.text + nextEvent.text
+            : joinStreamText(last.event.text, nextEvent.text, {
+                preferParagraphBreaks:
+                  isDeltaTextEvent(last.event) || isDeltaTextEvent(nextEvent),
+              }),
         ...(isDeltaTextEvent(last.event) || isDeltaTextEvent(nextEvent)
           ? { delta: true }
           : {}),
@@ -377,10 +381,46 @@ function isDeltaTextEvent(event: Extract<AcpStreamEvent, { text: string }>) {
   return "delta" in event && event.delta === true;
 }
 
+/**
+ * Which events of this log end the message before them. The pieces (deltas) of
+ * one message are joined exactly as they came; only between two messages may
+ * white space be missing.
+ *
+ * - ACP harnesses (Claude): none. The adapter puts the blank line between two
+ *   messages into the text (harness-agent.ts).
+ * - Codex: the status that is written when a message is complete
+ *   (codex-app-server.ts). A tool's output may come between two pieces.
+ * - A Codex log without any such status, as older ones are: possibly every
+ *   event that isn't text of the agent. A newer log looks the same until its
+ *   first message is complete, e.g. if the turn is interrupted before that.
+ *
+ * Two pieces with nothing at all between them are always one message.
+ */
+function messageEndsOf(
+  events: AcpStreamMessage[],
+): (evt: AcpStreamMessage) => boolean {
+  let sawMessage = false;
+  let marked = false;
+  for (const evt of events ?? []) {
+    if (evt?.type === "event") {
+      if (evt.event?.type === "harness") return () => false;
+      if (evt.event?.type === "message") sawMessage = true;
+    } else if (evt?.type === "status" && sawMessage) {
+      marked = true;
+    }
+  }
+  return (evt) => {
+    const strength = agentMessageBoundaryStrength(evt);
+    return marked ? strength === "hard" : strength != null;
+  };
+}
+
 interface StreamJoinOptions {
   preferParagraphBreaks?: boolean;
 }
 
+// Joins two texts that may be separate messages, whose blank line can be
+// lost: guesses the white space between them. Not for pieces of one message.
 function joinStreamText(
   previousText: string,
   nextText: string,
@@ -561,11 +601,22 @@ function mergeResponseText(
 export function getLatestMessageText(
   events: AcpStreamMessage[],
 ): string | undefined {
+  const endsMessage = messageEndsOf(events);
   let latest: string | undefined;
+  let hasDelta = false;
+  let newMessage = false;
   for (const evt of events ?? []) {
-    if (evt?.type === "event" && evt.event?.type === "message") {
-      latest = mergeResponseText(latest, evt.event.text);
+    if (evt?.type !== "event" || evt.event?.type !== "message") {
+      newMessage ||= endsMessage(evt);
+      continue;
     }
+    const isDelta = evt.event.delta === true;
+    latest =
+      latest && isDelta && hasDelta
+        ? joinDelta(latest, evt.event.text, newMessage)
+        : mergeResponseText(latest, evt.event.text);
+    hasDelta ||= isDelta;
+    newMessage = false;
   }
   return latest;
 }
@@ -701,12 +752,22 @@ export function getAgentMessageBlocks(
     hasDelta: boolean;
     sourceEvent?: object;
   }> = [];
+  const endsMessage = messageEndsOf(events);
+  let newMessage = false;
   for (const evt of compactProgressiveProjectionEvents(events)) {
-    if (evt?.type !== "event" || evt.event?.type !== "message") continue;
+    if (evt?.type !== "event" || evt.event?.type !== "message") {
+      newMessage ||= endsMessage(evt);
+      continue;
+    }
     const text = evt.event.text;
-    if (typeof text !== "string" || text.trim().length === 0) continue;
+    const isDelta = evt.event.delta === true;
     const last = blocks[blocks.length - 1];
-    if (last?.text === text) {
+    if (typeof text !== "string") continue;
+    // (the white space between two words can be a piece of its own)
+    if (text.trim().length === 0 && !(isDelta && last?.hasDelta)) continue;
+    const separate = newMessage;
+    newMessage = false;
+    if (last?.text === text && !isDelta) {
       last.hasDelta = last.hasDelta || evt.event.delta === true;
       last.time = evt.time ?? last.time;
       last.sourceEvent = evt;
@@ -718,7 +779,8 @@ export function getAgentMessageBlocks(
       previousEvent: last?.sourceEvent,
       nextEvent: evt,
       previousHasDelta: last?.hasDelta === true,
-      nextIsDelta: evt.event.delta === true,
+      nextIsDelta: isDelta,
+      newMessage: separate,
     });
     if (typeof progressive.text === "string") {
       blocks[blocks.length - 1] = {
@@ -766,8 +828,15 @@ export function getLiveResponseBlocks(
         time?: number;
         seq: number;
         strength: "hard" | "soft";
+        endsMessage: boolean;
       }
-    | { kind: "thinking"; text: string; time?: number; seq: number }
+    | {
+        kind: "thinking";
+        text: string;
+        time?: number;
+        seq: number;
+        endsMessage: boolean;
+      }
     | {
         kind: "guidance";
         text: string;
@@ -776,6 +845,7 @@ export function getLiveResponseBlocks(
         seq: number;
       };
 
+  const endsMessage = messageEndsOf(events);
   const timeline: TimelineItem[] = [
     ...compactProgressiveProjectionEvents(
       events,
@@ -785,7 +855,8 @@ export function getLiveResponseBlocks(
         evt?.type === "event" &&
         evt.event?.type === "message" &&
         typeof evt.event.text === "string" &&
-        evt.event.text.trim().length > 0
+        (evt.event.text.trim().length > 0 ||
+          (evt.event.delta === true && evt.event.text.length > 0))
       ) {
         return [
           {
@@ -810,6 +881,7 @@ export function getLiveResponseBlocks(
             text: evt.event.text,
             time: evt.time,
             seq: evt.seq ?? 0,
+            endsMessage: endsMessage(evt),
           },
         ];
       }
@@ -823,6 +895,7 @@ export function getLiveResponseBlocks(
           time: evt?.time,
           seq: evt?.seq ?? 0,
           strength: boundaryStrength,
+          endsMessage: endsMessage(evt),
         },
       ];
     }),
@@ -857,6 +930,7 @@ export function getLiveResponseBlocks(
   let latestFullText: string | undefined;
   let latestFullHasDelta = false;
   let latestFullSourceEvent: object | undefined;
+  let newMessage = false;
   let activeSegmentBaseText: string | undefined;
   let pendingGuidanceSplitBaseText: string | undefined;
   let pendingAgentBoundary:
@@ -894,6 +968,9 @@ export function getLiveResponseBlocks(
   };
 
   for (const item of timeline) {
+    if (item.kind === "agent-boundary" || item.kind === "thinking") {
+      newMessage ||= item.endsMessage;
+    }
     if (item.kind === "guidance") {
       const block = {
         kind: "guidance" as const,
@@ -981,7 +1058,9 @@ export function getLiveResponseBlocks(
       nextEvent: item.sourceEvent,
       previousHasDelta: latestFullHasDelta,
       nextIsDelta: item.delta,
+      newMessage,
     });
+    newMessage = false;
     if (typeof progressive.text === "string") {
       latestFullText = progressive.text;
       latestFullHasDelta = latestFullHasDelta || item.delta;
@@ -1036,6 +1115,11 @@ export function getLiveResponseBlocks(
     latestFullText = item.text;
     latestFullHasDelta = item.delta;
     latestFullSourceEvent = item.sourceEvent;
+    if (item.text.trim().length === 0) {
+      activeSegmentBaseText = "";
+      pendingGuidanceSplitBaseText = undefined;
+      continue;
+    }
     blocks.push({
       kind: "agent",
       text: item.text,
@@ -1087,9 +1171,39 @@ export function getMountedIntermediateResponseBlocks(
   return trimFinalResponseFromActivity(blocks, getLatestSummaryText(events));
 }
 
+// Where the copy of `end` that `text` ends with begins, white space ignored;
+// undefined if it doesn't end with one.
+function trailingCopyStart(text: string, end: string): number | undefined {
+  let i = text.length;
+  let j = end.length;
+  let start: number | undefined;
+  while (true) {
+    while (j > 0 && isRegExpWhitespace(end[j - 1])) j -= 1;
+    if (j === 0) return start;
+    while (i > 0 && isRegExpWhitespace(text[i - 1])) i -= 1;
+    if (i === 0 || text[i - 1] !== end[j - 1]) return undefined;
+    i -= 1;
+    j -= 1;
+    start = i;
+  }
+}
+
+function startsParagraph(text: string, index: number): boolean {
+  let newlines = 0;
+  let i = index;
+  while (i > 0 && isRegExpWhitespace(text[i - 1])) {
+    i -= 1;
+    if (text[i] === "\n") newlines += 1;
+  }
+  return i === 0 || newlines >= 2;
+}
+
 // Preview projections can combine commentary and the final response into one
 // block. Never discard that whole block just because it contains the summary.
 // Without message/channel boundaries, prefer duplication to hiding activity.
+// White space is ignored: older logs have some between the pieces of a
+// message that the final response doesn't have. So this isn't "the same text":
+// a copy that differs only by white space ("now here", "nowhere") is hidden.
 export function trimFinalResponseFromActivity<
   T extends { kind: "agent" | "guidance" | "thinking"; text: string },
 >(blocks: T[], finalResponse?: string): T[] {
@@ -1098,15 +1212,14 @@ export function trimFinalResponseFromActivity<
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const block = blocks[i];
     if (block.kind !== "agent") continue;
-    const text = block.text.trimEnd();
+    const { text } = block;
     let prefix: string;
-    if (
-      compareNormalizedProgressiveText(text, final) === "equal" ||
-      final.endsWith(`\n\n${text.trim()}`)
-    ) {
+    const inText = trailingCopyStart(text, final);
+    const inFinal = trailingCopyStart(final, text);
+    if (inText != null && startsParagraph(text, inText)) {
+      prefix = text.slice(0, inText).trimEnd();
+    } else if (inFinal != null && startsParagraph(final, inFinal)) {
       prefix = "";
-    } else if (text.endsWith(`\n\n${final}`)) {
-      prefix = text.slice(0, -final.length).trimEnd();
     } else {
       return blocks;
     }
@@ -1148,6 +1261,7 @@ function mergeProgressiveEventText({
   nextEvent,
   previousHasDelta,
   nextIsDelta,
+  newMessage,
 }: {
   previous: string | undefined;
   next: string | undefined;
@@ -1155,8 +1269,10 @@ function mergeProgressiveEventText({
   nextEvent: object;
   previousHasDelta: boolean;
   nextIsDelta: boolean;
+  newMessage: boolean;
 }): { text?: string; sourceEvent?: object } {
-  const flags = (previousHasDelta ? 1 : 0) | (nextIsDelta ? 2 : 0);
+  const flags =
+    (previousHasDelta ? 1 : 0) | (nextIsDelta ? 2 : 0) | (newMessage ? 4 : 0);
   const choices = previousEvent
     ? progressiveEventMergeCache.get(nextEvent)?.get(previousEvent)
     : undefined;
@@ -1174,6 +1290,7 @@ function mergeProgressiveEventText({
   const text = mergeProgressiveMessageText(previous, next, {
     previousHasDelta,
     nextIsDelta,
+    newMessage,
   });
   const choice: ProgressiveMergeCacheChoice | undefined =
     text == null
@@ -1277,22 +1394,34 @@ function compareNormalizedProgressiveText(
   return "different";
 }
 
+// A delta is an append-only transport chunk, not a cumulative snapshot.
+// Prefix/substring deduplication would drop a chunk such as "I" whenever
+// the full turn happened to start with the same character.
+function joinDelta(
+  previous: string,
+  delta: string,
+  newMessage: boolean,
+): string {
+  return newMessage
+    ? joinStreamText(previous, delta, { preferParagraphBreaks: true })
+    : previous + delta;
+}
+
 export function mergeProgressiveMessageText(
   previous: string | undefined,
   next: string | undefined,
   opts?: {
     previousHasDelta?: boolean;
     nextIsDelta?: boolean;
+    /** the message that `previous` ends with is complete */
+    newMessage?: boolean;
   },
 ): string | undefined {
   const prev = typeof previous === "string" ? previous : "";
   const cur = typeof next === "string" ? next : "";
   if (!prev || !cur) return undefined;
   if (opts?.nextIsDelta) {
-    // A delta is an append-only transport chunk, not a cumulative snapshot.
-    // Prefix/substring deduplication would drop a chunk such as "I" whenever
-    // the full turn happened to start with the same character.
-    return joinStreamText(prev, cur, { preferParagraphBreaks: true });
+    return joinDelta(prev, cur, opts.newMessage || !opts.previousHasDelta);
   }
   if (cur.startsWith(prev)) return cur;
   if (prev.startsWith(cur)) return prev;

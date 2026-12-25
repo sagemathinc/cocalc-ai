@@ -469,6 +469,7 @@ export type AcpStreamEvent =
   | {
       type: "thinking";
       text: string;
+      delta?: boolean;
     }
   | {
       type: "message";

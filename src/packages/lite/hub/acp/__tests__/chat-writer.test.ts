@@ -497,6 +497,59 @@ describe("ChatStreamWriter", () => {
     },
   );
 
+  it("stores the pieces of a message as they came, in the log and in an interrupted reply", async () => {
+    const { syncdb, sets } = makeFakeSyncDB();
+    const stored: any[] = [];
+    const writer: any = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      runtimeKind: "acp",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () =>
+        ({
+          set: async (_key: string, value: any) => {
+            stored.push(value);
+          },
+        }) as any,
+    });
+    const harness = (kind: string, data: object) => ({
+      type: "event",
+      event: { type: "harness", source: "acp", kind, data },
+    });
+    const pieces = [
+      "**It is done, and its tests passed.",
+      "** It's item 3.",
+      ' It said "',
+      'busy" before.',
+    ];
+    const text = pieces.join("");
+    let seq = 0;
+    for (const payload of [
+      ...pieces.slice(0, 3).map((text) => ({
+        type: "event",
+        event: { type: "message", text, delta: true },
+      })),
+      harness("update", { sessionUpdate: "usage_update" }),
+      {
+        type: "event",
+        event: { type: "message", text: pieces[3], delta: true },
+      },
+      harness("stop", { stopReason: "cancelled" }),
+    ]) {
+      await writer.handle({ ...payload, seq: seq++ } as any);
+    }
+    await flush(writer);
+    await writer.persistLog();
+    const messages = stored
+      .at(-1)
+      .filter((evt: any) => evt.event?.type === "message")
+      .map((evt: any) => evt.event.text);
+    expect(messages).toEqual([pieces.slice(0, 3).join(""), pieces[3]]);
+    expect(findLastChatSet(sets)!.history[0].content).toContain(text);
+    writer.dispose(true);
+  });
+
   it("preserves uncertain generic cancellation instead of reporting a confirmed interrupt", async () => {
     const { syncdb, sets } = makeFakeSyncDB();
     const writer = new ChatStreamWriter({
