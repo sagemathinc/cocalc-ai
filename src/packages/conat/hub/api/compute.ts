@@ -92,9 +92,10 @@ export interface HeldComputeServer {
   why: string;
   /** an admin has said so, and it isn't done yet */
   decided: "keep" | null;
-  /** what CoCalc pays for it: nobody is charged */
+  /** by the provider's last answer: then only its disk costs something */
+  off: boolean;
+  /** while it isn't off */
   usd_per_hour: number | null;
-  usd_so_far: number | null;
 }
 
 export interface ComputeAgentGrant {

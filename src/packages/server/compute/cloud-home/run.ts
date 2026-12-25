@@ -39,9 +39,11 @@ import {
   endGrant,
   grantRestore,
   holdServer,
+  hasAnswered,
   hasHold,
   isHeld,
   nextRestoreNumber,
+  noAnswerSince,
   openGrant,
   recordKeptServer,
 } from "./restore-grant";
@@ -120,7 +122,11 @@ const EARLIER_RUN_WAIT_MS = 30_000;
 /** for a step on the server that takes no longer than its disk needs */
 const ANSWER_TIMEOUT_MS = 90_000;
 const ANSWER_SECONDS = 60;
-const UNKNOWN_END_ALERT_MS = 60 * 60_000;
+/** For so long a server that has /home by our records may say nothing before it is held:
+ * the VM isn't ready, so nobody pays for it. */
+const NO_ANSWER_MS = 30 * 60_000;
+/** One that is being restored has more: an earlier run may still copy all the files. */
+const NO_RESTORE_MS = RESTORE_TIMEOUT_MS + 60 * 60_000;
 
 /** One server of a VM. */
 export interface CloudHomeServer {
@@ -376,7 +382,11 @@ export async function restoreCloudHome(
     if (server.signal?.aborted) return { kind: "superseded" };
     if ((err as Error)?.message === EARLIER_RUN) {
       // (that of a hub that was restarted since. It ends in its time)
-      return notYet(EARLIER_RUN_WAIT_MS);
+      const since = await noAnswerSince(volume.id, instance);
+      if (!since) return { kind: "superseded" };
+      if (Date.now() - since.valueOf() < NO_RESTORE_MS) {
+        return notYet(EARLIER_RUN_WAIT_MS);
+      }
     }
     const message = `Restoring /home failed: ${text(err)}`;
     const failures = await recordCloudVolumeRestoreFailure(
@@ -421,9 +431,38 @@ async function askServer(
   }
 }
 
+/** A server that may have /home gave no usable answer. It is waited for, but not without
+ * end: then it is held. */
+async function noAnswer(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+): Promise<"wait" | "held" | "superseded"> {
+  const { instance } = server;
+  const since = await noAnswerSince(volume.id, instance);
+  if (!since) return "superseded";
+  const limit = openGrant(volume, instance) ? NO_RESTORE_MS : NO_ANSWER_MS;
+  if (Date.now() - since.valueOf() < limit) return "wait";
+  await hold(server, volume, "no-answer");
+  return "held";
+}
+
+const afterNoAnswer = async (
+  server: CloudHomeServer,
+  volume: CloudVolume,
+): Promise<RestoreOutcome> => {
+  switch (await noAnswer(server, volume)) {
+    case "wait":
+      return notYet(EARLIER_RUN_WAIT_MS);
+    case "held":
+      return { kind: "failed", message: HELD_SERVER_MESSAGE };
+    case "superseded":
+      return { kind: "superseded" };
+  }
+};
+
 /** What the owner reads while nobody may touch the server. */
 export const HELD_SERVER_MESSAGE =
-  "The files on this VM's server don't agree with what CoCalc has recorded, so nothing on it was changed. CoCalc's admins have been told and will look at it. The server isn't charged meanwhile";
+  "CoCalc couldn't confirm that the files on this VM's server are as it has recorded them, so nothing on it was changed. CoCalc's admins have been told and will look at it. The server is switched off meanwhile, with its disk as it is, and isn't charged then";
 
 /** Nobody touches the server any more before a person has looked: its files may be the
  * only copy of something. */
@@ -439,7 +478,7 @@ async function hold(
   await audit(server, volume.id, "cloud_home_server_held", { why });
   void adminAlert({
     subject: `A VM's server is held: its /home isn't as recorded (${instance})`,
-    body: `The server ${instance} says about its /home: "${why}", which isn't what the row of its volume ${volume.id} says. Nothing on it was touched, it isn't deleted, and its owner isn't charged for it. Somebody has to look: see "A held server" in docs/managed-vm-cloud-home.md.`,
+    body: `What the server ${instance} says about its /home doesn't agree with the row of its volume ${volume.id}: "${why}". Nothing on it was touched, and it isn't deleted, only switched off. Its owner isn't charged for it then. Somebody has to look: see "A held server" in docs/managed-vm-cloud-home.md.`,
     dedupMinutes: 24 * 60,
     dedupBySubject: true,
   });
@@ -460,9 +499,12 @@ async function confirmHome(
       ANSWER_SECONDS,
     ),
   );
-  if (answer?.state === "finished") return { kind: "restored" };
+  if (answer?.state === "finished") {
+    if (volume.no_answer) await hasAnswered(volume.id, instance);
+    return { kind: "restored" };
+  }
   if (answer?.refused) return await hold(server, volume, answer.refused);
-  return notYet(EARLIER_RUN_WAIT_MS);
+  return await afterNoAnswer(server, volume);
 }
 
 /** An admin has looked: /home/user is right as it is. */
@@ -481,7 +523,7 @@ export async function adoptHome(
       ANSWER_SECONDS,
     ),
   );
-  if (answer?.state !== "finished") return notYet(EARLIER_RUN_WAIT_MS);
+  if (answer?.state !== "finished") return await afterNoAnswer(server, volume);
   return (await recordKeptServer(volume.id, instance))
     ? { kind: "restored" }
     : { kind: "superseded" };
@@ -497,10 +539,9 @@ const onServerOf = (
  * - recorded: this server has /home, and the volume's row says so now
  * - not-restored: it hasn't, and there is nothing on it to save
  * - held
- * - unknown: not to be found out now. `reached`: the server did answer */
+ * - unknown: not to be found out now */
 export type SettledRestore =
-  | { kind: "none" | "recorded" | "not-restored" | "held" }
-  | { kind: "unknown"; reached: boolean }
+  | { kind: "none" | "recorded" | "not-restored" | "held" | "unknown" }
   | {
       kind: "not-recorded";
       because: Exclude<RestoreResult, { kind: "recorded" }>;
@@ -517,7 +558,7 @@ export async function settleRestore(
   if (!grant) return { kind: "none" };
   const number = await nextRestoreNumber(id, grant);
   // (another worker has found it out)
-  if (number === undefined) return { kind: "unknown", reached: true };
+  if (number === undefined) return { kind: "unknown" };
   const answer = await askServer(
     server,
     settleRestoreCommand(
@@ -536,7 +577,8 @@ export async function settleRestore(
     await hold(server, volume, answer.refused);
     return { kind: "held" };
   }
-  return { kind: "unknown", reached: !!answer };
+  const held = (await noAnswer(server, volume)) === "held";
+  return { kind: held ? "held" : "unknown" };
 }
 
 async function recordStart(
@@ -548,7 +590,7 @@ async function recordStart(
   const because = await recordCloudVolumeStart(id, grant, readHead, opts);
   if (because.kind === "recorded") return because;
   // Unknown: asked again later. Superseded: a stop goes on from here. Anything else won't
-  // change, and nobody was ever let into this server.
+  // change, and the VM never became ready with this server.
   if (because.kind === "not-recorded" && because.reason !== "superseded") {
     await endGrant(id, grant);
   }
@@ -618,7 +660,6 @@ async function restore(
       case "not-recorded":
         return await otherwise(end.because);
       case "unknown":
-        tellOfUnknownEnd(volume, instance);
         return notYet(EARLIER_RUN_WAIT_MS);
     }
   };
@@ -767,22 +808,6 @@ async function prepare(
       return "some files were restored from an older save";
   }
   if (answer.state !== "ready") return "the restored files aren't complete";
-}
-
-/** Nobody knows for long how the last step of a restore ended. */
-export function tellOfUnknownEnd(
-  { id, restore_grant }: CloudVolume,
-  instance: string,
-) {
-  if (!restore_grant) return;
-  const since = Date.parse(restore_grant.at);
-  if (Date.now() - since < UNKNOWN_END_ALERT_MS) return;
-  void adminAlert({
-    subject: `A VM's /home may be restored, and its server doesn't say so (${instance})`,
-    body: `CoCalc has asked the server ${instance} since ${restore_grant.at} whether it has /home (volume ${id}), without an answer. Until then the VM neither starts nor stops. See "How a restore ends" in docs/managed-vm-cloud-home.md.`,
-    dedupMinutes: 24 * 60,
-    dedupBySubject: true,
-  });
 }
 
 /** What /home takes on the disk. (Files that go away meanwhile don't matter.) */

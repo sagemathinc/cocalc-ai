@@ -37,6 +37,7 @@ import {
   grantRestore,
   keepHeldServer,
 } from "./restore-grant";
+import { EARLIER_RUN_EXIT } from "./vm-commands";
 import { HELD_SERVER_MESSAGE, restoreCloudHome, saveCloudHome } from "./run";
 import { recordCloudVolumeStart, type RestoreGrant } from "./volumes";
 
@@ -221,6 +222,18 @@ test.each(LAST_STEPS)(
 );
 
 describe("an older worker", () => {
+  test("that waited until a later one was done writes no older list of keys", async () => {
+    const { next } = await second();
+    next.edit = (command) => {
+      if (!command.includes(`"action":"prepare"`)) return command;
+      const [before, after] = command.split("    run_lock()\n    # (that can");
+      expect(after).toBeTruthy();
+      return `${before}    run_lock()\n    write("number", {"number": number + 1})\n    # (that can${after}`;
+    };
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect(beside(next)).toEqual([]);
+  });
+
   /** The server does what it is asked, but the hub never hears of it: and then a later
    * worker is at it. `late` runs that command now. */
   async function heldUp(action: string) {
@@ -328,28 +341,98 @@ describe("an older worker", () => {
   });
 });
 
-describe("a server that can't be asked", () => {
-  test("is kept, admins are told after an hour, and after a day it may go", async () => {
+describe("a server that gives no answer", () => {
+  const MINUTE = 60_000;
+  const silent = (server: FakeServer) =>
+    (server.intercept = () => {
+      throw new Error("no answer");
+    });
+  /** It has given none for so long. (Only if that was noted.) */
+  const silentFor = (vm: { id: string }, minutes: number) =>
+    setVolume(
+      vm,
+      `no_answer=jsonb_set(no_answer,'{since}',to_jsonb('${new Date(Date.now() - minutes * MINUTE).toISOString()}'::text))`,
+    );
+  const why = async (vm: { id: string }) =>
+    (await volumeOf(vm)).server_hold?.why;
+
+  test("if it has /home: held after 30 minutes, also through a stop and another start", async () => {
+    const { vm, next } = await second();
+    expect(await start(next)).toEqual(RESTORED);
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 20);
+    await stopVm(vm);
+    await startVm(vm);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 29);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect(adminAlert).not.toHaveBeenCalled();
+    await silentFor(vm, 31);
+    expect(await start(next)).toEqual(HELD);
+    expect(await start(next)).toEqual(HELD);
+    expect(await why(vm)).toBe("no-answer");
+    expect(adminAlert).toHaveBeenCalledTimes(1);
+  });
+
+  test("an answer ends that time, and so does an admin who keeps it", async () => {
+    const { vm, next } = await second();
+    expect(await start(next)).toEqual(RESTORED);
+    silent(next);
+    await start(next);
+    await silentFor(vm, 29);
+    next.intercept = undefined;
+    expect(await start(next)).toEqual(RESTORED);
+    expect((await volumeOf(vm)).no_answer).toBeNull();
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 31);
+    expect(await start(next)).toEqual(HELD);
+    const { id } = await volumeOf(vm);
+    expect(await keepHeldServer(id, next.instance)).toBe(true);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 29);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect(await why(vm)).toBe("no-answer"); // (that of before, and kept)
+    await silentFor(vm, 31);
+    await stopVm(vm);
+    expect(await lastSave(next)).toEqual({ action: "held" });
+  });
+
+  test("if it isn't known whether its restore ended: held after 3 hours, by a start or a stop", async () => {
     const { vm, next } = await second();
     breakAt(next, EXCHANGE, true);
     expect(await start(next)).toMatchObject(NOT_YET);
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 179);
+    expect(await start(next)).toMatchObject(NOT_YET);
     await stopVm(vm);
-    next.intercept = () => {
-      throw new Error("unreachable");
-    };
     expect(await lastSave(next)).toMatchObject({ action: "keep-running" });
-    expect(adminAlert).not.toHaveBeenCalled();
-    const since = (hours: number) =>
-      setVolume(
-        vm,
-        `restore_grant=jsonb_set(restore_grant,'{at}',to_jsonb('${new Date(Date.now() - hours * 3_600_000).toISOString()}'::text))`,
-      );
-    await since(23);
-    expect(await lastSave(next)).toMatchObject({ action: "keep-running" });
-    expect(adminAlert).toHaveBeenCalledTimes(1);
-    await since(25);
-    expect(await lastSave(next)).toMatchObject({ action: "stop" });
-    expect(adminAlert).toHaveBeenCalledTimes(2);
+    await silentFor(vm, 181);
+    expect(await lastSave(next)).toEqual({ action: "held" });
+    expect(await why(vm)).toBe("no-answer");
+    // it had the only copy of nothing, but only an admin can know that
+    expect(next.files).toEqual(["notes.txt"]);
+  });
+
+  test("an earlier copy that doesn't end within 3 hours: the start has failed, and nothing is held", async () => {
+    const { vm, next } = await second();
+    next.intercept = (command) =>
+      command.includes(`"action":"prepare"`)
+        ? { exit_code: EARLIER_RUN_EXIT }
+        : undefined;
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 179);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 181);
+    expect(await start(next)).toMatchObject({
+      kind: "failed",
+      message: expect.stringContaining("still running"),
+    });
+    expect((await volumeOf(vm)).server_hold).toBeNull();
+    await stopVm(vm);
+    expect(await lastSave(next)).toMatchObject({ because: "nothing-to-save" });
   });
 
   test("not if it answers, and only R2 doesn't", async () => {
@@ -358,11 +441,8 @@ describe("a server that can't be asked", () => {
     await start(next);
     await stopVm(vm);
     volume.hubReads = { kind: "unknown", reason: "failed" };
-    await setVolume(
-      vm,
-      `restore_grant=jsonb_set(restore_grant,'{at}','"2020-01-01T00:00:00Z"')`,
-    );
     expect(await lastSave(next)).toMatchObject({ action: "keep-running" });
+    expect((await volumeOf(vm)).no_answer).toBeNull();
     volume.hubReads = undefined;
     expect(await lastSave(next)).toMatchObject({ because: "saved" });
   });

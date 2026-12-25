@@ -331,7 +331,9 @@ when all of them are there, complete and written to the disk, are that folder an
 `/home/user` exchanged, in one step of the file system. So `/home/user` is always one of
 the two, whole. The server then notes which folder it is, outside `/home`; without that note
 nothing is saved from it. What was in `/home/user` before stays beside it, as
-`/home/.cocalc-before-…`, and is deleted with the server.
+`/home/.cocalc-before-…`, and is deleted with the server. Until then it needs room on the disk.
+So if a try left much of a copy there that the next one can't go on with, that one can end for
+lack of room. A new server has all its room: stop the VM and start it again.
 
 From the exchange on, the server may have the only copy of something. So the hub always has
 to know whether it happened (`restore-grant.ts`):
@@ -345,9 +347,12 @@ to know whether it happened (`restore-grant.ts`):
 - after a lost connection, a restart of the hub, or a stop, the hub takes a new number to
   the server and asks. From then on no earlier try can change the answer.
 
-If the server doesn't answer, the VM neither starts nor stops, and admins are told after an
-hour. A server that nobody could reach for 24 hours after a stop was asked for is deleted:
-it never became ready, so nobody has worked on it.
+If the server doesn't answer, the VM neither starts nor stops. That doesn't go on without end:
+the server is held, as below, once it has given no usable answer for 30 minutes if it has
+`/home`, or for 3 hours if it isn't known whether its restore ended. The time counts from the
+first time on (`no_answer` on the row), through other starts and stops, until the server has
+said that it has `/home`. An earlier copy that doesn't end within the 3 hours is a failed
+restore: nothing on that server is needed.
 
 Each restore and save is recorded with its time, its size and where the VM and the drive are
 (`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
@@ -355,22 +360,32 @@ saves of a VM at most one every 15 minutes).
 
 ### A held server
 
-If what a server says about its `/home` isn't what its volume's row says, the server is
-**held**: nothing on it is read, saved, restored or deleted before an admin has looked. That is
+If what a server says about its `/home` isn't what its volume's row says, or it says nothing for
+too long, the server is **held**: nothing on it is read, saved, restored or deleted before an admin has looked. That is
 so whatever its owner or CoCalc does meanwhile: a stop, a start, an account that is closed or
-can't pay. Only an owner who deletes the VM together with its files ends it. Its owner isn't
-charged for the server and reads that admins have been told. The admins get a list each day,
-with what the servers cost CoCalc.
+can't pay. Only an owner who deletes the VM together with its files ends it. Its owner reads
+that admins have been told. The admins get a list each day.
+
+A held server is **switched off** at the provider, with its disk as it is, and its charge ends
+then, as by any stop. So its programs don't go on for days, for nothing or at its owner's cost.
+Until it is off it is charged like any server, the stop is tried again, and the list says that
+it isn't off yet. (Every provider that a VM with a cloud `/home` can have keeps the disk of a
+server that is switched off. One that doesn't needs another rule here first.)
 
 1. `cocalc vm held-servers` lists them. `why` is the first thing that didn't agree:
    `mark` (the note that the server has `/home` names another volume, server or save),
    `note`, `half` or `record` (its notes about the restore), `folder` (`/home/user` isn't the
-   folder that was noted), `unreadable` (the identity of a folder can't be read).
-2. Look at the server: `/home/user`, `/home/.cocalc-restore`, `/home/.cocalc-before-*`,
-   `/var/lib/sb-cloud/restored-home.json`, `/var/lib/sb-cloud/restore/`.
+   folder that was noted), `unreadable` (the identity of a folder can't be read), `no-answer`.
+2. Look at its disk from another machine, read-only: then nothing on it changes, and none of
+   its owner's programs run. The places: `/home/user`, `/home/.cocalc-restore`,
+   `/home/.cocalc-before-*`, `/var/lib/sb-cloud/restored-home.json`,
+   `/var/lib/sb-cloud/restore/`. If the provider allows that only with a copy of the disk, make
+   one. Don't switch the server on to look: its owner has access to it then, and the hub
+   switches it off again a few minutes later.
 3. Decide with `cocalc vm held-server-decide <vm id> --decision keep` or `give-up`:
    - `keep`: `/home/user` is right as it is now. (Put it right before.) It is saved from then
-     on: when its owner starts the VM, or by the stop that waits.
+     on: when its owner starts the VM, or by the stop that waits. CoCalc switches the server
+     on for that, also if its owner's account can't pay.
    - `give-up`: nothing on the server is needed. It is deleted, and what wasn't saved is
      lost. If the VM was in use, its owner is told so. The next start restores the last save.
 

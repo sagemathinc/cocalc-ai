@@ -3,8 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// A VM whose server has files that aren't as CoCalc has recorded: nothing that the worker
-// does may touch it before an admin has looked.
+// A VM whose server has files that aren't as CoCalc has recorded: it is switched off, and
+// nothing that the worker does may touch its files before an admin has looked.
 
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "@cocalc/database/pool";
@@ -24,7 +24,7 @@ import {
   until,
   work,
 } from "./cloud-home/__tests__/fake-worker";
-import { volumeOf } from "./cloud-home/__tests__/fake-vm";
+import { setVolume, volumeOf } from "./cloud-home/__tests__/fake-vm";
 import {
   decideCloudHomeOfDeletedVm,
   deleteCloudVolumesOfAccount,
@@ -51,24 +51,36 @@ const transaction = async (act: (db: PoolClient) => Promise<unknown>) => {
 };
 
 const admin = randomUUID();
+beforeAll(() =>
+  getPool().query(
+    "INSERT INTO accounts (account_id, email_address, groups) VALUES ($1, 'admin@example.com', ARRAY['admin'])",
+    [admin],
+  ),
+);
 const decide = (vm: { id: string }, decision: "keep" | "give-up") =>
   decideHeldServer({ vm_id: vm.id, decision, account_id: admin });
 
-/** "a" is saved, "b" isn't, and what the server says about its /home is wrong. */
-async function held() {
+/** "a" is saved, "b" isn't. */
+async function inUse() {
   const vm = await running("a");
   await ask(vm, "stopped");
   await until(vm, "stopped");
   await ask(vm, "running");
   await until(vm, "ready");
   server(vm).write("b");
+  return vm;
+}
+
+/** And what the server says about its /home is wrong. */
+async function held() {
+  const vm = await inUse();
   expect(await holdServer((await volumeOf(vm)).id, `${vm.id}:g2`, "mark")).toBe(
     true,
   );
   return vm;
 }
 
-/** Whatever is tried, the server stays as it is. */
+/** Whatever is tried, its files stay as they are, and it is off. */
 async function staysUntouched(vm: { id: string }) {
   const { commands } = server(vm);
   const before = commands.length;
@@ -76,9 +88,14 @@ async function staysUntouched(vm: { id: string }) {
   expect(cloud.of(vm)?.on.files).toEqual(["a", "b"]);
   expect(commands).toHaveLength(before);
   expect(r2.files).toEqual(["a"]);
+  expect(cloud.of(vm)!.status).toBe("stopped");
+  // (and it isn't taken for lost, or for one that its user shut down)
+  expect(cloud.made).toHaveLength(2);
+  expect((await volumeOf(vm)).restored_instance).toBe(`${vm.id}:g2`);
+  expect((await charges(vm)).pop()).not.toBe("running...");
 }
 
-it("a stop waits: the server isn't touched, and its owner isn't charged for it", async () => {
+it("a stop waits: the server is switched off with its files, and its owner isn't charged", async () => {
   const vm = await held();
   await ask(vm, "stopped");
   await staysUntouched(vm);
@@ -93,10 +110,76 @@ it("a stop waits: the server isn't touched, and its owner isn't charged for it",
       instance: `${vm.id}:g2`,
       why: "mark",
       decided: null,
+      off: true,
       usd_per_hour: expect.any(Number),
-      usd_so_far: expect.any(Number),
     }),
   ]);
+});
+
+it("a server in use whose note isn't right any more is held by the next start, and switched off", async () => {
+  const vm = await inUse();
+  const { mark } = server(vm);
+  server(vm).mark = { ...mark, snapshot: "0".repeat(64) };
+  await ask(vm, "stopped");
+  await ask(vm, "running");
+  for (let i = 0; i < 3; i++) await work(vm).catch(() => {});
+  await staysUntouched(vm);
+  expect(await read(vm)).toMatchObject({ error: HELD_SERVER_MESSAGE });
+  // (the same once it is right again: only an admin ends it)
+  server(vm).mark = mark;
+  await staysUntouched(vm);
+  // (its start was given up)
+  await decide(vm, "keep");
+  await until(vm, "stopped");
+  expect(r2.files.sort()).toEqual(["a", "b"]);
+  expect((await read(vm)).error).toContain("You can start the VM again");
+  await ask(vm, "running");
+  await until(vm, "ready");
+  expect(server(vm).files).toEqual(["a", "b"]);
+  expect((await read(vm)).error).toBeNull();
+});
+
+it("a server that gives no answer about its files isn't waited for without end: it is held, and off", async () => {
+  const vm = await inUse();
+  await updateComputeVm(vm.id, { state: "starting" });
+  server(vm).intercept = (command) =>
+    command.includes('"action":"look"') ? { exit_code: 255 } : undefined;
+  const look = async (minutes: number) => {
+    await setVolume(
+      vm,
+      `no_answer=jsonb_set(no_answer,'{since}',to_jsonb('${new Date(Date.now() - minutes * 60_000).toISOString()}'::text))`,
+    );
+    await work(vm).catch(() => {});
+    return (await read(vm)).state;
+  };
+  expect(await look(0)).toBe("starting");
+  expect(await look(29)).toBe("starting");
+  expect(cloud.of(vm)!.status).toBe("running");
+  await look(31);
+  await staysUntouched(vm);
+  expect(await read(vm)).toMatchObject({ error: HELD_SERVER_MESSAGE });
+  // an admin finds that all is well
+  server(vm).intercept = undefined;
+  await decide(vm, "keep");
+  await until(vm, "stopped");
+  expect(r2.files.sort()).toEqual(["a", "b"]);
+});
+
+it("it can't be switched off: that is tried again, and admins read it", async () => {
+  const vm = await held();
+  await ask(vm, "stopped");
+  cloud.stopFails = true;
+  for (let i = 0; i < 2; i++) await work(vm).catch(() => {});
+  expect(cloud.of(vm)).toMatchObject({ status: "running" });
+  // (as for any stop: the charge ends with it, not before)
+  expect((await charges(vm)).pop()).toBe("running...");
+  alertTexts.length = 0;
+  await alertHeldServers();
+  expect(alertTexts.join()).toContain("IT ISN'T OFF YET");
+  cloud.stopFails = false;
+  await staysUntouched(vm);
+  await alertHeldServers();
+  expect(alertTexts.pop()).toContain("It is off");
 });
 
 it("one that is off isn't started for its last save", async () => {
@@ -202,6 +285,11 @@ it("its owner deletes the VM with its /home: that needs no admin", async () => {
 
 it("the VM is deleted by the system, as when nobody pays any more: the server stays", async () => {
   const vm = await held();
+  const { owner_account_id } = await read(vm);
+  await getPool().query(
+    "INSERT INTO purchases (account_id,cost,service,time) VALUES ($1,1000,'credit',NOW())",
+    [owner_account_id],
+  );
   await updateComputeVm(vm.id, { desired_state: "deleted" });
   await staysUntouched(vm);
   expect((await charges(vm)).pop()).not.toBe("running...");
@@ -242,10 +330,6 @@ it("a server that vanished holds nothing up", async () => {
 
 it("admins are told every day which there are", async () => {
   const vm = await held();
-  await getPool().query(
-    "INSERT INTO accounts (account_id, email_address, groups) VALUES ($1, 'admin@example.com', ARRAY['admin'])",
-    [admin],
-  );
   alerts.length = alertTexts.length = 0;
   expect(await alertHeldServers()).toBeGreaterThan(0);
   expect(alerts).toEqual([HELD_SERVERS_SUBJECT]);

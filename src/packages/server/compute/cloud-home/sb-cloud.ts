@@ -483,8 +483,9 @@ export function describeSbCloudProgress(
  * kept a VM's identity in ~/.cocalc-managed-vm/ssh-host-keys, and anyone
  * with the volume could then impersonate the VM). Run after every restore
  * and before every push of the home volume, as a backstop: the bootstrap of
- * a VM without a home volume keeps its host keys in /etc/ssh. */
-export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f -name '*_host_*' -delete; }`;
+ * a VM without a home volume keeps its host keys in /etc/ssh. Only by the names
+ * that sshd gives them: any other file there is the owner's. */
+export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f \\( -name 'ssh_host_*_key' -o -name 'ssh_host_*_key.pub' \\) -delete; }`;
 
 /** Before the final save at stop: nothing of the user's may write to /home
  * after it is scanned. Run as the VM user (passwordless sudo), over the

@@ -251,33 +251,31 @@ describe("starting", () => {
     expect(JSON.stringify(next.progress)).not.toContain("secret");
   });
 
-  test("SSH host keys in /home are neither restored nor saved", async () => {
+  test("a server's own SSH keys in /home are neither restored nor saved, and its owner's files are", async () => {
+    const own = ["id_ed25519", "my_host_key", "ssh_host_notes"];
+    const keys = ["ssh_host_rsa_key", "ssh_host_rsa_key.pub"];
     const { vm, volume, server } = await firstServer();
     await start(server);
     await server.shell.run(
-      `mkdir -p "$HOME/.ssh" "$HOME/.cocalc-managed-vm/ssh-host-keys" && touch "$HOME/.ssh/id_ed25519" "$HOME/.ssh/ssh_host_key"`,
+      `mkdir -p "$HOME/.ssh" "$HOME/.cocalc-managed-vm/ssh-host-keys" && cd "$HOME/.ssh" && touch ${[...own, ...keys].join(" ")}`,
     );
     expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     const next = await nextServer(vm, volume);
     await start(next);
-    expect(existsSync(join(next.home, ".ssh", "id_ed25519"))).toBe(true);
+    const inSsh = ({ home }: typeof next) =>
+      readdirSync(join(home, ".ssh")).filter((f) => f !== "authorized_keys");
     for (const server_ of [server, next]) {
-      expect(existsSync(join(server_.home, ".ssh", "ssh_host_key"))).toBe(
-        false,
-      );
+      expect(inSsh(server_)).toEqual(own);
       expect(
         existsSync(join(server_.home, ".cocalc-managed-vm", "ssh-host-keys")),
       ).toBe(false);
     }
     // also if the save has one
     const saved_ = join(volume.dir, volume.head!.snapshot, ".ssh");
-    writeFileSync(join(saved_, "ssh_host_key"), "");
+    for (const key of keys) writeFileSync(join(saved_, key), "");
     const third = await nextServer(vm, volume);
     await start(third);
-    expect(readdirSync(join(third.home, ".ssh"))).toEqual([
-      "authorized_keys",
-      "id_ed25519",
-    ]);
+    expect(inSsh(third)).toEqual(own);
   });
 
   test("the key file that the password opened is remembered for the next run", async () => {

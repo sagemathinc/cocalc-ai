@@ -297,6 +297,11 @@ Table({
       pg_type: "JSONB",
       desc: "A server was permitted to put the restored folder in the place of /home/user, and it isn't known yet whether it did: {instance, snapshot, number, stop_generation, at}. Until that is known, the server isn't deleted and nothing else is restored.",
     },
+    no_answer: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "A start or a stop waits for this server, which gives no usable answer: {instance, since}. It goes on counting through other starts and stops, until the server has said that it has /home. After a limit the server is held (server_hold).",
+    },
     server_hold: {
       type: "map",
       pg_type: "JSONB",

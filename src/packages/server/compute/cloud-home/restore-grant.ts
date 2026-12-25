@@ -137,6 +137,33 @@ export async function endGrant(id: string, grant: RestoreGrant): Promise<void> {
   );
 }
 
+/** A start or a stop waits for this server, and it gives no usable answer: since when. That
+ * counts on through other starts and stops, until it has said that it has /home, or an
+ * admin has decided about it. Undefined if the VM has another server by now. */
+export async function noAnswerSince(
+  id: string,
+  instance: string,
+): Promise<Date | undefined> {
+  const { volume, applied } = await updateCloudVolumeIf(
+    { id, instance },
+    (_v, vm) => vm.current,
+    (v) =>
+      isOf(instance, v.no_answer)
+        ? {}
+        : { no_answer: { instance, since: new Date().toISOString() } },
+  );
+  return applied ? new Date(volume!.no_answer!.since) : undefined;
+}
+
+/** It has said that it has /home, as recorded. */
+export async function hasAnswered(id: string, instance: string): Promise<void> {
+  await updateCloudVolumeIf(
+    { id, instance },
+    (v) => isOf(instance, v.no_answer),
+    () => ({ no_answer: null }),
+  );
+}
+
 /** Nobody touches this server any more, before a person has looked. False if the VM has
  * another one by now. */
 export async function holdServer(
@@ -169,6 +196,7 @@ export async function keepHeldServer(
     (v, vm) => vm.current && isHeld(v, instance) && v.state !== "deleting",
     (v) => ({
       server_hold: { ...v.server_hold!, keep: true },
+      no_answer: null,
       restore_number: v.restore_number + 1,
     }),
   );
@@ -193,7 +221,7 @@ export async function endHold(id: string, instance: string): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
     (v) => isOf(instance, v.server_hold),
-    () => ({ server_hold: null, restore_grant: null }),
+    () => ({ server_hold: null, restore_grant: null, no_answer: null }),
   );
   return applied;
 }

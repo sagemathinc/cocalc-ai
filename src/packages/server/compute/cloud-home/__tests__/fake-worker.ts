@@ -207,11 +207,15 @@ jest.mock("../../provider", () => ({
     await mockStep("(deleted)");
     return result;
   },
-  // (only before its delete, which then needs no answer about the end of the run)
+  // (only of a held server, or before its delete, which then needs no answer about the end
+  //  of the run)
   stopProviderComputeVm: async (vm: any) => {
-    if (vm.desired_state !== "deleted") {
+    const held =
+      (await jest.requireActual("../lifecycle").holdOfServer(vm)) === "held";
+    if (vm.desired_state !== "deleted" && !held) {
       await mockNever("a stop that keeps the disk")();
     }
+    cloud.calls.push("stop");
     if (cloud.stopFails) throw new Error("the stop is refused");
     const machine = cloud.of(vm);
     if (machine) machine.status = "stopped";

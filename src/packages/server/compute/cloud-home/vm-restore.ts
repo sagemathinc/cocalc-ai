@@ -259,7 +259,9 @@ def write_keys(top):
 def remove_host_keys(top, ssh):
     """An earlier version kept a server's own keys in /home."""
     for name in os.listdir(ssh):
-        if "_host_" in name and child(ssh, name, stat.S_ISREG):
+        # (the names that sshd gives them: any other file is the owner's)
+        if (name.startswith("ssh_host_") and name.endswith(("_key", "_key.pub"))
+                and child(ssh, name, stat.S_ISREG)):
             os.unlink(name, dir_fd=ssh)
     if child(top, ".cocalc-managed-vm", stat.S_ISDIR):
         fd = folder(top, ".cocalc-managed-vm")
@@ -306,6 +308,10 @@ def prepare():
     os.close(guard)
     owner = plain_home()
     run_lock()
+    # (that can have taken long, and a later try has been here meanwhile)
+    guard = number_lock()
+    claim(False)
+    os.close(guard)
     if is_marked() or noted():
         answer(state="ready")
     plain_home()
@@ -328,7 +334,7 @@ def prepare():
         room = os.statvfs(parent)
         room = room.f_bavail * room.f_frsize
         if os.path.lexists(new):
-            room += int(command(["du", "-s", "-x", "-B1", new]).stdout.split()[0])
+            room += int((command(["du", "-s", "-x", "-B1", new]).stdout.split() or ["0"])[0])
         else:
             os.mkdir(new, 0o700)
             os.chown(new, owner.st_uid, owner.st_gid)

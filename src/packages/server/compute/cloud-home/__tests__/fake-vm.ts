@@ -246,6 +246,13 @@ export class FakeServer implements CloudHomeServer {
     const file = join(this.dir, "state", "restored-home.json");
     return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
   }
+  /** as if something had changed it */
+  set mark(value: object) {
+    writeFileSync(
+      join(this.dir, "state", "restored-home.json"),
+      JSON.stringify(value),
+    );
+  }
   /** Called before each command: may throw, or answer instead. */
   intercept?: (
     command: string,

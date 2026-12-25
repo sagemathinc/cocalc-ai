@@ -32,10 +32,9 @@ import {
   saveCloudHome,
   SAVE_TIMEOUT_MS,
   settleRestore,
-  tellOfUnknownEnd,
   type CloudHomeServer,
 } from "./run";
-import { endGrant, hasHold, isHeld, openGrant } from "./restore-grant";
+import { hasHold, isHeld, openGrant } from "./restore-grant";
 import { quiesceUserCommand } from "./sb-cloud";
 import {
   getVmCloudVolume,
@@ -57,8 +56,6 @@ const QUIESCE_TIMEOUT_MS = 60_000;
 /** to find out who pays */
 const PAYMENT_TIMEOUT_MS = 10_000;
 const SETTLE_AGAIN_MS = 60_000;
-/** for so long a server that may have been restored is asked whether it was */
-const UNREACHABLE_MS = 24 * 60 * 60_000;
 /** an operator who hasn't acted is told again after this */
 const ALERT_AGAIN_MINUTES = 24 * 60;
 
@@ -257,6 +254,7 @@ async function decideRestore(
   if (hasHold(volume, instance)) {
     // (an admin says that its /home is right: then it is saved like any other)
     const { kind } = await adoptHome(server, volume);
+    if (kind === "failed") return { action: "held" };
     return kind === "restored" ? undefined : wait;
   }
   const grant = openGrant(volume, instance);
@@ -269,21 +267,8 @@ async function decideRestore(
     case "not-recorded":
       return end.because.kind === "unknown" ? wait : undefined;
     case "unknown":
-      break;
-    default:
-      return;
+      return wait;
   }
-  const waited = Date.now() - Date.parse(grant.at);
-  if (end.reached || waited < UNREACHABLE_MS) {
-    tellOfUnknownEnd(volume, instance);
-    return wait;
-  }
-  // Nobody was ever let into this server, and it had nothing of its own.
-  void adminAlert({
-    subject: `A VM's server is deleted without an answer: ${instance}`,
-    body: `CoCalc has asked the server ${instance} for ${Math.round(waited / 3_600_000)} hours whether its /home was restored (volume ${volume.id}), and it never answered. The VM never became ready with it, so its owner has lost nothing. It is deleted now.`,
-  });
-  await endGrant(volume.id, grant);
 }
 
 interface Payment {

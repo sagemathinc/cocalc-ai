@@ -4,7 +4,8 @@
  */
 
 // The servers that nobody may touch before a person has looked (restore-grant.ts), for
-// the admins: which there are, what they cost CoCalc, and what an admin decides about one.
+// the admins: which there are, and what an admin decides about one. They are switched off
+// (switchOffHeldServer in worker.ts), so only those cost much where that hasn't worked.
 // See "A held server" in docs/managed-vm-cloud-home.md.
 
 import getPool from "@cocalc/database/pool";
@@ -20,15 +21,14 @@ import { endHold, isHeld, keepHeldServer } from "./restore-grant";
 import { HELD_SERVER_MESSAGE } from "./run";
 import { getVmCloudVolume, type ServerHold } from "./volumes";
 
+const DECIDED_MESSAGE =
+  "CoCalc's admins have looked at this VM's server. You can start the VM again.";
 export const HELD_SERVERS_SUBJECT = "VM servers wait for an admin";
-const HOUR = 60 * 60_000;
 
 /** Those of this bay, the longest held first. */
-export async function listHeldServers(
-  now = Date.now(),
-): Promise<HeldComputeServer[]> {
+export async function listHeldServers(): Promise<HeldComputeServer[]> {
   const { rows } = await getPool().query<
-    { hold: ServerHold; usd_per_hour: string | null } & Pick<
+    { hold: ServerHold; off: boolean; usd_per_hour: string | null } & Pick<
       HeldComputeServer,
       | "vm_id"
       | "vm_name"
@@ -42,6 +42,8 @@ export async function listHeldServers(
     `SELECT vm.id AS vm_id, vm.name AS vm_name, home.id AS volume_id,
             vm.owner_account_id, vm.provider, vm.region, home.state AS volume_state,
             home.server_hold AS hold,
+            COALESCE(vm.metadata #>> '{provider_observation,state}'
+              IN ('stopped', 'missing'), FALSE) AS off,
             vm.metadata #>> ARRAY['billing', 'running_rates',
               vm.effective_pricing_model, 'hourly_cost_usd'] AS usd_per_hour
        FROM compute_cloud_volumes AS home
@@ -50,19 +52,14 @@ export async function listHeldServers(
       ORDER BY home.server_hold ->> 'since', vm.id`,
     [getConfiguredBayId()],
   );
-  return rows.map(({ hold, usd_per_hour, ...row }) => {
-    const hours = Math.max(0, now - Date.parse(hold.since)) / HOUR;
-    const usd = usd_per_hour === null ? null : Number(usd_per_hour);
-    return {
-      ...row,
-      instance: hold.instance,
-      since: hold.since,
-      why: hold.why,
-      decided: hold.keep ? "keep" : null,
-      usd_per_hour: usd,
-      usd_so_far: usd === null ? null : Math.round(usd * hours * 100) / 100,
-    };
-  });
+  return rows.map(({ hold, usd_per_hour, ...row }) => ({
+    ...row,
+    instance: hold.instance,
+    since: hold.since,
+    why: hold.why,
+    decided: hold.keep ? "keep" : null,
+    usd_per_hour: usd_per_hour === null ? null : Number(usd_per_hour),
+  }));
 }
 
 /** An admin has looked at the server.
@@ -105,15 +102,21 @@ export async function decideHeldServer({
     await recordLostServer(instance);
     await endHold(volume.id, instance);
   }
+  // (a start that was given up for it has it as its reason, which is shown once it is
+  //  stopped)
   await getPool().query(
-    "UPDATE compute_vms SET error=NULL WHERE id=$1 AND error=$2",
-    [vm_id, HELD_SERVER_MESSAGE],
+    `UPDATE compute_vms
+        SET error=NULLIF(error, $2),
+            metadata=CASE WHEN metadata #>> '{provision_failures,error}'=$2
+              THEN jsonb_set(metadata, '{provision_failures,error}', to_jsonb($3::TEXT))
+              ELSE metadata END
+      WHERE id=$1`,
+    [vm_id, HELD_SERVER_MESSAGE, DECIDED_MESSAGE],
   );
 }
 
-/** Once a day, as long as there is one, and at once if something changes: their owners
- * aren't charged, so CoCalc pays. (Only what stays the same as long as nobody does
- * anything, so not what it has cost so far: see conditionAlert. The list has that.) */
+/** Once a day, as long as there is one, and at once if something changes. (Only what stays
+ * the same as long as nobody does anything: see conditionAlert.) */
 export async function alertHeldServers(): Promise<number> {
   const held = await listHeldServers();
   if (!held.length) {
@@ -122,23 +125,19 @@ export async function alertHeldServers(): Promise<number> {
   }
   const usd = (value: number | null) =>
     value === null ? "unknown" : `$${value.toFixed(2)}`;
-  const total = held.reduce(
-    (sum, { usd_per_hour }) => sum + (usd_per_hour ?? 0),
-    0,
-  );
   await conditionAlert({
     subject: HELD_SERVERS_SUBJECT,
     body: [
-      `${held.length} server(s) of VMs on ${getConfiguredBayId()} run without being charged to anybody, ${usd(total)} per hour, until an admin has looked:`,
+      `${held.length} server(s) of VMs on ${getConfiguredBayId()} wait until an admin has looked, and nobody else can use them:`,
       "",
       ...held
         .slice(0, 50)
         .map(
           (s) =>
-            `- VM ${s.vm_id} (${s.provider} ${s.region}), since ${s.since}: "${s.why}". ${usd(s.usd_per_hour)} per hour${s.decided ? "; to be saved, but that isn't done yet" : ""}`,
+            `- VM ${s.vm_id} (${s.provider} ${s.region}), since ${s.since}: "${s.why}". ${s.off ? "It is off, so only its disk costs something" : `IT ISN'T OFF YET, and costs ${usd(s.usd_per_hour)} per hour`}${s.decided ? "; to be saved, but that isn't done yet" : ""}`,
         ),
       "",
-      `See "A held server" in docs/managed-vm-cloud-home.md. The list, with what each has cost so far: "cocalc vm held-servers".`,
+      `See "A held server" in docs/managed-vm-cloud-home.md. The list: "cocalc vm held-servers".`,
     ].join("\n"),
     reminderMinutes: 24 * 60,
     required: true,

@@ -134,9 +134,16 @@ const holdsHome = (
 export const serverHoldsHome = async (vm: ComputeVmRow): Promise<boolean> =>
   holdsHome(await getVmCloudVolume(vm.id), vm);
 
-/** Nobody may touch the VM's present server before an admin has looked. */
-export const serverIsHeld = async (vm: ComputeVmRow): Promise<boolean> =>
-  isHeld(await getVmCloudVolume(vm.id), cloudHomeInstance(vm));
+/** "held": nobody may touch the VM's present server before an admin has looked. "kept":
+ * one has, and its files are saved next. */
+export async function holdOfServer(
+  vm: ComputeVmRow,
+): Promise<"held" | "kept" | undefined> {
+  const volume = await getVmCloudVolume(vm.id);
+  const instance = cloudHomeInstance(vm);
+  if (!volume || !hasHold(volume, instance)) return;
+  return isHeld(volume, instance) ? "held" : "kept";
+}
 
 // ---- start
 
