@@ -337,7 +337,8 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
   );
   if (
     !current ||
-    volumeFunding(current).funding_epoch !==
+    // (none, if its agreement has ended since: it is an ordinary volume now)
+    volumeFunding(current)?.funding_epoch !==
       volumeFunding(volume).funding_epoch ||
     !volumeFunding(current).binding
   )

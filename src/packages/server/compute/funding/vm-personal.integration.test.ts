@@ -3195,6 +3195,20 @@ describe("once a VM that its owner continued has stopped", () => {
         await charged(d, since);
       }, 60_000);
 
+      it("two passes at once make that charge", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 80);
+        const since = await paidUntil(d);
+        const read = await row(d);
+        await remove(d);
+        await Promise.all([maintain(), maintain()]);
+        await maintain();
+        await charged(d, since);
+        // (one that read it before the other ended the agreement)
+        if (d.table === "compute_volumes")
+          await expect(meterCourseVolume(read)).resolves.toBeUndefined();
+      }, 60_000);
+
       it("the agreement was settled, and the answer to that was lost", async () => {
         const d = await kinds[kind]();
         await pass(d, 5);
