@@ -10,7 +10,9 @@ import { before, after } from "@cocalc/server/test";
 import {
   recordCapturedPayment,
   fulfillCapturedPayment,
+  releaseCapturedPayment,
 } from "./captured-payment";
+import { applyMembershipChange } from "./membership-change";
 import createCredit from "./create-credit";
 import getBalance from "./get-balance";
 import getSpendableBalance from "./get-spendable-balance";
@@ -18,7 +20,10 @@ import { createTestMembershipTier } from "./test-data";
 import { purchaseMembershipPackages } from "./membership-package";
 import { resolveMembershipPackageQuote } from "@cocalc/server/membership/packages";
 import { isPurchaseAllowed } from "./is-purchase-allowed";
-import { MEMBERSHIP_PACKAGE_PURCHASE } from "@cocalc/util/db-schema/purchases";
+import {
+  MEMBERSHIP_CHANGE,
+  MEMBERSHIP_PACKAGE_PURCHASE,
+} from "@cocalc/util/db-schema/purchases";
 import {
   withFundingAccountTransaction,
   reserveAccountFundingBacking,
@@ -168,6 +173,58 @@ describe("captured payment fulfillment", () => {
     expect(Number(await getBalance(f))).toBe(10);
     expect(Number(await getSpendableBalance(f))).toBe(10);
     expect((await recordCapturedPayment(f)).state).toBe("fulfilled");
+  });
+
+  it("releases the money of a second payment for the same membership, and never buys it later", async () => {
+    const first = {
+      ...(await fixture()),
+      purpose: MEMBERSHIP_CHANGE,
+      amount: 20,
+    };
+    const { account_id } = first;
+    const second = { ...first, payment_id: `pi_${randomUUID()}` };
+    const buy = (client) =>
+      applyMembershipChange({
+        account_id,
+        targetClass: tier,
+        interval: "month",
+        paymentAmount: 20,
+        client,
+        billingReadiness: {
+          hasBillingDetails: true,
+          hasPaymentMethod: true,
+        } as any,
+      });
+    await recordCapturedPayment(first);
+    await fulfillCapturedPayment(first, buy);
+    await recordCapturedPayment(second);
+    await expect(fulfillCapturedPayment(second, buy)).rejects.toMatchObject({
+      code: "membership_change_refused",
+    });
+    expect(Number(await getSpendableBalance({ account_id }))).toBe(0);
+
+    await releaseCapturedPayment({ ...second, reason: "already subscribed" });
+    expect(Number(await getBalance({ account_id }))).toBe(20);
+    expect(Number(await getSpendableBalance({ account_id }))).toBe(20);
+
+    // the membership ends, and the payment is processed once more
+    await getPool().query(
+      "UPDATE subscriptions SET status='canceled', current_period_end=NOW() - INTERVAL '1 day' WHERE account_id=$1",
+      [account_id],
+    );
+    const again = jest.fn(buy);
+    await expect(fulfillCapturedPayment(second, again)).rejects.toMatchObject({
+      code: "captured_payment_released",
+      message: "already subscribed",
+    });
+    expect(again).not.toHaveBeenCalled();
+    expect(Number(await getSpendableBalance({ account_id }))).toBe(20);
+
+    // one that was delivered can't be released
+    await releaseCapturedPayment({ ...first, reason: "too late" });
+    await expect(fulfillCapturedPayment(first, again)).resolves.toMatchObject({
+      target_class: tier,
+    });
   });
 
   it("does not reinterpret previously posted legacy credit as a new pending purchase", async () => {
