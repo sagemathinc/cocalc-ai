@@ -76,7 +76,12 @@ jest.mock("./config", () => ({
   getComputeVmConfig: jest.fn(async () => ({ environment: "development" })),
 }));
 
-import { deleteProviderComputeServerForGood } from "./provider";
+import {
+  canDeleteProviderComputeServerForGood,
+  deleteProviderComputeServerForGood,
+  replaceProviderComputeInstance,
+  setProviderComputePricing,
+} from "./provider";
 import type { ComputeVmRow } from "./types";
 
 const vm = (metadata = {}, row = {}) =>
@@ -229,4 +234,23 @@ test("a provider that has no such function says so", async () => {
   await expect(run(vm({}, { provider: "gcp" }))).rejects.toThrow(
     "can't delete a server together with the boot disk",
   );
+  expect(canDeleteProviderComputeServerForGood("gcp")).toBe(false);
+  expect(canDeleteProviderComputeServerForGood("nebius")).toBe(true);
+});
+
+test("a server with a cloud /home isn't replaced, nor its price model changed", async () => {
+  add(instances, "i-own", "cocalc-box");
+  const row = vm({ cloud_home: true });
+  await expect(replaceProviderComputeInstance(row)).rejects.toThrow(
+    "never replaced",
+  );
+  for (const model of ["spot", "on_demand"] as const) {
+    await expect(setProviderComputePricing(row, model)).rejects.toThrow(
+      "never replaced",
+    );
+  }
+  expect(calls).toEqual([]);
+  // any other VM's is
+  await replaceProviderComputeInstance(vm());
+  expect(deleted()).toEqual(["instances.delete i-own"]);
 });
