@@ -60,6 +60,32 @@ export function setSessionOpenTurn(
     .run(Date.now() - MAX_AGE_MS);
 }
 
+/** A person stopped a turn (or its sender withdrew it) whose agent's program
+ * had died: the session's next turn isn't told any more to go on with it. Only
+ * the mark of that turn, made while it ran (`from`..`to`), never a later one. */
+export function stopSessionOpenTurn({
+  session_id,
+  from,
+  to,
+  turn,
+}: {
+  session_id: string;
+  from: number;
+  to: number;
+  turn: "stopped" | "open";
+}): boolean {
+  return (
+    Number(
+      database()
+        .prepare(
+          `UPDATE acp_session_open_turns SET turn=?
+           WHERE session_id=? AND opened_at BETWEEN ? AND ?`,
+        )
+        .run(turn, session_id, from, to).changes,
+    ) > 0
+  );
+}
+
 export function closeSessionTurn(session_id: string): void {
   database()
     .prepare("DELETE FROM acp_session_open_turns WHERE session_id=?")

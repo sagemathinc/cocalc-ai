@@ -257,7 +257,7 @@ ${
   turn === "ended"
     ? `Your previous turn was cut off. ${AGENT_ENDED_GUIDANCE}`
     : turn === "stopped"
-      ? "The person pressed Stop during your previous turn, and your process ended before it confirmed that. Tool calls cut off then may show as rejected or interrupted. Do not resume them on your own: ask, or follow the person's latest message."
+      ? "Your process ended during your previous turn, and the person pressed Stop for it. Tool calls cut off then may show as rejected or interrupted. Do not resume them on your own: ask, or follow the person's latest message."
       : "Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message."
 }
 [/CoCalc note]

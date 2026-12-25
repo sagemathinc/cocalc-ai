@@ -10,7 +10,8 @@
  * - ended: the agent's program ended on its own, by a signal or a fault. CoCalc
  *   had received no Stop, and didn't end it (it ends agents itself, before it
  *   stops a project).
- * - stopped: a person pressed Stop, and the agent didn't confirm it.
+ * - stopped: a person pressed Stop: the agent didn't confirm it, or its program
+ *   had ended before that.
  */
 export type SessionOpenTurn = "open" | "ended" | "stopped";
 

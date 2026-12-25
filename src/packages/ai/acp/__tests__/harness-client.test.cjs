@@ -1261,7 +1261,7 @@ test("a turn cut off because the agent's program ended is not a person's Stop", 
   const ignored = await client("--ignore-cancel");
   await assert.rejects(ignored.prompt("hang", async () => ignored.cancel()));
   assert.equal(mark, "stopped");
-  assert.match(interruptedTurnPrompt("stopped"), /The person pressed Stop/);
+  assert.match(interruptedTurnPrompt("stopped"), /the person pressed Stop/);
   assert.match(interruptedTurnPrompt("stopped"), /Do not resume them/);
   // CoCalc ends the agent (before it stops a project, say): not claimed.
   mark = undefined;

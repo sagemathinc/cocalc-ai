@@ -215,6 +215,7 @@ import {
   finalizeAcpTurnLease,
   fenceAcpTurnLeasesForProject,
   getAcpTurnLease,
+  getAcpTurnLeaseByMessageId,
   heartbeatAcpTurnLease,
   countRunningAcpTurnLeasesForWorker,
   listRecentTerminalAcpTurnLeases,
@@ -223,6 +224,7 @@ import {
   startAcpTurnLease,
   updateAcpTurnLeaseSessionId,
 } from "../sqlite/acp-turns";
+import { stopSessionOpenTurn } from "../sqlite/acp-session-open-turns";
 import {
   ACP_FENCE_CHAT_FINALIZED,
   ACP_FENCE_INTENT_RESUME_PENDING,
@@ -270,7 +272,8 @@ import {
   requeueRunningAcpJob,
   endedAtRequeueCap,
   resendCanceledAcpJob,
-  stopAcpDeadAgentResumesForThread,
+  acpJobStopAsked,
+  stopAcpDeadAgentResumes,
   stopAcpFenceResumesForThread,
   reprioritizeAcpJobImmediate,
   setAcpJobState,
@@ -993,7 +996,7 @@ function failureRecoveryDirective(
       if (ended)
         return {
           code,
-          interruptedNotice: `**${agent} was cut off: its program ended. Nobody pressed Stop.**`,
+          interruptedNotice: `**${agent} was cut off: its program ended. CoCalc had received no Stop.**`,
           recoveryReason: HARNESS_DEAD_REASONS.ended,
           delayMs:
             ACP_HARNESS_ENDED_RECOVERY_DELAY_MS +
@@ -1025,6 +1028,17 @@ function failureRecoveryDirective(
     default:
       return undefined;
   }
+}
+
+/** When a turn that waits to go on, after its agent's program died, does so. */
+function deadAgentResumeAt(job: AcpJobRow | undefined): number | null {
+  return job?.state === "queued" &&
+    job.recovery_parent_op_id &&
+    (Object.values(HARNESS_DEAD_REASONS) as string[]).includes(
+      job.recovery_reason ?? "",
+    )
+    ? (job.available_at ?? null)
+    : null;
 }
 
 // A harness turn whose agent was killed is resumed at most this many times
@@ -1097,7 +1111,7 @@ async function harnessKilledFailure({
   const message = oom
     ? `${agent} was stopped because this project ran out of memory${limit ? ` (its limit is ${limit})` : ""}, most likely from a memory-heavy command it was running. ${next}`
     : ended
-      ? `${agent} was cut off: its program ended while it was working. Nobody pressed Stop. ${next}`
+      ? `${agent} was cut off: its program ended while it was working. CoCalc had received no Stop. ${next}`
       : `${agent}'s process was killed unexpectedly (SIGKILL). ${next}`;
   return {
     message: diagnostic ? `${message} ${diagnostic}` : message,
@@ -9364,6 +9378,11 @@ async function persistQueuedUserMessageProjection({
         const deliveredAtMs = Number(
           syncdbField(current, "acp_guidance_delivered_at_ms"),
         );
+        // A turn that waits to go on, after its agent's program died: the page
+        // offers to stop it (AcpJobRow.available_at).
+        const resumeAt = queued
+          ? deadAgentResumeAt(getAcpJob({ project_id, path, user_message_id }))
+          : null;
         const nextState =
           queued && waitingInLine
             ? "queued"
@@ -9372,8 +9391,12 @@ async function persistQueuedUserMessageProjection({
               : !queued && showFailed
                 ? "not-sent"
                 : null;
-        if (currentState !== nextState) {
+        const resumeAtChanged =
+          (syncdbField<number | null>(current, "acp_resume_at") ?? null) !==
+          resumeAt;
+        if (currentState !== nextState || resumeAtChanged) {
           syncdb.set({
+            ...(resumeAtChanged ? { acp_resume_at: resumeAt } : {}),
             event: "chat",
             date: currentDate,
             sender_id: currentSender,
@@ -9750,7 +9773,13 @@ async function prepareQueuedUserMessageForExecution({
               effectiveParentMessageId &&
               effectiveParentMessageId !== currentParentMessageId;
             const shouldClearQueuedState = currentAcpState === "queued";
-            if (shouldUpdateParent || shouldClearQueuedState) {
+            const shouldClearResumeAt =
+              syncdbField(current, "acp_resume_at") != null;
+            if (
+              shouldUpdateParent ||
+              shouldClearQueuedState ||
+              shouldClearResumeAt
+            ) {
               const update: Record<string, unknown> = {
                 event: "chat",
                 date: rowDate,
@@ -9764,6 +9793,9 @@ async function prepareQueuedUserMessageForExecution({
               }
               if (shouldClearQueuedState) {
                 update.acp_state = null;
+              }
+              if (shouldClearResumeAt) {
+                update.acp_resume_at = null;
               }
               syncdb.set(update);
               syncdb.commit();
@@ -10082,6 +10114,16 @@ async function enqueueFailureRecoveryContinuation({
     (directive.code === CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled)
   )
     return undefined;
+  if (harnessJob && acpJobStopAsked(getAcpJobByOpId(job.op_id) ?? job)) {
+    // A person's Stop came while the turn was still recorded as running.
+    await stopDeadAgentResumes({
+      project_id: job.project_id,
+      path: job.path,
+      thread_id: job.thread_id,
+      message_id: job.assistant_message_id,
+    });
+    return undefined;
+  }
   const decision = shouldAutoResumeRecoveredTurn({
     turn: {
       started_at: job.started_at,
@@ -10619,6 +10661,7 @@ export async function withdrawAgentMessageTurn(
         };
       return await withdrawAgentMessageTurn(source, attempt, accountId, true);
     }
+    stopDeadAgentSession(getAcpJobByOpId(job.op_id), "open");
     // Queued just before the intent was cleared: withdrawn with it, unless
     // it already started (then it runs, and reports how it ends).
     const next = continuationOf(job);
@@ -10695,6 +10738,8 @@ export async function withdrawAgentMessageTurn(
       ...turnOf(source, attempt, accountId),
     };
   }
+  if (job.recovery_parent_op_id)
+    stopDeadAgentSession(getAcpJobByOpId(job.recovery_parent_op_id), "open");
   // A continuation that never ran still belongs to a turn that may have.
   const tool_ran = chainToolRan(
     jobs.map((row) =>
@@ -14326,6 +14371,11 @@ async function handleAcpControlRequestNow(
     // (not an earlier cancel, or a fence that reports on its own). First:
     // the chat update below can fail, and a retried cancel changes nothing.
     if (canceledNow) {
+      if (row.recovery_parent_op_id)
+        stopDeadAgentSession(
+          getAcpJobByOpId(row.recovery_parent_op_id),
+          "stopped",
+        );
       // A message a restart held may have run already.
       const canceled: TurnOutcome =
         row.started_at != null
@@ -14976,20 +15026,74 @@ async function uploadGeneratedImageBlob(opts: {
   return { uuid, filename, url };
 }
 
-/** A person's Stop, while a turn waits to be resumed whose agent had died: it
- * stays stopped, its chat says so, and an agent that sent it is told. */
-async function stopDeadAgentResumes(thread: {
+/** The turn isn't to go on, whose agent's program died: neither is that session's
+ * next turn told to (see SessionOpenTurn). */
+function stopDeadAgentSession(
+  job: AcpJobRow | undefined,
+  turn: "stopped" | "open",
+): boolean {
+  if (!job?.started_at || !job.finished_at) return false;
+  const session_id =
+    getAcpTurnLeaseByMessageId({
+      project_id: job.project_id,
+      path: job.path,
+      message_id: job.assistant_message_id,
+    })?.session_id ?? job.session_id;
+  return (
+    !!session_id &&
+    stopSessionOpenTurn({
+      session_id,
+      from: job.started_at,
+      to: job.finished_at,
+      turn,
+    })
+  );
+}
+
+/** A person's Stop, for a turn whose agent had died: it isn't resumed, its chat
+ * says so, and an agent that sent it is told. With `message_id` only that turn
+ * (stopAcpDeadAgentResumes). "asked": it is just ending, and its worker does
+ * the rest. */
+async function stopDeadAgentResumes({
+  message_id,
+  ...thread
+}: {
   project_id: string;
   path: string;
   thread_id: string;
-}): Promise<boolean> {
-  const { canceled, withdrawn } = stopAcpDeadAgentResumesForThread({
+  message_id?: string;
+}): Promise<false | "asked" | "stopped"> {
+  const { asked, canceled, withdrawn } = stopAcpDeadAgentResumes({
     ...thread,
+    message_id,
     recovery_reasons: Object.values(HARNESS_DEAD_REASONS),
     recovery_code: CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
   });
-  const jobs = [...canceled, ...withdrawn];
-  if (!jobs.length) return false;
+  for (const job of [
+    ...withdrawn,
+    ...canceled.map((row) => getAcpJobByOpId(row.recovery_parent_op_id ?? "")),
+  ])
+    stopDeadAgentSession(job, "stopped");
+  const jobs = [
+    ...canceled,
+    // (one report for both)
+    ...withdrawn.filter(
+      ({ op_id }) =>
+        !canceled.some((row) => row.recovery_parent_op_id === op_id),
+    ),
+  ];
+  if (!jobs.length) {
+    if (asked.length) return "asked";
+    // Nothing waits to go on (it was resumed once already, say), but its session
+    // may still be told to.
+    const job = message_id ? getAcpJobByOpId(message_id) : undefined;
+    return job?.project_id === thread.project_id &&
+      job.path === thread.path &&
+      job.thread_id === thread.thread_id &&
+      stopDeadAgentSession(job, "stopped")
+      ? "stopped"
+      : false;
+  }
   for (const job of jobs) {
     const waiting = canceled.includes(job);
     const outcome: TurnOutcome = {
@@ -15028,7 +15132,7 @@ async function stopDeadAgentResumes(thread: {
       canceled,
     });
   }
-  return true;
+  return "stopped";
 }
 
 async function handleInterruptRequest(
@@ -15053,23 +15157,44 @@ async function handleInterruptRequest(
         path,
         thread_id: threadId,
       });
-  if (expectedMessageId && (!request.chat || !candidateIds.length)) {
+  if (
+    expectedMessageId &&
+    (!request.chat || request.chat.message_id !== expectedMessageId)
+  ) {
     return { ok: false, state: "stale", threadId };
   }
-  if (expectedMessageId && request.chat?.message_id !== expectedMessageId) {
+  // A turn whose agent's program died is resumed by itself: not after this.
+  // Before "stale": that turn doesn't run any more.
+  const deadAgent =
+    !!project_id &&
+    !!path &&
+    !!threadId &&
+    (await stopDeadAgentResumes({
+      project_id,
+      path,
+      thread_id: threadId,
+      message_id: expectedMessageId || undefined,
+    }));
+  if (expectedMessageId && !candidateIds.length) {
+    if (deadAgent === "stopped")
+      return { ok: true, state: "interrupted", threadId };
+    // It has just ended, and its worker hasn't recorded how. (Not one that
+    // hasn't begun: that has no lease yet.)
+    if (
+      deadAgent === "asked" &&
+      getAcpTurnLeaseByMessageId({
+        project_id,
+        path,
+        message_id: expectedMessageId,
+      })
+    )
+      return { ok: true, state: "queued", threadId };
     return { ok: false, state: "stale", threadId };
   }
   // Interrupting also cancels a resume that a project restart left pending.
   if (project_id && path && threadId) {
     stopAcpFenceResumesForThread({ project_id, path, thread_id: threadId });
   }
-  // ... or one that waits because the agent's program had died.
-  const resumesStopped =
-    !!project_id &&
-    !!path &&
-    !!threadId &&
-    !expectedMessageId &&
-    (await stopDeadAgentResumes({ project_id, path, thread_id: threadId }));
 
   const interruption = await tryInterruptCandidateIds({
     projectId: project_id,
@@ -15168,7 +15293,8 @@ async function handleInterruptRequest(
     return { ok: true, state: "interrupted", threadId };
   }
   // Nothing was running, only waiting to go on.
-  if (resumesStopped) return { ok: true, state: "interrupted", threadId };
+  if (deadAgent === "stopped")
+    return { ok: true, state: "interrupted", threadId };
   if (
     !expectedMessageId &&
     conatClient &&

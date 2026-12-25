@@ -74,7 +74,7 @@ describe("harness killed mid-turn", () => {
     ).toBe("**Claude's process was killed unexpectedly.**");
   });
 
-  it("says that nobody pressed Stop when the agent's program ended", async () => {
+  it("says that CoCalc had received no Stop when the agent's program ended", async () => {
     const err = Object.assign(new Error(`ended ${diagnostic}`), {
       ended: true,
     });
@@ -85,13 +85,13 @@ describe("harness killed mid-turn", () => {
       readMemory: async () => ({}),
     });
     expect(failure?.message).toBe(
-      `Claude was cut off: its program ended while it was working. Nobody pressed Stop. It is being resumed automatically. ${diagnostic}`,
+      `Claude was cut off: its program ended while it was working. CoCalc had received no Stop. It is being resumed automatically. ${diagnostic}`,
     );
     expect(
       failureRecoveryDirective("acp_harness_killed", failure?.detail),
     ).toMatchObject({
       interruptedNotice:
-        "**Claude was cut off: its program ended. Nobody pressed Stop.**",
+        "**Claude was cut off: its program ended. CoCalc had received no Stop.**",
       agentEnded: true,
       maxRetries: 1,
     });

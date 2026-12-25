@@ -86,6 +86,8 @@ export interface AcpJobRow {
   recovery_detail?: string | null;
   /** How the turn ended (conat/ai/acp/turn-outcome.ts), as JSON. */
   outcome_json?: string | null;
+  /** When a person last pressed Stop while this job ran. */
+  stop_asked_at?: number | null;
   request_json: string;
   error?: string | null;
   created_at: number;
@@ -270,6 +272,9 @@ function init(): void {
   }
   if (!hasColumn("outcome_json")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN outcome_json TEXT`);
+  }
+  if (!hasColumn("stop_asked_at")) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN stop_asked_at INTEGER`);
   }
   db.exec(
     `CREATE INDEX IF NOT EXISTS acp_jobs_recovery_parent_idx ON ${TABLE}(recovery_parent_op_id, state, created_at)`,
@@ -1828,56 +1833,111 @@ export function listAcpJobsWithIntent(
     .all(state, code, Math.max(1, Math.floor(limit))) as AcpJobRow[];
 }
 
-/** Clear this job's recovery intent if it still is `code` (a withdrawal
- * racing the worker or recovery poll that would act on it). */
 /**
- * A person's Stop after an agent's program died: the thread's turn isn't
- * resumed. Ends the continuations with these reasons that wait to run, and
- * takes the intent (`recovery_code`) from jobs whose continuation isn't queued
- * yet, so none is. Returns both.
+ * A person's Stop of a turn whose agent's program died: it isn't resumed. In
+ * one transaction, and so before or after every step of the worker:
+ * - a turn that is still recorded as running is marked (`stop_asked_at`), so
+ *   that its worker, once it records how the turn ended, doesn't resume it
+ *   (acpJobStopAsked);
+ * - one that ended, and whose continuation isn't queued yet, loses its intent
+ *   (`recovery_code`), and then none can be queued (enqueueAcpJob's
+ *   require_parent_fence_intent);
+ * - a continuation with one of these reasons that waits to run is canceled.
+ * With `message_id` only the turn with that message is stopped: the one that
+ * died, or its waiting continuation, and never a newer one.
  */
-export function stopAcpDeadAgentResumesForThread({
+export function stopAcpDeadAgentResumes({
   project_id,
   path,
   thread_id,
+  message_id,
   recovery_reasons,
   recovery_code,
 }: {
   project_id: string;
   path: string;
   thread_id: string;
+  message_id?: string;
   recovery_reasons: readonly string[];
   recovery_code: string;
-}): { canceled: AcpJobRow[]; withdrawn: AcpJobRow[] } {
+}): { asked: AcpJobRow[]; withdrawn: AcpJobRow[]; canceled: AcpJobRow[] } {
   ensureInit();
   const db = getAcpDatabase();
   const now = Date.now();
   const thread = [project_id, path, thread_id] as const;
-  // One statement each: a job that starts in between is running, not queued,
-  // and one that is being queued needs the intent.
-  const canceled = db
-    .prepare(
-      `UPDATE ${TABLE}
-       SET state = 'canceled', error = 'stopped before it resumed',
-           updated_at = ?, finished_at = ?
-       WHERE project_id = ? AND path = ? AND thread_id = ?
-         AND state = 'queued' AND recovery_parent_op_id IS NOT NULL
-         AND recovery_reason IN (${recovery_reasons.map(() => "?").join(",")})
-       RETURNING *`,
-    )
-    .all(now, now, ...thread, ...recovery_reasons) as AcpJobRow[];
-  const withdrawn = db
-    .prepare(
-      `UPDATE ${TABLE}
-       SET recovery_code = NULL, recovery_detail = NULL, updated_at = ?
-       WHERE project_id = ? AND path = ? AND thread_id = ? AND recovery_code = ?
-       RETURNING *`,
-    )
-    .all(now, ...thread, recovery_code) as AcpJobRow[];
-  for (const row of canceled) mirrorAcpJobSession(row);
-  return { canceled, withdrawn };
+  const inThread = "project_id = ? AND path = ? AND thread_id = ?";
+  const only = message_id ? [message_id] : [];
+  const rows: {
+    asked: AcpJobRow[];
+    withdrawn: AcpJobRow[];
+    canceled: AcpJobRow[];
+  } = { asked: [], withdrawn: [], canceled: [] };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    rows.asked = db
+      .prepare(
+        `UPDATE ${TABLE} SET stop_asked_at = ?, updated_at = ?
+         WHERE ${inThread} AND state = 'running'
+           ${message_id ? "AND assistant_message_id = ?" : ""}
+         RETURNING *`,
+      )
+      .all(now, now, ...thread, ...only) as AcpJobRow[];
+    rows.withdrawn = db
+      .prepare(
+        `UPDATE ${TABLE}
+         SET recovery_code = NULL, recovery_detail = NULL, updated_at = ?
+         WHERE ${inThread} AND recovery_code = ?
+           -- (not if it goes on already, and only its intent is left)
+           AND NOT EXISTS (SELECT 1 FROM ${TABLE} AS next
+             WHERE next.recovery_parent_op_id = ${TABLE}.op_id
+               AND next.state != 'queued')
+           ${message_id ? "AND assistant_message_id = ?" : ""}
+         RETURNING *`,
+      )
+      .all(now, ...thread, recovery_code, ...only) as AcpJobRow[];
+    rows.canceled = db
+      .prepare(
+        `UPDATE ${TABLE}
+         SET state = 'canceled', error = 'stopped before it resumed',
+             updated_at = ?, finished_at = ?
+         WHERE ${inThread}
+           AND state = 'queued' AND recovery_parent_op_id IS NOT NULL
+           AND recovery_reason IN (${recovery_reasons.map(() => "?").join(",")})
+           ${
+             message_id
+               ? `AND (assistant_message_id = ? OR user_message_id = ?
+                    OR recovery_parent_op_id IN
+                      (SELECT op_id FROM ${TABLE}
+                       WHERE ${inThread} AND assistant_message_id = ?))`
+               : ""
+           }
+         RETURNING *`,
+      )
+      .all(
+        now,
+        now,
+        ...thread,
+        ...recovery_reasons,
+        ...(message_id ? [message_id, message_id, ...thread, message_id] : []),
+      ) as AcpJobRow[];
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  for (const row of rows.canceled) mirrorAcpJobSession(row);
+  return rows;
 }
 
+/** A person's Stop came while this turn (not an earlier run of the same job)
+ * was still recorded as running. */
+export const acpJobStopAsked = (
+  job: Pick<AcpJobRow, "stop_asked_at" | "started_at">,
+): boolean =>
+  job.stop_asked_at != null && job.stop_asked_at >= (job.started_at ?? 0);
+
+/** Clear this job's recovery intent if it still is `code` (a withdrawal
+ * racing the worker or recovery poll that would act on it). */
 export function clearAcpJobRecoveryIntentIf(
   op_id: string,
   code: string,
