@@ -630,6 +630,13 @@ describe("codex device auth", () => {
 
     it("fails a sign-in still pending after 20 minutes and stops its process", async () => {
       const proc = new FakeProc();
+      // Released only after the staging home is removed (real fs), which can
+      // take any number of event loop turns.
+      const released = new Promise((resolve) =>
+        releaseCodexDeviceAuthLeaseMock.mockImplementation(async (opts) =>
+          resolve(opts),
+        ),
+      );
       spawnCodexInProjectContainerMock.mockResolvedValue({ proc });
       const { startCodexDeviceAuth, getCodexDeviceAuthStatus } =
         await import("./codex/codex-device-auth");
@@ -645,10 +652,7 @@ describe("codex device auth", () => {
         error: "The ChatGPT sign-in timed out. Please start it again.",
       });
       expect(proc.kill).toHaveBeenCalledWith("SIGTERM");
-      await settle();
-      expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledWith(
-        expect.objectContaining({ leaseId: "lease-1" }),
-      );
+      expect(await released).toMatchObject({ leaseId: "lease-1" });
 
       // Its exit afterwards keeps the timeout as the reason.
       proc.emit("exit", null, "SIGTERM");
