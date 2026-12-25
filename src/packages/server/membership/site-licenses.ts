@@ -3342,6 +3342,49 @@ export async function archiveSiteLicensePool({
 // Changes that read the license owner and write rows owned by it (adding a
 // pool, transferring ownership) serialize on the license row, so a pool can
 // never be created for a previous owner.
+// Moves the pools that ended together with the license to its new end date,
+// and their seats with them. A pool that had another date keeps it, and so
+// does an archived one.
+async function moveSiteLicensePoolsToNewEnd({
+  site_license_id,
+  previous_expires_at,
+  expires_at,
+  client,
+}: {
+  site_license_id: string;
+  previous_expires_at?: Date | null;
+  expires_at?: Date | null;
+  client: PoolClient;
+}): Promise<string[]> {
+  const previousEnd = previous_expires_at?.getTime();
+  if (previousEnd === expires_at?.getTime()) {
+    return [];
+  }
+  const { rows } = await client.query<{
+    id: string;
+    expires_at: Date | string | null;
+  }>(
+    `SELECT id, expires_at
+       FROM membership_packages
+      WHERE kind='site'
+        AND metadata->>'site_license_id'=$1
+        AND metadata->>'archived_at' IS NULL
+      ORDER BY id`,
+    [site_license_id],
+  );
+  const moved = rows
+    .filter((row) => asDate(row.expires_at)?.getTime() === previousEnd)
+    .map(({ id }) => id);
+  for (const package_id of moved) {
+    await updateMembershipPackageRecord({
+      package_id,
+      expires_at: expires_at ?? null,
+      client,
+    });
+  }
+  return moved;
+}
+
 async function lockSiteLicenseRow(
   site_license_id: string,
   client: PoolClient,
@@ -3610,6 +3653,15 @@ export async function updateSiteLicense({
         metadata ?? null,
       ],
     );
+    const movedPoolIds =
+      expires_at === undefined
+        ? []
+        : await moveSiteLicensePoolsToNewEnd({
+            site_license_id: siteLicenseId,
+            previous_expires_at: current.expires_at,
+            expires_at: nextExpiresAt,
+            client,
+          });
     if (
       allowed_domains !== undefined ||
       starts_at !== undefined ||
@@ -3641,6 +3693,7 @@ export async function updateSiteLicense({
         })
           .filter(([, value]) => value !== undefined)
           .map(([field]) => field),
+        ...(movedPoolIds.length > 0 ? { moved_pool_ids: movedPoolIds } : {}),
       },
       client,
     });

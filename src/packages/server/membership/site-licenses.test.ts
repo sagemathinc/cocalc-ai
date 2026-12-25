@@ -1603,6 +1603,61 @@ describe("site license seat pools", () => {
     expect((await terms(accounts.dated)).expires_at).toEqual(own);
   });
 
+  it("moves the pools and seats that ended with the license to its new end date", async () => {
+    const end = dayjs().add(60, "day").startOf("second").toDate();
+    const {
+      admin_account_id,
+      accounts,
+      site_license,
+      pool,
+      otherPool,
+      own,
+      terms,
+    } = await provisionPoolsWithSeats(end);
+    const otherEnd = dayjs().add(45, "day").startOf("second").toDate();
+    await updateSiteLicensePool({
+      actor_account_id: admin_account_id,
+      package_id: otherPool.id,
+      expires_at: otherEnd,
+    });
+    const setEnd = async (expires_at: Date | null) => {
+      const { pools } = await updateSiteLicense({
+        actor_account_id: admin_account_id,
+        site_license_id: site_license.id,
+        expires_at,
+      });
+      return [pool, otherPool].map(
+        ({ id }) => pools.find((p) => p.id === id)!.expires_at ?? null,
+      );
+    };
+
+    // Extended: the seats don't end on the old day.
+    const extended = dayjs().add(1, "year").startOf("second").toDate();
+    expect(await setEnd(extended)).toEqual([extended, otherEnd]);
+    expect((await terms(accounts.plain)).expires_at).toEqual(extended);
+    expect((await terms(accounts.dated)).expires_at).toEqual(own);
+
+    // Without an end.
+    expect(await setEnd(null)).toEqual([null, otherEnd]);
+    expect((await terms(accounts.plain)).expires_at).toBeNull();
+    expect((await terms(accounts.dated)).expires_at).toEqual(own);
+
+    // Shortened: nobody keeps a seat longer.
+    const shortened = dayjs().add(10, "day").startOf("second").toDate();
+    expect(await setEnd(shortened)).toEqual([shortened, otherEnd]);
+    for (const account_id of Object.values(accounts)) {
+      expect((await terms(account_id)).expires_at).toEqual(shortened);
+    }
+
+    // Another change leaves the pools alone.
+    await updateSiteLicense({
+      actor_account_id: admin_account_id,
+      site_license_id: site_license.id,
+      name: "Renamed Campus",
+    });
+    expect((await terms(accounts.plain)).expires_at).toEqual(shortened);
+  });
+
   it("adds site-license pools after creation", async () => {
     const admin_account_id = uuid();
     const owner_account_id = uuid();
