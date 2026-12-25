@@ -131,22 +131,50 @@ it("logs an answer that took long to begin", async () => {
   });
 });
 
-it("ends the caller's response when the answer is cut off in the middle", async () => {
+it.each(["destroy", "resetAndDestroy"] as const)(
+  "ends the caller's response when the answer is cut off (%s)",
+  async (cut) => {
+    const upstream = await listen((request, response) => {
+      request.resume();
+      response.writeHead(200, { "content-length": "100" });
+      response.write("half");
+      setTimeout(() => request.socket[cut](), 50);
+    });
+    const outcome = await Promise.race([
+      post(await relayTo(upstream)).then(
+        (status) => `ended ${status}`,
+        () => "broken",
+      ),
+      new Promise((resolve) => setTimeout(() => resolve("still open"), 2000)),
+    ]);
+    expect({ outcome, logs: mockWarn.mock.calls.map(([, x]) => x) }).toEqual({
+      outcome: "broken",
+      logs: [
+        {
+          outcome: "broken-off",
+          status: 200,
+          answered_after_ms: expect.any(Number),
+          elapsed_ms: expect.any(Number),
+        },
+      ],
+    });
+  },
+);
+
+it("names the cut, not the slowness, of a slow answer that is cut off", async () => {
+  let offset = 0;
+  const now = Date.now;
+  jest.spyOn(Date, "now").mockImplementation(() => now() + offset);
   const upstream = await listen((request, response) => {
     request.resume();
+    offset = 45_000;
     response.writeHead(200, { "content-length": "100" });
     response.write("half");
     setTimeout(() => request.socket.destroy(), 50);
   });
-  const outcome = await Promise.race([
-    post(await relayTo(upstream)).then(
-      (status) => `ended ${status}`,
-      () => "broken",
-    ),
-    new Promise((resolve) => setTimeout(() => resolve("still open"), 2000)),
-  ]);
-  expect({ outcome, log: mockWarn.mock.calls[0]?.[1]?.outcome }).toEqual({
-    outcome: "broken",
-    log: "broken-off",
-  });
+  await expect(post(await relayTo(upstream))).rejects.toThrow();
+  expect(mockWarn).toHaveBeenCalledTimes(1);
+  const line = mockWarn.mock.calls[0][1];
+  expect(line).toMatchObject({ outcome: "broken-off", status: 200 });
+  expect(line.answered_after_ms).toBeGreaterThanOrEqual(45_000);
 });

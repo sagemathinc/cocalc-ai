@@ -250,6 +250,7 @@ export async function forwardProviderRequest({
   let sent = 0;
   const startedAt = Date.now();
   let answeredAfterMs: number | undefined;
+  let answerStatus: number | undefined;
   let logged = false;
   // One line for a request that failed or was slow: only times and status.
   const logRequest = (outcome: string, status?: number) => {
@@ -271,15 +272,19 @@ export async function forwardProviderRequest({
       (providerResponse) => {
         answeredAfterMs = Date.now() - startedAt;
         const status = providerResponse.statusCode ?? 502;
+        answerStatus = status;
         if (status === 429 || status >= 500) logRequest("error-status", status);
-        else if (answeredAfterMs >= SLOW_ANSWER_MS) logRequest("slow", status);
         providerResponse.once("close", () => {
-          if (providerResponse.complete) return;
-          // The answer was cut off. pipe() doesn't end the caller's response
-          // then: without this the caller waits for the rest.
-          if (!response.destroyed && !isClosed())
-            logRequest(timedOut ? "timeout" : "broken-off", status);
-          response.destroy();
+          if (!providerResponse.complete) {
+            // The answer was cut off. pipe() doesn't end the caller's response
+            // then: without this the caller waits for the rest.
+            if (!response.destroyed && !isClosed())
+              logRequest(timedOut ? "timeout" : "broken-off", status);
+            response.destroy();
+          }
+          // Only at the end: a slow answer that is cut off is named as that.
+          if ((answeredAfterMs ?? 0) >= SLOW_ANSWER_MS)
+            logRequest("slow", status);
         });
         forwardResponse(providerResponse, response);
       },
@@ -307,7 +312,14 @@ export async function forwardProviderRequest({
     // Not when the caller went away or the relay closed: no provider failure.
     // (request.destroyed is also true once the whole request was read.)
     if (!response.destroyed && !isClosed() && sent <= MAX_REQUEST_BYTES)
-      logRequest(timedOut ? "timeout" : "no-answer");
+      logRequest(
+        timedOut
+          ? "timeout"
+          : answerStatus === undefined
+            ? "no-answer"
+            : "broken-off",
+        answerStatus,
+      );
     fail(
       response,
       sent > MAX_REQUEST_BYTES ? 413 : 502,

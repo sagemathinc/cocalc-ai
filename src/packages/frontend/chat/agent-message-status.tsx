@@ -305,13 +305,20 @@ export function hasOpenToolWork(
   return [...open.values()].some(Boolean);
 }
 
+// How long the notice of a retry is shown after the retry was sent. A model that
+// answers may think for minutes before it sends anything, and nothing says that
+// the retry worked. A retry that fails brings a notice of its own.
+const RETRY_NOTICE_MS = 30_000;
+
 /**
  * The agent's notice that it sends its last model request again, while nothing
  * newer has arrived. Reports of usage and settings are not news from the model.
  */
 export function pendingRetry(
   events: readonly AcpStreamMessage[] | null | undefined,
-): { attempt: number; maxRetries: number; why?: string } | undefined {
+):
+  | { attempt: number; maxRetries: number; delayMs: number; why?: string }
+  | undefined {
   for (let i = (events?.length ?? 0) - 1; i >= 0; i--) {
     const message = events![i];
     if (message?.type === "usage") continue;
@@ -329,11 +336,12 @@ export function pendingRetry(
     )
       continue;
     if (event.kind !== "retry") return;
-    const { attempt, maxRetries, status, reason } = event.data ?? {};
+    const { attempt, maxRetries, delayMs, status, reason } = event.data ?? {};
     if (typeof attempt !== "number" || typeof maxRetries !== "number") return;
     return {
       attempt,
       maxRetries,
+      delayMs: typeof delayMs === "number" ? delayMs : 0,
       why:
         reason === "overloaded"
           ? "The model is overloaded."
@@ -391,14 +399,15 @@ export function describeLastActivity({
   now = Date.now(),
   toolRunning = false,
   phase,
-  retrying = false,
+  retryDelayMs,
 }: {
   generating: boolean;
   lastActivityAtMs?: number;
   now?: number;
   toolRunning?: boolean;
   phase?: AcpTurnPhase;
-  retrying?: boolean;
+  /** Set while the agent's last word is that it tries again after this time. */
+  retryDelayMs?: number;
 }): {
   label?: string;
   ageMs?: number;
@@ -416,7 +425,7 @@ export function describeLastActivity({
   }
   const ageMs = Math.max(0, now - lastActivityAtMs);
   const stale = ageMs >= STALE_ACTIVITY_MS;
-  if (retrying) {
+  if (retryDelayMs != null && ageMs < retryDelayMs + RETRY_NOTICE_MS) {
     return {
       label: `Trying again · ${formatElapsed(ageMs)}`,
       ageMs,
@@ -529,7 +538,7 @@ export function AgentActivityChip({
         now: Date.now(),
         toolRunning,
         phase,
-        retrying: retry != null,
+        retryDelayMs: retry?.delayMs,
       }),
     [
       generating,
@@ -537,7 +546,7 @@ export function AgentActivityChip({
       durationLabel,
       toolRunning,
       phase,
-      retry != null,
+      retry?.delayMs,
     ],
   );
   const lastActivityColor = lastActivityInfo.stale

@@ -194,7 +194,13 @@ describe("pendingRetry", () => {
     event: { type: "harness", source: "acp", kind, data },
   });
   const retry = (data: object = {}) =>
-    harness("retry", { attempt: 2, maxRetries: 10, status: 529, ...data });
+    harness("retry", {
+      attempt: 2,
+      maxRetries: 10,
+      delayMs: 8000,
+      status: 529,
+      ...data,
+    });
   const text: any = { type: "event", event: { type: "message", text: "Hi" } };
 
   it("holds until the agent sends something new", () => {
@@ -203,6 +209,7 @@ describe("pendingRetry", () => {
     expect(pendingRetry([text, retry()])).toEqual({
       attempt: 2,
       maxRetries: 10,
+      delayMs: 8000,
       why: "The model answered with an error (HTTP 529).",
     });
     expect(pendingRetry([retry(), text])).toBeUndefined();
@@ -231,16 +238,34 @@ describe("pendingRetry", () => {
   });
 
   it("is shown instead of thinking, also right after the notice", () => {
-    const at = (now: number, retrying: boolean) =>
+    const at = (now: number, retryDelayMs?: number) =>
       describeLastActivity({
         generating: true,
         lastActivityAtMs: 0,
         now,
-        retrying,
+        retryDelayMs,
       }).label;
-    expect(at(2_000, true)).toBe("Trying again · 0:02");
-    expect(at(70_000, true)).toBe("Trying again · 1:10");
-    expect(at(70_000, false)).toBe("Thinking · 1:10");
+    expect(at(2_000, 8_000)).toBe("Trying again · 0:02");
+    expect(at(37_000, 8_000)).toBe("Trying again · 0:37");
+    expect(at(70_000, 60_000)).toBe("Trying again · 1:10");
+    expect(at(70_000)).toBe("Thinking · 1:10");
+  });
+
+  it("gives way to thinking when only silence follows the retry", () => {
+    render(
+      React.createElement(AgentMessageStatus, {
+        show: true,
+        generating: true,
+        durationLabel: "4:10",
+        lastActivityAtMs: Date.now() - 240_000,
+        date: 1000,
+        logRefs: {},
+        activityContext: {} as any,
+        logEvents: [retry()],
+      }),
+    );
+    expect(screen.queryByText(/^Trying again/)).toBeNull();
+    expect(screen.getByText("Thinking · 4:00")).toBeTruthy();
   });
 
   it("appears on the turn while it runs, and not afterwards", () => {
