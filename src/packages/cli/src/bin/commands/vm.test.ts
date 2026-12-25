@@ -146,6 +146,8 @@ function harness(
     projectAuth?: boolean;
     agentAuth?: boolean;
     callbackAttempts?: number;
+    /** what getVm answers, one after the other: the last one again and again */
+    vms?: any[];
   } = {},
 ) {
   const sshCalls: string[][] = [];
@@ -153,6 +155,9 @@ function harness(
   const callbackResults: unknown[] = [];
   const ttlCalls: any[] = [];
   const createCalls: any[] = [];
+  const deleteCalls: any[] = [];
+  const saveCalls: any[] = [];
+  const jsonLines: any[] = [];
   const machineCalls: any[] = [];
   const progressMessages: string[] = [];
   const sshAuthorizationCalls: any[] = [];
@@ -194,7 +199,7 @@ function harness(
               },
               listVms: async (callOpts: any) => {
                 listCalls.push(callOpts);
-                return [];
+                return opts.vms ?? [];
               },
               listProjectVms: async (callOpts: any) => {
                 projectListCalls.push(callOpts);
@@ -212,14 +217,26 @@ function harness(
                 accessRevokeCalls.push(callOpts);
                 return { ...callOpts, state: "revoking" };
               },
-              getVm: async () => ({
-                id: "vm-id",
-                name: "build-vm",
-                state: "ready",
-                public_ip: "203.0.113.10",
-                ssh_user: "user",
-                operating_system: "windows",
-              }),
+              getVm: async () => {
+                if (opts.vms) {
+                  const next =
+                    opts.vms.length > 1 ? opts.vms.shift() : opts.vms[0];
+                  if (next instanceof Error) throw next;
+                  return next;
+                }
+                return {
+                  id: "vm-id",
+                  name: "build-vm",
+                  state: "ready",
+                  public_ip: "203.0.113.10",
+                  ssh_user: "user",
+                  operating_system: "windows",
+                };
+              },
+              saveVmHome: async (callOpts: any) => {
+                saveCalls.push(callOpts);
+                return opts.vms![0];
+              },
               authorizeSshKey: async (opts: any) => {
                 sshAuthorizationCalls.push(opts);
                 return {
@@ -245,6 +262,10 @@ function harness(
               createVm: async (opts: any) => {
                 createCalls.push(opts);
                 return { id: "vm-id", name: opts.name, state: "requested" };
+              },
+              deleteVm: async (opts: any) => {
+                deleteCalls.push(opts);
+                return { id: "vm-id", state: "deleting" };
               },
               startVm: async (opts: any) => {
                 stateCalls.push({ action: "start", opts });
@@ -299,6 +320,7 @@ function harness(
       return result;
     },
     progress: (message) => progressMessages.push(message),
+    writeJsonLine: (line) => jsonLines.push(JSON.parse(JSON.stringify(line))),
     runSsh: (args) => sshCalls.push(args),
     runRsync: (args) => rsyncCalls.push(args),
     resolvePublicKey: (path) => ({
@@ -314,6 +336,9 @@ function harness(
     callbackResults,
     ttlCalls,
     createCalls,
+    deleteCalls,
+    saveCalls,
+    jsonLines,
     machineCalls,
     progressMessages,
     sshAuthorizationCalls,
@@ -944,6 +969,143 @@ describe("vm list", () => {
         },
       ],
     );
+  });
+});
+
+describe("a cloud drive", () => {
+  const run = async (...args: string[]) => {
+    const calls = harness();
+    await calls.program.parseAsync(["node", "cocalc", "vm", ...args]);
+    return calls;
+  };
+  const create = ["create", "box", "--region", "r", "--machine", "m"];
+  it("is asked for, and deleted, only if the command says so", async () => {
+    const [plain, cloud] = [
+      await run(...create, "--no-ssh-key"),
+      await run(...create, "--no-ssh-key", "--cloud-home"),
+    ].map(({ createCalls }) => createCalls[0]);
+    assert.equal("cloud_home" in plain, false);
+    assert.equal(cloud.cloud_home, true);
+    const [kept, deleted] = [
+      await run("delete", "box"),
+      await run("delete", "box", "--delete-home"),
+    ].map(({ deleteCalls }) => deleteCalls[0]);
+    assert.equal("delete_home" in kept, false);
+    assert.equal(deleted.delete_home, true);
+  });
+
+  const box = (state: string, cloud_home?: object) => ({
+    id: "box-id",
+    name: "box",
+    state,
+    desired_state: "running",
+    ...(cloud_home ? { cloud_home } : {}),
+  });
+  const home = {
+    last_good_save_at: "2026-12-25T10:00:00.000Z",
+    failing_since: null,
+    restore: null,
+    stored_bytes: 5e9,
+    usd_per_month: "0.25",
+  };
+  const drive = async (vms: any[], ...args: string[]) => {
+    const calls = harness({ vms });
+    await calls.program.parseAsync(["node", "cocalc", "vm", "drive", ...args]);
+    return calls;
+  };
+
+  it("has a status with all that the site says about it, of one or of all", async () => {
+    const vm = box("ready", home);
+    const status = {
+      vm_id: "box-id",
+      name: "box",
+      vm_state: "ready",
+      desired_state: "running",
+      vm_error: null,
+      cloud_drive: true,
+      ...home,
+    };
+    const one = await drive([vm], "status", "box");
+    assert.deepEqual(one.callbackResults, [status]);
+    const all = await drive([box("ready"), vm], "status");
+    assert.deepEqual(all.callbackResults, [[status]]);
+    await assert.rejects(
+      drive([box("ready")], "status", "box"),
+      /'box' has no cloud drive/,
+    );
+  });
+
+  it("is saved when asked", async () => {
+    const { saveCalls, callbackResults } = await drive(
+      [box("ready", { ...home, save_requested: true })],
+      "save",
+      "box",
+    );
+    assert.deepEqual(saveCalls, [{ id_or_name: "box" }]);
+    assert.equal((callbackResults[0] as any).save_requested, true);
+  });
+
+  it("is watched as JSON lines: one now, one for each change, and why it ended", async () => {
+    const code = process.exitCode;
+    const later = { ...home, last_good_save_at: "2026-12-25T10:15:00.000Z" };
+    const { jsonLines, callbackResults } = await drive(
+      [
+        box("ready", home),
+        box("ready", home),
+        new Error("timeout"),
+        box("ready", home),
+        box("ready", { ...home, failing_since: "2026-12-25T10:10:00.000Z" }),
+        box("ready", later),
+      ],
+      "watch",
+      "box",
+      "--until",
+      "saved",
+      "--poll",
+      "1",
+    );
+    assert.deepEqual(
+      jsonLines.map((line) => [
+        line.event,
+        line.failing_since ?? line.reason ?? line.last_good_save_at,
+      ]),
+      [
+        ["status", home.last_good_save_at],
+        ["status", "2026-12-25T10:10:00.000Z"],
+        ["status", later.last_good_save_at],
+        ["done", "saved"],
+      ],
+    );
+    assert.ok(jsonLines.every(({ at }) => Date.parse(at)));
+    assert.deepEqual(callbackResults, [null]);
+    assert.equal(process.exitCode, code);
+  });
+
+  it("ends the watch with exit code 1 if it doesn't happen", async () => {
+    const code = process.exitCode;
+    try {
+      for (const [state, timeout, reason] of [
+        ["ready", "1", "timeout"],
+        ["failed", "60", "failed"],
+      ]) {
+        process.exitCode = undefined;
+        const { jsonLines } = await drive(
+          [box(state, home)],
+          "watch",
+          "box",
+          "--until",
+          "stopped",
+          "--poll",
+          "1",
+          "--timeout",
+          timeout,
+        );
+        assert.equal(jsonLines.at(-1).reason, reason);
+        assert.equal(process.exitCode, 1);
+      }
+    } finally {
+      process.exitCode = code;
+    }
   });
 });
 
