@@ -163,6 +163,25 @@ describe("appendStreamMessage", () => {
     }
   });
 
+  test("does not split text where the turn reported its phase", () => {
+    expect(
+      getLiveResponseBlocks([
+        textEvent("message", "Now wire it into `add-collab", 1),
+        {
+          type: "event",
+          seq: 2,
+          event: { type: "turn_phase", phase: "tool" },
+        },
+        textEvent("message", "Now wire it into `add-collaborators.tsx`.", 3),
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        kind: "agent",
+        text: "Now wire it into `add-collaborators.tsx`.",
+      }),
+    ]);
+  });
+
   test("compacts long progressive runs without losing guidance chronology", () => {
     const words = Array.from({ length: 40 }, (_, index) =>
       index === 24 ? "word24\n\nnext" : `word${index}`,

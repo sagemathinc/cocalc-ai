@@ -2551,6 +2551,13 @@ describe("ChatStreamWriter", () => {
           text: "Checking the code path.",
         }),
       }),
+      // Of the file write only that the turn is active, not the file.
+      {
+        type: "event",
+        seq: 2,
+        time: 3500,
+        event: { type: "turn_phase", phase: "working" },
+      },
       // The agent's reasoning is shown inline too (muted).
       expect.objectContaining({
         type: "event",
@@ -2661,6 +2668,74 @@ describe("ChatStreamWriter", () => {
         event: { type: "usage_warning", window: "7d", threshold: 95 },
       }),
     );
+    expect(getLiveResponseBlocks(previewEvents, [])).toEqual([
+      expect.objectContaining({ kind: "agent", text: "Working on it." }),
+    ]);
+    (writer as any).dispose?.(true);
+  });
+
+  it("reports a summary in the live preview without the tool call itself", async () => {
+    const previewPayloads: Array<AcpStreamMessage | AcpStreamMessage[]> = [];
+    const { syncdb } = makeFakeSyncDB();
+    const writer: any = new ChatStreamWriter({
+      metadata: baseMetadata,
+      client: makeFakeClient(),
+      approverAccountId: "u",
+      syncdbOverride: syncdb as any,
+      logStoreFactory: () =>
+        ({
+          set: async () => {},
+        }) as any,
+      livePreviewStreamFactory: () =>
+        ({
+          publish: async (payload: AcpStreamMessage | AcpStreamMessage[]) => {
+            previewPayloads.push(payload);
+            return { seq: previewPayloads.length, time: Date.now() };
+          },
+          close: () => {},
+        }) as any,
+    });
+
+    await writer.handle({
+      type: "event",
+      event: { type: "message", text: "Working on it." } as any,
+      seq: 0,
+      time: 1000,
+    } as AcpStreamMessage);
+    await writer.handle({
+      type: "event",
+      event: {
+        type: "harness",
+        source: "acp",
+        kind: "update",
+        data: {
+          sessionUpdate: "tool_call",
+          toolCallId: "c1",
+          title: "Compact conversation",
+          status: "in_progress",
+          _meta: { claudeCode: { toolName: "compact" } },
+        },
+      },
+      seq: 1,
+      time: 1100,
+    } as AcpStreamMessage);
+    await writer.handle({
+      type: "summary",
+      finalResponse: "done",
+      seq: 2,
+      time: 1200,
+    } as AcpStreamMessage);
+    await flush(writer);
+    await writer.waitForLivePreviewFlush();
+
+    const previewEvents = flattenLivePayloads(previewPayloads);
+    expect(previewEvents).toContainEqual({
+      type: "event",
+      seq: 1,
+      time: 1100,
+      event: { type: "turn_phase", phase: "compacting" },
+    });
+    expect(JSON.stringify(previewEvents)).not.toContain("Compact conversation");
     expect(getLiveResponseBlocks(previewEvents, [])).toEqual([
       expect.objectContaining({ kind: "agent", text: "Working on it." }),
     ]);

@@ -63,6 +63,10 @@ import {
   requestCloudHomeSave,
   stopCloudHomeWithoutSave,
 } from "@cocalc/server/compute/cloud-home/status";
+import {
+  cloudHomeEnabled,
+  NO_SPOT_MESSAGE,
+} from "@cocalc/server/compute/cloud-home/enabled";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
 import {
   acceptCourseRetention,
@@ -156,6 +160,7 @@ import {
   requestComputeVolumeSize,
   resolveOwnedComputeVolume,
   updateComputeVolume,
+  withLockedComputeVolume,
 } from "@cocalc/server/compute/volume-db";
 import {
   COMPUTE_VOLUME_BILLING_OWED_ERROR,
@@ -2091,11 +2096,18 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  const next = await withLockedComputeVolume(volume.id, async (client) => {
+    // (so CoCalc's own order to delete it, if any, isn't taken back)
+    await client.query(
+      `UPDATE compute_volumes SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+      [volume.id, JSON.stringify({ [DELETE_REQUESTED]: true })],
+    );
+    return (await updateComputeVolume(
+      volume.id,
+      { desired_state: "deleted", state: "deleting", error: null },
+      { client },
+    ))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -3570,10 +3582,19 @@ async function setVmPricingModelLocal(opts: {
   if (opts.pricing_model !== "spot" && opts.pricing_model !== "on_demand") {
     throw new Error("pricing_model must be spot or on_demand");
   }
-  if (vm.desired_pricing_model === opts.pricing_model) {
+  // (one that is to be Spot and is Standard now only fell back. The other way round,
+  // it has to be made Standard)
+  if (
+    vm.desired_pricing_model === opts.pricing_model &&
+    (opts.pricing_model === "spot" ||
+      vm.effective_pricing_model === "on_demand")
+  ) {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  if (opts.pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    throw new Error(NO_SPOT_MESSAGE);
+  }
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot

@@ -37,12 +37,13 @@ export function owedStop(
 // provider answers meanwhile; `overdue` once admins are told. Also begun by a
 // delete whose stop fails. Removed only when the provider answers that the
 // instance is stopped or gone, by a delete whose stop returned, and by the
-// request for a new start.
+// request for a new start. `home`: the stop, or the delete, waits for the last save of
+// a cloud /home; as long as that goes on, the time begins again (worker.ts).
 export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(
   vm: Pick<ComputeVmRow, "metadata">,
-): { since: string; overdue?: boolean } | undefined {
+): { since: string; overdue?: boolean; home?: boolean } | undefined {
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 
@@ -120,6 +121,10 @@ export function vmDeletedAt(
 // automatically (it expired, or its funding ended), or nobody knows why.
 export const DELETE_REQUESTED = "delete_requested";
 
+// metadata key: CoCalc ordered the delete of a VM or volume that isn't paid for
+// (funding/unpaid-delete).
+export const UNPAID_DELETE = "unpaid_delete";
+
 /** Whether a VM is deleted at last although its provider doesn't stop it. What it
  * didn't write to its disks is lost then: only if a person asked for the delete,
  * or if no volume is kept. */
@@ -152,7 +157,7 @@ export const deleteCanBeCancelled = (vm: ComputeVmRow): boolean =>
 // the next stop, or a delete, has its own time and its own tries, and its own notices.
 export const STARTED_VM_METADATA_SQL = `
   (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}'
-    - '${DELETE_REQUESTED}' - '${DELETE_UNSENT}')
+    - '${DELETE_REQUESTED}' - '${DELETE_UNSENT}' - '${UNPAID_DELETE}')
     #- '{provider_observation,incomplete_stop_attempts}' #- '{billing,enforcement}'
 `;
 

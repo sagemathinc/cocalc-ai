@@ -717,6 +717,7 @@ function compactProgressiveProjectionEvents(
   };
 
   for (const evt of events ?? []) {
+    if (isTurnPhase(evt)) continue;
     const time = typeof evt?.time === "number" ? evt.time : undefined;
     if (time != null) {
       while (
@@ -1133,12 +1134,20 @@ export function getLiveResponseBlocks(
   return blocks;
 }
 
+// A report of what the turn is doing says nothing about its text: it must not
+// split a paragraph into two blocks.
+function isTurnPhase(evt?: AcpStreamMessage): boolean {
+  return evt?.type === "event" && evt.event?.type === "turn_phase";
+}
+
 function agentMessageBoundaryStrength(
   evt?: AcpStreamMessage,
 ): "hard" | "soft" | undefined {
   if (!evt) return undefined;
   if (evt.type === "event") {
-    return evt.event?.type === "message" ? undefined : "soft";
+    return evt.event?.type === "message" || isTurnPhase(evt)
+      ? undefined
+      : "soft";
   }
   return evt.type === "status" || evt.type === "summary" || evt.type === "error"
     ? "hard"

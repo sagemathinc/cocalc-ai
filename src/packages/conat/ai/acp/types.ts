@@ -410,6 +410,9 @@ export type AcpStreamUsage = {
   model_context_window?: number;
 };
 
+/** What a running turn is doing while it writes no text. */
+export type AcpTurnPhase = "working" | "tool" | "compacting";
+
 export type AcpStreamEvent =
   | CodexGoalEvent
   | {
@@ -456,6 +459,12 @@ export type AcpStreamEvent =
       type: "usage_warning";
       window: "5h" | "7d";
       threshold: 80 | 95;
+    }
+  | {
+      // The turn is active although it writes no text. Only in the live
+      // preview, whose readers never see tool calls: no names or content.
+      type: "turn_phase";
+      phase: AcpTurnPhase;
     }
   | {
       type: "thinking";
