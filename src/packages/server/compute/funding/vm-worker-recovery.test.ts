@@ -152,7 +152,11 @@ it("durably rediscovers deleted rows and retries settlement after payer failure"
   await recoverTerminalCourseVmFunding();
   await recoverTerminalCourseVmFunding();
   expect(meterCourseVm).toHaveBeenCalledTimes(2);
+  expect(meterCourseVm).toHaveBeenNthCalledWith(1, vm, true);
   expect(meterCourseVm).toHaveBeenLastCalledWith(vm, true);
+  // (only looked for: no agreement of its owner is ended, as it is a course's VM)
+  expect(query).toHaveBeenCalledTimes(2);
+  for (const [sql] of query.mock.calls) expect(sql).toMatch(/^SELECT /);
   expect(query.mock.calls[0][0]).toContain("deleted_at IS NOT NULL");
   expect(query.mock.calls[0][0]).toContain("ORDER BY id LIMIT $3");
   expect(query.mock.calls[0][1][2]).toBe(20);

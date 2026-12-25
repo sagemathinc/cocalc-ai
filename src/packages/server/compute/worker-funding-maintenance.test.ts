@@ -5,6 +5,7 @@
 
 import {
   enforceComputeVmFunding,
+  enforceComputeVolumeFunding,
   handleComputeWork,
   startComputeVmWorker,
 } from "./worker";
@@ -25,6 +26,7 @@ import * as access from "./project-access";
 import { listManagedVmDnsRecords } from "../cloud/dns";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import * as volumeFunding from "./funding/volume-funding";
+import * as personalStopped from "./funding/personal-stopped";
 
 jest.mock("./db");
 jest.mock("./provider");
@@ -390,6 +392,44 @@ it("queues what a volume's billing still owes once a minute, though the funding 
   } finally {
     stop();
   }
+});
+
+describe("a volume's funding", () => {
+  const pass = async (kind: string) => {
+    const volume = {
+      id: "volume",
+      role: "home",
+      state: "ready",
+      desired_state: "ready",
+      funding_mode: "account-prepaid",
+      metadata: {
+        billing: { course_funding: { binding: { source: { kind } } } },
+      },
+    } as any;
+    jest.mocked(volumeFunding.hasCourseVolumeFunding).mockReturnValue(true);
+    jest
+      .mocked(volumes.listComputeVolumesForInventory)
+      .mockResolvedValue([volume]);
+    const end = jest
+      .spyOn(personalStopped, "endPersonalVolumeFunding")
+      .mockRejectedValue(new Error("the database doesn't answer"));
+    await enforceComputeVolumeFunding({ follow_ups: false });
+    return { volume, end };
+  };
+
+  it("is enforced for a course's without asking whether its owner's agreement ends", async () => {
+    const { volume, end } = await pass("course");
+    expect(end).not.toHaveBeenCalled();
+    expect(volumeFunding.enforceCourseVolumeFunding).toHaveBeenCalledWith(
+      volume,
+    );
+  });
+
+  it("asks that for one that its owner pays for", async () => {
+    const { end } = await pass("personal");
+    expect(end).toHaveBeenCalledWith("volume");
+    expect(volumeFunding.enforceCourseVolumeFunding).not.toHaveBeenCalled();
+  });
 });
 
 it("completes provider deletion without requiring a missing binding or an available payer", async () => {

@@ -141,10 +141,11 @@ it("shows independent owner, payer, storage amounts and retention deadlines", ()
 });
 it.each([
   [
-    "kept on its own",
+    "from a server that still deletes it",
     { storage_delete_at: "2030-01-04T12:00:00Z" },
     ["Volume deletion deadline"],
   ],
+  ["kept without a VM", { after_end: "kept" as const }, ["After that"]],
   [
     "from an earlier approval",
     { storage_funded_until: "2030-01-04T12:00:00Z" },
@@ -170,7 +171,9 @@ it.each([
     );
     expect(
       screen
-        .queryAllByText(/^(Volume deletion deadline|Storage reserve ends)/)
+        .queryAllByText(
+          /^(Volume deletion deadline|Storage reserve ends|After that)/,
+        )
         .map((e) => e.textContent),
     ).toEqual(labels);
   },
