@@ -17,6 +17,7 @@ import {
   getLatestEventLineText,
   getLatestMessageText,
   getLatestSummaryText,
+  trimFinalResponseFromActivity,
   mergeProgressiveMessageText,
   tokenBeforeFinalDot,
 } from "../acp";
@@ -70,8 +71,15 @@ describe("appendStreamMessage", () => {
       mergeProgressiveMessageText("Initial update.", "I", {
         previousHasDelta: true,
         nextIsDelta: true,
+        newMessage: true,
       }),
     ).toBe("Initial update. I");
+    expect(
+      mergeProgressiveMessageText("I d", "I d", {
+        previousHasDelta: true,
+        nextIsDelta: true,
+      }),
+    ).toBe("I dI d");
   });
 
   test("compares whitespace-normalized snapshots without changing their text", () => {
@@ -424,36 +432,33 @@ describe("appendStreamMessages", () => {
     expect(getLiveResponseMarkdown(merged)).toBe("I'm testing");
   });
 
-  test("preserves paragraph boundaries while appending message-only preview deltas", () => {
+  test("preserves paragraph boundaries between complete Codex messages", () => {
     const merged = appendStreamMessages(
       [],
       [
         textEvent("message", "I checked the preview stream.", 1, {
           delta: true,
         }),
+        { type: "status", state: "running", seq: 2 } as AcpStreamMessage,
         textEvent(
           "message",
           "The frontend should preserve this paragraph.",
-          2,
+          3,
           {
             delta: true,
           },
         ),
+        { type: "status", state: "running", seq: 4 } as AcpStreamMessage,
         textEvent(
           "message",
           "The completed activity log already formats it correctly.",
-          3,
+          5,
           { delta: true },
         ),
       ],
     );
 
-    expect(merged).toHaveLength(1);
-    expect(((merged[0] as any).event.text as string).split("\n\n")).toEqual([
-      "I checked the preview stream.",
-      "The frontend should preserve this paragraph.",
-      "The completed activity log already formats it correctly.",
-    ]);
+    expect(merged).toHaveLength(5);
     expect(getLiveResponseMarkdown(merged)).toBe(
       "I checked the preview stream.\n\nThe frontend should preserve this paragraph.\n\nThe completed activity log already formats it correctly.",
     );
@@ -887,16 +892,18 @@ describe("response text helpers", () => {
     );
   });
 
-  test("keeps message-only preview deltas as separate paragraphs", () => {
+  test("keeps complete Codex messages as separate paragraphs", () => {
     const events: AcpStreamMessage[] = [
       textEvent("message", "I checked the preview stream.", 1, { delta: true }),
-      textEvent("message", "The frontend should preserve this paragraph.", 2, {
+      { type: "status", state: "running", seq: 2 } as AcpStreamMessage,
+      textEvent("message", "The frontend should preserve this paragraph.", 3, {
         delta: true,
       }),
+      { type: "status", state: "running", seq: 4 } as AcpStreamMessage,
       textEvent(
         "message",
         "The completed activity log already formats it correctly.",
-        3,
+        5,
         { delta: true },
       ),
     ];
@@ -1251,6 +1258,169 @@ describe("Claude-style delta streams with guidance", () => {
         ({ text }) => text,
       ),
     ).toEqual(blocks.map(({ text }) => text));
+  });
+});
+
+describe("the pieces of one message", () => {
+  const TEXT = [
+    '**The build is repaired, and its tests passed.** It\'s item 3 of the "to do" list.',
+    "",
+    '1. **Cause:** two programs opened it, and one failed with "file is busy".',
+    "2. See [notes.md](/home/user/notes.md) and `src/.config/a.b`; *not* v1.2.3.",
+    "",
+    "- *First:* run it `twice`",
+    "- **A****B** (see `x`), then ha ha.",
+    "",
+    "```sh",
+    'make  test   # "quoted"',
+    "```",
+    "",
+    "Done!Really? Yes.",
+  ].join("\n");
+  const piece = (text: string, type: "message" | "thinking" = "message") =>
+    textEvent(type, text, 0, { delta: true });
+  const status = { type: "status", state: "running" } as AcpStreamMessage;
+  const summary = (finalResponse: string) =>
+    ({ type: "summary", finalResponse }) as AcpStreamMessage;
+  const harness = {
+    type: "event",
+    event: {
+      type: "harness",
+      source: "acp",
+      kind: "update",
+      data: { sessionUpdate: "usage_update" },
+    },
+  } as unknown as AcpStreamMessage;
+  const output = {
+    type: "event",
+    event: { type: "terminal", terminalId: "t", phase: "data", chunk: "x" },
+  } as unknown as AcpStreamMessage;
+  const numbered = (events: AcpStreamMessage[]) =>
+    events.map((event, seq) => ({ ...event, seq }));
+  // how the pieces of a message come: in a row, or with something in between
+  const logs: Record<string, (pieces: string[]) => AcpStreamMessage[]> = {
+    "in a row": (pieces) => pieces.map((text) => piece(text)),
+    "Claude, with an update in between": (pieces) =>
+      pieces.flatMap((text) => [piece(text), harness]),
+    "Codex, with a tool's output in between": (pieces) => [
+      ...pieces.flatMap((text) => [piece(text), output]),
+      status,
+    ],
+  };
+
+  function expectExact(events: AcpStreamMessage[], text: string) {
+    for (const log of [events, appendStreamMessages([], events)]) {
+      expect(getAgentMessageTexts(log)).toEqual([text]);
+      expect(getLatestMessageText(log)).toBe(text);
+      expect(getLiveResponseBlocks(log).map((block) => block.text)).toEqual([
+        text,
+      ]);
+      expect(getInterruptedResponseMarkdown(log, "Stopped.")).toBe(
+        `${text}\n\nStopped.`,
+      );
+      // the final response isn't shown a second time
+      const completed = [...log, summary(text)];
+      expect(getMountedIntermediateResponseBlocks(completed)).toEqual([]);
+      expect(getMountedIntermediateResponseMarkdown(completed)).toBeUndefined();
+    }
+  }
+
+  for (const [name, log] of Object.entries(logs)) {
+    test(`are joined as they came: ${name}`, () => {
+      const cases = [
+        ["**It is done, and its tests passed.", "** It's item 3."],
+        ['It stopped failing with "', 'file is busy", as before.'],
+      ];
+      for (const pieces of cases) {
+        expectExact(numbered(log(pieces)), pieces.join(""));
+      }
+    });
+
+    test(`are joined as they came, wherever the text is cut: ${name}`, () => {
+      for (let i = 1; i < TEXT.length; i += 1) {
+        expectExact(numbered(log([TEXT.slice(0, i), TEXT.slice(i)])), TEXT);
+      }
+      for (const size of [1, 2, 3, 7]) {
+        const pieces: string[] = [];
+        for (let i = 0; i < TEXT.length; i += size) {
+          pieces.push(TEXT.slice(i, i + size));
+        }
+        expectExact(numbered(log(pieces)), TEXT);
+      }
+    });
+  }
+
+  test("of a thought are joined as they came", () => {
+    const [thought] = appendStreamMessages(
+      [],
+      ["**Why?", "** It says ", '"', 'busy".', "1", ". Wait."].map((text) =>
+        piece(text, "thinking"),
+      ),
+    ) as any[];
+    expect(thought.event.text).toBe('**Why?** It says "busy".1. Wait.');
+  });
+
+  test("of two Codex messages stay two paragraphs, and only the final one is hidden", () => {
+    const events = numbered([
+      piece("I look at the "),
+      output,
+      piece("tests first."),
+      status,
+      output,
+      piece("**It is done, and its tests passed."),
+      piece("** It's item 3."),
+      status,
+      summary("**It is done, and its tests passed.** It's item 3."),
+    ]);
+    expect(getMountedIntermediateResponseMarkdown(events)).toBe(
+      "I look at the tests first.",
+    );
+    expect(
+      getMountedIntermediateResponseBlocks(events).map(({ text }) => text),
+    ).toEqual(["I look at the tests first."]);
+  });
+});
+
+describe("a final response that an older log has with other white space", () => {
+  const FINAL =
+    '**It is done, and its tests passed.** It\'s item 3.\n\nIt stopped failing with "file is busy".';
+  const OLD =
+    '**It is done, and its tests passed.\n\n** It\'s item 3.\n\nIt stopped failing with " file is busy".';
+  const agent = (text: string) => ({ kind: "agent" as const, text });
+
+  test("is hidden, and the text before it is kept", () => {
+    expect(trimFinalResponseFromActivity([agent(OLD)], FINAL)).toEqual([]);
+    expect(
+      trimFinalResponseFromActivity(
+        [agent(`I look at  the tests.\n\n${OLD}\n`)],
+        FINAL,
+      ),
+    ).toEqual([agent("I look at  the tests.")]);
+  });
+
+  test("is hidden if only its last paragraphs are in the last block", () => {
+    const blocks = [
+      agent("I look."),
+      { kind: "guidance" as const, text: "Hurry" },
+      agent('It stopped failing with " file is busy".'),
+    ];
+    expect(trimFinalResponseFromActivity(blocks, FINAL)).toEqual(
+      blocks.slice(0, 2),
+    );
+  });
+
+  test.each([
+    ["one more word", `${OLD} Really.`],
+    ["one word less", OLD.replace(" item", "")],
+    ["another letter", OLD.replace("busy", "Busy")],
+    ["other punctuation", OLD.replace("3.", "3!")],
+    ["text before it in the same paragraph", `So: ${OLD}`],
+    ["on the next line of a paragraph", `So:\n${OLD}`],
+    ["the end of a sentence of it", 'is busy".'],
+    ["nothing", " \n"],
+  ])("isn't taken for a text that differs: %s", (_, text) => {
+    const blocks = [agent(text)];
+    expect(trimFinalResponseFromActivity(blocks, FINAL)).toEqual(blocks);
   });
 });
 
