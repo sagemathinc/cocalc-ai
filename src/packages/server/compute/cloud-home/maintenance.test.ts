@@ -49,6 +49,9 @@ jest.mock("./storage-meter", () => ({
   runCloudStorageMeter: mockTask("meter"),
   alertUnmeteredCloudVolumes: mockTask("meter-alert"),
 }));
+jest.mock("./uncharged", () => ({
+  alertUnchargedCloudDrives: mockTask("uncharged"),
+}));
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -73,6 +76,7 @@ describe("the tasks", () => {
       "held-servers",
       "meter",
       "meter-alert",
+      "uncharged",
     ]);
     expect(mockStart).toHaveBeenCalledTimes(1);
     expect(mockLock.mock.calls.map(([{ lockKey }]) => lockKey).sort()).toEqual([
@@ -81,6 +85,7 @@ describe("the tasks", () => {
       "cloud-home-deletion-alert",
       "cloud-home-held-servers",
       "cloud-home-meter-alert",
+      "cloud-home-uncharged",
     ]);
   });
 
