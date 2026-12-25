@@ -32,8 +32,9 @@ checksum committed in the tool's repository. The same goes for a site that
 overrides the binary (`managed_vm_home_sb_cloud_sha256`).
 
 Until the pin moves to a build with all of these, nothing that a production or
-staging site can reach may run sb-cloud: no caller, API method, maintenance task
-or worker step. As part of moving it:
+staging site can reach may run sb-cloud. The worker's steps run it only for a VM with
+a cloud /home (`cloudHomeEnabled`), and no maintenance task runs it. So nothing may
+create such a VM before. As part of moving the pin:
 
 - record the real `--json` output of that very binary as test fixtures, and test
   the parser in `sb-cloud.ts` against them: `head`, `summary.data_added`,
@@ -649,7 +650,7 @@ The credential for the hub's own reading of HEAD (`verify`) is always read-only.
 
 `runCloudStorageMeter` (`storage-meter.ts`) measures each saved volume once a day and
 records what the next day costs, one row per volume and UTC day in
-`compute_cloud_volume_storage_days`. It buys nothing yet, and nothing runs it yet.
+`compute_cloud_volume_storage_days`. It buys nothing yet.
 
 - **The size** is the sum of the volume's objects in R2 (1 GB is 10^9 bytes):
   compressed and encrypted, with its history. It is read with a credential that can
