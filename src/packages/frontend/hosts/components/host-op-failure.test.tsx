@@ -119,6 +119,91 @@ describe("a failed host operation", () => {
   });
 });
 
+describe("the timeline of a failed host operation", () => {
+  // The color of each step, by the step's name.
+  async function stepColors(op: HostLroState): Promise<Record<string, string>> {
+    render(<HostOpProgress op={op} />);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    const popup = await screen.findByRole("tooltip");
+    const colors: Record<string, string> = {};
+    for (const item of popup.querySelectorAll(".ant-timeline-item")) {
+      const name = ["Queued", "Backups", "Request", "Wait", "Complete"].find(
+        (label) => item.textContent?.includes(label),
+      );
+      const color = /ant-timeline-item-color-(\w+)/.exec(item.className)?.[1];
+      colors[`${name}`] = `${color}`;
+    }
+    return colors;
+  }
+
+  it("marks the end, not the queue, if the failed step isn't stored", async () => {
+    const op = failedOp({
+      kind: "host-backup-all",
+      error: "2 project backup(s) failed",
+      progress_summary: { phase: "done", total: 5, succeeded: 3, failed: 2 },
+    });
+    expect(await stepColors(op)).toEqual({
+      Queued: "green",
+      Backups: "green",
+      Complete: "red",
+    });
+  });
+
+  it("marks the end if the failed step isn't one of the timeline", async () => {
+    const op = failedOp({
+      kind: "host-upgrade-software",
+      progress_summary: {
+        phase: "done",
+        failed_during: { phase: "installing" },
+      },
+    });
+    expect(await stepColors(op)).toEqual({
+      Queued: "green",
+      Request: "green",
+      Wait: "green",
+      Complete: "red",
+    });
+  });
+
+  it("marks the step in which it failed if that is known", async () => {
+    const op = failedOp({
+      progress_summary: { phase: "done", failed_during: { phase: "backups" } },
+    });
+    expect(await stepColors(op)).toEqual({
+      Queued: "green",
+      Backups: "red",
+      Request: "gray",
+      Wait: "gray",
+      Complete: "gray",
+    });
+  });
+
+  it("marks the queue if no progress was stored", async () => {
+    const op = failedOp();
+    op.summary = { ...op.summary, progress_summary: null } as any;
+    expect(await stepColors(op)).toEqual({
+      Queued: "red",
+      Backups: "gray",
+      Request: "gray",
+      Wait: "gray",
+      Complete: "gray",
+    });
+  });
+
+  it("is as before for a restart whose readiness wasn't verified", async () => {
+    const op = failedOp({
+      kind: "host-restart",
+      progress_summary: { phase: "readiness-unverified" },
+    });
+    expect(await stepColors(op)).toEqual({
+      Queued: "red",
+      Request: "gray",
+      Wait: "gray",
+      Complete: "gray",
+    });
+  });
+});
+
 describe("a running host operation", () => {
   it("is shown with its phase as before", () => {
     const op = failedOp();

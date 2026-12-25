@@ -185,10 +185,14 @@ function normalizePhase(raw?: string): PhaseKey | undefined {
 function phaseIndex(op: HostLroState): number {
   const kind = op.summary?.kind ?? op.kind;
   const defs = phaseDefs(kind);
-  const phase = normalizePhase(getHostOpPhase(op));
-  if (!phase) return 0;
-  const idx = defs.findIndex((entry) => entry.key === phase);
-  return idx < 0 ? 0 : idx;
+  const indexOf = (phase?: string): number => {
+    const key = normalizePhase(phase);
+    return defs.findIndex((entry) => entry.key === key);
+  };
+  const idx = indexOf(getHostOpPhase(op));
+  // If it isn't known at which step an operation failed, then what is stored
+  // as its phase counts: "done" is the last step.
+  return Math.max(0, idx < 0 ? indexOf(getStoredPhase(op)) : idx);
 }
 
 function formatDetail(detail: any): string | undefined {
@@ -293,13 +297,17 @@ const WRAP_TAG_STYLE: CSSProperties = {
   wordBreak: "break-word",
 };
 
-export function getHostOpPhase(op?: HostLroState): string | undefined {
-  if (!op) return undefined;
-  const phase = formatPhase(
+function getStoredPhase(op: HostLroState): string | undefined {
+  return formatPhase(
     op.summary?.progress_summary?.phase ??
       op.last_progress?.phase ??
       op.last_progress?.message,
   );
+}
+
+export function getHostOpPhase(op?: HostLroState): string | undefined {
+  if (!op) return undefined;
+  const phase = getStoredPhase(op);
   if (op.summary?.status === "failed" && phase === "done") {
     // "done" only says that the operation has ended: show where it failed,
     // if that is known.
