@@ -999,8 +999,10 @@ describe("a cloud drive", () => {
     name: "box",
     state,
     desired_state: "running",
+    metadata: { cloud_home: true },
     ...(cloud_home ? { cloud_home } : {}),
   });
+  const plain = { ...box("ready"), metadata: {} };
   const home = {
     last_good_save_at: "2026-12-25T10:00:00.000Z",
     failing_since: null,
@@ -1023,16 +1025,58 @@ describe("a cloud drive", () => {
       desired_state: "running",
       vm_error: null,
       cloud_drive: true,
+      status_available: true,
       ...home,
     };
     const one = await drive([vm], "status", "box");
     assert.deepEqual(one.callbackResults, [status]);
-    const all = await drive([box("ready"), vm], "status");
+    const all = await drive([plain, vm], "status");
     assert.deepEqual(all.callbackResults, [[status]]);
     await assert.rejects(
-      drive([box("ready")], "status", "box"),
+      drive([plain], "status", "box"),
       /'box' has no cloud drive/,
     );
+    await assert.rejects(
+      drive([plain], "watch", "box"),
+      /'box' has no cloud drive/,
+    );
+  });
+
+  it("has no status before its first start, and is watched all the same", async () => {
+    const code = process.exitCode;
+    const made = box("starting");
+    const one = await drive([made], "status", "box");
+    assert.deepEqual(one.callbackResults, [
+      {
+        vm_id: "box-id",
+        name: "box",
+        vm_state: "starting",
+        desired_state: "running",
+        vm_error: null,
+        cloud_drive: true,
+        status_available: false,
+      },
+    ]);
+    const all = await drive([made, plain], "status");
+    assert.equal((all.callbackResults[0] as any).length, 1);
+    const { jsonLines } = await drive(
+      [made, made, box("ready", home)],
+      "watch",
+      "box",
+      "--until",
+      "ready",
+      "--poll",
+      "1",
+    );
+    assert.deepEqual(
+      jsonLines.map((line) => [line.event, line.status_available]),
+      [
+        ["status", false],
+        ["status", true],
+        ["done", undefined],
+      ],
+    );
+    assert.equal(process.exitCode, code);
   });
 
   it("is saved when asked", async () => {

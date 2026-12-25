@@ -481,6 +481,10 @@ export function vmLifecycleSummary(row: any) {
   };
 }
 
+/** It has a drive also while its status (`cloud_home`) isn't there: before the first
+ * start prepares it, while it is deleted, or if it can't be read. */
+const hasDrive = (vm: any): boolean => vm.metadata?.cloud_home === true;
+
 /** What a VM's page shows about its cloud drive, for programs. */
 export function vmDriveStatus(vm: any) {
   return {
@@ -489,13 +493,14 @@ export function vmDriveStatus(vm: any) {
     vm_state: vm.state,
     desired_state: vm.desired_state,
     vm_error: vm.error ?? null,
-    cloud_drive: !!vm.cloud_home,
+    cloud_drive: hasDrive(vm),
+    status_available: !!vm.cloud_home,
     ...(vm.cloud_home ?? {}),
   };
 }
 
 function requireDrive(vm: any) {
-  if (!vm.cloud_home)
+  if (!hasDrive(vm))
     throw new Error(`compute VM '${vm.name}' has no cloud drive`);
   return vm;
 }
@@ -704,7 +709,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
   drive
     .command("status [vm]")
     .description(
-      "last good save, what goes on or fails and why, size and price, of one VM or of all with a cloud drive (--json: for programs)",
+      "last good save, what goes on or fails and why, size and price, of one VM or of all with a cloud drive (--json: for programs; status_available=false: not known at the moment)",
     )
     .action(
       async (
@@ -720,7 +725,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           const vms = projectScopedAuthId(ctx)
             ? await ctx.hub.compute.listProjectVms({})
             : await ctx.hub.compute.listVms({});
-          return vms.filter((vm) => vm.cloud_home).map(vmDriveStatus);
+          return vms.filter(hasDrive).map(vmDriveStatus);
         });
       },
     );

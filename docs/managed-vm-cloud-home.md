@@ -657,14 +657,14 @@ copied while a start restores them.
 
 **For programs** the CLI has the same:
 
-| Command                                    |                                                                                                                                                                              |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cocalc vm drive status [vm] --json`       | one VM, or all with a cloud drive: last good save, what goes on or fails, why and who has to act, size and price                                                             |
-| `cocalc vm drive watch <vm> --until saved` | JSONL: one line now and one for each change. The last line has `event: "done"` and the reason. Also `ready`, `stopped` and `deleted`. The exit code is 1 if it didn't happen |
-| `cocalc vm drive save <vm>`                | asks for a save, like **Save now**                                                                                                                                           |
-| `cocalc vm catalog --json`                 | `cloud_home`: whether it is offered, its price and limits                                                                                                                    |
-| `cocalc vm create --cloud-home`            | creates a VM with one                                                                                                                                                        |
-| `cocalc vm delete --delete-home`           | required for such a VM: its files go with it                                                                                                                                 |
+| Command                                    |                                                                                                                                                                                                           |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cocalc vm drive status [vm] --json`       | one VM, or all with a cloud drive: last good save, what goes on or fails, why and who has to act, size and price. `status_available` is false while nothing of that is known, e.g. before the first start |
+| `cocalc vm drive watch <vm> --until saved` | JSONL: one line now and one for each change. The last line has `event: "done"` and the reason. Also `ready`, `stopped` and `deleted`. The exit code is 1 if it didn't happen                              |
+| `cocalc vm drive save <vm>`                | asks for a save, like **Save now**                                                                                                                                                                        |
+| `cocalc vm catalog --json`                 | `cloud_home`: whether it is offered, its price and limits                                                                                                                                                 |
+| `cocalc vm create --cloud-home`            | creates a VM with one                                                                                                                                                                                     |
+| `cocalc vm delete --delete-home`           | required for such a VM: its files go with it                                                                                                                                                              |
 
 ## What the check before a push covers
 
