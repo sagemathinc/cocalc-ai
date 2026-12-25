@@ -5,7 +5,7 @@
 
 const getClusterAccountByIdMock = jest.fn();
 const banClusterAccountAndEquivalentEmailsMock = jest.fn();
-const resolveMembershipForAccountMock = jest.fn();
+const resolveRuntimeMembershipMock = jest.fn();
 const getServerSettingsMock = jest.fn();
 const getProjectOwnerAccountIdMock = jest.fn();
 const getProjectUserAccountIdsMock = jest.fn();
@@ -17,10 +17,10 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
     banClusterAccountAndEquivalentEmailsMock(...args),
 }));
 
-jest.mock("./resolve", () => ({
+jest.mock("./runtime-resolution", () => ({
   __esModule: true,
-  resolveMembershipForAccount: (...args: any[]) =>
-    resolveMembershipForAccountMock(...args),
+  resolveRuntimeMembership: (...args: any[]) =>
+    resolveRuntimeMembershipMock(...args),
 }));
 
 jest.mock("@cocalc/database/settings/server-settings", () => ({
@@ -81,7 +81,7 @@ describe("cryptomining abuse policy", () => {
       created: NOW.getTime() - 60_000,
       banned: false,
     });
-    resolveMembershipForAccountMock.mockReset().mockResolvedValue({
+    resolveRuntimeMembershipMock.mockReset().mockResolvedValue({
       class: "free",
       source: "free",
       entitlements: {},
@@ -113,7 +113,7 @@ describe("cryptomining abuse policy", () => {
       auto_banned: false,
     });
     expect(getClusterAccountByIdMock).not.toHaveBeenCalled();
-    expect(resolveMembershipForAccountMock).not.toHaveBeenCalled();
+    expect(resolveRuntimeMembershipMock).not.toHaveBeenCalled();
     expect(banClusterAccountAndEquivalentEmailsMock).not.toHaveBeenCalled();
   });
 
@@ -307,7 +307,7 @@ describe("cryptomining abuse policy", () => {
   });
 
   it("stops but does not auto-ban paid accounts", async () => {
-    resolveMembershipForAccountMock.mockResolvedValueOnce({
+    resolveRuntimeMembershipMock.mockResolvedValueOnce({
       class: "standard",
       source: "subscription",
       entitlements: {},
@@ -332,7 +332,7 @@ describe("cryptomining abuse policy", () => {
   });
 
   it("does not stop an account with an active compute abuse exemption", async () => {
-    resolveMembershipForAccountMock.mockResolvedValueOnce({
+    resolveRuntimeMembershipMock.mockResolvedValueOnce({
       class: "standard",
       source: "subscription",
       entitlements: {
@@ -357,7 +357,7 @@ describe("cryptomining abuse policy", () => {
   });
 
   it("stops but does not auto-ban paid accounts that execute QEMU", async () => {
-    resolveMembershipForAccountMock.mockResolvedValueOnce({
+    resolveRuntimeMembershipMock.mockResolvedValueOnce({
       class: "standard",
       source: "subscription",
       entitlements: {},
@@ -394,7 +394,7 @@ describe("cryptomining abuse policy", () => {
       auto_banned: false,
     });
     expect(getClusterAccountByIdMock).not.toHaveBeenCalled();
-    expect(resolveMembershipForAccountMock).not.toHaveBeenCalled();
+    expect(resolveRuntimeMembershipMock).not.toHaveBeenCalled();
     expect(banClusterAccountAndEquivalentEmailsMock).not.toHaveBeenCalled();
   });
 });

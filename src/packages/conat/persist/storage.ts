@@ -304,6 +304,20 @@ export function poisonedStreamPaths(): string[] {
 // stays here).
 const liveDiskConnections = new Set<PersistentStream>();
 
+// CoCalc Lite may have only a few thousand open files, and each connection to a
+// database on disk needs three.  So this counts the connections that are really
+// open, not the clients: also one that waits for its release, one that is parked
+// and one that can't be closed.  A stream that is open already is always served.
+function assertDiskStreamAvailable(): void {
+  const max = startupCheck?.()?.maxDiskStreams;
+  if (max != null && liveDiskConnections.size >= max) {
+    throw new ConatError(
+      "persist: too many documents are open; close some of them and try again in a minute",
+      { code: 503 },
+    );
+  }
+}
+
 // A connection's prepare/exec are replaced by closures over its stream
 // (refuseWhenPoisoned) and over the write counter's cached statements
 // (backend/conat/persist-write-rate).  node:sqlite keeps a database alive from
@@ -502,6 +516,18 @@ export async function prepareDurableOpen(
       "persist: the open barrier is not configured, so disk-backed streams are refused",
       { code: 503 },
     );
+  }
+  // CoCalc Lite: say why at once.  (Without it the check below calls every
+  // stream "left mid-write by a crash".)
+  const start = startupCheck?.();
+  if (start?.ok === false && start.message != null) {
+    throw new ConatError(`persist: ${start.message}`, {
+      code: "persist_unavailable",
+    });
+  }
+  if (!parked.has(path)) {
+    // (the constructor decides; this saves the work before it)
+    assertDiskStreamAvailable();
   }
   const id = posix.normalize(path);
   streamOwners.set(id, owner);
@@ -2309,6 +2335,7 @@ export class PersistentStream extends EventEmitter {
         { code: "persist_unavailable" },
       );
     }
+    assertDiskStreamAvailable();
     if (durability == null) {
       throw new ConatError(
         "persist: durability records are not configured, so disk-backed streams are refused",

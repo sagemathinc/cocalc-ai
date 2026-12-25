@@ -97,6 +97,15 @@ export function computeVolumeTermsUnbilled(volume: ComputeVolumeRow): boolean {
   return computeVolumeTermsUnapplied(volume);
 }
 
+/** Ready, and nothing was ever charged for it: its first purchase couldn't be opened
+ * yet. It begins when it is opened, and the time before isn't charged, since that
+ * delay isn't its owner's doing. So nothing is owed for it. */
+export const computeVolumeNeverCharged = (volume: ComputeVolumeRow): boolean =>
+  !!volume.ready_at &&
+  !volume.billing_updated_at &&
+  volume.funding_mode !== "site-funded" &&
+  !volume.metadata?.billing?.course_funding;
+
 /** A change of rate, size or funding that billing hasn't recorded yet. Only
  * the current terms and their start are kept, so another change now would
  * lose the time in between: it is refused, or waits, until this is false. */

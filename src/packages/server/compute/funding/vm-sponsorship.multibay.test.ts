@@ -158,6 +158,8 @@ jest.mock("@cocalc/server/project-host/admission", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     compute_vm_course_funding_enabled: true,
+    compute_vm_course_retention_enabled:
+      "yes 00000000-0000-4000-8000-000000000001",
     compute_vm_mode: mockComputeMode,
     dns: "funding.test",
   }),
@@ -820,6 +822,7 @@ describePg(
           ssh_public_key: "ssh-ed25519 AAAAREHOMETEST rehome-test",
           project_id: f.project,
           funding_source: f.request.source,
+          accept_course_retention: 2,
         };
         await onBay(courseBay, async () =>
           (

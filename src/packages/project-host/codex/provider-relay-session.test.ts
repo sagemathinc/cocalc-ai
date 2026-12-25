@@ -1,6 +1,10 @@
 import { createServer, request as httpRequest } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import {
+  CredentialAccessError,
+  CredentialRevokedError,
+} from "../acp/credential-http-relay";
+import {
   setSiteFundedCodexProxyPortsForTests,
   shutdownSiteFundedCodexProxyForTests,
   startProviderRelaySession,
@@ -193,32 +197,113 @@ describe("provider relay sessions on the project-reachable proxy", () => {
     }
   });
 
-  it("refuses when the credential is no longer available", async () => {
-    const seen: Seen[] = [];
-    const upstream = await upstreamServer(seen);
-    const port = (upstream.address() as AddressInfo).port;
-    const session = await startProviderRelaySession({
-      upstream: `http://127.0.0.1:${port}`,
-      allowedPathPrefix: "/v1/",
-      credentialHeader: "authorization",
-      credentialValue: async () => {
-        throw Error("internal-detail-xyz");
-      },
-      allowHttpForTests: true,
-    });
-    try {
-      const refused = await send(
-        session.baseUrl,
-        "/v1/messages",
-        session.token,
+  it.each([
+    [
+      "revoked",
+      () => new CredentialRevokedError("internal-detail-xyz"),
+      403,
+      /\brevoked\b.*can no longer be used.*Reconnect it/,
+    ],
+    [
+      "refused to this project",
+      () => new CredentialAccessError(),
+      403,
+      /^(?!.*(revoked|reconnect)).*may not use the credential.*Select another/i,
+    ],
+    [
+      "not looked up (a hub timeout)",
+      () => Error("internal-detail-xyz: timeout"),
+      503,
+      /could not check.*try again/,
+    ],
+  ])(
+    "refuses a request when the credential is %s",
+    async (_case, error, status, text) => {
+      await withRelay(
+        {
+          credentialId: "11111111-1111-4111-8111-111111111111",
+          credentialValue: async () => {
+            throw error();
+          },
+        },
+        async ({ session, seen }) => {
+          const refused = await send(
+            session.baseUrl,
+            "/v1/messages",
+            session.token,
+          );
+          expect(refused.status).toBe(status);
+          expect(refused.body).toMatch(text);
+          expect(refused.body).not.toMatch(/internal-detail-xyz|11111111/);
+          expect(seen).toHaveLength(0);
+        },
       );
-      expect(refused.status).toBe(403);
-      expect(refused.body).not.toMatch(/internal-detail-xyz/);
-      expect(seen).toHaveLength(0);
-    } finally {
-      session.close();
-      await new Promise<void>((resolve) => upstream.close(() => resolve()));
-    }
+    },
+  );
+
+  it("asks to reconnect a stored value that cannot be sent as a header", async () => {
+    await withRelay(
+      { credentialValue: () => "Bearer real-token\r\nx-injected: 1" },
+      async ({ session, seen }) => {
+        const refused = await send(
+          session.baseUrl,
+          "/v1/messages",
+          session.token,
+        );
+        expect(refused.status).toBe(403);
+        expect(refused.body).toMatch(/Reconnect it/);
+        expect(refused.body).not.toMatch(/real-token|injected/);
+        expect(seen).toHaveLength(0);
+      },
+    );
+  });
+
+  it("does not advise to reconnect after a failed lookup, and recovers", async () => {
+    let fail = true;
+    await withRelay(
+      {
+        credentialValue: async () => {
+          if (fail) throw Error("timeout");
+          return "Bearer real-subscription-token";
+        },
+      },
+      async ({ session, seen }) => {
+        const post = () => send(session.baseUrl, "/v1/messages", session.token);
+        const refused = await post();
+        expect(refused.status).toBe(503);
+        expect(refused.body).not.toMatch(/reconnect|revoked|sign[- ]?in/i);
+        fail = false;
+        expect((await post()).status).toBe(200);
+        expect(seen).toHaveLength(1);
+      },
+    );
+  });
+
+  it("says that the turn ended when the relay closes during the lookup", async () => {
+    let release!: () => void;
+    const looked = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const lookup = new Promise<void>((resolve) => (started = resolve));
+    await withRelay(
+      {
+        credentialValue: async () => {
+          started();
+          await looked;
+          return "Bearer real-subscription-token";
+        },
+      },
+      async ({ session, seen }) => {
+        const pending = send(session.baseUrl, "/v1/messages", session.token);
+        await lookup;
+        session.close();
+        release();
+        const refused = await pending;
+        expect(refused.status).toBe(410);
+        expect(refused.body).toMatch(/turn ended/);
+        expect(refused.body).not.toMatch(/reconnect|revoked/i);
+        expect(seen).toHaveLength(0);
+      },
+    );
   });
 
   it("rejects an unsafe policy", async () => {

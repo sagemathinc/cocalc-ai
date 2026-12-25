@@ -267,6 +267,12 @@ export async function ensureAcpWorkerRunning({
 }: {
   force?: boolean;
 } = {}): Promise<boolean> {
+  if (`${process.env.COCALC_PROJECT_HOST_ACP_WORKER ?? ""}`.trim() === "1") {
+    // A project host's worker must never start Lite's worker: the child would
+    // inherit the host worker's identity but open Lite's database.
+    logger.warn("refusing to start a Lite ACP worker on a project host");
+    return false;
+  }
   const existingPid = await readWorkerPid();
   if (await workerIsHealthy(existingPid)) {
     return true;

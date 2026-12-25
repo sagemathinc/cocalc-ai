@@ -17,7 +17,9 @@ import {
   jupyterClient,
   jupyterServer,
 } from "@cocalc/conat/project/jupyter/run-code";
+import { recoverRunOutput } from "@cocalc/conat/project/jupyter/recover-run";
 import {
+  getJupyterLiveRun,
   jupyterLiveRunKey,
   jupyterLiveRunSubject,
   openJupyterLiveRunStore,
@@ -663,16 +665,12 @@ describe("disconnect still flushes final live replay batches", () => {
     });
     await wait({
       until: () => {
-        const snapshot = Object.values(store.getAll()).find(
-          (x) => x.path === path && x.run_id === run_id,
-        );
+        const snapshot = getJupyterLiveRun(store, run_id);
         return snapshot?.done === true;
       },
     });
 
-    const snapshot = Object.values(store.getAll()).find(
-      (x) => x.path === path && x.run_id === run_id,
-    );
+    const snapshot = getJupyterLiveRun(store, run_id);
     expect(snapshot).toBeDefined();
     const mesgs = (snapshot?.batches ?? []).flatMap((batch) => batch.mesgs);
     const text = mesgs
@@ -779,9 +777,7 @@ describe("coalesces adjacent stream messages before applying limit", () => {
       project_id,
       path: path2,
     });
-    const snapshot = Object.values(store.getAll()).find(
-      (x) => x.path === path2 && x.run_id === run_id,
-    );
+    const snapshot = getJupyterLiveRun(store, run_id);
     expect(snapshot).toBeDefined();
     const text = (snapshot?.batches ?? [])
       .flatMap((batch) => batch.mesgs)
@@ -1165,6 +1161,249 @@ it("delivers the truncation notice even after the display message limit", async 
     server.close();
     conat.close();
   }
+});
+
+describe("the limit on output messages when running several cells", () => {
+  const result = (id: string, text: string) => ({
+    id,
+    msg_type: "execute_result",
+    content: { data: { "text/plain": text } },
+  });
+  const stream = (id: string, text: string) => ({
+    id,
+    msg_type: "stream",
+    content: { name: "stdout", text },
+  });
+
+  async function runCells(output: any[], limit: number) {
+    const conat = connect();
+    const project_id = uuid();
+    const server = jupyterServer({
+      client: conat,
+      project_id,
+      getKernelStatus,
+      run: async () =>
+        (async function* () {
+          yield* structuredClone(output);
+        })(),
+    });
+    const client = jupyterClient({
+      client: conat,
+      project_id,
+      path: "several.ipynb",
+    });
+    const ids = Array.from(new Set(output.map(({ id }) => id)));
+    try {
+      const mesgs: any[] = [];
+      for await (const batch of await client.run(
+        ids.map((id) => ({ id, input: "" })),
+        { limit },
+      )) {
+        mesgs.push(...batch);
+      }
+      const more: { [id: string]: any[] } = {};
+      for (const id of ids) {
+        more[id] = withoutRunId(await client.moreOutput(id));
+      }
+      return { mesgs: withoutRunId(mesgs), more };
+    } finally {
+      client.close();
+      server.close();
+      conat.close();
+    }
+  }
+
+  it("is for each cell, so many cells with a little output are all shown", async () => {
+    const output = Array.from({ length: 120 }, (_, i) =>
+      result(`cell-${i}`, `${i}`),
+    );
+    const { mesgs } = await runCells(output, 5);
+    expect(mesgs).toEqual(output);
+  });
+
+  it("only holds back output of the cell that has too much", async () => {
+    const long = Array.from({ length: 8 }, (_, i) => result("long", `${i}`));
+    const after = [result("after", "a"), result("after", "b")];
+    const { mesgs, more } = await runCells([...long, ...after], 5);
+    expect(mesgs).toEqual([
+      ...long.slice(0, 4),
+      { id: "long", more_output: true },
+      ...after,
+    ]);
+    expect(more).toEqual({ long: long.slice(4), after: [] });
+  });
+
+  it("keeps all text that is held back when a stream reaches the limit", async () => {
+    const { mesgs, more } = await runCells(
+      [
+        result("cell", "first"),
+        stream("cell", "a"),
+        stream("cell", "b"),
+        stream("cell", "c"),
+      ],
+      2,
+    );
+    expect(mesgs).toEqual([
+      result("cell", "first"),
+      { id: "cell", more_output: true },
+    ]);
+    expect(more.cell).toEqual([stream("cell", "abc")]);
+  });
+});
+
+describe("connecting again in the middle of a run", () => {
+  const result = (text: string) => ({
+    id: "c",
+    msg_type: "execute_result",
+    content: { data: { "text/plain": text } },
+  });
+  const small = (name: string, n: number) =>
+    Array.from({ length: n }, (_, i) => result(`${name}-${i}`));
+
+  // The connection is lost when all output of the first part has arrived, and
+  // the run goes on.  All that is received, with and after that connection:
+  async function interrupted({
+    before,
+    after,
+    pauseMs = 0,
+    afterRun = false,
+    liveRunLimits,
+  }: {
+    before: any[];
+    after: any[];
+    pauseMs?: number;
+    // only connect again when the run is done
+    afterRun?: boolean;
+    liveRunLimits?: { maxBytes?: number; maxBatches?: number };
+  }) {
+    const conat1 = connect();
+    const conat2 = connect();
+    const project_id = uuid();
+    const path = "reconnect.ipynb";
+    const run_id = uuid();
+    let goOn = () => {};
+    const lost = new Promise<void>((resolve) => (goOn = resolve));
+    let done = false;
+    let runs = 0;
+    const server = jupyterServer({
+      client: conat1,
+      project_id,
+      getKernelStatus,
+      outputHandler: () => ({ process: () => {}, done: () => {} }),
+      liveRunLimits,
+      run: async () => {
+        runs += 1;
+        return (async function* () {
+          yield* structuredClone(before);
+          await lost;
+          for (const mesg of structuredClone(after)) {
+            yield mesg;
+            if (pauseMs) await delay(pauseMs);
+          }
+          done = true;
+        })();
+      },
+    });
+    const client = jupyterClient({ client: conat1, project_id, path });
+    const fresh = jupyterClient({ client: conat2, project_id, path });
+    const received: any[] = [];
+    let pages = 0;
+    try {
+      const source = await client.run([{ id: "c", input: "" }], { run_id });
+      for await (const batch of recoverRunOutput({
+        source,
+        runId: run_id,
+        signal: new AbortController().signal,
+        pollMs: 10,
+        readPage: async (after_seq) => {
+          if (afterRun) {
+            await wait({ until: () => done });
+            await delay(200);
+          }
+          pages += 1;
+          return await fresh.getRun(run_id, { after_seq });
+        },
+      })) {
+        received.push(...batch);
+        if (received.length === before.length) {
+          client.socket.close();
+          goOn();
+        }
+      }
+      return { received: withoutRunId(received), pages, runs };
+    } finally {
+      goOn();
+      client.close();
+      fresh.close();
+      server.close();
+      conat1.close();
+      conat2.close();
+    }
+  }
+
+  it("gives all output once, while the run still goes on", async () => {
+    const before = small("before", 30);
+    const after = small("after", 30);
+    const { received, pages, runs } = await interrupted({
+      before,
+      after,
+      pauseMs: 10,
+    });
+    expect(received).toEqual([...before, ...after]);
+    expect(pages).toBeGreaterThan(1);
+    expect(runs).toBe(1);
+  });
+
+  it("gives a single output that is larger than a page, and what is around it", async () => {
+    const before = [result("a"), result("b".repeat(1_200_000)), result("c")];
+    const after = [
+      ...small("d", 3),
+      result("é".repeat(1_500_000)),
+      ...small("e", 3),
+      result("f".repeat(2_000_000)),
+    ];
+    for (const afterRun of [false, true]) {
+      const { received, runs } = await interrupted({ before, after, afterRun });
+      expect(received.length).toBe(before.length + after.length);
+      // (no toEqual with the large ones, since the message would be too long)
+      expect(
+        JSON.stringify(received) === JSON.stringify([...before, ...after]),
+      ).toBe(true);
+      expect(runs).toBe(1);
+    }
+  });
+
+  it("gives many outputs that are too large together", async () => {
+    const before = [result("a")];
+    const after = Array.from({ length: 20 }, (_, i) =>
+      result(`${i}`.padEnd(200_000, "x")),
+    );
+    const { received } = await interrupted({ before, after, afterRun: true });
+    expect(received.length).toBe(21);
+    expect(
+      JSON.stringify(received) === JSON.stringify([...before, ...after]),
+    ).toBe(true);
+  });
+
+  it("fails instead of leaving out output that is not kept anymore", async () => {
+    const opts = {
+      before: [result("a")],
+      after: small("after", 6),
+      pauseMs: 120,
+      afterRun: true,
+    };
+    await expect(
+      interrupted({ ...opts, liveRunLimits: { maxBatches: 2 } }),
+    ).rejects.toMatchObject({
+      code: "JUPYTER_RUN_RECOVERY_FAILED",
+      cause: expect.objectContaining({
+        message: expect.stringContaining("not kept anymore"),
+      }),
+    });
+    // with enough room it is all there
+    const { received } = await interrupted(opts);
+    expect(received).toEqual([...opts.before, ...opts.after]);
+  });
 });
 
 afterAll(after);

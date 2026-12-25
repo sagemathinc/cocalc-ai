@@ -64,6 +64,7 @@ import {
 } from "./constants";
 import { matchesPattern, Patterns } from "./patterns";
 import { DataEncoding, encode } from "./codec";
+import { unsentCounts } from "./unsent";
 import { is_array } from "@cocalc/util/misc";
 import { UsageMonitor } from "@cocalc/conat/monitor/usage";
 import { until } from "@cocalc/util/async-utils";
@@ -2023,6 +2024,24 @@ export class ConatServer extends EventEmitter {
       }
     }
     return undefined;
+  };
+
+  // Messages to clients that are still in this process, e.g., because a
+  // client reads too slowly.
+  getUnsentCounts = () => {
+    const total = { connections: 0, packets: 0, bytes: 0, largestBytes: 0 };
+    for (const id in this.sockets) {
+      const engine = this.sockets[id].conn;
+      const { packets, bytes } = unsentCounts(
+        engine?.writeBuffer,
+        engine?.transport?.socket,
+      );
+      total.connections += 1;
+      total.packets += packets;
+      total.bytes += bytes;
+      total.largestBytes = Math.max(total.largestBytes, bytes);
+    }
+    return total;
   };
 
   ///////////////////////////////////////

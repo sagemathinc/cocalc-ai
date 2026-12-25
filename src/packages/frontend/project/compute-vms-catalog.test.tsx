@@ -1,17 +1,18 @@
 import "@testing-library/jest-dom";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ProjectComputeVms } from "./compute-vms";
 import { VM_PREVIEW_CATALOG } from "./compute-vms-preview";
 
 const mockGetCatalog = jest.fn();
+const mockListVms = jest.fn(async (): Promise<unknown[]> => []);
 jest.mock("@cocalc/frontend/webapp-client", () => ({
   webapp_client: {
     conat_client: {
       hub: {
         compute: {
           getCatalog: () => mockGetCatalog(),
-          listVms: async () => [],
+          listVms: () => mockListVms(),
           listVolumes: async () => [],
           listVmProjectAccess: async () => [],
         },
@@ -69,4 +70,53 @@ it("explains catalog failures and recovers dependent controls outside the create
   expect(
     screen.queryByText("Managed compute action failed"),
   ).not.toBeInTheDocument();
+});
+
+it("says in the list why a VM failed or was left stopped, and nothing for one that was just stopped", async () => {
+  const user = userEvent.setup();
+  mockGetCatalog.mockResolvedValue(VM_PREVIEW_CATALOG);
+  const now = new Date().toISOString();
+  const vm = (name: string, state: string, error: string | null) => ({
+    id: `id-of-${name}`,
+    name,
+    state,
+    desired_state: state === "failed" ? "running" : "stopped",
+    error,
+    provider: "nebius",
+    region: "eu-north1",
+    machine_type: "m",
+    cpu: 4,
+    ram_gb: 16,
+    boot_disk_gb: 30,
+    created_at: now,
+    updated_at: now,
+    metadata: {},
+    egress_summary: {},
+    public_ports: [22, 443],
+  });
+  const error = "could not start after 3 attempts: Error: TCP 22 timeout";
+  mockListVms.mockResolvedValue([
+    vm("one", "failed", "Error: Quota 'GPUS' exceeded."),
+    vm("two", "stopped", error),
+    vm("three", "stopped", null),
+  ]);
+  render(<ProjectComputeVms />);
+  const row = async (name: string) =>
+    within((await screen.findByText(name)).closest("tr")!);
+  expect(
+    (await row("one")).getByRole("button", {
+      name: "Provider quota exhausted",
+    }),
+  ).toBeVisible();
+  expect(
+    (await row("three")).queryByRole("button", { name: /reach|failed|quota/i }),
+  ).toBeNull();
+  await user.click(
+    (await row("two")).getByRole("button", {
+      name: "CoCalc can't reach this VM",
+    }),
+  );
+  const why = within(await screen.findByRole("tooltip"));
+  expect(why.getByText(/Start this VM again/)).toBeInTheDocument();
+  expect(why.getByText(error)).toBeInTheDocument();
 });

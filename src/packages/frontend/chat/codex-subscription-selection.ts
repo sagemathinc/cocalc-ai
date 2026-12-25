@@ -44,11 +44,14 @@ export function writeCodexSubscriptionSelection({
   projectId,
   threadKey,
   credentialId,
+  automatic,
 }: {
   accountId: string;
   projectId: string;
   threadKey?: string;
   credentialId?: string;
+  /** Not chosen by the person. */
+  automatic?: boolean;
 }): void {
   const fallback = readPaymentDefault({ accountId, provider: "codex" });
   // Choosing the account default keeps following it.
@@ -58,6 +61,7 @@ export function writeCodexSubscriptionSelection({
     accountId,
     projectId,
     threadKey,
+    automatic,
     provider: "codex",
     selection:
       !followsDefault && credentialId && isValidUUID(credentialId)

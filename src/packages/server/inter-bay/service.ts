@@ -552,8 +552,10 @@ import {
 } from "@cocalc/server/projects/course/reconcile-managed-project";
 import {
   assertOwnershipRecipientLocal,
+  getOwnershipRecipientStatusLocal,
   getOwnershipUsageCountLocal,
 } from "@cocalc/server/projects/ownership-recipient";
+import { disposeOwnedProjectsLocal } from "@cocalc/server/projects/ownership";
 import {
   BAY_OPS_INTERNAL_AUTH,
   bootstrapCloudflareConfigurationOnSeed,
@@ -1346,6 +1348,10 @@ async function startAccountLocalService(): Promise<void> {
       await (
         await import("@cocalc/server/notifications/compute-resource")
       ).receiveComputeResourceNotice(opts),
+    computeFundingReceiveCloudHomeNotice: async (opts) =>
+      await (
+        await import("@cocalc/server/notifications/cloud-home")
+      ).receiveCloudHomeNotice(opts),
     computeFundingGetCourseVmRecommendations:
       getCourseVmRecommendationsOnOwningBay,
     computeFundingSetCourseVmRecommendations:
@@ -1499,6 +1505,12 @@ async function startAccountLocalService(): Promise<void> {
     },
     getOwnershipUsageCount: async ({ account_id }) =>
       await getOwnershipUsageCountLocal(account_id),
+    disposeOwnedProjects: async ({ account_id, source_bay_id, check_only }) =>
+      check_only
+        ? []
+        : await disposeOwnedProjectsLocal(account_id, source_bay_id),
+    getOwnershipRecipientStatus: async ({ account_id }) =>
+      await getOwnershipRecipientStatusLocal(account_id),
     assertProductAccessTrust: async ({ account_id, action }) => {
       await assertAccountTrustedForProductAccess(account_id, action);
     },
