@@ -34,7 +34,6 @@ jest.mock("@cocalc/backend/logger", () => ({
 import {
   ensureSbCloudInstalled,
   expectedSbCloudSha256,
-  SB_CLOUD_SHA256,
   SbCloudBinaryPinError,
 } from "./sb-cloud-binary";
 import type { VmShell } from "./vm-ssh";
@@ -74,14 +73,28 @@ describe("pinning the sb-cloud binary", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  test("the built-in pin is the current release's sha256", async () => {
-    expect(SB_CLOUD_SHA256).toBe(
-      "5112683665b4418ceee3ee0935cb3ef06fadf04d08e94a9f8baa15ecfb0a636c",
-    );
-    expect(await expectedSbCloudSha256()).toBe(SB_CLOUD_SHA256);
+  test("without the setting no build is allowed", async () => {
+    for (const value of [undefined, "", "  "]) {
+      settings = { managed_vm_home_sb_cloud_sha256: value };
+      const shell = recordingShell();
+      await expect(expectedSbCloudSha256()).rejects.toThrow(/is empty/);
+      await expect(ensureSbCloudInstalled(shell)).rejects.toBeInstanceOf(
+        SbCloudBinaryPinError,
+      );
+      expect(shell.commands).toEqual([]);
+    }
+  });
+
+  test("nor one that isn't on the hub", async () => {
+    settings = { managed_vm_home_sb_cloud_sha256: sha(binary) };
+    await rm(path);
+    await expect(
+      ensureSbCloudInstalled(recordingShell()),
+    ).rejects.toBeInstanceOf(SbCloudBinaryPinError);
   });
 
   test("a binary that isn't pinned is refused before anything runs on the VM", async () => {
+    settings = { managed_vm_home_sb_cloud_sha256: "ab".repeat(32) };
     const shell = recordingShell();
     const err = await ensureSbCloudInstalled(shell).catch((e) => e);
     expect(err).toBeInstanceOf(SbCloudBinaryPinError);

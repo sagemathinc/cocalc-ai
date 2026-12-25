@@ -110,8 +110,12 @@ export let cloud: FakeProvider;
 /** what the hub does to let users in, by generation */
 export let letIn: number[] = [];
 let configured = true;
+/** false: the site setting that names the allowed build of sb-cloud is empty */
+let buildAllowed = true;
+export const allowBuild = (value: boolean) => (buildAllowed = value);
 export const setConfigured = (value: boolean) => (configured = value);
 export const alerts: string[] = [];
+export const alertTexts: string[] = [];
 let lostSsh = false;
 export const loseSsh = () => (lostSsh = true);
 /** once, while a start prepares /home */
@@ -281,7 +285,12 @@ jest.mock("../buckets", () => ({
 }));
 jest.mock("../hub-head", () => ({
   ...jest.requireActual("../hub-head"),
-  readCloudVolumeHeadOnHub: async () => await r2.readHead(),
+  readCloudVolumeHeadOnHub: async (volume: any) =>
+    buildAllowed
+      ? await r2.readHead()
+      : await jest
+          .requireActual("../hub-head")
+          .readCloudVolumeHeadOnHub(volume),
 }));
 jest.mock("../credentials", () => ({
   ...jest.requireActual("../credentials"),
@@ -292,7 +301,10 @@ jest.mock("../credentials", () => ({
 }));
 jest.mock("../sb-cloud-binary", () => ({
   ...jest.requireActual("../sb-cloud-binary"),
-  pinnedSbCloudBinary: async () => ({}),
+  pinnedSbCloudBinary: async () =>
+    buildAllowed
+      ? {}
+      : await jest.requireActual("../sb-cloud-binary").pinnedSbCloudBinary(),
   ensureSbCloudInstalled: async () => {},
 }));
 jest.mock("../../vm-ssh-identity", () => ({
@@ -346,8 +358,9 @@ jest.mock("@cocalc/server/cloud/dns", () => ({
 }));
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
-  default: async ({ subject }: any) => {
+  default: async ({ subject, body }: any) => {
     alerts.push(subject);
+    alertTexts.push(body);
   },
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => {
@@ -411,6 +424,7 @@ beforeEach(() => {
   cloud = new FakeProvider();
   letIn = [];
   configured = true;
+  buildAllowed = true;
   lostSsh = false;
   duringPlacement = undefined;
   unanswered.clear();

@@ -24,6 +24,7 @@ import {
   alertStuckCloudVolumeDeletions,
   cleanUpDeletedCloudVolumes,
 } from "./deletion";
+import { alertHeldServers } from "./held-servers";
 import { startHubSbCloudRunner } from "./hub-run";
 import {
   alertUnmeteredCloudVolumes,
@@ -94,6 +95,11 @@ export const cloudHomeTasks = (): CloudHomeTask[] => [
     name: "deletion-alert",
     every_ms: 30 * MINUTE,
     run: byOneHub("deletion-alert", alertStuckCloudVolumeDeletions),
+  },
+  {
+    name: "held-servers",
+    every_ms: 30 * MINUTE,
+    run: byOneHub("held-servers", alertHeldServers),
   },
 ];
 

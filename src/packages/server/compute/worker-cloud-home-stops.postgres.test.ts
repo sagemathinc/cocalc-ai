@@ -7,6 +7,8 @@
 
 import { getPool } from "@cocalc/server/test";
 import {
+  alerts,
+  allowBuild,
   r2,
   cloud,
   letIn,
@@ -251,5 +253,58 @@ describe("a server that was shut down, and has no address on its row", () => {
     await elapse(vm, 60 * 60_000);
     await until(vm, "stopped");
     expect(r2.files).toEqual(["a"]);
+  });
+});
+
+describe("while no build of sb-cloud is allowed", () => {
+  const sandbox = process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+  beforeEach(() => (process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1"));
+  afterEach(() => {
+    if (sandbox == null) delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
+    else process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = sandbox;
+  });
+  const told = () =>
+    alerts.filter((subject) => /can't check what is saved/.test(subject));
+
+  it("a stop waits: nothing is deleted, admins hear of it, and later all is saved", async () => {
+    const vm = await running("a");
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    await ask(vm, "running");
+    await until(vm, "ready");
+    server(vm).write("b");
+    alerts.length = 0;
+    allowBuild(false);
+    await ask(vm, "stopped");
+    for (let i = 0; i < 7; i++) {
+      await work(vm);
+      await elapse(vm, 60 * 60_000);
+    }
+    expect(cloud.of(vm)?.on.files).toEqual(["a", "b"]);
+    expect(await read(vm)).toMatchObject({
+      state: "stopping",
+      desired_state: "stopped",
+    });
+    expect((await volumeOf(vm)).restored_instance).toBe(`${vm.id}:g2`);
+    expect(told()).not.toEqual([]);
+    allowBuild(true);
+    await elapse(vm, 60 * 60_000);
+    await until(vm, "stopped");
+    expect(r2.files.sort()).toEqual(["a", "b"]);
+  });
+
+  it("a stopped VM isn't started, and its files stay as they are", async () => {
+    const vm = await running("a");
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    allowBuild(false);
+    await ask(vm, "running");
+    await until(vm, "stopped", "provision");
+    expect(cloud.machines.size).toBe(0);
+    expect(cloud.made).toHaveLength(1);
+    allowBuild(true);
+    await ask(vm, "running");
+    await until(vm, "ready");
+    expect(server(vm).files).toEqual(["a"]);
   });
 });

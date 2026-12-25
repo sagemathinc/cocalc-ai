@@ -232,6 +232,11 @@ import {
   updateComputeOrphan,
 } from "@cocalc/server/compute/orphans";
 import { deleteHostDns } from "@cocalc/server/cloud/dns";
+import {
+  decideHeldServer as decideHeldComputeServer,
+  listHeldServers as listHeldComputeServers,
+} from "@cocalc/server/compute/cloud-home/held-servers";
+import { is_valid_uuid_string } from "@cocalc/util/misc";
 import centralLog from "@cocalc/database/postgres/central-log";
 import type { MoneyValue } from "@cocalc/util/money";
 import {
@@ -3931,6 +3936,35 @@ export async function listOrphans(opts: {
   return await listComputeOrphans({
     include_resolved: opts.include_resolved === true,
   });
+}
+
+export async function listHeldServers(opts: { account_id?: string }) {
+  const accountId = requireAccount(opts.account_id);
+  if (!(await isAdmin(accountId))) throw new Error("not authorized");
+  return await listHeldComputeServers();
+}
+
+export async function decideHeldServer(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  vm_id: string;
+  decision: "keep" | "give-up";
+}) {
+  const accountId = requireAccount(opts.account_id);
+  if (!(await isAdmin(accountId))) throw new Error("not authorized");
+  await requireDangerousSessionAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+    require_second_factor: "if_enabled",
+  });
+  const { vm_id, decision } = opts;
+  if (!is_valid_uuid_string(vm_id)) throw new Error("invalid vm_id");
+  if (decision !== "keep" && decision !== "give-up") {
+    throw new Error("decision must be keep or give-up");
+  }
+  await decideHeldComputeServer({ vm_id, decision, account_id: accountId });
 }
 
 export async function listAgentGrants(opts: {

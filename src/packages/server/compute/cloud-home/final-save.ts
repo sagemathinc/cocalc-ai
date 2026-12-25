@@ -27,11 +27,15 @@ import {
 } from "./policy";
 import {
   EARLIER_RUN,
+  adoptHome,
   runSeconds,
   saveCloudHome,
   SAVE_TIMEOUT_MS,
+  settleRestore,
+  tellOfUnknownEnd,
   type CloudHomeServer,
 } from "./run";
+import { endGrant, hasHold, isHeld, openGrant } from "./restore-grant";
 import { quiesceUserCommand } from "./sb-cloud";
 import {
   getVmCloudVolume,
@@ -52,6 +56,9 @@ const logger = getLogger("server:compute:cloud-home:final-save");
 const QUIESCE_TIMEOUT_MS = 60_000;
 /** to find out who pays */
 const PAYMENT_TIMEOUT_MS = 10_000;
+const SETTLE_AGAIN_MS = 60_000;
+/** for so long a server that may have been restored is asked whether it was */
+const UNREACHABLE_MS = 24 * 60 * 60_000;
 /** an operator who hasn't acted is told again after this */
 const ALERT_AGAIN_MINUTES = 24 * 60;
 
@@ -87,6 +94,8 @@ export type FinalSaveResult =
   /** Keep the server, let its user in again, and call this again then, or sooner if
    * a save has worked or the owner has agreed. Without a time: only then. */
   | { action: "keep-running"; try_again_at?: Date }
+  /** nobody may touch it before an admin has looked: see restore-grant.ts */
+  | { action: "held" }
   /** stillWanted said no, or cancelFinalSave came before the end. Don't delete it. */
   | { action: "cancelled" };
 
@@ -101,6 +110,8 @@ export async function finalSaveCloudHome(
   const { usd_per_hour, paidTimeLeft, stillWanted } = opts;
   let answer: Promise<boolean> | undefined;
   const wanted = async () => await (answer ??= stillWanted());
+  const undecided = await decideRestore(server);
+  if (undecided) return undecided;
   let volume = await beginStop(instance);
   // (stillWanted isn't asked: a server that was let go can't be used again)
   if (letGoBefore(volume, instance)) return stopNow(volume);
@@ -228,6 +239,51 @@ export async function finalSaveCloudHome(
     action: "keep-running",
     try_again_at: next === "try" ? new Date() : next.wait_until,
   };
+}
+
+/** Whether the server has /home at all, if a restore was about to end when the stop came.
+ * Undefined once that is known, and the stop can go on. */
+async function decideRestore(
+  server: CloudHomeServer,
+): Promise<FinalSaveResult | undefined> {
+  const { instance } = server;
+  const volume = await latest(instance);
+  if (!volume) return;
+  if (isHeld(volume, instance)) return { action: "held" };
+  const wait: FinalSaveResult = {
+    action: "keep-running",
+    try_again_at: new Date(Date.now() + SETTLE_AGAIN_MS),
+  };
+  if (hasHold(volume, instance)) {
+    // (an admin says that its /home is right: then it is saved like any other)
+    const { kind } = await adoptHome(server, volume);
+    return kind === "restored" ? undefined : wait;
+  }
+  const grant = openGrant(volume, instance);
+  // (its files are deleted with the VM)
+  if (!grant || volume.state === "deleting") return;
+  const end = await settleRestore(server, volume, { stopping: true });
+  switch (end.kind) {
+    case "held":
+      return { action: "held" };
+    case "not-recorded":
+      return end.because.kind === "unknown" ? wait : undefined;
+    case "unknown":
+      break;
+    default:
+      return;
+  }
+  const waited = Date.now() - Date.parse(grant.at);
+  if (end.reached || waited < UNREACHABLE_MS) {
+    tellOfUnknownEnd(volume, instance);
+    return wait;
+  }
+  // Nobody was ever let into this server, and it had nothing of its own.
+  void adminAlert({
+    subject: `A VM's server is deleted without an answer: ${instance}`,
+    body: `CoCalc has asked the server ${instance} for ${Math.round(waited / 3_600_000)} hours whether its /home was restored (volume ${volume.id}), and it never answered. The VM never became ready with it, so its owner has lost nothing. It is deleted now.`,
+  });
+  await endGrant(volume.id, grant);
 }
 
 interface Payment {

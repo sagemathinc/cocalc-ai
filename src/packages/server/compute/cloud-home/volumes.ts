@@ -56,17 +56,12 @@ import {
   lastGoodSaveAt,
   type SaveWaitsFor,
 } from "./policy";
-import {
-  sanitizeSbCloudText,
-  useSbCloudRestored,
-  type SbCloudRestored,
-} from "./sb-cloud";
+import { sanitizeSbCloudText } from "./sb-cloud";
 import { newCloudVolumePassword } from "./volume-keys";
 import { Permits, type Permit } from "./volume-permits";
 import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
 import {
   decideCloudVolumeStart,
-  type CloudVolumeStart,
   type CloudVolumeStartProblem,
 } from "./volume-start";
 
@@ -89,6 +84,25 @@ export interface LostChanges {
   at: string;
   /** (they may be told long before the owner can be) */
   admins_told?: true;
+}
+
+/** One try to restore a server: see restore-grant.ts. */
+export interface RestoreGrant {
+  instance: string;
+  /** null: it starts with an empty /home */
+  snapshot: string | null;
+  number: number;
+  /** the VM's when the try began: any stop since has another one */
+  stop_generation: number;
+  at: string;
+}
+
+export interface ServerHold {
+  instance: string;
+  since: string;
+  why: string;
+  /** an admin has looked: its /home/user is right */
+  keep?: true;
 }
 
 /** A volume's row, without its password. The columns are described in
@@ -163,6 +177,10 @@ export interface CloudVolume extends HubHeadVolume {
    * empty folder (null): see startCloudVolumeRestore */
   restore_started_instance: string | null;
   restore_started_snapshot: string | null;
+  /** see restore-grant.ts for these three */
+  restore_number: number;
+  restore_grant: RestoreGrant | null;
+  server_hold: ServerHold | null;
   /** the room for /home on that server's disk */
   disk_room_bytes: number | null;
   restore_failed_instance: string | null;
@@ -188,7 +206,8 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   save_failing_since, save_waits_for, save_waits_until, save_requested_at, home_bytes, stored_bytes, stored_bytes_at, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
-  restore_started_instance, restore_started_snapshot, disk_room_bytes,
+  restore_started_instance, restore_started_snapshot, restore_number, restore_grant, server_hold,
+  disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
   added_day, added_day_bytes, error`;
@@ -212,6 +231,7 @@ function fromRow(row: any): CloudVolume {
     home_bytes: int(row.home_bytes),
     stored_bytes: int(row.stored_bytes),
     disk_room_bytes: int(row.disk_room_bytes),
+    restore_number: Number(row.restore_number ?? 0),
     unpaid_ms: Number(row.unpaid_ms ?? 0),
     unpaid_usd: Number(row.unpaid_usd ?? 0),
     unpaid_usd_per_hour: Number(row.unpaid_usd_per_hour ?? 0),
@@ -371,7 +391,8 @@ type Updates = Partial<
       // (a hint, written by learnCloudVolumeKeyFile alone)
       | "key_file"
     >,
-    string | number | Date | null | typeof NOW
+    // (an object: a JSONB column)
+    string | number | Date | object | null | typeof NOW
   >
 >;
 
@@ -384,6 +405,9 @@ interface VmNow {
   current: boolean;
   /** and it isn't meant to be deleted */
   wanted: boolean;
+  /** and it is meant to run */
+  runs: boolean;
+  stop_generation: number;
 }
 
 /** For volumes.ts and final-save.ts alone.
@@ -409,7 +433,7 @@ export async function updateCloudVolumeIf(
     await client.query("BEGIN");
     // the VM before the volume, as everywhere (ensureCloudVolume)
     const { rows: vms } = await client.query(
-      `SELECT instance_generation, desired_state, deleted_at
+      `SELECT instance_generation, desired_state, deleted_at, stop_generation
          FROM compute_vms WHERE id=$1 FOR SHARE`,
       [vm_id],
     );
@@ -420,6 +444,8 @@ export async function updateCloudVolumeIf(
     const vm = {
       current,
       wanted: current && vms[0].desired_state !== "deleted",
+      runs: current && vms[0].desired_state === "running",
+      stop_generation: Number(vms[0]?.stop_generation ?? 0),
     };
     const { rows } = await client.query(
       `SELECT ${COLUMNS} FROM compute_cloud_volumes
@@ -775,73 +801,77 @@ const notRecorded = (
   reason: Extract<RestoreResult, { kind: "not-recorded" }>["reason"],
 ): RestoreResult => ({ kind: "not-recorded", reason });
 
-/** Before anything is put on this server's disk: records which save it starts from,
- * or that it starts with an empty folder (null). A later try on the same server may
- * only start from the same: over the files of another save, those that were deleted
- * since would stay.
- * - superseded: the VM has another server now, or is being deleted
- * - other-version: this server began with another one. Only a new server can start
- *   from this one */
-export async function startCloudVolumeRestore(
+/** The server says that it has /home, for this very try: it may save from now on. The
+ * hub reads in R2 that HEAD is still what it started from, or that there is none. What
+ * the row says counts, not what the server says: the try must be the one that was
+ * granted. With `stopping`, only so that its last save can be made. */
+export async function recordCloudVolumeStart(
   id: string,
-  instance: string,
-  snapshot: string | null,
-  /** for /home on its disk, if known */
-  disk_room_bytes: number | null = null,
-): Promise<"started" | "superseded" | "other-version"> {
+  grant: RestoreGrant,
+  readHead: ReadHead = readCloudVolumeHeadOnHub,
+  { stopping = false }: { stopping?: boolean } = {},
+): Promise<RestoreResult> {
+  const { instance, snapshot } = grant;
+  const found = await volumeOfServer(id, instance);
+  if (!found) return notRecorded("not-ready");
+  const r2 = await readHead(found);
+  const check = (volume: CloudVolume, vm: VmNow): RestoreResult => {
+    // (first: an old server's stale HEAD is no reason for an alert)
+    if (
+      volume.restore_grant?.number !== grant.number ||
+      volume.restore_grant.instance !== instance ||
+      !(stopping
+        ? vm.current
+        : vm.runs && vm.stop_generation === grant.stop_generation)
+    ) {
+      return notRecorded("superseded");
+    }
+    const start = decideCloudVolumeStart(volume, r2);
+    switch (start.kind) {
+      case "unknown":
+        return start;
+      case "problem":
+        return notRecorded(start.problem);
+      case "init":
+        return notRecorded("not-ready");
+    }
+    const from = start.kind === "restore" ? start.head.snapshot : null;
+    return from === snapshot &&
+      volume.restore_started_instance === instance &&
+      volume.restore_started_snapshot === snapshot
+      ? { kind: "recorded" }
+      : notRecorded("head-mismatch");
+  };
   const { volume, vm, applied } = await updateCloudVolumeIf(
     { id, instance },
-    (v, vm) =>
-      vm.wanted &&
-      (v.restore_started_instance !== instance ||
-        v.restore_started_snapshot === snapshot),
-    () => ({
-      restore_started_instance: instance,
-      restore_started_snapshot: snapshot,
-      disk_room_bytes,
+    (v, now) => check(v, now).kind === "recorded",
+    (v) => ({
+      ...(r2.kind === "head" ? firstSavedAt(v) : {}),
+      ...HAS_HOME(instance),
+      head_generation: r2.kind === "head" ? r2.generation : null,
+      head_snapshot: r2.kind === "head" ? r2.snapshot : null,
+      home_bytes: r2.kind === "head" ? homeBytesOf(v, r2) : null,
     }),
   );
-  if (applied) return "started";
-  return volume && vm.wanted ? "other-version" : "superseded";
+  if (applied) return { kind: "recorded" };
+  return volume ? check(volume, vm) : notRecorded("not-ready");
 }
 
-/** The restore of the volume on this server is complete: it may save from now on.
- * The hub reads in R2 that HEAD is still what was restored. `restored` is from
- * confirmSbCloudRestore, for this volume and server, and used up here (to record
- * it again, also if HEAD couldn't be read, confirm the same result again). */
-export async function recordCloudVolumeRestore(
-  {
-    id,
-    instance,
-    restored,
-  }: { id: string; instance: string; restored: SbCloudRestored },
-  readHead: ReadHead = readCloudVolumeHeadOnHub,
-): Promise<RestoreResult> {
-  const what = useSbCloudRestored(restored);
-  if (what.volume_id !== id || what.instance !== instance) {
-    throw new Error("cloud volume: a restore of another volume or server");
-  }
-  return await recordServerStart(
-    { id, instance },
-    readHead,
-    (start) => start.kind === "restore" && sameHead(what, start.head),
-  );
-}
-
-/** This server started with an empty /home, because nothing was ever saved: it may
- * save from now on. The hub reads in R2 once more that there is no HEAD, and the
- * locked row must say that the volume was never saved. */
-export async function recordCloudVolumeEmptyStart(
-  id: string,
-  instance: string,
-  readHead: ReadHead = readCloudVolumeHeadOnHub,
-): Promise<RestoreResult> {
-  return await recordServerStart(
-    { id, instance },
-    readHead,
-    (start) => start.kind === "empty",
-  );
-}
+/** This server has /home from now on. */
+export const HAS_HOME = (instance: string): Updates => ({
+  restored_instance: instance,
+  last_restored_instance: instance,
+  released_instance: null,
+  released_because: null,
+  last_restore_at: NOW,
+  restore_grant: null,
+  restore_failed_instance: null,
+  restore_failed_at: null,
+  restore_failures: 0,
+  // (this server doesn't owe what was asked of an earlier one)
+  save_requested_at: null,
+  ...ALL_WELL,
+});
 
 /** What the files in the save `head` need on a disk: known only of the one that the hub
  * confirmed last. A newer one can have another size. */
@@ -853,54 +883,6 @@ export function homeBytesOf(
     volume.head_snapshot === head.snapshot
     ? volume.home_bytes
     : null;
-}
-
-async function recordServerStart(
-  { id, instance }: { id: string; instance: string },
-  readHead: ReadHead,
-  /** whether the server has what it is to start from */
-  matches: (start: CloudVolumeStart) => boolean,
-): Promise<RestoreResult> {
-  const found = await volumeOfServer(id, instance);
-  if (!found) return notRecorded("not-ready");
-  const r2 = await readHead(found);
-  const check = (volume: CloudVolume, vm: VmNow): RestoreResult => {
-    // (first: an old server's stale HEAD is no reason for an alert)
-    if (!vm.wanted) return notRecorded("superseded");
-    const start = decideCloudVolumeStart(volume, r2);
-    switch (start.kind) {
-      case "unknown":
-        return start;
-      case "problem":
-        return notRecorded(start.problem);
-      case "init":
-        return notRecorded("not-ready");
-    }
-    return matches(start) ? { kind: "recorded" } : notRecorded("head-mismatch");
-  };
-  const { volume, vm, applied } = await updateCloudVolumeIf(
-    { id, instance },
-    (v, now) => check(v, now).kind === "recorded",
-    (v) => ({
-      ...(r2.kind === "head" ? firstSavedAt(v) : {}),
-      restored_instance: instance,
-      last_restored_instance: instance,
-      released_instance: null,
-      released_because: null,
-      last_restore_at: NOW,
-      head_generation: r2.kind === "head" ? r2.generation : null,
-      head_snapshot: r2.kind === "head" ? r2.snapshot : null,
-      home_bytes: r2.kind === "head" ? homeBytesOf(v, r2) : null,
-      restore_failed_instance: null,
-      restore_failed_at: null,
-      restore_failures: 0,
-      // (this server doesn't owe what was asked of an earlier one)
-      save_requested_at: null,
-      ...ALL_WELL,
-    }),
-  );
-  if (applied) return { kind: "recorded" };
-  return volume ? check(volume, vm) : notRecorded("not-ready");
 }
 
 /** The restore failed on this server. Returns the failures since the last

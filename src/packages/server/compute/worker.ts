@@ -81,8 +81,10 @@ import {
   restoreHome,
   runCloudHomeSaves,
   serverHoldsHome,
+  serverIsHeld,
   serverWasMade,
 } from "./cloud-home/lifecycle";
+import { HELD_SERVER_MESSAGE } from "./cloud-home/run";
 import { cloudHomeMaintenance } from "./cloud-home/maintenance";
 import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
@@ -4098,6 +4100,10 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     const { status, instance } = await inspectAndRecordProviderComputeVm(vm);
     if (status === "missing") {
       await recordLostServerOf(vm);
+    } else if (await serverIsHeld(vm)) {
+      // (as it is: one that is off isn't started either)
+      await endChargeOfHeldServer(vm);
+      return false;
     } else if (status === "stopped") {
       // Shut down by its user, or by the provider: it is started again to save its
       // files. Not if nobody pays for that: then they can't be saved.
@@ -4145,6 +4151,10 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     await saveIsOver(vm);
     return true;
   }
+  if (outcome === "held") {
+    await endChargeOfHeldServer(vm);
+    return false;
+  }
   await saveGoesOn(vm);
   if (outcome === "cancelled") {
     throw retryThroughReconcile("the VM's stop was cancelled", 0);
@@ -4166,6 +4176,16 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     }
   }
   return false;
+}
+
+/** Its server runs on until an admin has looked at it, and nobody pays for that. */
+async function endChargeOfHeldServer(vm: ComputeVmRow) {
+  vm = (await getComputeVmById(vm.id)) ?? vm;
+  if (vm.error !== HELD_SERVER_MESSAGE) {
+    await updateComputeVm(vm.id, { error: HELD_SERVER_MESSAGE });
+  }
+  if (billedAs(vm, "stopped") && !owedStop(vm)) return;
+  await settleStop((await recordStop(vm, new Date())).vm);
 }
 
 /** The VM, with the address that the provider says its server has now. The row's can be

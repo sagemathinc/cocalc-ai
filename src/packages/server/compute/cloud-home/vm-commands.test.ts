@@ -10,9 +10,10 @@ import { randomUUID } from "node:crypto";
 import { after, before, getPool } from "@cocalc/server/test";
 import { CLOUD_HOME_FOLDER } from "./sb-cloud";
 import {
-  markRestoredCommand,
+  guardedFolder,
   sbCloudCommand,
   sbCloudInitCommand,
+  sbCloudPullCommands,
   sbCloudPushCommand,
 } from "./vm-commands";
 import { startCloudVolumeInit, startCloudVolumeSave } from "./volumes";
@@ -23,6 +24,7 @@ beforeAll(async () => {
 afterAll(after);
 
 const KEY_FILE = "0123456789abcdef".repeat(4);
+const SAVE = "ab".repeat(32);
 
 /** a VM's volume: new, or restored on its server */
 async function makeVolume(state: "new" | "ready", keyFile: string | null) {
@@ -71,7 +73,8 @@ async function allCommands(
   const v = await makeVolume("ready", keyFile);
   const fresh = await makeVolume("new", null);
   return [
-    ...(["pull", "status", "head"] as const).map((op): [string, Volume] => [
+    [sbCloudPullCommands({ ...v, snapshot: SAVE, fits: true }).command, v],
+    ...(["status", "head"] as const).map((op): [string, Volume] => [
       sbCloudCommand({ op, ...v }),
       v,
     ]),
@@ -169,13 +172,14 @@ const vol = {
 };
 const instance = `${vol.vmId}:g3`;
 
-test("restores into the very folder that is pushed later, never renaming it", () => {
-  const pull = sbCloudCommand({ op: "pull", ...vol });
-  expect(pull).toMatch(/ pull --json --progress --to '\/home\/user'$/);
-  expect(pull).not.toMatch(/\bmv\b/);
+test("a restore fills a new folder, with exactly one save, as the one of /home/user", () => {
+  const pull = (fits: boolean) =>
+    sbCloudPullCommands({ ...vol, snapshot: SAVE, fits }).command;
+  const to = `--rev '${SAVE}' --to '/home/.cocalc-restore' --record-as '/home/user'`;
+  expect(pull(false)).toContain(` pull --json --progress ${to}`);
   // sb-cloud's own check of the space is left out only after the hub's
-  expect(sbCloudCommand({ op: "pull", ...vol, fits: true })).toMatch(
-    / pull --json --progress --no-space-check --to '\/home\/user'$/,
+  expect(pull(true)).toContain(
+    ` pull --json --progress --no-space-check ${to}`,
   );
   expect(sbCloudCommand({ op: "status", ...vol })).toMatch(
     / status --json '\/home\/user'$/,
@@ -188,26 +192,26 @@ test("restores into the very folder that is pushed later, never renaming it", ()
 test("refuses any role but home, and odd names", () => {
   for (const role of ["ckpt", "base", "", "../x"] as any[]) {
     for (const command of [
-      ...(["pull", "status", "head"] as const).map(
+      ...(["status", "head"] as const).map(
         (op) => () => sbCloudCommand({ op, ...vol, role }),
       ),
-      () => markRestoredCommand({ ...vol, role, instance }),
+      () => sbCloudPullCommands({ ...vol, role, snapshot: SAVE, fits: true }),
+      () => guardedFolder({ ...vol, role, instance }),
     ]) {
       expect(command).toThrow("unsupported cloud volume role");
     }
   }
   expect(() =>
-    sbCloudCommand({ op: "pull", ...vol, name: "x; rm -rf /" }),
+    sbCloudCommand({ op: "status", ...vol, name: "x; rm -rf /" }),
   ).toThrow("invalid sb-cloud volume name");
-  expect(() => sbCloudCommand({ op: "pull", ...vol, vmId: "a/b" })).toThrow(
+  expect(() => sbCloudCommand({ op: "status", ...vol, vmId: "a/b" })).toThrow(
     "invalid VM id",
   );
 });
 
 test("a folder is marked for a server of this very VM", () => {
-  const mark = (i: string) => () =>
-    markRestoredCommand({ ...vol, instance: i });
-  expect(mark(instance)()).toContain(`'${instance}'`);
+  const mark = (i: string) => () => guardedFolder({ ...vol, instance: i });
+  expect(mark(instance)()).toMatchObject({ volume: vol.name, instance });
   for (const bad of [
     "",
     vol.vmId,

@@ -22,8 +22,10 @@
 // The credential is reused (in memory) while it has enough time left, instead
 // of one per save; it is retired (logged) when replaced.
 
+import { hostname } from "node:os";
 import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import { getCloudHomeConfig, type CloudHomeConfig } from "./config";
 import {
   mintCloudVolumeCredentials,
@@ -47,7 +49,11 @@ import {
   sbCloudRetryMayHelp,
   type SbCloudKeyProblem,
 } from "./sb-cloud";
-import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./sb-cloud-binary";
+import {
+  pinnedSbCloudBinary,
+  SbCloudBinaryPinError,
+  sbCloudBinaryPath,
+} from "./sb-cloud-binary";
 import type { CloudVolumeRole } from "./volume-role";
 
 const logger = getLogger("server:compute:cloud-home:hub-head");
@@ -146,12 +152,26 @@ export interface HubHeadDeps {
   spawnRun?: typeof spawnHubSbCloud;
 }
 
+/** Until an admin has repaired it, no save is confirmed: so no server is deleted that has
+ * changes, and none becomes ready. */
+function tellOfPin(err: unknown): never {
+  if (err instanceof SbCloudBinaryPinError) {
+    void adminAlert({
+      subject: `A hub can't check what is saved of cloud /homes (${hostname()})`,
+      body: `${err.message}\n\nUntil then no save can be confirmed, so VMs with a cloud /home aren't stopped, and none starts. See "The build of sb-cloud" in docs/managed-vm-cloud-home.md.`,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+    });
+  }
+  throw err;
+}
+
 const defaultDeps: HubHeadDeps = {
   config: getCloudHomeConfig,
   binary: async () => {
     // (before a credential is made)
     hubSbCloudSandbox();
-    await pinnedSbCloudBinary();
+    await pinnedSbCloudBinary().catch(tellOfPin);
     return sbCloudBinaryPath();
   },
   mint: mintCloudVolumeCredentials,

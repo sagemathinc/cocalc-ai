@@ -12,6 +12,7 @@ import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import adminAlert from "@cocalc/server/messages/admin-alert";
+import { authorizedKeysOf } from "../authorized-keys";
 import { getComputeVmById } from "../db";
 import {
   canDeleteProviderComputeServerForGood,
@@ -40,6 +41,7 @@ import {
   type CloudHomeServer,
   type RestoreOutcome,
 } from "./run";
+import { endHold, hasHold, isHeld, openGrant } from "./restore-grant";
 import { pinnedSbCloudBinary } from "./sb-cloud-binary";
 import { makeVmShell, type VmShell } from "./vm-ssh";
 import {
@@ -83,12 +85,19 @@ async function withServer<T>(
   return await withComputeVmControllerIdentity(vm, async (controller) =>
     fn({
       instance: cloudHomeInstance(vm),
+      at: { provider: vm.provider, vm_region: vm.region },
       // (thrown where it is used, so a save without it has failed, with this reason)
       get r2() {
         if (!config) throw new Error(NOT_CONFIGURED);
         return config.r2;
       },
       signal,
+      // (as they are when they are needed: a restore can take an hour)
+      sshKeys: async () =>
+        authorizedKeysOf(
+          (await getComputeVmById(vm.id)) ?? vm,
+          controller.publicKey,
+        ),
       shell: vm.public_ip
         ? makeVmShell(
             {
@@ -108,13 +117,26 @@ async function withServer<T>(
 const holdsHome = (
   volume: CloudVolume | undefined,
   vm: ComputeVmRow,
-): volume is CloudVolume =>
-  volume?.restored_instance === cloudHomeInstance(vm) &&
-  volume.state !== "deleting";
+): volume is CloudVolume => {
+  if (!volume) return false;
+  const instance = cloudHomeInstance(vm);
+  // (a held server is one also while its volume is being deleted)
+  if (isHeld(volume, instance)) return true;
+  return (
+    volume.state !== "deleting" &&
+    (volume.restored_instance === instance ||
+      hasHold(volume, instance) ||
+      !!openGrant(volume, instance))
+  );
+};
 
-/** The VM's present server has /home, so it must not be deleted yet. */
+/** The VM's present server has /home, or may have it, so it must not be deleted yet. */
 export const serverHoldsHome = async (vm: ComputeVmRow): Promise<boolean> =>
   holdsHome(await getVmCloudVolume(vm.id), vm);
+
+/** Nobody may touch the VM's present server before an admin has looked. */
+export const serverIsHeld = async (vm: ComputeVmRow): Promise<boolean> =>
+  isHeld(await getVmCloudVolume(vm.id), cloudHomeInstance(vm));
 
 // ---- start
 
@@ -150,8 +172,12 @@ export async function clearForNewServer(
  * /home, what it hadn't saved is lost. */
 export async function recordLostServerOf(vm: ComputeVmRow): Promise<void> {
   const volume = await getVmCloudVolume(vm.id);
-  const lost = volume?.restored_instance;
-  if (!lost || volume.state === "deleting") return;
+  const held = volume?.server_hold;
+  const lost =
+    held?.instance ??
+    volume?.restored_instance ??
+    volume?.restore_grant?.instance;
+  if (!volume || !lost || (volume.state === "deleting" && !held)) return;
   const scope = vm.metadata?.[SERVER_SCOPE] ?? vm.metadata?.provider_create;
   // (asked again: only this answer is certain, and only from the account it was made in)
   const instance_id = vm.provider_instance_id;
@@ -163,6 +189,7 @@ export async function recordLostServerOf(vm: ComputeVmRow): Promise<void> {
     lost,
   });
   await recordLostServer(lost);
+  await endHold(volume.id, lost);
 }
 
 /** Before a server is made for the VM: its volume, and all that a restore needs.
@@ -250,7 +277,7 @@ export async function restoreHome(vm: ComputeVmRow): Promise<RestoreOutcome> {
 export async function finalSave(
   vm: ComputeVmRow,
   opts: Omit<FinalSaveOptions, "controllerPublicKey">,
-): Promise<"stop" | "keep-running" | "cancelled"> {
+): Promise<"stop" | "keep-running" | "cancelled" | "held"> {
   if (!(await getVmCloudVolume(vm.id))) {
     // (its first start didn't get that far)
     return (await opts.stillWanted()) ? "stop" : "cancelled";
@@ -306,6 +333,7 @@ async function dueSaves(): Promise<
       const volume = volumes.get(vm.id);
       const at = volume && nextSaveAt(volume)?.valueOf();
       if (at === undefined || at > now) return [];
+      if (isHeld(volume, cloudHomeInstance(vm))) return [];
       const requested = saveRequested(volume!);
       // While a stop waits, its tries are the saves, and another one would only be in
       // their way. But the owner may have repaired what makes them fail.

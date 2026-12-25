@@ -22,6 +22,7 @@ import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import { getNebiusRegionKeys } from "@cocalc/server/cloud/nebius-credentials";
 import { buildHostSpec } from "@cocalc/server/cloud/host-util";
 import { MANAGED_COMPUTE_PROVIDER_CAPABILITIES } from "@cocalc/util/compute-vm-providers";
+import { authorizedKeysOf } from "../authorized-keys";
 import { managedVmSshHostIdentityScript } from "../ssh-host-identity";
 import { getComputeVmConfig } from "../config";
 import type { ComputeVmRow } from "../types";
@@ -443,17 +444,7 @@ fi
   ensureSshAccess: async (vm, _creds, controller) => {
     const host = providerComputeSshHost(vm);
     if (!host) throw new Error("managed compute VM has no SSH address");
-    const keys = Array.from(
-      new Set([
-        vm.ssh_public_key,
-        ...(vm.metadata?.ssh_public_keys ?? []),
-        ...(vm.metadata?.project_ssh_public_keys ?? []),
-        controller.publicKey,
-      ]),
-    )
-      .map((key) => `${key ?? ""}`.trim())
-      .filter(Boolean)
-      .join("\n");
+    const keys = authorizedKeysOf(vm, controller.publicKey).join("\n");
     const encoded = Buffer.from(`${keys}\n`).toString("base64");
     await execFileAsync(
       "ssh",

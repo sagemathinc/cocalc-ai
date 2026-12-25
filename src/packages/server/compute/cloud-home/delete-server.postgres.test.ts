@@ -78,6 +78,46 @@ test("never while a server has /home, this one or an earlier one", async () => {
   }
 });
 
+test("nor one that is held, or that may have been restored", async () => {
+  const id = await makeVm();
+  const instance = cloudHomeInstance({ id, instance_generation: 2 });
+  await addVolume(id, null);
+  const set = async (sql: string, ...values: unknown[]) =>
+    await getPool().query(
+      `UPDATE compute_cloud_volumes SET ${sql} WHERE vm_id=$1`,
+      [id, ...values],
+    );
+  const hold = { instance, since: new Date().toISOString(), why: "mark" };
+  const grant = { instance, snapshot: null, number: 1, stop_generation: 0 };
+  const cases = [
+    ["server_hold", hold, "is held"],
+    ["server_hold", { ...hold, keep: true }, "aren't saved yet"],
+    ["restore_grant", grant, "isn't known yet whether"],
+  ] as const;
+  const other = cloudHomeInstance({ id, instance_generation: 1 });
+  for (const [column, value, why] of cases) {
+    await set(`${column}=$2`, value);
+    await expect(run(id)).rejects.toThrow(why);
+    expect(mockDelete).not.toHaveBeenCalled();
+    // (an earlier server's is no reason to keep this one)
+    await set(`${column}=$2`, { ...value, instance: other });
+    expect(await run(id)).toEqual({ boot_disk: "gone" });
+    mockDelete.mockClear();
+    await set(`${column}=NULL`);
+  }
+  // being deleted, it can't be saved any more: only a server that is held stays
+  await set(
+    `state='deleting', password_encrypted=NULL, delete_requested_at=NOW(),
+     delete_reason='account-delete'`,
+  );
+  for (const [column, value, why] of cases) {
+    await set(`${column}=$2`, value);
+    if (why === "is held") await expect(run(id)).rejects.toThrow(why);
+    else expect(await run(id)).toEqual({ boot_disk: "gone" });
+    await set(`${column}=NULL`);
+  }
+});
+
 test("never for a VM whose /home is on that disk", async () => {
   await expect(run(await makeVm())).rejects.toThrow("no /home in the cloud");
   expect(mockDelete).not.toHaveBeenCalled();

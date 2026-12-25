@@ -75,6 +75,28 @@ export interface ComputeOrphan {
   metadata: Record<string, any>;
 }
 
+/** A VM's server that nobody may touch before an admin has looked at it */
+export interface HeldComputeServer {
+  vm_id: string;
+  vm_name: string;
+  owner_account_id: string;
+  provider: string;
+  region: string;
+  volume_id: string;
+  /** "deleting": it can't be saved any more */
+  volume_state: string;
+  /** `<vm id>:g<generation>` */
+  instance: string;
+  since: string;
+  /** what on the server isn't as recorded */
+  why: string;
+  /** an admin has said so, and it isn't done yet */
+  decided: "keep" | null;
+  /** what CoCalc pays for it: nobody is charged */
+  usd_per_hour: number | null;
+  usd_so_far: number | null;
+}
+
 export interface ComputeAgentGrant {
   grant_id: string;
   owner_account_id: string;
@@ -471,6 +493,8 @@ export const compute = {
   revokeAgentGrant: authFirstRequireAccount,
   listOrphans: authFirstRequireAccount,
   resolveOrphan: authFirstRequireAccount,
+  listHeldServers: authFirstRequireAccount,
+  decideHeldServer: authFirstRequireAccount,
 };
 
 export interface ComputeApi
@@ -720,4 +744,17 @@ export interface ComputeApi
     orphan_id: string;
     action: "stop" | "delete" | "ignore";
   }) => Promise<ComputeOrphan>;
+  /** (admins) those of this bay */
+  listHeldServers: (opts: {
+    account_id?: string;
+  }) => Promise<HeldComputeServer[]>;
+  /** (admins) keep: its files are right, and are saved from now on. give-up: nothing on it
+   * is needed, and it is deleted */
+  decideHeldServer: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    vm_id: string;
+    decision: "keep" | "give-up";
+  }) => Promise<void>;
 }

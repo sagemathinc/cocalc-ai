@@ -1,0 +1,147 @@
+/*
+ *  This file is part of CoCalc: Copyright © 2026 Sagemath, Inc.
+ *  License: MS-RSL – see LICENSE.md for details
+ */
+
+// The servers that nobody may touch before a person has looked (restore-grant.ts), for
+// the admins: which there are, what they cost CoCalc, and what an admin decides about one.
+// See "A held server" in docs/managed-vm-cloud-home.md.
+
+import getPool from "@cocalc/database/pool";
+import type { HeldComputeServer } from "@cocalc/conat/hub/api/compute";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import {
+  conditionAlert,
+  conditionCleared,
+} from "@cocalc/server/hosts/condition-alert";
+import { recordCloudVolumeEvent } from "./audit";
+import { recordLostServer } from "./final-save";
+import { endHold, isHeld, keepHeldServer } from "./restore-grant";
+import { HELD_SERVER_MESSAGE } from "./run";
+import { getVmCloudVolume, type ServerHold } from "./volumes";
+
+export const HELD_SERVERS_SUBJECT = "VM servers wait for an admin";
+const HOUR = 60 * 60_000;
+
+/** Those of this bay, the longest held first. */
+export async function listHeldServers(
+  now = Date.now(),
+): Promise<HeldComputeServer[]> {
+  const { rows } = await getPool().query<
+    { hold: ServerHold; usd_per_hour: string | null } & Pick<
+      HeldComputeServer,
+      | "vm_id"
+      | "vm_name"
+      | "volume_id"
+      | "owner_account_id"
+      | "provider"
+      | "region"
+      | "volume_state"
+    >
+  >(
+    `SELECT vm.id AS vm_id, vm.name AS vm_name, home.id AS volume_id,
+            vm.owner_account_id, vm.provider, vm.region, home.state AS volume_state,
+            home.server_hold AS hold,
+            vm.metadata #>> ARRAY['billing', 'running_rates',
+              vm.effective_pricing_model, 'hourly_cost_usd'] AS usd_per_hour
+       FROM compute_cloud_volumes AS home
+       JOIN compute_vms AS vm ON vm.id=home.vm_id
+      WHERE home.owning_bay_id=$1 AND home.server_hold IS NOT NULL
+      ORDER BY home.server_hold ->> 'since', vm.id`,
+    [getConfiguredBayId()],
+  );
+  return rows.map(({ hold, usd_per_hour, ...row }) => {
+    const hours = Math.max(0, now - Date.parse(hold.since)) / HOUR;
+    const usd = usd_per_hour === null ? null : Number(usd_per_hour);
+    return {
+      ...row,
+      instance: hold.instance,
+      since: hold.since,
+      why: hold.why,
+      decided: hold.keep ? "keep" : null,
+      usd_per_hour: usd,
+      usd_so_far: usd === null ? null : Math.round(usd * hours * 100) / 100,
+    };
+  });
+}
+
+/** An admin has looked at the server.
+ * - keep: its /home/user is right. It is marked and saved from now on: when the VM starts
+ *   again, or by the stop that waits for it
+ * - give-up: nothing on it is needed. It is deleted by the stop that waits for it, and
+ *   what it hadn't saved is lost: its owner is told, as for a server that vanished */
+export async function decideHeldServer({
+  vm_id,
+  decision,
+  account_id,
+}: {
+  vm_id: string;
+  decision: "keep" | "give-up";
+  account_id: string;
+}): Promise<void> {
+  const volume = await getVmCloudVolume(vm_id);
+  const hold = volume?.server_hold;
+  if (!volume || !hold) throw new Error("this VM has no held server");
+  const { instance } = hold;
+  // (first: also if it fails halfway, it is known who decided what)
+  await recordCloudVolumeEvent({
+    volume_id: volume.id,
+    action: "cloud_home_server_hold_ended",
+    status: "success",
+    actor_kind: "account",
+    actor_account_id: account_id,
+    details: { instance, decision, why: hold.why, since: hold.since },
+  });
+  if (decision === "keep") {
+    if (!isHeld(volume, instance)) return;
+    if (!(await keepHeldServer(volume.id, instance))) {
+      throw new Error(
+        volume.state === "deleting"
+          ? "its /home is being deleted, so it can't be saved any more"
+          : "the VM has another server now",
+      );
+    }
+  } else {
+    await recordLostServer(instance);
+    await endHold(volume.id, instance);
+  }
+  await getPool().query(
+    "UPDATE compute_vms SET error=NULL WHERE id=$1 AND error=$2",
+    [vm_id, HELD_SERVER_MESSAGE],
+  );
+}
+
+/** Once a day, as long as there is one, and at once if something changes: their owners
+ * aren't charged, so CoCalc pays. (Only what stays the same as long as nobody does
+ * anything, so not what it has cost so far: see conditionAlert. The list has that.) */
+export async function alertHeldServers(): Promise<number> {
+  const held = await listHeldServers();
+  if (!held.length) {
+    await conditionCleared(HELD_SERVERS_SUBJECT);
+    return 0;
+  }
+  const usd = (value: number | null) =>
+    value === null ? "unknown" : `$${value.toFixed(2)}`;
+  const total = held.reduce(
+    (sum, { usd_per_hour }) => sum + (usd_per_hour ?? 0),
+    0,
+  );
+  await conditionAlert({
+    subject: HELD_SERVERS_SUBJECT,
+    body: [
+      `${held.length} server(s) of VMs on ${getConfiguredBayId()} run without being charged to anybody, ${usd(total)} per hour, until an admin has looked:`,
+      "",
+      ...held
+        .slice(0, 50)
+        .map(
+          (s) =>
+            `- VM ${s.vm_id} (${s.provider} ${s.region}), since ${s.since}: "${s.why}". ${usd(s.usd_per_hour)} per hour${s.decided ? "; to be saved, but that isn't done yet" : ""}`,
+        ),
+      "",
+      `See "A held server" in docs/managed-vm-cloud-home.md. The list, with what each has cost so far: "cocalc vm held-servers".`,
+    ].join("\n"),
+    reminderMinutes: 24 * 60,
+    required: true,
+  });
+  return held.length;
+}
