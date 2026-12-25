@@ -108,12 +108,19 @@ describe("a Stop with the message id that the page sends, after the agent's prog
       recoveryCode: CODE,
       recoveryDetail: DETAIL,
     });
-  const stop = async (message_id: string) =>
+  // The page's Interrupt gives the agent's session id as the thread, in both
+  // places; the Stop of a waiting message gives the chat's.
+  const stop = async (
+    message_id: string,
+    thread = "thread-1",
+    expected_session_id?: string,
+  ) =>
     await acpTestInternals.handleInterruptRequest({
       ...makeRequest(),
-      threadId: "thread-1",
-      chat: { ...makeRequest().chat, message_id },
+      threadId: thread,
+      chat: { ...makeRequest().chat, thread_id: thread, message_id },
       expected_message_id: message_id,
+      expected_session_id,
     } as any);
   // What the next prompt of this session is told (harness-client).
   const told = () => getSessionOpenTurn("claude-session");
@@ -169,31 +176,42 @@ describe("a Stop with the message id that the page sends, after the agent's prog
     );
   });
 
-  it("before its worker recorded how it ended: not resumed", async () => {
-    const op_id = cutOff(false);
-    expect(await stop(op_id)).toMatchObject({ ok: true, state: "queued" });
-    record(op_id);
-    expect(await recover(op_id)).toBeUndefined();
-    expect(
-      listAcpJobsByRecoveryParent({ recovery_parent_op_id: op_id }),
-    ).toEqual([]);
-    expect(getAcpJobByOpId(op_id)?.recovery_code).toBeNull();
-    expect(told()).toBe("stopped");
-  });
+  const THREADS = ["thread-1", "claude-session"];
 
-  it("before the continuation is queued: none is", async () => {
-    const op_id = cutOff();
-    expect(told()).toBe("ended");
-    expect(await stop(op_id)).toMatchObject({
-      ok: true,
-      state: "interrupted",
-    });
-    expect(told()).toBe("stopped");
-    expect(await recover(op_id)).toBeUndefined();
-    expect(
-      listAcpJobsByRecoveryParent({ recovery_parent_op_id: op_id }),
-    ).toEqual([]);
-  });
+  it.each(THREADS)(
+    "before its worker recorded how it ended (%s): not resumed",
+    async (thread) => {
+      const op_id = cutOff(false);
+      expect(await stop(op_id, thread)).toMatchObject({
+        ok: true,
+        state: "queued",
+      });
+      record(op_id);
+      expect(await recover(op_id)).toBeUndefined();
+      expect(
+        listAcpJobsByRecoveryParent({ recovery_parent_op_id: op_id }),
+      ).toEqual([]);
+      expect(getAcpJobByOpId(op_id)?.recovery_code).toBeNull();
+      expect(told()).toBe("stopped");
+    },
+  );
+
+  it.each(THREADS)(
+    "before the continuation is queued (%s): none is",
+    async (thread) => {
+      const op_id = cutOff();
+      expect(told()).toBe("ended");
+      expect(await stop(op_id, thread)).toMatchObject({
+        ok: true,
+        state: "interrupted",
+      });
+      expect(told()).toBe("stopped");
+      expect(await recover(op_id)).toBeUndefined();
+      expect(
+        listAcpJobsByRecoveryParent({ recovery_parent_op_id: op_id }),
+      ).toEqual([]);
+    },
+  );
 
   it.each(["the turn that ended", "the message that waits", "its reply"])(
     "while the continuation waits, with the id of %s: it never runs",
@@ -223,6 +241,30 @@ describe("a Stop with the message id that the page sends, after the agent's prog
       });
     },
   );
+
+  it("the page's Interrupt while the continuation waits: it never runs", async () => {
+    const op_id = cutOff();
+    const waiting = (await recover(op_id))!;
+    // another session, or a session that isn't this turn's: nothing
+    for (const [thread, expected] of [
+      ["other-session", undefined],
+      ["claude-session", "other-session"],
+    ] as const)
+      expect(await stop(op_id, thread, expected)).toMatchObject({
+        ok: false,
+        state: "stale",
+      });
+    expect(await stop("some-other-message", "claude-session")).toMatchObject({
+      state: "stale",
+    });
+    expect(getAcpJobByOpId(waiting.op_id)?.state).toBe("queued");
+    expect(told()).toBe("ended");
+    expect(await stop(op_id, "claude-session", "claude-session")).toMatchObject(
+      { ok: true, state: "interrupted" },
+    );
+    expect(getAcpJobByOpId(waiting.op_id)?.state).toBe("canceled");
+    expect(told()).toBe("stopped");
+  });
 
   it("an old id stops no newer turn, and changes no later mark", async () => {
     const op_id = cutOff();

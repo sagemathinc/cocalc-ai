@@ -12226,6 +12226,34 @@ function expectedInterruptCandidateIds({
   ];
 }
 
+/** The chat thread of the turn that a Stop names. The page's Interrupt gives the
+ * agent's session id as its thread, but jobs are kept by chat thread. The turn
+ * may have ended; if its lease doesn't match, the id stays as given. */
+function chatThreadOfTurn({
+  project_id,
+  path,
+  thread_id,
+  expected_message_id,
+  expected_session_id,
+}: {
+  project_id: string;
+  path: string;
+  thread_id: string;
+  expected_message_id: string;
+  expected_session_id?: string;
+}): string {
+  const lease = getAcpTurnLeaseByMessageId({
+    project_id,
+    path,
+    message_id: expected_message_id,
+  });
+  return lease?.thread_id &&
+    lease.session_id === thread_id &&
+    (!expected_session_id || lease.session_id === expected_session_id)
+    ? lease.thread_id
+    : thread_id;
+}
+
 function resolveSteerCandidateIds({
   project_id,
   path,
@@ -15172,7 +15200,15 @@ async function handleInterruptRequest(
     (await stopDeadAgentResumes({
       project_id,
       path,
-      thread_id: threadId,
+      thread_id: expectedMessageId
+        ? chatThreadOfTurn({
+            project_id,
+            path,
+            thread_id: threadId,
+            expected_message_id: expectedMessageId,
+            expected_session_id: request.expected_session_id,
+          })
+        : threadId,
       message_id: expectedMessageId || undefined,
     }));
   if (expectedMessageId && !candidateIds.length) {
