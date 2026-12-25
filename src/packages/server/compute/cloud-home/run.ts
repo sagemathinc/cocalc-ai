@@ -25,6 +25,7 @@ import {
   readCloudVolumeHeadOnHub,
   type HubHeadUnknown,
 } from "./hub-head";
+import { cloudHomeLimits } from "./limits";
 import { bytesNeeded, saveWaitsFor, type SaveWaitsFor } from "./policy";
 import {
   classifySbCloudResult,
@@ -101,6 +102,7 @@ export interface CloudHomeServer {
   readHead?: typeof readCloudVolumeHeadOnHub;
   mint?: typeof mintCloudVolumeCredentials;
   install?: typeof ensureSbCloudInstalled;
+  limits?: typeof cloudHomeLimits;
 }
 
 const text = (err: unknown) => `${(err as Error)?.message ?? err}`;
@@ -288,7 +290,8 @@ export async function restoreCloudHome(
   placement: () => Promise<{ bucket: string; region: string }>,
 ): Promise<RestoreOutcome> {
   const { instance } = server;
-  const { id } = await ensureCloudVolume({ instance, placement });
+  const { limits } = server;
+  const { id } = await ensureCloudVolume({ instance, placement, limits });
   const { volume, vm } = await lookAtCloudVolume({ id, instance });
   // (first: what is true of an old server is no answer for the VM any more)
   if (!volume || !vm.wanted) return { kind: "superseded" };
@@ -483,6 +486,14 @@ async function sizeOfHome(
     const known = homeBytesOf(volume, { generation, snapshot });
     if (known !== null) return known;
   }
+  return await measureHome(server, volume, timeLeft);
+}
+
+async function measureHome(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+  timeLeft: number,
+): Promise<number | null> {
   if (timeLeft <= 0) return null;
   try {
     const out = await onVm(
@@ -501,6 +512,31 @@ async function sizeOfHome(
     });
     return null;
   }
+}
+
+/** Why /home is too large to be saved while the VM runs, if it is. If the limit or the
+ * size isn't known, it is saved: that matters more. */
+async function overLimit(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+  timeLeft: number,
+): Promise<string | undefined> {
+  let max_bytes: number;
+  try {
+    ({ max_bytes } = await (server.limits ?? cloudHomeLimits)(
+      volume.owner_account_id,
+    ));
+  } catch (err) {
+    logger.warn("cloud /home: its limit could not be looked up", {
+      volume_id: volume.id,
+      err: text(err),
+    });
+    return;
+  }
+  const bytes = await measureHome(server, volume, timeLeft);
+  if (bytes === null || bytes <= max_bytes) return;
+  // (rounded up: never the limit itself)
+  return `it has ${Math.ceil(bytes / 1e9)} GB, and the membership of the VM's owner allows ${max_bytes / 1e9} GB. It is still saved when the VM is stopped`;
 }
 
 /** The room for /home on this server's disk, before anything is restored. If the size
@@ -582,6 +618,11 @@ export async function saveCloudHome(
       "remove SSH host keys from /home",
       timeLeft(),
     );
+    // (a stop loses nothing because of the limit, also if another save has to work first)
+    if (trigger !== "stop" && volume.stop_instance !== instance) {
+      const why = await overLimit(server, volume, timeLeft());
+      if (why) return await fail(why, "owner");
+    }
     const start = await startCloudVolumeSave(id, instance);
     if (!start) return { kind: "not-this-server" };
     const outcome = classifySbCloudResult(

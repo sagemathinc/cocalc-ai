@@ -242,6 +242,7 @@ export class FakeServer implements CloudHomeServer {
     parent_access_key_id: "parent",
   };
   readonly mint = mint;
+  limits?: CloudHomeServer["limits"];
   constructor(
     readonly instance: string,
     readonly volume: FakeR2,
