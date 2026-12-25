@@ -911,6 +911,47 @@ export async function closeDedicatedHostPurchaseSessionLocal(
   });
 }
 
+/** Ends what a closed account still pays for this resource. Its spending can't be locked
+ * any more (lockAccountSpending refuses it), and needn't be: nothing new is bought for
+ * it. False if the account isn't closed, or not here. */
+export async function closeResourcePurchasesOfClosedAccountLocal({
+  account_id,
+  host_id,
+  ended_at,
+}: {
+  account_id: string;
+  host_id: string;
+  ended_at: Date;
+}): Promise<boolean> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      "SELECT 1 FROM accounts WHERE account_id=$1 AND deleted FOR SHARE",
+      [account_id],
+    );
+    if (rows[0]) {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+        [account_id, purchaseTag(host_id)],
+      );
+      await closeDedicatedHostPurchaseSessionUnlocked({
+        account_id,
+        host_id,
+        ended_at,
+        client,
+      });
+    }
+    await client.query("COMMIT");
+    return !!rows[0];
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /** Up to when the ledger already has periods of this resource, open ones by
  * their start. */
 async function dedicatedHostPurchasesReach({

@@ -19,6 +19,7 @@ import { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { alertCloudHomeBuckets, checkCloudHomeBucketsWhenDue } from "./buckets";
+import { chargeCloudHomes } from "./charge";
 import {
   alertStuckCloudVolumeDeletions,
   cleanUpDeletedCloudVolumes,
@@ -78,6 +79,11 @@ export const cloudHomeTasks = (): CloudHomeTask[] => [
     run: byOneHub("bucket-alert", alertCloudHomeBuckets),
   },
   { name: "meter", every_ms: 10 * MINUTE, run: runCloudStorageMeter },
+  {
+    name: "charge",
+    every_ms: 5 * MINUTE,
+    run: byOneHub("charge", () => chargeCloudHomes()),
+  },
   {
     name: "meter-alert",
     every_ms: 30 * MINUTE,
