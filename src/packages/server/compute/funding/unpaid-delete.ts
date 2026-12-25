@@ -7,7 +7,9 @@
 // the setting that it was given under is the same (courseDeletionSwitch and
 // unfunded_deletion_switch). So that is asked twice: in the transaction with the order,
 // and here, before anything is sent to the provider. If it was turned off meanwhile, also
-// if it is on again, the order is taken back, and the resource is as it was before.
+// if it is on again, the order is taken back, and the resource is as it was before. (But
+// what a person had agreed to pay for a course's VM ended with the order, and stays so:
+// closeEndedPersonalConsents.)
 // What a person asked for, or a VM's own expiration, isn't concerned.
 //
 // A hub from before there was such a setting orders without this note, and may not have
@@ -25,13 +27,12 @@ import { courseDeletionSwitch } from "../config";
 import {
   DELETE_REQUESTED,
   markDeleteUnsent,
-  PROVIDER_DELETED,
-  unconfirmedDelete,
+  UNCONFIRMED_DELETE,
   UNPAID_DELETE,
 } from "../contract";
 import { withLockedComputeVm } from "../db";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
-import { withLockedComputeVolume } from "../volume-db";
+import { updateComputeVolume, withLockedComputeVolume } from "../volume-db";
 
 const logger = getLogger("server:compute:unpaid-delete");
 
@@ -47,7 +48,8 @@ interface Order {
   payer: Payer;
   switched_on: string;
   was: { state: string; desired_state: string; enforcement?: string };
-  /** the provider may have been asked */
+  /** only of a volume: the provider may have been asked. (A VM has its own mark for
+   * that: markDeleteUnsent.) */
   sent?: boolean;
 }
 
@@ -118,16 +120,31 @@ export async function noteUnpaidDelete(
   },
 ): Promise<void> {
   const enforcement = metadata?.billing?.enforcement?.state;
-  await writeNote(db, kind, id, {
+  const note: Order = {
     ...order,
     was: { state, desired_state, ...(enforcement ? { enforcement } : {}) },
-  });
+  };
+  // (nothing was sent yet, if it wasn't being deleted before)
+  const unsent = kind === "vm" && desired_state !== "deleted";
+  await writeNote(db, kind, id, note, unsent);
 }
 
-async function writeNote(db: Db, kind: Kind, id: string, note: Order) {
+async function writeNote(
+  db: Db,
+  kind: Kind,
+  id: string,
+  note: Order,
+  unsent = false,
+) {
   await db.query(
     `UPDATE ${TABLES[kind]} SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
-    [id, JSON.stringify({ [UNPAID_DELETE]: note })],
+    [
+      id,
+      JSON.stringify({
+        ...markDeleteUnsent({ metadata: {} }, unsent).metadata,
+        [UNPAID_DELETE]: note,
+      }),
+    ],
   );
 }
 
@@ -136,27 +153,38 @@ async function writeNote(db: Db, kind: Kind, id: string, note: Order) {
 async function orderWithoutNote(
   db: Db,
   kind: Kind,
-  { id, metadata }: ComputeVmRow | ComputeVolumeRow,
+  row: ComputeVmRow | ComputeVolumeRow,
+  working: boolean,
 ): Promise<"tried" | "queued" | undefined> {
+  // (the work of a later try has a key of its own: AGAIN. A first try has attempt 0.)
   const { rows } = await db.query(
-    `SELECT key LIKE 'billing-delete%' OR key LIKE 'retention-expired:%' AS unpaid,
-            attempt > 1 OR state IN ('done','failed') OR again AS tried
-       FROM (SELECT idempotency_key AS key,state,COALESCE(attempt,0) AS attempt,created_at,
-                    EXISTS (SELECT 1 FROM compute_resource_work a WHERE a.resource_id=$1
-                       AND a.idempotency_key LIKE 'delete-volume-again:%') AS again
-               FROM compute_resource_work
-              WHERE resource_id=$1 AND action IN ('delete','delete_volume')
-                AND idempotency_key NOT LIKE 'delete-volume-again:%') w
+    `SELECT idempotency_key LIKE 'billing-delete%'
+              OR idempotency_key LIKE 'retention-expired:%' AS unpaid,
+            COALESCE(attempt,0) > 0 OR state IN ('done','failed')
+              OR (state='in_progress' AND NOT $2)
+              OR EXISTS (SELECT 1 FROM compute_resource_work
+                          WHERE resource_id=$1 AND idempotency_key LIKE ANY($3)) AS tried
+       FROM compute_resource_work
+      WHERE resource_id=$1 AND action IN ('delete','delete_volume')
+        AND NOT idempotency_key LIKE ANY($3)
       ORDER BY created_at DESC LIMIT 1`,
-    [id],
+    [row.id, working, AGAIN],
   );
   if (!rows[0]?.unpaid) return;
-  return rows[0].tried ||
-    (kind === "vm" &&
-      (metadata?.[PROVIDER_DELETED] || unconfirmedDelete({ metadata })))
-    ? "tried"
-    : "queued";
+  // (an earlier hub may not have known that mark)
+  const unsent = kind === "vm" && isUnsent(row);
+  return rows[0].tried && !unsent ? "tried" : "queued";
 }
+
+/** Of worker.ts: deleteVolumeAgain, processComputeWorkWithLease. */
+const AGAIN = [
+  "delete-volume-again:%",
+  "retry:%:delete:%",
+  "retry:%:delete_volume:%",
+];
+
+const isUnsent = (vm: Pick<ComputeVmRow, "metadata">) =>
+  markDeleteUnsent(vm, false).unsent;
 
 /** False: it certainly isn't one of these orders (without a look at the database). */
 export const mayBeUnpaidDelete = ({
@@ -173,65 +201,93 @@ export const mayBeUnpaidDelete = ({
     metadata?.billing?.course_funding
   );
 
-/** Before an order is carried out (`send`), or given again.
+/** What an order is worth now:
  * - go: it still counts, or it isn't one of these.
- * - kept: it was taken back.
+ * - kept: it was taken back, now or before, or nobody wants the volume deleted any more.
  * - wait: it doesn't count any more, but the provider may have been asked before. So
  *   the volume may be gone, and only a person decides now. (A VM's delete goes on then:
  *   it has lost its access, and perhaps its instance.) */
+type Worth = "go" | "kept" | "wait";
+
+async function worthOf(
+  client: PoolClient,
+  kind: Kind,
+  row: ComputeVmRow | ComputeVolumeRow | undefined,
+  working: boolean,
+): Promise<Worth | "taken back"> {
+  if (!row || row.deleted_at) return "go";
+  const { expires_at } = row as Partial<ComputeVmRow>;
+  if (expires_at && expires_at.valueOf() <= Date.now()) return "go";
+  // (whatever else is wanted of a VM has its own work, which goes on)
+  if (row.desired_state !== "deleted") return kind === "vm" ? "go" : "kept";
+  if (row.metadata?.[DELETE_REQUESTED]) return "go";
+  const order: Order | undefined = row.metadata?.[UNPAID_DELETE];
+  if (!order) {
+    const old = await orderWithoutNote(client, kind, row, working);
+    if (!old) return "go";
+    if (old === "tried") return kind === "vm" ? "go" : "wait";
+  } else {
+    if (kind === "vm" && !isUnsent(row)) return "go";
+    if ((await deletionSwitch(client, order.payer, true)) === order.switched_on)
+      return "go";
+    if (order.sent) return "wait";
+  }
+  await takeBack(client, kind, row, order);
+  return "taken back";
+}
+
+function tellTakenBack(kind: Kind, id: string) {
+  logger.info("an unpaid disk isn't deleted: its order doesn't count", {
+    kind,
+    id,
+  });
+  void adminAlert({
+    subject: `An unpaid ${kind === "vm" ? "VM" : "home volume"} is kept: ${id}`,
+    body: `CoCalc had ordered to delete the ${kind === "vm" ? "VM" : "home volume"} ${id}, which isn't paid for. The setting "Delete Unfunded Disks" was changed since, or a hub of an earlier version ordered it. So it is kept, at the site's cost for now. While the setting is on, its owner gets the full time again, with all notices.`,
+    dedupMinutes: 24 * 60,
+    dedupBySubject: true,
+  });
+}
+
+/** Before anything is done for an order (`working`: by its work), or it is given again. */
 export async function checkUnpaidDelete(
   kind: Kind,
   id: string,
-  { send }: { send: boolean },
-): Promise<"go" | "kept" | "wait"> {
-  const check = async (
+  { working }: { working: boolean },
+): Promise<Worth> {
+  const check = (
     client: PoolClient,
     row: ComputeVmRow | ComputeVolumeRow | undefined,
-  ) => {
-    if (!row || row.deleted_at || row.desired_state !== "deleted") return "go";
-    const { expires_at } = row as Partial<ComputeVmRow>;
-    if (
-      row.metadata?.[DELETE_REQUESTED] ||
-      (expires_at && expires_at.valueOf() <= Date.now())
-    )
-      return "go";
-    const order: Order | undefined = row.metadata?.[UNPAID_DELETE];
-    if (!order) {
-      const old = await orderWithoutNote(client, kind, row);
-      if (!old) return "go";
-      if (old === "tried") return kind === "vm" ? "go" : "wait";
-      await takeBack(client, kind, row);
-      return "kept";
-    }
-    if (kind === "vm" && order.sent) return "go";
-    if (
-      (await deletionSwitch(client, order.payer, true)) === order.switched_on
-    ) {
-      if (send && !order.sent)
-        await writeNote(client, kind, id, { ...order, sent: true });
-      return "go";
-    }
-    if (order.sent) return "wait";
-    await takeBack(client, kind, row, order);
-    return "kept";
-  };
-  const result =
+  ) => worthOf(client, kind, row, working);
+  const worth =
     kind === "vm"
       ? await withLockedComputeVm(id, check)
       : await withLockedComputeVolume(id, check);
-  if (result === "kept") {
-    logger.info("an unpaid disk isn't deleted: its order doesn't count", {
-      kind,
+  if (worth !== "taken back") return worth;
+  tellTakenBack(kind, id);
+  return "kept";
+}
+
+/** The last step before the provider is asked to delete a volume, whoever wants it: false
+ * if it must not be asked. From here on nobody knows whether the volume still exists. (A
+ * VM has this step in remove().) */
+export async function beginVolumeDelete(id: string): Promise<boolean> {
+  const worth = await withLockedComputeVolume(id, async (client, row) => {
+    if (row.deleted_at) return "kept";
+    const worth = await worthOf(client, "volume", row, true);
+    if (worth !== "go") return worth;
+    const order: Order | undefined = row.metadata?.[UNPAID_DELETE];
+    if (order && !order.sent)
+      await writeNote(client, "volume", id, { ...order, sent: true });
+    await updateComputeVolume(
       id,
-    });
-    void adminAlert({
-      subject: `An unpaid ${kind === "vm" ? "VM" : "home volume"} is kept: ${id}`,
-      body: `CoCalc had ordered to delete the ${kind === "vm" ? "VM" : "home volume"} ${id}, which isn't paid for. The setting "Delete Unfunded Disks" was changed since, or a hub of an earlier version ordered it. So it is kept, at the site's cost for now. While the setting is on, its owner gets the full time again, with all notices.`,
-      dedupMinutes: 24 * 60,
-      dedupBySubject: true,
-    });
-  }
-  return result;
+      { state: "deleting", error: null },
+      { client },
+    );
+    return worth;
+  });
+  if (worth === "taken back") tellTakenBack("volume", id);
+  return worth === "go";
 }
 
 /** The resource is as before the order. What its owner was told doesn't count any more
@@ -248,10 +304,11 @@ async function takeBack(
     (kind === "vm"
       ? { state: "stopped", desired_state: "stopped" }
       : { state: "ready", desired_state: "ready" });
-  const { [UNPAID_DELETE]: _, ...metadata } = markDeleteUnsent(
-    row,
-    false,
-  ).metadata;
+  const {
+    [UNPAID_DELETE]: _order,
+    [UNCONFIRMED_DELETE]: _failed,
+    ...metadata
+  } = markDeleteUnsent(row, false).metadata;
   if (metadata.billing?.enforcement && order?.payer !== "course") {
     const { enforcement: before, ...billing } = metadata.billing;
     metadata.billing = {
@@ -262,6 +319,12 @@ async function takeBack(
   await client.query(
     `UPDATE ${TABLES[kind]} SET state=$2,desired_state=$3,metadata=$4::jsonb,updated_at=NOW() WHERE id=$1`,
     [row.id, state, desired_state, JSON.stringify(metadata)],
+  );
+  // (its work finds nothing to do any more; this only ends what still waits)
+  await client.query(
+    `UPDATE compute_resource_work SET state='done',error='the order was taken back',updated_at=NOW()
+      WHERE resource_id=$1 AND state='queued' AND action IN ('delete','delete_volume')`,
+    [row.id],
   );
   await client.query(
     "UPDATE compute_course_retentions SET state='ended',reason='turned-off' WHERE resource_id=$1 AND state='deleted'",

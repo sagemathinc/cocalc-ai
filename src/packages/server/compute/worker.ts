@@ -97,6 +97,7 @@ import {
   NO_FUNDING_WORK,
 } from "./funding/resource-notices";
 import {
+  beginVolumeDelete,
   checkUnpaidDelete,
   DELETING_UNFUNDED,
   deletionSwitch,
@@ -2046,7 +2047,9 @@ async function deleteVolumeAgain(volume: ComputeVolumeRow) {
       WHERE resource_id=$1 AND action='delete_volume'`,
     [volume.id],
   );
-  const check = await checkUnpaidDelete("volume", volume.id, { send: false });
+  const check = await checkUnpaidDelete("volume", volume.id, {
+    working: false,
+  });
   if (check === "kept") return;
   if (late)
     void adminAlert({
@@ -6934,6 +6937,11 @@ async function deleteVolume(volume: ComputeVolumeRow) {
     return await closeDeletedVolumeBilling(
       await recoverCourseVolumeFunding(volume),
     );
+  // (its work can be older than what is wanted now)
+  if (
+    (await checkUnpaidDelete("volume", volume.id, { working: true })) !== "go"
+  )
+    return;
   if (hasCourseVolumeFunding(volume)) {
     volume = await recoverCourseVolumeFunding(volume);
     if (volume.attached_vm_id) {
@@ -7006,7 +7014,7 @@ async function deleteVolume(volume: ComputeVolumeRow) {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  await updateComputeVolume(volume.id, { state: "deleting", error: null });
+  if (!(await beginVolumeDelete(volume.id))) return;
   await deleteProviderComputeVolume(volume);
   await renewCurrentComputeWorkLease();
   // (a switch that has begun won't be done: the old funding goes on from its
@@ -7561,12 +7569,6 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   if (row.resource_kind === "volume") {
     let volume = await getComputeVolumeById(row.resource_id);
     if (!isComputeVolumeV2(volume)) return;
-    if (mayBeUnpaidDelete(volume)) {
-      const check = await checkUnpaidDelete("volume", volume.id, {
-        send: true,
-      });
-      if (check !== "go") return;
-    }
     if (hasCourseVolumeFunding(volume)) {
       if (
         row.payload?.funding_epoch &&
@@ -7632,7 +7634,7 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   if (!isComputeVmV2(vm)) return;
   if (
     mayBeUnpaidDelete(vm) &&
-    (await checkUnpaidDelete("vm", vm.id, { send: true })) !== "go"
+    (await checkUnpaidDelete("vm", vm.id, { working: true })) !== "go"
   )
     return;
   if (

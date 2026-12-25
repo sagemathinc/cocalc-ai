@@ -1765,10 +1765,200 @@ describe.each([
     },
   );
 
+  const isVolume = days === 30;
+  /** other work of the same resource, which a worker has at the same time or before */
+  const otherWork = async (id: string, action: string) => {
+    await enqueueComputeWork({
+      resource_kind: isVolume ? "volume" : "vm",
+      resource_id: id,
+      action,
+      idempotency_key: randomUUID(),
+    });
+    const row = (await queued(id)).find((row) => row.action === action)!;
+    // (a worker has it)
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='done' WHERE id=$1",
+      [row.id],
+    );
+    return row;
+  };
+  const isKept = async (id: string, kept: unknown) => {
+    expect(providerDeletes).toBe(0);
+    expect(await stateOf(id)).toEqual(kept);
+  };
+
+  it.each(["the sweep", "earlier work", "nothing"])(
+    "is kept if %s sees that it was turned off before its order is carried out",
+    async (first) => {
+      const id = await make();
+      await tellAll();
+      const kept = await stateOf(id);
+      const earlier =
+        first === "earlier work" &&
+        (await otherWork(id, isVolume ? "reconcile_volume" : "reconcile"));
+      await sweep(date);
+      const order = (await queued(id)).find(({ action }) =>
+        action.startsWith("delete"),
+      )!;
+      expect(order).toBeDefined();
+      await turn("no");
+      if (first === "the sweep") await sweep(date + 1);
+      if (earlier) await handleComputeWork(earlier);
+      // (a worker may have claimed it already)
+      await handleComputeWork(order);
+      await isKept(id, kept);
+      await runQueued(id);
+      await isKept(id, kept);
+      // nor later
+      await sweep(date + HOUR);
+      expect(
+        (await queued(id)).filter(({ action }) => action.startsWith("delete")),
+      ).toEqual([]);
+    },
+  );
+
+  it("other work that comes first doesn't count as if the provider was asked", async () => {
+    const id = await make();
+    await tellAll();
+    const kept = await stateOf(id);
+    const other = await otherWork(
+      id,
+      isVolume ? "reconcile_volume" : "reconcile_ssh_access",
+    );
+    await sweep(date);
+    await handleComputeWork(other);
+    await turn("no");
+    await runQueued(id);
+    await isKept(id, kept);
+  });
+
+  it("is kept if it is turned off while its work already runs", async () => {
+    const id = await make();
+    await tellAll();
+    const kept = await stateOf(id);
+    await sweep(date);
+    const [order] = (await queued(id)).filter(({ action }) =>
+      action.startsWith("delete"),
+    );
+    // the worker's first look at the row, before anybody turns it off
+    const read = getPool().query;
+    let reads = 0;
+    const spy = jest
+      .spyOn(getPool(), "query")
+      .mockImplementation(async function (this: any, ...args: any[]) {
+        const answer = await (read as any).apply(this, args);
+        if (
+          /FROM compute_(vms|volumes) WHERE id=\$1/.test(`${args[0]}`) &&
+          !reads++
+        ) {
+          spy.mockRestore();
+          await turn("no");
+          if (isVolume) await sweep(date + 1);
+        }
+        return answer;
+      } as any);
+    try {
+      await handleComputeWork(order);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(reads).toBe(1);
+    await isKept(id, kept);
+  });
+
+  (isVolume ? it : it.skip)(
+    "is kept if it is turned off after that, right before the provider is asked",
+    async () => {
+      const id = await make();
+      await tellAll();
+      const kept = await stateOf(id);
+      await sweep(date);
+      const [order] = await queued(id);
+      const pool = getPool();
+      const connect = pool.connect.bind(pool);
+      // (it locks the row twice: when it begins, and then)
+      let locks = 0;
+      const spy = jest.spyOn(pool, "connect").mockImplementation((async () => {
+        if (++locks === 2) await turn("no");
+        return await connect();
+      }) as any);
+      try {
+        await handleComputeWork(order);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(locks).toBe(2);
+      await isKept(id, kept);
+    },
+  );
+
+  (isVolume ? it : it.skip)(
+    "work that is left does nothing to a volume that a VM has by now",
+    async () => {
+      const id = await make();
+      await tellAll();
+      await sweep(date);
+      const [order] = await queued(id);
+      await turn("no");
+      await sweep(date + 1);
+      await getPool().query(
+        "UPDATE compute_volumes SET attachment_state='attached',attached_vm_id=$2 WHERE id=$1",
+        [id, randomUUID()],
+      );
+      const before = await get(id);
+      await handleComputeWork(order);
+      expect(await get(id)).toEqual(before);
+    },
+  );
+
+  it("an order of an earlier hub is taken back by the first sweep", async () => {
+    const { id, kept } = await earlierOrder();
+    const [order] = await queued(id);
+    await turn("no");
+    await sweep(0);
+    await handleComputeWork(order);
+    await runQueued(id);
+    await isKept(id, kept);
+  });
+
+  it.each([
+    ["was lost with its hub", { attempt: 1, state: "queued" }],
+    ["runs", { attempt: 0, state: "in_progress" }],
+    ["is tried again", { attempt: 0, state: "failed", retry: true }],
+  ])(
+    "one whose order of an earlier hub %s may be deleted already",
+    async (_, { attempt, state, retry }: any) => {
+      const { id } = await earlierOrder();
+      await getPool().query(
+        "UPDATE compute_resource_work SET attempt=$2,state=$3,created_at=NOW()-INTERVAL '1 hour' WHERE resource_id=$1",
+        [id, attempt, state],
+      );
+      if (retry)
+        await enqueueComputeWork({
+          resource_kind: isVolume ? "volume" : "vm",
+          resource_id: id,
+          action: isVolume ? "delete_volume" : "delete",
+          idempotency_key: `retry:${id}:${isVolume ? "delete_volume" : "delete"}:2030-01-01T00:00:00.000Z`,
+        });
+      await turn("no");
+      await sweep(0);
+      if (isVolume) await runQueued(id);
+      // nobody asks the provider again, and nobody says that it is ready
+      expect(providerDeletes).toBe(0);
+      expect(await get(id)).toMatchObject({ desired_state: "deleted" });
+      if (!isVolume) return;
+      await sweep(2 * DAY);
+      expect(await queued(id)).toEqual(
+        state === "in_progress" ? expect.anything() : [],
+      );
+      expect(providerDeletes).toBe(0);
+    },
+  );
+
   it("is deleted if a person asked an earlier hub for it after that", async () => {
     const { id } = await earlierOrder();
     await getPool().query(
-      "UPDATE compute_resource_work SET state='canceled',created_at=NOW()-INTERVAL '1 hour' WHERE resource_id=$1",
+      "UPDATE compute_resource_work SET state='done',created_at=NOW()-INTERVAL '1 hour' WHERE resource_id=$1",
       [id],
     );
     await enqueueComputeWork({

@@ -1188,6 +1188,41 @@ describe("the setting for all unpaid disks", () => {
   );
 
   it.each([
+    ["vm", "reconcile_ssh_access"],
+    ["vm", "reconcile"],
+    ["volume", "reconcile_volume"],
+  ])(
+    "keeps a course's %s also if other work (%s) comes before that of its order",
+    async (kind, action) => {
+      const f = await ended(kind);
+      await sweep();
+      await days(f, 29.5, 0.5);
+      const { state, desired_state } = (await f.read()) as any;
+      await pass(f, 2 * DAY);
+      await sweep();
+      await deleted(f);
+      const [order] = await query(
+        "SELECT * FROM compute_resource_work WHERE resource_id=$1 AND state='queued' AND action LIKE 'delete%'",
+        [f.id],
+      );
+      const other = { ...order, id: randomUUID(), action, payload: {} };
+      // (while it is still on, that doesn't count as if the provider was asked)
+      if (action === "reconcile_ssh_access") await handleComputeWork(other);
+      await turnAll("no");
+      await handleComputeWork(other);
+      await handleComputeWork(order);
+      expect(mockDeleted).toEqual([]);
+      expect(await f.read()).toMatchObject({ state, desired_state });
+      expect(
+        await query(
+          "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND state='queued' AND action LIKE 'delete%'",
+          [f.id],
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  it.each([
     ["vm", ALL],
     ["volume", ALL],
     ["vm", "compute_vm_course_retention_enabled"],

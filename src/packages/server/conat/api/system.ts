@@ -956,7 +956,11 @@ const SWITCHES_WITH_ID: { [name: string]: (value: unknown) => unknown } = {
 /** Each time that an admin turns one of these on is a new one, also for a bay that
  * never sees that it was off (course_retention_switch). */
 function newSwitchId(update: SiteSettingUpdate) {
-  return SWITCHES_WITH_ID[update.name] && /^\s*(yes|true)\b/i.test(update.value)
+  const isOn = SWITCHES_WITH_ID[update.name];
+  if (!isOn) return update;
+  const value = update.value.trim();
+  // (an empty value is on too, if that is the default)
+  return /^(yes|true)\b/i.test(value) || (!value && isOn(value) != null)
     ? { ...update, value: `yes ${randomUUID()}` }
     : update;
 }

@@ -800,6 +800,10 @@ describe("site settings dangerous-session auth", () => {
           /^yes [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
         );
       expect(new Set(on).size).toBe(4);
+      // (nothing is the default, which is on for only one of them)
+      expect(await save("")).toMatch(
+        name === "compute_vm_unfunded_deletion" ? /^yes [0-9a-f-]{36}$/ : /^$/,
+      );
     },
   );
 
