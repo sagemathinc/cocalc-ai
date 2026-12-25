@@ -41,6 +41,7 @@ import {
   releaseCloudVolumeInstance,
   updateCloudVolumeIf,
   type CloudVolume,
+  type GivenUpBecause,
   type ReleasedBecause,
 } from "./volumes";
 import { EARLIER_RUN_EXIT, sbCloudRunsEndedCommand } from "./vm-commands";
@@ -76,7 +77,8 @@ export type FinalSaveResult =
    *   runs as root or in a container isn't ended, see the docs)
    * - nothing-to-save: this server never had /home, or lost it to a later one
    * - discarded: the owner agreed to lose what changed since the last good save
-   * - no-credit: that is lost too, because nobody pays any longer */
+   * - no-credit: that is lost too, because nobody pays any longer
+   * - server-lost: so is that, see recordLostServer */
   | {
       action: "stop";
       because: ReleasedBecause | "nothing-to-save";
@@ -541,10 +543,22 @@ async function letGo(
   return stopNow(volume);
 }
 
+/** The provider doesn't have this server any more, and CoCalc didn't delete it. What it
+ * hadn't saved is lost, and its owner is told. It must be certain that it is gone: from
+ * now on another server can get /home. */
+export async function recordLostServer(instance: string): Promise<void> {
+  await releaseCloudVolumeInstance(
+    instance,
+    "server-lost",
+    () => true,
+    (v, db) => recordCloudVolumeEvent(givenUp(v, instance, "server-lost"), db),
+  );
+}
+
 function givenUp(
   v: CloudVolume,
   instance: string,
-  because: "discarded" | "no-credit",
+  because: GivenUpBecause,
 ): CloudVolumeAuditEvent {
   const discarded = because === "discarded";
   return {
@@ -560,6 +574,7 @@ function givenUp(
       last_good_save_at: lastGoodSaveAt(v)?.toISOString() ?? null,
       shown_save_at: v.discard_shown_save_at?.toISOString() ?? null,
       unpaid_ms: v.unpaid_ms,
+      ...(because === "server-lost" ? { because } : {}),
     },
   };
 }

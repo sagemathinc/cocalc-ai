@@ -27,6 +27,10 @@ import getLogger from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
 import {
+  conditionAlert,
+  conditionCleared,
+} from "@cocalc/server/hosts/condition-alert";
+import {
   parseCloudHomeBuckets,
   type CloudHomeBucket,
 } from "@cocalc/util/consts/cloud-home-buckets";
@@ -42,6 +46,15 @@ const logger = getLogger("server:compute:cloud-home:buckets");
 /** A check older than this no longer counts. The check is meant to run every
  * hour, so this outlasts a day of failed ones. */
 export const BUCKET_CHECK_MAX_AGE_MS = 26 * 60 * 60_000;
+
+/** Each listed bucket is checked again once its last result is this old. */
+const CHECK_EVERY_MS = 60 * 60_000;
+/** Admins are told once a bucket has had no complete check for this long, */
+const UNCHECKED_ALERT_MS = 3 * 60 * 60_000;
+/** but only after this process has seen it so for a while: a bucket that was just
+ * listed, or a site that was down, gets its check first. */
+const UNCHECKED_GRACE_MS = 15 * 60_000;
+export const BUCKET_ALERT_SUBJECT = "Cloud /home buckets need attention";
 
 const TIMEOUT_MS = 20_000;
 
@@ -180,7 +193,8 @@ const TRANSITIONS: Record<string, Form> = {
 const LIFECYCLE_PARTS: Record<string, Form> = {
   id: isString,
   enabled: isBoolean,
-  conditions: object({ prefix: isString }),
+  // (documented as required, but a rule for the whole bucket has none)
+  conditions: object({}, { prefix: isString }),
 };
 const isLifecycleRule = object(LIFECYCLE_PARTS, TRANSITIONS);
 
@@ -295,10 +309,9 @@ export interface CheckedBucket extends CloudHomeBucket {
 /** Reads every listed bucket and records the results for this bay. One that can't
  * be read whole, with nothing wrong in the rest, keeps its last result, good or
  * bad, until that expires. Undefined, and nothing is read, while another check runs
- * on this bay: that one reports. Throws if the list is malformed.
- * So it can end without a result, or hang: whatever runs it every hour must also
- * alert if no check of this bay was completed lately. And it must look at the stored
- * checked_at too: a result that came too late to be stored is still returned. */
+ * on this bay. Throws if the list is malformed.
+ * So it can end without a result, or hang, and a result that came too late to be
+ * stored is still returned: alertCloudHomeBuckets looks at what is stored. */
 export async function checkCloudHomeBuckets({
   fetch_impl = fetch,
 }: { fetch_impl?: typeof fetch } = {}): Promise<CheckedBucket[] | undefined> {
@@ -366,6 +379,91 @@ async function checkBucket(
     ],
   );
   return { ...entry, problems, ...(unread.length && { unread }) };
+}
+
+/** The last stored result of a listed bucket, if it is for the same account and
+ * location, and its age. */
+async function lastResults({
+  account_id,
+  buckets,
+}: BucketSettings): Promise<
+  { bucket: string; problems?: string[]; age_ms: number }[]
+> {
+  const { rows } = await getPool().query<{
+    bucket: string;
+    region: string;
+    problems: string[];
+    age_ms: number;
+  }>(
+    `SELECT bucket, region, problems,
+            (EXTRACT(EPOCH FROM NOW() - checked_at) * 1000)::float8 AS age_ms
+       FROM compute_cloud_volume_buckets
+      WHERE account_id=$1 AND bucket=ANY($2)`,
+    [account_id, buckets.map(({ bucket }) => bucket)],
+  );
+  return buckets.map(({ bucket, region }) => {
+    const row = rows.find((r) => r.bucket === bucket && r.region === region);
+    return {
+      bucket,
+      problems: row?.problems,
+      age_ms: row?.age_ms ?? Infinity,
+    };
+  });
+}
+
+/** For a maintenance task of every hub, every few minutes: checks the buckets once
+ * an hour, and one that was just listed at the next pass. */
+export async function checkCloudHomeBucketsWhenDue(
+  opts: { fetch_impl?: typeof fetch } = {},
+): Promise<CheckedBucket[] | undefined> {
+  const last = await lastResults(await bucketSettings());
+  if (!last.some(({ age_ms }) => age_ms >= CHECK_EVERY_MS)) return;
+  return await checkCloudHomeBuckets(opts);
+}
+
+/** since when this process has seen a bucket without a recent result */
+const uncheckedSince = new Map<string, number>();
+
+/** Alerts while a listed bucket isn't as required or has no recent complete check,
+ * or the list can't be read. From the stored results alone, so also if the check
+ * hangs or always fails: a maintenance task of its own. Returns what is wrong.
+ * Throws if no admin can be told. */
+export async function alertCloudHomeBuckets(): Promise<string[]> {
+  const wrong: string[] = [];
+  let settings: BucketSettings | undefined;
+  try {
+    settings = await bucketSettings();
+  } catch (err) {
+    wrong.push(`managed_vm_home_buckets: ${(err as Error).message}`);
+  }
+  for (const last of settings ? await lastResults(settings) : []) {
+    const { bucket, problems, age_ms } = last;
+    if (problems?.length) wrong.push(`${bucket}: ${problems.join("; ")}`);
+    if (age_ms < UNCHECKED_ALERT_MS) {
+      uncheckedSince.delete(bucket);
+      continue;
+    }
+    const since = uncheckedSince.get(bucket) ?? Date.now();
+    uncheckedSince.set(bucket, since);
+    if (Date.now() - since >= UNCHECKED_GRACE_MS) {
+      wrong.push(`${bucket}: not checked completely for more than 3 hours`);
+    }
+  }
+  if (!wrong.length) {
+    await conditionCleared(BUCKET_ALERT_SUBJECT);
+    return wrong;
+  }
+  await conditionAlert({
+    subject: BUCKET_ALERT_SUBJECT,
+    body: [
+      ...wrong.map((line) => `- ${line}`),
+      "",
+      "No new cloud /home is placed in a bucket that isn't as required, or that wasn't checked for 26 hours. The hub's log says why a check failed. See docs/managed-vm-cloud-home.md, Buckets.",
+    ].join("\n"),
+    reminderMinutes: 24 * 60,
+    required: true,
+  });
+  return wrong;
 }
 
 // ---- placing a new volume
