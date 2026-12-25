@@ -22,6 +22,7 @@ import type {
   LookupComputeVmFundingRequest,
   ComputeVmFallbackDecision,
   CheckComputeVmFundingRequest,
+  ReadComputeVmFundingRequest,
   SettleComputeVmFundingRequest,
   ComputeVmFundingBinding,
   ComputeVmFundingSettlement,
@@ -3932,6 +3933,8 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "saveVmHome"
+  | "stopVmWithoutSaving"
   | "extendVmAutoStop"
   | "deleteVm"
   | "setVmTtl"
@@ -4024,6 +4027,9 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
     | import("@cocalc/util/compute-notifications").ComputeResourceReceipt
     | undefined
   >;
+  computeFundingReceiveCloudHomeNotice: (
+    opts: import("@cocalc/util/cloud-home-notices").CloudHomeNotice,
+  ) => Promise<void>;
   computeFundingGetOwnedPools: (opts: {
     account_id: string;
   }) => Promise<
@@ -4061,7 +4067,7 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
     opts: LookupComputeVmFundingRequest,
   ) => Promise<ComputeVmFundingBinding | null>;
   getComputeVmFallbackDecision: (
-    opts: Pick<CheckComputeVmFundingRequest, "account_id" | "binding">,
+    opts: ReadComputeVmFundingRequest,
   ) => Promise<ComputeVmFallbackDecision>;
   checkComputeVmFunding: (
     opts: CheckComputeVmFundingRequest,
@@ -8202,6 +8208,8 @@ export function createInterBayAccountLocalClient({
       computeFundingClient.computeFundingPersonalVmHandoff(opts),
     computeFundingReceiveResourceNotice: (opts) =>
       computeFundingClient.computeFundingReceiveResourceNotice(opts),
+    computeFundingReceiveCloudHomeNotice: (opts) =>
+      computeFundingClient.computeFundingReceiveCloudHomeNotice(opts),
     computeFundingGetCourseVmRecommendations: (opts) =>
       computeFundingClient.computeFundingGetCourseVmRecommendations(opts),
     computeFundingSetCourseVmRecommendations: (opts) =>
@@ -8779,6 +8787,8 @@ export function createInterBayAccountLocalHandler({
           impl.computeFundingPersonalVmHandoff(opts),
         computeFundingReceiveResourceNotice: (opts) =>
           impl.computeFundingReceiveResourceNotice(opts),
+        computeFundingReceiveCloudHomeNotice: (opts) =>
+          impl.computeFundingReceiveCloudHomeNotice(opts),
         computeFundingGetCourseVmRecommendations: (opts) =>
           impl.computeFundingGetCourseVmRecommendations(opts),
         computeFundingSetCourseVmRecommendations: (opts) =>

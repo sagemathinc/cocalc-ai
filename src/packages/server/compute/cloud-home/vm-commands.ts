@@ -19,7 +19,11 @@ import {
   markFolderCommand,
   type GuardedFolder,
 } from "./vm-home-guard";
-import { SB_CLOUD_RUN_DIR } from "./vm-secrets";
+import {
+  removeVmSecretsCommand,
+  SB_CLOUD_RUN_DIR,
+  withVmSecretsCommand,
+} from "./vm-secrets";
 import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
 import {
   useCloudVolumeInit,
@@ -91,6 +95,85 @@ function sbCloud(v: SbCloudVolume, args: string[]): string {
   return `env ${envFor(v)} ${SB_CLOUD_BIN} ${args.join(" ")}`;
 }
 
+/** Exit codes of sbCloudRunCommand itself (sb-cloud's are 0-5): an earlier run hasn't
+ * ended in time, or this one. */
+export const EARLIER_RUN_EXIT = 96;
+export const RUN_TIME_OVER_EXIT = 124;
+
+/** argv: <lock file> <seconds> <command> <command that cleans up>.
+ * Not flock(1) and timeout(1): the timeout of newer Ubuntu images ends only the shell
+ * it started, and what that started goes on. */
+const RUN_PROGRAM = String.raw`
+import fcntl, os, signal, subprocess, sys, time
+lock, seconds, command, cleanup = sys.argv[1:5]
+end = time.monotonic() + float(seconds)
+# all that is started here has the lock too, so it is held until the last one ends
+fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+os.set_inheritable(fd, True)
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= end:
+            sys.exit(${EARLIER_RUN_EXIT})
+        time.sleep(0.2)
+run = subprocess.Popen(["sh", "-c", command], close_fds=False, preexec_fn=os.setpgrp)
+try:
+    code = run.wait(max(1, end - time.monotonic()))
+except subprocess.TimeoutExpired:
+    os.killpg(run.pid, signal.SIGKILL)
+    run.wait()
+    code = ${RUN_TIME_OVER_EXIT}
+subprocess.run(["sh", "-c", cleanup], stdin=subprocess.DEVNULL,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(code if code >= 0 else 128 - code)
+`;
+
+/** One whole run of sb-cloud on the VM: its secrets (from stdin), `command`, and the
+ * secrets' removal.
+ * It ends by itself after `seconds`, wherever it is: HEAD moves in one step. The hub's
+ * SSH client can be gone before, and then nothing else ends it. It starts only once an
+ * earlier run has ended, and waits for that as part of its time: two at once would take
+ * each other's secrets away, and the later push would find another save than the one it
+ * is based on. An earlier one isn't ended early, because what it saves is needed too. */
+export function sbCloudRunCommand(
+  role: CloudVolumeRole,
+  command: string,
+  seconds: number,
+): string {
+  return oneAtATime(
+    role,
+    // (in the same session as the secrets: see withVmSecretsCommand)
+    withVmSecretsCommand(role, command),
+    removeVmSecretsCommand(role),
+    seconds,
+  );
+}
+
+function oneAtATime(
+  role: CloudVolumeRole,
+  command: string,
+  cleanup: string,
+  seconds: number,
+): string {
+  return [
+    "python3 -I -c",
+    shellQuote(RUN_PROGRAM),
+    `${SB_CLOUD_STATE_HOME}/${requireCloudVolumeRole(role)}/run.lock`,
+    `${Math.max(1, Math.floor(seconds))}`,
+    shellQuote(command),
+    shellQuote(cleanup),
+  ].join(" ");
+}
+
+/** Waits until no run of sb-cloud is left on the VM: exits 0 then, and EARLIER_RUN_EXIT
+ * if one still runs after `seconds`. */
+export const sbCloudRunsEndedCommand = (
+  role: CloudVolumeRole,
+  seconds: number,
+): string => oneAtATime(role, "true", "true", seconds);
+
 /** Where a restore of the role is recorded on the VM (vm-home-guard.ts). */
 function restoreMark(role: CloudVolumeRole): string {
   return `${SB_CLOUD_STATE_HOME}/restored-${requireCloudVolumeRole(role)}.json`;
@@ -102,6 +185,9 @@ export function sbCloudCommand(
   opts: SbCloudVolume & {
     /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
     op: "pull" | "status" | "head";
+    /** pull: the hub has checked that it fits the disk. sb-cloud's own check counts
+     * the holes of sparse files, so it can refuse what does fit */
+    fits?: boolean;
   },
 ): string {
   switch (opts.op) {
@@ -110,7 +196,14 @@ export function sbCloudCommand(
       // the half-restored folder must not pass for a restored one.
       return `rm -f -- ${shellQuote(restoreMark(opts.role))} && ${sbCloud(
         opts,
-        ["pull", "--json", "--progress", "--to", shellQuote(CLOUD_HOME_FOLDER)],
+        [
+          "pull",
+          "--json",
+          "--progress",
+          ...(opts.fits ? ["--no-space-check"] : []),
+          "--to",
+          shellQuote(CLOUD_HOME_FOLDER),
+        ],
       )}`;
     case "status":
       return sbCloud(opts, ["status", "--json", shellQuote(CLOUD_HOME_FOLDER)]);

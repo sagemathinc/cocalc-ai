@@ -96,6 +96,8 @@ export type SbCloudOutcome =
   | {
       kind: "ok";
       head?: { generation?: number; snapshot?: string };
+      /** a push found nothing new to save: `head` is an earlier save */
+      unchanged?: true;
       /** a push's new data, from its --json summary (data_added) */
       added?: number;
     }
@@ -121,6 +123,8 @@ export type SbCloudOutcome =
   /** sb-cloud doesn't know the arguments (exit 2): the wrong build, or our
    * mistake. Every run would fail the same way. */
   | { kind: "bad-arguments"; message: string }
+  /** a pull found that the save doesn't fit the disk, and changed nothing */
+  | { kind: "too-big" }
   /** The result is missing: stdout was cut (VmShellResult), whatever the exit
    * code, or it isn't sb-cloud's JSON though it exited 0. Never a success, though
    * a push may have saved. Running it again would print as much again: a person
@@ -250,7 +254,9 @@ export function classifySbCloudResult(
     json.head.generation >= 0
       ? { generation: json.head.generation, snapshot: json.head.snapshot }
       : undefined;
-  // a push's summary: only the one number, and only if well-formed
+  // a push's summary: only the one number, and only if well-formed. (Its
+  // total_bytes_processed isn't what the files need on a disk: a file with two hard
+  // links counts twice, and a sparse one with its holes.)
   const dataAdded = json.summary?.data_added;
   const added =
     Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
@@ -267,6 +273,7 @@ export function classifySbCloudResult(
   if (json.refused === "empty-folder" || json.refused === "folder-gone") {
     return { kind: json.refused };
   }
+  if (json.too_big !== undefined) return { kind: "too-big" };
   const problem = keyProblem(json);
   if (problem && result.exit_code !== SB_CLOUD_EXIT.usage) {
     return { kind: "key-problem", problem };
@@ -283,7 +290,12 @@ export function classifySbCloudResult(
   if (result.exit_code === SB_CLOUD_EXIT.ok && wrong !== "failed") {
     if (!parsed) return { kind: "no-result" };
     if (wrong === "emptied") return { kind: "emptied", head };
-    return added == null ? { kind: "ok", head } : { kind: "ok", head, added };
+    return {
+      kind: "ok",
+      head,
+      ...(json.unchanged === true ? { unchanged: true as const } : {}),
+      ...(added == null ? {} : { added }),
+    };
   }
   // Only stderr, sanitized as a whole BEFORE anything else looks at it;
   // then only its last few non-JSON lines are kept. stdout (--json) and the
@@ -420,10 +432,10 @@ export function parseSbCloudHead(
   return { kind: "unknown" };
 }
 
-/** A push is confirmed only if it reports a HEAD newer than the one the
- * VM restored from (or pushed last). sb-cloud makes a new generation with every
- * push that succeeds, also when no file changed: a success without one isn't a
- * save. */
+/** Whether a push made a new version: it reports a HEAD newer than the one the
+ * VM restored from (or pushed last). One that found nothing new to save says
+ * `unchanged` instead, and names the same HEAD: confirmCloudVolumeSave decides
+ * whether that is so. */
 export function pushConfirmed(
   outcome: SbCloudOutcome,
   previousGeneration: number | undefined,

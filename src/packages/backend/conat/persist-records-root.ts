@@ -15,6 +15,9 @@
 // restorable tree:
 //   bay:          ${COCALC_BAY_STATE_DIR}/persist-durability
 //   project host: ${COCALC_DATA}/persist-durability
+//   CoCalc Lite/Plus: <its data dir>/persist-durability, named by a call
+//                 (persist-durability.ts, usePersistRecordsForLite), never by
+//                 the environment.  See LITE below.
 // A boot dir of another boot is ignored (and pruned): that is what a reboot
 // did to the tmpfs.
 //
@@ -40,6 +43,16 @@
 //      empty, else refuse (its records belong to this boot);
 //   6. other boots' dirs are pruned (well-formed ids only, no symlink
 //      followed, bounded); a failed delete is logged, never "absent".
+//
+// LITE: one person's server on their own machine, which runs no project
+// containers: whoever can reach the records can already do everything that
+// person can.  The folders above ours are the person's (group-writable with
+// umask 002, a link, /tmp), so of rule 2 only our own folders are checked: the
+// base, records/ and the boot dir (ours, a real directory, no rights for others;
+// setgid is ignored) and the state dir (root's or ours, not group/other-
+// writable).  Rule 3 has nothing to check, and rule 5 no records to find.  In
+// rule 4 the token in both markers and the sentinel decides, not dev/ino, which
+// may change when the same folder is mounted again.
 //
 // The sentinel token is never published (diagnostics carry the path, dev/ino
 // and the T1 result only), and it is not kept in the result.
@@ -106,7 +119,7 @@ export interface RecordsGate {
   // refusal: a stable code and a human reason (never the token)
   code?: string;
   reason?: string;
-  role?: "bay" | "project-host" | "explicit";
+  role?: "bay" | "project-host" | "explicit" | "lite";
   base?: string;
   // the post-reboot state dir (marker copy B) this process uses
   state_dir?: string;
@@ -114,6 +127,8 @@ export interface RecordsGate {
   root?: string;
   root_dev?: string;
   root_ino?: string;
+  // lite only: the boot dir has another dev/ino than when it was made
+  moved?: boolean;
   // "pass", "fail: <component>: <why>", or "not-run"
   t1: string;
   // this start created the boot dir: a new boot, or the migration
@@ -141,6 +156,9 @@ export interface GateOptions {
   sleep?: (ms: number) => void;
   // unit tests of the gate only (never from env): the T1 walk starts here
   walkFrom?: string;
+  // the records base of CoCalc Lite (LITE above): then neither the base nor
+  // what is checked depends on the environment
+  liteBase?: string;
 }
 
 class Refuse extends Error {
@@ -278,8 +296,13 @@ function t1Walk(
   }
 }
 
-// one of ours, exactly: a real directory, our uid, mode 0700
-function ownPrivateDir(fs: GateFs, path: string, uid: number): string | undefined {
+// one of ours, exactly: a real directory, our uid, mode 0700 (of mask)
+function ownPrivateDir(
+  fs: GateFs,
+  path: string,
+  uid: number,
+  mask = 0o7777,
+): string | undefined {
   let st: nodeFs.BigIntStats;
   try {
     st = fs.lstatSync(path, { bigint: true });
@@ -289,9 +312,26 @@ function ownPrivateDir(fs: GateFs, path: string, uid: number): string | undefine
   if (st.isSymbolicLink()) return "symlink";
   if (!st.isDirectory()) return "not a directory";
   if (Number(st.uid) !== uid) return `owned by uid ${Number(st.uid)}, not ${uid}`;
-  const mode = Number(st.mode) & 0o7777;
+  const mode = Number(st.mode) & mask;
   if (mode !== 0o700) return `mode ${mode.toString(8)}, not 700`;
   return undefined;
+}
+
+// Lite: path is created if missing, with what is missing above it, which isn't
+// checked.
+function ensureDirs(fs: GateFs, path: string): void {
+  const parts = path.split("/").filter((x) => x);
+  for (let i = 1; i <= parts.length; i++) {
+    const p = "/" + parts.slice(0, i).join("/");
+    try {
+      ensureDir(fs, p);
+    } catch (err) {
+      throw new Refuse(
+        "t1_failed",
+        `fail: ${p}: missing and can't be created (${errCode(err) ?? err})`,
+      );
+    }
+  }
 }
 
 // The roots a project container can see, resolved the way the mount builder
@@ -714,6 +754,7 @@ function createBootDir(
   stateDir: string,
   uid: number,
   token: string,
+  modeMask?: number,
 ): nodeFs.BigIntStats {
   try {
     fs.mkdirSync(bootDir, { mode: 0o700 });
@@ -723,7 +764,7 @@ function createBootDir(
     }
     throw new Refuse("records_write_failed", `mkdir ${bootDir}: ${errCode(err) ?? err}`);
   }
-  const why = ownPrivateDir(fs, bootDir, uid);
+  const why = ownPrivateDir(fs, bootDir, uid, modeMask);
   if (why != null) throw new Refuse("t1_failed", `fail: ${bootDir}: ${why}`);
   let st: nodeFs.BigIntStats;
   try {
@@ -747,8 +788,14 @@ function createBootDir(
   return st;
 }
 
-function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir?: string }, out: RecordsGate): void {
-  const { env, fs, uid } = opts;
+function evaluateOnce(
+  opts: Required<Omit<GateOptions, "stateDir" | "liteBase">> &
+    Pick<GateOptions, "stateDir" | "liteBase">,
+  out: RecordsGate,
+): void {
+  const { env, fs, uid, liteBase } = opts;
+  const lite = liteBase != null;
+  const modeMask = lite ? 0o777 : undefined;
   out.overrides = [];
   out.t1 = "not-run";
   delete out.root;
@@ -756,10 +803,11 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
   delete out.root_ino;
   delete out.new_boot;
   delete out.migrated;
+  delete out.moved;
 
   // overrides: tests only, and visible
   let testPaths = false;
-  if (env[TEST_PATHS_OVERRIDE]) {
+  if (!lite && env[TEST_PATHS_OVERRIDE]) {
     if (env[TEST_PATHS_OVERRIDE] !== "1" || !env.COCALC_TEST_MODE) {
       throw new Refuse(
         "override_refused",
@@ -769,9 +817,11 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
     testPaths = true;
     out.overrides.push(TEST_PATHS_OVERRIDE);
   }
-  if (env[BASE_OVERRIDE]) out.overrides.push(BASE_OVERRIDE);
+  if (!lite && env[BASE_OVERRIDE]) out.overrides.push(BASE_OVERRIDE);
 
-  const resolved = resolveRecordsBase(env);
+  const resolved = lite
+    ? { base: liteBase, role: "lite" as const }
+    : resolveRecordsBase(env);
   if (resolved == null) {
     throw new Refuse(
       "records_base_unknown",
@@ -808,17 +858,29 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
 
   // 2. T1: the base, then copy B's dir
   try {
-    t1Walk(fs, base, uid, !testPaths, opts.walkFrom);
-    const whyBase = ownPrivateDir(fs, base, uid);
+    if (lite) {
+      ensureDirs(fs, base);
+    } else {
+      t1Walk(fs, base, uid, !testPaths, opts.walkFrom);
+    }
+    const whyBase = ownPrivateDir(fs, base, uid, modeMask);
     if (whyBase != null) throw new Refuse("t1_failed", `fail: ${base}: ${whyBase}`);
-    t1Walk(fs, stateDir, uid, !testPaths, opts.walkFrom);
+    if (lite) {
+      ensureDirs(fs, stateDir);
+      const whyState = t1Component(fs, stateDir, uid);
+      if (whyState != null) {
+        throw new Refuse("t1_failed", `fail: ${stateDir}: ${whyState}`);
+      }
+    } else {
+      t1Walk(fs, stateDir, uid, !testPaths, opts.walkFrom);
+    }
   } catch (err) {
     if (err instanceof Refuse) out.t1 = err.message;
     throw err;
   }
 
   // 3. R-c: not reachable from a project
-  if (!testPaths) {
+  if (!testPaths && !lite) {
     checkProjectReachability(fs, base, env, opts.dataDir, "records base");
     // the state dir holds marker copy B, with the token (SA 4306 A3)
     checkProjectReachability(fs, stateDir, env, opts.dataDir, "state dir");
@@ -831,7 +893,7 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
     out.t1 = `fail: ${recordsDir}: missing and can't be created (${errCode(err) ?? err})`;
     throw new Refuse("t1_failed", out.t1);
   }
-  const whyRecords = ownPrivateDir(fs, recordsDir, uid);
+  const whyRecords = ownPrivateDir(fs, recordsDir, uid, modeMask);
   if (whyRecords != null) {
     out.t1 = `fail: ${recordsDir}: ${whyRecords}`;
     throw new Refuse("t1_failed", out.t1);
@@ -849,7 +911,7 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
     }
   }
   if (bootSt != null) {
-    const why = ownPrivateDir(fs, bootDir, uid);
+    const why = ownPrivateDir(fs, bootDir, uid, modeMask);
     if (why != null) {
       out.t1 = `fail: ${bootDir}: ${why}`;
       throw new Refuse("t1_failed", out.t1);
@@ -914,7 +976,7 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
     }
     // the first start of this code on this host: the legacy gate, then the
     // one-time flag (durably), then a new boot dir
-    legacyGate(fs, legacyRunDir(env));
+    if (!lite) legacyGate(fs, legacyRunDir(env));
     try {
       writeDurable(
         fs,
@@ -925,7 +987,7 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
     } catch (err) {
       throw new Refuse("records_write_failed", `migration flag ${flagPath}: ${errCode(err) ?? err}`);
     }
-    rootSt = createBootDir(fs, recordsDir, bootDir, bootId, base, stateDir, uid, opts.token());
+    rootSt = createBootDir(fs, recordsDir, bootDir, bootId, base, stateDir, uid, opts.token(), modeMask);
     out.migrated = true;
     out.new_boot = true;
   } else if (marker.boot_id !== bootId) {
@@ -937,7 +999,7 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
         true,
       );
     }
-    rootSt = createBootDir(fs, recordsDir, bootDir, bootId, base, stateDir, uid, opts.token());
+    rootSt = createBootDir(fs, recordsDir, bootDir, bootId, base, stateDir, uid, opts.token(), modeMask);
     out.new_boot = true;
   } else {
     // rows 3-5: the marker is of this boot
@@ -948,10 +1010,13 @@ function evaluateOnce(opts: Required<Omit<GateOptions, "stateDir">> & { stateDir
       );
     }
     if (`${bootSt.dev}` !== marker.dev || `${bootSt.ino}` !== marker.ino) {
-      throw new Refuse(
-        "records_root_replaced",
-        `${bootDir} is not the directory the marker names (dev/ino changed)`,
-      );
+      if (!lite) {
+        throw new Refuse(
+          "records_root_replaced",
+          `${bootDir} is not the directory the marker names (dev/ino changed)`,
+        );
+      }
+      out.moved = true; // (the sentinel decides)
     }
     // (the sentinel is written before either marker copy: never transient)
     const sentinel = readStrict(fs, posix.join(bootDir, SENTINEL_NAME), uid);
@@ -1065,6 +1130,7 @@ export function evaluateRecordsGate(options: GateOptions = {}): RecordsGate {
     retryMs: options.retryMs ?? GATE_RETRY_MS,
     sleep: options.sleep ?? sleepSync,
     walkFrom: options.walkFrom ?? "/",
+    liteBase: options.liteBase,
   };
   const out: RecordsGate = { ok: false, t1: "not-run", overrides: [] };
   for (let attempt = 0; ; attempt++) {
