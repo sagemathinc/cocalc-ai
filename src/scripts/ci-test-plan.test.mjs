@@ -94,13 +94,14 @@ test("groups affected tests into controlled lanes", () => {
   });
   assert.equal(plan.mode, "affected");
   assert.deepEqual(plan.lanes, [
-    { lane: "server-1", packages: "server", shard: "1/3" },
-    { lane: "server-2", packages: "server", shard: "2/3" },
+    { lane: "server-1", packages: "server", shard: "1/4" },
+    { lane: "server-2", packages: "server", shard: "2/4" },
+    { lane: "server-3", packages: "server", shard: "3/4" },
     {
-      lane: "server-3",
+      lane: "server-4",
       packages: "server",
-      shard: "3/3",
-      cache_fallback_lane: "server-2",
+      shard: "4/4",
+      cache_fallback_lane: "server-3",
     },
     {
       lane: "frontend-1",
@@ -140,7 +141,7 @@ test("full plans retain every test-bearing workspace", () => {
   for (const name of plan.selectedPackages) {
     assert.equal(
       scheduled.filter((packageName) => packageName === name).length,
-      name === "server" ? 3 : name === "frontend" ? 2 : 1,
+      name === "server" ? 4 : name === "frontend" ? 2 : 1,
       name,
     );
   }
@@ -171,7 +172,7 @@ test("isolates Conat without expanding affected selection", () => {
 test("shards cover each heavy package exactly once and retain warm cache fallbacks", () => {
   const plan = createPlan({ workspaces, full: true });
   for (const [name, count] of [
-    ["server", 3],
+    ["server", 4],
     ["frontend", 2],
   ]) {
     const lanes = plan.lanes.filter(({ packages }) => packages === name);
@@ -180,10 +181,10 @@ test("shards cover each heavy package exactly once and retain warm cache fallbac
       Array.from({ length: count }, (_, index) => `${index + 1}/${count}`),
     );
   }
-  assert.equal(plan.lanes.length, 8);
+  assert.equal(plan.lanes.length, 9);
   assert.equal(
-    plan.lanes.find(({ lane }) => lane === "server-3").cache_fallback_lane,
-    "server-2",
+    plan.lanes.find(({ lane }) => lane === "server-4").cache_fallback_lane,
+    "server-3",
   );
   assert.ok(
     plan.lanes

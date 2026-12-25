@@ -121,12 +121,12 @@ export function createPlan({
     .sort();
   const lanes = [];
   if (selectedSet.delete("server")) {
-    for (let index = 1; index <= 3; index++) {
+    for (let index = 1; index <= 4; index++) {
       lanes.push({
         lane: `server-${index}`,
         packages: "server",
-        shard: `${index}/3`,
-        ...(index === 3 ? { cache_fallback_lane: "server-2" } : {}),
+        shard: `${index}/4`,
+        ...(index === 4 ? { cache_fallback_lane: "server-3" } : {}),
       });
     }
   }
