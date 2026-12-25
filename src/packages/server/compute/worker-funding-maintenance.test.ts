@@ -28,6 +28,10 @@ import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import * as volumeFunding from "./funding/volume-funding";
 import * as personalStopped from "./funding/personal-stopped";
 
+jest.mock("./funding/unpaid-delete", () => ({
+  ...jest.requireActual("./funding/unpaid-delete"),
+  checkUnpaidDelete: async () => "go",
+}));
 jest.mock("./db");
 jest.mock("./provider");
 jest.mock("./config");
