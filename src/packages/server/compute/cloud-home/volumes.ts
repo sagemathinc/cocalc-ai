@@ -1128,6 +1128,26 @@ export async function confirmCloudVolumeSave(
     : notSaved("head-moved");
 }
 
+/** A push was refused because the volume had changed since it began (exit 3). Whether that
+ * was another save. If not, only how the storage is laid out has changed, and the next push
+ * is like any other. */
+export async function otherSaveSince(
+  start: CloudVolumePushStart,
+  volume: CloudVolume,
+  readHead: ReadHead = readCloudVolumeHeadOnHub,
+): Promise<"yes" | "no" | "unknown"> {
+  const push = pushStarts.afterUse(start);
+  const r2 = await readHead(volume);
+  if (!push || r2.kind === "unknown") return "unknown";
+  if (r2.kind === "none") return "yes";
+  return sameHead(r2, {
+    generation: push.head_generation,
+    snapshot: push.head_snapshot,
+  })
+    ? "no"
+    : "yes";
+}
+
 /** One more try on this server that led to nothing. */
 const oneMore = (volume: CloudVolume, instance: string) => ({
   attempts: volume.attempts_instance === instance ? volume.attempts + 1 : 1,

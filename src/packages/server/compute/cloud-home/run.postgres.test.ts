@@ -37,6 +37,7 @@ import {
   nextSaveAt,
   SAVE_INTERVAL_MS,
   SAVE_OVERDUE_MS,
+  SAVE_RETRY_MS,
 } from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
 import { runCloudStorageMeter } from "./storage-meter";
@@ -894,6 +895,58 @@ describe("saving", () => {
       save_waits_for: "operator",
       head_generation: 1,
     });
+  });
+
+  /** A push that is refused as the volume has changed since it began. */
+  const CHANGED = { push: { exit: 3, stdout: '{"error":"stale"}' } };
+
+  test("refused, but HEAD is still the last save: an ordinary failure, tried again soon", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt", "new");
+    volume.say(CHANGED);
+    for (const trigger of ["timer", "owner", "timer"] as const) {
+      expect(await saveCloudHome(server, trigger)).toEqual({
+        kind: "failed",
+        message: expect.stringMatching(/tidied up.*saved again soon/),
+      });
+    }
+    const v = await volumeOf(vm);
+    expect(v).toMatchObject({ save_waits_for: null, attempts: 3 });
+    expect(cloudHomeSaveHealth(v)).toMatchObject({
+      lasting: false,
+      waits_for: null,
+    });
+    const again = nextSaveAt(v)!.valueOf() - v.last_push_error_at!.valueOf();
+    expect(again).toBe(SAVE_RETRY_MS);
+    volume.say({});
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.files).toEqual(["more.txt", "notes.txt"]);
+    expect(await volumeOf(vm)).toMatchObject({ attempts: 0, error: null });
+  });
+
+  test("refused, and HEAD can't be read: tried again too, and nobody hears of another save", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt", "new");
+    volume.say(CHANGED);
+    volume.hubReads = { kind: "unknown", reason: "opening" };
+    const { message } = (await saveCloudHome(server, "timer")) as any;
+    expect(message).toMatch(/couldn't be looked at/);
+    expect(message).not.toMatch(/somewhere else/);
+    expect(await volumeOf(vm)).toMatchObject({ save_waits_for: null });
+    volume.hubReads = undefined;
+    volume.say({});
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+  });
+
+  test("refused, and there is no save any more: a person has to look", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt", "new");
+    volume.say(CHANGED);
+    volume.hubReads = { kind: "none" };
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      kind: "failed",
+    });
+    expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "operator" });
   });
 
   test("an empty folder saved over the files needs a person", async () => {

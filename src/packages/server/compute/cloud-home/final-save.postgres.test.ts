@@ -27,7 +27,11 @@ import {
   type FinalSaveOptions,
   type FinalSaveResult,
 } from "./final-save";
-import { cloudHomeSaveHealth, lastGoodSaveAt } from "./policy";
+import {
+  cloudHomeSaveHealth,
+  FINAL_SAVE_RETRY_MS,
+  lastGoodSaveAt,
+} from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
 
 jest.mock("@cocalc/server/messages/admin-alert");
@@ -179,6 +183,30 @@ describe("a save that works", () => {
       "cloud_home_saved",
       "cloud_home_saved",
     ]);
+  });
+
+  test("a save that is refused because the storage was tidied up meanwhile: the next one is soon, and nobody is asked", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("late.txt", "new");
+    volume.say({ push: { exit: 3, stdout: '{"error":"stale"}' } });
+    const result: any = await finalSave(server);
+    expect(result).toMatchObject({ action: "keep-running" });
+    const v = await volumeOf(vm);
+    expect(v).toMatchObject({ save_waits_for: null, stop_attempts: 1 });
+    expect(result.try_again_at.valueOf() - v.stop_attempt_at!.valueOf()).toBe(
+      FINAL_SAVE_RETRY_MS,
+    );
+    expect(cloudHomeSaveHealth(v)).toMatchObject({
+      stop_fails: false,
+      lasting: false,
+    });
+    volume.say({});
+    await elapse(vm, 2 * MINUTE);
+    expect(await finalSave(server)).toMatchObject({
+      action: "stop",
+      because: "saved",
+    });
+    expect(volume.files).toEqual(["late.txt", "notes.txt"]);
   });
 
   test("a server that never had /home, or whose /home was deleted, has nothing to save", async () => {

@@ -89,6 +89,7 @@ import {
   getVmCloudVolume,
   homeBytesOf,
   lookAtCloudVolume,
+  otherSaveSince,
   parseCloudHomeInstance,
   recordCloudVolumeEmptied,
   recordCloudVolumeInitialized,
@@ -266,6 +267,13 @@ function checkEnd({ exit_code }: VmShellResult, timeoutMs: number) {
       );
   }
 }
+
+/** (for `explain`'s "stale", unless it was another save) */
+const CHANGED_MEANWHILE = {
+  no: "the storage was tidied up while /home was saved. It is saved again soon",
+  unknown:
+    "the storage changed while /home was saved, and couldn't be looked at. It is tried again",
+};
 
 const EMPTY = "/home is empty, and an empty /home isn't saved";
 
@@ -1078,6 +1086,13 @@ export async function saveCloudHome(
     }
     if (outcome.kind !== "ok") {
       await countUnconfirmedPush(id, instance, bytes_added);
+      if (outcome.kind === "stale") {
+        const other = await otherSaveSince(start, volume, readHead);
+        if (other !== "yes") {
+          // (tried again like any failure that may pass: nothing was saved over)
+          return await fail(CHANGED_MEANWHILE[other], null);
+        }
+      }
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
     const files_bytes = await sizeOfHome(
