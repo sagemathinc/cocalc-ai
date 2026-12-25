@@ -42,6 +42,11 @@ import {
   recordHarnessDiagnostic,
 } from "./harness-diagnostics";
 import {
+  CLAUDE_SDK_MESSAGE_METHOD,
+  harnessRetry,
+  type HarnessRetry,
+} from "./harness-retry";
+import {
   ACP_MAX_IMAGE_BYTES,
   ACP_MAX_TOTAL_IMAGE_BYTES,
   ACP_MAX_IMAGES,
@@ -186,7 +191,9 @@ export type HarnessEvent =
       type: "permission";
       toolCallId: string;
       outcome: "allowed" | "cancelled";
-    };
+    }
+  // The agent sends its last model request again (see harness-retry.ts).
+  | ({ type: "retry" } & HarnessRetry);
 
 const REQUEST_ACTIONS = {
   initialize: "start the agent runtime",
@@ -213,6 +220,9 @@ export function claudeAccountApiKeySessionMeta(
       ? { systemPrompt: { append: systemPromptAppend } }
       : {}),
     claudeCode: {
+      // Only its notice that a model request is sent again: otherwise the
+      // agent is silent meanwhile, which can take minutes.
+      emitRawSDKMessages: [{ type: "system", subtype: "api_retry" }],
       options: {
         // The pinned adapter resets Bedrock/Vertex when pinning a provider,
         // but does not yet reset Foundry. Settings env overrides process env.
@@ -441,6 +451,8 @@ export class AcpHarnessClient {
           if (method === CLAUDE_AUTH_STATUS_METHOD) {
             this.authStatus = params.authStatus;
             if (this.authStatus != null) this.finishAuthWait?.();
+          } else if (method === CLAUDE_SDK_MESSAGE_METHOD) {
+            void this.onSdkMessage(params);
           }
         },
         // The SDK's legacy adapter otherwise reports empty success for absent
@@ -1405,6 +1417,13 @@ export class AcpHarnessClient {
       });
     }
     return this.emit({ type: "update", update });
+  }
+
+  private onSdkMessage(params: Record<string, unknown>): Promise<void> {
+    if (!this.active || params.sessionId !== this.session?.sessionId)
+      return Promise.resolve();
+    const retry = harnessRetry(params.message);
+    return retry ? this.emit({ type: "retry", ...retry }) : Promise.resolve();
   }
 
   private emit(event: HarnessEvent): Promise<void> {
