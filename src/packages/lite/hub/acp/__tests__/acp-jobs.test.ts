@@ -2128,7 +2128,12 @@ describe("acp job queue ordering", () => {
 
   function rejectedModelJob(
     error = "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
-    paymentSource: "auto" | "subscription" | "account-api-key" = "auto",
+    paymentSource:
+      | "auto"
+      | "subscription"
+      | "subscription-credential"
+      | "account-api-key" = "auto",
+    credentialId?: string,
   ) {
     const request = {
       ...makeRequest({
@@ -2140,6 +2145,7 @@ describe("acp job queue ordering", () => {
       config: {
         model: "gpt-5.6-sol",
         paymentSource,
+        ...(credentialId ? { credentialId } : {}),
         reasoning: "ultra" as const,
         serviceTier: "fast" as const,
         workingDirectory: "/tmp",
@@ -2183,6 +2189,25 @@ describe("acp job queue ordering", () => {
       },
     });
     expect(resendCanceledAcpJob(options)).toBeUndefined();
+  });
+
+  it("retries a model rejection on the subscription the turn was admitted with", () => {
+    // What admission stores for every turn on a ChatGPT subscription.
+    const { request, options } = rejectedModelJob(
+      undefined,
+      "subscription-credential",
+      "subscription-1",
+    );
+    const retried = resendCanceledAcpJob(options);
+    expect(retried?.state).toBe("queued");
+    expect(decodeAcpJobRequest(retried!).config).toEqual({
+      ...request.config,
+      model: "gpt-5.6-terra",
+      paymentSource: "subscription-credential",
+      credentialId: "subscription-1",
+      reasoning: undefined,
+      serviceTier: "standard",
+    });
   });
 
   it("retries a failed job with only its funding changed", () => {

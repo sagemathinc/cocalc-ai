@@ -2584,7 +2584,9 @@ export function resendCanceledAcpJob({
     const request = decodeAcpJobRequest(current);
     if (
       request.config?.model !== modelRecovery.expected_model ||
-      ![undefined, "auto", "subscription"].includes(
+      // Admission stores a turn on a ChatGPT subscription as
+      // "subscription-credential", with the exact credential.
+      ![undefined, "auto", "subscription", "subscription-credential"].includes(
         request.config?.paymentSource,
       )
     )
