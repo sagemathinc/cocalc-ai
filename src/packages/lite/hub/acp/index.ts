@@ -8956,7 +8956,11 @@ async function executeAcpRequest({
           if (harness && failure?.kind === "sign-in" && failure.credential_id) {
             // Say which: Auto chose it, and it is otherwise only in the
             // activity log.
-            terminalFallbackError = `Claude refused the sign-in of ${claudeSubscriptionRef(failure.credential_id)}. ${terminalFallbackError}`;
+            const detail = `${(err as Error)?.message ?? err}`.replace(
+              /^Claude refused the subscription's sign-in\.\s*/,
+              "",
+            );
+            terminalFallbackError = `Claude refused the sign-in of ${claudeSubscriptionRef(failure.credential_id)}. ${detail}`;
             // On one chosen subscription: flags it in the payment settings
             // (the turn's end does not wait for that). Auto does so as it
             // picks another one.

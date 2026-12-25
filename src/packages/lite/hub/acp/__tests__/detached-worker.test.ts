@@ -1125,6 +1125,24 @@ describe("Auto (the Claude subscription pool)", () => {
       expect(`${text}`).not.toMatch(/max-[ab]/);
   });
 
+  it("says once that Claude refused the sign-in", async () => {
+    const { job } = await runPoolTurn({
+      pinned: true,
+      picks: [],
+      // As the harness client words it.
+      failWith: () =>
+        withTurnFailure(
+          new Error(
+            "Claude refused the subscription's sign-in. Check the agent activity to see what finished.",
+          ),
+          { kind: "sign-in", credential_id: A },
+        ),
+    });
+    expect(`${job.error}`).toBe(
+      `Claude refused the sign-in of ${ref(A)}. Check the agent activity to see what finished.`,
+    );
+  });
+
   it("pauses a turn on one chosen subscription, and says which to reconnect", async () => {
     const { held, picker, job } = await runPoolTurn({
       pinned: true,
