@@ -281,6 +281,69 @@ it.each([
   }
 });
 
+it("doesn't look again for work whose worker was lost after its look began", async () => {
+  const id = await fallenBackVm();
+  // (longer than the 10 minutes after which another worker takes the work)
+  await getPool().query(
+    `UPDATE compute_vms SET spot_recovery_policy='{"spot_probe_interval_minutes":30}' WHERE id=$1`,
+    [id],
+  );
+  look.mockResolvedValue(true);
+  await enqueueComputeReconciliation();
+  expect(await runWork(1)).toEqual(["reconcile"]);
+  // a worker takes the look, records it, and is lost
+  const [taken] = await claimComputeWork({ worker_id: "lost", limit: 1 });
+  expect(taken.action).toBe("probe_spot");
+  await lookedAgo(id, 11);
+  await getPool().query(
+    "UPDATE compute_resource_work SET locked_at=NOW() - interval '11 minutes' WHERE id=$1",
+    [taken.id],
+  );
+  expect(await runWork()).toEqual(["probe_spot"]);
+  expect(look).not.toHaveBeenCalled();
+  await expectUntouched(id, { state: "ready", desired_state: "running" });
+});
+
+it("starts it as Spot later, without another look, if the start finds no capacity", async () => {
+  const id = await fallenBackVm();
+  look.mockResolvedValue(true);
+  jest
+    .mocked(startProviderComputeVm)
+    .mockRejectedValueOnce(Error("ZONE_RESOURCE_POOL_EXHAUSTED"));
+  expect(await pass()).toEqual(["reconcile", "probe_spot"]);
+  expect(await read(id)).toMatchObject({
+    state: "recovering",
+    effective_pricing_model: "spot",
+  });
+  // the same work is tried again, and has nothing to do any more
+  await waitIsOver(id);
+  expect(await runWork()).toEqual(["probe_spot"]);
+  expect(startProviderComputeVm).toHaveBeenCalledTimes(1);
+  // the next pass has it started
+  expect(await pass()).toEqual(["reconcile"]);
+  await waitIsOver(id);
+  expect(await runWork()).toEqual(["start"]);
+  expect(startProviderComputeVm).toHaveBeenCalledTimes(2);
+  expect([instance, pricing]).toEqual(["running", "spot"]);
+  expect(await read(id)).toMatchObject({
+    state: "ready",
+    effective_pricing_model: "spot",
+  });
+  expect(look).toHaveBeenCalledTimes(1);
+});
+
+/** Work that waits, and the VM's next try, are due now. */
+async function waitIsOver(id: string) {
+  await getPool().query(
+    "UPDATE compute_resource_work SET not_before=NOW() WHERE resource_id=$1 AND state='queued'",
+    [id],
+  );
+  await getPool().query(
+    "UPDATE compute_vms SET spot_recovery_state=spot_recovery_state - 'next_retry_at' WHERE id=$1",
+    [id],
+  );
+}
+
 async function lookedAgo(id: string, minutes: number) {
   await getPool().query(
     `UPDATE compute_vms SET spot_recovery_state=spot_recovery_state ||

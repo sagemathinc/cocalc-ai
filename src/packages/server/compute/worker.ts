@@ -6215,13 +6215,18 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
   if (!mayReturnToSpot(vm)) return;
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
   // (recorded before the look, so that one that throws counts too. The next one
-  // is queued by a reconcile, once it is due)
-  const probing = await updateComputeVmIf(vm.id, mayReturnToSpot, (row) => ({
-    spot_recovery_state: {
-      ...(row.spot_recovery_state ?? {}),
-      last_probe_at: new Date().toISOString(),
-    },
-  }));
+  // is queued by a reconcile, once it is due. It isn't due if this same work was
+  // begun before, by a worker that was lost)
+  const probing = await updateComputeVmIf(
+    vm.id,
+    (row) => mayReturnToSpot(row) && spotProbeIsDue(row),
+    (row) => ({
+      spot_recovery_state: {
+        ...(row.spot_recovery_state ?? {}),
+        last_probe_at: new Date().toISOString(),
+      },
+    }),
+  );
   if (!probing.applied) return;
   const available = await probeProviderComputeSpot(probing.vm!);
   await renewCurrentComputeWorkLease();
