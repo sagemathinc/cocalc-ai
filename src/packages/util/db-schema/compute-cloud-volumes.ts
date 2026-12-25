@@ -146,7 +146,7 @@ Table({
     released_because: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "Why released_instance was released: 'saved' by its final push, or its unsaved changes were given up: 'discarded' (the owner agreed), 'no-credit' (nobody paid). Null: not by a final save.",
+      desc: "Why released_instance was released: 'saved' by its final push, or its unsaved changes were given up: 'discarded' (the owner agreed), 'no-credit' (nobody paid), 'server-lost' (the provider doesn't have it any more). Null: not by a final save.",
     },
     restore_failed_instance: {
       type: "string",

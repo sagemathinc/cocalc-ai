@@ -53,6 +53,29 @@ export async function withoutComputeWorkLease<T>(
   return await storage.exit(fn);
 }
 
+/** The work of these leases takes long, but only waits for a VM: a worker takes other
+ * work meanwhile. */
+const outsideSlots = new Set<string>();
+const MAX_OUTSIDE_SLOTS = 32;
+
+/** Runs fn, a part of the current work that can take an hour, like the restore of a
+ * large /home, without taking one of the worker's few slots for that time. The work
+ * keeps its lease, so nothing else works on its resource. */
+export async function outsideWorkSlots<T>(fn: () => Promise<T>): Promise<T> {
+  const id = storage.getStore()?.id;
+  if (!id || outsideSlots.has(id)) return await fn();
+  outsideSlots.add(id);
+  try {
+    return await fn();
+  } finally {
+    outsideSlots.delete(id);
+  }
+}
+
+/** How many more works than its slots a worker may have now. */
+export const extraWorkSlots = () =>
+  Math.min(outsideSlots.size, MAX_OUTSIDE_SLOTS);
+
 export function requireCurrentComputeWorkLease(): ComputeWorkLease | undefined {
   const lease = storage.getStore();
   if (lease?.lost) throw new ComputeWorkLeaseLostError();

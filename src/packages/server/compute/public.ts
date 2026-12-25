@@ -36,6 +36,7 @@ export function publicComputeVmMetadata(
     pending_alerts: _pendingAlerts,
     delivered_alerts: _deliveredAlerts,
     provider_create: _providerCreate,
+    cloud_home_server_scope: _cloudHomeServerScope,
     conflicting_instances: _conflictingInstances,
     pending_stop_settlement: _pendingStopSettlement,
     unconfirmed_stop: _unconfirmedStop,
