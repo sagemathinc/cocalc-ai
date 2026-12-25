@@ -2006,7 +2006,7 @@ async function deleteUnfundedVolume(
     if (!work) return;
     await updateComputeVolume(
       id,
-      { desired_state: "deleted", state: "deleting" },
+      { desired_state: "deleted", state: "deleting", error: null },
       { client },
     );
     await changeComputeVolumeEnforcement(

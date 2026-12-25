@@ -362,15 +362,21 @@ _Delete Unfunded Disks_ (`compute_vm_unfunded_deletion`, on by default) is for a
 that nobody pays for, also those of a course: while it is off, everything above holds as
 if both were off, and turning it on starts a new full period too.
 
-The setting is asked again before the provider is asked to delete a disk. If it was
-turned off since CoCalc ordered that, the order is taken back, and the VM or volume is as
-it was. A deletion that a person asked for goes on, and so does one at the date that the
+The setting is asked again when the work of an order begins, and for a volume once more
+right before the provider is asked. If it was turned off since CoCalc ordered that, the
+order is taken back, and the VM or volume is kept. A course's volume may have been detached
+from its VM by then: a person has to attach it again. A VM isn't looked at again after its
+work has begun, so one that is just being stopped to be deleted can still be deleted. A
+deletion that a person asked for goes on, and so does one at the date that the
 owner of a VM set for it.
 
 A hub of a version without this setting doesn't know that it is off. So don't run one any
 more once it is turned off; going back to such a version deletes unpaid disks again. What
 such a hub ordered and hadn't sent to the provider yet isn't carried out by a newer hub:
 the disk is kept, admins are told, and its owner gets the full time with all notices.
+After going back to such a version and forward again, don't change the setting before you
+have looked at the VMs and volumes whose `metadata` has `unpaid_delete`, and at the volumes
+in state `deleting`: the earlier hub may have asked the provider without a trace in the row.
 
 Also right before an order, the bay asks the seed, as described below for the course's
 setting. If the seed doesn't answer or has another value, nothing is ordered.

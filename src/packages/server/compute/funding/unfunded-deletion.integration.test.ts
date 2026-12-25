@@ -1961,6 +1961,38 @@ describe.each([
     },
   );
 
+  it.each(isVolume ? ["failed"] : ["failed", "worked"])(
+    "nobody says that it is back, if an earlier hub has tried this one's order meanwhile and that %s",
+    async (how) => {
+      const id = await make();
+      await tellAll();
+      await sweep(date);
+      // (that hub takes no mark away, and writes no `retry_at`)
+      const left = isVolume
+        ? {}
+        : how === "failed"
+          ? { unconfirmed_delete: { at: new Date(), error: "no answer" } }
+          : { provider_deleted_at: new Date() };
+      await getPool().query(
+        `UPDATE ${table} SET error='no answer',metadata=metadata || $2::jsonb WHERE id=$1`,
+        [id, JSON.stringify(left)],
+      );
+      await getPool().query(
+        "UPDATE compute_resource_work SET attempt=1 WHERE resource_id=$1",
+        [id],
+      );
+      await turn("no");
+      await sweep(date + 1);
+      expect(await get(id)).toMatchObject({ desired_state: "deleted" });
+      await runQueued(id);
+      expect(await get(id)).toMatchObject({
+        desired_state: "deleted",
+        state: isVolume ? "deleting" : "deleted",
+      });
+      expect(providerDeletes).toBe(isVolume || how === "worked" ? 0 : 1);
+    },
+  );
+
   it("is deleted if a person asked an earlier hub for it after that", async () => {
     const { id } = await earlierOrder();
     await getPool().query(

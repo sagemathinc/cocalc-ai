@@ -7,9 +7,12 @@
 // the setting that it was given under is the same (courseDeletionSwitch and
 // unfunded_deletion_switch). So that is asked twice: in the transaction with the order,
 // and here, before anything is sent to the provider. If it was turned off meanwhile, also
-// if it is on again, the order is taken back, and the resource is as it was before. (But
-// what a person had agreed to pay for a course's VM ended with the order, and stays so:
-// closeEndedPersonalConsents.)
+// if it is on again, the order is taken back, and the resource is kept. Not all is as
+// before: what a person had agreed to pay for a course's VM ended with the order
+// (closeEndedPersonalConsents), and a course's volume may have been detached from its VM by
+// then, so a person has to attach it again.
+// A VM is asked about when each try of its work begins, not again right before the provider:
+// turned off during its stop, it is still deleted.
 // What a person asked for, or a VM's own expiration, isn't concerned.
 //
 // A hub from before there was such a setting orders without this note, and may not have
@@ -26,9 +29,11 @@ import { unfunded_deletion_switch } from "@cocalc/util/db-schema/site-defaults";
 import { courseDeletionSwitch } from "../config";
 import {
   DELETE_REQUESTED,
+  deleteTriedByEarlierVersion,
   markDeleteUnsent,
   UNCONFIRMED_DELETE,
   UNPAID_DELETE,
+  vmDeletedAt,
 } from "../contract";
 import { withLockedComputeVm } from "../db";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
@@ -183,8 +188,11 @@ const AGAIN = [
   "retry:%:delete_volume:%",
 ];
 
-const isUnsent = (vm: Pick<ComputeVmRow, "metadata">) =>
-  markDeleteUnsent(vm, false).unsent;
+/** (A hub of an earlier version sends without taking the mark away.) */
+const isUnsent = (vm: Pick<ComputeVmRow, "metadata" | "deleted_at">) =>
+  markDeleteUnsent(vm, false).unsent &&
+  !deleteTriedByEarlierVersion(vm) &&
+  !vmDeletedAt(vm);
 
 /** False: it certainly isn't one of these orders (without a look at the database). */
 export const mayBeUnpaidDelete = ({
@@ -230,7 +238,9 @@ async function worthOf(
     if (kind === "vm" && !isUnsent(row)) return "go";
     if ((await deletionSwitch(client, order.payer, true)) === order.switched_on)
       return "go";
-    if (order.sent) return "wait";
+    // (the same for a volume: its order leaves no error in the row, and a try that failed
+    // does, whoever made it)
+    if (order.sent || (kind === "volume" && row.error)) return "wait";
   }
   await takeBack(client, kind, row, order);
   return "taken back";
@@ -269,8 +279,8 @@ export async function checkUnpaidDelete(
 }
 
 /** The last step before the provider is asked to delete a volume, whoever wants it: false
- * if it must not be asked. From here on nobody knows whether the volume still exists. (A
- * VM has this step in remove().) */
+ * if it must not be asked. From here on nobody knows whether the volume still exists. (For
+ * a VM, remove() has this step. It looks at the row's state, not at the setting.) */
 export async function beginVolumeDelete(id: string): Promise<boolean> {
   const worth = await withLockedComputeVolume(id, async (client, row) => {
     if (row.deleted_at) return "kept";
