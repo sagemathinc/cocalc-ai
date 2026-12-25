@@ -45,6 +45,7 @@ import {
   EARLIER_VOLUME_RULE,
   PERSONAL_VM_STOPPED_RULE,
 } from "@cocalc/util/compute-vm-funding";
+import { PERSONAL_VOLUME_KEPT_RULE } from "@cocalc/util/compute-volume-personal-funding";
 import type {
   FundingApprovalIdentity,
   CourseFundingApprovalTerms,
@@ -223,12 +224,12 @@ function fundingReview(
       <dl><dt>Personal payer</dt><dd>${identity(review.payer)}</dd>
       <dt>Volume</dt><dd>${escapeHtml(volume.volume_name)}</dd><dt>Volume ID</dt><dd>${escapeHtml(volume.volume_id)}</dd>
       <dt>Size (GB)</dt><dd>${volume.size_gb}</dd><dt>USD per hour</dt><dd>${escapeHtml(volume.hourly_usd)}</dd>
-      <dt>Maximum additional personal charges</dt><dd>${usd(terms.cap_usd)}</dd>
+      <dt>Maximum additional personal charges until this agreement is over</dt><dd>${usd(terms.cap_usd)}</dd>
       <dt>Funding lane</dt><dd>${terms.lane === "prepaid" ? "Prepaid personal account balance" : "Approved personal postpaid capacity"}</dd>
-      <dt>Funding ends (UTC)</dt><dd>${escapeHtml(terms.ends_at)}</dd>
-      <dt>Reserved storage and cleanup</dt><dd>${usd(volume.protected_storage_usd)}</dd>
-      <dt>Latest deletion (UTC)</dt><dd>${escapeHtml(volume.storage_delete_at)}</dd></dl>
-      <p>The cap includes storage and cleanup. Exhaustion or cancellation can end usable storage earlier; retained storage remains billable through its funded deletion deadline. Approval does not authorize a VM restart, a larger disk, or another payment source.</p>`;
+      <dt>This agreement ends (UTC)</dt><dd>${escapeHtml(terms.ends_at)}</dd>
+      <dt>Reserved storage and cleanup</dt><dd>${usd(volume.protected_storage_usd)}</dd></dl>
+      <h2>Storage And Deletion</h2><p>${escapeHtml(PERSONAL_VOLUME_KEPT_RULE)}</p>
+      <p>Approval does not authorize a VM restart, a larger disk, or another payment source.</p>`;
   }
   if ("kind" in intent.terms && intent.terms.kind === "personalVMfallback") {
     const terms = intent.terms;
@@ -261,7 +262,7 @@ function fundingReview(
       <dl>${vm.stopped_hourly_usd ? `<dt>Price of the stopped VM's disk per hour</dt><dd>USD ${escapeHtml(vm.stopped_hourly_usd)}</dd>` : ""}
       <dt>Automatic deletion (UTC)</dt><dd>${vm.expires_at ? escapeHtml(vm.expires_at) : "None is set"}</dd></dl>
       <p>No automatic backup or file synchronization protects VM-only data. Saved project notebooks and outputs remain; unsaved memory and deleted VM-only data do not.</p>
-      ${vm.home_volumes.length ? `<h2>Home Volumes</h2><p>Deleting the VM does not delete them.</p>${vm.home_volumes.map((v) => `<section aria-label="${escapeHtml(v.name)}"><dl><dt>Volume</dt><dd>${escapeHtml(v.name)}</dd><dt>Volume ID</dt><dd>${escapeHtml(v.id)}</dd><dt>Funding</dt><dd>${v.funding_action === "preserve" ? "Unchanged personal funding, outside this VM cap. This approval does not extend or cancel the disk's existing agreement." : "New personal storage funding, within this combined cap while the VM runs. Once the VM has stopped or is deleted, the disk is charged to your personal account until you delete it, also beyond the cap."}</dd><dt>USD per hour</dt><dd>${escapeHtml(v.hourly_usd)}</dd>${v.funding_action !== "preserve" ? "" : v.charged_until ? `<dt>Charged to you, at the latest until (UTC)</dt><dd>${escapeHtml(v.charged_until)}</dd>` : `<dt>Latest deletion (UTC)</dt><dd>${v.storage_delete_at ? escapeHtml(v.storage_delete_at) : "Existing policy; no new deletion deadline is created by this approval."}</dd>`}</dl>${v.charged_until ? `<p>${escapeHtml(EARLIER_VOLUME_RULE)}</p>` : ""}</section>`).join("")}` : "<p>No separate home volume is authorized by this consent.</p>"}`;
+      ${vm.home_volumes.length ? `<h2>Home Volumes</h2><p>Deleting the VM does not delete them.</p>${vm.home_volumes.map((v) => `<section aria-label="${escapeHtml(v.name)}"><dl><dt>Volume</dt><dd>${escapeHtml(v.name)}</dd><dt>Volume ID</dt><dd>${escapeHtml(v.id)}</dd><dt>Funding</dt><dd>${v.funding_action === "preserve" ? "Unchanged personal funding, outside this VM cap. This approval does not extend or cancel the disk's existing agreement." : "New personal storage funding, within this combined cap while the VM runs. Once the VM has stopped or is deleted, the disk is charged to your personal account until you delete it, also beyond the cap."}</dd><dt>USD per hour</dt><dd>${escapeHtml(v.hourly_usd)}</dd>${v.funding_action !== "preserve" ? "" : v.charged_until ? `<dt>Charged to you, at the latest until (UTC)</dt><dd>${escapeHtml(v.charged_until)}</dd>` : `<dt>Latest deletion (UTC)</dt><dd>${v.storage_delete_at ? escapeHtml(v.storage_delete_at) : "None: it is kept, and charged to you until you delete it."}</dd>`}</dl>${v.charged_until ? `<p>${escapeHtml(EARLIER_VOLUME_RULE)}</p>` : ""}</section>`).join("")}` : "<p>No separate home volume is authorized by this consent.</p>"}`;
   }
   const poolChange = "action" in intent.terms ? review.pool_change : undefined;
   if ("action" in intent.terms && !poolChange)
