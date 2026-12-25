@@ -123,7 +123,16 @@ jest.mock("@cocalc/server/inter-bay/bridge", () => ({
   getInterBayBridge: () => ({
     bayOps: (bay: string) => ({
       getSiteSettings: async ({ names }) => ({
-        settings: [{ name: names[0], value: await mockSeed!(), bay }],
+        settings: await Promise.all(
+          names.map(async (name: string) => ({
+            name,
+            value:
+              name === "compute_vm_course_retention_enabled"
+                ? await mockSeed!()
+                : undefined,
+            bay,
+          })),
+        ),
       }),
     }),
   }),

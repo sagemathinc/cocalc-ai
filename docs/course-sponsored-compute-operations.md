@@ -367,6 +367,14 @@ turned off since CoCalc ordered that, the order is taken back, and the VM or vol
 it was. A deletion that a person asked for goes on, and so does one at the date that the
 owner of a VM set for it.
 
+A hub of a version without this setting doesn't know that it is off. So don't run one any
+more once it is turned off; going back to such a version deletes unpaid disks again. What
+such a hub ordered and hadn't sent to the provider yet isn't carried out by a newer hub:
+the disk is kept, admins are told, and its owner gets the full time with all notices.
+
+Also right before an order, the bay asks the seed, as described below for the course's
+setting. If the seed doesn't answer or has another value, nothing is ordered.
+
 A value without an id counts as off. So the environment variable for this setting, or
 `yes` written into the database, turns nothing on. Never write an id by hand: with an old
 one, old dates and notices count again.

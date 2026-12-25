@@ -91,6 +91,28 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
     return snapshot;
   },
 }));
+// the bay where admins save the settings, if it is another one, and its answer
+let mockSeed: (() => Promise<string | undefined>) | undefined;
+jest.mock("@cocalc/server/cluster-config", () => {
+  const actual = jest.requireActual("@cocalc/server/cluster-config");
+  return {
+    ...actual,
+    getConfiguredClusterSeedBayId: () =>
+      mockSeed ? "the-seed" : actual.getConfiguredClusterSeedBayId(),
+  };
+});
+jest.mock("@cocalc/server/inter-bay/bridge", () => ({
+  ...jest.requireActual("@cocalc/server/inter-bay/bridge"),
+  getInterBayBridge: () => ({
+    bayOps: () => ({
+      getSiteSettings: async () => ({
+        settings: [
+          { name: "compute_vm_unfunded_deletion", value: await mockSeed!() },
+        ],
+      }),
+    }),
+  }),
+}));
 jest.mock("@cocalc/server/bay-directory", () => ({
   resolveAccountHomeBay: async () => {
     sends++;
@@ -204,6 +226,7 @@ beforeEach(async () => {
   homeBayError = undefined;
   duringSnapshot = undefined;
   afterReads = undefined;
+  mockSeed = undefined;
   duringSend = undefined;
   answer = undefined;
   unreadable.clear();
@@ -1631,7 +1654,7 @@ describe.each([
     return {
       state,
       desired_state,
-      enforcement: metadata.billing.enforcement.state,
+      enforcement: metadata.billing.enforcement?.state,
     };
   };
 
@@ -1673,6 +1696,115 @@ describe.each([
       expect(await get(id)).toMatchObject({ state: "deleted" });
     },
   );
+
+  it("isn't ordered if the bay with the settings says otherwise, or doesn't answer", async () => {
+    const id = await make();
+    await tellAll();
+    for (const seed of [
+      async () => "no",
+      async () => turnedOn(),
+      async () => {
+        throw new Error("the seed is down");
+      },
+    ]) {
+      mockSeed = seed;
+      await sweep(date);
+      expect(await queued(id)).toEqual([]);
+    }
+    mockSeed = async () => "yes";
+    await sweep(date);
+    expect(await queued(id)).toHaveLength(1);
+  });
+
+  const table = days === 30 ? "compute_volumes" : "compute_vms";
+  /** An order as a hub from before there was a switch leaves it. */
+  async function earlierOrder() {
+    const id = await make();
+    const kept = await stateOf(id);
+    await getPool().query(
+      `UPDATE ${table} SET state='deleting',desired_state='deleted',
+              metadata=jsonb_set(metadata,'{billing,enforcement}','{"state":"unfunded","first_detected_at":"2029-12-01T00:00:00Z"}') WHERE id=$1`,
+      [id],
+    );
+    await enqueueComputeWork(
+      days === 30
+        ? {
+            resource_kind: "volume",
+            resource_id: id,
+            action: "delete_volume",
+            idempotency_key: `billing-delete-volume:${id}:2029-12-31`,
+          }
+        : {
+            resource_id: id,
+            action: "delete",
+            idempotency_key: `billing-delete:${id}:2029-12-31`,
+          },
+    );
+    return { id, kept };
+  }
+
+  it.each([null, "no", turnedOn()])(
+    "isn't deleted by an order of an earlier hub, with the setting %s",
+    async (value) => {
+      const { id, kept } = await earlierOrder();
+      await turn(value);
+      await runQueued(id);
+      expect(providerDeletes).toBe(0);
+      expect(await stateOf(id)).toEqual(kept);
+      expect(
+        jest.mocked(adminAlert).mock.calls.map(([{ subject }]) => subject),
+      ).toContainEqual(expect.stringMatching(`is kept: ${id}`));
+      // and its owner gets all of the time and notices, if it is on
+      await tellAll();
+      expect(await queued(id)).toEqual([]);
+      expect(await told()).toHaveLength(
+        value === "no" ? 1 : days === 30 ? 3 : 2,
+      );
+      await sweep(date);
+      expect(await queued(id)).toHaveLength(value === "no" ? 0 : 1);
+    },
+  );
+
+  it("is deleted if a person asked an earlier hub for it after that", async () => {
+    const { id } = await earlierOrder();
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='canceled',created_at=NOW()-INTERVAL '1 hour' WHERE resource_id=$1",
+      [id],
+    );
+    await enqueueComputeWork({
+      ...(days === 30
+        ? { resource_kind: "volume", action: "delete_volume" }
+        : { action: "delete" }),
+      resource_id: id,
+      idempotency_key: randomUUID(),
+    });
+    await turn("no");
+    await runQueued(id);
+    expect(providerDeletes).toBe(1);
+  });
+
+  it("an unpaid one is in the admins' alerts while it is off", async () => {
+    await turn("no");
+    const id = await make();
+    await sweep(0);
+    expect(
+      jest
+        .mocked(adminAlert)
+        .mock.calls.map(([{ body }]) => body)
+        .join(),
+    ).toMatch(new RegExp(`${id}.*Automatic deletion is turned off`));
+  });
+
+  it("nothing is told or ordered if it is turned off in the first hour", async () => {
+    const id = await make();
+    await sweep(0);
+    await turn("no");
+    await sweep(HOUR);
+    expect(await told()).toEqual([]);
+    await sweep(100 * DAY);
+    expect(await queued(id)).toEqual([]);
+    expect(JSON.stringify(await told())).not.toMatch(/UTC|deletes it/);
+  });
 
   it("is deleted if its owner asked for that too", async () => {
     const id = await make();
@@ -1719,7 +1851,9 @@ describe("turned off after the provider was asked to delete it", () => {
     });
     expect(
       jest.mocked(adminAlert).mock.calls.map(([{ body }]) => body),
-    ).toEqual([expect.stringContaining("was turned off after that")]);
+    ).toEqual([
+      expect.stringContaining("count any more, so it isn't tried again"),
+    ]);
     // (nor by work that was already queued)
     await enqueueComputeWork({
       resource_kind: "volume",

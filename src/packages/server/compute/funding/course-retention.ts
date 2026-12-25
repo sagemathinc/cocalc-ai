@@ -28,11 +28,9 @@ import { getLogger } from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { getConfiguredClusterSeedBayId } from "@cocalc/server/cluster-config";
-import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
-import { courseDeletionSwitch, getCourseRetentionSettings } from "../config";
+import { getCourseRetentionSettings } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { acceptedCourseRetention } from "./course-disk";
 import { withFundingResourceMeterLock } from "./resource-meter-lock";
@@ -44,7 +42,7 @@ import {
   storageRate,
   surelyExists,
 } from "./retained-course-storage";
-import { deletionSwitch, noteUnpaidDelete } from "./unpaid-delete";
+import { deletionSwitch, noteUnpaidDelete, seedAgrees } from "./unpaid-delete";
 import { courseVmBinding, payerApi } from "./vm-funding";
 import { recoverExistingCourseVmFunding } from "./vm-worker-recovery";
 import { courseVolumeBinding } from "./volume-funding";
@@ -394,28 +392,6 @@ const isDue = ({ state, decided_at, notices, delete_at, now }: Retention) =>
 const switchedOn = async (db: Db, lock = false) =>
   await deletionSwitch(db, "course", lock);
 
-/** Is the period still valid at the seed, where admins save the setting? This bay's
- * copy can be old. Throws if the seed doesn't answer: then nothing is deleted. */
-async function seedAgrees({ switched_on }: Retention): Promise<boolean> {
-  const seed = getConfiguredClusterSeedBayId();
-  // (its own setting is checked in the transaction)
-  if (seed === getConfiguredBayId()) return true;
-  const { settings } = await getInterBayBridge()
-    .bayOps(seed, { timeout_ms: MAX_CREDIT_AGE_MS })
-    .getSiteSettings({
-      names: [
-        "compute_vm_course_retention_enabled",
-        "compute_vm_unfunded_deletion",
-      ],
-      source_bay_id: getConfiguredBayId(),
-    });
-  return (
-    courseDeletionSwitch(
-      Object.fromEntries(settings.map(({ name, value }) => [name, value])),
-    ) === switched_on
-  );
-}
-
 /** What an owner's deletion does, all in one transaction. `asked` is what the
  * course couldn't pay for, and `asked_at` when that was asked. If that is too long
  * ago once everything is locked, or once everything is written (each write can wait
@@ -562,7 +538,7 @@ async function sweepResource(
   await sendDueNotice(retention, resource!);
   retention = await readOpen(getPool(), id);
   if (!retention || !isDue(retention)) return;
-  if (!(await seedAgrees(retention))) {
+  if (!(await seedAgrees("course", retention.switched_on))) {
     logger.warn("course disk not deleted: the seed has another setting", {
       kind,
       id,

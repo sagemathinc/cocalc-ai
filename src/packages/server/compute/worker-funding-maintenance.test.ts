@@ -26,6 +26,10 @@ import { listManagedVmDnsRecords } from "../cloud/dns";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import * as volumeFunding from "./funding/volume-funding";
 
+jest.mock("./funding/unpaid-delete", () => ({
+  ...jest.requireActual("./funding/unpaid-delete"),
+  checkUnpaidDelete: async () => "go",
+}));
 jest.mock("./db");
 jest.mock("./provider");
 jest.mock("./config");

@@ -100,7 +100,9 @@ import {
   checkUnpaidDelete,
   DELETING_UNFUNDED,
   deletionSwitch,
+  mayBeUnpaidDelete,
   noteUnpaidDelete,
+  seedAgrees,
 } from "./funding/unpaid-delete";
 import {
   advanceUnfundedDeletion,
@@ -1915,6 +1917,7 @@ async function deleteUnfundedVm(
   const { decision } = await vmFunding(vm, new Map());
   if (decision.action !== "request_drain")
     return await vmIsFunded(vm, since, decision);
+  if (!(await seedAgrees("account", unfunded_deletion))) return;
   await withLockedComputeVm(id, async (client, row) => {
     if (
       !row ||
@@ -1982,6 +1985,7 @@ async function deleteUnfundedVolume(
     await volumeIsFunded(volume, since);
     return;
   }
+  if (!(await seedAgrees("account", unfunded_deletion))) return;
   await withLockedComputeVolume(id, async (client, row) => {
     if (
       !deletable(row, await deletionSwitch(client, "account", true)) ||
@@ -2047,7 +2051,7 @@ async function deleteVolumeAgain(volume: ComputeVolumeRow) {
   if (late)
     void adminAlert({
       subject: `A home volume isn't deleted yet: ${volume.id}`,
-      body: `Volume ${volume.id} ('${volume.name}', owner ${volume.owner_account_id}, ${volume.provider} ${volume.region}) is to be deleted since ${new Date(since!).toISOString()}. Its disk may still cost money. Attachment state: ${volume.attachment_state}${volume.attachment_state === "detached" ? "" : " (it is only deleted once it is known to be detached)"}; last error: ${`${volume.error ?? "none"}`.slice(0, 1000)}.${check === "wait" ? " Automatic deletion was turned off after that, so CoCalc doesn't try again: check at the provider if the disk still exists." : ""}`,
+      body: `Volume ${volume.id} ('${volume.name}', owner ${volume.owner_account_id}, ${volume.provider} ${volume.region}) is to be deleted since ${new Date(since!).toISOString()}. Its disk may still cost money. Attachment state: ${volume.attachment_state}${volume.attachment_state === "detached" ? "" : " (it is only deleted once it is known to be detached)"}; last error: ${`${volume.error ?? "none"}`.slice(0, 1000)}.${check === "wait" ? " That order was CoCalc's own and doesn't count any more, so it isn't tried again: check at the provider if the disk still exists." : ""}`,
       dedupMinutes: 24 * 60,
       dedupBySubject: true,
     });
@@ -2150,6 +2154,13 @@ async function enforceAccountVmFunding(
     deletion,
     change: changeDeletion("vm", vm, since),
   });
+  if (switched_on === null)
+    void adminAlert({
+      subject: `A VM is unfunded: ${vm.id}`,
+      body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) is stopped, and its owner's account can't pay for its disk since ${since}. Automatic deletion is turned off, so it is kept, at the site's risk.`,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+    });
   if (unfundedDeletionIsDue(advanced, switched_on))
     await deleteUnfundedVm(vm, since);
 }
@@ -7550,7 +7561,7 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   if (row.resource_kind === "volume") {
     let volume = await getComputeVolumeById(row.resource_id);
     if (!isComputeVolumeV2(volume)) return;
-    if (volume.desired_state === "deleted") {
+    if (mayBeUnpaidDelete(volume)) {
       const check = await checkUnpaidDelete("volume", volume.id, {
         send: true,
       });
@@ -7620,7 +7631,7 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   const vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
   if (
-    vm.desired_state === "deleted" &&
+    mayBeUnpaidDelete(vm) &&
     (await checkUnpaidDelete("vm", vm.id, { send: true })) !== "go"
   )
     return;
