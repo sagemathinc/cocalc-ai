@@ -41,6 +41,7 @@ import {
   to_int,
   to_trimmed_str,
 } from "./site-defaults";
+import { CLOUD_HOME_OFFERED } from "../consts/cloud-home-offer";
 import { isCloudHomePrice } from "../consts/cloud-home-price";
 
 // A spend limit is a non-negative amount; empty (or 0) disables it.
@@ -298,6 +299,8 @@ export type SiteSettingsExtrasKeys =
   | "r2_access_key_id"
   | "r2_secret_access_key"
   | "r2_bucket_prefix"
+  | "managed_vm_home_offered"
+  | "managed_vm_home_max_added_gb_per_day"
   | "managed_vm_home_r2_access_key_id"
   | "managed_vm_home_buckets"
   | "managed_vm_home_sb_cloud_sha256"
@@ -1663,9 +1666,21 @@ export const EXTRAS: SettingsExtras = {
     show: cloudflare_self_mode,
     hidden: true,
   },
+  managed_vm_home_offered: {
+    name: "Managed VM /home: offer it",
+    desc: "Who may create a managed VM whose /home is in the cloud: `no` (nobody), `admins` (only site admins, to try it), or `yes` (whoever may create a managed VM). It is offered only if the settings below, the price among them, and the hub's sb-cloud binary are in order. It changes nothing for VMs that exist: they start, are saved and are charged as before.",
+    default: "no",
+    valid: [...CLOUD_HOME_OFFERED],
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 61,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
   managed_vm_home_r2_access_key_id: {
     name: "Managed VM /home: R2 Access Key ID",
-    desc: "In development: not used yet. Access key ID of an R2 API token used only for managed VM cloud /home: Object Read & Write, limited to the VM /home buckets. The hub mints short-lived credentials limited to one volume from it with the R2 API token above; it never needs this token's secret. Rolling the token in Cloudflare revokes every credential minted from it within seconds.",
+    desc: "Access key ID of an R2 API token used only for managed VM cloud /home: Object Read & Write, limited to the VM /home buckets. The hub mints short-lived credentials limited to one volume from it with the R2 API token above; it never needs this token's secret. Rolling the token in Cloudflare revokes every credential minted from it within seconds.",
     default: "",
     tags: ["Backups", "Cloudflare"],
     group: "Backups & Storage",
@@ -1676,7 +1691,7 @@ export const EXTRAS: SettingsExtras = {
   },
   managed_vm_home_buckets: {
     name: "Managed VM /home: R2 buckets",
-    desc: "In development: not used yet. The buckets for managed VM cloud /home, as region=bucket, separated by commas, at most one per region (wnam, enam, weur, eeur, apac, oc), e.g. weur=example-vmhome-weur. Create them in Cloudflare first, in these locations: private, without lock rules, and without lifecycle rules that delete or move objects. CoCalc only checks them. A new /home goes to the listed bucket nearest to its VM and stays there: removing a bucket from this list only stops new ones.",
+    desc: "The buckets for managed VM cloud /home, as region=bucket, separated by commas, at most one per region (wnam, enam, weur, eeur, apac, oc), e.g. weur=example-vmhome-weur. Create them in Cloudflare first, in these locations: private, without lock rules, and without lifecycle rules that delete or move objects. CoCalc only checks them. A new /home goes to the listed bucket nearest to its VM and stays there: removing a bucket from this list only stops new ones.",
     default: "",
     valid: (val) => {
       try {
@@ -1695,7 +1710,7 @@ export const EXTRAS: SettingsExtras = {
   },
   managed_vm_home_sb_cloud_sha256: {
     name: "Managed VM /home: sb-cloud sha256",
-    desc: "In development: not used yet. sha256 of the sb-cloud binary the hub may install on managed VMs (64 hex digits). Empty: the pin built into this CoCalc version. Nothing is installed when the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) doesn't match. Set it only after checking the new binary's sha256 against its release.",
+    desc: "sha256 of the sb-cloud binary the hub may install on managed VMs (64 hex digits). Empty: the pin built into this CoCalc version. Nothing is installed when the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) doesn't match. Set it only after checking the new binary's sha256 against its release.",
     default: "",
     valid: (val) =>
       !`${val ?? ""}`.trim() || /^[0-9a-fA-F]{64}$/.test(`${val}`.trim()),
@@ -1708,13 +1723,26 @@ export const EXTRAS: SettingsExtras = {
   },
   managed_vm_home_usd_per_gb_month: {
     name: "Managed VM /home: storage price (USD per GB-month)",
-    desc: "In development: not used yet. What 1 GB (10^9 bytes) of a cloud /home costs for a month of 730 hours. Its size is what is stored: compressed and encrypted, with its history. A change applies from tomorrow or the day after (a day's price is recorded on the day before), never to time that has passed. More than 0, with at most 6 decimals. Empty (or invalid): there is no price, and storage isn't billed, also not later.",
+    desc: "What 1 GB (10^9 bytes) of a cloud /home costs for a month of 730 hours. Its size is what is stored: compressed and encrypted, with its history. A change applies from tomorrow or the day after (a day's price is recorded on the day before), never to time that has passed. More than 0, with at most 6 decimals. Empty (or invalid): there is no price, and storage isn't billed, also not later.",
     default: "",
     valid: (val) => !`${val ?? ""}`.trim() || isCloudHomePrice(val),
     tags: ["Backups", "Cloudflare"],
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 66,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_max_added_gb_per_day: {
+    name: "Managed VM /home: most that is added per day (GB)",
+    desc: "When the saves of one cloud /home have added this many GB (10^9 bytes) on a UTC day, its next ones wait until the day is over, and its owner and the admins are told. The save before a stop is always made. `0`: no limit.",
+    default: "1000",
+    valid: onlyNonnegFloat,
+    to_val: toFloat,
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 67,
     show: cloudflare_self_mode,
     hidden: true,
   },

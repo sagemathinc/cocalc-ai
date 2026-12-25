@@ -8,7 +8,9 @@
 // nothing: see storage-billing.ts.
 //
 // - A day's record is written before that day begins, and never changed. So neither
-//   a new size nor a new price changes anything for time that has passed.
+//   a new size nor a new price changes anything for time that has passed. Only the day
+//   of the first measurement gets its record then, and is billed from that time on
+//   (charge_from). A second one, before that day ends, records the next day.
 // - Without a price (storage-price.ts) sizes are measured, but no day is recorded.
 // - A day without a record isn't billed. No size is ever assumed: a volume that
 //   couldn't be measured keeps its last size, with the time of it, is tried again
@@ -37,6 +39,10 @@ const MEASURE_MS = 5 * 60_000;
 const CLAIM_MS = 60 * 60_000;
 export const NO_PRICE_SUBJECT = "Cloud /home storage has no price";
 export const NO_SIZE_SUBJECT = "Cloud /home storage isn't measured";
+/** A new volume is measured again on its first day, for the second one: this long before
+ * midnight, spread over some time, and early enough for one more try (CLAIM_MS). */
+const SECOND_MEASURE_MS = 2 * 60 * 60_000;
+const SECOND_MEASURE_SPREAD_MS = 45 * 60_000;
 /** So close to midnight, the day that begins counts as begun. */
 const MIDNIGHT_MARGIN_MS = 60_000;
 
@@ -89,18 +95,24 @@ async function record(volume: Claim, bytes: number): Promise<void> {
     const { now } = (
       await client.query<{ now: Date }>("SELECT clock_timestamp() AS now")
     ).rows[0];
-    const day = dayOf(Number(now) + MIDNIGHT_MARGIN_MS) + 1;
+    const today = dayOf(Number(now) + MIDNIGHT_MARGIN_MS);
     const { rows: records } = await client.query(
       `SELECT day - DATE '1970-01-01' AS day, billed_bytes
          FROM compute_cloud_volume_storage_days
         WHERE volume_id=$1 ORDER BY day DESC LIMIT 1`,
       [volume.id],
     );
-    const last = records[0] && {
+    let last = records[0] && {
       day: records[0].day,
       billed: Number(records[0].billed_bytes),
     };
-    if (usd_per_gb_month && (!last || last.day < day)) {
+    // (its first files may be only a part of what comes on that day)
+    const again = (today + 1) * DAY_MS - SECOND_MEASURE_MS;
+    const once = !last && Number(now) < again;
+    const days = last ? [today + 1] : once ? [today] : [today, today + 1];
+    for (const day of days) {
+      if (!usd_per_gb_month || (last && last.day >= day)) continue;
+      const billed = billedSize(last, day, bytes);
       await client.query(
         `INSERT INTO compute_cloud_volume_storage_days
            (volume_id, day, owner_account_id, measured_bytes, measured_at,
@@ -112,23 +124,34 @@ async function record(volume: Claim, bytes: number): Promise<void> {
           owner_account_id,
           bytes,
           now,
-          billedSize(last, day, bytes),
+          billed,
           usd_per_gb_month,
         ],
       );
+      last = { day, billed };
     }
-    // the next one: on that day, at the volume's own time in its first half
-    const next =
-      day * DAY_MS + (parseInt(volume.id.slice(0, 6), 16) % 43_200) * 1000;
+    // the next one: tomorrow, at the volume's own time in the first half of the day
+    const own = parseInt(volume.id.slice(0, 6), 16);
+    const next = once
+      ? again + (own % SECOND_MEASURE_SPREAD_MS)
+      : (today + 1) * DAY_MS + (own % 43_200) * 1000;
     await client.query(
       `UPDATE compute_cloud_volumes
-          SET stored_bytes=$2, stored_bytes_at=$3, measure_next_at=$4,
+          SET charge_from=CASE WHEN $6 THEN COALESCE(charge_from, $3) ELSE charge_from END,
+              stored_bytes=$2, stored_bytes_at=$3, measure_next_at=$4,
               -- (a save confirmed meanwhile may be in it or not: it stays)
               pushed_bytes_since_measured=
                 GREATEST(0, pushed_bytes_since_measured - $5::bigint),
               measure_error=NULL
         WHERE id=$1`,
-      [volume.id, bytes, now, new Date(next), volume.pushed_bytes],
+      [
+        volume.id,
+        bytes,
+        now,
+        new Date(next),
+        volume.pushed_bytes,
+        !!usd_per_gb_month,
+      ],
     );
     await client.query("COMMIT");
   } catch (err) {

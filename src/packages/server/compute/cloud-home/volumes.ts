@@ -50,7 +50,12 @@ import {
   type HubHeadVolume,
 } from "./hub-head";
 import { cloudHomeLimits } from "./limits";
-import { endUnpaidTime, lastGoodSaveAt, type SaveWaitsFor } from "./policy";
+import {
+  countAdded,
+  endUnpaidTime,
+  lastGoodSaveAt,
+  type SaveWaitsFor,
+} from "./policy";
 import {
   sanitizeSbCloudText,
   useSbCloudRestored,
@@ -119,11 +124,16 @@ export interface CloudVolume extends HubHeadVolume {
   /** since when saves fail; null: the last one worked */
   save_failing_since: Date | null;
   save_waits_for: SaveWaitsFor | null;
+  /** see nextSaveAt (policy.ts) */
+  save_waits_until: Date | null;
   /** when the owner last asked for a save, see saveRequested (policy.ts) */
   save_requested_at: Date | null;
   /** what the files in the save of head_generation need on a disk, if known: see
    * homeBytesOf */
   home_bytes: number | null;
+  /** what the storage meter found last */
+  stored_bytes: number | null;
+  stored_bytes_at: Date | null;
   /** the server whose final save is under way; the next four are about it */
   stop_instance: string | null;
   stop_id: string | null;
@@ -164,6 +174,9 @@ export interface CloudVolume extends HubHeadVolume {
   last_push_error_at: Date | null;
   emptied_at: Date | null;
   pushed_bytes_since_measured: number | null;
+  /** what saves added on this UTC day, see addedOnDay (policy.ts) */
+  added_day: string | null;
+  added_day_bytes: number;
   error: string | null;
 }
 
@@ -172,13 +185,13 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   restored_instance,
   last_restored_instance, released_instance, released_because, last_restore_at, push_started_at,
   init_attempt, push_attempt, push_instance, push_confirmed_attempt, attempts, attempts_instance,
-  save_failing_since, save_waits_for, save_requested_at, home_bytes, stop_instance, stop_id, stop_requested_at,
+  save_failing_since, save_waits_for, save_waits_until, save_requested_at, home_bytes, stored_bytes, stored_bytes_at, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
   restore_started_instance, restore_started_snapshot, disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
-  error`;
+  added_day, added_day_bytes, error`;
 
 function fromRow(row: any): CloudVolume {
   // (BIGINT columns arrive as strings)
@@ -190,12 +203,14 @@ function fromRow(row: any): CloudVolume {
     last_push_bytes: int(row.last_push_bytes),
     last_push_ms: int(row.last_push_ms),
     pushed_bytes_since_measured: int(row.pushed_bytes_since_measured),
+    added_day_bytes: Number(row.added_day_bytes ?? 0),
     init_attempt: Number(row.init_attempt ?? 0),
     push_attempt: Number(row.push_attempt ?? 0),
     push_confirmed_attempt: int(row.push_confirmed_attempt),
     attempts: Number(row.attempts ?? 0),
     stop_attempts: Number(row.stop_attempts ?? 0),
     home_bytes: int(row.home_bytes),
+    stored_bytes: int(row.stored_bytes),
     disk_room_bytes: int(row.disk_room_bytes),
     unpaid_ms: Number(row.unpaid_ms ?? 0),
     unpaid_usd: Number(row.unpaid_usd ?? 0),
@@ -982,6 +997,11 @@ export async function startCloudVolumeSave(
     : undefined;
 }
 
+const added = (v: CloudVolume, bytes: number) => ({
+  pushed_bytes_since_measured: (v.pushed_bytes_since_measured ?? 0) + bytes,
+  ...countAdded(v, bytes, Date.now()),
+});
+
 /** What a push has stored, though it couldn't be confirmed as a save: it costs storage
  * all the same. Only if it isn't confirmed again with the same start. */
 export async function countUnconfirmedPush(
@@ -994,8 +1014,7 @@ export async function countUnconfirmedPush(
     { id, instance },
     (v, vm) => mayWrite(v, vm, instance),
     (v) => ({
-      pushed_bytes_since_measured:
-        (v.pushed_bytes_since_measured ?? 0) + bytes_added,
+      ...added(v, bytes_added),
     }),
   );
 }
@@ -1058,7 +1077,7 @@ export async function confirmCloudVolumeSave(
   if (!isNewer && !(unchanged && isLastSave)) return notSaved("head-moved");
   // (an empty folder was saved since: HEAD may be that one)
   const mayBeEmpty = (v: CloudVolume) => unchanged && v.emptied_at !== null;
-  const added = unchanged ? 0 : bytes_added;
+  const stored = unchanged ? 0 : bytes_added;
   const written = await updateCloudVolumeIf(
     { id, instance },
     (v, vm) =>
@@ -1076,9 +1095,9 @@ export async function confirmCloudVolumeSave(
       head_generation: r2.generation,
       head_snapshot: r2.snapshot,
       last_push_at: NOW,
-      last_push_bytes: added,
+      last_push_bytes: stored,
       last_push_ms: Math.max(0, Math.round(duration_ms)),
-      pushed_bytes_since_measured: (v.pushed_bytes_since_measured ?? 0) + added,
+      ...added(v, stored),
       // (known already, if it is the same save)
       home_bytes: homeBytesOf(v, r2) ?? home_bytes,
       emptied_at: null,
@@ -1145,6 +1164,7 @@ export async function recordCloudVolumeSaveFailure(
   waits_for: SaveWaitsFor | null = null,
   counted = false,
   asked: Date | null = null,
+  waits_until: Date | null = null,
 ): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
@@ -1154,6 +1174,7 @@ export async function recordCloudVolumeSaveFailure(
       ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
       ...(counted ? {} : oneMore(v, instance)),
       save_waits_for: waits_for,
+      save_waits_until: waits_until,
       ...(asked && v.save_requested_at?.valueOf() === asked.valueOf()
         ? { save_requested_at: null }
         : {}),

@@ -25,8 +25,14 @@ import {
   readCloudVolumeHeadOnHub,
   type HubHeadUnknown,
 } from "./hub-head";
-import { cloudHomeLimits } from "./limits";
-import { bytesNeeded, saveWaitsFor, type SaveWaitsFor } from "./policy";
+import { cloudHomeLimits, maxAddedGbPerDay } from "./limits";
+import {
+  addedOnDay,
+  bytesNeeded,
+  nextUtcDay,
+  saveWaitsFor,
+  type SaveWaitsFor,
+} from "./policy";
 import {
   classifySbCloudResult,
   CLOUD_HOME_FOLDER,
@@ -607,6 +613,7 @@ export async function saveCloudHome(
     why: string,
     waits_for: SaveWaitsFor | null,
     counted = false,
+    waits_until: Date | null = null,
   ): Promise<SaveOutcome> => {
     const message = `Saving /home failed: ${why}`;
     const recorded = await recordCloudVolumeSaveFailure(
@@ -616,6 +623,7 @@ export async function saveCloudHome(
       waits_for,
       counted,
       save_requested_at,
+      waits_until,
     );
     if (!recorded) return { kind: "not-this-server" };
     await audit(server, id, "cloud_home_save_failed", { trigger, waits_for });
@@ -635,6 +643,16 @@ export async function saveCloudHome(
     if (trigger !== "stop" && volume.stop_instance !== instance) {
       const why = await overLimit(server, volume, timeLeft());
       if (why) return await fail(why, "owner");
+      const max_gb = await maxAddedGbPerDay();
+      const now = Date.now();
+      if (max_gb && addedOnDay(volume, now) >= max_gb * 1e9) {
+        return await fail(
+          `more than ${max_gb} GB were added to the cloud drive today, and saves go on after midnight (UTC). It is still saved when the VM is stopped`,
+          null,
+          false,
+          nextUtcDay(now),
+        );
+      }
     }
     const start = await startCloudVolumeSave(id, instance);
     if (!start) return { kind: "not-this-server" };
