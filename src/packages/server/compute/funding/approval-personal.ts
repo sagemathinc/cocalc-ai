@@ -73,7 +73,8 @@ export function normalizePersonalVmApprovalTerms(
     ) ||
     (input.activation === "fallback"
       ? input.fallback_reasons.length === 0
-      : input.fallback_reasons.length !== 0)
+      : input.fallback_reasons.length !== 0) ||
+    ![undefined, "kept"].includes(input.stopped_vm)
   ) {
     throw new Error("Invalid personal VM funding terms");
   }
@@ -91,7 +92,20 @@ export function normalizePersonalVmApprovalTerms(
     ends_at: fundingDate(input.ends_at),
     activation: input.activation,
     fallback_reasons: [...new Set(input.fallback_reasons)].sort(),
+    ...(input.stopped_vm ? { stopped_vm: input.stopped_vm } : {}),
   };
+}
+
+/** Terms from an earlier version say something else about the VM once it has stopped.
+ * They can't be reviewed or approved any more. (What was approved before still counts,
+ * as it was: see personal-stopped.ts.) */
+export function requireStoppedVmTerms({
+  stopped_vm,
+}: Pick<VmPersonalFundingTerms, "stopped_vm">): void {
+  if (stopped_vm !== "kept")
+    throw new Error(
+      "What happens to this VM once it has stopped has changed. Reload the page, or update the CoCalc CLI, and make a new request.",
+    );
 }
 
 export function validatePersonalVmApprovalReview(

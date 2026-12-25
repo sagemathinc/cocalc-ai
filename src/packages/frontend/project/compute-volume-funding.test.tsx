@@ -139,6 +139,43 @@ it("shows independent owner, payer, storage amounts and retention deadlines", ()
     within(section).getByText(/Deleting the VM does not delete/),
   ).toBeVisible();
 });
+it.each([
+  [
+    "kept on its own",
+    { storage_delete_at: "2030-01-04T12:00:00Z" },
+    ["Volume deletion deadline"],
+  ],
+  [
+    "from an earlier approval",
+    { storage_funded_until: "2030-01-04T12:00:00Z" },
+    [
+      "Storage reserve ends (nothing is charged after that, and the volume can be deleted)",
+    ],
+  ],
+  ["that came with a VM", {}, []],
+])(
+  "personal funding of a volume %s: what happens at its end",
+  (_, end, labels) => {
+    const v = volume();
+    const { storage_funded_until: _until, ...status } = v.funding_status!;
+    const consent = { kind: "personal", consent_id: "consent" } as const;
+    render(
+      <VolumeFundingStatus
+        volume={{
+          ...v,
+          funding_source: consent,
+          funding_status: { ...status, source: consent, ...end },
+        }}
+      />,
+    );
+    expect(
+      screen
+        .queryAllByText(/^(Volume deletion deadline|Storage reserve ends)/)
+        .map((e) => e.textContent),
+    ).toEqual(labels);
+  },
+);
+
 it("shows until when CoCalc keeps the volume, also without opening the details", async () => {
   const current = volume();
   const retained_until = new Date(Date.now() + 9 * 86400000).toISOString();

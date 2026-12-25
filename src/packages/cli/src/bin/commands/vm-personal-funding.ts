@@ -26,6 +26,7 @@ const TERM_KEYS = [
   "ends_at",
   "activation",
   "fallback_reasons",
+  "stopped_vm",
 ];
 
 function readTermsFile(path: string): string {
@@ -124,6 +125,8 @@ export function parseVmPersonalFundingTerms(
         terms.fallback_reasons,
       ),
     ].sort(),
+    // (the help says what that means, and so does the page where it is approved)
+    stopped_vm: "kept",
   };
 }
 

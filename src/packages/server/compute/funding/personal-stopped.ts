@@ -12,6 +12,12 @@
 // same on every try: up to then the agreement's own reservations are settled, and
 // closed, and from then on the usual billing charges it. Nothing is charged twice, or
 // left out. A home volume that the same approval moved goes with it.
+//
+// All that only if its owner approved it (`stopped_vm`). An earlier text said that the
+// charges end with the approved limit, and the disk with them. So for such an approval
+// they do end there, the hold is released, and the VM can't be started, until its owner
+// approves again. But nothing deletes the disk by itself: see
+// retained-course-storage.ts.
 
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
@@ -34,12 +40,17 @@ export async function endPersonalVmFunding(
   const {
     rows: [vm],
   } = await getPool().query<ComputeVmRow>(
+    // (the agreement charges the disk until storage_delete_at at most. So if this is
+    //  that late, it ends there, and the usual charge begins there. But not before the
+    //  VM stopped: its run was never charged after its authorization)
     `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,course_funding,ended_at}',
-        COALESCE(metadata#>'{billing,course_funding,ended_at}',to_jsonb(clock_timestamp())))
+        COALESCE(metadata#>'{billing,course_funding,ended_at}',to_jsonb(GREATEST(stopped_at,
+          LEAST(clock_timestamp(),(metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz)))))
       WHERE id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
         AND state='stopped' AND desired_state='stopped' AND stopped_at IS NOT NULL
         AND NOT metadata ? '${PENDING_STOP_SETTLEMENT}'
         AND metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
+        AND metadata#>>'{billing,course_funding,stopped_vm}'='kept'
         -- (a reservation for a restart that the course still holds: released first)
         AND metadata#>'{billing,course_funding,restart}' IS NULL
         AND NOT EXISTS (SELECT 1 FROM compute_vm_personal_consents c
@@ -98,7 +109,8 @@ export async function endPersonalVolumeFunding(id: string): Promise<boolean> {
     rows: [volume],
   } = await getPool().query<ComputeVolumeRow>(
     `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,ended_at}',
-        COALESCE(metadata#>'{billing,course_funding,ended_at}',to_jsonb(clock_timestamp())))
+        COALESCE(metadata#>'{billing,course_funding,ended_at}',to_jsonb(
+          LEAST(clock_timestamp(),(metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz))))
       WHERE id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
         AND desired_state='ready' AND ready_at IS NOT NULL
         AND metadata#>>'{billing,course_funding,binding,source,kind}'='personal'

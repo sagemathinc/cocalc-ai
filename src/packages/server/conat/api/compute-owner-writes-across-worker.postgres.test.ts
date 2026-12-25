@@ -37,7 +37,12 @@ import {
   endPersonalVmFunding,
   endPersonalVolumeFunding,
 } from "@cocalc/server/compute/funding/personal-stopped";
-import { extendVmAutoStop, setVmFundingMode, startVm } from "./compute";
+import {
+  extendVmAutoStop,
+  setVmFundingMode,
+  setVmMachineType,
+  startVm,
+} from "./compute";
 
 // runs once, while the owner's request is being authorized
 let duringAuthorization: (() => Promise<void>) | undefined;
@@ -370,6 +375,7 @@ it("a stopped VM that its owner continued from a course starts as an ordinary on
         running_rates: { on_demand: rate },
         course_funding: {
           source: { kind: "personal", consent_id: randomUUID() },
+          stopped_vm: "kept",
           funding_epoch: randomUUID(),
           binding: {},
         },
@@ -406,6 +412,50 @@ it("a stopped VM that its owner continued from a course starts as an ordinary on
   expect((await getComputeVmById(vm.id))!.desired_state).toBe("running");
   expect(await queued()).toEqual(["reconcile"]);
 });
+
+// (between the stored end of its agreement and the last settlement nothing about its
+// price may change; and what was approved with an earlier text can't start at all)
+it.each([
+  ["that ends", { stopped_vm: "kept", ended_at: new Date().toISOString() }],
+  ["that was approved with an earlier text", {}],
+])(
+  "a stopped VM with a personal agreement %s can't change its funding or machine",
+  async (_, funding) => {
+    const vm = await insertVm({
+      state: "stopped",
+      desired_state: "stopped",
+      metadata: {
+        billing: {
+          stopped_rate: rate,
+          running_rates: { on_demand: rate },
+          course_funding: {
+            source: { kind: "personal", consent_id: randomUUID() },
+            funding_epoch: randomUUID(),
+            binding: { source: { kind: "personal" } },
+            ...funding,
+          },
+        },
+      },
+    });
+    const opts = {
+      account_id: vm.owner_account_id,
+      id_or_name: vm.id,
+      idempotency_key: randomUUID(),
+    };
+    const refused = "requires a new sponsored reservation";
+    await expect(switchToPostpaid(vm)).rejects.toThrow(refused);
+    await expect(
+      setVmMachineType({ ...opts, machine_type: "e2-medium" } as any),
+    ).rejects.toThrow(refused);
+    if (!Object.keys(funding).length) {
+      await expect(startVm(opts)).rejects.toThrow();
+      expect(endPersonalVmFunding).not.toHaveBeenCalled();
+    }
+    const row = (await getComputeVmById(vm.id))!;
+    expect(row.desired_state).toBe("stopped");
+    expect(row.metadata).toEqual(vm.metadata);
+  },
+);
 
 it("an auto-stop extension that waited for fresh auth does not restart a VM that stopped meanwhile", async () => {
   const stop_at = new Date(Date.now() + 10 * 60_000);

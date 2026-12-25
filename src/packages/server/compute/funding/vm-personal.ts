@@ -38,6 +38,7 @@ import {
 } from "./approvals";
 import {
   normalizePersonalVmApprovalTerms,
+  requireStoppedVmTerms,
   registerVmPersonalFundingApprovalHandler,
 } from "./approval-personal";
 import type { PersonalVmApprovalReview } from "./approval-personal";
@@ -544,6 +545,7 @@ export async function previewPersonalVmFunding(
 ): Promise<VmPersonalFundingPreview> {
   await assertFundingPayerHomeBay(account);
   const terms = normalize(input);
+  requireStoppedVmTerms(terms);
   const review = await resolvePersonalVmReview(account, terms);
   const policy = await withFundingAccountTransaction(account, (db) =>
     getComputeFundingPolicyInTransaction(db, {
@@ -588,9 +590,12 @@ async function resolvePersonalVmReview(
 export function initVmPersonalFundingApprovalHandler(): void {
   if (registered) return;
   registerVmPersonalFundingApprovalHandler({
-    resolveReview: async ({ payer_account_id, terms }) =>
-      resolvePersonalVmReview(payer_account_id, normalize(terms)),
+    resolveReview: async ({ payer_account_id, terms }) => {
+      requireStoppedVmTerms(terms);
+      return await resolvePersonalVmReview(payer_account_id, normalize(terms));
+    },
     apply: async ({ db, payer_account_id, intent_id, terms, review }) => {
+      requireStoppedVmTerms(terms);
       // Approval records consent, not service. Remote resource changes are
       // fenced at handoff; no inter-bay call may run under this account lock.
       const current =
@@ -894,7 +899,7 @@ export async function processVmPersonalFundingHandoffs(): Promise<void> {
             exposureBudget,
           );
           const volume = await reviewedHomeVolume(vm, consent.terms, db);
-          let home: Parameters<typeof installPersonalVmFunding>[5];
+          let home: Parameters<typeof installPersonalVmFunding>[6];
           if (
             volume?.metadata.billing.course_funding?.binding?.source.kind ===
             "course"
@@ -921,6 +926,7 @@ export async function processVmPersonalFundingHandoffs(): Promise<void> {
             db,
             vm,
             binding,
+            consent.terms,
             consent.handoff_operation_id!,
             cutover,
             home,

@@ -89,6 +89,7 @@ import {
 import {
   hasCourseVmFunding,
   hasPersonalVmFunding,
+  keptWhenStopped,
   denyCourseVmMutation,
   meterCourseVm,
   meterCourseVmEgress,
@@ -2014,7 +2015,7 @@ export async function enforceComputeVmFunding() {
   for (const vm of rows) {
     if (hasCourseVmFunding(vm)) {
       if (!vm.metadata?.billing?.course_funding?.binding) continue;
-      if (hasPersonalVmFunding(vm) && vm.state === "stopped") {
+      if (keptWhenStopped(vm) && vm.state === "stopped") {
         try {
           const ordinary = await endPersonalVmFunding(vm.id);
           if (ordinary) {

@@ -26,12 +26,14 @@ export const volumeFunding = (v: ComputeVolumeRow) =>
   v.metadata.billing.course_funding;
 
 /** The end of its funding deletes only a disk that its owner paid for on its own,
- * until a time that they chose ("Retain with my credit"). What a course paid for is
- * kept for a limited time, and what came with a VM that its owner continued goes on
- * like any other volume they pay for (personal-stopped.ts). */
+ * until a time that they chose ("Retain with my credit"), and that is marked as such.
+ * What a course paid for is kept for a limited time, and what came with a VM that its
+ * owner continued goes on like any other volume they pay for (personal-stopped.ts). One
+ * without a mark got its funding from an earlier version, maybe with such a VM: it is
+ * kept, and admins are told (retained-course-storage.ts). */
 const fundingEndDeletes = (volume: ComputeVolumeRow): boolean =>
   courseVolumeBinding(volume).source.kind === "personal" &&
-  !volumeFunding(volume).with_vm;
+  volumeFunding(volume).alone === true;
 
 /** ... so its agreement is over, and only its settlement is left. */
 const agreementEnded = (volume: ComputeVolumeRow): boolean =>

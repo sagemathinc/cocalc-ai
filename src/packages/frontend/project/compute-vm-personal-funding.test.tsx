@@ -84,6 +84,7 @@ it("previews by keyboard and only proposes the exact reviewed authorization", as
       cap_usd: "2",
       activation: "immediate",
       fallback_reasons: [],
+      stopped_vm: "kept",
     }),
   });
   await user.click(screen.getByRole("button", { name: "Authorize" }));
@@ -234,6 +235,7 @@ it("applies only an existing approval bound to the current resource version", as
       ends_at: "2030-01-01T00:00:00Z",
       activation: "immediate",
       fallback_reasons: [],
+      stopped_vm: "kept",
     },
     spent_usd: "0",
     committed_usd: "0",

@@ -177,7 +177,7 @@ export default function VmFundingStatus({
                 <TimeAgo date={new Date(funding.stopped_at)} />
               </>
             )}
-            {personal
+            {funding.stopped_vm === "kept"
               ? "; from now on its disk is charged to your account, like that of your other VMs."
               : "; its disk uses reserved credit until the reserve ends."}
           </Typography.Text>
@@ -275,7 +275,7 @@ export default function VmFundingStatus({
           {funding.storage_funded_until && (
             <Descriptions.Item label="Storage reserve ends">
               <TimeAgo date={new Date(funding.storage_funded_until)} />
-              {" (the VM is kept for a limited time)"}
+              {!personal && " (the VM is kept for a limited time)"}
             </Descriptions.Item>
           )}
           <Descriptions.Item label="Updated">
@@ -289,7 +289,11 @@ export default function VmFundingStatus({
       </details>
       <Typography.Paragraph type="secondary">
         {personal
-          ? `Charges use your approved personal limit. ${PERSONAL_VM_STOPPED_RULE} `
+          ? `Charges use your approved personal limit. ${
+              funding.stopped_vm === "kept"
+                ? PERSONAL_VM_STOPPED_RULE
+                : "Nothing is charged after the storage reserve ends. The VM's disk can be deleted after that: review personal funding again to keep it, or copy what you need."
+            } `
           : "Course funding does not authorize personal charges. "}
         Deleting this VM removes its software and remote data, not notebooks
         saved in your CoCalc project. VM files are not backed up automatically.

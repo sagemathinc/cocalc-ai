@@ -96,6 +96,9 @@ test("says what happens to a personally funded VM once it has stopped", () => {
       funding={{
         ...rest,
         source: { kind: "personal", consent_id: "consent" },
+        stopped_vm: "kept",
+        state: "stopped",
+        stopped_at: new Date(now).toISOString(),
       }}
       now={now}
     />,
@@ -103,7 +106,30 @@ test("says what happens to a personally funded VM once it has stopped", () => {
   expect(
     screen.getByText(/it is like any other VM that you pay for/),
   ).toBeTruthy();
+  expect(screen.getByText(/like that of your other VMs/)).toBeTruthy();
   expect(screen.queryByText("Storage reserve ends")).toBeNull();
+});
+
+test("doesn't say that to an owner who approved an earlier text", () => {
+  render(
+    <VmFundingStatus
+      funding={{
+        ...funding,
+        source: { kind: "personal", consent_id: "consent" },
+        state: "stopped",
+        stopped_at: new Date(now).toISOString(),
+      }}
+      now={now}
+    />,
+  );
+  expect(screen.getByText("Storage reserve ends")).toBeTruthy();
+  expect(
+    screen.getByText(/Nothing is charged after the storage reserve ends/),
+  ).toBeTruthy();
+  for (const text of [/any other VM that you pay for/, /your other VMs/]) {
+    expect(screen.queryByText(text)).toBeNull();
+  }
+  expect(screen.queryByText(/is kept for a limited time/)).toBeNull();
 });
 
 test("loads the grant balance rather than treating a VM reservation as the grant", async () => {

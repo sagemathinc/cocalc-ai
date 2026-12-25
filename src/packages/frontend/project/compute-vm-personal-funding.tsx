@@ -134,6 +134,8 @@ export default function VmPersonalFunding({
         ends_at: endsAt.toISOString(),
         fallback_reasons:
           values.activation === "fallback" ? values.fallback_reasons : [],
+        // (this page shows that rule)
+        stopped_vm: "kept",
       };
       if (terms.activation === "fallback" && !terms.fallback_reasons?.length)
         throw Error("Select at least one reason for fallback.");

@@ -200,6 +200,14 @@ export function hasPersonalVmFunding(
   return vm.metadata?.billing?.course_funding?.source?.kind === "personal";
 }
 
+/** Its owner continued it on their own money, and approved that it is like any other VM
+ * they pay for once it has stopped (personal-stopped.ts). Not if they approved an
+ * earlier text: then nothing is charged after storage_delete_at, and nothing deletes it
+ * by itself (retained-course-storage.ts). */
+export const keptWhenStopped = (vm: Pick<ComputeVmRow, "metadata">): boolean =>
+  hasPersonalVmFunding(vm) &&
+  vm.metadata.billing.course_funding.stopped_vm === "kept";
+
 export function publicVmFundingStatus(
   vm: ComputeVmRow,
 ): ComputeVmFundingStatus | undefined {
@@ -246,9 +254,9 @@ export function publicVmFundingStatus(
     egress_cap_usd: binding?.egress_usd,
     authorized_until: binding?.authorized_until,
     stop_at: binding?.stop_at,
-    ...(binding?.source.kind === "course"
-      ? { storage_funded_until: binding.storage_delete_at }
-      : {}),
+    ...(keptWhenStopped(vm)
+      ? { stopped_vm: "kept" }
+      : { storage_funded_until: binding?.storage_delete_at }),
     as_of: (vm.billing_updated_at ?? vm.created_at).toISOString(),
   };
 }
@@ -749,7 +757,7 @@ export async function queueCourseVmEnforcement(
 /** The end of its funding only stops a VM, it never deletes it. What a course paid
  * for is kept: its hold is released at the storage deadline and the site pays from
  * then on, for a limited time (course-retention.ts). One that its owner continued is
- * then like any other VM they pay for (personal-stopped.ts). An explicit expiry, a
+ * then like any other VM they pay for (personal-stopped.ts), if they approved that. An explicit expiry, a
  * user's deletion and account or project deletion are separate.
  */
 export async function enqueueCourseFundingDeadlines(): Promise<void> {

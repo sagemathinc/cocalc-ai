@@ -29,6 +29,10 @@ export interface VmPersonalFundingTerms {
   ends_at: string;
   activation: "immediate" | "fallback";
   fallback_reasons: VmPersonalFallbackReason[];
+  /** Whoever approves these terms is told PERSONAL_VM_STOPPED_RULE. Terms without it
+   * were approved with an earlier text: nothing is charged beyond their limit and
+   * end, and the VM isn't an ordinary one after that. */
+  stopped_vm?: "kept";
 }
 
 export interface VmPersonalFundingPreview {
@@ -233,8 +237,10 @@ export interface ComputeVmFundingStatus {
   egress_cap_usd?: string;
   authorized_until?: string;
   stop_at?: string;
-  /** course funding: the end of the storage reserve; the disk is kept */
+  /** the end of the storage reserve; the disk is kept */
   storage_funded_until?: string;
+  /** personal funding: PERSONAL_VM_STOPPED_RULE was approved */
+  stopped_vm?: "kept";
   /** the course can't pay for the disk: CoCalc keeps it until then */
   retained_until?: string;
   as_of: string;

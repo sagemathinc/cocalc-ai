@@ -40,7 +40,7 @@ import { mapParallelLimit } from "@cocalc/util/async-utils";
 import {
   normalizeVmFundingSource,
   hasCourseVmFunding,
-  hasPersonalVmFunding,
+  keptWhenStopped,
   denyCourseVmMutation,
   reserveCourseVmLaunch,
   requireCourseVmService,
@@ -2823,7 +2823,7 @@ async function requestState(opts: {
   let vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
-    if (hasPersonalVmFunding(vm) && vm.state === "stopped") {
+    if (keptWhenStopped(vm) && vm.state === "stopped") {
       // Its limit was for the run that ended: it starts as any other VM of its
       // owner's. Usually that is done already, by the worker.
       const ordinary = await endPersonalVmFunding(vm.id);

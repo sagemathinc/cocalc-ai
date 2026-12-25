@@ -615,6 +615,7 @@ describe("isolated financial browser approval", () => {
           ends_at: "2099-10-01T12:00:00Z",
           activation: "fallback",
           fallback_reasons: ["course_exhausted", "course_expired"],
+          stopped_vm: "kept",
         },
         review: {
           ...intent.review,
