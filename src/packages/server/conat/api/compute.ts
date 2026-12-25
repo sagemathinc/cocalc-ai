@@ -3570,7 +3570,13 @@ async function setVmPricingModelLocal(opts: {
   if (opts.pricing_model !== "spot" && opts.pricing_model !== "on_demand") {
     throw new Error("pricing_model must be spot or on_demand");
   }
-  if (vm.desired_pricing_model === opts.pricing_model) {
+  // (one that is to be Spot and is Standard now only fell back. The other way round,
+  // it has to be made Standard)
+  if (
+    vm.desired_pricing_model === opts.pricing_model &&
+    (opts.pricing_model === "spot" ||
+      vm.effective_pricing_model === "on_demand")
+  ) {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
