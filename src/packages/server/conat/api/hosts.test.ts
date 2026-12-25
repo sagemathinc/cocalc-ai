@@ -97,6 +97,7 @@ let getBalanceMock: jest.Mock;
 let resolveAccountHomeBayMock: jest.Mock;
 let estimateDedicatedHostRateMock: jest.Mock;
 let reconcileDedicatedHostPurchaseSessionForAccountMock: jest.Mock;
+let closeDedicatedHostPurchaseSessionForAccountMock: jest.Mock;
 let getDedicatedHostWindowUsageForHostLocalMock: jest.Mock;
 let eraseActiveExamRunBeforeHostStopLocalMock: jest.Mock;
 let getNebiusComputeCapacityAdviceMock: jest.Mock;
@@ -566,6 +567,8 @@ jest.mock("@cocalc/server/project-host/spend", () => ({
   isDedicatedHostLaneCurrentlyAllowed: jest.fn(() => true),
   reconcileDedicatedHostPurchaseSessionForAccount: (...args: any[]) =>
     reconcileDedicatedHostPurchaseSessionForAccountMock(...args),
+  closeDedicatedHostPurchaseSessionForAccount: (...args: any[]) =>
+    closeDedicatedHostPurchaseSessionForAccountMock(...args),
 }));
 
 const HOST_ID = "host-123";
@@ -9725,6 +9728,157 @@ describe("hosts.listHostCloudOrphans", () => {
       }),
     ).rejects.toThrow("cloud orphan inspection is only supported");
     expect(listCloudOrphanInstancesMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("hosts.deleteHost and the deletion that runs later", () => {
+  const OWNER = "owner-account";
+  const ADMIN = "admin-account";
+  const MANAGER = "manager-account";
+  const STRANGER = "stranger-account";
+  const KNOWN_HOSTS = process.env.COCALC_SSH_KNOWN_HOSTS_FILE;
+
+  // Every write, so that a refusal can be shown to change nothing.
+  let writes: string[];
+  let admins: Set<string>;
+  let host: any;
+
+  beforeEach(() => {
+    process.env.COCALC_BAY_ID = "bay-0";
+    process.env.COCALC_CLUSTER_BAY_IDS = "bay-0,bay-1,bay-2";
+    // No test may touch the known_hosts file of the account that runs it.
+    process.env.COCALC_SSH_KNOWN_HOSTS_FILE = `${os.tmpdir()}/no-such-known-hosts`;
+    writes = [];
+    admins = new Set([ADMIN]);
+    host = {
+      id: HOST_ID,
+      name: "host-name",
+      status: "running",
+      metadata: {
+        owner: OWNER,
+        machine: { cloud: "gcp", machine_type: "e2-standard-4" },
+        runtime: { instance_id: "instance-1" },
+      },
+    };
+    isAdminMock = jest.fn(async (account_id: string) => admins.has(account_id));
+    resolveHostBayMock = jest.fn(async () => ({ bay_id: "bay-0", epoch: 1 }));
+    eraseActiveExamRunBeforeHostStopLocalMock = jest.fn(async () => undefined);
+    closeDedicatedHostPurchaseSessionForAccountMock = jest.fn(async () => true);
+    queryMock = jest.fn(async (sql: string, params: any[]) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return { rows: [host] };
+      }
+      if (sql.includes("SELECT id, metadata")) {
+        return { rows: [{ id: HOST_ID, metadata: host.metadata }] };
+      }
+      if (sql.includes("FROM project_host_access")) {
+        return { rows: params[1] === MANAGER ? [{ role: "manager" }] : [] };
+      }
+      if (/^\s*(INSERT|UPDATE|DELETE)\b/.test(sql)) {
+        writes.push(sql);
+        return { rows: [], rowCount: 1 };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+  });
+
+  afterEach(() => {
+    if (KNOWN_HOSTS == null) {
+      delete process.env.COCALC_SSH_KNOWN_HOSTS_FILE;
+    } else {
+      process.env.COCALC_SSH_KNOWN_HOSTS_FILE = KNOWN_HOSTS;
+    }
+  });
+
+  // Orders the deletion; returns what the worker gets from the stored order.
+  async function order(account_id: string) {
+    const { deleteHost, HOST_DANGEROUS_INTERNAL_AUTH } =
+      await import("./hosts");
+    const { kind } = await deleteHost({
+      account_id,
+      id: HOST_ID,
+      internalAuth: HOST_DANGEROUS_INTERNAL_AUTH,
+    });
+    const { created_by, scope_id } = createLroMock.mock.calls[0][0];
+    return { kind, account_id: created_by, id: scope_id };
+  }
+
+  async function run(opts: { account_id: string; id: string }) {
+    const { deleteHostInternal } = await import("./hosts");
+    await deleteHostInternal({ account_id: opts.account_id, id: opts.id });
+  }
+
+  const wrote = (text: string) => writes.some((sql) => sql.includes(text));
+
+  it.each([
+    ["the owner", OWNER],
+    ["an administrator who is not the owner", ADMIN],
+  ])("deprovisions a host for %s", async (_who, account_id) => {
+    const op = await order(account_id);
+    expect(op).toEqual({ kind: "host-deprovision", account_id, id: HOST_ID });
+    expect(writes).toEqual([]);
+    await run(op);
+    expect(wrote("INSERT INTO cloud_vm_work")).toBe(true);
+    expect(wrote("SET status=$2")).toBe(true);
+  });
+
+  it.each([
+    ["the owner", OWNER],
+    ["an administrator who is not the owner", ADMIN],
+  ])(
+    "deletes a deprovisioned host for %s and closes the owner's billing",
+    async (_who, account_id) => {
+      host.status = "deprovisioned";
+      const op = await order(account_id);
+      expect(op.kind).toBe("host-delete");
+      await run(op);
+      expect(wrote("SET deleted=NOW()")).toBe(true);
+      expect(
+        closeDedicatedHostPurchaseSessionForAccountMock.mock.calls,
+      ).toEqual([[{ account_id: OWNER, host_id: HOST_ID }]]);
+    },
+  );
+
+  // Billing maintenance stores its own order as the owner, without deleteHost
+  // (see queueBillingDeprovisionLro).
+  it("still removes an unpaid host, also one with deletion protection", async () => {
+    host.status = "off";
+    host.deletion_protection = true;
+    await run({ account_id: OWNER, id: HOST_ID });
+    expect(wrote("INSERT INTO cloud_vm_work")).toBe(true);
+  });
+
+  it.each(["running", "deprovisioned"])(
+    "refuses an administrator who lost the right after the order (%s host)",
+    async (status) => {
+      host.status = status;
+      const op = await order(ADMIN);
+      admins.clear();
+      await expect(run(op)).rejects.toThrow("not authorized");
+      expect(writes).toEqual([]);
+      expect(
+        closeDedicatedHostPurchaseSessionForAccountMock,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a former owner after the host got another owner", async () => {
+    const op = await order(OWNER);
+    host.metadata = { ...host.metadata, owner: "new-owner-account" };
+    await expect(run(op)).rejects.toThrow("not authorized");
+    expect(writes).toEqual([]);
+  });
+
+  it.each([
+    ["a stranger", STRANGER],
+    ["a manager of the host", MANAGER],
+  ])("refuses %s, for the order and for the run", async (_who, account_id) => {
+    await expect(order(account_id)).rejects.toThrow("not authorized");
+    expect(createLroMock).not.toHaveBeenCalled();
+    await expect(run({ account_id, id: HOST_ID })).rejects.toThrow(
+      "not authorized",
+    );
+    expect(writes).toEqual([]);
   });
 });
 
