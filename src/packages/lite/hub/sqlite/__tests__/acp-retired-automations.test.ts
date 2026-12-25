@@ -186,8 +186,11 @@ it("reads neither table whole at the start or for the recovery polls", () => {
   for (const plan of plans) {
     expect(plan).toMatch(/SEARCH acp_(jobs|sessions) USING/);
     expect(plan).not.toMatch(/SCAN/);
-    // every job is in this one, so searching it can still read them all
-    expect(plan).not.toMatch(/acp_jobs_updated_idx/);
+    // by state: every row is in the other indexes too, so searching one of
+    // those can still read them all
+    expect(plan).toMatch(
+      /INDEX acp_(jobs|sessions)_state_updated_idx \(state=/,
+    );
   }
   expect(fence).toHaveLength(1);
   expect(planOf(fence[0])).toMatch(

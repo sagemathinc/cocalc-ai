@@ -1023,7 +1023,7 @@ export function hasQueuedOrRunningAcpJobs(): boolean {
     db
       .prepare(
         `SELECT 1
-         FROM ${TABLE}
+         FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
          WHERE state IN ('queued', 'running')
          LIMIT 1`,
       )
@@ -1563,7 +1563,7 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
   ensureInit();
   return getAcpDatabase()
     .prepare(
-      `SELECT * FROM ${TABLE}
+      `SELECT * FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
        WHERE state = 'error'
          AND recovery_code IS NOT NULL
          AND substr(recovery_code, 1, ${ACP_FENCE_INTENT_PREFIX.length}) != ?
@@ -1908,7 +1908,7 @@ export function listAcpJobsWithIntent(
   ensureInit();
   return getAcpDatabase()
     .prepare(
-      `SELECT * FROM ${TABLE}
+      `SELECT * FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
        WHERE state = ? AND recovery_code = ?
        ORDER BY updated_at ASC LIMIT ?`,
     )
