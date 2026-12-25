@@ -545,8 +545,11 @@ stopped VM to Spot.
 - **Never for such a VM:** a stop that keeps the server, and a server that is replaced
   because of its machine type, its price model or its SSH access.
 - **A stop that hangs.** Admins are told of every stop that isn't confirmed for an hour
-  (`docs/managed-compute-operations.md`). For such a VM the hour begins again as long as its
-  final save goes on or gives an answer. If that fails, the notices below tell it.
+  (`docs/managed-compute-operations.md`). For such a VM, and for each delete of one, the hour
+  begins before anything is done for the final save. It begins again as long as that save
+  goes on or gives an answer; if it fails, the notices below tell it. So the alert means that
+  the save can't even be tried: the provider doesn't answer, the server that was shut down
+  doesn't start, or it can't be found out who pays. The server may run, and its disk exists.
 - **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 15 seconds which
   are due, and makes up to 8 at once.
 

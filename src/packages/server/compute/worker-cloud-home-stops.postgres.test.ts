@@ -10,7 +10,6 @@ import {
   r2,
   cloud,
   letIn,
-  alerts,
   read,
   work,
   until,
@@ -19,8 +18,9 @@ import {
   server,
   charges,
   failing,
-  unanswered,
   expectLoss,
+  shutDown,
+  askToDelete,
 } from "./cloud-home/__tests__/fake-worker";
 import { elapse, volumeOf } from "./cloud-home/__tests__/fake-vm";
 import { runCloudHomeSaves } from "./cloud-home/lifecycle";
@@ -30,7 +30,6 @@ import {
   stopCloudHomeWithoutSave,
 } from "./cloud-home/status";
 import { updateComputeVm } from "./db";
-import { alertUnconfirmedComputeStops } from "./worker";
 
 describe("a stop whose save fails", () => {
   let before = 0;
@@ -193,26 +192,12 @@ describe("nobody pays", () => {
 });
 
 describe("a server that was shut down, and has no address on its row", () => {
-  /** Its user shut it down, and one look, before anybody asked for a stop, has seen it. */
-  const shutDown = async () => {
-    const vm = await running("a");
-    cloud.of(vm)!.status = "stopped";
-    await work(vm);
-    expect((await read(vm)).public_ip).toBeNull();
-    return vm;
-  };
-
   it.each(["stopped", "deleted"] as const)(
     "is saved where it is now, when it is to be %s",
     async (state) => {
       const vm = await shutDown();
       if (state === "stopped") await ask(vm, state);
-      else {
-        await updateComputeVm(vm.id, {
-          desired_state: state,
-          state: "deleting",
-        });
-      }
+      else await askToDelete(vm);
       await getPool().query(
         "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
         [vm.id],
@@ -266,99 +251,5 @@ describe("a server that was shut down, and has no address on its row", () => {
     await elapse(vm, 60 * 60_000);
     await until(vm, "stopped");
     expect(r2.files).toEqual(["a"]);
-  });
-});
-
-describe("admins are told of a stop that isn't confirmed for an hour", () => {
-  /** The worker's look and its maintenance pass, every 5 minutes. */
-  const pass = async (vm: { id: string }, minutes: number) => {
-    for (let n = 0; n < minutes; n += 5) {
-      await work(vm).catch(() => {});
-      await alertUnconfirmedComputeStops();
-      await elapse(vm, 5 * 60_000);
-      await getPool().query(
-        `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{unconfirmed_stop,since}',
-           to_jsonb((metadata#>>'{unconfirmed_stop,since}')::timestamptz - interval '5 minutes'))
-          WHERE id=$1 AND metadata ? 'unconfirmed_stop'`,
-        [vm.id],
-      );
-    }
-    const alerts = (await read(vm)).metadata.pending_alerts ?? [];
-    return alerts.filter(({ subject }: any) => /not confirmed/.test(subject));
-  };
-
-  it("if it doesn't get as far as the last save, though /home was saved before", async () => {
-    const vm = await running("a");
-    await elapse(vm, 24 * 60 * 60_000);
-    await runCloudHomeSaves({ look_ms: 50 });
-    unanswered.add(vm.id);
-    await ask(vm, "stopped");
-    expect(await pass(vm, 50)).toEqual([]);
-    expect(await pass(vm, 25)).toHaveLength(1);
-    expect((await volumeOf(vm)).stop_instance).toBeNull();
-  });
-
-  it("if the last save has begun, and every look after it fails", async () => {
-    const vm = await running("a");
-    r2.say(failing);
-    await ask(vm, "stopped");
-    expect(await pass(vm, 90)).toEqual([]);
-    unanswered.add(vm.id);
-    expect(await pass(vm, 50)).toEqual([]);
-    expect(await pass(vm, 25)).toHaveLength(1);
-  });
-
-  it("if /home is saved, and the server can't be deleted", async () => {
-    const vm = await running("a");
-    const { deleteForGood } = cloud;
-    cloud.deleteForGood = () => {
-      throw new Error("the server still exists");
-    };
-    await ask(vm, "stopped");
-    expect(await pass(vm, 50)).toEqual([]);
-    expect(await pass(vm, 25)).toHaveLength(1);
-    expect(r2.files).toEqual(["a"]);
-    cloud.deleteForGood = deleteForGood;
-    await until(vm, "stopped", "reconcile");
-  });
-
-  it("not while it waits for that save", async () => {
-    const vm = await running("a");
-    r2.say(failing);
-    await ask(vm, "stopped");
-    expect(await pass(vm, 180)).toEqual([]);
-    // (that is told by itself: cloud-home/notices.ts)
-    const status = (await cloudHomeStatuses([await read(vm)])).get(vm.id);
-    expect(status).toMatchObject({ lasting: true, stop: { fails: true } });
-    r2.say({});
-    await elapse(vm, 60 * 60_000);
-    await until(vm, "stopped");
-  });
-
-  it("nor during one that takes long", async () => {
-    const vm = await running("a");
-    r2.say({ push: { sleep: 3 } });
-    await ask(vm, "stopped");
-    const timers = jest.spyOn(globalThis, "setInterval");
-    const stopping = until(vm, "stopped");
-    while (!r2.runs.some(({ op }) => op === "push")) {
-      await new Promise((done) => setTimeout(done, 50));
-    }
-    const [goesOn] = timers.mock.calls.find(([, ms]) => ms === 10 * 60_000)!;
-    timers.mockRestore();
-    await getPool().query(
-      `UPDATE compute_vms SET metadata=metadata ||
-         jsonb_build_object('unconfirmed_stop', jsonb_build_object('since', NOW() - interval '59 minutes'))
-        WHERE id=$1`,
-      [vm.id],
-    );
-    goesOn();
-    const since = async () =>
-      Date.parse((await read(vm)).metadata.unconfirmed_stop.since);
-    for (let n = 0; n < 20 && Date.now() - (await since()) > 60_000; n += 1) {
-      await new Promise((done) => setTimeout(done, 50));
-    }
-    expect(Date.now() - (await since())).toBeLessThan(60_000);
-    await stopping;
   });
 });

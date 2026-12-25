@@ -200,8 +200,7 @@ describe("the /home of a VM that still has a server is deleted", () => {
       client.release();
     }
   };
-  /** It has a server with "a" on it. (Only what the account's deletion does with /home:
-   * the end of a run can't be billed to a deleted account, whatever VM it is.) */
+  /** It has a server with "a" on it. */
   const ofDeletedAccount = async () => {
     const vm = await running("a");
     const { owner_account_id: account_id } = await read(vm);

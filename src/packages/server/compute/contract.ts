@@ -37,13 +37,13 @@ export function owedStop(
 // provider answers meanwhile; `overdue` once admins are told. Also begun by a
 // delete whose stop fails. Removed only when the provider answers that the
 // instance is stopped or gone, by a delete whose stop returned, and by the
-// request for a new start. While a stop waits for the last save of a cloud /home, the
-// time begins again as long as that goes on (stopGoesOn in worker.ts).
+// request for a new start. `home`: the stop, or the delete, waits for the last save of
+// a cloud /home; as long as that goes on, the time begins again (worker.ts).
 export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(
   vm: Pick<ComputeVmRow, "metadata">,
-): { since: string; overdue?: boolean } | undefined {
+): { since: string; overdue?: boolean; home?: boolean } | undefined {
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 

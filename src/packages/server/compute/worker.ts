@@ -764,9 +764,16 @@ export const STOP_UNCONFIRMED_ALERT_MS = 60 * 60_000;
 // alertGiveUpStillPending.)
 const canHaveUnconfirmedStop = (vm: ComputeVmRow) =>
   deleteWaitsForStop(vm) ||
+  deleteWaitsForSave(vm) ||
   (vm.desired_state === "stopped" &&
     !vm.deleted_at &&
     vm.metadata?.provision_failures?.stop_requested !== true);
+
+/** A delete, whoever asked for it, that hasn't got past the last save of /home. */
+const deleteWaitsForSave = (vm: ComputeVmRow) =>
+  vm.desired_state === "deleted" &&
+  !vm.deleted_at &&
+  unconfirmedStop(vm)?.home === true;
 
 const withStopNoted = (vm: ComputeVmRow): ComputeVmRow["metadata"] => ({
   ...(vm.metadata ?? {}),
@@ -794,20 +801,60 @@ async function noteUnconfirmedStop(
   return row && sameRequest(vm, row) ? row : undefined;
 }
 
-/** The last save of a cloud /home before the VM's stop goes on, or it is known why it
- * waits (then cloud-home/notices.ts tells whoever has to know). So the hour after which
- * admins are told of the stop begins again. */
-async function stopGoesOn(vm: ComputeVmRow) {
+/** Before anything is done for the last save of a cloud /home, for a stop or a delete:
+ * whatever ends that early, admins are told if it doesn't go on for an hour. Then
+ * nothing else would: a server that was shut down looks like one that has stopped, and
+ * a delete isn't noted before it is sent. A time that runs already is kept. (A stop
+ * after provision failures has its own alert.) */
+async function noteWaitForSave(vm: ComputeVmRow) {
+  if (vm.metadata?.provision_failures?.stop_requested === true) return;
+  await updateComputeVmIf(
+    vm.id,
+    (row) => sameRequest(vm, row) && !unconfirmedStop(row)?.home,
+    (row) => ({
+      metadata: {
+        ...row.metadata,
+        [UNCONFIRMED_STOP]: {
+          since: new Date(),
+          ...unconfirmedStop(row),
+          home: true,
+        },
+      },
+    }),
+  );
+}
+
+/** That save goes on, or it is known why it waits (then cloud-home/notices.ts tells
+ * whoever has to know). So the hour begins again. */
+async function saveGoesOn(vm: ComputeVmRow) {
   await updateComputeVmIf(
     vm.id,
     (row) =>
       sameRequest(vm, row) &&
-      Date.now() - Date.parse(unconfirmedStop(row)?.since ?? "") >=
-        STOP_GOES_ON_MS,
-    (row) => ({ metadata: withStopNoted(row) }),
+      unconfirmedStop(row)?.home === true &&
+      Date.now() - Date.parse(unconfirmedStop(row)!.since) >= SAVE_GOES_ON_MS,
+    (row) => ({
+      metadata: {
+        ...row.metadata,
+        [UNCONFIRMED_STOP]: { since: new Date(), home: true },
+      },
+    }),
   );
 }
-const STOP_GOES_ON_MS = 10 * 60_000;
+
+/** Nothing waits for that save any more: what follows is the provider's stop or delete,
+ * which can hang as any other. The time goes on. */
+async function saveIsOver(vm: ComputeVmRow) {
+  await updateComputeVmIf(
+    vm.id,
+    (row) => unconfirmedStop(row)?.home === true,
+    (row) => {
+      const { home: _home, ...note } = unconfirmedStop(row)!;
+      return { metadata: { ...row.metadata, [UNCONFIRMED_STOP]: note } };
+    },
+  );
+}
+const SAVE_GOES_ON_MS = 10 * 60_000;
 /** Longer than any last save. One that takes this long hangs. */
 const LAST_SAVE_MAX_MS = 4 * 60 * 60_000;
 
@@ -846,14 +893,21 @@ const unconfirmedForAnHour = (vm: ComputeVmRow) =>
   Date.now() - Date.parse(unconfirmedStop(vm)?.since ?? "") >=
   STOP_UNCONFIRMED_ALERT_MS;
 
+const waitsForSaveText = (vm: ComputeVmRow, since: string) => {
+  const seen = vm.metadata?.provider_observation ?? {};
+  return `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${vm.desired_state === "deleted" ? "is to be deleted" : "was asked to stop"}. Before that, its cloud /home has to be saved for the last time, and that hasn't gone on since at least ${since}: CoCalc couldn't look at its server, start it, or find out who pays for it. The server may still run, and its disk exists. Both cost money, and what isn't saved is only there. It is billed as "${vm.billing_state}". The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. The hub's log has more. CoCalc keeps trying. See "A stop that hangs" in docs/managed-vm-cloud-home.md.`;
+};
+
 /** For the maintenance pass: the VM's metadata with its unconfirmed stop noted;
  * and once that is an hour ago, with the alert for admins, once per stop. */
 function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
   if (!canHaveUnconfirmedStop(vm)) return vm.metadata;
   const noted = unconfirmedStop(vm);
   if (!noted) {
-    // (it stopped already, and e.g. its billing is left to do)
-    const stopped = vm.state === "stopped" || !!observedStopAt(vm);
+    // (it stopped already, and e.g. its billing is left to do. But a server with a cloud
+    // /home that was shut down still has to be saved and deleted)
+    const stopped =
+      vm.state === "stopped" || (!cloudHomeEnabled(vm) && !!observedStopAt(vm));
     return stopped ? vm.metadata : withStopNoted(vm);
   }
   if (noted.overdue || !unconfirmedForAnHour(vm)) return vm.metadata;
@@ -873,7 +927,9 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
       "stop_unconfirmed",
       {
         subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
-        body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? `It is ${hasPersonalVmFunding(vm) ? "funded by its owner, who continued a course's VM on their own money" : "course-funded"}: charged only until it was last seen running, but its reservation is held` : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
+        body: noted.home
+          ? waitsForSaveText(vm, noted.since)
+          : `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? `It is ${hasPersonalVmFunding(vm) ? "funded by its owner, who continued a course's VM on their own money" : "course-funded"}: charged only until it was last seen running, but its reservation is held` : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
       },
       `not confirmed since at least ${noted.since}`,
     ),
@@ -3957,6 +4013,7 @@ const asRunning = (vm: ComputeVmRow): ComputeVmRow => ({
  * whatever the VM is meant to do by then. */
 async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
   if (!cloudHomeEnabled(vm)) return true;
+  await noteWaitForSave(vm);
   const paidTimeLeft = paidTimeLeftOf(vm);
   if (await serverHoldsHome(vm)) {
     const { status, instance } = await inspectAndRecordProviderComputeVm(vm);
@@ -3988,8 +4045,8 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
   let asked = false;
   const began = Date.now();
   const goesOn = setInterval(() => {
-    if (Date.now() - began < LAST_SAVE_MAX_MS) stopGoesOn(vm).catch(() => {});
-  }, STOP_GOES_ON_MS);
+    if (Date.now() - began < LAST_SAVE_MAX_MS) saveGoesOn(vm).catch(() => {});
+  }, SAVE_GOES_ON_MS);
   const outcome = await observeVmPhase(vm, "save_home", async () =>
     finalSave(vm, {
       usd_per_hour: Number(vmHourlyRate(asRunning(vm))),
@@ -4005,9 +4062,11 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
       },
     }),
   ).finally(() => clearInterval(goesOn));
-  // (then the provider has to delete it, which can hang as any other stop)
-  if (outcome === "stop") return true;
-  await stopGoesOn(vm);
+  if (outcome === "stop") {
+    await saveIsOver(vm);
+    return true;
+  }
+  await saveGoesOn(vm);
   if (outcome === "cancelled") {
     throw retryThroughReconcile("the VM's stop was cancelled", 0);
   }
@@ -4707,8 +4766,6 @@ function retryThroughReconcile(message: string, delayMs: number) {
   );
 }
 
-// Written right before the create request is sent; refused (so nothing is
-// sent) while an earlier create of this generation is still pending.
 /** What identifies one start of a VM. */
 type StartAttempt = Pick<
   ComputeVmRow,

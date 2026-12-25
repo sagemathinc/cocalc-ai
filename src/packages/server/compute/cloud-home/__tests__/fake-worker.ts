@@ -13,10 +13,9 @@ import { randomUUID } from "node:crypto";
 import { getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { FakeR2, FakeServer, useCloudHomeDatabase } from "./fake-vm";
-import { getComputeVmById } from "../../db";
+import { getComputeVmById, updateComputeVm } from "../../db";
 import { withFundingAccountTransaction } from "../../funding/backing";
 import { createCourseFundingPoolInTransaction } from "../../funding/pools";
-import { prepareCourseVmRestart } from "../../funding/vm-restart";
 import { reserveComputeVmFundingLocal } from "../../funding/vm-reservations";
 import { fundingResourceFixtures } from "../../funding/__tests__/resource-fixtures";
 import { enableTestSponsorshipRollout } from "../../funding/__tests__/rollout-fixture";
@@ -49,6 +48,8 @@ class FakeProvider {
   readonly lost: string[][] = [];
   createFails?: { error: Error; when: "before" | "disk" | "sent" };
   diskStays = false;
+  /** the stop before a delete */
+  stopFails = false;
   /** runs once the next server was made, before the hub knows it */
   onCreate?: (machine: Machine) => unknown;
 
@@ -119,6 +120,11 @@ export const whilePlacing = (act: () => Promise<unknown>) =>
   (duringPlacement = act);
 /** by VM: the provider doesn't answer */
 export const unanswered = new Set<string>();
+/** by account: it can't be found out what it can pay */
+export const unknownPayers = new Set<string>();
+/** a server is started, but the provider's answer is lost */
+let startAnswerLost = false;
+export const loseStartAnswer = () => (startAnswerLost = true);
 
 /** the steps of the work so far, and the one before which its worker is lost */
 export const steps: string[] = [];
@@ -189,6 +195,7 @@ jest.mock("../../provider", () => ({
     await mockStep("start");
     cloud.calls.push("start");
     cloud.machines.get(vm.provider_instance_id)!.status = "running";
+    if (startAnswerLost) throw new Error("the connection was lost");
   },
   deleteProviderComputeServerForGood: async (vm: any, scope: any) => {
     await mockStep("delete");
@@ -201,6 +208,7 @@ jest.mock("../../provider", () => ({
     if (vm.desired_state !== "deleted") {
       await mockNever("a stop that keeps the disk")();
     }
+    if (cloud.stopFails) throw new Error("the stop is refused");
     const machine = cloud.of(vm);
     if (machine) machine.status = "stopped";
     return true;
@@ -367,6 +375,7 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
     account_id,
     funding_mode_override,
   }: any) => {
+    if (unknownPayers.has(account_id)) throw new Error("no answer");
     const client = await getPool().connect();
     try {
       return await require("../../funding/__tests__/policy-source")
@@ -405,6 +414,8 @@ beforeEach(() => {
   lostSsh = false;
   duringPlacement = undefined;
   unanswered.clear();
+  unknownPayers.clear();
+  startAnswerLost = false;
   lostBefore = Infinity;
   steps.length = 0;
   alerts.length = 0;
@@ -606,6 +617,25 @@ export async function running(...files: string[]) {
   return vm;
 }
 export const server = (vm: { id: string }) => cloud.of(vm)!.on;
+
+/** Its user shut it down a while after its start, and one look, before anybody asked for
+ * a stop, has seen it. */
+export const shutDown = async () => {
+  const vm = await running("a");
+  await getPool().query(
+    "UPDATE compute_vms SET ready_at=ready_at - interval '1 minute' WHERE id=$1",
+    [vm.id],
+  );
+  cloud.of(vm)!.status = "stopped";
+  await work(vm);
+  const { public_ip, metadata } = await read(vm);
+  expect(public_ip).toBeNull();
+  expect(metadata.provider_observation.stopped_at).toBeTruthy();
+  return vm;
+};
+/** By its owner, who keeps /home. */
+export const askToDelete = async (vm: { id: string }) =>
+  await updateComputeVm(vm.id, { desired_state: "deleted", state: "deleting" });
 
 export const charges = async (vm: { id: string }) =>
   (
