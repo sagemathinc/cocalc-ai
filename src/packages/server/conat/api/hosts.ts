@@ -9780,6 +9780,24 @@ async function requireAdminForHostMaintenance(
   return { owner, row: await loadHostForRootfsManagement(id, owner) };
 }
 
+// The rule of the order, asked again by the worker before the operation
+// changes anything on the host.
+export async function assertHostOpStillAllowed({
+  kind,
+  account_id,
+  id,
+}: {
+  kind: "host-relocate" | "host-public-route";
+  account_id?: string;
+  id: string;
+}): Promise<void> {
+  if (kind === HOST_RELOCATE_LRO_KIND) {
+    await requireAdminForHostMaintenance(account_id, id);
+  } else {
+    await loadHostForRootfsManagement(id, account_id);
+  }
+}
+
 export async function relocateHost({
   account_id,
   browser_id,
