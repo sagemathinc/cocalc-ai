@@ -11,7 +11,10 @@ import {
 } from "react";
 import LRUCache from "lru-cache";
 import { appendStreamMessages } from "@cocalc/chat";
-import type { AcpStreamMessage } from "@cocalc/conat/ai/acp/types";
+import type {
+  AcpStreamMessage,
+  AcpTurnPhase,
+} from "@cocalc/conat/ai/acp/types";
 import type { DStream } from "@cocalc/conat/sync/dstream";
 import {
   acquireSharedProjectDStream,
@@ -119,6 +122,8 @@ export interface CodexLiveActivityStatusResult {
   activeDescendantThreadIds: string[];
   /** The turn's notice that the account is near an included-AI limit. */
   usageWarning?: SiteFundedTurnUsageWarning;
+  /** What the turn is doing; undefined if its host does not report it. */
+  phase?: AcpTurnPhase;
 }
 
 export type CodexLiveLogStatus =
@@ -211,6 +216,19 @@ function updateActiveSubagentThreads(
     }
   }
   return changed;
+}
+
+function latestTurnPhase(
+  events: readonly AcpStreamMessage[],
+): AcpTurnPhase | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const message = events[i];
+    if (message.type !== "event" || message.event.type !== "turn_phase")
+      continue;
+    const { phase } = message.event;
+    // A newer host may report a phase this page does not know.
+    return phase === "tool" || phase === "compacting" ? phase : "working";
+  }
 }
 
 function activeSubagentThreadIds(active: Map<string, boolean>): string[] {
@@ -1134,6 +1152,7 @@ export function useCodexLiveActivityStatus({
   >([]);
   const [usageWarning, setUsageWarning] =
     useState<SiteFundedTurnUsageWarning>();
+  const [phase, setPhase] = useState<AcpTurnPhase>();
   const [liveReconnectToken, setLiveReconnectToken] = useState(0);
   const mountedRef = useRef<boolean>(true);
   const liveConnectedRef = useRef<boolean>(false);
@@ -1210,6 +1229,8 @@ export function useCodexLiveActivityStatus({
       const events = normalizeLiveStreamPayload(payload);
       const warning = latestUsageWarning(events);
       if (warning) setUsageWarning(warning);
+      const nextPhase = latestTurnPhase(events);
+      if (nextPhase) setPhase(nextPhase);
       if (
         updateActiveSubagentThreads(activeSubagentThreadsRef.current, events)
       ) {
@@ -1223,7 +1244,8 @@ export function useCodexLiveActivityStatus({
         latestPendingActivityAtMsRef.current == null
           ? latest
           : Math.max(latestPendingActivityAtMsRef.current, latest);
-      schedulePendingActivityFlush(immediate);
+      // A phase is shown with its own time, not with that of the last text.
+      schedulePendingActivityFlush(immediate || nextPhase != null);
     },
     [schedulePendingActivityFlush],
   );
@@ -1233,6 +1255,7 @@ export function useCodexLiveActivityStatus({
     activeSubagentThreadsRef.current.clear();
     setActiveDescendantThreadIds([]);
     setUsageWarning(undefined);
+    setPhase(undefined);
     latestPendingActivityAtMsRef.current = undefined;
     if (flushTimerRef.current != null) {
       clearTimeout(flushTimerRef.current);
@@ -1434,6 +1457,9 @@ export function useCodexLiveActivityStatus({
             );
             const initialWarning = latestUsageWarning(initial);
             if (initialWarning) setUsageWarning(initialWarning);
+            // A page opened during a long command or summary shows it at once.
+            const initialPhase = latestTurnPhase(initial);
+            if (initialPhase) setPhase(initialPhase);
             setActiveDescendantThreadIds(
               activeSubagentThreadIds(activeSubagentThreadsRef.current),
             );
@@ -1530,5 +1556,6 @@ export function useCodexLiveActivityStatus({
     lastActivityAtMs,
     liveStatus,
     usageWarning,
+    phase,
   };
 }
