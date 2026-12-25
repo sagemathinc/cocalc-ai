@@ -6244,41 +6244,57 @@ async function startAfterPricingChange(vm: ComputeVmRow) {
   }
 }
 
+// Whether the VM only fell back to Standard and may go back to Spot now: it is
+// meant to run, and its owner still wants Spot.
+function mayReturnToSpot(vm: ComputeVmRow): boolean {
+  return (
+    vm.desired_state === "running" &&
+    vm.desired_pricing_model === "spot" &&
+    vm.effective_pricing_model === "on_demand" &&
+    !spotStandardHoldIsActive(spotState(vm))
+  );
+}
+
+// Each look for Spot capacity makes a throw-away VM at the provider: only one
+// per interval of the VM's policy, whatever came of the last one.
+function spotProbeIsDue(vm: ComputeVmRow): boolean {
+  const last = Date.parse(spotState(vm).last_probe_at ?? "");
+  // (never looked yet: NaN)
+  return !(last > Date.now() - spotProbeIntervalMs(vm.spot_recovery_policy));
+}
+
 async function probeAndReturnToSpot(vm: ComputeVmRow) {
   denyCourseVmMutation(vm, "Spot pricing switch");
-  if (spotStandardHoldIsActive(spotState(vm))) return;
+  if (!mayReturnToSpot(vm)) return;
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
-  const available = await probeProviderComputeSpot(vm);
-  await renewCurrentComputeWorkLease();
-  if (!available) {
-    const nextProbe = new Date(
-      Date.now() + spotProbeIntervalMs(vm.spot_recovery_policy),
-    );
-    await updateComputeVm(vm.id, {
+  // (recorded before the look, so that one that throws counts too. The next one
+  // is queued by a reconcile, once it is due. It isn't due if this same work was
+  // begun before, by a worker that was lost)
+  const probing = await updateComputeVmIf(
+    vm.id,
+    (row) => mayReturnToSpot(row) && spotProbeIsDue(row),
+    (row) => ({
       spot_recovery_state: {
-        ...(vm.spot_recovery_state ?? {}),
-        phase: "running_standard_fallback",
+        ...(row.spot_recovery_state ?? {}),
         last_probe_at: new Date().toISOString(),
-        last_probe_result: "failure",
       },
-    });
-    await enqueueComputeWork({
-      resource_id: vm.id,
-      action: "probe_spot",
-      idempotency_key: `probe-spot:${vm.id}:${nextProbe.toISOString()}`,
-      not_before: nextProbe,
-    });
-    return;
-  }
-  await updateComputeVm(vm.id, {
-    state: "stopping",
+    }),
+  );
+  if (!probing.applied) return;
+  const available = await probeProviderComputeSpot(probing.vm!);
+  await renewCurrentComputeWorkLease();
+  // The look takes a while. If the owner stopped the VM or made it Standard
+  // meanwhile, that stays, and nothing is changed at the provider.
+  const looked = await updateComputeVmIf(vm.id, mayReturnToSpot, (row) => ({
+    ...(available ? { state: "stopping" } : {}),
     spot_recovery_state: {
-      ...(vm.spot_recovery_state ?? {}),
-      phase: "returning_to_spot",
-      last_probe_at: new Date().toISOString(),
-      last_probe_result: "success",
+      ...(row.spot_recovery_state ?? {}),
+      phase: available ? "returning_to_spot" : "running_standard_fallback",
+      last_probe_result: available ? "success" : "failure",
     },
-  });
+  }));
+  if (!available || !looked.applied) return;
+  vm = looked.vm!;
   await setProviderComputePricing(vm, "spot");
   await renewCurrentComputeWorkLease();
   const spot = (await updateComputeVm(vm.id, {
@@ -7375,11 +7391,7 @@ async function reconcile(vm: ComputeVmRow) {
           `running VM public IP drifted from reserved address '${vm.public_ip}' to '${observed.instance.public_ip}'`,
         );
       }
-      if (
-        vm.desired_pricing_model === "spot" &&
-        vm.effective_pricing_model === "on_demand" &&
-        !spotStandardHoldIsActive(spotState(vm))
-      ) {
+      if (mayReturnToSpot(vm) && spotProbeIsDue(vm)) {
         await enqueueComputeWork({
           resource_id: vm.id,
           action: "probe_spot",
