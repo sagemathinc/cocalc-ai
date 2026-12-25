@@ -205,13 +205,15 @@ it("connects both creations with explicit payer, independent keys and reviewed a
   expect(h.api.createVolume).toHaveBeenCalledWith(
     expect.objectContaining({
       funding_source: source,
-      accept_course_retention: true,
+      // the version of the terms that this page shows
+      accept_course_retention: 2,
       idempotency_key: "volume-key",
     }),
   );
   expect(h.api.createVm).toHaveBeenCalledWith(
     expect.objectContaining({
       funding_source: source,
+      accept_course_retention: 2,
       home_volume: "home",
       expected_home_volume_funding_version: "epoch",
       idempotency_key: "vm-key",
@@ -321,6 +323,7 @@ it("a personal VM retains its attached volume's independent course payer", async
   expect(h.api.createVm).toHaveBeenCalledWith(
     expect.objectContaining({
       funding_source: undefined,
+      accept_course_retention: undefined,
       home_volume: "home",
       expected_home_volume_funding_version: "epoch",
     }),

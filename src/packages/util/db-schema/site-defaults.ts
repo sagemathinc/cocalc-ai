@@ -286,6 +286,12 @@ export const only_commercial = (conf): boolean =>
   to_bool(fallback(conf, "commercial"));
 export const to_bool = (val): boolean =>
   val === "true" || val === "yes" || (typeof val === "boolean" && val);
+/** compute_vm_course_retention_enabled is stored as "yes <id>" while it is on. An
+ * admin's save makes a new id each time (setSiteSettingsOnSeed), and every bay gets
+ * it with the value. So a bay can tell that it was off in between, also if it never
+ * saw that. Without an id, e.g. written into the database by hand, it is off. */
+export const course_retention_switch = (value: unknown): string | undefined =>
+  /^yes ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(`${value}`)?.[1];
 export const to_trimmed_str = (val?: string): string => (val ?? "").trim();
 const is_optional_http_url = (val: string): boolean => {
   const trimmed = to_trimmed_str(val);
@@ -334,6 +340,14 @@ export const only_session_days = (val) =>
   /^\s*\d+\s*$/.test(`${val ?? ""}`) &&
   only_pos_int(val) &&
   to_int(val) <= SESSION_LIMIT_MAX_DAYS;
+
+// A plain decimal number like 30 or 2.5; NaN for anything else, also for what
+// Number or parseInt would accept, such as "0x7", "7e1", "7 days" or [7].
+export const plain_number = (val): number =>
+  ["number", "string"].includes(typeof val) &&
+  /^\s*\d+(\.\d+)?\s*$/.test(`${val}`)
+    ? Number(val)
+    : NaN;
 
 // Why these session settings cannot be saved together, if they cannot.
 export function sessionLimitSettingsError(settings: {

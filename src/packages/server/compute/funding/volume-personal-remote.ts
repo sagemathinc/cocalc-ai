@@ -250,7 +250,9 @@ export async function applyRemotePersonalVolumeHandoff(
           as_of: cutover.toISOString(),
         };
         if (unchanged)
-          await applyPersonalVolumeBinding(db, volume!, confirmed, cutover);
+          await applyPersonalVolumeBinding(db, volume!, confirmed, cutover, {
+            alone: true,
+          });
         await db.query(
           `INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
         VALUES ($1,'volume',$2,'personal_funding_handoff',$3,$4,'done',0,clock_timestamp(),clock_timestamp(),clock_timestamp())`,

@@ -27,6 +27,7 @@ import type {
   CourseVmFundingSource,
   ComputeVmFundingBinding,
   CheckComputeVmFundingRequest,
+  ReadComputeVmFundingRequest,
   LookupComputeVmFundingRequest,
   ReserveComputeVmFundingRequest,
   SettleComputeVmFundingRequest,
@@ -63,7 +64,7 @@ const logger = getLogger("compute:funding:vm-funding");
 
 interface VmFundingInternalApi {
   getComputeVmFallbackDecision(
-    opts: Pick<CheckComputeVmFundingRequest, "account_id" | "binding">,
+    opts: ReadComputeVmFundingRequest,
   ): Promise<ComputeVmFallbackDecision>;
   lookupComputeVmFunding(
     opts: LookupComputeVmFundingRequest,
@@ -199,6 +200,14 @@ export function hasPersonalVmFunding(
   return vm.metadata?.billing?.course_funding?.source?.kind === "personal";
 }
 
+/** Its owner continued it on their own money, and approved that it is like any other VM
+ * they pay for once it has stopped (personal-stopped.ts). Not if they approved an
+ * earlier text: then nothing is charged after storage_delete_at, and nothing deletes it
+ * by itself (retained-course-storage.ts). */
+export const keptWhenStopped = (vm: Pick<ComputeVmRow, "metadata">): boolean =>
+  hasPersonalVmFunding(vm) &&
+  vm.metadata.billing.course_funding.stopped_vm === "kept";
+
 export function publicVmFundingStatus(
   vm: ComputeVmRow,
 ): ComputeVmFundingStatus | undefined {
@@ -245,9 +254,9 @@ export function publicVmFundingStatus(
     egress_cap_usd: binding?.egress_usd,
     authorized_until: binding?.authorized_until,
     stop_at: binding?.stop_at,
-    ...(binding && !fundingEndDeletes(binding)
-      ? { storage_funded_until: binding.storage_delete_at }
-      : { storage_delete_at: binding?.storage_delete_at }),
+    ...(keptWhenStopped(vm)
+      ? { stopped_vm: "kept" }
+      : { storage_funded_until: binding?.storage_delete_at }),
     as_of: (vm.billing_updated_at ?? vm.created_at).toISOString(),
   };
 }
@@ -516,12 +525,13 @@ async function meterLockedVm(
         : undefined);
     return { start, closedAt, end: end ?? asOf };
   };
+  let settled = true;
   for (const prior of vm.metadata.billing.course_funding.history ?? []) {
     const timing = interval(
       prior.binding.resource_generation,
       prior.running_until,
     );
-    await (
+    const { committed_usd } = await (
       await payerApi(prior.binding.payer_account_id)
     ).settleComputeVmFunding({
       account_id: prior.binding.payer_account_id,
@@ -540,7 +550,12 @@ async function meterLockedVm(
         new Date(prior.egress.metered_through_at) >=
           new Date(prior.running_until),
     });
+    settled &&= nothingHeld(committed_usd);
   }
+  // (the agreement of a VM continued by its owner ends once the VM has stopped: see
+  // personal-stopped.ts. Nothing is charged by it for the time after that)
+  const until =
+    deletedAt ?? vm.metadata.billing.course_funding.ended_at ?? undefined;
   const timing = interval(vm.instance_generation);
   const result = await (
     await payerApi(binding.payer_account_id)
@@ -551,9 +566,9 @@ async function meterLockedVm(
     meter_as_of: asOf.toISOString(),
     running_until: timing.end.toISOString(),
     stopped_until: timing.closedAt
-      ? (deletedAt ?? asOf).toISOString()
+      ? new Date(until ?? asOf).toISOString()
       : undefined,
-    deleted: deletedAt != null,
+    deleted: until != null,
     public_egress_bytes: egress?.bytes,
     egress_complete_through: egress?.complete_through,
     egress_finalized: egress?.finalized,
@@ -576,8 +591,12 @@ async function meterLockedVm(
       JSON.stringify(result.committed_usd ?? null),
     ],
   );
-  return result;
+  /** settled: no reservation of the VM, also of an earlier payer, holds anything */
+  return { ...result, settled: settled && nothingHeld(result.committed_usd) };
 }
+
+const nothingHeld = (committed_usd?: string) =>
+  committed_usd != null && toDecimal(committed_usd).eq(0);
 
 export async function meterCourseVmEgress(
   vm: ComputeVmRow,
@@ -700,7 +719,7 @@ export async function observeCourseVmLiveEgress(
 
 export async function queueCourseVmEnforcement(
   vm: ComputeVmRow,
-  action: "stop" | "delete",
+  action: "stop",
 ) {
   const epoch = vm.metadata?.billing?.course_funding?.funding_epoch;
   if (!epoch) fundingConflict("Missing sponsored VM epoch.");
@@ -724,12 +743,8 @@ export async function queueCourseVmEnforcement(
       vm.id,
       vm.owning_bay_id,
       epoch,
-      action === "delete" ? "deleted" : "stopped",
-      action === "delete"
-        ? "deleting"
-        : vm.state === "stopped"
-          ? "stopped"
-          : "stopping",
+      "stopped",
+      vm.state === "stopped" ? "stopped" : "stopping",
       vm.instance_generation,
       randomUUID(),
       action,
@@ -739,33 +754,23 @@ export async function queueCourseVmEnforcement(
   );
 }
 
-/** The end of funding deletes only what its owner paid for personally. What a
- * course paid for is kept: its hold is released at the storage deadline and
- * the site pays from then on (retained-course-storage.ts). An explicit
- * expiry, a user's deletion and account or project deletion are separate.
+/** The end of its funding only stops a VM, it never deletes it. What a course paid
+ * for is kept: its hold is released at the storage deadline and the site pays from
+ * then on, for a limited time (course-retention.ts). One that its owner continued is
+ * then like any other VM they pay for (personal-stopped.ts), if they approved that. An explicit expiry, a
+ * user's deletion and account or project deletion are separate.
  */
-export const fundingEndDeletes = (binding: ComputeVmFundingBinding): boolean =>
-  binding.source.kind === "personal";
-
 export async function enqueueCourseFundingDeadlines(): Promise<void> {
   const { rows } = await getPool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
     WHERE owning_bay_id=$1 AND deleted_at IS NULL AND metadata#>'{billing,course_funding,binding}' IS NOT NULL
       AND (metadata#>>'{billing,course_funding,binding,resource_generation}')::integer=instance_generation
-      AND ((metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
-          AND (metadata#>>'{billing,course_funding,binding,storage_delete_at}')::timestamptz<=NOW())
-        OR (desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW())) LIMIT 100`,
+      AND desired_state='running' AND (metadata#>>'{billing,course_funding,binding,stop_at}')::timestamptz<=NOW() LIMIT 100`,
     [getConfiguredBayId()],
   );
   for (const vm of rows) {
-    const binding = courseVmBinding(vm);
-    await queueCourseVmEnforcement(
-      vm,
-      fundingEndDeletes(binding) &&
-        Date.now() >= new Date(binding.storage_delete_at).valueOf()
-        ? "delete"
-        : "stop",
-    );
+    courseVmBinding(vm);
+    await queueCourseVmEnforcement(vm, "stop");
   }
 }
 
@@ -776,18 +781,13 @@ export async function enqueueCourseFundingDeadlines(): Promise<void> {
  */
 export async function enforceCourseVmFunding(
   vm: ComputeVmRow,
-): Promise<"stop" | "delete" | undefined> {
+): Promise<"stop" | undefined> {
   if (
     !vm.metadata?.billing?.course_funding?.binding &&
     Date.now() - vm.created_at.valueOf() < VM_FUNDING_MARGIN_MS
   )
     return;
-  const binding = courseVmBinding(vm);
-  if (
-    fundingEndDeletes(binding) &&
-    Date.now() >= new Date(binding.storage_delete_at).valueOf()
-  )
-    return "delete";
+  courseVmBinding(vm);
   if (vm.stopped_at || vm.desired_state === "stopped") return;
   try {
     await requireCourseVmService(vm, false, true);

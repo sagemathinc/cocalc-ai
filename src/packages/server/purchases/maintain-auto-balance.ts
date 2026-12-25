@@ -21,9 +21,48 @@ import { billingAccountsTable } from "@cocalc/server/purchases/billing-account";
 
 const logger = getLogger("purchase:maintain-auto-balance");
 
+// Longest not tried first, never tried before all others. So an account that
+// can't get a deposit now (at its limit, an open payment, an error) doesn't keep
+// the others waiting when a round only handles some of the accounts.
+function longestNotTriedFirst(auto_balances: {
+  [account_id: string]: AutoBalance;
+}): string[] {
+  const time = (account_id: string) =>
+    Number(auto_balances[account_id].time) || 0;
+  return Object.keys(auto_balances).sort(
+    (a, b) => time(a) - time(b) || a.localeCompare(b),
+  );
+}
+
+// The settings of an account now, or undefined if it must not be charged (any more).
+async function currentAutoBalance(
+  account_id: string,
+): Promise<AutoBalance | undefined> {
+  const accountTable = billingAccountsTable();
+  const { rows } = await getPool().query<{ auto_balance: AutoBalance }>(
+    `SELECT auto_balance FROM ${accountTable}
+       WHERE account_id = $1
+       AND auto_balance->>'enabled' = 'true'
+       AND banned IS NOT TRUE
+       AND deleted IS NOT TRUE
+       AND NOT EXISTS (
+         SELECT 1 FROM billing_authority_account_fences AS fence
+         WHERE fence.account_id=${accountTable}.account_id AND fence.frozen
+       )`,
+    [account_id],
+  );
+  return rows[0]?.auto_balance;
+}
+
 export default async function maintainAutoBalance({
   max_accounts = Number.POSITIVE_INFINITY,
-}: { max_accounts?: number } = {}) {
+  max_ms = Number.POSITIVE_INFINITY,
+}: {
+  max_accounts?: number;
+  // start with no further account after this time
+  max_ms?: number;
+} = {}) {
+  const started = Date.now();
   logger.debug("maintainAutoBalance");
   const pool = getPool();
   const accountTable = billingAccountsTable();
@@ -87,13 +126,24 @@ export default async function maintainAutoBalance({
   const limit = Number.isFinite(max_accounts)
     ? Math.max(0, Math.floor(max_accounts))
     : Number.POSITIVE_INFINITY;
-  for (const account_id of [...accounts].sort().slice(0, limit)) {
+  for (const account_id of longestNotTriedFirst(auto_balances).slice(
+    0,
+    limit,
+  )) {
+    if (Date.now() - started >= max_ms) {
+      logger.debug("maintainAutoBalance: out of time; the rest is next");
+      break;
+    }
     try {
       await registerBillingAuthorityAccount(account_id);
-      const { reason, status } = await update({
-        account_id,
-        auto_balance: auto_balances[account_id],
-      });
+      // The accounts before this one took some time, and the person may have
+      // changed the settings or switched automatic deposits off since then.
+      const auto_balance = await currentAutoBalance(account_id);
+      if (auto_balance == null) {
+        logger.debug(`maintainAutoBalance: ${account_id} -- not enabled now`);
+        continue;
+      }
+      const { reason, status } = await update({ account_id, auto_balance });
       logger.debug(`maintainAutoBalance: ${account_id} -- `, {
         reason,
         status,
@@ -123,10 +173,11 @@ export default async function maintainAutoBalance({
         await pool.query(
           `
           UPDATE ${accountTable}
-            SET auto_balance = auto_balance || jsonb_build_object('reason', $2::text)
+            SET auto_balance = auto_balance || jsonb_build_object('reason', $2::text, 'time', $3::numeric)
             WHERE account_id = $1
           `,
-          [account_id, `ERROR: ${err}`],
+          // a longer reason would make auto_balance invalid
+          [account_id, `ERROR: ${err}`.slice(0, 1024), Date.now()],
         );
       } catch (_err) {}
     }

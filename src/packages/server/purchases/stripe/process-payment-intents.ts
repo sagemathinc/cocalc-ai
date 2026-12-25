@@ -354,6 +354,18 @@ export default async function processPaymentIntents({
       continue;
     }
     seen.add(paymentIntent.id);
+    if (
+      strict &&
+      explicitPaymentIntent &&
+      paymentIntent.status === "canceled"
+    ) {
+      // The caller wants to know if this payment was made. It must not look like
+      // it, also when the cancelation was processed already. If it wasn't, the
+      // webhook or the maintenance does that.
+      throw Error(
+        `payment intent ${paymentIntent.id} is not ready to process (status=canceled)`,
+      );
+    }
     await attachInvoicePaymentLink(paymentIntent);
     if (needsToBeRecorded(paymentIntent)) {
       try {

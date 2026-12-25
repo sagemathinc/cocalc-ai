@@ -26,6 +26,7 @@ describe("managed compute public metadata", () => {
             source: { payer_account_id: "payer" },
             binding: { payer_authority_epoch: "private" },
           },
+          past_course_funding: { source: { payer_account_id: "payer" } },
         },
       }),
     ).toEqual({ billing: { funding_mode: "account-prepaid" } });
