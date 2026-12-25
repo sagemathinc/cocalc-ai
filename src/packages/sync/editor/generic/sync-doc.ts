@@ -6156,6 +6156,33 @@ export class SyncDoc extends EventEmitter {
     this.update_has_unsaved_changes();
   });
 
+  /*
+  For an editor that saves all open files every now and then: like save_to_disk,
+  except that nothing is written, and nothing recorded as saved, if this text is
+  the one that was last read from or written to the file. Writing it again could
+  only replace what a program has written to the file since.
+
+  Text files that are saved with saveSyncedFile always go that way: it looks at
+  the file and takes in what a program wrote.
+  */
+  autosave_to_disk = async (): Promise<void> => {
+    if (
+      this.isReady() &&
+      this.historyTransition == null &&
+      !this.savesSyncedText()
+    ) {
+      await this.save();
+      if (this.isClosed() || this.isInFile()) return;
+    }
+    await this.save_to_disk();
+  };
+
+  // False if it isn't known.
+  private isInFile = (): boolean =>
+    this.valueOnDisk != null &&
+    !this.hasUnsavedChanges() &&
+    this.documentsEqual(this.doc, this.last);
+
   /* Export the (currently loaded) history of editing of this
      document to a simple JSON-able object. */
   export_history = (options: HistoryExportOptions = {}): HistoryEntry[] => {
