@@ -485,7 +485,9 @@ describe("the meter", () => {
         pushed_bytes_since_measured: "7",
         measure_error: null,
       });
-      expect(await records(id)).toMatchObject([{ measured: 2 * GB }]);
+      // (a first measurement in the last hours of a day is also that of the next day)
+      const measured = (await records(id)).map((day) => day.measured);
+      expect(new Set(measured)).toEqual(new Set([2 * GB]));
     },
   );
 
