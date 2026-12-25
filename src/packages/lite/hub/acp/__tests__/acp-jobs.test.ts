@@ -215,16 +215,16 @@ describe("the subscription a conversation's previous turn ran on", () => {
     expect(previousThreadSubscriptionCredentialId(where)).toBe("B");
   });
 
-  it("reads only the newest turns of a long chat", () => {
-    const db = getAcpDatabase();
-    const add = db.prepare(
-      `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
-         user_message_id, assistant_message_id, assistant_message_date, state,
-         request_json, created_at, updated_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01', 'completed', ?, 0, 0, ?, ?)`,
-    );
-    const finished = (n: number, request_json: string) =>
-      add.run(
+  // turn n of the chat, finished in this order
+  const finished = (n: number, request_json: string) =>
+    getAcpDatabase()
+      .prepare(
+        `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
+           user_message_id, assistant_message_id, assistant_message_date, state,
+           request_json, created_at, updated_at, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01', 'completed', ?, 0, 0, ?, ?)`,
+      )
+      .run(
         `op-${n}`,
         where.project_id,
         where.account_id,
@@ -236,6 +236,28 @@ describe("the subscription a conversation's previous turn ran on", () => {
         n * 10,
         n * 10 + 5,
       );
+
+  it("considers the latest twenty turns, the running one among them", () => {
+    const now = turn(1);
+    getAcpDatabase()
+      .prepare(
+        "UPDATE acp_jobs SET state = 'running', started_at = 9999 WHERE op_id = ?",
+      )
+      .run(now.op_id);
+    finished(1, JSON.stringify({ harness_credential: sub("A") }));
+    for (let n = 2; n <= 19; n += 1) finished(n, "{}");
+    expect(previousThreadSubscriptionCredentialId(where)).toBe("A");
+    // one more, and A is the 21st, or the 20th without the running one
+    finished(20, "{}");
+    expect(previousThreadSubscriptionCredentialId(where)).toBeUndefined();
+    const others = { ...where, exclude_op_id: now.op_id };
+    expect(previousThreadSubscriptionCredentialId(others)).toBe("A");
+    finished(21, "{}");
+    expect(previousThreadSubscriptionCredentialId(others)).toBeUndefined();
+  });
+
+  it("parses only the newest turns' requests, in a long chat", () => {
+    const db = getAcpDatabase();
     // Reading any of these fails: they aren't valid JSON.
     for (let n = 1; n <= 300; n += 1) finished(n, "{");
     // twenty turns, none on a subscription: no 21st is read

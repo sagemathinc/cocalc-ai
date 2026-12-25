@@ -850,27 +850,31 @@ export function previousThreadSubscriptionCredentialId({
   exclude_op_id?: string;
 }): string | undefined {
   ensureInit();
-  for (const turns of [
-    "state = 'running' ORDER BY started_at DESC",
-    `${FINISHED_JOB} AND started_at IS NOT NULL ORDER BY finished_at DESC`,
-  ]) {
-    const row = getAcpDatabase()
-      .prepare(
-        `SELECT json_extract(request_json, '$.harness_credential.credentialId') AS id
-         FROM (
-           SELECT request_json FROM ${TABLE}
-           WHERE project_id = ? AND path = ? AND thread_id = ?
-             AND account_id = ? AND op_id <> ? AND ${turns} LIMIT 20
-         )
-         WHERE json_extract(request_json, '$.harness_credential.mode') = 'account-subscription'
-         LIMIT 1`,
-      )
-      .get(project_id, path, thread_id, account_id, exclude_op_id ?? "") as
-      | { id?: unknown }
-      | undefined;
-    if (row) return typeof row.id === "string" && row.id ? row.id : undefined;
-  }
-  return undefined;
+  const db = getAcpDatabase();
+  const SUBSCRIPTION = `json_extract(request_json, '$.harness_credential.mode') IS 'account-subscription'`;
+  const CREDENTIAL_ID = `json_extract(request_json, '$.harness_credential.credentialId')`;
+  const TURNS = `FROM ${TABLE} WHERE project_id = ? AND path = ?
+    AND thread_id = ? AND account_id = ? AND op_id <> ?`;
+  const thread = [project_id, path, thread_id, account_id, exclude_op_id ?? ""];
+  const asId = (id: unknown) => (typeof id === "string" && id ? id : undefined);
+  const running = db
+    .prepare(
+      `SELECT ${SUBSCRIPTION} AS subscription, ${CREDENTIAL_ID} AS id
+       ${TURNS} AND state = 'running' ORDER BY started_at DESC LIMIT 1`,
+    )
+    .get(...thread) as { subscription: 0 | 1; id?: unknown } | undefined;
+  if (running?.subscription) return asId(running.id);
+  // of the twenty latest turns in all
+  const finished = db
+    .prepare(
+      `SELECT ${CREDENTIAL_ID} AS id
+       FROM (SELECT request_json ${TURNS} AND ${FINISHED_JOB}
+               AND started_at IS NOT NULL
+             ORDER BY finished_at DESC LIMIT ${running ? 19 : 20})
+       WHERE ${SUBSCRIPTION} LIMIT 1`,
+    )
+    .get(...thread) as { id?: unknown } | undefined;
+  return asId(finished?.id);
 }
 
 /** Record the credential a job actually runs on (Auto may pick another one

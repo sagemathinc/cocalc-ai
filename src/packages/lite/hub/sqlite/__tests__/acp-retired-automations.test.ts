@@ -153,23 +153,25 @@ it("reads neither table whole at the start or for the recovery polls", () => {
     } as any);
   }
   const { jobs: worker } = start();
+  const before = new Set(statements);
   worker.listAcpJobsWithFenceIntent({ pendingMaxAgeMs: 0, resumingStaleMs: 0 });
+  const fence = [...statements].filter((sql) => !before.has(sql));
   worker.listAcpJobsWithRecoveryIntent();
   worker.listAcpJobsWithIntent("canceled", "x");
   jest.restoreAllMocks();
   // also with statistics, which can change SQLite's choice of an index
   for (let i = 0; i < 200; i += 1) addJob(`${i}`, false);
   direct.exec("ANALYZE");
+  const planOf = (sql: string) =>
+    direct
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all()
+      .map((row: any) => row.detail)
+      .join("; ");
   const plans = [...statements]
     .filter((sql) => /^\s*(SELECT|UPDATE|DELETE)/.test(sql))
     .filter((sql) => /acp_(jobs|sessions)\b/.test(sql))
-    .map((sql) =>
-      direct
-        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
-        .all()
-        .map((row: any) => row.detail)
-        .join("; "),
-    );
+    .map(planOf);
   // (the two clean-ups, the active sessions, whether there is work, and the
   // three polls)
   expect(plans.length).toBeGreaterThanOrEqual(7);
@@ -179,8 +181,8 @@ it("reads neither table whole at the start or for the recovery polls", () => {
     // every job is in this one, so searching it can still read them all
     expect(plan).not.toMatch(/acp_jobs_updated_idx/);
   }
-  const fenced = plans.filter((plan) =>
-    /acp_jobs_state_updated_idx \(state=\?/.test(plan),
+  expect(fence).toHaveLength(1);
+  expect(planOf(fence[0])).toMatch(
+    /SEARCH acp_jobs USING INDEX acp_jobs_state_updated_idx \(state=\?/,
   );
-  expect(fenced.length).toBeGreaterThanOrEqual(1);
 });
