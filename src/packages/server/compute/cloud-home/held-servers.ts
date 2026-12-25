@@ -128,7 +128,7 @@ export async function alertHeldServers(): Promise<number> {
   await conditionAlert({
     subject: HELD_SERVERS_SUBJECT,
     body: [
-      `${held.length} server(s) of VMs on ${getConfiguredBayId()} wait until an admin has looked, and nobody else can use them:`,
+      `${held.length} server(s) of VMs on ${getConfiguredBayId()} wait until an admin has looked. Nobody can use them until then:`,
       "",
       ...held
         .slice(0, 50)
