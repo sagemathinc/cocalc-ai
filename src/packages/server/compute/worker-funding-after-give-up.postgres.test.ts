@@ -37,6 +37,7 @@ import {
 } from "./work-lease";
 import {
   alertUnfinishedComputeGiveUps,
+  deliverQueuedComputeAlerts,
   handleComputeWork,
   PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_LIMIT,
@@ -779,6 +780,9 @@ describe.each([
       vm.metadata?.provision_failures,
     );
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    // The worker of runQueued delivers alerts only once, as the clock stands
+    // still, and that can be before this one was queued.
+    await deliverQueuedComputeAlerts();
     expect(
       jest
         .mocked(adminAlert)
