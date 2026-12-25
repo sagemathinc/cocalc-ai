@@ -20,6 +20,7 @@ import {
   useCloudHomeDatabase,
   volumeOf,
 } from "./cloud-home/__tests__/fake-vm";
+import { CloudVolumePlacementError } from "./cloud-home/buckets";
 import { runCloudHomeSaves } from "./cloud-home/lifecycle";
 import {
   cloudHomeStatuses,
@@ -129,6 +130,8 @@ let letIn: number[] = [];
 let configured = true;
 const alerts: string[] = [];
 let lostSsh = false;
+/** once, while a start prepares /home */
+let duringPlacement: (() => Promise<unknown>) | undefined;
 
 /** the steps of the work so far, and the one before which its worker is lost */
 const steps: string[] = [];
@@ -263,7 +266,12 @@ jest.mock("./cloud-home/config", () => ({
 }));
 jest.mock("./cloud-home/buckets", () => ({
   ...jest.requireActual("./cloud-home/buckets"),
-  placeCloudVolume: async () => ({ bucket: "test-bucket", region: "enam" }),
+  placeCloudVolume: async () => {
+    const act = duringPlacement;
+    duringPlacement = undefined;
+    await act?.();
+    return { bucket: "test-bucket", region: "enam" };
+  },
 }));
 jest.mock("./cloud-home/hub-head", () => ({
   ...jest.requireActual("./cloud-home/hub-head"),
@@ -398,6 +406,7 @@ beforeEach(() => {
   letIn = [];
   configured = true;
   lostSsh = false;
+  duringPlacement = undefined;
   lostBefore = Infinity;
   steps.length = 0;
   alerts.length = 0;
@@ -1007,6 +1016,40 @@ describe("a start that fails", () => {
     configured = true;
     await ask(vm, "running");
     await until(vm, "ready");
+  });
+
+  it("is deleted while its /home is prepared: it stays deleted", async () => {
+    const vm = await newVm();
+    duringPlacement = async () => {
+      await updateComputeVm(vm.id, {
+        desired_state: "deleted",
+        state: "deleting",
+      });
+    };
+    expect(await work(vm, "provision")).toMatch(/no longer wants this start/);
+    expect(await read(vm)).toMatchObject({
+      desired_state: "deleted",
+      state: "deleting",
+      error: null,
+    });
+    await until(vm, "deleted", "delete");
+    expect(cloud.calls).toEqual([]);
+  });
+
+  it("is stopped and started again before the site's error comes: that start goes on", async () => {
+    const vm = await newVm();
+    duringPlacement = async () => {
+      await ask(vm, "stopped");
+      await ask(vm, "running");
+      throw new CloudVolumePlacementError("no bucket");
+    };
+    expect(await work(vm, "provision")).toMatch(/no longer wants this start/);
+    expect(await read(vm)).toMatchObject({
+      desired_state: "running",
+      error: null,
+    });
+    await until(vm, "ready");
+    expect(cloud.made).toHaveLength(1);
   });
 
   it("no capacity: the disk that was made for it is deleted, too", async () => {

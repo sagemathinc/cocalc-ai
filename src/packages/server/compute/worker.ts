@@ -4659,13 +4659,16 @@ function retryThroughReconcile(message: string, delayMs: number) {
 
 // Written right before the create request is sent; refused (so nothing is
 // sent) while an earlier create of this generation is still pending.
+/** What identifies one start of a VM. */
+type StartAttempt = Pick<
+  ComputeVmRow,
+  "instance_generation" | "stop_generation"
+>;
+
 // The VM, as it is now, still wants the create this attempt was started
 // for: meant to run, not deleted or expired, the same start (stop_generation
 // moves with each owner stop and start) and the same generation.
-function stillWantsCreate(
-  row: ComputeVmRow,
-  attempt: Pick<ComputeVmRow, "instance_generation" | "stop_generation">,
-): boolean {
+function stillWantsCreate(row: ComputeVmRow, attempt: StartAttempt): boolean {
   return (
     row.desired_state === "running" &&
     !row.deleted_at &&
@@ -4683,7 +4686,7 @@ async function markProviderCreatePending(
   vm: ComputeVmRow,
   account: string | undefined,
   // the start and generation this attempt began (not of a row read since)
-  attempt: Pick<ComputeVmRow, "instance_generation" | "stop_generation">,
+  attempt: StartAttempt,
 ): Promise<ProviderCreateMarker> {
   const marker: ProviderCreateMarker = {
     generation: attempt.instance_generation,
@@ -5603,7 +5606,12 @@ async function provisionOnce(
   if (cloudHomeEnabled(provisioning)) {
     const refused = await prepareHome(provisioning);
     if (refused) {
-      return await stopWithError(provisioning, refused, "cloud_home_refused");
+      return await stopWithError(
+        provisioning,
+        attempt,
+        refused,
+        "cloud_home_refused",
+      );
     }
   }
   let volume: ComputeVolumeRow | undefined;
@@ -5684,7 +5692,7 @@ async function provisionOnce(
       if (cloudHomeEnabled(provisioning)) {
         await clearedForNewServer(provisioning);
       }
-      return await stopForNoCapacity(provisioning, err);
+      return await stopForNoCapacity(provisioning, attempt, err);
     }
     throw err;
   }
@@ -5959,32 +5967,39 @@ export function noCapacityMessage(
 // No capacity: leave the VM stopped with a clear error, not a retry loop.
 // This deliberately overrides the user's desired "running": they decide
 // when to try again, or which other machine to choose.
-async function stopForNoCapacity(vm: ComputeVmRow, err: Error) {
-  await stopWithError(vm, noCapacityMessage(vm, err), "no_capacity");
+async function stopForNoCapacity(
+  vm: ComputeVmRow,
+  attempt: StartAttempt,
+  err: Error,
+) {
+  await stopWithError(vm, attempt, noCapacityMessage(vm, err), "no_capacity");
 }
 
 // Leave a VM that could not start stopped, with the reason shown. This
 // deliberately overrides the desired "running": the user decides when to
-// try again.
+// try again. Only that of the start which failed: if its owner has deleted,
+// stopped or started the VM since, reconcile follows that instead.
 async function stopWithError(
   vm: ComputeVmRow,
+  attempt: StartAttempt,
   error: string,
   terminalReason: string,
 ) {
   const stoppedAt = observedStopAt(vm) ?? new Date();
-  const next = (
-    await updateComputeVmIf(
-      vm.id,
-      () => true,
-      (row) => ({
-        state: "stopped",
-        desired_state: "stopped",
-        stopped_at: vm.stopped_at ?? stoppedAt,
-        error,
-        metadata: withOwedStop(row, stoppedAt),
-      }),
-    )
-  ).vm!;
+  const { vm: next, applied } = await updateComputeVmIf(
+    vm.id,
+    (row) => stillWantsCreate(row, attempt),
+    (row) => ({
+      state: "stopped",
+      desired_state: "stopped",
+      stopped_at: vm.stopped_at ?? stoppedAt,
+      error,
+      metadata: withOwedStop(row, stoppedAt),
+    }),
+  );
+  if (!applied || !next) {
+    throw retryThroughReconcile("the VM no longer wants this start", 0);
+  }
   await updateComputeInstance(next, {
     deleted: true,
     terminal_reason: terminalReason,
