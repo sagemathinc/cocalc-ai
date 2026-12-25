@@ -10541,23 +10541,17 @@ const defaultCredentialUpdatedAt: CredentialUpdatedAt = (opts) =>
 
 /**
  * What counts for this held turn. One on a chosen Claude subscription waits
- * for that one: connecting, reconnecting or renaming another must neither
- * resume it nor move it there, while its own still exists. (Auto may use any,
- * and picks again as the turn starts.)
+ * for that one only: connecting, reconnecting or renaming another must neither
+ * resume it nor move it there, not even when its own was removed. (Auto may
+ * use any, and picks again as the turn starts.)
  */
 function signInAnswerFor(
   job: AcpJobRow,
   answer: Awaited<ReturnType<CredentialUpdatedAt>>,
 ): Awaited<ReturnType<CredentialUpdatedAt>> {
   const request = decodeAcpJobRequest(job);
-  if (
-    request.runtime === undefined ||
-    request.harness_pool ||
-    answer.updated_at == null ||
-    answer.revoked
-  )
-    return answer;
-  return { updated_at: answer.updated_at };
+  if (request.runtime === undefined || request.harness_pool) return answer;
+  return { updated_at: answer.updated_at, revoked: answer.revoked };
 }
 
 /** The newest sign-in this answer shows, if it shows any. */

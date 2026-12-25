@@ -6161,7 +6161,8 @@ describe("the agent that sent a message is told how its turn ended", () => {
 
 describe("held sign-in turns resume once the account signs in again", () => {
   const credentialId = "33333333-3333-4333-8333-333333333333";
-  const held = (heldAt: number) => {
+  /** On a chosen Claude subscription, unless `extra` says otherwise. */
+  const held = (heldAt: number, extra: object = {}) => {
     const request = {
       ...makeRequest(),
       runtime: {
@@ -6188,6 +6189,7 @@ describe("held sign-in turns resume once the account signs in again", () => {
         message_id: randomUUID(),
         parent_message_id: randomUUID(),
       },
+      ...extra,
     } as any;
     const job = enqueueAcpJob(request, {
       available_at: heldAt + 24 * 60 * 60_000,
@@ -6205,16 +6207,23 @@ describe("held sign-in turns resume once the account signs in again", () => {
     ["an update near the hold (it may be a sign-in)", { updated_at: -1 }, true],
     ["its credential signed in again", { updated_at: 3 }, true],
     [
-      "a new credential replacing a revoked one",
+      "Auto: a new credential replacing a revoked one",
       { updated_at: 3, revoked: true, newest_updated_at: 4 },
       true,
+      { harness_pool: {} },
+    ],
+    [
+      "chosen: another one, its own is revoked",
+      { updated_at: 3, revoked: true, newest_updated_at: 4 },
+      false,
     ],
     ["only revoked", { updated_at: 3, revoked: true }, false],
     ["no answer (the home bay is down)", "fail", false],
-  ] as const)("%s", async (_name, answer, release) => {
+  ] as [string, any, boolean, object?][])("%s", async (...row) => {
+    const [, answer, release, extra] = row;
     getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
     const heldAt = Date.now() - 60_000;
-    const job = held(heldAt);
+    const job = held(heldAt, extra);
     const lookup = jest.fn(async () => {
       if (answer === "fail") throw new Error("timeout");
       const a = answer as any;
@@ -6293,10 +6302,25 @@ describe("held sign-in turns resume once the account signs in again", () => {
     ).toBeUndefined();
   });
 
-  it("signed in as a new credential: the released turn runs with it", async () => {
+  it("Codex, signed in as a new credential: the released turn runs with it", async () => {
     getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
     const heldAt = Date.now() - 60_000;
-    const job = held(heldAt);
+    const job = held(heldAt, {
+      runtime: undefined,
+      harness_credential: undefined,
+      config: { paymentSource: "subscription", credentialId },
+    });
+    // The failed attempt names its subscription.
+    getAcpDatabase()
+      .prepare("UPDATE acp_jobs SET outcome_json = ? WHERE op_id = ?")
+      .run(
+        JSON.stringify({
+          version: 1,
+          state: "failed",
+          failure: { kind: "sign-in", credential_id: credentialId },
+        }),
+        job.op_id,
+      );
     const replacement = "44444444-4444-4444-8444-444444444444";
     const lookup = jest.fn(async () => ({
       updated_at: heldAt - 60 * 60_000,
@@ -6307,10 +6331,38 @@ describe("held sign-in turns resume once the account signs in again", () => {
     expect(await acpTestInternals.releaseRenewedSignInHolds(lookup)).toBe(1);
     const row = getAcpJobByOpId(job.op_id)!;
     expect(row.available_at ?? null).toBeNull();
-    expect(
-      (decodeAcpJobRequest(row) as any).harness_credential.credentialId,
-    ).toBe(replacement);
+    expect((decodeAcpJobRequest(row) as any).config.credentialId).toBe(
+      replacement,
+    );
   });
+
+  it.each([
+    ["revoked", { revoked: true, updated: true }],
+    ["missing", { updated: false }],
+  ])(
+    "on a chosen subscription that is %s, never takes another one",
+    async (_name, own: { revoked?: boolean; updated: boolean }) => {
+      getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+      const heldAt = Date.now() - 60_000;
+      const job = held(heldAt);
+      let newest_updated_at = heldAt + 60_000;
+      const lookup = jest.fn(async () => ({
+        ...(own.updated ? { updated_at: heldAt - 60 * 60_000 } : {}),
+        ...(own.revoked ? { revoked: true } : {}),
+        newest_updated_at,
+        newest_credential_id: "44444444-4444-4444-8444-444444444444",
+      }));
+      const release = acpTestInternals.releaseRenewedSignInHolds;
+      expect(await release(lookup)).toBe(0);
+      newest_updated_at += 60_000; // e.g. renamed
+      expect(await release(lookup)).toBe(0);
+      const row = getAcpJobByOpId(job.op_id)!;
+      expect(row.available_at).toBe(heldAt + 24 * 60 * 60_000);
+      expect(
+        (decodeAcpJobRequest(row) as any).harness_credential.credentialId,
+      ).toBe(credentialId);
+    },
+  );
 
   it("on a chosen subscription, waits for that one, not for another", async () => {
     getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
