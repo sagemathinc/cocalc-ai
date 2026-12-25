@@ -35,7 +35,7 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import getLogger from "@cocalc/backend/logger";
 import { createFairLimiter, OPEN_BARRIER_CONCURRENCY } from "./persist-open-barrier";
-import { integrityCheckClosedDatabase } from "./persist-durability";
+import { integrityCheckClosedDatabase, PYTHON } from "./persist-durability";
 
 const logger = getLogger("persist:verified-eviction");
 
@@ -47,7 +47,7 @@ export const PAGECACHE_HELPER_PROGRAM = "# This file is part of CoCalc: Copyrigh
 // sha256 of the program, checked before every run
 export const PAGECACHE_HELPER_SHA256 =
   "f07753be70074b82fb4e4ad465d1a9083ac23f487be581f3b2c6b2fd1bc015d3";
-export const PYTHON = "/usr/bin/python3";
+export { PYTHON };
 export const PYTHON_ARGS = ["-I", "-S", "-"];
 export const HELPER_TIMEOUT_MS = 30_000;
 const PAGE_SIZE = 4096;

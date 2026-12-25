@@ -26,6 +26,7 @@ const terms: PersonalVmApprovalTerms = {
   ends_at: "2099-10-01T12:00:00Z",
   activation: "fallback",
   fallback_reasons: ["course_exhausted", "course_expired"],
+  stopped_vm: "kept",
 };
 const review: PersonalVmApprovalReview = {
   vm_id: terms.vm_id,
@@ -45,7 +46,13 @@ it("normalizes bounded personal terms and rejects implicit or ineligible fallbac
   expect(normalizePersonalVmApprovalTerms(terms)).toMatchObject({
     kind: "personalVMfallback",
     cap_usd: "5.0000000000",
+    stopped_vm: "kept",
   });
+  // (what was approved with an earlier text stays recognizable as that)
+  const { stopped_vm: _, ...earlier } = terms;
+  expect(normalizePersonalVmApprovalTerms(earlier)).not.toHaveProperty(
+    "stopped_vm",
+  );
   for (const change of [
     { fallback_reasons: ["course_revoked"] },
     { fallback_reasons: [] },
@@ -55,6 +62,7 @@ it("normalizes bounded personal terms and rejects implicit or ineligible fallbac
     { expected_funding_version: "" },
     { ends_at: "tomorrow" },
     { kind: "other" },
+    { stopped_vm: "deleted" },
   ])
     expect(() =>
       normalizePersonalVmApprovalTerms({

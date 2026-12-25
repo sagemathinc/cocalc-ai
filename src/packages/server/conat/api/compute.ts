@@ -23,6 +23,8 @@ import {
   DELETE_REQUESTED,
   owedStop,
   unconfirmedStop,
+  beginDelete,
+  deleteCanBeCancelled,
 } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
@@ -40,11 +42,16 @@ import { mapParallelLimit } from "@cocalc/util/async-utils";
 import {
   normalizeVmFundingSource,
   hasCourseVmFunding,
+  keptWhenStopped,
   denyCourseVmMutation,
   reserveCourseVmLaunch,
   requireCourseVmService,
   publicVmFundingStatus,
 } from "@cocalc/server/compute/funding/vm-funding";
+import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "@cocalc/server/compute/funding/personal-stopped";
 import {
   createStopSchedule,
   extendScheduledVmStop,
@@ -56,6 +63,10 @@ import {
   requestCloudHomeSave,
   stopCloudHomeWithoutSave,
 } from "@cocalc/server/compute/cloud-home/status";
+import {
+  cloudHomeEnabled,
+  NO_SPOT_MESSAGE,
+} from "@cocalc/server/compute/cloud-home/enabled";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
 import {
   acceptCourseRetention,
@@ -538,6 +549,7 @@ async function publicVmWithTiming(
     ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
     ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
     ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
+    ...(deleteCanBeCancelled(vm) ? { delete_cancelable: true } : {}),
     deletes_at: publicDeletesAt(vm),
     ...(cloudHome ? { cloud_home: cloudHome } : {}),
     funding_status: publicVmFundingStatus(vm),
@@ -2815,9 +2827,20 @@ async function requestState(opts: {
   if (opts.desired_state === "running") {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
-  const vm = await resolveOwned(accountId, opts.id_or_name);
+  let vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    if (keptWhenStopped(vm) && vm.state === "stopped") {
+      // Its limit was for the run that ended: it starts as any other VM of its
+      // owner's. Usually that is done already, by the worker.
+      const ordinary = await endPersonalVmFunding(vm.id);
+      if (!ordinary)
+        throw new Error(
+          "This VM's last run is still being settled. That can take several minutes after a stop: try again soon.",
+        );
+      vm = ordinary;
+      if (vm.home_volume_id) await endPersonalVolumeFunding(vm.home_volume_id);
+    }
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {
@@ -3551,10 +3574,19 @@ async function setVmPricingModelLocal(opts: {
   if (opts.pricing_model !== "spot" && opts.pricing_model !== "on_demand") {
     throw new Error("pricing_model must be spot or on_demand");
   }
-  if (vm.desired_pricing_model === opts.pricing_model) {
+  // (one that is to be Spot and is Standard now only fell back. The other way round,
+  // it has to be made Standard)
+  if (
+    vm.desired_pricing_model === opts.pricing_model &&
+    (opts.pricing_model === "spot" ||
+      vm.effective_pricing_model === "on_demand")
+  ) {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  if (opts.pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    throw new Error(NO_SPOT_MESSAGE);
+  }
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
@@ -3705,11 +3737,13 @@ async function deleteVmLocal(opts: {
   const { vm: deleting } = await updateComputeVmIf(
     vm.id,
     () => true,
-    ({ metadata }) => ({
-      desired_state: "deleted",
-      state: "deleting",
-      metadata: { ...metadata, [DELETE_REQUESTED]: true },
-    }),
+    (row) => {
+      const updates = beginDelete(row);
+      return {
+        ...updates,
+        metadata: { ...updates.metadata, [DELETE_REQUESTED]: true },
+      };
+    },
   );
   const next = deleting!;
   await appendComputeEvent({

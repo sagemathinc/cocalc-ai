@@ -104,8 +104,17 @@ Continuing with personal funding requires your explicit authorization for that
 resource, an additional monetary cap, and an end time. Advance fallback is also
 limited to the reasons you approved, such as credit exhaustion or the stated
 expiry. A provider failure or unknown funding error is not permission to change
-payers. Reaching the personal limit stops compute; it does not authorize another
-unbounded charge.
+payers. Reaching the personal limit, or the end time, stops the VM.
+
+The limit and the end time are for the VM's current run. Once it has stopped, for
+any reason, it is like any other VM that you pay for:
+
+- Its disk is kept, and charged to your account until you delete the VM, also
+  beyond the limit and after the end time. The same is true for a home volume that
+  moved to personal funding with it.
+- You can start it again, at its usual price and without the limit.
+- If your account can't pay for its storage, CoCalc sends you notices with the date
+  and then deletes it.
 
 ## Stop, retain, and delete
 
@@ -124,8 +133,8 @@ before the deletion, and 1 day before it. The notices are in CoCalc: CoCalc does
 check that anybody reads them, and an email is not certain to arrive. The funding
 status of the VM or volume always shows the date. To keep the data before then:
 
-- The student can move the VM or volume to personal funding, which has its own
-  limit and deadlines. Nothing is ever charged to the student without this.
+- The student can move the VM or volume to personal funding, with a limit of their
+  own (see above). Nothing is ever charged to the student without this.
 - The instructor can add credit, if the pool is still open. A closed pool can't be
   reopened. With enough credit the deletion is called off, and the student can
   start the VM again. If the credit runs out later, only the days that were left
@@ -260,8 +269,8 @@ An unknown funding error, manual stop, or reached scheduled stop is not a
 fallback reason. This path still needs deployment-specific live acceptance;
 do not force it using a CLI workaround.
 
-Include an attached course-funded home volume in **home_volume_ids**. Its size,
-rate, and latest deletion date appear in the same personal approval. VM and disk
+Include an attached course-funded home volume in **home_volume_ids**. Its size
+and rate appear in the same personal approval. VM and disk
 receive separate reservations within the approved combined cap; deleting the VM
 does not delete that disk. Automatic fallback requires both to use the same
 course allowance when switching both resources. An already personally funded home
