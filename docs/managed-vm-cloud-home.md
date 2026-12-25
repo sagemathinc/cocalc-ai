@@ -550,6 +550,8 @@ stopped VM to Spot.
   goes on or gives an answer; if it fails, the notices below tell it. So the alert means that
   the save can't even be tried: the provider doesn't answer, the server that was shut down
   doesn't start, or it can't be found out who pays. The server may run, and its disk exists.
+  If the save works after that alert, and then the server can't be deleted, admins are told
+  once more an hour later.
 - **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 15 seconds which
   are due, and makes up to 8 at once.
 

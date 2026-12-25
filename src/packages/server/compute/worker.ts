@@ -805,9 +805,14 @@ async function noteUnconfirmedStop(
  * whatever ends that early, admins are told if it doesn't go on for an hour. Then
  * nothing else would: a server that was shut down looks like one that has stopped, and
  * a delete isn't noted before it is sent. A time that runs already is kept. (A stop
- * after provision failures has its own alert.) */
+ * after provision failures has its own alert, but not a delete that comes during it.) */
 async function noteWaitForSave(vm: ComputeVmRow) {
-  if (vm.metadata?.provision_failures?.stop_requested === true) return;
+  if (
+    vm.desired_state === "stopped" &&
+    vm.metadata?.provision_failures?.stop_requested === true
+  ) {
+    return;
+  }
   await updateComputeVmIf(
     vm.id,
     (row) => sameRequest(vm, row) && !unconfirmedStop(row)?.home,
@@ -843,14 +848,23 @@ async function saveGoesOn(vm: ComputeVmRow) {
 }
 
 /** Nothing waits for that save any more: what follows is the provider's stop or delete,
- * which can hang as any other. The time goes on. */
+ * which can hang as any other. The time goes on. But if admins were told that the save
+ * can't be tried, it begins again, so that they are told of this, too. */
 async function saveIsOver(vm: ComputeVmRow) {
   await updateComputeVmIf(
     vm.id,
-    (row) => unconfirmedStop(row)?.home === true,
+    // (late work doesn't change the note of a newer server)
+    (row) =>
+      row.instance_generation === vm.instance_generation &&
+      unconfirmedStop(row)?.home === true,
     (row) => {
-      const { home: _home, ...note } = unconfirmedStop(row)!;
-      return { metadata: { ...row.metadata, [UNCONFIRMED_STOP]: note } };
+      const { since, overdue } = unconfirmedStop(row)!;
+      return {
+        metadata: {
+          ...row.metadata,
+          [UNCONFIRMED_STOP]: { since: overdue ? new Date() : since },
+        },
+      };
     },
   );
 }
@@ -899,7 +913,8 @@ const waitsForSaveText = (vm: ComputeVmRow, since: string) => {
 };
 
 /** For the maintenance pass: the VM's metadata with its unconfirmed stop noted;
- * and once that is an hour ago, with the alert for admins, once per stop. */
+ * and once that is an hour ago, with the alert for admins, once per stop (and once
+ * more after an alert that the save of a cloud /home can't be tried: saveIsOver). */
 function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
   if (!canHaveUnconfirmedStop(vm)) return vm.metadata;
   const noted = unconfirmedStop(vm);
@@ -4013,9 +4028,9 @@ const asRunning = (vm: ComputeVmRow): ComputeVmRow => ({
  * whatever the VM is meant to do by then. */
 async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
   if (!cloudHomeEnabled(vm)) return true;
-  await noteWaitForSave(vm);
   const paidTimeLeft = paidTimeLeftOf(vm);
   if (await serverHoldsHome(vm)) {
+    await noteWaitForSave(vm);
     const { status, instance } = await inspectAndRecordProviderComputeVm(vm);
     if (status === "missing") {
       await recordLostServerOf(vm);

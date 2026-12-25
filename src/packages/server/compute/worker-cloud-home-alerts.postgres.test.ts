@@ -24,9 +24,30 @@ import {
 import { elapse, volumeOf } from "./cloud-home/__tests__/fake-vm";
 import { runCloudHomeSaves } from "./cloud-home/lifecycle";
 import { cloudHomeStatuses } from "./cloud-home/status";
-import { deleteCanBeCancelled, unconfirmedDelete } from "./contract";
+import {
+  deleteCanBeCancelled,
+  unconfirmedDelete,
+  unconfirmedStop,
+} from "./contract";
 import { updateComputeVm } from "./db";
 import { alertUnconfirmedComputeStops } from "./worker";
+
+/** runs once the last save has given its answer, before the worker acts on it */
+let mockAfterSave: (() => Promise<unknown>) | undefined;
+jest.mock("./cloud-home/lifecycle", () => {
+  const actual = jest.requireActual("./cloud-home/lifecycle");
+  return {
+    ...actual,
+    finalSave: async (...args: any[]) => {
+      const answer = await actual.finalSave(...args);
+      await mockAfterSave?.();
+      return answer;
+    },
+  };
+});
+beforeEach(() => {
+  mockAfterSave = undefined;
+});
 
 /** Its time is over. */
 const expire = async (vm: { id: string }) =>
@@ -108,11 +129,28 @@ describe("admins are told of a stop that isn't confirmed for an hour", () => {
   );
 
   it.each([
-    ["its owner deletes it and keeps /home", askToDelete],
-    ["its time is over", expire],
-  ])("if %s, and the provider doesn't answer", async (_, act) => {
+    ["its owner deletes it and keeps /home", askToDelete, false],
+    ["its time is over", expire, false],
+    [
+      "its owner deletes it while its stop after failed starts waits",
+      askToDelete,
+      true,
+    ],
+    ["its time is over while that stop waits", expire, true],
+  ])("if %s, and the provider doesn't answer", async (_, act, failed) => {
     const vm = await running("a");
     unanswered.add(vm.id);
+    if (failed) {
+      await getPool().query(
+        `UPDATE compute_vms SET desired_state='stopped', state='error',
+           metadata=metadata || jsonb_build_object('provision_failures',
+             jsonb_build_object('count', 3, 'stop_requested', true, 'last_at', NOW()))
+          WHERE id=$1`,
+        [vm.id],
+      );
+      await work(vm).catch(() => {});
+      expect(unconfirmedStop(await read(vm))).toBeUndefined();
+    }
     await act(vm);
     await oneAlert(vm, "delete");
     // (the provider was never asked to delete it, so it didn't refuse)
@@ -157,6 +195,79 @@ describe("admins are told of a stop that isn't confirmed for an hour", () => {
     expect(r2.files).toEqual(["a"]);
     cloud.deleteForGood = deleteForGood;
     await until(vm, "stopped", "reconcile");
+  });
+
+  const refuseDelete = () => {
+    const { deleteForGood } = cloud;
+    cloud.deleteForGood = () => {
+      throw new Error("the server still exists");
+    };
+    return () => (cloud.deleteForGood = deleteForGood);
+  };
+
+  it.each([
+    // (as after each request to stop: that look fails before the save is reached)
+    ["reconcile", /was asked to stop, and the provider has not confirmed/],
+    ["stop", /Before that, its cloud \/home has to be saved/],
+  ])(
+    "once more, if the save could be tried after an alert, and the server can't be deleted: %s",
+    async (action, text) => {
+      const vm = await running("a");
+      unanswered.add(vm.id);
+      await ask(vm, "stopped");
+      expect(await pass(vm, 70, action)).toHaveLength(1);
+      unanswered.clear();
+      const allowDelete = refuseDelete();
+      expect(await pass(vm, 50)).toHaveLength(1);
+      expect(r2.files).toEqual(["a"]);
+      const alerts = await pass(vm, 25);
+      expect(alerts).toHaveLength(2);
+      expect(alerts[0].body).toMatch(text);
+      expect(alerts[1].body).toMatch(
+        /was asked to stop, and the provider has not confirmed that it did/,
+      );
+      expect(alerts[1].body).not.toMatch(/cloud \/home/);
+      expect(await pass(vm, 180)).toHaveLength(2);
+      allowDelete();
+      await until(vm, "stopped", "reconcile");
+    },
+  );
+
+  it("the note says that the save is waited for only until it is over", async () => {
+    const vm = await running("a");
+    const allowDelete = refuseDelete();
+    await ask(vm, "stopped");
+    // (its worker is lost right after the save)
+    mockAfterSave = async () => {
+      mockAfterSave = undefined;
+      throw new Error("lost");
+    };
+    await work(vm).catch(() => {});
+    const { since, ...rest } = unconfirmedStop(await read(vm))!;
+    expect(rest).toEqual({ home: true });
+    for (let n = 0; n < 4; n += 1) {
+      await work(vm).catch(() => {});
+      expect(unconfirmedStop(await read(vm))).toEqual({ since });
+    }
+    allowDelete();
+    await until(vm, "stopped", "reconcile");
+  });
+
+  it("the end of an old server's save leaves the note of a newer one", async () => {
+    const vm = await running("a");
+    refuseDelete();
+    await ask(vm, "stopped");
+    const note = { since: "2026-01-01T00:00:00.000Z", home: true };
+    mockAfterSave = async () =>
+      await getPool().query(
+        `UPDATE compute_vms SET instance_generation=instance_generation+1,
+           metadata=metadata || jsonb_build_object('unconfirmed_stop', $2::jsonb)
+          WHERE id=$1`,
+        [vm.id, JSON.stringify(note)],
+      );
+    await work(vm).catch(() => {});
+    expect(r2.files).toEqual(["a"]);
+    expect(unconfirmedStop(await read(vm))).toEqual(note);
   });
 
   it("not of a delete that is past that save: it has an alert of its own", async () => {
