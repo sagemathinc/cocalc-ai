@@ -62,6 +62,7 @@ import {
   stopAcpFenceResumesForThread,
   setAcpJobState,
   removeRetiredAutomationJobs,
+  sweepRetiredAutomationJobs,
   previousThreadSubscriptionCredentialId,
   setAcpJobHarnessCredential,
 } from "../../sqlite/acp-jobs";
@@ -201,7 +202,7 @@ describe("the subscription a conversation's previous turn ran on", () => {
 });
 
 describe("retired thread automations", () => {
-  it("drops their jobs and settings so nothing runs, recovers or retries them", () => {
+  it("drops their jobs and settings so nothing runs, recovers or retries them", async () => {
     const keep = enqueueAcpJob(
       makeRequest({
         userMessageId: "human-1",
@@ -210,36 +211,86 @@ describe("retired thread automations", () => {
       }),
     );
     const db = getAcpDatabase();
-    const legacy = (op_id: string, request: object) =>
+    const legacy = (
+      op_id: string,
+      request: object,
+      state = "queued",
+      recovery_code: string | null = null,
+    ) =>
       db
         .prepare(
           `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
              user_message_id, assistant_message_id, assistant_message_date,
-             state, request_json, created_at, updated_at)
-           VALUES (?, 'p', 'a', 'x.chat', 't', ?, ?, '2026-01-01', 'queued', ?, 0, 0)`,
+             state, recovery_code, request_json, created_at, updated_at)
+           VALUES (?, 'p', 'a', 'x.chat', 't', ?, ?, '2026-01-01', ?, ?, ?, 0, 0)`,
         )
-        .run(op_id, `u-${op_id}`, op_id, JSON.stringify(request));
+        .run(
+          op_id,
+          `u-${op_id}`,
+          op_id,
+          state,
+          recovery_code,
+          JSON.stringify(request),
+        );
     legacy("command-1", { request_kind: "command", command: "date" });
     legacy("scheduled-1", {
       request_kind: "codex",
       prompt: "daily summary",
       chat: { automation_id: "automation-1" },
     });
+    legacy("done-1", { request_kind: "command" }, "completed");
+    legacy("retry-1", { request_kind: "command" }, "error", "retry");
+    legacy("fence-1", { request_kind: "command" }, "error", "fence:stopped");
+    legacy("human-done", { prompt: "hi" }, "completed");
+    legacy("human-retry", { prompt: "hi" }, "error", "retry");
+    legacy("human-fence", { prompt: "hi" }, "error", "fence:stopped");
+    // (as decoding it fails too, it is left as it is)
+    db.prepare(
+      "UPDATE acp_jobs SET request_json='{' WHERE op_id='human-done'",
+    ).run();
     db.exec("CREATE TABLE IF NOT EXISTS acp_automations (automation_id TEXT)");
-    removeRetiredAutomationJobs(db);
-    expect(
-      db
-        .prepare("SELECT op_id FROM acp_jobs ORDER BY op_id")
-        .all()
-        .map((row: any) => row.op_id),
-    ).toEqual([keep.op_id]);
-    expect(
+    const ids = (rows: any[]) => rows.map((row) => row.op_id).sort();
+    const left = () => ids(db.prepare("SELECT op_id FROM acp_jobs").all());
+    const settings = () =>
       db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type='table' AND name='acp_automations'",
         )
-        .all(),
-    ).toEqual([]);
+        .all();
+
+    // at the start: what could run
+    removeRetiredAutomationJobs(db);
+    const kept = ["human-done", "human-fence", "human-retry", keep.op_id];
+    expect(left()).toEqual([...kept, "done-1", "fence-1", "retry-1"].sort());
+    // and nothing recovers the rest
+    expect(ids(listAcpJobsWithRecoveryIntent())).toEqual(["human-retry"]);
+    expect(
+      ids(
+        listAcpJobsWithFenceIntent({ pendingMaxAgeMs: 0, resumingStaleMs: 0 }),
+      ),
+    ).toEqual(["human-fence"]);
+    expect(settings()).toHaveLength(1);
+
+    // once, in steps, in the background: the rest
+    expect(await sweepRetiredAutomationJobs({ stepMs: 0, pauseMs: 0 })).toBe(3);
+    expect(left()).toEqual(kept.sort());
+    expect(settings()).toEqual([]);
+  });
+
+  it("reads finished jobs only while the automations' settings are there", async () => {
+    const db = getAcpDatabase();
+    db.exec("CREATE TABLE IF NOT EXISTS acp_automations (automation_id TEXT)");
+    const prepare = jest.spyOn(db, "prepare");
+    const reads = () =>
+      prepare.mock.calls.filter(([sql]) => sql.includes("rowid > ?")).length;
+    try {
+      await sweepRetiredAutomationJobs({ stepMs: 0, pauseMs: 0 });
+      expect(reads()).toBe(1);
+      await sweepRetiredAutomationJobs({ stepMs: 0, pauseMs: 0 });
+      expect(reads()).toBe(1);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 });
 

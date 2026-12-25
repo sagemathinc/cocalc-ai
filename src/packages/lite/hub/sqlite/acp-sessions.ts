@@ -107,6 +107,24 @@ const TERMINAL_STATES = new Set<AcpSessionState>([
   "host_stopped",
 ]);
 
+// The other states, for reads of the active sessions by index (on state): the
+// table has a row for every turn there ever was. Complete, by its type.
+const ACTIVE_STATES = Object.keys({
+  queued: 1,
+  running: 1,
+  interrupting: 1,
+  possibly_active: 1,
+  orphaned: 1,
+  unknown: 1,
+} satisfies Record<
+  Exclude<
+    AcpSessionState,
+    "completed" | "failed" | "interrupted" | "canceled" | "host_stopped"
+  >,
+  1
+>);
+const ACTIVE = `terminal=0 AND state IN (${ACTIVE_STATES.map((x) => `'${x}'`).join(",")})`;
+
 function init(): void {
   const db = getAcpDatabase();
   db.exec(`
@@ -202,7 +220,8 @@ function init(): void {
  * Scheduled thread automations were retired for agent sensors, and their
  * jobs are deleted (see removeRetiredAutomationJobs). Their sessions end as
  * canceled and are published once more, so none stays active here or
- * centrally. This runs before active sessions are republished on startup.
+ * centrally. This runs before active sessions are republished on startup, at
+ * every start: it reads only the active sessions, by index.
  */
 export function terminalizeRetiredAutomationSessions(
   db: ReturnType<typeof getAcpDatabase>,
@@ -215,7 +234,7 @@ export function terminalizeRetiredAutomationSessions(
            finished_at=COALESCE(finished_at, ?), updated_at=?,
            error=COALESCE(error, 'Scheduled thread automations were retired.'),
            publication_revision=publication_revision+1, publication_pending=1
-         WHERE terminal=0 AND (run_kind IN ('automation', 'command')
+         WHERE ${ACTIVE} AND (run_kind IN ('automation', 'command')
            OR agent_kind='command'
            OR json_extract(metadata_json, '$.automation_id') IS NOT NULL)`,
       )
@@ -688,7 +707,7 @@ export function listAcpSessions({
 } = {}): AcpSessionRow[] {
   ensureInit();
   const max = Math.max(1, Math.floor(limit));
-  const where = activeOnly ? "WHERE terminal = 0" : "";
+  const where = activeOnly ? `WHERE ${ACTIVE}` : "";
   return getAcpDatabase()
     .prepare(
       `SELECT * FROM ${TABLE}

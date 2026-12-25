@@ -142,6 +142,15 @@ const THREAD_ACCOUNT_LAST_FINISHED_SQL = `SELECT * FROM ${TABLE}
     AND account_id = ? AND finished_at = ?
   ORDER BY rowid DESC LIMIT 1`;
 
+// A job of a retired scheduled automation (see removeRetiredAutomationJobs):
+// 1 or 0, never NULL. It parses the whole request, so statements with it read
+// only few rows, or one row at a time. (CASE, since AND doesn't promise that
+// json_extract never sees a request that isn't valid JSON.)
+const RETIRED_JOB = `(CASE WHEN json_valid(request_json) THEN
+    json_extract(request_json, '$.request_kind') IS 'command'
+    OR json_extract(request_json, '$.chat.automation_id') IS NOT NULL
+  ELSE 0 END)`;
+
 /** For tests: the hot-path statements, to check their query plans. */
 export const __acpJobsHotPathSqlForTests = {
   attemptLookup: ATTEMPT_LOOKUP_SQL,
@@ -301,16 +310,73 @@ function init(): void {
  * (agent turns and shell commands) wrote their results to the chats
  * already; nothing may run, recover or retry them, and their settings table
  * is no longer read.
+ *
+ * This runs at every start, so it reads only the unfinished jobs, by index:
+ * the table can be gigabytes. The finished ones are removed once per database,
+ * in the background (sweepRetiredAutomationJobs); recovery leaves them out.
  */
 export function removeRetiredAutomationJobs(
   db: ReturnType<typeof getAcpDatabase>,
 ): void {
   db.exec(
     `DELETE FROM ${TABLE}
-     WHERE json_extract(request_json, '$.request_kind') = 'command'
-        OR json_extract(request_json, '$.chat.automation_id') IS NOT NULL`,
+     WHERE state IN ('queued', 'running') AND ${RETIRED_JOB}`,
   );
-  db.exec("DROP TABLE IF EXISTS acp_automations");
+}
+
+/**
+ * Removes the finished jobs of retired automations, a few milliseconds at a
+ * time, and last the automations' settings table. That table is the record of
+ * whether this is still to be done: every version that had automations created
+ * it, and it is dropped only once all their jobs are gone. A sweep that is cut
+ * short begins again at the next start. Returns how many jobs it removed.
+ */
+export async function sweepRetiredAutomationJobs({
+  stepMs = 20,
+  pauseMs = 80,
+}: { stepMs?: number; pauseMs?: number } = {}): Promise<number> {
+  ensureInit();
+  const db = getAcpDatabase();
+  const pending = db
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_automations'",
+    )
+    .get();
+  if (!pending) return 0;
+  const next = db.prepare(
+    `SELECT rowid AS sequence, ${RETIRED_JOB} AS retired FROM ${TABLE}
+     WHERE rowid > ? ORDER BY rowid LIMIT 1`,
+  );
+  const remove = db.prepare(
+    `DELETE FROM ${TABLE} WHERE rowid = ? AND ${RETIRED_JOB}`,
+  );
+  let sequence = 0;
+  let removed = 0;
+  while (true) {
+    const started = Date.now();
+    do {
+      const row = next.get(sequence) as
+        | { sequence: number; retired: 0 | 1 }
+        | undefined;
+      if (!row) {
+        db.exec("DROP TABLE IF EXISTS acp_automations");
+        logger.info("removed the jobs of retired automations", { removed });
+        return removed;
+      }
+      sequence = row.sequence;
+      if (row.retired) removed += Number(remove.run(sequence).changes ?? 0);
+    } while (Date.now() - started < stepMs);
+    await new Promise((resolve) => setTimeout(resolve, pauseMs));
+  }
+}
+
+/** sweepRetiredAutomationJobs, in the background. */
+export function startRetiredAutomationJobSweep(): void {
+  void sweepRetiredAutomationJobs().catch((err) =>
+    logger.warn("could not remove the jobs of retired automations yet", {
+      err: `${err}`,
+    }),
+  );
 }
 
 let initialized = false;
@@ -1487,6 +1553,7 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
          AND recovery_code IS NOT NULL
          AND substr(recovery_code, 1, ${ACP_FENCE_INTENT_PREFIX.length}) != ?
          AND recovery_code != ?
+         AND NOT ${RETIRED_JOB}
        ORDER BY finished_at ASC, created_at ASC
        LIMIT ?`,
     )
@@ -1517,10 +1584,11 @@ export function listAcpJobsWithFenceIntent({
   return getAcpDatabase()
     .prepare(
       `SELECT * FROM ${TABLE}
-       WHERE recovery_code IN (?, ?)
+       WHERE (recovery_code IN (?, ?)
           OR (recovery_code = ? AND updated_at < ?)
           OR (recovery_code = ?
-              AND (recovery_detail IS NULL OR finished_at < ?))
+              AND (recovery_detail IS NULL OR finished_at < ?)))
+         AND NOT ${RETIRED_JOB}
        ORDER BY updated_at ASC, op_id ASC
        LIMIT ?`,
     )
