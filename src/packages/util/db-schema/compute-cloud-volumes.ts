@@ -300,7 +300,7 @@ Table({
     no_answer: {
       type: "map",
       pg_type: "JSONB",
-      desc: "A start or a stop waits for this server, which gives no usable answer: {instance, since}. It goes on counting through other starts and stops, until the server has said that it has /home. After a limit the server is held (server_hold).",
+      desc: "A start or a stop waits for this server, which gives no usable answer: {instance, since}. It goes on counting through other starts and stops, until the server has answered, or its files were saved. After an admin's 'keep' it counts from that. After a limit the server is held (server_hold).",
     },
     server_hold: {
       type: "map",

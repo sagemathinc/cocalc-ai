@@ -138,8 +138,9 @@ export async function endGrant(id: string, grant: RestoreGrant): Promise<void> {
 }
 
 /** A start or a stop waits for this server, and it gives no usable answer: since when. That
- * counts on through other starts and stops, until it has said that it has /home, or an
- * admin has decided about it. Undefined if the VM has another server by now. */
+ * counts on through other starts and stops, until it has answered (hasAnswered) or its
+ * files were saved. After an admin's 'keep' it counts from that. Undefined if the VM has
+ * another server by now. */
 export async function noAnswerSince(
   id: string,
   instance: string,
@@ -155,7 +156,8 @@ export async function noAnswerSince(
   return applied ? new Date(volume!.no_answer!.since) : undefined;
 }
 
-/** It has said that it has /home, as recorded. */
+/** It has said whether it has /home, or that all of the save is beside it: the next time
+ * without an answer is a new one. */
 export async function hasAnswered(id: string, instance: string): Promise<void> {
   await updateCloudVolumeIf(
     { id, instance },
@@ -185,7 +187,8 @@ export async function holdServer(
 }
 
 /** An admin has looked at a held server: its /home/user is right, and is saved from now
- * on, once the server has marked it (adoptHomeCommand). */
+ * on, once the server has marked it (adoptHomeCommand). It has a limited time for that,
+ * as it is switched on for it: then it is held again (holdKeptServerAgain). */
 export async function keepHeldServer(
   id: string,
   instance: string,
@@ -196,8 +199,35 @@ export async function keepHeldServer(
     (v, vm) => vm.current && isHeld(v, instance) && v.state !== "deleting",
     (v) => ({
       server_hold: { ...v.server_hold!, keep: true },
-      no_answer: null,
+      no_answer: { instance, since: new Date().toISOString() },
       restore_number: v.restore_number + 1,
+    }),
+  );
+  return applied;
+}
+
+/** Since when an admin's 'keep' waits for this server to mark its folder. */
+export const keptSince = (
+  v: Pick<CloudVolume, "server_hold" | "no_answer">,
+  instance: string,
+): Date | undefined =>
+  hasHold(v, instance) && !isHeld(v, instance) && isOf(instance, v.no_answer)
+    ? new Date(v.no_answer!.since)
+    : undefined;
+
+/** That took too long. False if something has changed since then. */
+export async function holdKeptServerAgain(
+  id: string,
+  instance: string,
+  since: Date,
+  why: string,
+): Promise<boolean> {
+  const { applied } = await updateCloudVolumeIf(
+    { id, instance },
+    (v, vm) =>
+      vm.current && keptSince(v, instance)?.valueOf() === since.valueOf(),
+    () => ({
+      server_hold: { instance, since: new Date().toISOString(), why },
     }),
   );
   return applied;

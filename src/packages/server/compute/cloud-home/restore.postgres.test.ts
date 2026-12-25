@@ -416,6 +416,81 @@ describe("a server that gives no answer", () => {
     expect(next.files).toEqual(["notes.txt"]);
   });
 
+  test("one that an admin keeps has 30 minutes, also if its restore was never settled", async () => {
+    const { vm, next } = await second();
+    breakAt(next, EXCHANGE, true);
+    await start(next);
+    silent(next);
+    await start(next);
+    await silentFor(vm, 181);
+    expect(await start(next)).toEqual(HELD);
+    const { id } = await volumeOf(vm);
+    expect(await keepHeldServer(id, next.instance)).toBe(true);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 31);
+    expect(await start(next)).toEqual(HELD);
+    expect((await volumeOf(vm)).server_hold?.keep).toBeUndefined();
+  });
+
+  /** It was silent for a long time, then this happened: the next silence is a new one. */
+  const isNewSilence = async (vm: { id: string }) => {
+    const { no_answer } = await volumeOf(vm);
+    expect(Date.now() - Date.parse(no_answer!.since)).toBeLessThan(MINUTE);
+  };
+
+  test("it says that its restore hadn't ended: the time begins anew", async () => {
+    const { vm, next } = await second();
+    breakAt(next, NOTE);
+    await start(next);
+    silent(next);
+    await start(next);
+    await silentFor(vm, 170);
+    next.intercept = undefined;
+    await stopVm(vm);
+    expect(await lastSave(next)).toMatchObject({ because: "nothing-to-save" });
+    expect((await volumeOf(vm)).no_answer).toBeNull();
+    // (the stop is cancelled)
+    await startVm(vm);
+    breakAt(next, EXCHANGE);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await isNewSilence(vm);
+  });
+
+  test("an earlier copy has ended, and all is there: the time begins anew", async () => {
+    const { vm, next } = await second();
+    next.intercept = (command) =>
+      command.includes(`"action":"prepare"`)
+        ? { exit_code: EARLIER_RUN_EXIT }
+        : undefined;
+    await start(next);
+    await silentFor(vm, 170);
+    next.intercept = undefined;
+    breakAt(next, NOTE);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect((await volumeOf(vm)).no_answer).toBeNull();
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await isNewSilence(vm);
+  });
+
+  test("a stop saves its files, and is cancelled: the time begins anew", async () => {
+    const { vm, next } = await second();
+    await start(next);
+    silent(next);
+    await start(next);
+    await silentFor(vm, 29);
+    next.intercept = undefined;
+    await stopVm(vm);
+    expect(await saveCloudHome(next, "stop")).toEqual(SAVED);
+    expect((await volumeOf(vm)).no_answer).toBeNull();
+    await startVm(vm);
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await isNewSilence(vm);
+  });
+
   test("an earlier copy that doesn't end within 3 hours: the start has failed, and nothing is held", async () => {
     const { vm, next } = await second();
     next.intercept = (command) =>
@@ -439,6 +514,9 @@ describe("a server that gives no answer", () => {
     const { vm, volume, next } = await second();
     breakAt(next, EXCHANGE, true);
     await start(next);
+    silent(next);
+    await start(next);
+    next.intercept = undefined;
     await stopVm(vm);
     volume.hubReads = { kind: "unknown", reason: "failed" };
     expect(await lastSave(next)).toMatchObject({ action: "keep-running" });

@@ -84,11 +84,16 @@ async function held() {
 async function staysUntouched(vm: { id: string }) {
   const { commands } = server(vm);
   const before = commands.length;
+  const calls = cloud.calls.length;
   for (let i = 0; i < 3; i++) await work(vm).catch(() => {});
   expect(cloud.of(vm)?.on.files).toEqual(["a", "b"]);
   expect(commands).toHaveLength(before);
   expect(r2.files).toEqual(["a"]);
   expect(cloud.of(vm)!.status).toBe("stopped");
+  // (it was at most switched off)
+  expect(cloud.calls.slice(calls).filter((call) => call !== "stop")).toEqual(
+    [],
+  );
   // (and it isn't taken for lost, or for one that its user shut down)
   expect(cloud.made).toHaveLength(2);
   expect((await volumeOf(vm)).restored_instance).toBe(`${vm.id}:g2`);
@@ -139,16 +144,20 @@ it("a server in use whose note isn't right any more is held by the next start, a
   expect((await read(vm)).error).toBeNull();
 });
 
+/** Its silence began so long ago. */
+const silentFor = (vm: { id: string }, minutes: number) =>
+  setVolume(
+    vm,
+    `no_answer=jsonb_set(no_answer,'{since}',to_jsonb('${new Date(Date.now() - minutes * 60_000).toISOString()}'::text))`,
+  );
+
 it("a server that gives no answer about its files isn't waited for without end: it is held, and off", async () => {
   const vm = await inUse();
   await updateComputeVm(vm.id, { state: "starting" });
   server(vm).intercept = (command) =>
     command.includes('"action":"look"') ? { exit_code: 255 } : undefined;
   const look = async (minutes: number) => {
-    await setVolume(
-      vm,
-      `no_answer=jsonb_set(no_answer,'{since}',to_jsonb('${new Date(Date.now() - minutes * 60_000).toISOString()}'::text))`,
-    );
+    await silentFor(vm, minutes);
     await work(vm).catch(() => {});
     return (await read(vm)).state;
   };
@@ -201,6 +210,26 @@ it("a start that is asked for meanwhile doesn't get it either", async () => {
   expect((await read(vm)).state).not.toBe("ready");
 });
 
+it.each(["start", "reconcile, start"])(
+  "it is off, and its owner starts the VM (%s): nothing is changed or switched on at the provider",
+  async (actions) => {
+    const vm = await held();
+    await ask(vm, "stopped");
+    await work(vm);
+    expect(cloud.of(vm)!.status).toBe("stopped");
+    await ask(vm, "running");
+    const calls = cloud.calls.length;
+    // (a reconcile only queues the start)
+    for (const action of actions.split(", ")) await work(vm, action);
+    expect(cloud.calls).toHaveLength(calls);
+    expect(await read(vm)).toMatchObject({
+      desired_state: "stopped",
+      error: HELD_SERVER_MESSAGE,
+    });
+    await staysUntouched(vm);
+  },
+);
+
 it("keep: its files are saved by the stop that waited, before it is deleted", async () => {
   const vm = await held();
   await ask(vm, "stopped");
@@ -243,6 +272,49 @@ it("keep, but the server can't be reached: it stays until it can", async () => {
   for (let i = 0; i < 3; i++) await work(vm).catch(() => {});
   expect(cloud.of(vm)?.on.files).toEqual(["a", "b"]);
   server(vm).intercept = undefined;
+  await until(vm, "stopped");
+  expect(r2.files.sort()).toEqual(["a", "b"]);
+});
+
+it("keep, but its files aren't marked within 30 minutes: it is held again, and off", async () => {
+  const vm = await held();
+  await ask(vm, "stopped");
+  await work(vm);
+  await decide(vm, "keep");
+  const starts = () => cloud.calls.filter((call) => call === "start").length;
+  /** Its work finds it off. */
+  const look = async () => {
+    cloud.of(vm)!.status = "stopped";
+    const before = starts();
+    await work(vm).catch(() => {});
+    return starts() - before;
+  };
+  expect(await look()).toBe(1);
+  await silentFor(vm, 29);
+  expect(await look()).toBe(1);
+  expect((await volumeOf(vm)).server_hold).toMatchObject({ keep: true });
+  await silentFor(vm, 31);
+  alerts.length = 0;
+  expect(await look()).toBe(0);
+  expect((await volumeOf(vm)).server_hold).toEqual({
+    instance: `${vm.id}:g2`,
+    since: expect.any(String),
+    why: "no-answer",
+  });
+  // (not the text of the first time, which is sent only once a day)
+  expect(alerts).toEqual([expect.stringContaining("held again")]);
+  await staysUntouched(vm);
+  expect(await read(vm)).toMatchObject({ error: HELD_SERVER_MESSAGE });
+  // the same by a start, after a second decision
+  await decide(vm, "keep");
+  await silentFor(vm, 31);
+  const began = starts();
+  await ask(vm, "running");
+  await work(vm, "start");
+  expect(starts()).toBe(began);
+  await staysUntouched(vm);
+  // and once it stays on, all is well
+  await decide(vm, "keep");
   await until(vm, "stopped");
   expect(r2.files.sort()).toEqual(["a", "b"]);
 });

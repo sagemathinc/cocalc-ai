@@ -1085,6 +1085,8 @@ export async function confirmCloudVolumeSave(
       // (known already, if it is the same save)
       home_bytes: homeBytesOf(v, r2) ?? home_bytes,
       emptied_at: null,
+      // (a later stop or start has its whole time to wait for this server)
+      no_answer: null,
       // (the owner agreed to go back to the save before this one)
       discard_agreed_at: null,
       discard_agreed_by: null,

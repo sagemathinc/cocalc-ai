@@ -6066,6 +6066,14 @@ async function start(vm: ComputeVmRow) {
   // (nor is it started before the end of a run found only now is charged)
   if (runEndedUnasked(vm))
     vm = await settleStop((await recordStop(vm, observedStopAt(vm)!)).vm);
+  // (a held server isn't changed or switched on at the provider, only off)
+  if (
+    cloudHomeEnabled(vm) &&
+    observed.status !== "missing" &&
+    (await holdOfServer(vm)) === "held"
+  ) {
+    return await stopFailedStart(vm, HELD_SERVER_MESSAGE);
+  }
   let disposition = providerStartDisposition(observed.status);
   if (disposition === "provision") return await provision(vm);
   if (disposition === "wait") return;

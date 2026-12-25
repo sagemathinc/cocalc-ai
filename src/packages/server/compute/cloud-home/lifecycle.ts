@@ -36,6 +36,7 @@ import {
 } from "./final-save";
 import { nextSaveAt, saveRequested } from "./policy";
 import {
+  holdAgainIfTooLate,
   restoreCloudHome,
   saveCloudHome,
   type CloudHomeServer,
@@ -135,14 +136,16 @@ export const serverHoldsHome = async (vm: ComputeVmRow): Promise<boolean> =>
   holdsHome(await getVmCloudVolume(vm.id), vm);
 
 /** "held": nobody may touch the VM's present server before an admin has looked. "kept":
- * one has, and its files are saved next. */
+ * one has, and its files are saved next. If that takes too long it is held again here. */
 export async function holdOfServer(
   vm: ComputeVmRow,
 ): Promise<"held" | "kept" | undefined> {
   const volume = await getVmCloudVolume(vm.id);
   const instance = cloudHomeInstance(vm);
   if (!volume || !hasHold(volume, instance)) return;
-  return isHeld(volume, instance) ? "held" : "kept";
+  if (isHeld(volume, instance)) return "held";
+  const at = { provider: vm.provider, vm_region: vm.region };
+  return (await holdAgainIfTooLate({ instance, at }, volume)) ? "held" : "kept";
 }
 
 // ---- start

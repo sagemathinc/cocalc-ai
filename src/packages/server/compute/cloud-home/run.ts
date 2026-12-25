@@ -41,7 +41,9 @@ import {
   holdServer,
   hasAnswered,
   hasHold,
+  holdKeptServerAgain,
   isHeld,
+  keptSince,
   nextRestoreNumber,
   noAnswerSince,
   openGrant,
@@ -304,8 +306,10 @@ const OTHER_SAVE =
 const notAsRecorded = (what: string) =>
   `the saved /home isn't as it was recorded (${what}), so support has to look at it. Nothing was deleted`;
 
+type ServerName = Pick<CloudHomeServer, "instance" | "at">;
+
 async function audit(
-  { instance, at }: CloudHomeServer,
+  { instance, at }: ServerName,
   volume_id: string,
   action:
     | "cloud_home_restored"
@@ -440,7 +444,11 @@ async function noAnswer(
   const { instance } = server;
   const since = await noAnswerSince(volume.id, instance);
   if (!since) return "superseded";
-  const limit = openGrant(volume, instance) ? NO_RESTORE_MS : NO_ANSWER_MS;
+  // (nothing is copied any more on one that an admin keeps)
+  const limit =
+    openGrant(volume, instance) && !hasHold(volume, instance)
+      ? NO_RESTORE_MS
+      : NO_ANSWER_MS;
   if (Date.now() - since.valueOf() < limit) return "wait";
   await hold(server, volume, "no-answer");
   return "held";
@@ -467,7 +475,7 @@ export const HELD_SERVER_MESSAGE =
 /** Nobody touches the server any more before a person has looked: its files may be the
  * only copy of something. */
 async function hold(
-  server: CloudHomeServer,
+  server: ServerName,
   volume: CloudVolume,
   why: string,
 ): Promise<RestoreOutcome> {
@@ -475,14 +483,42 @@ async function hold(
   if (!(await holdServer(volume.id, instance, why))) {
     return { kind: "superseded" };
   }
+  await tellOfHold(server, volume, why);
+  return { kind: "failed", message: HELD_SERVER_MESSAGE };
+}
+
+/** An admin keeps the files of this server, but it hasn't said within the time for that
+ * that it has marked them: it is held again. */
+export async function holdAgainIfTooLate(
+  server: ServerName,
+  volume: CloudVolume,
+): Promise<boolean> {
+  const { instance } = server;
+  const since = keptSince(volume, instance);
+  if (!since || Date.now() - since.valueOf() < NO_ANSWER_MS) return false;
+  const why = "no-answer";
+  if (!(await holdKeptServerAgain(volume.id, instance, since, why))) {
+    return false;
+  }
+  await tellOfHold(server, volume, why);
+  return true;
+}
+
+async function tellOfHold(
+  server: ServerName,
+  volume: CloudVolume,
+  why: string,
+) {
+  const { instance } = server;
+  // (another subject: the same one is sent only once a day)
+  const again = hasHold(volume, instance) ? " again, after 'keep'" : "";
   await audit(server, volume.id, "cloud_home_server_held", { why });
   void adminAlert({
-    subject: `A VM's server is held: its /home isn't as recorded (${instance})`,
+    subject: `A VM's server is held${again}: its /home isn't as recorded (${instance})`,
     body: `What the server ${instance} says about its /home doesn't agree with the row of its volume ${volume.id}: "${why}". Nothing on it was touched, and it isn't deleted, only switched off. Its owner isn't charged for it then. Somebody has to look: see "A held server" in docs/managed-vm-cloud-home.md.`,
     dedupMinutes: 24 * 60,
     dedupBySubject: true,
   });
-  return { kind: "failed", message: HELD_SERVER_MESSAGE };
 }
 
 /** This server has /home by the hub's records. It must say the same: if it doesn't, that
@@ -568,8 +604,10 @@ export async function settleRestore(
   );
   switch (answer?.state) {
     case "finished":
+      await hasAnswered(id, instance);
       return await recordStart(server, volume, grant, opts);
     case "not-exchanged":
+      await hasAnswered(id, instance);
       await endGrant(id, grant);
       return { kind: "not-restored" };
   }
@@ -713,6 +751,7 @@ async function restore(
   }
   if (wrong === HELD_SERVER_MESSAGE) return failed(HELD_SERVER_MESSAGE);
   if (wrong) return failed(wrong);
+  await hasAnswered(id, instance);
 
   if (!(await grantRestore(id, grant))) return { kind: "superseded" };
   const answer = await askServer(

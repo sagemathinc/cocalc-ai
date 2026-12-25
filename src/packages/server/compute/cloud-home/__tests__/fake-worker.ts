@@ -234,7 +234,9 @@ jest.mock("../../provider", () => ({
   ensureProviderComputePublicAddressAttached: async () => {},
   releaseProviderComputePublicAddress: async () => {},
   getProviderComputePublicEgressBytes: async () => 0,
-  setProviderComputeMachineType: async () => {},
+  setProviderComputeMachineType: async () => {
+    cloud.calls.push("machine type");
+  },
   ensureProviderComputeSshAccess: async (vm: any) => {
     await mockStep("let users in");
     letIn.push(vm.instance_generation);

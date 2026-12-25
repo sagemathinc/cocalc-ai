@@ -351,8 +351,10 @@ If the server doesn't answer, the VM neither starts nor stops. That doesn't go o
 the server is held, as below, once it has given no usable answer for 30 minutes if it has
 `/home`, or for 3 hours if it isn't known whether its restore ended. The time counts from the
 first time on (`no_answer` on the row), through other starts and stops, until the server has
-said that it has `/home`. An earlier copy that doesn't end within the 3 hours is a failed
-restore: nothing on that server is needed.
+said whether it has `/home`, or that all of the save is on it, or until its files were saved.
+An earlier copy that doesn't end within the 3 hours is a failed restore: nothing on that server
+is needed. So with a restore under way, the admins' alert comes up to 3 hours after the first
+silence.
 
 Each restore and save is recorded with its time, its size and where the VM and the drive are
 (`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
@@ -382,14 +384,21 @@ server that is switched off. One that doesn't needs another rule here first.)
    `/var/lib/sb-cloud/restore/`. If the provider allows that only with a copy of the disk, make
    one. Don't switch the server on to look: its owner has access to it then, and the hub
    switches it off again a few minutes later.
+   A start that its owner asks for isn't sent to the provider: it ends at once, with the same
+   message.
 3. Decide with `cocalc vm held-server-decide <vm id> --decision keep` or `give-up`:
    - `keep`: `/home/user` is right as it is now. (Put it right before.) It is saved from then
      on: when its owner starts the VM, or by the stop that waits. CoCalc switches the server
-     on for that, also if its owner's account can't pay.
+     on for that, also if its owner's account can't pay. It has 30 minutes from the decision
+     on to say that it has marked the folder. If it doesn't, it is held again (`no-answer`),
+     admins are told, and it can be decided again.
    - `give-up`: nothing on the server is needed. It is deleted, and what wasn't saved is
      lost. If the VM was in use, its owner is told so. The next start restores the last save.
 
    Who decided what is recorded (`cloud_home_server_hold_ended`).
+
+The list and the decision are about the bay that is asked. With more than one bay, ask the one
+that the daily alert names.
 
 A volume that is being deleted (its owner's account is closed) can't be saved any more, so
 `keep` is refused then.
