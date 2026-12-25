@@ -8,6 +8,7 @@ SRC_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 DATA_BASE_DEFAULT="$SRC_ROOT/data/app"
 
 unset DATA COCALC_ROOT COCALC_DATA_DIR SECRETS COCALC_SECRET_SETTINGS_KEY_PATH
+unset COCALC_BAY_STATE_DIR
 unset COCALC_LOCAL_PG_ENV_FILE COCALC_LOCAL_PG_SOCKET_DIR
 unset CONAT_SERVER COCALC_API_URL COCALC_BEARER_TOKEN COCALC_ACCOUNT_ID
 unset COCALC_BROWSER_ID COCALC_PROFILE COCALC_HUB_PASSWORD
@@ -57,6 +58,17 @@ case "$MODE" in
     exit 2
     ;;
 esac
+
+# The hub's persist server keeps its durability records there, as on a bay. It
+# refuses to store anything if it is not named, or if others can write to it.
+export COCALC_BAY_STATE_DIR="$COCALC_DATA_DIR/state"
+[ -L "$COCALC_BAY_STATE_DIR" ] || mkdir -p -m 700 "$COCALC_BAY_STATE_DIR" || true
+if [ ! -L "$COCALC_BAY_STATE_DIR" ] && [ -d "$COCALC_BAY_STATE_DIR" ] && [ -O "$COCALC_BAY_STATE_DIR" ]; then
+  chmod go-w "$COCALC_BAY_STATE_DIR"
+else
+  # (left as it is; the persist server refuses it)
+  echo "hub: can't store anything in $COCALC_BAY_STATE_DIR, which has to be a folder of ours and not a link" >&2
+fi
 
 if [ "${COCALC_HUB_BILLING_WORKER:-0}" = "1" ]; then
   # Only the singleton billing executor (scripts/dev/hub-daemon.sh starts it

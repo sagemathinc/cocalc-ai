@@ -27,6 +27,7 @@ describe("course configuration payment actions", () => {
         table: "settings",
       },
       true,
+      true,
     );
   });
 
@@ -42,6 +43,7 @@ describe("course configuration payment actions", () => {
         site_license_pay: false,
         table: "settings",
       },
+      true,
       true,
     );
   });
@@ -59,6 +61,7 @@ describe("course configuration payment actions", () => {
         table: "settings",
       },
       true,
+      true,
     );
   });
 
@@ -74,6 +77,7 @@ describe("course configuration payment actions", () => {
         site_license_pay: true,
         table: "settings",
       },
+      true,
       true,
     );
   });
@@ -92,6 +96,7 @@ describe("course configuration payment actions", () => {
         table: "settings",
       },
       true,
+      true,
     );
     expect(set).toHaveBeenNthCalledWith(
       2,
@@ -100,6 +105,7 @@ describe("course configuration payment actions", () => {
         table: "settings",
       },
       true,
+      true,
     );
     expect(set).toHaveBeenNthCalledWith(
       3,
@@ -107,6 +113,7 @@ describe("course configuration payment actions", () => {
         site_license_pay: false,
         table: "settings",
       },
+      true,
       true,
     );
   });

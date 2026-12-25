@@ -1851,8 +1851,11 @@ describe("project host start ordering", () => {
     wireProjectsApi(runnerApi);
     const run = () => (hubApi.projects as any).runSyntheticRuntimeProbe();
     const startCalls = async (n: number) => {
-      for (let i = 0; i < 100 && runnerApi.start.mock.calls.length < n; i++) {
-        await new Promise((resolve) => setImmediate(resolve));
+      // (by the real clock: how many turns of the event loop it takes depends
+      // on how busy the machine is)
+      const limit = realNow() + 10_000;
+      while (runnerApi.start.mock.calls.length < n && realNow() < limit) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
       }
       expect(runnerApi.start).toHaveBeenCalledTimes(n);
     };
@@ -1889,7 +1892,7 @@ describe("project host start ordering", () => {
     await expect(second).resolves.toMatchObject({
       project_id: expect.any(String),
     });
-  });
+  }, 30_000);
 
   it("preserves explicit rootfs image names on createProject", async () => {
     const runnerApi = {
