@@ -230,7 +230,8 @@ export function terminalizeRetiredAutomationSessions(
   return Number(
     db
       .prepare(
-        `UPDATE ${TABLE} SET state='canceled', terminal=1,
+        `UPDATE ${TABLE} INDEXED BY acp_sessions_state_updated_idx
+         SET state='canceled', terminal=1,
            finished_at=COALESCE(finished_at, ?), updated_at=?,
            error=COALESCE(error, 'Scheduled thread automations were retired.'),
            publication_revision=publication_revision+1, publication_pending=1
@@ -707,7 +708,9 @@ export function listAcpSessions({
 } = {}): AcpSessionRow[] {
   ensureInit();
   const max = Math.max(1, Math.floor(limit));
-  const where = activeOnly ? `WHERE ${ACTIVE}` : "";
+  const where = activeOnly
+    ? `INDEXED BY acp_sessions_state_updated_idx WHERE ${ACTIVE}`
+    : "";
   return getAcpDatabase()
     .prepare(
       `SELECT * FROM ${TABLE}

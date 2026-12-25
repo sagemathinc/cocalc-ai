@@ -160,7 +160,15 @@ it("reads neither table whole at the start or for the recovery polls", () => {
   worker.listAcpJobsWithIntent("canceled", "x");
   jest.restoreAllMocks();
   // also with statistics, which can change SQLite's choice of an index
-  for (let i = 0; i < 200; i += 1) addJob(`${i}`, false);
+  for (let i = 0; i < 200; i += 1) {
+    addJob(`${i}`, false);
+    direct
+      .prepare(
+        `INSERT INTO acp_sessions (session_key, project_id, state, terminal,
+           updated_at) VALUES (?, 'p', 'completed', 1, 0)`,
+      )
+      .run(`s-${i}`);
+  }
   direct.exec("ANALYZE");
   const planOf = (sql: string) =>
     direct

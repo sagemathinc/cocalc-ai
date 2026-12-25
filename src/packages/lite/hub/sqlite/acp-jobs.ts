@@ -312,14 +312,16 @@ function init(): void {
  * is no longer read.
  *
  * This runs at every start, so it reads only the unfinished jobs, by index:
- * the table can be gigabytes. The finished ones are removed once per database,
- * in the background (sweepRetiredAutomationJobs); recovery leaves them out.
+ * the table can be gigabytes. (The index is named since SQLite, with table
+ * statistics, may read the whole table instead.) The finished ones are removed
+ * once per database, in the background (sweepRetiredAutomationJobs); recovery
+ * leaves them out.
  */
 export function removeRetiredAutomationJobs(
   db: ReturnType<typeof getAcpDatabase>,
 ): void {
   db.exec(
-    `DELETE FROM ${TABLE}
+    `DELETE FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
      WHERE state IN ('queued', 'running') AND ${RETIRED_JOB}`,
   );
 }
