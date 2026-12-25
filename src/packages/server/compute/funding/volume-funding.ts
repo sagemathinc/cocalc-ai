@@ -343,7 +343,8 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
   )
     return;
   volume = current;
-  const ended = volume.deleted_at ?? volumeFunding(volume).ended_at;
+  // (that stays the end if it is deleted later: personal-stopped.ts)
+  const ended = volumeFunding(volume).ended_at ?? volume.deleted_at;
   const end = new Date(ended ?? current.meter_as_of);
   const protectedAt =
     volumeFunding(volume).service_ended_at ??

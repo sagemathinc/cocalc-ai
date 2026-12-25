@@ -43,6 +43,8 @@ import {
 import {
   enforceComputeVmFunding,
   enforceComputeVolumeFunding,
+  closeDeletedComputeVmBilling,
+  closeDeletedComputeVolumeBilling,
   handleComputeWork,
 } from "../worker";
 import { setPolicy } from "./__tests__/policy-source";
@@ -74,6 +76,7 @@ import {
 import { settleComputeVmFundingLocal } from "./vm-settlement";
 import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 import { recoverTerminalCourseVmFunding } from "./vm-worker-recovery";
+import { recoverTerminalCourseVolumeFunding } from "./volume-recovery";
 import { getComputeVolumeById } from "../volume-db";
 import { setVolumeFundingMode } from "@cocalc/server/conat/api/compute";
 import {
@@ -2855,6 +2858,248 @@ describe("once a VM that its owner continued has stopped", () => {
       finalize: true,
     });
   };
+
+  // What is left of it is charged once, whatever is known at the deletion.
+  describe("the last stretch before a deletion", () => {
+    interface Deleted {
+      f: { payer: string; student: string };
+      /** the VM or the volume */
+      id: string;
+      table: "compute_vms" | "compute_volumes";
+      usd_per_hour: number;
+      /** one try of the usual pass */
+      end: () => Promise<unknown>;
+      meter: () => Promise<unknown>;
+    }
+    const kinds: Record<string, () => Promise<Deleted>> = {
+      "a VM's own disk": async () => {
+        const f = await fixture();
+        await takenOver(f);
+        await stops(f);
+        const end = async () => await endPersonalVmFunding(f.vmId);
+        return {
+          f,
+          id: f.vmId,
+          table: "compute_vms",
+          usd_per_hour: 0.02,
+          end,
+          meter: async () => await meterCourseVm(await read(f), true),
+        };
+      },
+      "a disk that came with a VM": async () => {
+        const f = await fixtureWithHome();
+        await takenOver(f);
+        await requireCourseVolumeService(
+          (await getComputeVolumeById(f.volumeId))!,
+          true,
+        );
+        const stopped = await stops(f);
+        await getPool().query(
+          "UPDATE compute_vms SET home_volume_id=NULL,desired_state='deleted',state='deleted',deleted_at=$2 WHERE id=$1",
+          [f.vmId, stopped],
+        );
+        return keptVolume(f);
+      },
+      "a disk kept without a VM": async () => keptVolume(await keptAlone()),
+    };
+    const keptVolume = (f: {
+      payer: string;
+      student: string;
+      volumeId: string;
+    }): Deleted => ({
+      f,
+      id: f.volumeId,
+      table: "compute_volumes",
+      usd_per_hour: 0.01,
+      end: async () => {
+        await enqueueCourseVolumeDeadlines();
+        await endPersonalVolumeFunding(f.volumeId);
+      },
+      meter: async () =>
+        await meterCourseVolume((await getComputeVolumeById(f.volumeId))!),
+    });
+    const pass = async ({ f }: Deleted, hoursLater: number) =>
+      await elapse([f.payer, f.student], hoursLater * 60);
+    const row = async ({ id, table }: Deleted) =>
+      (await getPool().query(`SELECT * FROM ${table} WHERE id=$1`, [id]))
+        .rows[0];
+    /** The provider has deleted it, and its work is done, which doesn't wait for a
+     * payer. */
+    const remove = async ({ id, table, meter }: Deleted) => {
+      await getPool().query(
+        `UPDATE ${table} SET desired_state='deleted',state='deleted',deleted_at=clock_timestamp() WHERE id=$1`,
+        [id],
+      );
+      await getPool().query(
+        "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
+        [id],
+      );
+      await meter().catch(() => {});
+    };
+    /** The maintenance passes. (Each takes a few resources at a time.) */
+    const maintain = async () => {
+      for (let n = 0; n < 4; n += 1) {
+        await recoverTerminalCourseVmFunding();
+        await recoverTerminalCourseVolumeFunding();
+        await closeDeletedComputeVmBilling();
+        await closeDeletedComputeVolumeBilling();
+      }
+    };
+    const ledger = async ({ f, id }: Deleted) =>
+      (
+        await getPool().query(
+          `SELECT cost,period_start,period_end,tag LIKE 'course-compute:%' AS agreed FROM purchases
+            WHERE account_id=$1 AND service='dedicated-host' AND description->>'host_id'=$2 ORDER BY period_start,id`,
+          [f.student, id],
+        )
+      ).rows;
+    /** without what the agreement charged */
+    const usual = async (d: Deleted) =>
+      (await ledger(d)).filter((r) => !r.agreed);
+    const silent = async ({ f }: Deleted) =>
+      jest
+        .spyOn(await payerApi(f.student), "settleComputeVmFunding")
+        .mockRejectedValue(new Error("no answer"));
+    const paidUntil = async (d: Deleted) =>
+      (await row(d)).metadata.billing.course_funding.binding.storage_delete_at;
+
+    /** Charged once from `since` to the deletion, and nothing is held or owed. */
+    const charged = async (d: Deleted, since: string) => {
+      const { deleted_at, billing_state, metadata } = await row(d);
+      expect(billing_state).toBe("closed");
+      expect(metadata.billing.course_funding).toBeUndefined();
+      const all = await ledger(d);
+      const [last, ...more] = await usual(d);
+      expect(more).toEqual([]);
+      expect(last.period_start).toEqual(new Date(since));
+      expect(last.period_end).toEqual(deleted_at);
+      const usd = hours(last.period_start, last.period_end) * d.usd_per_hour;
+      expect(usd).toBeGreaterThan(0.02);
+      expect(Math.abs(Number(last.cost) - usd)).toBeLessThan(0.0051);
+      const { rows } = await getPool().query(
+        "SELECT DISTINCT state FROM compute_funding_reservations WHERE resource_id=$1",
+        [d.id],
+      );
+      expect(rows).toEqual([{ state: "settled" }]);
+      // the same again, also by two at once
+      await maintain();
+      await Promise.all([maintain(), maintain()]);
+      expect(await ledger(d)).toEqual(all);
+    };
+
+    describe.each(Object.keys(kinds))("%s", (kind) => {
+      it("nothing had ended the agreement until after what it pays for", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 80);
+        const since = await paidUntil(d);
+        await remove(d);
+        await maintain();
+        await charged(d, since);
+      }, 60_000);
+
+      it("the agreement was settled, and the answer to that was lost", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 5);
+        const api = await payerApi(d.f.student);
+        const settle = api.settleComputeVmFunding;
+        const spy = jest
+          .spyOn(api, "settleComputeVmFunding")
+          .mockImplementation(async (opts) => {
+            await settle(opts);
+            throw new Error("the answer is lost");
+          });
+        await d.end().catch(() => {});
+        spy.mockRestore();
+        await pass(d, 5);
+        const { ended_at } = (await row(d)).metadata.billing.course_funding;
+        await remove(d);
+        await maintain();
+        await charged(d, ended_at);
+      }, 60_000);
+
+      it("its end was stored, and then the payer didn't answer: the agreement pays until there, not until the deletion", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 5);
+        const spy = await silent(d);
+        await d.end().catch(() => {});
+        spy.mockRestore();
+        await pass(d, 5);
+        const { ended_at } = (await row(d)).metadata.billing.course_funding;
+        await remove(d);
+        await maintain();
+        await charged(d, ended_at);
+        const { rows } = await getPool().query(
+          `SELECT pricing_snapshot->'meter' AS meter FROM compute_funding_reservations
+            WHERE resource_id=$1 AND payer_account_id=$2`,
+          [d.id, d.f.student],
+        );
+        expect(rows.map(({ meter }) => new Date(meter.stopped_until))).toEqual([
+          new Date(ended_at),
+        ]);
+      }, 60_000);
+
+      it("the payer doesn't answer: it is deleted all the same, and charged up to there later", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 80);
+        const spy = await silent(d);
+        const before = await ledger(d);
+        await remove(d);
+        await maintain();
+        expect(await ledger(d)).toEqual(before);
+        spy.mockRestore();
+        await delay(50);
+        await maintain();
+        const { ended_at } = (await row(d)).metadata.billing
+          .past_course_funding;
+        await charged(d, ended_at);
+      }, 60_000);
+
+      it("deleted while the agreement still pays for it: nothing else is charged", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 5);
+        await remove(d);
+        await maintain();
+        expect((await row(d)).billing_state).toBe("closed");
+        expect(await usual(d)).toEqual([]);
+      }, 60_000);
+
+      it("with an earlier approval nothing is charged after what the agreement pays for", async () => {
+        const d = await kinds[kind]();
+        await getPool().query(
+          `UPDATE ${d.table} SET metadata=metadata #- '{billing,course_funding,stopped_vm}'
+            #- '{billing,course_funding,with_vm}' #- '{billing,course_funding,alone}' WHERE id=$1`,
+          [d.id],
+        );
+        await pass(d, 80);
+        await remove(d);
+        await maintain();
+        expect((await row(d)).billing_state).toBe("closed");
+        expect(await usual(d)).toEqual([]);
+      }, 60_000);
+    });
+
+    it("a VM whose network use is charged: not before that is known up to the end of the agreement", async () => {
+      const f = await fixture("gcp");
+      await takenOver(f);
+      await stops(f);
+      const d: Deleted = {
+        f,
+        id: f.vmId,
+        table: "compute_vms",
+        usd_per_hour: 0.02,
+        end: async () => undefined,
+        meter: async () => await meterCourseVm(await read(f), true),
+      };
+      await pass(d, 80);
+      const since = await paidUntil(d);
+      await remove(d);
+      await maintain();
+      expect(await usual(d)).toEqual([]);
+      await networkMeasured(f);
+      await maintain();
+      await charged(d, since);
+    }, 60_000);
+  });
 
   // Its owner agreed to a limit, and to charges that end with it.
   describe("whose owner approved an earlier text", () => {

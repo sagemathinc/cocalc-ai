@@ -7,6 +7,10 @@ import { getLogger } from "@cocalc/backend/logger";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import type { ComputeVolumeRow } from "../types";
 import { getComputeVolumeById } from "../volume-db";
+import {
+  endPersonalVolumeFunding,
+  VOLUME_LAST_STRETCH_SQL,
+} from "./personal-stopped";
 import { payerApi } from "./vm-funding";
 import {
   hasCourseVolumeFunding,
@@ -97,7 +101,8 @@ export async function recoverTerminalCourseVolumeFunding(): Promise<void> {
       OR metadata#>>'{billing,course_funding,committed_usd}' IS DISTINCT FROM '0.0000000000'
       OR metadata#>'{billing,course_funding,binding}' IS NULL
       OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(metadata#>'{billing,course_funding,growth}','[]'::jsonb)) AS slice
-        WHERE slice->'binding' IS NULL)) ORDER BY id LIMIT 20`,
+        WHERE slice->'binding' IS NULL)
+      OR ${VOLUME_LAST_STRETCH_SQL}) ORDER BY id LIMIT 20`,
     [getConfiguredBayId(), cursor],
   );
   cursor =
@@ -106,7 +111,9 @@ export async function recoverTerminalCourseVolumeFunding(): Promise<void> {
       : "00000000-0000-0000-0000-000000000000";
   for (const row of rows) {
     try {
-      await meterCourseVolume(await recoverCourseVolumeFunding(row));
+      const volume = await recoverCourseVolumeFunding(row);
+      if (!(await endPersonalVolumeFunding(volume.id)))
+        await meterCourseVolume(volume);
     } catch (err) {
       logger.warn("terminal volume funding remains pending", {
         volume_id: row.id,
