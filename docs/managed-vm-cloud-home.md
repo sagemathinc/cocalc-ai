@@ -820,8 +820,9 @@ doesn't hold up the alert. Before it is offered:
   with more than one page. It only reads, and prints the form of the answers without
   names, keys or tokens. That form becomes a fixture of the tests.
 - An account's deletion marks its volumes only on the account's home bay. A volume is
-  created only there, but an account can move to another bay later. With several bays,
-  the others need a sweep.
+  created only there, but an account can move to another bay later. So before a drive is
+  offered on a site with two or more bays, closing an account must also end its drives on the
+  other bays, and the account's home bay must be able to end the purchase of a closed account.
 - It doesn't delete the account's VMs, and the objects of a volume stay until its VM
   is gone.
 - Whatever gives a VM a credential that can write must do so under the same fence, and
