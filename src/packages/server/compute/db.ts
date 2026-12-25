@@ -487,6 +487,7 @@ export async function updateComputeVmProviderObservation(
 const UPDATABLE_COMPUTE_VM_COLUMNS = new Set([
   "state",
   "desired_state",
+  "desired_pricing_model",
   "effective_pricing_model",
   "funding_mode",
   "machine_type",
