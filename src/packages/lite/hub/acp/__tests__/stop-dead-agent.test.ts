@@ -18,6 +18,7 @@ import {
   listQueuedAcpJobs,
   setAcpJobState,
 } from "../../sqlite/acp-jobs";
+import { listPendingAcpInterrupts } from "../../sqlite/acp-interrupts";
 import {
   closeSessionTurn,
   getSessionOpenTurn,
@@ -291,6 +292,48 @@ describe("a Stop with the message id that the page sends, after the agent's prog
       state: "stale",
     });
     expect(getAcpJobByOpId(waiting.op_id)?.state).toBe("queued");
+  });
+
+  it("a Stop without an id, while another turn runs: that turn is asked to stop too", async () => {
+    const ended = cutOff();
+    const chat = {
+      ...makeRequest().chat,
+      parent_message_id: "user-2",
+      message_id: "assistant-2",
+      message_date: "2026-03-16T00:01:01.000Z",
+    };
+    const { op_id: running } = enqueueAcpJob({
+      ...makeRequest(),
+      chat,
+      runtime: RUNTIME,
+    } as any);
+    claimNextQueuedAcpJobForThread({
+      project_id: chat.project_id,
+      path: chat.path,
+      thread_id: "thread-1",
+      worker_id: "worker",
+      worker_bundle_version: "v",
+    });
+    turns.startAcpTurnLease({
+      context: chat,
+      session_id: "claude-session",
+      owner_instance_id: lease.owner_instance_id,
+      pid: 1,
+      approver_account_id: makeRequest().account_id,
+    });
+    expect(getAcpJobByOpId(running)?.state).toBe("running");
+    // as from the list of agent sessions (server/ai/acp-sessions.ts)
+    const response = await acpTestInternals.handleInterruptRequest({
+      project_id: chat.project_id,
+      account_id: makeRequest().account_id,
+      threadId: "thread-1",
+      chat: { ...chat, message_date: "" },
+    } as any);
+    expect(response).toMatchObject({ ok: true, state: "queued" });
+    expect(
+      listPendingAcpInterrupts().filter((row) => row.path === chat.path),
+    ).toMatchObject([{ thread_id: "thread-1" }]);
+    expect(await recover(ended)).toBeUndefined();
   });
 
   it("a Stop of an earlier run of the job doesn't count", async () => {

@@ -15080,8 +15080,9 @@ function stopDeadAgentSession(
 
 /** A person's Stop, for a turn whose agent had died: it isn't resumed, its chat
  * says so, and an agent that sent it is told. With `message_id` only that turn
- * (stopAcpDeadAgentResumes). "asked": it is just ending, and its worker does
- * the rest. */
+ * (stopAcpDeadAgentResumes). "asked": one is
+ * still recorded as running (it may be just ending), and its worker does the
+ * rest. */
 async function stopDeadAgentResumes({
   message_id,
   ...thread
@@ -15160,7 +15161,8 @@ async function stopDeadAgentResumes({
       canceled,
     });
   }
-  return "stopped";
+  // Without an id, another turn of the thread may be running: it isn't stopped.
+  return asked.length ? "asked" : "stopped";
 }
 
 async function handleInterruptRequest(
