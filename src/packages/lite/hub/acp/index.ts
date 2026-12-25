@@ -33,6 +33,7 @@ import {
 import { agentRpcReportCapabilityExpiresAt } from "@cocalc/conat/agents/rpc-reports";
 import { SENSOR_WAKE_CLAIM_LEASE_MS } from "@cocalc/conat/agents/sensors";
 import { toolUseTracker } from "./tool-use";
+import { TurnPhaseTracker } from "./turn-phase";
 import { logStaleWorkerTreatedAsLive } from "./stale-worker-log";
 import { saveChatFileToDiskBestEffort } from "./chat-file-save";
 import { sweepAgentStatus } from "./agent-status-report";
@@ -260,6 +261,7 @@ import {
   releaseHeldAcpJob,
   setQueuedAcpJobRequest,
   listAcpJobsWithFenceIntent,
+  startRetiredAutomationJobSweep,
   listAcpJobsWithRecoveryIntent,
   listQueuedAcpJobsForThread,
   listRunningAcpJobs,
@@ -2545,6 +2547,7 @@ export class ChatStreamWriter {
   private livePreviewBatcher!: AdaptiveAsyncBatcher<AcpStreamMessage>;
   private livePreviewText = "";
   private livePreviewMessageBoundary = false;
+  private turnPhase = new TurnPhaseTracker();
   private client: ConatClient;
   private timeTravel?: AgentTimeTravelRecorder;
   private integritySnapshot: ChatIntegritySnapshot = {
@@ -5053,6 +5056,9 @@ export class ChatStreamWriter {
     // rendering. Keep the full log as raw ACP events, but publish preview
     // messages as cumulative agent-text snapshots so the frontend never has to
     // infer paragraph boundaries from raw transport chunk boundaries.
+    const phase = this.turnPhase.observe(event);
+    if (phase)
+      this.livePreviewBatcher.add(phase.message, { flush: phase.changed });
     if (event.type === "event" && event.event.type === "message") {
       const preview = this.buildLivePreviewMessage(event);
       if (preview) {
@@ -8201,6 +8207,7 @@ export async function runDetachedAcpQueueWorker(
       poll_ms: ACP_WORKER_POLL_MS,
       idle_exit_ms: idleExitMs,
     });
+    startRetiredAutomationJobSweep();
     let idleSince = 0;
     let lastRecoveryAt = Date.now();
     while (true) {
@@ -14786,6 +14793,7 @@ export async function init(
       startAcpSteerPoller();
       kickAllQueuedAcpJobs();
       scheduleNextDelayedAcpQueueWake();
+      startRetiredAutomationJobSweep();
     }
   } else {
     acpExecutionOwnedByCurrentProcess = false;

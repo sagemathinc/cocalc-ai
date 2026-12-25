@@ -824,6 +824,7 @@ async function enrichManagedComponentRolloutError({
   timeoutMs?: number;
 }): Promise<Error> {
   const sections: string[] = [];
+  const shown = new Set<string>();
   const deadline = Date.now() + timeoutMs;
   for (const source of uniqueRuntimeLogSourcesForComponents(components)) {
     const remaining = deadline - Date.now();
@@ -838,8 +839,11 @@ async function enrichManagedComponentRolloutError({
         timeoutMs: Math.min(ROLLOUT_DIAGNOSTIC_CALL_TIMEOUT_MS, remaining),
       });
       const text = trimRuntimeLogText(log.text);
-      if (!text) continue;
-      sections.push(`[${source}]\n${text}`);
+      // Named by the log that the host says it read: a host that doesn't know
+      // the requested one answers with its project-host log instead.
+      if (!text || shown.has(log.source)) continue;
+      shown.add(log.source);
+      sections.push(`[${log.source}]\n${text}`);
     } catch {
       continue;
     }

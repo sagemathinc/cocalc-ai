@@ -144,6 +144,15 @@ const THREAD_ACCOUNT_LAST_FINISHED_SQL = `SELECT * FROM ${TABLE}
     AND account_id = ? AND finished_at = ?
   ORDER BY rowid DESC LIMIT 1`;
 
+// A job of a retired scheduled automation (see removeRetiredAutomationJobs):
+// 1 or 0, never NULL. It parses the whole request, so statements with it read
+// only few rows, or one row at a time. (CASE, since AND doesn't promise that
+// json_extract never sees a request that isn't valid JSON.)
+const RETIRED_JOB = `(CASE WHEN json_valid(request_json) THEN
+    json_extract(request_json, '$.request_kind') IS 'command'
+    OR json_extract(request_json, '$.chat.automation_id') IS NOT NULL
+  ELSE 0 END)`;
+
 /** For tests: the hot-path statements, to check their query plans. */
 export const __acpJobsHotPathSqlForTests = {
   attemptLookup: ATTEMPT_LOOKUP_SQL,
@@ -306,16 +315,75 @@ function init(): void {
  * (agent turns and shell commands) wrote their results to the chats
  * already; nothing may run, recover or retry them, and their settings table
  * is no longer read.
+ *
+ * This runs at every start, so it reads only the unfinished jobs, by index:
+ * the table can be gigabytes. (The index is named since SQLite, with table
+ * statistics, may read the whole table instead.) The finished ones are removed
+ * once per database, in the background (sweepRetiredAutomationJobs); recovery
+ * leaves them out.
  */
 export function removeRetiredAutomationJobs(
   db: ReturnType<typeof getAcpDatabase>,
 ): void {
   db.exec(
-    `DELETE FROM ${TABLE}
-     WHERE json_extract(request_json, '$.request_kind') = 'command'
-        OR json_extract(request_json, '$.chat.automation_id') IS NOT NULL`,
+    `DELETE FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
+     WHERE state IN ('queued', 'running') AND ${RETIRED_JOB}`,
   );
-  db.exec("DROP TABLE IF EXISTS acp_automations");
+}
+
+/**
+ * Removes the finished jobs of retired automations, a few milliseconds at a
+ * time, and last the automations' settings table. That table is the record of
+ * whether this is still to be done: every version that had automations created
+ * it, and it is dropped only once all their jobs are gone. A sweep that is cut
+ * short begins again at the next start. Returns how many jobs it removed.
+ */
+export async function sweepRetiredAutomationJobs({
+  stepMs = 20,
+  pauseMs = 80,
+}: { stepMs?: number; pauseMs?: number } = {}): Promise<number> {
+  ensureInit();
+  const db = getAcpDatabase();
+  const pending = db
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_automations'",
+    )
+    .get();
+  if (!pending) return 0;
+  const next = db.prepare(
+    `SELECT rowid AS sequence, ${RETIRED_JOB} AS retired FROM ${TABLE}
+     WHERE rowid > ? ORDER BY rowid LIMIT 1`,
+  );
+  const remove = db.prepare(
+    `DELETE FROM ${TABLE} WHERE rowid = ? AND ${RETIRED_JOB}`,
+  );
+  let sequence = 0;
+  let removed = 0;
+  while (true) {
+    const started = Date.now();
+    do {
+      const row = next.get(sequence) as
+        | { sequence: number; retired: 0 | 1 }
+        | undefined;
+      if (!row) {
+        db.exec("DROP TABLE IF EXISTS acp_automations");
+        logger.info("removed the jobs of retired automations", { removed });
+        return removed;
+      }
+      sequence = row.sequence;
+      if (row.retired) removed += Number(remove.run(sequence).changes ?? 0);
+    } while (Date.now() - started < stepMs);
+    await new Promise((resolve) => setTimeout(resolve, pauseMs));
+  }
+}
+
+/** sweepRetiredAutomationJobs, in the background. */
+export function startRetiredAutomationJobSweep(): void {
+  void sweepRetiredAutomationJobs().catch((err) =>
+    logger.warn("could not remove the jobs of retired automations yet", {
+      err: `${err}`,
+    }),
+  );
 }
 
 let initialized = false;
@@ -770,6 +838,10 @@ export function listHeldAcpJobs(
  * The Claude subscription this account's latest started turn in the thread
  * (other than `exclude_op_id`) ran on: Auto keeps a conversation there, so
  * Claude's prompt cache (per account) stays warm. Recent turns only.
+ *
+ * A thread runs one turn at a time, so its latest started one is the running
+ * one or else the latest finished one. An index has these in order. Ordering
+ * by started_at would read every request the thread ever had.
  */
 export function previousThreadSubscriptionCredentialId({
   project_id,
@@ -785,22 +857,31 @@ export function previousThreadSubscriptionCredentialId({
   exclude_op_id?: string;
 }): string | undefined {
   ensureInit();
-  const row = getAcpDatabase()
+  const db = getAcpDatabase();
+  const SUBSCRIPTION = `json_extract(request_json, '$.harness_credential.mode') IS 'account-subscription'`;
+  const CREDENTIAL_ID = `json_extract(request_json, '$.harness_credential.credentialId')`;
+  const TURNS = `FROM ${TABLE} WHERE project_id = ? AND path = ?
+    AND thread_id = ? AND account_id = ? AND op_id <> ?`;
+  const thread = [project_id, path, thread_id, account_id, exclude_op_id ?? ""];
+  const asId = (id: unknown) => (typeof id === "string" && id ? id : undefined);
+  const running = db
     .prepare(
-      `SELECT json_extract(request_json, '$.harness_credential.credentialId') AS id
-       FROM (
-         SELECT request_json FROM ${TABLE}
-         WHERE project_id = ? AND account_id = ? AND path = ? AND thread_id = ?
-           AND op_id <> ? AND started_at IS NOT NULL
-         ORDER BY started_at DESC, rowid DESC LIMIT 20
-       )
-       WHERE json_extract(request_json, '$.harness_credential.mode') = 'account-subscription'
-       LIMIT 1`,
+      `SELECT ${SUBSCRIPTION} AS subscription, ${CREDENTIAL_ID} AS id
+       ${TURNS} AND state = 'running' ORDER BY started_at DESC LIMIT 1`,
     )
-    .get(project_id, account_id, path, thread_id, exclude_op_id ?? "") as
-    | { id?: unknown }
-    | undefined;
-  return typeof row?.id === "string" && row.id ? row.id : undefined;
+    .get(...thread) as { subscription: 0 | 1; id?: unknown } | undefined;
+  if (running?.subscription) return asId(running.id);
+  // of the twenty latest turns in all
+  const finished = db
+    .prepare(
+      `SELECT ${CREDENTIAL_ID} AS id
+       FROM (SELECT request_json ${TURNS} AND ${FINISHED_JOB}
+               AND started_at IS NOT NULL
+             ORDER BY finished_at DESC LIMIT ${running ? 19 : 20})
+       WHERE ${SUBSCRIPTION} LIMIT 1`,
+    )
+    .get(...thread) as { id?: unknown } | undefined;
+  return asId(finished?.id);
 }
 
 /** Record the credential a job actually runs on (Auto may pick another one
@@ -947,7 +1028,7 @@ export function hasQueuedOrRunningAcpJobs(): boolean {
     db
       .prepare(
         `SELECT 1
-         FROM ${TABLE}
+         FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
          WHERE state IN ('queued', 'running')
          LIMIT 1`,
       )
@@ -1487,11 +1568,12 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
   ensureInit();
   return getAcpDatabase()
     .prepare(
-      `SELECT * FROM ${TABLE}
+      `SELECT * FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
        WHERE state = 'error'
          AND recovery_code IS NOT NULL
          AND substr(recovery_code, 1, ${ACP_FENCE_INTENT_PREFIX.length}) != ?
          AND recovery_code != ?
+         AND NOT ${RETIRED_JOB}
        ORDER BY finished_at ASC, created_at ASC
        LIMIT ?`,
     )
@@ -1506,7 +1588,10 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
 
 /** Fence intents with work to do now, least recently attempted first: a
  * pending resume only until its chat shows the interruption (or it expires),
- * and a claimed resume only once its claim is stale. */
+ * and a claimed resume only once its claim is stale. A fence ends the jobs it
+ * marks, so only the ended ones are read: recovery_code lies behind the whole
+ * request, and a project host asks this every 30 seconds. (The index is named
+ * since acp_jobs_updated_idx, in the order asked for, would read every job.) */
 export function listAcpJobsWithFenceIntent({
   limit = 100,
   now = Date.now(),
@@ -1521,11 +1606,13 @@ export function listAcpJobsWithFenceIntent({
   ensureInit();
   return getAcpDatabase()
     .prepare(
-      `SELECT * FROM ${TABLE}
-       WHERE recovery_code IN (?, ?)
+      `SELECT * FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
+       WHERE state IN ('canceled', 'interrupted', 'error')
+         AND (recovery_code IN (?, ?)
           OR (recovery_code = ? AND updated_at < ?)
           OR (recovery_code = ?
-              AND (recovery_detail IS NULL OR finished_at < ?))
+              AND (recovery_detail IS NULL OR finished_at < ?)))
+         AND NOT ${RETIRED_JOB}
        ORDER BY updated_at ASC, op_id ASC
        LIMIT ?`,
     )
@@ -1826,7 +1913,7 @@ export function listAcpJobsWithIntent(
   ensureInit();
   return getAcpDatabase()
     .prepare(
-      `SELECT * FROM ${TABLE}
+      `SELECT * FROM ${TABLE} INDEXED BY acp_jobs_state_updated_idx
        WHERE state = ? AND recovery_code = ?
        ORDER BY updated_at ASC LIMIT ?`,
     )
@@ -2558,7 +2645,8 @@ export function resendCanceledAcpJob({
         AND (recovery_code IS NULL
           OR recovery_code NOT IN (${LIVE_RESUME_PLACEHOLDERS}))
         AND (? IS NULL OR (state = 'error' AND request_json = ?))
-        AND (? IS NULL OR (state = 'canceled' AND op_id = ?))`,
+        AND (? IS NULL OR (state = 'canceled' AND op_id = ?))
+        AND NOT ${RETIRED_JOB}`,
     )
     .run(
       replacement,

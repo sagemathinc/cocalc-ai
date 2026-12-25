@@ -20,7 +20,8 @@ export function normalizePersonalVolumeApprovalTerms(
 ): PersonalVolumeApprovalTerms {
   if (
     input.kind !== "personalVolumeFunding" ||
-    !["prepaid", "postpaid"].includes(input.lane)
+    !["prepaid", "postpaid"].includes(input.lane) ||
+    ![undefined, "kept"].includes(input.after_end)
   )
     throw Error("Invalid personal storage funding terms.");
   return {
@@ -33,7 +34,20 @@ export function normalizePersonalVolumeApprovalTerms(
     lane: input.lane,
     cap_usd: fundingAmount(input.cap_usd, { positive: true, cents: true }),
     ends_at: fundingDate(input.ends_at),
+    ...(input.after_end ? { after_end: input.after_end } : {}),
   };
+}
+
+/** Terms from an earlier version say that the disk is deleted after their end. They
+ * can't be reviewed or approved any more. (What was approved before still counts: see
+ * volume-funding.ts.) */
+export function requireKeptVolumeTerms({
+  after_end,
+}: Pick<VolumePersonalFundingTerms, "after_end">): void {
+  if (after_end !== "kept")
+    throw Error(
+      "What happens to this disk after the end of its funding has changed. Reload the page and make a new request.",
+    );
 }
 
 export function validatePersonalVolumeApprovalReview(

@@ -177,7 +177,17 @@ export default function VolumeFundingStatus({
                   label: "Storage funded until",
                   children: date(funding?.authorized_until),
                 },
-                // (a volume that came with a personally funded VM has neither)
+                ...(funding?.after_end === "kept"
+                  ? [
+                      {
+                        key: "after",
+                        label: "After that",
+                        children:
+                          "Kept, and charged to its owner until they delete it",
+                      },
+                    ]
+                  : []),
+                // (a volume that its owner goes on paying for has neither)
                 ...(funding?.storage_delete_at
                   ? [
                       {

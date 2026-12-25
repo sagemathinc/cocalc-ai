@@ -1966,6 +1966,33 @@ for (const [name, updates, expected, expectedFinal = expected] of [
   });
 }
 
+test("thinking is streamed as deltas, with a blank line between two thoughts", async (t) => {
+  const { agent, request, events } = adapter(t);
+  const thought = (text, messageId) => ({
+    ...textChunk(text, messageId),
+    sessionUpdate: "agent_thought_chunk",
+  });
+  await agent.evaluate({
+    ...request,
+    prompt: `text-sequence:${JSON.stringify([
+      thought('It says "', "one"),
+      thought('busy".', "one"),
+      thought("Next.", "two"),
+      textChunk("Done.", "three"),
+    ])}`,
+  });
+  assert.deepEqual(
+    events
+      .filter((event) => event.event?.type === "thinking")
+      .map((event) => event.event),
+    ['It says "', 'busy".', "\n\nNext."].map((text) => ({
+      type: "thinking",
+      text,
+      delta: true,
+    })),
+  );
+});
+
 test("final response excludes intermediate commentary without losing the activity transcript", async (t) => {
   const { agent, request, events } = adapter(t);
   const updates = [
