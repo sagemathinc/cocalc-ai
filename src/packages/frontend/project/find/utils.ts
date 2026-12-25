@@ -141,10 +141,12 @@ export function listingLines({
   stdout,
   truncated,
 }: {
-  stdout: Buffer;
+  stdout?: Buffer;
   truncated?: boolean;
 }): string[] {
-  const lines = Buffer.from(stdout).toString().split("\n");
+  const lines = Buffer.from(stdout ?? "")
+    .toString()
+    .split("\n");
   const last = lines.pop();
   if (last && !truncated) {
     lines.push(last);

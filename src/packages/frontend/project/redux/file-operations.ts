@@ -432,9 +432,6 @@ export async function deleteFiles({
   }
 }
 
-// The longest that the file service lets one listing run.
-const DELETE_MATCHING_LIST_TIMEOUT_MS = 5_000;
-
 // Throws if the listing was cut off, after deleting the matches it did find.
 export async function deleteMatchingFiles({
   path,
@@ -453,10 +450,7 @@ export async function deleteMatchingFiles({
   if (!recursive) {
     options.push("-d", "1");
   }
-  const { stdout, truncated } = await fs().fd(path, {
-    options,
-    timeout: DELETE_MATCHING_LIST_TIMEOUT_MS,
-  });
+  const { stdout, truncated } = await fs().fd(path, { options });
   const paths = Buffer.from(stdout)
     .toString()
     .split("\n")

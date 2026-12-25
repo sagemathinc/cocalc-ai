@@ -144,7 +144,6 @@ describe("project redux file operations", () => {
 
     expect(fd).toHaveBeenCalledWith("/tmp", {
       options: ["-H", "-I", "-d", "1"],
-      timeout: 5_000,
     });
     expect(deleteFiles).toHaveBeenCalledWith({ paths: ["/tmp/keep.txt"] });
     expect(deleted).toEqual(["/tmp/keep.txt"]);
