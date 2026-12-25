@@ -277,6 +277,72 @@ describe("retired thread automations", () => {
     expect(settings()).toEqual([]);
   });
 
+  it("doesn't resend one that the sweep hasn't reached yet", () => {
+    const db = getAcpDatabase();
+    const model = "gpt-5.6-sol";
+    const error = `The '${model}' model is not supported when using Codex with a ChatGPT account.`;
+    const ended = (op_id: string, state: string, request: object) => {
+      const request_json = JSON.stringify({ config: { model }, ...request });
+      db.prepare(
+        `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
+           user_message_id, assistant_message_id, assistant_message_date,
+           state, error, request_json, created_at, updated_at)
+         VALUES (?, 'p', 'a', 'x.chat', 't', ?, ?, '2026-01-01', ?, ?, ?, 0, 0)`,
+      ).run(op_id, `u-${op_id}`, op_id, state, error, request_json);
+      const key = {
+        project_id: "p",
+        account_id: "a",
+        path: "x.chat",
+        thread_id: "t",
+        user_message_id: `u-${op_id}`,
+      };
+      const owner = { account_id: "a", thread_id: "t" };
+      return {
+        plain: key,
+        model: {
+          ...key,
+          modelRecovery: {
+            ...owner,
+            model: "gpt-5.6-terra",
+            expected_model: model,
+          },
+        },
+        payment: {
+          ...key,
+          fundingRecovery: {
+            ...owner,
+            expected_request: request_json,
+            payment_source: "account-api-key" as const,
+          },
+        },
+      };
+    };
+    const claim = () =>
+      claimNextQueuedAcpJobForThread({
+        project_id: "p",
+        path: "x.chat",
+        thread_id: "t",
+      });
+    const automation = { chat: { automation_id: "automation-1" } };
+    const command = ended("command", "canceled", { request_kind: "command" });
+    const scheduled = ended("scheduled", "error", automation);
+    expect(resendCanceledAcpJob(command.plain)?.state).toBe("canceled");
+    expect(resendCanceledAcpJob(scheduled.plain)?.state).toBe("error");
+    expect(resendCanceledAcpJob(scheduled.model)).toBeUndefined();
+    expect(resendCanceledAcpJob(scheduled.payment)).toBeUndefined();
+    expect(getAcpJobByOpId("command")?.state).toBe("canceled");
+    expect(getAcpJobByOpId("scheduled")?.state).toBe("error");
+    expect(claim()).toBeUndefined();
+
+    // a person's message is resent in each of these ways
+    for (const way of ["plain", "model", "payment"] as const) {
+      const human = ended(way, "error", { prompt: "hi" });
+      expect(resendCanceledAcpJob(human[way])?.state).toBe("queued");
+      expect(claim()?.op_id).toBe(way);
+      setAcpJobState({ op_id: way, state: "completed" });
+    }
+  });
+
   it("reads finished jobs only while the automations' settings are there", async () => {
     const db = getAcpDatabase();
     db.exec("CREATE TABLE IF NOT EXISTS acp_automations (automation_id TEXT)");

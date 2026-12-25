@@ -2521,7 +2521,8 @@ export function resendCanceledAcpJob({
         AND (recovery_code IS NULL
           OR recovery_code NOT IN (${LIVE_RESUME_PLACEHOLDERS}))
         AND (? IS NULL OR (state = 'error' AND request_json = ?))
-        AND (? IS NULL OR (state = 'canceled' AND op_id = ?))`,
+        AND (? IS NULL OR (state = 'canceled' AND op_id = ?))
+        AND NOT ${RETIRED_JOB}`,
     )
     .run(
       replacement,
