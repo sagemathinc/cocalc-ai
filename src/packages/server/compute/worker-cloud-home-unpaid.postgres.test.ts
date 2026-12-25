@@ -209,21 +209,28 @@ it("nobody is told that files are deleted if the VM of a course is: its drive is
   await until(vm, "stopped");
   await setVolume(vm, "stored_bytes=50e9, stored_bytes_at=NOW()");
   owner = (await read(vm)).owner_account_id;
-  // (as course-retention.ts orders it)
+  // (as the course's funding stops it, and course-retention.ts deletes it)
+  const order = (action: string, state: string, key: string) =>
+    query(
+      `INSERT INTO compute_resource_work
+         (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+       SELECT $1,'vm',id,$3,$4,'{}',$5,0,stopped_at,NOW() FROM compute_vms WHERE id=$2`,
+      [randomUUID(), vm.id, action, `${key}:${randomUUID()}`, state],
+    );
+  await order("stop", "done", "course-funding-stop");
   await query(
     "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
     [vm.id],
   );
-  await query(
-    `INSERT INTO compute_resource_work
-       (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
-     VALUES ($1,'vm',$2,'delete',$3,'{}','queued',0,NOW(),NOW())`,
-    [randomUUID(), vm.id, `retention-expired:${randomUUID()}`],
-  );
+  await order("delete", "queued", "retention-expired");
   await deliverComputeResourceNotices();
   await until(vm, "deleted", "delete");
   await deliverComputeResourceNotices();
-  const notices = (await told()).filter(({ title }) => / delet/.test(title));
+  const all = await told();
+  const stopped = all.find(({ title }) => title.startsWith("VM stopped"))!;
+  expect(stopped.body_markdown).toContain("Storage can still incur charges");
+  expect(stopped.body_markdown).not.toContain("charged to your account");
+  const notices = all.filter(({ title }) => / delet/.test(title));
   expect(notices.map(({ title }) => title)).toEqual([
     "VM deletion requested: cloud-home-test",
     "VM deleted: cloud-home-test",
