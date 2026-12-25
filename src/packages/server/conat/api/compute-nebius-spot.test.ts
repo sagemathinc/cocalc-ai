@@ -387,6 +387,26 @@ describe("compute API Nebius Spot entry points (#684)", () => {
     ).toBeCloseTo(2.4 * 1.1, 6);
   });
 
+  it("a VM with a cloud /home can't be changed to Spot, only back from it", async () => {
+    const vm = stoppedVm();
+    const change = async (pricing_model: "spot" | "on_demand") =>
+      await setVmPricingModel({
+        account_id: ACCOUNT,
+        id_or_name: vm.id,
+        pricing_model,
+        idempotency_key: "pricing-cloud-home",
+      } as any);
+    ownedVm = { ...vm, metadata: { ...vm.metadata, cloud_home: true } };
+    await expect(change("spot")).rejects.toThrow("can't use Spot");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(quote).not.toHaveBeenCalled();
+    ownedVm = { ...ownedVm, desired_pricing_model: "spot" };
+    await expect(change("on_demand")).rejects.toThrow(STOP);
+    expect((updateComputeVm.mock.calls[0] as any)[1]).toMatchObject({
+      desired_pricing_model: "on_demand",
+    });
+  });
+
   it("setVmMachineType on a Spot VM stores a new cap and rate", async () => {
     ownedVm = stoppedVm({
       machine_type: "1gpu-32vcpu-400gb",
