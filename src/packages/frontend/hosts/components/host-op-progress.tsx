@@ -295,10 +295,56 @@ const WRAP_TAG_STYLE: CSSProperties = {
 
 export function getHostOpPhase(op?: HostLroState): string | undefined {
   if (!op) return undefined;
-  return formatPhase(
+  const phase = formatPhase(
     op.summary?.progress_summary?.phase ??
       op.last_progress?.phase ??
       op.last_progress?.message,
+  );
+  if (op.summary?.status === "failed" && phase === "done") {
+    // "done" only says that the operation has ended: show where it failed,
+    // if that is known.
+    return formatPhase(op.summary.progress_summary?.failed_during);
+  }
+  return phase;
+}
+
+// What to say about a failed operation: that it failed, and why in one line.
+// (The operation's details have the whole error.)
+export function getHostOpFailure(
+  op?: HostLroState,
+): { title: string; reason?: string } | undefined {
+  if (op?.summary?.status !== "failed") return undefined;
+  const label = getHostOpLabel(op);
+  const phase = getHostOpPhase(op);
+  const reason = `${op.summary.error ?? ""}`
+    .trim()
+    .split("\n")[0]
+    .replace(/^(Error:\s*)+/, "")
+    .trim();
+  return {
+    // The host may have done what was asked, so this one isn't called failed.
+    title:
+      phase === "readiness-unverified"
+        ? `${label}: readiness not verified`
+        : `${label} failed`,
+    reason: reason || undefined,
+  };
+}
+
+export function HostOpFailureReason({ reason }: { reason?: string }) {
+  if (!reason) return null;
+  return (
+    <div
+      title={reason}
+      style={{
+        fontSize: 12,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+      }}
+    >
+      {reason}
+    </div>
   );
 }
 
@@ -553,9 +599,9 @@ export function HostOpProgress({
   const percent = progressPercent(op);
   const actionLabel = getHostOpLabel(op);
 
-  if (summary?.status === "failed") {
-    const errorText = compact ? "Error" : `${actionLabel} failed`;
-    return (
+  const failure = getHostOpFailure(op);
+  if (failure) {
+    const details = (
       <Space size={4} align="center" wrap>
         <Typography.Text
           type="danger"
@@ -564,7 +610,7 @@ export function HostOpProgress({
             fontVariantNumeric: "tabular-nums",
           }}
         >
-          {errorText}
+          {compact ? "Error" : failure.title}
         </Typography.Text>
         <HostOpDetailsButton
           op={op}
@@ -573,6 +619,13 @@ export function HostOpProgress({
           displayDeadlineAt={displayDeadlineAt}
         />
       </Space>
+    );
+    if (compact) return details;
+    return (
+      <div style={{ minWidth: 0, maxWidth: "100%" }}>
+        {details}
+        <HostOpFailureReason reason={failure.reason} />
+      </div>
     );
   }
 
