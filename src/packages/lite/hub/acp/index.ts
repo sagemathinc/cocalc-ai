@@ -10219,15 +10219,14 @@ async function enqueueLimitHold({
  * retry refused at once must not hide what the first attempt did. */
 function toolsGuidance(job: AcpJobRow, outcome: TurnOutcome): string {
   const attempts = [toolRanOf(outcome)];
-  let row = job.recovery_parent_op_id
-    ? getAcpJobByOpId(job.recovery_parent_op_id)
-    : undefined;
-  for (let hops = 0; row && hops < 50; hops++) {
-    attempts.push(toolRanOf(parseTurnOutcome(row.outcome_json)));
-    row = row.recovery_parent_op_id
-      ? getAcpJobByOpId(row.recovery_parent_op_id)
-      : undefined;
+  let parent = job.recovery_parent_op_id;
+  for (let hops = 0; parent && hops < 50; hops++) {
+    // An attempt whose row is gone is unknown, not "no tools".
+    const row = getAcpJobByOpId(parent);
+    attempts.push(toolRanOf(parseTurnOutcome(row?.outcome_json)));
+    parent = row?.recovery_parent_op_id;
   }
+  if (parent) attempts.push(undefined);
   const ran = chainToolRan(attempts);
   const check =
     "check the current state of what it was doing before you continue, and do not repeat completed steps.";
@@ -10542,7 +10541,7 @@ const SIGNIN_HOLD_BASELINE_MS = 15_000;
  * has seen: taken when it was held, and when an update released it. So one
  * update releases a turn once, however often it is held again. Timestamps
  * come from the home bay's clock, so comparing an answer with this never
- * mixes clocks; only a turn without one compares with its hold start.
+ * mixes clocks; only a turn without one compares with its attempt's start.
  */
 function signInHoldBaseline(job: AcpJobRow): number | undefined {
   let seen: number | undefined;
@@ -10555,6 +10554,26 @@ function signInHoldBaseline(job: AcpJobRow): number | undefined {
       : undefined;
   }
   return seen;
+}
+
+/** When the attempt this held turn continues began (else, when the turn was
+ * first held). It ran with the sign-in of that time: a later update may be a
+ * new sign-in, even one made before the attempt failed. */
+function failedAttemptStart(held: AcpJobRow): number {
+  const failed = held.recovery_parent_op_id
+    ? getAcpJobByOpId(held.recovery_parent_op_id)
+    : undefined;
+  return failed?.started_at ?? signInHoldStart(held) ?? held.created_at;
+}
+
+/** Whether this turn was held for its sign-in before this hold. Then an
+ * update made while the failed attempt ran no longer counts as a sign-in: if
+ * every attempt refreshes the token itself, each would release the next. */
+function signInHeldBefore(held: AcpJobRow): boolean {
+  const failed = held.recovery_parent_op_id
+    ? getAcpJobByOpId(held.recovery_parent_op_id)
+    : undefined;
+  return !!failed && signInHoldStart(failed) !== undefined;
 }
 
 const defaultCredentialUpdatedAt: CredentialUpdatedAt = (opts) =>
@@ -10589,8 +10608,9 @@ function signInSeen(answer: {
 
 /**
  * Record what the home bay shows when a turn is held, so that any update
- * after it (even a sign-in seconds later) releases the turn, and any
- * update the failing attempt made itself (a token refresh) does not.
+ * after it (even a sign-in seconds later) releases the turn. An update made
+ * while the failed attempt ran is not recorded: it may be a sign-in, which
+ * that attempt did not use. That is so at the first hold only.
  */
 async function takeSignInHoldBaseline(
   held: AcpJobRow,
@@ -10611,9 +10631,14 @@ async function takeSignInHoldBaseline(
       }),
     ]);
     const seen = signInSeen(signInAnswerFor(held, answer));
-    if (seen != null) recordAcpJobSignInSeen(held.op_id, seen);
+    if (
+      seen != null &&
+      (signInHeldBefore(held) ||
+        seen <= failedAttemptStart(held) - SIGNIN_HOLD_SKEW_MS)
+    )
+      recordAcpJobSignInSeen(held.op_id, seen);
   } catch {
-    // No baseline: releaseRenewedSignInHolds falls back to the hold time.
+    // Not recorded: releaseRenewedSignInHolds compares with the attempt.
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -10641,7 +10666,6 @@ async function releaseRenewedSignInHolds(
       continue;
     const credential = heldSignInCredential(job);
     if (!credential || !job.account_id) continue;
-    const start = signInHoldStart(job) ?? job.created_at;
     const key = JSON.stringify([
       job.account_id,
       job.project_id,
@@ -10660,16 +10684,23 @@ async function releaseRenewedSignInHolds(
     const seen = signInSeen(answer);
     if (seen == null) continue;
     const baseline = signInHoldBaseline(job);
-    if (baseline == null) {
-      // Its lookup failed when it was held: only an update clearly before
-      // the hold becomes the baseline. One near or after it releases, once;
-      // if that was not a sign-in, the turn fails the same way and is held
-      // again, and this update no longer counts.
-      if (seen <= start - SIGNIN_HOLD_SKEW_MS) {
+    if (baseline != null && seen <= baseline) {
+      if (job.signin_seen_at == null) recordAcpJobSignInSeen(job.op_id, seen);
+      continue;
+    }
+    if (job.signin_seen_at == null) {
+      // Nothing recorded when it was held (no answer, or an update made while
+      // the failed attempt ran). At the first hold, only an update clearly
+      // before that attempt is an old one; later, any not clearly after the
+      // hold is.
+      const old = signInHeldBefore(job)
+        ? job.created_at + SIGNIN_HOLD_SKEW_MS
+        : failedAttemptStart(job) - SIGNIN_HOLD_SKEW_MS;
+      if (seen <= old) {
         recordAcpJobSignInSeen(job.op_id, seen);
         continue;
       }
-    } else if (seen <= baseline) continue;
+    }
     recordAcpJobSignInSeen(job.op_id, seen);
     // Signed in as a new credential: the turn runs with it, not the old one.
     const replacement = replacementCredentialId(
@@ -15461,6 +15492,7 @@ export const acpTestInternals = {
   publishLimitNoticeAfterHold,
   signInRenewable,
   releaseRenewedSignInHolds,
+  takeSignInHoldBaseline,
   signInHoldStart,
   retryWithdrawnProjections,
   harnessKilledFailure,
