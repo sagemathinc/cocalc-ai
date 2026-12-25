@@ -522,8 +522,8 @@ person records for each site, with their name and the time:
 
 If nothing is, turn both settings off until the release with the limit runs
 everywhere. If something is, change no setting until a developer has decided on
-each: either setting can stop its renewal, and the deadlines of personal funding,
-and in older versions those of a course, delete.
+each: either setting can stop its renewal, and an older version can delete when the
+funding ends, a course's and personal.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
@@ -557,8 +557,8 @@ approval (`compute_vm_personal_consents`), and from there in the VM's funding. R
 with earlier terms can't be approved any more. For a home volume without a VM the same
 is `after_end` in the terms, and `alone` in the volume's funding. **An approval from
 before that** said that its limit covers everything. So for such a VM, and for a home
-volume that has neither `with_vm` nor `alone` with the value `kept` (an earlier version
-wrote `alone: true`, which doesn't count):
+volume without `with_vm` whose `alone` is missing or anything else than `kept` (an
+earlier version wrote `alone: true`):
 
 - nothing is charged after `storage_delete_at`, and what was still reserved is released;
 - the VM can't be started, and nothing deletes it or the volume. The site pays from then
@@ -578,14 +578,16 @@ SELECT 'vm' AS kind, id, owner_account_id, state,
        metadata#>>'{billing,course_funding,binding,storage_delete_at}' AS paid_until
   FROM compute_vms
  WHERE deleted_at IS NULL
-   AND metadata#>>'{billing,course_funding,source,kind}'='personal'
+   AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+         metadata#>>'{billing,course_funding,source,kind}')='personal'
    AND metadata#>'{billing,course_funding,stopped_vm}' IS NULL
 UNION ALL
 SELECT 'volume', id, owner_account_id, state,
        metadata#>>'{billing,course_funding,binding,storage_delete_at}'
   FROM compute_volumes
  WHERE deleted_at IS NULL
-   AND metadata#>>'{billing,course_funding,source,kind}'='personal'
+   AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+         metadata#>>'{billing,course_funding,source,kind}')='personal'
    AND metadata#>'{billing,course_funding,with_vm}' IS NULL
    AND metadata#>>'{billing,course_funding,alone}' IS DISTINCT FROM 'kept';
 ```
@@ -604,6 +606,9 @@ only half ended. It can delete a home volume that its owner keeps without a VM a
    keeps without a VM leaves it once its agreement is over. For one with an earlier
    approval see above. An approval (`consent`) that isn't used yet has to be used, cancelled
    by its owner, or reach its end time: the older version would apply it by its own rule.
+   One that was used is listed too, whatever its state, while the bay of its VM or volume
+   hasn't confirmed the switch (`handoff` is `pending`). The workers finish that, so the
+   hubs have to run until then.
 3. Stop **all** hubs of all bays (as in steps 1 and 2 of "Upgrading" above), run the query
    again, and only then start the older version. No two versions may run side by side.
 
@@ -624,8 +629,10 @@ SELECT 'volume', id, owner_account_id, state,
 UNION ALL
 SELECT 'consent', id, payer_account_id, state, NULL
   FROM compute_vm_personal_consents
- WHERE state IN ('pending','approved','preparing')
-   AND (terms ? 'stopped_vm' OR terms ? 'after_end');
+ WHERE (state IN ('pending','approved','preparing')
+        AND (terms ? 'stopped_vm' OR terms ? 'after_end'))
+    OR handoff#>>'{remote_vm,state}'='pending'
+    OR handoff#>>'{remote_volume,state}'='pending';
 ```
 
 **Turning course funding on.** Three settings are off by default: _Limit How Long
