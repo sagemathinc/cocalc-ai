@@ -3339,9 +3339,6 @@ export async function archiveSiteLicensePool({
   });
 }
 
-// Changes that read the license owner and write rows owned by it (adding a
-// pool, transferring ownership) serialize on the license row, so a pool can
-// never be created for a previous owner.
 // Moves the pools that ended together with the license to its new end date,
 // and their seats with them. A pool that had another date keeps it, and so
 // does an archived one.
@@ -3385,6 +3382,9 @@ async function moveSiteLicensePoolsToNewEnd({
   return moved;
 }
 
+// Changes that read the license owner and write rows owned by it (adding a
+// pool, transferring ownership) serialize on the license row, so a pool can
+// never be created for a previous owner.
 async function lockSiteLicenseRow(
   site_license_id: string,
   client: PoolClient,
