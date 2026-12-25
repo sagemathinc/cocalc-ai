@@ -391,7 +391,10 @@ function isDeltaTextEvent(event: Extract<AcpStreamEvent, { text: string }>) {
  * - Codex: the status that is written when a message is complete
  *   (codex-app-server.ts). A tool's output may come between two pieces.
  * - A Codex log without any such status, as older ones are: possibly every
- *   event that isn't text of the agent.
+ *   event that isn't text of the agent. A newer log looks the same until its
+ *   first message is complete, e.g. if the turn is interrupted before that.
+ *
+ * Two pieces with nothing at all between them are always one message.
  */
 function messageEndsOf(
   events: AcpStreamMessage[],
@@ -1190,7 +1193,8 @@ function startsParagraph(text: string, index: number): boolean {
 // block. Never discard that whole block just because it contains the summary.
 // Without message/channel boundaries, prefer duplication to hiding activity.
 // White space is ignored: older logs have some between the pieces of a
-// message that the final response doesn't have.
+// message that the final response doesn't have. So this isn't "the same text":
+// a copy that differs only by white space ("now here", "nowhere") is hidden.
 export function trimFinalResponseFromActivity<
   T extends { kind: "agent" | "guidance" | "thinking"; text: string },
 >(blocks: T[], finalResponse?: string): T[] {

@@ -1360,6 +1360,26 @@ describe("the pieces of one message", () => {
     expect(thought.event.text).toBe('**Why?** It says "busy".1. Wait.');
   });
 
+  test("of Codex's first message are guessed at around a tool's output until it is complete", () => {
+    // As in older logs, nothing tells yet whether these are two messages.
+    const events = [piece('It said "'), output, piece('busy".')];
+    const interrupted = (events: AcpStreamMessage[]) =>
+      getInterruptedResponseMarkdown(numbered(events), "Stopped.");
+    expect(interrupted(events)).toBe('It said " busy".\n\nStopped.');
+    expect(interrupted([...events, status])).toBe(
+      'It said "busy".\n\nStopped.',
+    );
+    // Claude's logs always tell.
+    expect(interrupted([harness, ...events])).toBe(
+      'It said "busy".\n\nStopped.',
+    );
+  });
+
+  test("in a row are one message, also in a log that doesn't tell where messages end", () => {
+    const events = numbered([piece("I look."), piece("It works.")]);
+    expect(getAgentMessageTexts(events)).toEqual(["I look.It works."]);
+  });
+
   test("of two Codex messages stay two paragraphs, and only the final one is hidden", () => {
     const events = numbered([
       piece("I look at the "),
@@ -1396,6 +1416,15 @@ describe("a final response that an older log has with other white space", () => 
         FINAL,
       ),
     ).toEqual([agent("I look at  the tests.")]);
+  });
+
+  test("is hidden whatever the white space is, also between and in words", () => {
+    expect(
+      trimFinalResponseFromActivity(
+        [agent("I look.\n\nIt is now here: `a  b`")],
+        "It is nowhere: `a b`",
+      ),
+    ).toEqual([agent("I look.")]);
   });
 
   test("is hidden if only its last paragraphs are in the last block", () => {
