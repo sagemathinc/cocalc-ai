@@ -31,6 +31,51 @@ import { cloudHomeSaveHealth, lastGoodSaveAt } from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
 
 jest.mock("@cocalc/server/messages/admin-alert");
+
+// Unpaid time is counted by the UTC day on which it began, and here time goes by as the
+// rows are moved back (elapse). On the real clock that would cross midnight whenever these
+// tests run soon after it, or during it. So whoever asks which day it is gets another
+// clock: noon as each test begins. All other times are the real ones, as in the database.
+let mockAhead = 0;
+jest.mock("./policy", () => {
+  const policy = jest.requireActual<typeof import("./policy")>("./policy");
+  const move = (at: Date | null, ms: number) =>
+    at && new Date(at.valueOf() + ms);
+  type Unpaid = Parameters<typeof policy.endUnpaidTime>[0];
+  const ahead = <V extends Unpaid>(v: V): V => ({
+    ...v,
+    unpaid_counted_at: move(v.unpaid_counted_at, mockAhead),
+    stop_paid_until: move(v.stop_paid_until, mockAhead),
+  });
+  const back = <R extends Partial<Unpaid>>(r: R): R =>
+    r.unpaid_counted_at
+      ? { ...r, unpaid_counted_at: move(r.unpaid_counted_at, -mockAhead) }
+      : r;
+  return {
+    ...policy,
+    countUnpaidTime: (
+      v: Unpaid,
+      opts: Parameters<typeof policy.countUnpaidTime>[1],
+    ) =>
+      back(
+        policy.countUnpaidTime(ahead(v), {
+          ...opts,
+          now: opts.now + mockAhead,
+        }),
+      ),
+    endUnpaidTime: (v: Unpaid, instance: string, now: number) =>
+      back(policy.endUnpaidTime(ahead(v), instance, now + mockAhead)),
+  };
+});
+const DAY = 24 * 60 * 60_000;
+/** It is now so many ms after midnight (UTC). */
+const setTimeOfDay = (ms: number) => {
+  mockAhead = ms - (Date.now() % DAY);
+};
+/** the UTC day that it is now */
+const today = () => new Date(Date.now() + mockAhead).toISOString().slice(0, 10);
+beforeEach(() => setTimeOfDay(DAY / 2));
+
 const alerts = () => jest.mocked(adminAlert).mock.calls;
 beforeEach(() => jest.mocked(adminAlert).mockReset());
 
@@ -478,7 +523,7 @@ describe("a save that fails while the server is paid", () => {
       await setVolume(
         vm,
         `save_waits_for='operator', unpaid_ms=${60 * MINUTE},
-         unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+         unpaid_day='${today()}'`,
       );
       volume.say(FAILS);
       expect(await finalSave(server, { paidTimeLeft })).toMatchObject(
@@ -502,7 +547,7 @@ describe("a save that fails while the server is paid", () => {
     await setVolume(
       vm,
       `save_waits_for='operator', unpaid_ms=${60 * MINUTE},
-       unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+       unpaid_day='${today()}'`,
     );
     volume.say(FAILS);
     let looks = 0;
@@ -523,7 +568,7 @@ describe("a save that fails while the server is paid", () => {
     await setVolume(
       other.vm,
       `save_waits_for='operator', unpaid_ms=${60 * MINUTE},
-       unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+       unpaid_day='${today()}'`,
     );
     other.server.intercept = (command) =>
       command.startsWith("python3") ? { exit_code: 1 } : undefined;
@@ -943,10 +988,7 @@ describe("a save that fails while nobody pays", () => {
     await elapse(vm, 3 * MINUTE);
     let credit = 1;
     const paidTimeLeft = async () => credit--;
-    await setVolume(
-      vm,
-      `unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), unpaid_ms = ${60 * MINUTE}`,
-    );
+    await setVolume(vm, `unpaid_day='${today()}', unpaid_ms = ${60 * MINUTE}`);
     const quiesced = server.quiesced;
     expect(await finalSave(server, { ...opts, paidTimeLeft })).toEqual({
       action: "cancelled",
@@ -1163,6 +1205,7 @@ describe("a save that fails while nobody pays", () => {
     });
 
     test("over midnight: it belongs to the day when the credit ended", async () => {
+      mockAhead = 0; // (that day is given)
       const { vm, volume, server } = await saved();
       volume.say(FAILS);
       await finalSave(server, { paidTimeLeft: creditFor(10).paidTimeLeft });
@@ -1204,7 +1247,7 @@ describe("a save that fails while nobody pays", () => {
       await setVolume(
         s.vm,
         `unpaid_ms=${60 * MINUTE},
-         unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+         unpaid_day='${today()}'`,
       );
       return s;
     };
@@ -1281,7 +1324,7 @@ describe("a save that fails while nobody pays", () => {
         await setVolume(
           vm,
           `save_waits_for='owner', ${time},
-           unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+           unpaid_day='${today()}'`,
         );
         volume.say({});
         server.write("two days.txt");
@@ -1300,7 +1343,7 @@ describe("a save that fails while nobody pays", () => {
       await setVolume(
         vm,
         `unpaid_ms=${60 * MINUTE},
-         unpaid_day=to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+         unpaid_day='${today()}'`,
       );
       expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
         because: "no-credit",
@@ -1419,6 +1462,66 @@ describe("a save that fails while nobody pays", () => {
     const { unpaid_ms } = await volumeOf(vm);
     expect(unpaid_ms / MINUTE).toBeGreaterThan(9);
     expect(unpaid_ms / MINUTE).toBeLessThan(12);
+  });
+
+  describe("over midnight", () => {
+    /** Unlike elapse() alone, this moves the clock on, so it can become another day. */
+    const later = async (vm: { id: string }, ms: number) => {
+      mockAhead += ms;
+      await elapse(vm, ms);
+    };
+    const opts = { paidTimeLeft: unpaid };
+
+    /** a stop that nobody pays for, from 23:50 to 00:10 */
+    const overMidnight = async () => {
+      const s = await saved();
+      s.volume.say(FAILS);
+      setTimeOfDay(DAY - 10 * MINUTE);
+      const day = today();
+      expect(await finalSave(s.server, opts)).toMatchObject({
+        action: "keep-running",
+      });
+      await later(s.vm, 20 * MINUTE);
+      expect(today()).not.toBe(day);
+      return { ...s, day };
+    };
+
+    test("a stop under way stays with the day when it began, and gets no more time", async () => {
+      const { vm, server, day } = await overMidnight();
+      expect(await finalSave(server, opts)).toMatchObject({
+        action: "keep-running",
+      });
+      const v = await volumeOf(vm);
+      expect(v.unpaid_day).toBe(day);
+      expect(v.unpaid_ms / MINUTE).toBeCloseTo(20, 0);
+      await later(vm, 39 * MINUTE);
+      expect(await finalSave(server, opts)).toMatchObject({
+        action: "keep-running",
+      });
+      // the hour that began at 23:50 ends at 00:50
+      await later(vm, 2 * MINUTE);
+      expect(await finalSave(server, opts)).toMatchObject({
+        action: "stop",
+        because: "no-credit",
+      });
+      expect(await volumeOf(vm)).toMatchObject({ unpaid_day: day });
+    });
+
+    test("only time that begins after midnight is a new count", async () => {
+      const { vm, server, day } = await overMidnight();
+      // credit is added, and ends again on the new day
+      expect(await cancelFinalSave(server.instance, unpaid)).toBe("cancelled");
+      const before = await volumeOf(vm);
+      expect(before.unpaid_day).toBe(day);
+      expect(before.unpaid_ms / MINUTE).toBeCloseTo(20, 0);
+      await later(vm, 60 * MINUTE);
+      await finalSave(server, opts);
+      await later(vm, 5 * MINUTE);
+      await finalSave(server, opts);
+      const v = await volumeOf(vm);
+      expect(v.unpaid_day).toBe(today());
+      expect(v.unpaid_ms / MINUTE).toBeCloseTo(5, 0);
+    });
   });
 
   test("credit added in time: the owner is asked again", async () => {

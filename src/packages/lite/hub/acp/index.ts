@@ -259,6 +259,7 @@ import {
   releaseHeldAcpJob,
   setQueuedAcpJobRequest,
   listAcpJobsWithFenceIntent,
+  startRetiredAutomationJobSweep,
   listAcpJobsWithRecoveryIntent,
   listQueuedAcpJobsForThread,
   listRunningAcpJobs,
@@ -8155,6 +8156,7 @@ export async function runDetachedAcpQueueWorker(
       poll_ms: ACP_WORKER_POLL_MS,
       idle_exit_ms: idleExitMs,
     });
+    startRetiredAutomationJobSweep();
     let idleSince = 0;
     let lastRecoveryAt = Date.now();
     while (true) {
@@ -14671,6 +14673,7 @@ export async function init(
       startAcpSteerPoller();
       kickAllQueuedAcpJobs();
       scheduleNextDelayedAcpQueueWake();
+      startRetiredAutomationJobSweep();
     }
   } else {
     acpExecutionOwnedByCurrentProcess = false;
