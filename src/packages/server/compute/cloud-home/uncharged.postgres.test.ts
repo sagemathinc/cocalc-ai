@@ -229,6 +229,9 @@ describe("a drive that grew by more than the limit of a day", () => {
     expect(mockAlerts[0].body).toContain(
       `- drive ${drive.id} (account ${drive.owner}): 1001 GB, now 1051 GB`,
     );
+    expect(mockAlerts[0].body).toContain(
+      "since the size that is charged today",
+    );
     mockLimit = 2000;
     expect(await grownBy(drive, 1001)).toEqual([]);
     expect(await grownBy(drive, 2001)).toHaveLength(1);

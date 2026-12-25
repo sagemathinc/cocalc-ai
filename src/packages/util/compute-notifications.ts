@@ -42,9 +42,11 @@ export interface ComputeResourceNotice {
   /** The course never had a reservation for it: more credit doesn't help. */
   no_reservation?: boolean;
   observed_at: string;
-  /** The VM has its /home there, and that costs its owner something. If the VM is
-   * deleted for lack of money, so is this. */
+  /** The VM has its /home there, and that costs its owner something. (Not once the VM's
+   * deletion was requested.) */
   cloud_drive?: CloudDriveCost;
+  /** Instead of that, once its deletion was requested: what became of the drive. */
+  cloud_drive_is?: "deleted" | "kept";
   /** Why CoCalc stopped or deleted it, when not the user or a schedule. */
   reason?: "spot_price_above_max" | "no_funding";
 }

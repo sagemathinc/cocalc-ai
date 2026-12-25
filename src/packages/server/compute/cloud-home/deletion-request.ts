@@ -62,11 +62,18 @@ async function requestDeletion(
   request: Request,
 ): Promise<string[]> {
   const { rows } = await db.query(
-    `SELECT id, vm_id, role, state FROM compute_cloud_volumes
+    `SELECT id, vm_id, role, state,
+            server_hold IS NOT NULL OR restore_grant IS NOT NULL AS unclear
+       FROM compute_cloud_volumes
       WHERE ${where}=$1::uuid AND state <> 'deleting' ORDER BY id FOR UPDATE`,
     [value],
   );
-  for (const { id, vm_id, role, state } of rows) {
+  for (const { id, vm_id, role, state, unclear } of rows) {
+    // (seen before too, but this is the look that counts: its row is locked. Whoever asks
+    //  for this deletes the VM in the same transaction, so that must not happen either)
+    if (request.reason === "no-funding" && unclear) {
+      throw new Error("a server of this /home may have the only copy of files");
+    }
     await db.query(
       `UPDATE compute_cloud_volumes
           SET state='deleting', password_encrypted=NULL,

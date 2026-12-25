@@ -12,6 +12,7 @@
 // or while the VM has a server whose files may be the only copy. Admins see such a drive in
 // their daily list (uncharged.ts).
 
+import getPool from "@cocalc/database/pool";
 import { DEDICATED_HOST_BILLING_DISK_GRACE_HOURS } from "@cocalc/server/project-host/spend-enforcement";
 import type { CloudDriveCost } from "@cocalc/util/compute-notifications";
 import {
@@ -35,6 +36,20 @@ export async function cloudDriveCost(
   if (stored_bytes == null || !usd_per_gb_month) return;
   const gb = Number(stored_bytes) / CLOUD_HOME_GB;
   return { gb, usd_per_month: gb * Number(usd_per_gb_month) };
+}
+
+/** What became of the drive of a VM that is being deleted, or was. Not each deletion takes
+ * the drive with it (deletion-request.ts). */
+export async function cloudDriveOfDeletedVm(
+  vm_id: string,
+): Promise<"deleted" | "kept"> {
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM compute_cloud_volumes
+      WHERE (vm_id=$1 OR detached_from_vm_id=$1) AND state <> 'deleting'`,
+    [vm_id],
+  );
+  // (its row is removed some time after its files)
+  return rows.length ? "kept" : "deleted";
 }
 
 /** What a VM that can't be paid still costs, for its notices and its deletion. Undefined:

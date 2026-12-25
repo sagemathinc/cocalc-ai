@@ -840,7 +840,8 @@ last save. From then on the volume is treated like a persistent home volume (`un
 
 - it goes on being charged, so the account's balance goes on falling;
 - its owner gets a notice 6 hours after the account couldn't pay, and two more, 7 days and 1
-  day before the date. They name the drive, its size and what it costs in a month;
+  day before the date (each only if the date is further away than that at the first one).
+  They name the drive, its size and what it costs in a month;
 - the date is 30 days after the first notice, or sooner if the cost until then would be above
   the limit for unfunded volumes, but at least 1 day. Both are the settings of home volumes;
 - at the date the VM and its /home are ordered to be deleted, in one transaction. This can't
@@ -855,9 +856,16 @@ Nothing is deleted, and nobody gets a notice,
   that the drive isn't paid for, without a date, and admins every day;
 - while the size of the volume or the price isn't known, or the VM's server is
   [held](#a-held-server) or has files that aren't saved;
-- if the account can't be looked at. A notice that can't be delivered moves the date;
+- if the account can't be looked at;
 - for a VM that a course, a sponsor or the site pays for, or did.
   `deleteCloudHomeOfUnfundedVm` checks that once more, whoever calls it.
+
+Only a notice that can't be delivered moves the date. In the other cases the date stays, and
+once nothing prevents it any more, the next look deletes the VM and its /home, also long after
+the date. (Turned off and on again, all of it begins anew.)
+
+When a VM is deleted, its owner is told what became of the drive, by its row
+(`cloudDriveOfDeletedVm`): deleted with the VM, or kept.
 
 **The daily list for admins** (`uncharged.ts`, one message for each bay) has what is stored and
 not charged, by account, with the reason, the size and the cost in a month: volumes that are

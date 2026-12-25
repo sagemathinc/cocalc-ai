@@ -56,21 +56,35 @@ describe("compute resource notices", () => {
   const cloud_drive = { gb: 4.25, usd_per_month: 0.2125 };
   const sent = () => (createGraph.mock.calls[0] as any)[0].input.payload_json;
 
-  it("says what a stopped VM's cloud drive costs, and that a deleted VM's drive is gone", async () => {
+  it("says what a stopped VM's cloud drive costs", async () => {
     await receiveComputeResourceNotice({ ...notice, cloud_drive });
     expect(sent().body_markdown).toContain(
       "still charged to your account: 4.3 GB, about $0.21 a month",
     );
     expect(sent().body_markdown).not.toContain("until deletion");
-    createGraph.mockClear();
-    await receiveComputeResourceNotice({
-      ...notice,
-      action: "delete",
-      cloud_drive,
-    });
-    expect(sent().body_markdown).toContain("drive is deleted with it");
-    expect(sent().body_markdown).not.toContain("separate home volume");
   });
+
+  it.each(["requested", "completed"] as const)(
+    "says what became of a deleted VM's cloud drive (%s)",
+    async (phase) => {
+      const bodies: string[] = [];
+      for (const cloud_drive_is of ["deleted", "kept"] as const) {
+        createGraph.mockClear();
+        await receiveComputeResourceNotice({
+          ...notice,
+          phase,
+          action: "delete",
+          cloud_drive_is,
+        });
+        bodies.push(sent().body_markdown);
+        expect(bodies.at(-1)).not.toContain("separate home volume");
+        expect(bodies.at(-1)).not.toContain("$");
+      }
+      expect(bodies[0]).toContain("drive is deleted with it, with all files");
+      expect(bodies[1]).toContain("`/home/user` is kept");
+      expect(bodies[1]).not.toContain("with all files");
+    },
+  );
 
   it("says once that something isn't paid for, without a date", async () => {
     const unpaid = {
@@ -111,6 +125,13 @@ describe("compute resource notices", () => {
       { cloud_drive: { gb: NaN, usd_per_month: 1 } },
       { cloud_drive: { gb: 1, usd_per_month: -1 } },
       { cloud_drive: { gb: 1 } as any },
+      { cloud_drive_is: "kept" as const, action: "stop" as const },
+      { cloud_drive_is: "gone" as any, action: "delete" as const },
+      {
+        cloud_drive_is: "kept" as const,
+        action: "delete" as const,
+        resource_kind: "volume" as const,
+      },
       {
         cloud_drive,
         resource_kind: "volume" as const,

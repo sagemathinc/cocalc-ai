@@ -162,6 +162,11 @@ export async function receiveComputeResourceNotice(
         ![notice.cloud_drive.gb, notice.cloud_drive.usd_per_month].every(
           (n) => Number.isFinite(n) && n >= 0,
         ))) ||
+    (notice.cloud_drive_is != null &&
+      (!["deleted", "kept"].includes(notice.cloud_drive_is) ||
+        notice.resource_kind !== "vm" ||
+        notice.action !== "delete" ||
+        !["requested", "completed"].includes(notice.phase))) ||
     (notice.resource_kind === "volume" && notice.action === "stop") ||
     (notice.reason != null &&
       notice.reason !== "no_funding" &&
@@ -223,16 +228,19 @@ export async function receiveComputeResourceNotice(
           : notice.reason === "no_funding"
             ? "Your account couldn't pay for it any more. "
             : "";
-      const { cloud_drive } = notice;
-      const detail = cloud_drive
-        ? notice.action === "stop"
-          ? `Its files in \`/home/user\` are on its cloud drive, which is still charged to your account: ${driveCost(cloud_drive)}. To end that, delete the VM together with its drive.`
-          : "Its cloud drive is deleted with it, with all files in `/home/user`."
-        : notice.action === "stop"
-          ? `Compute charges end after the provider confirms the stop. Storage can still incur charges until deletion.`
-          : notice.resource_kind === "vm"
-            ? "The VM's boot disk, installed software, and data on that disk are removed on deletion. A separate home volume has its own retention and funding policy."
-            : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
+      const { cloud_drive, cloud_drive_is } = notice;
+      const detail =
+        notice.action === "stop"
+          ? cloud_drive
+            ? `Its files in \`/home/user\` are on its cloud drive, which is still charged to your account: ${driveCost(cloud_drive)}. To end that, delete the VM together with its drive.`
+            : `Compute charges end after the provider confirms the stop. Storage can still incur charges until deletion.`
+          : cloud_drive_is === "deleted"
+            ? "Its cloud drive is deleted with it, with all files in `/home/user`."
+            : cloud_drive_is === "kept"
+              ? "Its cloud drive with the files in `/home/user` is kept, but no other VM can use it. If you need these files, or want them deleted, contact support."
+              : notice.resource_kind === "vm"
+                ? "The VM's boot disk, installed software, and data on that disk are removed on deletion. A separate home volume has its own retention and funding policy."
+                : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
       const summary = {
         notice_type: "billing_compute_resource_lifecycle",
         severity: "warning",

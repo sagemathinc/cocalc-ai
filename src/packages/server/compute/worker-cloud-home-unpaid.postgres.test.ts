@@ -25,7 +25,7 @@ import {
 import { getPool } from "@cocalc/server/test";
 import { setVolume, volumeOf } from "./cloud-home/__tests__/fake-vm";
 import { deleteCloudHomeOfUnfundedVm } from "./cloud-home/deletion-request";
-import { unfundedVmDays } from "./cloud-home/unpaid";
+import { cloudDriveOfDeletedVm, unfundedVmDays } from "./cloud-home/unpaid";
 import { deliverComputeResourceNotices } from "./funding/resource-notices";
 import { enforceComputeVmFunding } from "./worker";
 
@@ -172,6 +172,67 @@ it("its owner is told three times what it costs, and after 30 days both are dele
   expect(last.body_markdown).toContain("couldn't pay for it any more");
   expect(last.body_markdown).toContain("cloud drive is deleted with it");
   await deleted(vm);
+});
+
+it.each([
+  [
+    "its row is removed already",
+    (vm: Vm) =>
+      query("DELETE FROM compute_cloud_volumes WHERE vm_id=$1", [vm.id]),
+  ],
+  [
+    "there is no price any more",
+    async () => (mockSettings.managed_vm_home_usd_per_gb_month = ""),
+  ],
+])(
+  "its owner is told that the drive is gone, also if %s",
+  async (_, change) => {
+    const vm = await unpaid();
+    await due(vm);
+    await sweep(DUE);
+    await until(vm, "deleted", "delete");
+    await change(vm);
+    await deliverComputeResourceNotices();
+    const last = (await told()).at(-1)!;
+    expect(last.title).toBe("VM deleted: cloud-home-test");
+    expect(last.body_markdown).toContain(
+      "cloud drive is deleted with it, with all files",
+    );
+  },
+);
+
+it("nobody is told that files are deleted if the VM of a course is: its drive is kept", async () => {
+  mockSettings.managed_vm_home_usd_per_gb_month = "0.05";
+  const { vm } = await newCourseVm();
+  await until(vm, "ready");
+  await ask(vm, "stopped");
+  await until(vm, "stopped");
+  await setVolume(vm, "stored_bytes=50e9, stored_bytes_at=NOW()");
+  owner = (await read(vm)).owner_account_id;
+  // (as course-retention.ts orders it)
+  await query(
+    "UPDATE compute_vms SET desired_state='deleted', state='deleting' WHERE id=$1",
+    [vm.id],
+  );
+  await query(
+    `INSERT INTO compute_resource_work
+       (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,created_at,updated_at)
+     VALUES ($1,'vm',$2,'delete',$3,'{}','queued',0,NOW(),NOW())`,
+    [randomUUID(), vm.id, `retention-expired:${randomUUID()}`],
+  );
+  await deliverComputeResourceNotices();
+  await until(vm, "deleted", "delete");
+  await deliverComputeResourceNotices();
+  const notices = (await told()).filter(({ title }) => / delet/.test(title));
+  expect(notices.map(({ title }) => title)).toEqual([
+    "VM deletion requested: cloud-home-test",
+    "VM deleted: cloud-home-test",
+  ]);
+  for (const { body_markdown } of notices) {
+    expect(body_markdown).toContain("files in `/home/user` is kept");
+    expect(body_markdown).not.toContain("drive is deleted");
+  }
+  expect((await volumeOf(vm)).state).toBe("ready");
 });
 
 it("nothing is deleted once its account can pay again, and a later time begins anew", async () => {
@@ -327,6 +388,41 @@ it("the VM and its /home are ordered to be deleted together, or neither is", asy
       [vm.id],
     ),
   ).toEqual([]);
+  await sweep(DUE + HOUR);
+  await deleted(vm);
+});
+
+it("a detached drive that is kept isn't called deleted", async () => {
+  const vm = await unpaid();
+  await setVolume(vm, "detached_from_vm_id=vm_id, detached_at=NOW()");
+  const { id } = await volumeOf(vm);
+  await query("UPDATE compute_cloud_volumes SET vm_id=NULL WHERE id=$1", [id]);
+  expect(await cloudDriveOfDeletedVm(vm.id)).toBe("kept");
+  await query("DELETE FROM compute_cloud_volumes WHERE id=$1", [id]);
+  expect(await cloudDriveOfDeletedVm(vm.id)).toBe("deleted");
+});
+
+it.each([
+  ["a server of it is held", "server_hold"],
+  ["it isn't known how a restore ended", "restore_grant"],
+])("neither is deleted if %s since the last look", async (_, column) => {
+  const vm = await unpaid();
+  await due(vm);
+  // (while the order is given: the VM's comes first)
+  await query(`
+    CREATE FUNCTION late() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      UPDATE compute_cloud_volumes SET ${column}='{"instance":"x"}' WHERE vm_id=NEW.resource_id;
+      RETURN NEW; END $$`);
+  await query(
+    "CREATE TRIGGER late BEFORE INSERT ON compute_resource_work FOR EACH ROW EXECUTE FUNCTION late()",
+  );
+  try {
+    await sweep(DUE);
+  } finally {
+    await query("DROP TRIGGER late ON compute_resource_work");
+    await query("DROP FUNCTION late");
+  }
+  await kept(vm);
   await sweep(DUE + HOUR);
   await deleted(vm);
 });

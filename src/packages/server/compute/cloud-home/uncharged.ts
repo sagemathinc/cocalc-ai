@@ -131,7 +131,7 @@ async function alertGrownCloudDrives(drives: DriveCharge[]): Promise<void> {
   await adminAlert({
     subject: GROWN_SUBJECT,
     body: [
-      `On bay ${getConfiguredBayId()}, more than ${limit} GB was added today to:`,
+      `On bay ${getConfiguredBayId()}, more than ${limit} GB was added since the size that is charged today to:`,
       ...grown
         .slice(0, NAMED)
         .map(

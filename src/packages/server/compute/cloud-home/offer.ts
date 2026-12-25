@@ -109,6 +109,8 @@ export async function requireCloudHomeOffer({
     );
   }
   if (course_funded) {
+    // (Not to be allowed before charge.ts charges the course's payer for the drive: it
+    //  charges the drive's owner, who is the student.)
     throw new Error("a VM paid by a course can't have a cloud drive yet");
   }
   if (expires) throw new Error(NO_EXPIRY_MESSAGE);
