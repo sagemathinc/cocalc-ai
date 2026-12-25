@@ -385,6 +385,7 @@ import {
   pinCodexCredentialAtAdmission,
   withClaudePoolControlCredential,
 } from "./codex-credential-admission";
+import { claudeRefusedRetryMs } from "@cocalc/util/ai/claude-pool";
 import {
   beginClaudePoolTurnUsage,
   claudePoolAfterLimit,
@@ -8950,23 +8951,20 @@ async function executeAcpRequest({
               recoveryDetail = killed.detail;
             }
           }
-          let failure = turnFailureOf(err);
+          const failure = turnFailureOf(err);
           if (harness && failure?.kind === "sign-in" && failure.credential_id) {
             // Say which: Auto chose it, and it is otherwise only in the
             // activity log.
             terminalFallbackError = `Claude refused the sign-in of ${claudeSubscriptionRef(failure.credential_id)}. ${terminalFallbackError}`;
-            // Only Auto goes on by itself. A conversation on one chosen
-            // subscription ends here, and offers to reconnect it.
-            if (!request.harness_pool) {
-              // Flags it in the payment settings; the turn's end does not
-              // wait for that.
+            // On one chosen subscription: flags it in the payment settings
+            // (the turn's end does not wait for that). Auto does so as it
+            // picks another one.
+            if (!request.harness_pool)
               void reportRefusedSignIn(
                 request,
                 failure,
                 Date.now() - startedAt,
               );
-              failure = { kind: "error" };
-            }
           }
           try {
             await wrappedStream({
@@ -10184,7 +10182,6 @@ async function enqueueLimitHold({
   if (failed.chat?.agent_rpc_report) return undefined;
   if (Math.floor(Number(job.recovery_count ?? 0)) >= ACP_LIMIT_HOLD_MAX_RETRIES)
     return undefined;
-  const ranTools = toolRanOf(outcome) === true;
   const held = await enqueueRecoveryContinuationForJob({
     client,
     job,
@@ -10194,12 +10191,7 @@ async function enqueueLimitHold({
     maxRetries: ACP_LIMIT_HOLD_MAX_RETRIES,
     // Not after the sender withdrew it (that clears the intent).
     requireParentFenceIntent: ACP_HOLD_INTENT,
-    recoveryGuidance: [
-      held_because,
-      ranTools
-        ? "It had already run tools before it stopped: check the current state of what it was doing before you continue, and do not repeat completed steps."
-        : "It had not run any tools before it stopped.",
-    ].join(" "),
+    recoveryGuidance: [held_because, toolsGuidance(job, outcome)].join(" "),
   });
   if (held && moved?.credential_id) {
     // Runs on the new one even if the next pick cannot reach the home bay.
@@ -10216,6 +10208,42 @@ async function enqueueLimitHold({
       recovery_count: held.recovery_count,
     });
   return held;
+}
+
+/** Whether this turn, or an attempt it continues, may have run tools: a
+ * retry refused at once must not hide what the first attempt did. */
+function toolsGuidance(job: AcpJobRow, outcome: TurnOutcome): string {
+  const attempts = [toolRanOf(outcome)];
+  let row = job.recovery_parent_op_id
+    ? getAcpJobByOpId(job.recovery_parent_op_id)
+    : undefined;
+  for (let hops = 0; row && hops < 50; hops++) {
+    attempts.push(toolRanOf(parseTurnOutcome(row.outcome_json)));
+    row = row.recovery_parent_op_id
+      ? getAcpJobByOpId(row.recovery_parent_op_id)
+      : undefined;
+  }
+  const ran = chainToolRan(attempts);
+  const check =
+    "check the current state of what it was doing before you continue, and do not repeat completed steps.";
+  return ran === false
+    ? "It had not run any tools before it stopped."
+    : ran
+      ? `It had already run tools before it stopped: ${check}`
+      : `It may already have run tools before it stopped: ${check}`;
+}
+
+/** How often in a row this turn was already held for a sign-in. */
+function signInHoldsInARow(job: AcpJobRow): number {
+  let holds = 0;
+  let row: AcpJobRow | undefined = job;
+  while (row?.recovery_reason === SIGNIN_HOLD_REASON && holds < 50) {
+    holds += 1;
+    row = row.recovery_parent_op_id
+      ? getAcpJobByOpId(row.recovery_parent_op_id)
+      : undefined;
+  }
+  return holds;
 }
 
 /** How often this turn just moved on because a sign-in was refused. */
@@ -10343,8 +10371,15 @@ async function enqueueSignInHold({
     if (moved.retry_at) holdUntil(Date.parse(moved.retry_at) + 1000);
     notice = `Conversation paused: ${claudePoolReconnectMessage(moved.reconnect)}`;
   }
+  if (!moved && failed.runtime !== undefined) {
+    // One chosen subscription (or Auto without an answer from the home bay):
+    // tried again as often as Auto does, on the same one. Claude may have
+    // refused it for a moment only.
+    holdUntil(now + claudeRefusedRetryMs(signInHoldsInARow(job) + 1));
+    if (from)
+      notice = `Conversation paused: ${refused}. Reconnect it ${settings} to continue sooner.`;
+  }
   const continues = reason === SIGNIN_MOVE_REASON;
-  const ranTools = toolRanOf(outcome) === true;
   const held = await enqueueRecoveryContinuationForJob({
     client,
     job,
@@ -10354,12 +10389,7 @@ async function enqueueSignInHold({
     maxRetries: ACP_SIGNIN_HOLD_MAX,
     // Not after the sender withdrew it (that clears the intent).
     requireParentFenceIntent: ACP_HOLD_INTENT,
-    recoveryGuidance: [
-      held_because,
-      ranTools
-        ? "It had already run tools before it stopped: check the current state of what it was doing before you continue, and do not repeat completed steps."
-        : "It had not run any tools before it stopped.",
-    ].join(" "),
+    recoveryGuidance: [held_because, toolsGuidance(job, outcome)].join(" "),
   });
   if (held && continues && moved?.credential_id) {
     // Runs on the new one even if the next pick cannot reach the home bay.
@@ -10509,6 +10539,27 @@ const signInHoldBaselines = new Map<string, number>();
 const defaultCredentialUpdatedAt: CredentialUpdatedAt = (opts) =>
   hubApi.agent.credentialUpdatedAt(opts);
 
+/**
+ * What counts for this held turn. One on a chosen Claude subscription waits
+ * for that one: connecting, reconnecting or renaming another must neither
+ * resume it nor move it there, while its own still exists. (Auto may use any,
+ * and picks again as the turn starts.)
+ */
+function signInAnswerFor(
+  job: AcpJobRow,
+  answer: Awaited<ReturnType<CredentialUpdatedAt>>,
+): Awaited<ReturnType<CredentialUpdatedAt>> {
+  const request = decodeAcpJobRequest(job);
+  if (
+    request.runtime === undefined ||
+    request.harness_pool ||
+    answer.updated_at == null ||
+    answer.revoked
+  )
+    return answer;
+  return { updated_at: answer.updated_at };
+}
+
 /** The newest sign-in this answer shows, if it shows any. */
 function signInSeen(answer: {
   updated_at?: number;
@@ -10544,7 +10595,7 @@ async function takeSignInHoldBaseline(
         timer = setTimeout(() => resolve({}), 10_000);
       }),
     ]);
-    const seen = signInSeen(answer);
+    const seen = signInSeen(signInAnswerFor(held, answer));
     if (seen != null && !signInHoldBaselines.has(held.op_id))
       signInHoldBaselines.set(held.op_id, seen);
   } catch {
@@ -10588,7 +10639,7 @@ async function releaseRenewedSignInHolds(
           ...credential,
         }).catch(() => ({})),
       );
-    const answer = await asked.get(key)!;
+    const answer = signInAnswerFor(job, await asked.get(key)!);
     const seen = signInSeen(answer);
     if (seen == null) continue;
     const baseline = signInHoldBaselines.get(job.op_id);

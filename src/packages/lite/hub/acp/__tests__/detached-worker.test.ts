@@ -728,7 +728,7 @@ it.each([
           recovery_reason: "sign-in hold",
         });
         expect(
-          Math.abs(Number(held[0].available_at) - (before + 24 * 60 * 60_000)),
+          Math.abs(Number(held[0].available_at) - (before + 10 * 60_000)),
         ).toBeLessThan(10_000);
         expect(`${decodeAcpJobRequest(held[0]).prompt}`).toMatch(
           /sign-in needed renewing/,
@@ -785,6 +785,7 @@ describe("Auto (the Claude subscription pool)", () => {
     previous,
     movedBefore,
     pinned,
+    heldBefore,
   }: {
     picks: any[];
     failWith?: () => Error;
@@ -795,6 +796,8 @@ describe("Auto (the Claude subscription pool)", () => {
     movedBefore?: number;
     /** On one chosen subscription, not Auto. */
     pinned?: boolean;
+    /** How often it was held for its sign-in; its first attempt ran tools. */
+    heldBefore?: number;
   }) {
     setClaudePoolPicker(picker);
     const previousEnabled = process.env.COCALC_ACP_HARNESSES;
@@ -868,6 +871,36 @@ describe("Auto (the Claude subscription pool)", () => {
         );
       parent = earlier.op_id;
     }
+    // Before the job itself: a newer request would end its recovery.
+    let heldParent: string | null = null;
+    for (let i = 0; i < (heldBefore ?? 0); i++) {
+      const earlier = enqueueAcpJob({
+        ...request,
+        chat: {
+          ...request.chat!,
+          parent_message_id: `user-held-${i}`,
+          message_id: `assistant-held-${i}`,
+        },
+      });
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET state = 'error', recovery_reason = ?, recovery_parent_op_id = ?, outcome_json = ?, started_at = ?, finished_at = ? WHERE op_id = ?",
+        )
+        .run(
+          i ? "sign-in hold" : null,
+          heldParent,
+          JSON.stringify({
+            version: 1,
+            state: "failed",
+            failure: { kind: "sign-in", credential_id: A },
+            tool_ran: i === 0,
+          }),
+          Date.now() - 60_000,
+          Date.now() - 30_000,
+          earlier.op_id,
+        );
+      heldParent = earlier.op_id;
+    }
     const job = enqueueAcpJob(request);
     if (movedBefore)
       getAcpDatabase()
@@ -875,6 +908,12 @@ describe("Auto (the Claude subscription pool)", () => {
           "UPDATE acp_jobs SET recovery_reason = 'sign-in refused, moved', recovery_parent_op_id = ? WHERE op_id = ?",
         )
         .run(parent ?? null, job.op_id);
+    if (heldBefore)
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET recovery_reason = 'sign-in hold', recovery_parent_op_id = ? WHERE op_id = ?",
+        )
+        .run(heldParent, job.op_id);
     const syncdb = makeSyncdb([
       {
         event: "chat-thread-config",
@@ -1083,7 +1122,7 @@ describe("Auto (the Claude subscription pool)", () => {
       expect(`${text}`).not.toMatch(/max-[ab]/);
   });
 
-  it("ends a turn on one chosen subscription with an error that says which", async () => {
+  it("pauses a turn on one chosen subscription, and says which to reconnect", async () => {
     const { held, picker, job } = await runPoolTurn({
       pinned: true,
       picks: [],
@@ -1097,11 +1136,42 @@ describe("Auto (the Claude subscription pool)", () => {
         refused: { credential_id: A, started_ms_ago: expect.any(Number) },
       }),
     );
-    expect(held).toHaveLength(0);
     expect(`${job.error}`).toContain(
       `Claude refused the sign-in of ${ref(A)}.`,
     );
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(decodeAcpJobRequest(held[0]).harness_credential).toMatchObject({
+      credentialId: A,
+    });
+    expect(content(held)).toContain(
+      `Conversation paused: Claude refused the sign-in of ${ref(A)}. Reconnect it`,
+    );
   });
+
+  it.each([
+    [1, 30],
+    [2, 90],
+    [3, 270],
+  ])(
+    "tries a chosen subscription again by itself, later each time (held %d before: %d minutes)",
+    async (heldBefore, minutes) => {
+      const { before, held } = await runPoolTurn({
+        pinned: true,
+        picks: [],
+        failWith: refused,
+        heldBefore,
+      });
+      expect(held).toHaveLength(1);
+      expect(
+        Math.abs(Number(held[0].available_at) - (before + minutes * 60_000)),
+      ).toBeLessThan(10_000);
+      const resumed = decodeAcpJobRequest(held[0]);
+      expect(resumed.harness_credential).toMatchObject({ credentialId: A });
+      // The first attempt did, though this one did not.
+      expect(`${resumed.prompt}`).toMatch(/had already run tools/);
+    },
+  );
 
   it("pauses with one message naming them when Claude refuses every one", async () => {
     const { before, held } = await runPoolTurn({
@@ -6240,6 +6310,29 @@ describe("held sign-in turns resume once the account signs in again", () => {
     expect(
       (decodeAcpJobRequest(row) as any).harness_credential.credentialId,
     ).toBe(replacement);
+  });
+
+  it("on a chosen subscription, waits for that one, not for another", async () => {
+    getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+    const heldAt = Date.now() - 60_000;
+    const job = held(heldAt);
+    const other = "44444444-4444-4444-8444-444444444444";
+    // Another subscription was connected, reconnected or renamed since.
+    let updated_at = heldAt - 60 * 60_000;
+    const lookup = jest.fn(async () => ({
+      updated_at,
+      newest_updated_at: heldAt + 3 * 60_000,
+      newest_credential_id: other,
+    }));
+    const release = acpTestInternals.releaseRenewedSignInHolds;
+    expect(await release(lookup)).toBe(0);
+    expect(await release(lookup)).toBe(0);
+    updated_at = heldAt + 60_000; // now its own
+    expect(await release(lookup)).toBe(1);
+    expect(
+      (decodeAcpJobRequest(getAcpJobByOpId(job.op_id)!) as any)
+        .harness_credential.credentialId,
+    ).toBe(credentialId);
   });
 
   it("renewed in place: it keeps its credential", async () => {

@@ -292,6 +292,14 @@ export function claudeSignInRefused(
   return claudeRefusedMark(metadata) != null;
 }
 
+/** How long to wait after it was refused this many times. */
+export function claudeRefusedRetryMs(tries: number): number {
+  return Math.min(
+    CLAUDE_REFUSED_RETRY_MAX_MS,
+    CLAUDE_REFUSED_RETRY_MS * 3 ** (tries - 1),
+  );
+}
+
 /** When a turn of this conversation may try it again: at once if it is the
  * one trying it, and not while another one is. */
 export function claudeRefusedRetryAt(
@@ -301,13 +309,7 @@ export function claudeRefusedRetryAt(
 ): number {
   const until = mark.trial ? Date.parse(mark.trial.until) : NaN;
   if (until > now) return mark.trial!.turn === turn ? now : until;
-  return (
-    Date.parse(mark.at) +
-    Math.min(
-      CLAUDE_REFUSED_RETRY_MAX_MS,
-      CLAUDE_REFUSED_RETRY_MS * 3 ** (mark.tries - 1),
-    )
-  );
+  return Date.parse(mark.at) + claudeRefusedRetryMs(mark.tries);
 }
 
 export interface ClaudePoolMember {
