@@ -10,6 +10,7 @@ import {
 } from "./codex-auth";
 import {
   acquireCodexDeviceAuthLease,
+  DEVICE_AUTH_LEASE_MS,
   pushSubscriptionAuthToRegistry,
   releaseCodexDeviceAuthLease,
 } from "./codex-auth-registry";
@@ -104,14 +105,21 @@ function isTerminal(state: DeviceAuthState): boolean {
   return state === "completed" || state === "failed" || state === "canceled";
 }
 
-// Session cleanups still running on this host, by account: until its end, each
-// can still hold the account's lease, also if its session has ended already.
-const cleanups = new Map<string, Set<Promise<void>>>();
+// Session cleanups still running on this host, by account, each with the time
+// its lease has expired by. Until its end or that time, each can still hold the
+// account's lease, also if its session has ended already. A cleanup can take
+// longer (e.g. it waits for the project's lifecycle lock): it goes on, but no
+// longer keeps the account from signing in.
+const cleanups = new Map<string, Map<Promise<void>, number>>();
 
-function trackCleanup(accountId: string, cleanup: Promise<void>): void {
-  const running = cleanups.get(accountId) ?? new Set();
+function trackCleanup(
+  { accountId, startedAt }: DeviceAuthSession,
+  cleanup: Promise<void>,
+): void {
+  const running = cleanups.get(accountId) ?? new Map();
   cleanups.set(accountId, running);
-  running.add(cleanup);
+  // (startedAt is after the lease was taken)
+  running.set(cleanup, startedAt + DEVICE_AUTH_LEASE_MS);
   const done = () => {
     running.delete(cleanup);
     if (running.size === 0 && cleanups.get(accountId) === running) {
@@ -134,7 +142,7 @@ function abandonSession(
   if (error) session.error = error;
   session.updatedAt = Date.now();
   const ended = stopSession(session);
-  trackCleanup(session.accountId, ended);
+  trackCleanup(session, ended);
   return ended;
 }
 
@@ -302,7 +310,7 @@ function appendOutput(session: DeviceAuthSession, chunk: string): void {
 
 function cleanupPendingAuthHome(session: DeviceAuthSession): Promise<void> {
   const cleanup = removePendingAuthHome(session);
-  trackCleanup(session.accountId, cleanup);
+  trackCleanup(session, cleanup);
   return cleanup;
 }
 
@@ -362,17 +370,24 @@ export async function startCodexDeviceAuth(
   }
   // The cleanups of the replaced ones, and of those that ended just before
   // (e.g. timed out), end before the new lease is asked for. If a release
-  // failed, the hub decides.
-  const running = cleanups.get(accountId);
-  if (running != null) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  // failed, or a cleanup outlasts its lease, the hub decides.
+  const now = Date.now();
+  const running = [...(cleanups.get(accountId) ?? [])].filter(
+    ([, leaseExpires]) => now < leaseExpires,
+  );
+  if (running.length > 0) {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => timers.push(setTimeout(resolve, ms)));
     const ended = await Promise.race([
-      Promise.allSettled(running).then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), DEVICE_AUTH_SUPERSEDE_WAIT_MS);
-      }),
+      Promise.allSettled(
+        running.map(([cleanup, leaseExpires]) =>
+          Promise.race([cleanup, sleep(leaseExpires - now)]),
+        ),
+      ).then(() => true),
+      sleep(DEVICE_AUTH_SUPERSEDE_WAIT_MS).then(() => false),
     ]);
-    clearTimeout(timer);
+    timers.forEach(clearTimeout);
     if (!ended) {
       throw new Error(
         "The previous ChatGPT sign-in is still stopping. Please try again in a moment.",
