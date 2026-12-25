@@ -144,9 +144,45 @@ describe("project redux file operations", () => {
 
     expect(fd).toHaveBeenCalledWith("/tmp", {
       options: ["-H", "-I", "-d", "1"],
+      timeout: 5_000,
     });
     expect(deleteFiles).toHaveBeenCalledWith({ paths: ["/tmp/keep.txt"] });
     expect(deleted).toEqual(["/tmp/keep.txt"]);
+  });
+
+  it("deletes what a cut-off listing shows, then fails", async () => {
+    const fd = jest.fn().mockResolvedValue({
+      // The last line is only part of a path.
+      stdout: Buffer.from("a.txt\nb.log\nc.txt"),
+      truncated: true,
+    });
+    const deleteFiles = jest.fn().mockResolvedValue(undefined);
+
+    await expect(
+      deleteMatchingFiles({
+        path: "/tmp",
+        filter: (path) => path.endsWith(".txt"),
+        fs: () => ({ fd }) as any,
+        deleteFiles,
+      }),
+    ).rejects.toThrow("stopped early");
+    expect(deleteFiles.mock.calls).toEqual([[{ paths: ["/tmp/a.txt"] }]]);
+  });
+
+  it("fails on a cut-off listing without any match", async () => {
+    const deleteFiles = jest.fn();
+    await expect(
+      deleteMatchingFiles({
+        path: "/tmp",
+        filter: () => true,
+        fs: () =>
+          ({
+            fd: async () => ({ stdout: Buffer.from(""), truncated: true }),
+          }) as any,
+        deleteFiles,
+      }),
+    ).rejects.toThrow("stopped early");
+    expect(deleteFiles).not.toHaveBeenCalled();
   });
 
   it("allows a snapshot deletion up to 60 seconds", async () => {

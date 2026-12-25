@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { fromJS } from "immutable";
 import { SearchResults } from "./search-results";
@@ -235,4 +235,42 @@ test("an older hub: global artifact search starts the per-project catalog itself
   } finally {
     mockClient = undefined;
   }
+});
+
+const STOPPED = "The search was stopped early, so there may be more results.";
+
+test("a message search that was cut off is not reported as no match", async () => {
+  conversationSearch.mockImplementation(async ({ onProgress }) =>
+    onProgress([], 1, 0, 1),
+  );
+  act(() => openSearch("budget", "people"));
+  render(<SearchResults {...props} />);
+  expect(await screen.findByText(STOPPED)).toBeInTheDocument();
+  expect(
+    screen.queryByText("No messages match in the conversations searched."),
+  ).toBeNull();
+});
+
+test("a message search that was not cut off reports no match", async () => {
+  conversationSearch.mockImplementation(async ({ onProgress }) =>
+    onProgress([], 1, 0, 0),
+  );
+  act(() => openSearch("budget", "people"));
+  render(<SearchResults {...props} />);
+  expect(
+    await screen.findByText("No messages match in the conversations searched."),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(STOPPED)).toBeNull();
+});
+
+test("file searches that were cut off are not reported as no match", async () => {
+  fileSearch.mockResolvedValue({ paths: [], truncated: true });
+  contentSearch.mockResolvedValue({ items: [], truncated: true });
+  snapshotSearch.mockResolvedValue({ items: [], truncated: true });
+  act(() => openSearch("plot", "projects"));
+  render(<SearchResults {...props} />);
+  // File names, file contents, and the snapshots searched after both.
+  await waitFor(() => expect(screen.getAllByText(STOPPED)).toHaveLength(3));
+  expect(screen.queryByText(/in the projects searched\./)).toBeNull();
+  expect(screen.queryByText(/in the snapshots searched\./)).toBeNull();
 });
