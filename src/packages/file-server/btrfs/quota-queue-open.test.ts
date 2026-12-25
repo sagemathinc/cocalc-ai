@@ -39,12 +39,14 @@ describe("the quota queue's SQLite file", () => {
   const saved = { ...process.env };
   let dir: string;
   beforeEach(() => {
+    jest.resetModules();
     dir = mkdtempSync(join(tmpdir(), "quota-queue-open-"));
     process.env.COCALC_LITE_SQLITE_FILENAME = join(dir, "sqlite.db");
     delete process.env.COCALC_DISABLE_BTRFS_QUOTAS;
     process.env.COCALC_BTRFS_QUOTA_MODE = "simple";
   });
   afterEach(() => {
+    jest.restoreAllMocks();
     process.env = saved;
     rmSync(dir, { recursive: true, force: true });
   });
@@ -69,4 +71,45 @@ describe("the quota queue's SQLite file", () => {
       await exited;
     }
   });
+
+  it.each(["busy_timeout", "journal_mode", "synchronous"])(
+    "is opened again by the next caller after setting %s failed",
+    async (setting) => {
+      const { startBtrfsQuotaQueue, getBtrfsQuotaQueueStatus } =
+        await import("./quota-queue");
+      const used = new Set<DatabaseSync>();
+      let failed: DatabaseSync | undefined;
+      const exec = DatabaseSync.prototype.exec;
+      jest.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string,
+      ) {
+        used.add(this);
+        if (failed == null && sql.startsWith(`PRAGMA ${setting}`)) {
+          failed = this;
+          throw new Error("database is locked");
+        }
+        return exec.call(this, sql);
+      });
+
+      expect(() => startBtrfsQuotaQueue()).toThrow("database is locked");
+      expect(failed!.isOpen).toBe(false);
+
+      startBtrfsQuotaQueue();
+      expect(getBtrfsQuotaQueueStatus()).toMatchObject({ queued_count: 0 });
+      expect(used.size).toBe(2);
+      const [, db] = used;
+      expect(db.isOpen).toBe(true);
+      expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({
+        timeout: 5000,
+      });
+      expect(db.prepare("PRAGMA journal_mode").get()).toEqual({
+        journal_mode: "wal",
+      });
+      // 1 is NORMAL
+      expect(db.prepare("PRAGMA synchronous").get()).toEqual({
+        synchronous: 1,
+      });
+    },
+  );
 });

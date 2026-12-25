@@ -142,11 +142,19 @@ function ensureSqlite(): DatabaseSync {
   if (filename !== ":memory:") {
     mkdirSync(path.dirname(filename), { recursive: true });
   }
-  sqliteDb = new DatabaseSync(filename);
-  // First, so that switching to WAL already waits for another process's lock.
-  sqliteDb.exec("PRAGMA busy_timeout=5000");
-  sqliteDb.exec("PRAGMA journal_mode=WAL");
-  sqliteDb.exec("PRAGMA synchronous=NORMAL");
+  const opened = new DatabaseSync(filename);
+  try {
+    // First, so that switching to WAL already waits for another process's lock.
+    opened.exec("PRAGMA busy_timeout=5000");
+    opened.exec("PRAGMA journal_mode=WAL");
+    opened.exec("PRAGMA synchronous=NORMAL");
+  } catch (err) {
+    // Not kept: the next caller opens it again, instead of getting one
+    // without these settings.
+    opened.close();
+    throw err;
+  }
+  sqliteDb = opened;
   // Checkpoints fsync; keep them off the event loop.
   deferWalCheckpoints(sqliteDb, filename, { label: "quota-queue" });
   return sqliteDb;
