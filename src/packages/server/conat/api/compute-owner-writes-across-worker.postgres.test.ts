@@ -545,6 +545,36 @@ describe("the owner changes a stopped VM's pricing", () => {
     },
   );
 
+  it.each(["gcp", "nebius"])(
+    "to Standard, if it is Spot though Standard was wanted already: %s",
+    async (provider) => {
+      const vm = await stoppedVm("on_demand", "spot");
+      await getPool().query("UPDATE compute_vms SET provider=$2 WHERE id=$1", [
+        vm.id,
+        provider,
+      ]);
+      expect(await change(vm, "on_demand")).toMatchObject({
+        desired_pricing_model: "on_demand",
+        effective_pricing_model: "on_demand",
+      });
+      expect(await stored(vm)).toEqual(["on_demand", "on_demand"]);
+    },
+  );
+
+  it("to Spot, if it only fell back to Standard: nothing changes", async () => {
+    const vm = await stoppedVm("spot", "on_demand");
+    const before = await getComputeVmById(vm.id);
+    await change(vm, "spot");
+    expect(await getComputeVmById(vm.id)).toEqual(before);
+    for (const table of ["compute_resource_work", "compute_resource_events"]) {
+      const { rows } = await getPool().query(
+        `SELECT 1 FROM ${table} WHERE resource_id=$1`,
+        [vm.id],
+      );
+      expect(rows).toEqual([]);
+    }
+  });
+
   /** It is started and becomes ready. Whether the worker looks for Spot then. */
   const looksForSpot = async (vm: ComputeVmRow) => {
     await requestScheduledVmState({
