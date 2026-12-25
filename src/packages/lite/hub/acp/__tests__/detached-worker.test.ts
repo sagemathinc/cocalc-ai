@@ -52,6 +52,7 @@ import {
   listAcpJobsByRecoveryParent,
   listAcpJobsWithRecoveryIntent,
   listQueuedAcpJobs,
+  recordAcpJobSignInSeen,
   setAcpJobState,
 } from "../../sqlite/acp-jobs";
 import { setAcpAdmissionLimitsProvider } from "../admission";
@@ -740,6 +741,8 @@ it.each([
             credential_id: "33333333-3333-4333-8333-333333333333",
           }),
         );
+        // In the database, where the host's own process finds it.
+        expect(getAcpJobByOpId(held[0].op_id)?.signin_seen_at).toBe(updated_at);
         const release = acpTestInternals.releaseRenewedSignInHolds;
         expect(await release()).toBe(0);
         updated_at += 1_000;
@@ -6401,6 +6404,63 @@ describe("held sign-in turns resume once the account signs in again", () => {
       (decodeAcpJobRequest(getAcpJobByOpId(job.op_id)!) as any)
         .harness_credential.credentialId,
     ).toBe(credentialId);
+  });
+
+  // The turn's worker holds it, and the host's own process releases it: they
+  // share only the database. Here the worker's lookup failed each time.
+  it.each(["sign-in hold", "sign-in refused, moved"])(
+    "one update releases a turn once, however often it is held again (before: %s)",
+    async (earlier) => {
+      getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+      const minute = 60_000;
+      const T0 = Date.now();
+      const set = getAcpDatabase().prepare(
+        "UPDATE acp_jobs SET recovery_reason = ?, recovery_parent_op_id = ? WHERE op_id = ?",
+      );
+      // Connected just before it was first refused.
+      let updated_at = T0 - minute;
+      const lookup = jest.fn(async () => ({ updated_at }));
+      const release = acpTestInternals.releaseRenewedSignInHolds;
+      const before = held(T0 - 1_000);
+      set.run(earlier === "sign-in hold" ? null : earlier, null, before.op_id);
+      let parent = before.op_id;
+      let now = T0;
+      let releases = 0;
+      // Held four times, each polled every minute for half an hour.
+      for (let i = 0; i < 4; i++) {
+        const job = held(now);
+        set.run("sign-in hold", parent, job.op_id);
+        parent = job.op_id;
+        for (let poll = 0; poll < 30; poll++) {
+          now += minute;
+          releases += await release(lookup, now);
+        }
+        getAcpDatabase()
+          .prepare(
+            "UPDATE acp_jobs SET state = 'error', available_at = NULL WHERE op_id = ?",
+          )
+          .run(job.op_id);
+        expect(releases).toBe(1); // the first time, as it may be a sign-in
+      }
+      const last = held(now);
+      set.run("sign-in hold", parent, last.op_id);
+      expect(await release(lookup, now + minute)).toBe(0);
+      updated_at = now + minute; // signed in again
+      expect(await release(lookup, now + 2 * minute)).toBe(1);
+      expect(await release(lookup, now + 3 * minute)).toBe(0);
+    },
+  );
+
+  it("waits for its worker's baseline before it compares", async () => {
+    getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+    const heldAt = Date.now();
+    const job = held(heldAt);
+    const updated_at = heldAt - 1_000; // by the failing attempt itself
+    const lookup = jest.fn(async () => ({ updated_at }));
+    const release = acpTestInternals.releaseRenewedSignInHolds;
+    expect(await release(lookup, heldAt + 5_000)).toBe(0);
+    recordAcpJobSignInSeen(job.op_id, updated_at);
+    expect(await release(lookup, heldAt + 60_000)).toBe(0);
   });
 
   it("asks once per credential per pass", async () => {

@@ -255,6 +255,7 @@ import {
   listQueuedAcpJobs,
   listAcpJobsByRecoveryParent,
   listHeldAcpJobs,
+  recordAcpJobSignInSeen,
   releaseHeldAcpJob,
   setQueuedAcpJobRequest,
   listAcpJobsWithFenceIntent,
@@ -10528,13 +10529,29 @@ function repinHeldCredential(
 /** Slack for clock skew between this host and the account's home bay. */
 const SIGNIN_HOLD_SKEW_MS = 2 * 60_000;
 
+/** How long a turn's worker may take to record what it saw when it held it
+ * (its lookup ends after 10 s). */
+const SIGNIN_HOLD_BASELINE_MS = 15_000;
+
 /**
- * The newest credential update each held sign-in turn has seen, by op_id,
- * taken when it was held. Timestamps come from the home bay's clock, so
- * comparing an answer with the baseline never mixes clocks; only a turn
- * without one (e.g. after a restart) compares with its hold start.
+ * The newest credential update this held turn, or an attempt it continues,
+ * has seen: taken when it was held, and when an update released it. So one
+ * update releases a turn once, however often it is held again. Timestamps
+ * come from the home bay's clock, so comparing an answer with this never
+ * mixes clocks; only a turn without one compares with its hold start.
  */
-const signInHoldBaselines = new Map<string, number>();
+function signInHoldBaseline(job: AcpJobRow): number | undefined {
+  let seen: number | undefined;
+  let row: AcpJobRow | undefined = job;
+  for (let hops = 0; row && hops < 50; hops++) {
+    if (row.signin_seen_at != null)
+      seen = Math.max(seen ?? 0, row.signin_seen_at);
+    row = row.recovery_parent_op_id
+      ? getAcpJobByOpId(row.recovery_parent_op_id)
+      : undefined;
+  }
+  return seen;
+}
 
 const defaultCredentialUpdatedAt: CredentialUpdatedAt = (opts) =>
   hubApi.agent.credentialUpdatedAt(opts);
@@ -10590,8 +10607,7 @@ async function takeSignInHoldBaseline(
       }),
     ]);
     const seen = signInSeen(signInAnswerFor(held, answer));
-    if (seen != null && !signInHoldBaselines.has(held.op_id))
-      signInHoldBaselines.set(held.op_id, seen);
+    if (seen != null) recordAcpJobSignInSeen(held.op_id, seen);
   } catch {
     // No baseline: releaseRenewedSignInHolds falls back to the hold time.
   } finally {
@@ -10612,10 +10628,13 @@ async function releaseRenewedSignInHolds(
   const asked = new Map<string, ReturnType<CredentialUpdatedAt>>();
   let released = 0;
   const held = listHeldAcpJobs(SIGNIN_HOLD_REASON, now);
-  const heldIds = new Set(held.map((job) => job.op_id));
-  for (const op_id of signInHoldBaselines.keys())
-    if (!heldIds.has(op_id)) signInHoldBaselines.delete(op_id);
   for (const job of held) {
+    // Held just now: its worker is still asking what the home bay shows.
+    if (
+      job.signin_seen_at == null &&
+      now - job.created_at < SIGNIN_HOLD_BASELINE_MS
+    )
+      continue;
     const credential = heldSignInCredential(job);
     if (!credential || !job.account_id) continue;
     const start = signInHoldStart(job) ?? job.created_at;
@@ -10636,18 +10655,18 @@ async function releaseRenewedSignInHolds(
     const answer = signInAnswerFor(job, await asked.get(key)!);
     const seen = signInSeen(answer);
     if (seen == null) continue;
-    const baseline = signInHoldBaselines.get(job.op_id);
+    const baseline = signInHoldBaseline(job);
     if (baseline == null) {
-      // No baseline from the hold (its lookup failed, or this host
-      // restarted): only an update clearly before the hold becomes one.
-      // One near or after it releases; if that was not a sign-in, the turn
-      // fails the same way and is held again, with a baseline.
+      // Its lookup failed when it was held: only an update clearly before
+      // the hold becomes the baseline. One near or after it releases, once;
+      // if that was not a sign-in, the turn fails the same way and is held
+      // again, and this update no longer counts.
       if (seen <= start - SIGNIN_HOLD_SKEW_MS) {
-        signInHoldBaselines.set(job.op_id, seen);
+        recordAcpJobSignInSeen(job.op_id, seen);
         continue;
       }
     } else if (seen <= baseline) continue;
-    signInHoldBaselines.delete(job.op_id);
+    recordAcpJobSignInSeen(job.op_id, seen);
     // Signed in as a new credential: the turn runs with it, not the old one.
     const replacement = replacementCredentialId(
       credential.credential_id,
