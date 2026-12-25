@@ -12,6 +12,8 @@ import {
   createInterBayAccountLocalClient,
   createInterBayProjectReferenceHandler,
 } from "@cocalc/conat/inter-bay/api";
+import { createInterBayAccountFactsHandler } from "@cocalc/conat/inter-bay/account-facts";
+import { accountFactsHome } from "@cocalc/server/accounts/account-facts-service";
 import { resolveProjectBayDirect } from "@cocalc/server/inter-bay/directory";
 import { handleProjectReferenceGet } from "@cocalc/server/inter-bay/project-control";
 import {
@@ -107,6 +109,12 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
     mockHomes.has(account_id)
       ? { account_id, home_bay_id: mockHomes.get(account_id) }
       : undefined,
+  // The real query on the current bay's own database, loaded when first used:
+  // it finds the account's row only on its home bay.
+  localAccountRowIfHomedHere: (...args) =>
+    jest
+      .requireActual("@cocalc/server/inter-bay/accounts")
+      .localAccountRowIfHomedHere(...args),
   updateClusterAccountHomeBay: async ({ account_id, home_bay_id }) => {
     mockHomes.set(account_id, home_bay_id);
   },
@@ -150,6 +158,8 @@ jest.mock("@cocalc/server/project-host/admission", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     compute_vm_course_funding_enabled: true,
+    compute_vm_course_retention_enabled:
+      "yes 00000000-0000-4000-8000-000000000001",
     compute_vm_mode: mockComputeMode,
     dns: "funding.test",
   }),
@@ -250,6 +260,17 @@ describePg(
                     .mockPolicySource()
                     .getDedicatedHostAdmissionSnapshotForAccount(account_id);
                 }),
+            },
+          }),
+        );
+        handlers.push(
+          createInterBayAccountFactsHandler({
+            client: fabric,
+            bay_id: bay,
+            impl: {
+              ...accountFactsHome,
+              isAdmin: (opts) =>
+                onBay(bay, () => accountFactsHome.isAdmin(opts)),
             },
           }),
         );
@@ -657,6 +678,7 @@ describePg(
           ends_at: new Date(Date.now() + 3600_000).toISOString(),
           activation,
           fallback_reasons: activation === "fallback" ? ["course_expired"] : [],
+          stopped_vm: "kept",
         };
         const review = await reviewPersonalVmFundingOnBay(f.student, terms);
         expect(() => canonicalFundingTerms(review)).not.toThrow();
@@ -801,6 +823,7 @@ describePg(
           ssh_public_key: "ssh-ed25519 AAAAREHOMETEST rehome-test",
           project_id: f.project,
           funding_source: f.request.source,
+          accept_course_retention: 2,
         };
         await onBay(courseBay, async () =>
           (
@@ -1189,8 +1212,8 @@ describePg(
           issued_at_s: Math.floor(Date.now() / 1000) - 5,
           expires_at_s: Math.floor(Date.now() / 1000) + 600,
         };
+        // An agent's call carries its credential instead of an account.
         const agentStop = {
-          account_id: f.student,
           agent_auth,
           id_or_name: f.vm.id,
           idempotency_key: randomUUID(),
@@ -1465,6 +1488,7 @@ describePg(
             ends_at: new Date(Date.now() + 3600000).toISOString(),
             activation: "immediate" as const,
             fallback_reasons: [],
+            stopped_vm: "kept",
           };
           expect(() => canonicalFundingTerms(terms)).not.toThrow();
           const signedReview = await reviewPersonalVmFundingOnBay(

@@ -16,7 +16,9 @@ import {
   VmCreateModal,
   VmDetailsModal,
 } from "./compute-vms";
-import VolumeFundingStatus from "./compute-volume-funding-status";
+import VolumeFundingStatus, {
+  VolumeFundingDetailsButton,
+} from "./compute-volume-funding-status";
 import {
   volumeFundingUnavailable,
   volumeResizeFunding,
@@ -136,6 +138,63 @@ it("shows independent owner, payer, storage amounts and retention deadlines", ()
   expect(
     within(section).getByText(/Deleting the VM does not delete/),
   ).toBeVisible();
+});
+it.each([
+  [
+    "kept on its own",
+    { storage_delete_at: "2030-01-04T12:00:00Z" },
+    ["Volume deletion deadline"],
+  ],
+  [
+    "from an earlier approval",
+    { storage_funded_until: "2030-01-04T12:00:00Z" },
+    [
+      "Storage reserve ends (nothing is charged after that, and the volume can be deleted)",
+    ],
+  ],
+  ["that came with a VM", {}, []],
+])(
+  "personal funding of a volume %s: what happens at its end",
+  (_, end, labels) => {
+    const v = volume();
+    const { storage_funded_until: _until, ...status } = v.funding_status!;
+    const consent = { kind: "personal", consent_id: "consent" } as const;
+    render(
+      <VolumeFundingStatus
+        volume={{
+          ...v,
+          funding_source: consent,
+          funding_status: { ...status, source: consent, ...end },
+        }}
+      />,
+    );
+    expect(
+      screen
+        .queryAllByText(/^(Volume deletion deadline|Storage reserve ends)/)
+        .map((e) => e.textContent),
+    ).toEqual(labels);
+  },
+);
+
+it("shows until when CoCalc keeps the volume, also without opening the details", async () => {
+  const current = volume();
+  const retained_until = new Date(Date.now() + 9 * 86400000).toISOString();
+  current.funding_status!.retained_until = retained_until;
+  const text = `CoCalc keeps this disk until ${new Date(retained_until).toLocaleString()}, then deletes it.`;
+  render(<VolumeFundingDetailsButton volume={current} />);
+  expect(screen.getByText(text)).toBeVisible();
+  await userEvent.click(
+    screen.getByRole("button", {
+      name: "Funding and retention for course-home",
+    }),
+  );
+  expect(
+    within(
+      screen.getByRole("region", {
+        name: "Funding for home volume course-home",
+      }),
+    ).getByRole("alert"),
+  ).toHaveTextContent(text);
 });
 it("redacted payer keeps labeled storage usable and submits only its reviewed funding version", async () => {
   const user = userEvent.setup();

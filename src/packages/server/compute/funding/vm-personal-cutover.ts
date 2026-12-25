@@ -4,7 +4,10 @@
  */
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "@cocalc/database/pool";
-import type { ComputeVmFundingBinding } from "@cocalc/util/compute-vm-funding";
+import type {
+  ComputeVmFundingBinding,
+  VmPersonalFundingTerms,
+} from "@cocalc/util/compute-vm-funding";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
 import { STARTED_VM_METADATA_SQL } from "../contract";
 import { insertComputeInstance } from "../db";
@@ -46,12 +49,20 @@ export async function installPersonalVmFunding(
   db: PoolClient,
   vm: ComputeVmRow,
   binding: ComputeVmFundingBinding,
+  { stopped_vm }: Pick<VmPersonalFundingTerms, "stopped_vm">,
   operation: string,
   cutover: Date,
   home?: { volume: ComputeVolumeRow; binding: ComputeVmFundingBinding },
 ): Promise<void> {
   if (home)
-    await applyPersonalVolumeBinding(db, home.volume, home.binding, cutover);
+    await applyPersonalVolumeBinding(
+      db,
+      home.volume,
+      home.binding,
+      cutover,
+      // (what was approved with an earlier text gets no mark at all)
+      stopped_vm === "kept" ? { with_vm: vm.id } : {},
+    );
   const old = vm.metadata.billing.course_funding;
   const oldEgress = vm.metadata.billing.egress ?? {};
   const history = [
@@ -77,7 +88,11 @@ export async function installPersonalVmFunding(
         source: binding.source,
         funding_epoch: binding.funding_epoch,
         binding,
+        stopped_vm,
         history,
+        // (a restart the course's payer still reserves for, to be released:
+        //  releaseAbandonedCourseRestarts)
+        restart: old.restart,
       }),
       JSON.stringify({
         total_bytes: 0,

@@ -13,6 +13,7 @@ import { randomUUID } from "crypto";
 import logger from "./logger";
 import { gcpInternalHostname } from "./gcp-internal";
 import { withDefaultGcpLabels } from "./gcp-labels";
+import { noteRequestIsOver, sendOnce } from "./provider-errors";
 import {
   MACHINE_CHANGE_REQUIRES_NEW_INSTANCE,
   classifyInPlaceMachineChange,
@@ -439,7 +440,9 @@ async function waitUntilOperationComplete({
       )
       .filter(Boolean)
       .join("; ");
-    throw new Error(summary || "gcp operation failed");
+    const err = new Error(summary || "gcp operation failed");
+    noteRequestIsOver(err);
+    throw err;
   }
 }
 
@@ -2138,11 +2141,13 @@ export class GcpProvider implements CloudProvider {
         });
       }
       try {
-        const [response] = await client.delete({
-          project: credentials.projectId,
-          zone: runtime.zone,
-          instance: runtime.instance_id,
-        });
+        const [response] = await sendOnce(() =>
+          client.delete({
+            project: credentials.projectId,
+            zone: runtime.zone!,
+            instance: runtime.instance_id,
+          }),
+        );
         await waitUntilOperationComplete({
           response,
           zone: runtime.zone,

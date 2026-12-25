@@ -22,6 +22,7 @@ import type {
   LookupComputeVmFundingRequest,
   ComputeVmFallbackDecision,
   CheckComputeVmFundingRequest,
+  ReadComputeVmFundingRequest,
   SettleComputeVmFundingRequest,
   ComputeVmFundingBinding,
   ComputeVmFundingSettlement,
@@ -726,6 +727,18 @@ export interface OwnershipRecipientRequest {
   current_usage_account_id: string;
   resulting_usage_account_id: string;
 }
+
+export type DisposedOwnedProject =
+  | { project_id: string; action: "transferred"; new_owner_account_id: string }
+  | { project_id: string; action: "hard_deleted" };
+
+// "not-home": the bay that was asked isn't the account's home bay, so it can't
+// tell.
+export type OwnershipRecipientStatus =
+  | "active"
+  | "banned"
+  | "deleted"
+  | "not-home";
 
 export interface AccountDirectoryEntry extends UserSearchResult {
   email_address?: string;
@@ -2806,6 +2819,8 @@ export type AccountLocalMethod =
   | "assert-product-access-trust"
   | "assert-ownership-recipient"
   | "get-ownership-usage-count"
+  | "dispose-owned-projects"
+  | "get-ownership-recipient-status"
   | "require-fresh-auth"
   | "is-admin"
   | "get-billing-preferences"
@@ -3918,6 +3933,8 @@ export interface ComputeCreateVmWithVolumeRequest {
 export type ComputeOwnerMutationMethod =
   | "startVm"
   | "stopVm"
+  | "saveVmHome"
+  | "stopVmWithoutSaving"
   | "extendVmAutoStop"
   | "deleteVm"
   | "setVmTtl"
@@ -4010,6 +4027,9 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
     | import("@cocalc/util/compute-notifications").ComputeResourceReceipt
     | undefined
   >;
+  computeFundingReceiveCloudHomeNotice: (
+    opts: import("@cocalc/util/cloud-home-notices").CloudHomeNotice,
+  ) => Promise<void>;
   computeFundingGetOwnedPools: (opts: {
     account_id: string;
   }) => Promise<
@@ -4047,7 +4067,7 @@ export interface InterBayComputeFundingApi extends MonthlyCollectionApi {
     opts: LookupComputeVmFundingRequest,
   ) => Promise<ComputeVmFundingBinding | null>;
   getComputeVmFallbackDecision: (
-    opts: Pick<CheckComputeVmFundingRequest, "account_id" | "binding">,
+    opts: ReadComputeVmFundingRequest,
   ) => Promise<ComputeVmFallbackDecision>;
   checkComputeVmFunding: (
     opts: CheckComputeVmFundingRequest,
@@ -4229,6 +4249,18 @@ export interface InterBayAccountLocalApi
   ) => Promise<void>;
   assertOwnershipRecipient: (opts: OwnershipRecipientRequest) => Promise<void>;
   getOwnershipUsageCount: (opts: { account_id: string }) => Promise<number>;
+  // Account deletion: transfer or delete the account's projects on this bay.
+  // With check_only it changes nothing: it shows that the bay is there and has
+  // this method.
+  disposeOwnedProjects: (opts: {
+    account_id: string;
+    // only for the log of the bay that is asked
+    source_bay_id?: string;
+    check_only?: boolean;
+  }) => Promise<DisposedOwnedProject[]>;
+  getOwnershipRecipientStatus: (opts: {
+    account_id: string;
+  }) => Promise<OwnershipRecipientStatus>;
   assertProductAccessTrust: (
     opts: AccountLocalAssertProductAccessTrustRequest,
   ) => Promise<void>;
@@ -7002,6 +7034,24 @@ export function createInterBayAccountLocalClient({
       method: "get-ownership-usage-count",
     }),
   });
+  const disposeOwnedProjectsClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "disposeOwnedProjects">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "dispose-owned-projects",
+    }),
+  });
+  const getOwnershipRecipientStatusClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "getOwnershipRecipientStatus">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "get-ownership-recipient-status",
+    }),
+  });
   const assertOwnershipRecipientClient = createServiceClient<
     Pick<InterBayAccountLocalApi, "assertOwnershipRecipient">
   >({
@@ -8158,6 +8208,8 @@ export function createInterBayAccountLocalClient({
       computeFundingClient.computeFundingPersonalVmHandoff(opts),
     computeFundingReceiveResourceNotice: (opts) =>
       computeFundingClient.computeFundingReceiveResourceNotice(opts),
+    computeFundingReceiveCloudHomeNotice: (opts) =>
+      computeFundingClient.computeFundingReceiveCloudHomeNotice(opts),
     computeFundingGetCourseVmRecommendations: (opts) =>
       computeFundingClient.computeFundingGetCourseVmRecommendations(opts),
     computeFundingSetCourseVmRecommendations: (opts) =>
@@ -8291,6 +8343,10 @@ export function createInterBayAccountLocalClient({
       await assertOwnershipRecipientClient.assertOwnershipRecipient(opts),
     getOwnershipUsageCount: async (opts) =>
       await getOwnershipUsageCountClient.getOwnershipUsageCount(opts),
+    disposeOwnedProjects: async (opts) =>
+      await disposeOwnedProjectsClient.disposeOwnedProjects(opts),
+    getOwnershipRecipientStatus: async (opts) =>
+      await getOwnershipRecipientStatusClient.getOwnershipRecipientStatus(opts),
     requireFreshAuth: async (opts) =>
       await requireFreshAuthClient.requireFreshAuth(opts),
     isAdmin: async (opts) => await isAdminClient.isAdmin(opts),
@@ -8731,6 +8787,8 @@ export function createInterBayAccountLocalHandler({
           impl.computeFundingPersonalVmHandoff(opts),
         computeFundingReceiveResourceNotice: (opts) =>
           impl.computeFundingReceiveResourceNotice(opts),
+        computeFundingReceiveCloudHomeNotice: (opts) =>
+          impl.computeFundingReceiveCloudHomeNotice(opts),
         computeFundingGetCourseVmRecommendations: (opts) =>
           impl.computeFundingGetCourseVmRecommendations(opts),
         computeFundingSetCourseVmRecommendations: (opts) =>
@@ -9260,6 +9318,34 @@ export function createInterBayAccountLocalHandler({
       impl: {
         getOwnershipUsageCount: async (opts) =>
           await impl.getOwnershipUsageCount(opts),
+      },
+    }),
+    createServiceHandler<Pick<InterBayAccountLocalApi, "disposeOwnedProjects">>(
+      {
+        ...options,
+        service: "inter-bay-account-local",
+        subject: accountLocalSubject({
+          dest_bay: bay_id,
+          method: "dispose-owned-projects",
+        }),
+        impl: {
+          disposeOwnedProjects: async (opts) =>
+            await impl.disposeOwnedProjects(opts),
+        },
+      },
+    ),
+    createServiceHandler<
+      Pick<InterBayAccountLocalApi, "getOwnershipRecipientStatus">
+    >({
+      ...options,
+      service: "inter-bay-account-local",
+      subject: accountLocalSubject({
+        dest_bay: bay_id,
+        method: "get-ownership-recipient-status",
+      }),
+      impl: {
+        getOwnershipRecipientStatus: async (opts) =>
+          await impl.getOwnershipRecipientStatus(opts),
       },
     }),
     createServiceHandler<

@@ -1,4 +1,13 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +24,7 @@ const {
 describe("launchpad onprem config", () => {
   const names = [
     "COCALC_BASE_PORT",
+    "COCALC_BAY_STATE_DIR",
     "COCALC_DATA_DIR",
     "COCALC_HTTP_PORT",
     "COCALC_PGLITE_DATA_DIR",
@@ -72,6 +82,66 @@ describe("launchpad onprem config", () => {
         join(root, "logs", "projects"),
       );
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("names its own state folder, which others can't write to", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cocalc-launchpad-state-"));
+    const state = join(root, "state");
+    try {
+      for (const exists of [false, true]) {
+        for (const name of names) {
+          delete process.env[name];
+        }
+        if (exists) {
+          await rm(state, { recursive: true });
+          await mkdir(state);
+          await chmod(state, 0o775);
+        }
+        process.env.DATA = root;
+        // of the server in which it is started
+        process.env.COCALC_BAY_STATE_DIR = "/another/state";
+        await applyLaunchpadDefaults();
+        expect(process.env.COCALC_BAY_STATE_DIR).toBe(state);
+        expect((await stat(state)).mode & 0o777).toBe(exists ? 0o755 : 0o700);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a link or a file there as it is, and says so", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cocalc-launchpad-state-"));
+    const state = join(root, "state");
+    const other = join(root, "other");
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await mkdir(other);
+      await chmod(other, 0o775);
+      for (const kind of ["link", "dangling", "file"]) {
+        for (const name of names) {
+          delete process.env[name];
+        }
+        await rm(state, { force: true });
+        if (kind == "file") {
+          await writeFile(state, "");
+          await chmod(state, 0o664);
+        } else {
+          await symlink(kind == "link" ? other : join(root, "none"), state);
+        }
+        const { mode, ino } = await lstat(state);
+        warn.mockClear();
+        process.env.DATA = root;
+        await applyLaunchpadDefaults();
+        expect(process.env.COCALC_BAY_STATE_DIR).toBe(state);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(state));
+        expect(await lstat(state)).toMatchObject({ mode, ino });
+        expect((await stat(other)).mode & 0o777).toBe(0o775);
+        await expect(stat(join(root, "none"))).rejects.toThrow("ENOENT");
+      }
+    } finally {
+      warn.mockRestore();
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -328,6 +328,16 @@ into your CoCalc account.
 If device authorization is running, keep the authorization panel visible until
 the browser confirms that the account is connected.
 
+When you sign in to ChatGPT from a chat, that chat uses the subscription you
+just signed in to, also if it was set to **Automatic** or an API key before.
+Your other chats keep their choice. If the subscription a chat used is no
+longer connected, the chat uses your only connected subscription, or asks you
+which one if you have several. It does not change to an API key or to CoCalc
+Membership.
+
+Your default subscription is the first one you connected. If you disconnect it,
+the next one you sign in to becomes the default.
+
 ## Choose the payment source for a thread
 
 Connecting credentials makes them available. On hosted CoCalc, each thread

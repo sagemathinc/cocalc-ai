@@ -7,7 +7,10 @@ import { resolveMembershipForAccount } from "@cocalc/server/membership/resolve";
 import { getEffectiveMembershipUsageLimits } from "@cocalc/server/membership/effective-limits";
 import { listUsageProjectsForAccount } from "@cocalc/server/membership/project-usage";
 import { listConfiguredBaysAuthoritative } from "@cocalc/server/bay-directory";
-import type { OwnershipRecipientRequest } from "@cocalc/conat/inter-bay/api";
+import type {
+  OwnershipRecipientRequest,
+  OwnershipRecipientStatus,
+} from "@cocalc/conat/inter-bay/api";
 
 export async function getOwnershipUsageCountLocal(account_id: string) {
   return (
@@ -86,4 +89,73 @@ export async function assertOwnershipRecipient(
       dest_bay: home,
     }).assertOwnershipRecipient(opts);
   }
+}
+
+// Only the account's home bay knows this: another bay can keep an old row of
+// an account that moved away, which never says that it was deleted there.
+export async function getOwnershipRecipientStatusLocal(
+  account_id: string,
+): Promise<OwnershipRecipientStatus> {
+  const { rows } = await getPool().query<{
+    deleted: boolean | null;
+    banned: boolean | null;
+    home_bay_id: string | null;
+  }>("SELECT deleted, banned, home_bay_id FROM accounts WHERE account_id=$1", [
+    account_id,
+  ]);
+  const row = rows[0];
+  if (!row) return "not-home";
+  const home = `${row.home_bay_id ?? ""}`.trim() || getConfiguredBayId();
+  if (home !== getConfiguredBayId()) return "not-home";
+  return row.deleted ? "deleted" : row.banned ? "banned" : "active";
+}
+
+async function getOwnershipRecipientStatusOnBay(
+  account_id: string,
+  bay_id: string,
+): Promise<OwnershipRecipientStatus> {
+  if (bay_id === getConfiguredBayId()) {
+    return await getOwnershipRecipientStatusLocal(account_id);
+  }
+  return await createInterBayAccountLocalClient({
+    client: getInterBayFabricClient(),
+    dest_bay: bay_id,
+  }).getOwnershipRecipientStatus({ account_id });
+}
+
+// Throws unless the account's home bay gives the answer.
+export async function getOwnershipRecipientStatus(
+  account_id: string,
+): Promise<Exclude<OwnershipRecipientStatus, "not-home">> {
+  const account = await getClusterAccountById(account_id);
+  const bays = new Set<string>();
+  if (account) {
+    bays.add(`${account.home_bay_id ?? ""}`.trim() || getConfiguredBayId());
+  } else {
+    // Deleting an account removes it from the directory, but an account can
+    // be missing there for another reason, e.g. its creation was interrupted.
+    // Its row stays on its home bay, also when it is deleted, so look for it.
+    bays.add(getConfiguredBayId());
+    for (const { bay_id } of await listConfiguredBaysAuthoritative()) {
+      bays.add(bay_id);
+    }
+  }
+  // One reply per bay. Two bays that both claim the account are an error, also
+  // if they say the same.
+  const replies = await Promise.all(
+    [...bays].map((bay_id) =>
+      getOwnershipRecipientStatusOnBay(account_id, bay_id),
+    ),
+  );
+  const answers = replies.filter((status) => status !== "not-home");
+  const [status] = answers;
+  if (
+    answers.length !== 1 ||
+    !["active", "banned", "deleted"].includes(status)
+  ) {
+    throw new Error(
+      `the status of account ${account_id} isn't known; try again later`,
+    );
+  }
+  return status;
 }

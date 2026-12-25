@@ -85,6 +85,7 @@ import {
   openSessionTurn,
 } from "@cocalc/lite/hub/sqlite/acp-session-open-turns";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
+import { CredentialRevokedError } from "./credential-http-relay";
 import { claudeSubscriptionToken } from "./claude-subscription-token";
 import {
   getAnthropicAccountCredential,
@@ -745,7 +746,7 @@ export async function launchClaudeInProject(
       });
       const token = claudeSubscriptionToken(registered.payload);
       if (!token)
-        throw Error(
+        throw new CredentialRevokedError(
           "This Claude subscription uses an older sign-in that is no longer supported. Reconnect it in Claude settings.",
         );
       return `Bearer ${token}`;
@@ -806,6 +807,7 @@ export async function launchClaudeInProject(
               allowedMethods: ["POST"],
               credentialHeader: "authorization",
               credentialValue: relayCredential.current,
+              credentialId,
               tokenPrefix: RELAY_TOKEN_PREFIX,
             }
           : {
@@ -815,6 +817,7 @@ export async function launchClaudeInProject(
               allowedMethods: ["GET", "POST"],
               credentialHeader: "x-api-key",
               credentialValue: relayCredential.current,
+              credentialId,
               tokenPrefix: API_KEY_RELAY_TOKEN_PREFIX,
             },
       )
