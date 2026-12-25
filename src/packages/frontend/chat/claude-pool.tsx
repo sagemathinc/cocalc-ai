@@ -20,6 +20,7 @@ import {
   claudePoolAvailableAt,
   claudePoolForecast,
   claudePoolMemberFromMetadata,
+  claudeSignInRefused,
   claudeTurnCostEstimate,
   parseTurnCostSamples,
 } from "@cocalc/util/ai/claude-pool";
@@ -43,6 +44,9 @@ export function inClaudePool(row: ExternalCredentialInfo): boolean {
 
 export interface ClaudePoolSummary {
   members: number;
+  /** Names of the flagged ones (Claude refused their sign-in), which Auto
+   * leaves out: not counted in `members`. */
+  reconnect: string[];
   /** Members with room for a large turn now. */
   available: number;
   /** Weekly limits left, summed over the members. */
@@ -64,7 +68,11 @@ export function claudePoolSummary(
   credentials: ExternalCredentialInfo[],
   now = Date.now(),
 ): ClaudePoolSummary {
-  const pool = subscriptions(credentials).filter(inClaudePool);
+  const inPool = subscriptions(credentials).filter(inClaudePool);
+  const pool = inPool.filter((row) => !claudeSignInRefused(row.metadata));
+  const reconnect = inPool
+    .filter((row) => claudeSignInRefused(row.metadata))
+    .map((row) => claudeSubscriptionName(row, true));
   const members = pool.map((row) =>
     claudePoolMemberFromMetadata(row.id, row.metadata, now),
   );
@@ -78,6 +86,7 @@ export function claudePoolSummary(
   const forecast = claudePoolForecast(members, now);
   return {
     members: members.length,
+    reconnect,
     available,
     remaining: forecast.remaining,
     // A measured recent rate counts even when it is 0 (used earlier in the
@@ -174,6 +183,13 @@ export function ClaudePoolForecast({
   credentials: ExternalCredentialInfo[];
 }) {
   const summary = claudePoolSummary(credentials);
+  if (summary.members === 0 && summary.reconnect.length > 0)
+    return (
+      <Typography.Text type="warning" style={{ fontSize: 12 }}>
+        Auto has no subscription it can use now: reconnect a flagged one, or
+        connect another.
+      </Typography.Text>
+    );
   if (summary.members === 0)
     return (
       <Typography.Text type="warning" style={{ fontSize: 12 }}>

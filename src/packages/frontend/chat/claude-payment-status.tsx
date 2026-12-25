@@ -19,9 +19,14 @@ import {
   CLAUDE_POOL_LABEL,
   CLAUDE_POOL_VALUE,
   ClaudePoolForecast,
+  claudePoolSummary,
 } from "./claude-pool";
 import { KeyboardBoundary } from "@cocalc/frontend/keyboard/boundary";
 import { ClaudeUsageLimitWarning } from "./claude-credential-list";
+import {
+  ClaudeSignInRefusedCount,
+  ClaudeSignInRefusedNote,
+} from "./claude-sign-in-refused";
 import { DocsLink } from "@cocalc/frontend/docs/link";
 import {
   SHARING_DOCS_SLUG,
@@ -340,7 +345,12 @@ function PaymentStatus({
             {pool ? (
               <div style={{ marginTop: 8 }}>
                 {poolRows ? (
-                  <ClaudePoolForecast credentials={poolRows} />
+                  <>
+                    <ClaudeSignInRefusedCount
+                      names={claudePoolSummary(poolRows).reconnect}
+                    />
+                    <ClaudePoolForecast credentials={poolRows} />
+                  </>
                 ) : (
                   <div role="status">Loading subscription usage...</div>
                 )}
@@ -357,6 +367,7 @@ function PaymentStatus({
               </div>
             ) : subscription ? (
               <>
+                <ClaudeSignInRefusedNote row={credential} />
                 <div role="status">
                   {loading && !credential
                     ? "Loading subscription usage..."

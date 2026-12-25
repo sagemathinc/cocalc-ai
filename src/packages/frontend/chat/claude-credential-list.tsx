@@ -12,6 +12,10 @@ import {
   claudeSubscriptionUsage,
   type ClaudeUsageWindow,
 } from "@cocalc/util/ai/claude-usage";
+import {
+  ClaudeSignInRefusedCount,
+  ClaudeSignInRefusedNote,
+} from "./claude-sign-in-refused";
 import { Icon } from "@cocalc/frontend/components/icon";
 import { Tooltip } from "@cocalc/frontend/components/tip";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
@@ -21,6 +25,7 @@ import {
   CLAUDE_POOL_OPTION_LABEL,
   CLAUDE_POOL_VALUE,
   ClaudePoolPanel,
+  claudePoolSummary,
 } from "./claude-pool";
 import {
   newAgentClaudeCredentialOptions,
@@ -233,12 +238,20 @@ export function ClaudeCredentialList({
                   )}
                 </div>
                 {option.value === CLAUDE_POOL_VALUE ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Uses whichever of your subscriptions has room, and moves on
-                    when one reaches its limit.
-                  </Typography.Text>
+                  <>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      Uses whichever of your subscriptions has room, and moves
+                      on when one reaches its limit.
+                    </Typography.Text>
+                    <ClaudeSignInRefusedCount
+                      names={claudePoolSummary(credentials).reconnect}
+                    />
+                  </>
                 ) : subscription && row ? (
-                  <SubscriptionUsage row={row} />
+                  <>
+                    <ClaudeSignInRefusedNote row={row} />
+                    <SubscriptionUsage row={row} />
+                  </>
                 ) : option.value === SITE_FUNDED_CLAUDE_VALUE ? (
                   <MembershipAIAllowance />
                 ) : (
