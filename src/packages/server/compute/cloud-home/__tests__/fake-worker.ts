@@ -215,9 +215,9 @@ jest.mock("../../provider", () => ({
     if (vm.desired_state !== "deleted" && !held) {
       await mockNever("a stop that keeps the disk")();
     }
-    cloud.calls.push("stop");
-    if (cloud.stopFails) throw new Error("the stop is refused");
     const machine = cloud.of(vm);
+    if (machine) cloud.calls.push("stop");
+    if (cloud.stopFails) throw new Error("the stop is refused");
     if (machine) machine.status = "stopped";
     return true;
   },
