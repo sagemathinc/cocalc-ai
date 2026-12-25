@@ -502,15 +502,26 @@ function requireDrive(vm: any) {
 
 const DRIVE_EVENTS = ["saved", "ready", "stopped", "deleted"] as const;
 
+/** When the drive was saved last, in ms. Undefined if it never was, and if the VM comes
+ * without its drive: that is so while the drive is deleted, or can't be read. */
+function lastSave(vm: any): number | undefined {
+  const at = vm.cloud_home?.last_good_save_at;
+  const ms = at ? new Date(at).valueOf() : NaN;
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
 /** One JSON line for the status now and one for each change of it, until `until` (or
- * for as long as asked). The last line says why it ended. */
+ * for as long as asked). The last line says why it ended. "saved" is a save after the
+ * one that `first` had. */
 async function watchDrive({
+  first,
   getVm,
   until,
   timeoutMs,
   pollMs,
   write,
 }: {
+  first: any;
   getVm: () => Promise<any>;
   until?: string;
   timeoutMs: number;
@@ -519,8 +530,8 @@ async function watchDrive({
 }) {
   const deadline = Date.now() + timeoutMs;
   const at = () => new Date().toISOString();
+  const saved = lastSave(first) ?? -Infinity;
   let before: string | undefined;
-  let first_save: string | undefined;
   while (true) {
     let vm: any;
     try {
@@ -533,9 +544,11 @@ async function watchDrive({
       const now = JSON.stringify(status);
       if (now !== before) write({ event: "status", at: at(), ...status });
       before = now;
-      const save = `${vm.cloud_home?.last_good_save_at ?? ""}`;
-      first_save ??= save;
-      if (until === "saved" ? save !== first_save : vm.state === until) {
+      if (
+        until === "saved"
+          ? (lastSave(vm) ?? -Infinity) > saved
+          : vm.state === until
+      ) {
         write({ event: "done", at: at(), reason: until });
         return;
       }
@@ -735,9 +748,10 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           const [timeout, poll] = [Number(opts.timeout), Number(opts.poll)];
           if (!(timeout > 0) || !(poll >= 1))
             throw new Error("--timeout and --poll are seconds, at least 1");
-          const { id } = requireDrive(await getVmForContext(ctx, idOrName));
+          const first = requireDrive(await getVmForContext(ctx, idOrName));
           await watchDrive({
-            getVm: async () => await getVmForContext(ctx, id),
+            first,
+            getVm: async () => await getVmForContext(ctx, first.id),
             until: opts.until,
             timeoutMs: timeout * 1000,
             pollMs: poll * 1000,

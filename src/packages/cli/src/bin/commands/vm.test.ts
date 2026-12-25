@@ -1081,6 +1081,75 @@ describe("a cloud drive", () => {
     assert.equal(process.exitCode, code);
   });
 
+  it("is saved only if there is a later save than when the watch began", async () => {
+    const code = process.exitCode;
+    const at = (last_good_save_at: string | null) => ({
+      ...home,
+      last_good_save_at,
+    });
+    const [earlier, later] = [
+      "2026-12-25T09:45:00.000Z",
+      "2026-12-25T10:15:00.000Z",
+    ];
+    const deleted = { ...box("deleted"), desired_state: "deleted" };
+    const deleting = { ...box("deleting"), desired_state: "deleted" };
+    try {
+      for (const [name, vms, reason] of [
+        // (a VM comes without its drive while that is deleted, or can't be read)
+        ["deleted", [box("ready", home), deleting, deleted], "deleted"],
+        ["not read", [box("ready", home), box("ready")], "timeout"],
+        [
+          "not read once",
+          [box("ready", home), box("ready"), box("ready", home)],
+          "timeout",
+        ],
+        [
+          "an older save",
+          [box("ready", home), box("ready", at(earlier))],
+          "timeout",
+        ],
+        ["never saved", [box("ready", at(null))], "timeout"],
+        [
+          "the first save",
+          [box("ready", at(null)), box("ready", home)],
+          "saved",
+        ],
+        // (before the watch looked for the first time)
+        [
+          "a save at once",
+          [box("ready", home), box("ready", at(later))],
+          "saved",
+        ],
+        [
+          "not read, then saved",
+          [box("ready", home), box("ready"), box("ready", at(later))],
+          "saved",
+        ],
+      ] as [string, any[], string][]) {
+        process.exitCode = undefined;
+        const { jsonLines } = await drive(
+          vms,
+          "watch",
+          "box",
+          "--until",
+          "saved",
+          "--poll",
+          "1",
+          "--timeout",
+          reason === "timeout" ? "3" : "60",
+        );
+        assert.equal(jsonLines.at(-1).reason, reason, name);
+        assert.equal(
+          process.exitCode,
+          reason === "saved" ? undefined : 1,
+          name,
+        );
+      }
+    } finally {
+      process.exitCode = code;
+    }
+  });
+
   it("ends the watch with exit code 1 if it doesn't happen", async () => {
     const code = process.exitCode;
     try {
