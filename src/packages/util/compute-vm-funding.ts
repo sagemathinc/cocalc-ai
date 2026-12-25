@@ -29,11 +29,17 @@ export interface VmPersonalFundingTerms {
   ends_at: string;
   activation: "immediate" | "fallback";
   fallback_reasons: VmPersonalFallbackReason[];
+  /** Whoever approves these terms is told PERSONAL_VM_STOPPED_RULE. Terms without it
+   * were approved with an earlier text: nothing is charged beyond their limit and
+   * end, and the VM isn't an ordinary one after that. */
+  stopped_vm?: "kept";
 }
 
 export interface VmPersonalFundingPreview {
   terms: VmPersonalFundingTerms;
   hourly_usd: string;
+  /** of the disk of the stopped VM (missing from an earlier version) */
+  stopped_hourly_usd?: string;
   protected_storage_usd: string;
   egress_cap_usd: string;
   available_usd: string;
@@ -43,6 +49,8 @@ export interface VmPersonalFundingPreview {
     funding_action?: "switch" | "preserve";
     hourly_usd: string;
     storage_delete_at?: string;
+    /** instead of storage_delete_at: nothing deletes it then (EARLIER_VOLUME_RULE) */
+    charged_until?: string;
   }[];
   as_of: string;
 }
@@ -95,6 +103,15 @@ export interface VmPersonalFundingApi {
   }) => Promise<VmPersonalFundingConsent>;
 }
 
+/** What the approval of a course VM's owner to continue it on their own money means
+ * once it has stopped. Said wherever they are asked for it. */
+export const PERSONAL_VM_STOPPED_RULE =
+  "The limit and the end time are for the VM's current run. Once it has stopped, for any reason, it is like any other VM that you pay for: its disk is kept and charged to your account until you delete the VM, also beyond this limit and after the end time. You can start it again at its usual price, without this limit. If your account can't pay for its storage, CoCalc sends you notices with the date and then deletes it.";
+
+/** For a home volume whose own personal funding is from before that rule. */
+export const EARLIER_VOLUME_RULE =
+  "This disk has its own approval from before, which doesn't say what happens to it afterwards. Nothing is charged to you after the time above, and nothing deletes the disk by itself. But the VM can't start once the disk's own funding has ended. After the VM is deleted, you can approve new funding for the disk.";
+
 export interface ComputeVmFundingBinding {
   resource_kind?: "compute-vm" | "compute-volume";
   source: ComputeVmFundingSource;
@@ -112,8 +129,9 @@ export interface ComputeVmFundingBinding {
   egress_usd: string;
   authorized_until: string;
   stop_at: string;
-  // The end of the held storage. Personal funding: the disk is then deleted.
-  // Course funding: the hold is released and the disk is kept.
+  // The end of the held storage. Only a home volume that its owner pays for on its own
+  // is then deleted. What a course pays for is kept, and the hold released. A VM that
+  // its owner continued is an ordinary one by then.
   storage_delete_at: string;
 }
 
@@ -146,8 +164,18 @@ export interface CheckComputeVmFundingRequest {
   renew_until?: string;
 }
 
+/** Only reads. storage_usd: can the course pay this much for the disks that are
+ * kept, for those of the whole pool and for those of this grant? */
+export type ReadComputeVmFundingRequest = Pick<
+  CheckComputeVmFundingRequest,
+  "account_id" | "binding"
+> & { storage_usd?: { pool: string; grant: string } };
+
 export interface ComputeVmFallbackDecision {
   reason: VmPersonalFallbackReason | null;
+  /** The answer to storage_usd. Without one (an older payer bay) nothing is
+   * known. */
+  storage_covered?: boolean;
   reservation_id: string;
   funding_epoch: string;
   resource_generation: number;
@@ -215,9 +243,11 @@ export interface ComputeVmFundingStatus {
   egress_cap_usd?: string;
   authorized_until?: string;
   stop_at?: string;
-  /** personal funding: when the disk is deleted */
-  storage_delete_at?: string;
-  /** course funding: the end of the storage reserve; the disk is kept */
+  /** the end of the storage reserve; the disk is kept */
   storage_funded_until?: string;
+  /** personal funding: PERSONAL_VM_STOPPED_RULE was approved */
+  stopped_vm?: "kept";
+  /** the course can't pay for the disk: CoCalc keeps it until then */
+  retained_until?: string;
   as_of: string;
 }

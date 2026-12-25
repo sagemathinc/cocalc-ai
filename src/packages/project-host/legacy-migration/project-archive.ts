@@ -368,15 +368,16 @@ function runProjectArchiveTarCommand({
 
     const failInput = (err: unknown) => {
       if (settled) return;
-      const error = err instanceof Error ? err : new Error(`${err}`);
+      // tar stops reading at the end of the archive. (Asked before anything is
+      // wrapped, which would lose the code.)
       if (
-        (error as any).code === "ERR_STREAM_PREMATURE_CLOSE" ||
-        error.message === "Premature close"
+        (err as any)?.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+        (err as any)?.message === "Premature close"
       ) {
         inputStreamClosedEarly = true;
         return;
       }
-      inputError ??= error;
+      inputError ??= err instanceof Error ? err : new Error(`${err}`);
       child.kill("SIGTERM");
     };
     if (typeof createZstdDecompress !== "function") {

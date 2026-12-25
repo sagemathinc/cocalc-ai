@@ -31,7 +31,18 @@ export interface ComputeVolumeFundingStatus {
   storage_delete_at?: string;
   /** course funding: the end of the storage reserve; the volume is kept */
   storage_funded_until?: string;
+  /** the course can't pay for the volume: CoCalc keeps it until then */
+  retained_until?: string;
 }
+
+/** What the creator of a course VM or volume accepts. A client sends the version
+ * that it showed (accept_course_retention).
+ * 1 (volumes only): it is kept for a limited time after course funding ends, without saying for
+ *    how long.
+ * 2: CoCalc keeps it for a limited time (normally 30 days) once the course can't
+ *    pay for it, with notices at the start, 7 days before and 1 day before, and
+ *    then deletes it. */
+export const COURSE_RETENTION_AGREEMENT = 2;
 
 export const SPONSORED_VOLUME_UNSUPPORTED =
   "Course-funded home volumes are unavailable on this server. No personal funding fallback is permitted.";

@@ -280,6 +280,7 @@ function ClaudeCredentialControl({
                 projectId,
                 threadKey,
                 credential: next,
+                automatic: true,
               });
           }
         }

@@ -16,7 +16,8 @@ import type {
 import type { ComputeVolumeRow } from "../types";
 import { renewCurrentComputeWorkLease } from "../db";
 import { getComputeVolumeById } from "../volume-db";
-import { payerApi, requireSponsoredVmAdmission } from "./vm-funding";
+import { requireCourseDiskAdmission } from "./course-disk";
+import { payerApi } from "./vm-funding";
 import { fundingConflict } from "./vm-reservations";
 import {
   courseVolumeBinding,
@@ -72,7 +73,7 @@ export async function reserveCourseVolumeGrowth(
     rate: Record<string, any>;
   },
 ): Promise<ComputeVolumeRow> {
-  await requireSponsoredVmAdmission();
+  await requireCourseDiskAdmission();
   if (opts.expected_funding_version !== volumeFunding(volume).funding_epoch)
     fundingConflict("Volume funding version changed.");
   await requireCourseVolumeService(volume);

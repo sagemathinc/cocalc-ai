@@ -7,7 +7,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
-import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
+import {
+  COMPUTE_VM_V2_SQL,
+  DELETE_IS_DUE_SQL,
+  UNCONFIRMED_STOP,
+} from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
   ComputeVmInstanceTimingRow,
@@ -1001,6 +1005,7 @@ export async function enqueueExpiredComputeVms(limit = 100) {
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
          AND expires_at <= NOW()
          AND ${COMPUTE_VM_V2_SQL}
+         AND ${DELETE_IS_DUE_SQL}
        -- (first those that expired just now, then the tried ones in turn: their
        -- delete can fail for long)
        ORDER BY desired_state='deleted', updated_at LIMIT $1
@@ -1165,6 +1170,7 @@ export async function enqueueComputeReconciliation(limit = 100) {
     `SELECT id FROM compute_vms
      WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
        AND ${COMPUTE_VM_V2_SQL}
+       AND ${DELETE_IS_DUE_SQL}
        -- An intentional stop on a provider whose stop does not keep the
        -- instance (e.g. Nebius) deletes it while retaining its disks.
        -- Provider inventory still detects an unexpected live instance.

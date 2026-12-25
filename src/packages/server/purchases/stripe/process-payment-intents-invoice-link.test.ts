@@ -9,6 +9,7 @@ const mockCurrentStripeSite = jest.fn();
 const mockCreateCredit = jest.fn();
 const mockRecordCapturedPayment = jest.fn();
 const mockFulfillCapturedPayment = jest.fn();
+const mockReleaseCapturedPayment = jest.fn();
 const mockFulfillmentClient = { query: jest.fn() };
 const mockApplyMembershipChange = jest.fn();
 const mockSend = jest.fn();
@@ -46,6 +47,8 @@ jest.mock("../captured-payment", () => ({
   recordCapturedPayment: (...args: any[]) => mockRecordCapturedPayment(...args),
   fulfillCapturedPayment: (...args: any[]) =>
     mockFulfillCapturedPayment(...args),
+  releaseCapturedPayment: (...args: any[]) =>
+    mockReleaseCapturedPayment(...args),
 }));
 
 jest.mock("../membership-change", () => ({
@@ -214,6 +217,28 @@ describe("processPaymentIntents invoice-payment links", () => {
     stripe.paymentIntents.search.mockResolvedValue({ data: [] });
   });
 
+  it.each([undefined, "true"])(
+    "never says that a canceled payment was made (processed: %s)",
+    async (processed) => {
+      const paymentIntent = await stripe.paymentIntents.retrieve();
+      stripe.paymentIntents.retrieve.mockResolvedValue({
+        ...paymentIntent,
+        metadata: { ...paymentIntent.metadata, processed },
+        status: "canceled",
+      });
+      await expect(
+        processPaymentIntents({
+          account_id: "acct-1",
+          payment_intent_id: "pi_123",
+          strict: true,
+        }),
+      ).rejects.toThrow("status=canceled");
+      // an error after a change in Stripe would be an unclear outcome
+      expect(stripe.paymentIntents.update).not.toHaveBeenCalled();
+      expect(mockApplyMembershipChange).not.toHaveBeenCalled();
+    },
+  );
+
   it("processes invoice-created payment intents without a top-level invoice field", async () => {
     await expect(
       processPaymentIntents({
@@ -248,6 +273,110 @@ describe("processPaymentIntents invoice-payment links", () => {
         invoice_id: "in_123",
         processed: "true",
       }),
+    });
+  });
+
+  it.each(["membership_change_refused", "captured_payment_released"])(
+    "turns a payment into ordinary credit after %s, and is done with it",
+    async (code) => {
+      mockGetBalance.mockResolvedValue(12.34);
+      mockFulfillCapturedPayment.mockRejectedValueOnce(
+        Object.assign(new Error("already subscribed to pro"), { code }),
+      );
+      await expect(
+        processPaymentIntents({
+          account_id: "acct-1",
+          payment_intent_id: "pi_123",
+          strict: true,
+        }),
+      ).resolves.toBe(1);
+      expect(mockReleaseCapturedPayment).toHaveBeenCalledWith({
+        account_id: "acct-1",
+        payment_id: "pi_123",
+        purpose: MEMBERSHIP_CHANGE,
+        reason: "already subscribed to pro",
+      });
+      expect(stripe.paymentIntents.update).toHaveBeenLastCalledWith("pi_123", {
+        metadata: expect.objectContaining({
+          credit_id: 101,
+          processed: "true",
+        }),
+      });
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      const [{ subject, body }] = mockSend.mock.calls[0];
+      expect(subject).toBe("Your Payment Is Now Account Credit");
+      expect(body).toContain("Nothing was bought with this payment");
+      expect(body).toContain("your account balance, which is now $12.34 (");
+      // what we know of the payment is without the tax
+      expect(body).not.toContain("46.66");
+      expect(mockAdminAlert).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  describe("a payment that became ordinary credit", () => {
+    const processRefused = async () => {
+      mockFulfillCapturedPayment.mockRejectedValueOnce(
+        Object.assign(new Error("already subscribed to pro"), {
+          code: "membership_change_refused",
+        }),
+      );
+      await expect(
+        processPaymentIntents({
+          account_id: "acct-1",
+          payment_intent_id: "pi_123",
+          strict: true,
+        }),
+      ).resolves.toBe(1);
+      expect(stripe.paymentIntents.update).toHaveBeenLastCalledWith("pi_123", {
+        metadata: expect.objectContaining({ processed: "true" }),
+      });
+    };
+
+    it("is announced without the balance if that can't be read", async () => {
+      mockGetBalance.mockRejectedValueOnce(new Error("no balance"));
+      await processRefused();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockSend.mock.calls[0][0].body).toContain(
+        "your account balance (purchase id=101)",
+      );
+      expect(mockAdminAlert).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["sent", () => mockSend.mockRejectedValueOnce(new Error("offline"))],
+      ["written", () => mockUrl.mockRejectedValueOnce(new Error("offline"))],
+    ])(
+      "is reported to the admins if the message can't be %s",
+      async (_, fail) => {
+        fail();
+        await processRefused();
+        expect(mockAdminAlert).toHaveBeenCalledTimes(1);
+        const [{ body }] = mockAdminAlert.mock.calls[0];
+        for (const part of ["pi_123", "acct-1", "could NOT be sent"]) {
+          expect(body).toContain(part);
+        }
+      },
+    );
+
+    it("is done with also if the admins can't be told", async () => {
+      mockAdminAlert.mockRejectedValueOnce(new Error("offline"));
+      await processRefused();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("keeps the money of a payment reserved after any other error", async () => {
+    mockFulfillCapturedPayment.mockRejectedValueOnce(new Error("no answer"));
+    await expect(
+      processPaymentIntents({
+        account_id: "acct-1",
+        payment_intent_id: "pi_123",
+        strict: true,
+      }),
+    ).rejects.toThrow("no answer");
+    expect(mockReleaseCapturedPayment).not.toHaveBeenCalled();
+    expect(stripe.paymentIntents.update).not.toHaveBeenCalledWith("pi_123", {
+      metadata: expect.objectContaining({ processed: "true" }),
     });
   });
 

@@ -4,6 +4,7 @@
  */
 import { getManagedComputeProviderCapabilities } from "@cocalc/util/compute-vm-providers";
 import { randomUUID } from "node:crypto";
+import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import type {
@@ -11,6 +12,8 @@ import type {
   ReserveComputeVmFundingRequest,
 } from "@cocalc/util/compute-vm-funding";
 import { toDecimal } from "@cocalc/util/money";
+import { getConfiguredBayId } from "@cocalc/server/bay-config";
+import { COMPUTE_VM_V2_SQL } from "../contract";
 import type { ComputeVmRow } from "../types";
 import { restartClock } from "./restart-clock";
 import { insertComputeInstance } from "../db";
@@ -21,6 +24,8 @@ import {
   meterCourseVm,
   requireSponsoredVmAdmission,
 } from "./vm-funding";
+
+const logger = getLogger("compute:funding:vm-restart");
 
 export interface PreparedCourseRestart {
   binding: ComputeVmFundingBinding;
@@ -106,16 +111,7 @@ export async function prepareCourseVmRestart(
     // An earlier attempt is stored. Replace it only once it can no longer
     // become live: its reservation expired, or none was committed and none
     // can be anymore. A lookup failure propagates; it never counts as absent.
-    const existing = await api.lookupComputeVmFunding({
-      account_id: pending.request.account_id,
-      source: pending.request.source,
-      resource_kind: "compute-vm",
-      resource_id: pending.request.resource_id,
-      resource_generation: pending.request.resource_generation,
-      owner_account_id: pending.request.owner_account_id,
-      owning_bay_id: pending.request.owning_bay_id,
-      funding_epoch: pending.request.funding_epoch,
-    });
+    const existing = await lookupPendingRestart(api, pending);
     let expired = existing
       ? new Date(existing.stop_at).valueOf() <= restartClock.now()
       : undefined;
@@ -205,6 +201,22 @@ async function reserveAfterDeadline(
     if (isDeadlineRefusal(err)) return undefined;
     throw err;
   }
+}
+
+async function lookupPendingRestart(
+  api: Awaited<ReturnType<typeof payerApi>>,
+  { request }: PendingCourseRestart,
+): Promise<ComputeVmFundingBinding | null | undefined> {
+  return await api.lookupComputeVmFunding({
+    account_id: request.account_id,
+    source: request.source,
+    resource_kind: "compute-vm",
+    resource_id: request.resource_id,
+    resource_generation: request.resource_generation,
+    owner_account_id: request.owner_account_id,
+    owning_bay_id: request.owning_bay_id,
+    funding_epoch: request.funding_epoch,
+  });
 }
 
 async function releaseExpiredRestart(
@@ -300,6 +312,7 @@ export async function applyPreparedCourseRestart(
         source: binding.source,
         binding,
         funding_epoch: binding.funding_epoch,
+        retention_agreement: current.retention_agreement,
         history,
       }),
       JSON.stringify({
@@ -311,4 +324,58 @@ export async function applyPreparedCourseRestart(
   );
   await insertComputeInstance(updated, db);
   return updated;
+}
+
+const RELEASE_BATCH_SIZE = 20;
+const FIRST_ID = "00000000-0000-0000-0000-000000000000";
+let releaseCursor = FIRST_ID;
+
+/** A restart that was prepared but never applied (its request failed, or its
+ * worker was lost), and that nobody tried again: its reservation is released
+ * once it has expired, also if the VM is deleted since. Else the payer's money
+ * stays reserved, and a course's budget that holds it can't be closed. Without
+ * a reservation nothing is held: the request stays stored, for one that is
+ * still committed late, until a new restart replaces it. */
+export async function releaseAbandonedCourseRestarts(): Promise<void> {
+  const { rows } = await getPool().query<ComputeVmRow>(
+    `SELECT * FROM compute_vms WHERE owning_bay_id=$1 AND id>$2
+       AND ${COMPUTE_VM_V2_SQL}
+       AND metadata#>'{billing,course_funding,restart,request}' IS NOT NULL
+     ORDER BY id LIMIT $3`,
+    [getConfiguredBayId(), releaseCursor, RELEASE_BATCH_SIZE],
+  );
+  releaseCursor =
+    rows.length === RELEASE_BATCH_SIZE ? rows[rows.length - 1].id : FIRST_ID;
+  for (const vm of rows) {
+    const pending: PendingCourseRestart =
+      vm.metadata.billing.course_funding.restart;
+    // (its reservation never ends later than requested_until)
+    if (
+      restartClock.now() <
+      restartRequestedUntil(pending) + RESTART_RESERVE_IN_FLIGHT_MS
+    )
+      continue;
+    try {
+      const api = await payerApi(pending.request.account_id);
+      const binding = await lookupPendingRestart(api, pending);
+      if (!binding) continue;
+      // (the payer refuses it for one that hasn't expired, or was used)
+      await releaseExpiredRestart(api, pending, binding);
+      // (not one that has replaced it meanwhile)
+      await getPool().query(
+        `UPDATE compute_vms SET metadata=metadata #- '{billing,course_funding,restart}',updated_at=clock_timestamp()
+         WHERE id=$1 AND metadata#>>'{billing,course_funding,restart,request,funding_epoch}'=$2`,
+        [vm.id, pending.request.funding_epoch],
+      );
+      logger.info("released the reservation of an abandoned restart", {
+        vm_id: vm.id,
+        reservation_id: binding.reservation_id,
+      });
+    } catch (err) {
+      logger.warn("an abandoned restart's reservation remains", {
+        vm_id: vm.id,
+        err,
+      });
+    }
+  }
 }

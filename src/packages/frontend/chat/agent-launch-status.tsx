@@ -19,11 +19,13 @@ export function AgentLaunchStatus({
   acpState,
   onResubmit,
   projectId,
+  onSubscriptionConnected,
 }: {
   receipt: LaunchReceipt | { toJS(): LaunchReceipt } | undefined;
   acpState?: string;
   onResubmit?: () => Promise<boolean>;
   projectId?: string;
+  onSubscriptionConnected?: (credentialId: string) => void;
 }) {
   const launch = receipt && ("toJS" in receipt ? receipt.toJS() : receipt);
   const [now, setNow] = useState(Date.now);
@@ -146,7 +148,11 @@ export function AgentLaunchStatus({
               width={760}
               destroyOnHidden
             >
-              <CodexCredentialsPanel embedded defaultProjectId={projectId} />
+              <CodexCredentialsPanel
+                embedded
+                defaultProjectId={projectId}
+                onSubscriptionConnected={onSubscriptionConnected}
+              />
             </Modal>
           )}
         </div>

@@ -11,6 +11,7 @@ import type { HostRuntime, HostSpec, RemoteInstance } from "@cocalc/cloud";
 import {
   hasNotFoundCode,
   providerErrorCodes,
+  requestIsOver,
 } from "@cocalc/cloud/provider-errors";
 import getLogger from "@cocalc/backend/logger";
 import { execFile } from "node:child_process";
@@ -1040,6 +1041,23 @@ export async function deleteProviderComputeVm(
     await assertInstanceGone(adapter, runtime, creds);
     await instanceGone?.();
   });
+}
+
+/** Whether this error of deleteProviderComputeVm means that its delete is over, and the
+ * provider still has the instance, which isn't on its way to be deleted. False if that
+ * isn't certain. It says nothing about an earlier delete. */
+export async function providerRefusedDelete(
+  vm: ComputeVmRow,
+  err: unknown,
+): Promise<boolean> {
+  if (!requestIsOver(err)) return false;
+  const { creds } = await context(vm.provider, vm.region);
+  const { status } = await readInstance(
+    getComputeProviderAdapter(vm.provider),
+    runtimeFor(vm),
+    creds,
+  );
+  return ["running", "stopped", "error"].includes(status);
 }
 
 export async function inspectProviderComputeVm(vm: ComputeVmRow) {

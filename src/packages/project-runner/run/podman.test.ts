@@ -47,16 +47,14 @@ jest.mock("@cocalc/backend/execute-code", () => ({
   executeCode: (...args: any[]) => mockExecuteCode(...args),
 }));
 
-jest.mock(
-  "@cocalc/backend/podman/conmon",
-  () => ({
-    getConmonContainerProcesses: (...args: any[]) =>
-      mockGetConmonContainerProcesses(...args),
-    getConmonContainerProcessLists: (...args: any[]) =>
-      mockGetConmonContainerProcessLists(...args),
-  }),
-  { virtual: true },
-);
+// not "virtual": that has a name of its own, which isn't used if another test
+// file loaded ./podman before in the same worker
+jest.mock("@cocalc/backend/podman/conmon", () => ({
+  getConmonContainerProcesses: (...args: any[]) =>
+    mockGetConmonContainerProcesses(...args),
+  getConmonContainerProcessLists: (...args: any[]) =>
+    mockGetConmonContainerProcessLists(...args),
+}));
 
 jest.mock("@cocalc/backend/podman/env", () => ({
   configuredContainerRuntimeCurrent: () =>
