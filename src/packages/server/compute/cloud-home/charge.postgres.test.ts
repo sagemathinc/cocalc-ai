@@ -297,6 +297,13 @@ const requestDeletionAt = (home: Home, when: Date) =>
     when,
   );
 
+/** The first day of a month, as many months ago. */
+const monthStart = (ago: number) => {
+  const now = new Date();
+  const first = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - ago, 1);
+  return dayOf(first) - DAY0;
+};
+
 /** Something that happens before the next purchase is opened. */
 function beforeNextPurchase(run: () => Promise<unknown>) {
   const real = spend.reconcileDedicatedHostPurchaseSessionForAccount;
@@ -342,6 +349,21 @@ test("a hub that died before it noted the end makes that good", async () => {
   await pass(1, 8);
   expect(await bought(home)).toEqual([[at(1), at(1, 6), rate(20)]]);
   expect(await row(home)).toMatchObject({ billing_state: "closed" });
+});
+
+test("the next day is recorded already, and the drive is deleted before midnight: that day is free", async () => {
+  for (const mode of ["account-prepaid", "account-postpaid"]) {
+    const home = await makeHome(mode);
+    await record(home, 1, 20);
+    await pass(1, 1);
+    // (the second measurement, in the evening of the drive's first day)
+    await record(home, 2, 25);
+    await pass(1, 23);
+    await requestDeletionAt(home, at(1, 23.5));
+    for (const hour of [23.75, 25, 49]) await pass(1, hour);
+    expect(await bought(home)).toEqual([[at(1), at(1, 23.5), rate(20)]]);
+    expect(await row(home)).toMatchObject({ billing_state: "closed" });
+  }
 });
 
 test("a day that begins after the drive was deleted is not charged", async () => {
@@ -410,14 +432,109 @@ test("a day keeps the price it was recorded with; days without a price are free"
   },
 );
 
+describe("a drive that stays the same over months, in the lane credit", () => {
+  const [begin, first, second] = [
+    monthStart(3) + 20,
+    monthStart(2),
+    monthStart(1),
+  ];
+  const same = async (days: number) => {
+    const home = await makeHome("account-postpaid");
+    await setVolume(home, "charge_from=$2", at(begin));
+    for (let day = begin; day < begin + days; day++)
+      await record(home, day, 20);
+    return home;
+  };
+  const months = [
+    [at(begin), at(first), rate(20)],
+    [at(first), at(second), rate(20)],
+    [at(second), null, rate(20)],
+  ];
+
+  test("each month's purchase ends with it, so that it is on that month's bill", async () => {
+    const [often, late] = [await same(70), await same(70)];
+    await setVolume(late, "owning_bay_id='elsewhere'");
+    for (const [day, hour] of [
+      [begin, 5],
+      [first - 1, 23],
+      [first, 0],
+      [first, 1],
+      [second - 1, 12],
+      [second, 2],
+    ]) {
+      await pass(day, hour);
+    }
+    expect(await bought(often)).toEqual(months);
+    // (what a statement takes: purchases that have a cost)
+    const costs = async (home: Home) =>
+      (
+        await query(
+          `SELECT cost FROM purchases WHERE account_id=$1 AND cost > 0
+            ORDER BY period_start`,
+          [home.owner],
+        )
+      ).map(({ cost }) => Number(cost));
+    const cost = (from: number, to: number) => (to - from) * 24 * rate(20);
+    const [one, two] = await costs(often);
+    expect(one).toBeCloseTo(cost(begin, first), 1);
+    expect(two).toBeCloseTo(cost(first, second), 1);
+    expect(await costs(often)).toHaveLength(2);
+    expect(await row(often)).toMatchObject({
+      billing_state: "open",
+      charged_through: at(second),
+    });
+    const rows = async () =>
+      await query("SELECT * FROM purchases WHERE account_id=$1 ORDER BY id", [
+        often.owner,
+      ]);
+    const before = await rows();
+    await pass(second, 2);
+    await pass(second, 9);
+    expect(await rows()).toEqual(before);
+    // one late pass over all of it
+    await setVolume(late, "owning_bay_id='bay-0'");
+    await pass(second, 9);
+    expect(await bought(late)).toEqual(months);
+    expect(await costs(late)).toEqual([one, two]);
+  });
+
+  test("and its owner's account is closed: one purchase, which ends with the drive", async () => {
+    // (also if no pass came since the month before, or the last one is unfinished)
+    for (const passes of [[], [first, second]]) {
+      const home = await same(70);
+      await pass(begin, 5);
+      for (const day of passes) await pass(day, 1);
+      const open = await bought(home);
+      await query("UPDATE accounts SET deleted=TRUE WHERE account_id=$1", [
+        home.owner,
+      ]);
+      const ended = at(second, 30);
+      await requestDeletionAt(home, ended);
+      for (const hour of [31, 32]) await pass(second, hour);
+      const [from] = open.at(-1)!;
+      expect(await bought(home)).toEqual([
+        ...open.slice(0, -1),
+        [from, ended, rate(20)],
+      ]);
+      const [{ cost }] = await query(
+        `SELECT cost FROM purchases WHERE account_id=$1 AND period_end=$2`,
+        [home.owner, ended],
+      );
+      expect(Number(cost)).toBeCloseTo(
+        ((Number(ended) - Number(from)) / HOUR) * rate(20),
+        1,
+      );
+      // (deletion.ts removes the row then)
+      expect(await row(home)).toMatchObject({ billing_state: "closed" });
+    }
+  });
+});
+
 describe.each(["account-prepaid", "account-postpaid"])("%s", (mode) => {
   test("a pass that comes after the month's statement: the rest is on the next one", async () => {
-    // (the last two days of a month, and the first of the next one)
-    const now = new Date();
-    const first = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
-    );
-    const day = dayOf(Number(first)) - DAY0;
+    // (the last two days of a month, and the first of the next one, which is over)
+    const day = monthStart(1);
+    const first = at(day);
     const home = await makeHome(mode);
     await setVolume(home, "charge_from=$2", at(day - 2));
     for (const [d, gb] of [

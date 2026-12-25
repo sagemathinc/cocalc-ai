@@ -5,8 +5,9 @@
 
 // Charges the owner of a VM for its cloud /home, like for a persistent disk: one open
 // purchase (cost per hour) for each volume, replaced when the size or the price that is
-// billed changes. What an hour costs, and which time may be charged at all, is decided
-// in storage-billing.ts. This only carries it over into purchases.
+// billed changes, and by month if it is billed monthly. What an hour costs, and which time
+// may be charged at all, is decided in storage-billing.ts. This only carries it over into
+// purchases.
 //
 // - The volume's row says up to where that is done (charged_through). It is written after
 //   the purchase. A pass that ended in between is simply made again: the purchases of an
@@ -24,6 +25,7 @@ import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import adminAlert from "@cocalc/server/messages/admin-alert";
+import { nextCalendarMonthStartAfter } from "@cocalc/server/purchases/billing-period";
 import {
   closeDedicatedHostPurchaseSessionForAccount,
   closeResourcePurchasesOfClosedAccountLocal,
@@ -106,12 +108,14 @@ function payer(funding_mode: string | null): Payer {
   }
 }
 
+type Piece = StorageSegment & { by: Payer };
+
 /** Each segment, divided where who pays has changed. */
 function byPayer(
   segments: StorageSegment[],
   { payer_changes, funding_mode }: Charged,
-): (StorageSegment & { by: Payer })[] {
-  const pieces: (StorageSegment & { by: Payer })[] = [];
+): Piece[] {
+  const pieces: Piece[] = [];
   for (const segment of segments) {
     let { from } = segment;
     for (const change of [
@@ -126,6 +130,22 @@ function byPayer(
     }
   }
   return pieces;
+}
+
+/** Each piece, divided at the start of every month (UTC). A monthly statement has only
+ * what is closed: of a drive that stays as it is, the purchase of each month ends with it
+ * (in the lane "credit": reconcileDedicatedHostPurchaseSessionForAccount). */
+function byMonth(pieces: Piece[]): Piece[] {
+  return pieces.flatMap((piece) => {
+    const parts: Piece[] = [];
+    for (let { from } = piece; from < piece.to; ) {
+      const next = nextCalendarMonthStartAfter(from);
+      const to = next < piece.to ? next : piece.to;
+      parts.push({ ...piece, from, to });
+      from = to;
+    }
+    return parts;
+  });
 }
 
 /** Returns whether there still is a row. */
@@ -143,7 +163,7 @@ const terms = ({ charge_from }: Charged) => ({ terms_version: charge_from });
 
 async function open(
   volume: Charged,
-  { from, billed_bytes, usd_per_hour, by }: StorageSegment & { by: Payer },
+  { from, billed_bytes, usd_per_hour, by }: Piece,
 ): Promise<void> {
   const applied = await reconcileDedicatedHostPurchaseSessionForAccount({
     account_id: volume.owner_account_id,
@@ -224,7 +244,7 @@ async function charge(volume: Charged): Promise<void> {
     const [piece] = pieces;
     return await closeAt(isOpen && piece ? piece.to : through, true);
   }
-  for (const piece of pieces) {
+  for (const piece of byMonth(pieces)) {
     // (time without a record isn't charged, nor what the site pays)
     if (isOpen && (piece.by === "site" || piece.from > through)) {
       await closeAt(through);

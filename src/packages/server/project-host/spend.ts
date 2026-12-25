@@ -829,8 +829,12 @@ async function closeDedicatedHostPurchaseSessionUnlocked({
   host_id,
   ended_at,
   keep_newer,
+  account_closed = false,
   client,
 }: AccountLocalCloseDedicatedHostPurchaseSessionRequest & {
+  /** its purchase isn't divided by month: that needs a new one, which a closed account
+   * can't get, and there is no more statement for it */
+  account_closed?: boolean;
   client: PoolClient;
 }): Promise<boolean> {
   const now = ended_at == null ? new Date() : new Date(ended_at as any);
@@ -848,6 +852,7 @@ async function closeDedicatedHostPurchaseSessionUnlocked({
       return false;
     }
     if (
+      !account_closed &&
       newest.description?.funding_lane === "credit" &&
       newest.period_start &&
       newest.cost_per_hour
@@ -939,6 +944,7 @@ export async function closeResourcePurchasesOfClosedAccountLocal({
         account_id,
         host_id,
         ended_at,
+        account_closed: true,
         client,
       });
     }
