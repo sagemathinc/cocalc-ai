@@ -78,6 +78,7 @@ import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 import { recoverTerminalCourseVmFunding } from "./vm-worker-recovery";
 import { recoverTerminalCourseVolumeFunding } from "./volume-recovery";
 import { getComputeVolumeById } from "../volume-db";
+import { publicComputeVmMetadata } from "../public";
 import { setVolumeFundingMode } from "@cocalc/server/conat/api/compute";
 import {
   reserveCourseVolumeGrowth,
@@ -2671,16 +2672,6 @@ describe("once a VM that its owner continued has stopped", () => {
       },
     ],
     [
-      "the course still holds a reservation for a restart",
-      async (f: Fixture) => {
-        await stops(f);
-        await getPool().query(
-          `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,course_funding,restart}','{}') WHERE id=$1`,
-          [f.vmId],
-        );
-      },
-    ],
-    [
       "it is to be deleted",
       async (f: Fixture) => {
         await stops(f);
@@ -2698,6 +2689,213 @@ describe("once a VM that its owner continued has stopped", () => {
     expect(
       (await read(f)).metadata.billing.course_funding.ended_at,
     ).toBeUndefined();
+  });
+
+  /** The course prepares a restart, and its worker is lost after it stored the request:
+   * nothing is reserved for that yet. */
+  const restartLost = async (f: Fixture) => {
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped',desired_state='stopped',stopped_at=NOW() WHERE id=$1",
+      [f.vmId],
+    );
+    const lost = jest
+      .spyOn(await payerApi(f.payer), "reserveComputeVmFunding")
+      .mockRejectedValue(new Error("the worker is lost"));
+    await expect(
+      prepareCourseVmRestart(await read(f), randomUUID(), null),
+    ).rejects.toThrow("the worker is lost");
+    lost.mockRestore();
+    const { request } = (await read(f)).metadata.billing.course_funding.restart;
+    expect(request.account_id).toBe(f.payer);
+    return request.funding_epoch as string;
+  };
+
+  /** It is still reserved, late: the payer answers although nobody waits for that. */
+  const reservedLate = async (f: Fixture) => {
+    // (takenOver() let 10 minutes pass, which the payer would refuse)
+    await getPool().query(
+      `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,past_course_funding,restart,request,requested_until}',to_jsonb($2::text)) WHERE id=$1`,
+      [f.vmId, new Date(Date.now() + 25 * 60_000).toISOString()],
+    );
+    return await reserveComputeVmFundingLocal(
+      (await read(f)).metadata.billing.past_course_funding.restart.request,
+    );
+  };
+  const stateOf = async (id: string) =>
+    (
+      await getPool().query(
+        "SELECT state FROM compute_funding_reservations WHERE id=$1",
+        [id],
+      )
+    ).rows[0].state;
+  /** ... and has expired since */
+  const expired = async (id: string) =>
+    await getPool().query(
+      `UPDATE compute_funding_reservations SET pricing_snapshot=jsonb_set(pricing_snapshot,'{binding,stop_at}',to_jsonb($2::text)) WHERE id=$1`,
+      [id, new Date(Date.now() - 1000).toISOString()],
+    );
+  const muchLater = () => {
+    const later = Date.now() + 2 * 3600_000;
+    jest.spyOn(restartClock, "now").mockImplementation(() => later);
+  };
+
+  describe("a restart that the course prepared and never applied", () => {
+    /** without what changes with every write */
+    const rest = ({ updated_at: _, metadata, ...vm }: ComputeVmRow) => {
+      const { past_course_funding, ...billing } = metadata.billing;
+      const { restart: __, ...past } = past_course_funding;
+      return { ...vm, metadata: { ...metadata, billing }, past };
+    };
+
+    it("doesn't keep the agreement from ending, also if course funding is switched off", async () => {
+      const f = await fixture();
+      const epoch = await restartLost(f);
+      await takenOver(f);
+      await stops(f);
+      try {
+        mockCourseFundingOn = false;
+        await enforceComputeVmFunding();
+      } finally {
+        mockCourseFundingOn = true;
+      }
+      const vm = await read(f);
+      const { course_funding, past_course_funding } = vm.metadata.billing;
+      expect(course_funding).toBeUndefined();
+      expect(past_course_funding.restart.request.funding_epoch).toBe(epoch);
+      expect(
+        JSON.stringify(publicComputeVmMetadata(vm.metadata)),
+      ).not.toContain(epoch);
+      const open = (await purchases(f, f.vmId)).filter((r) => !r.period_end);
+      expect(
+        open.map((r) => [Number(r.cost_per_hour), r.period_start]),
+      ).toEqual([[0.02, new Date(past_course_funding.ended_at)]]);
+    });
+
+    it("is released later if it is still reserved, and that changes nothing for its owner, who has started the VM again", async () => {
+      const f = await fixture();
+      const epoch = await restartLost(f);
+      await takenOver(f);
+      await stops(f);
+      await enforceComputeVmFunding();
+      await requestScheduledVmState({
+        vm: await read(f),
+        desired_state: "running",
+        actor_kind: "owner",
+        idempotency_key: randomUUID(),
+      });
+      expect(await read(f)).toMatchObject({
+        state: "starting",
+        desired_state: "running",
+      });
+      await getPool().query(
+        "UPDATE compute_vms SET state='ready',ready_at=NOW(),stopped_at=NULL WHERE id=$1",
+        [f.vmId],
+      );
+      await observeRunning(f.vmId);
+      // (the worker opens the charge of a run that has begun)
+      await handleComputeWork({
+        id: randomUUID(),
+        resource_kind: "vm",
+        resource_id: f.vmId,
+        action: "funding_transition",
+        payload: { funding_mode: "account-prepaid" },
+      } as any);
+      await enforceComputeVmFunding();
+      const running = async () =>
+        (await purchases(f, f.vmId)).filter((r) => !r.period_end);
+      expect((await running()).map((r) => Number(r.cost_per_hour))).toEqual([
+        6,
+      ]);
+
+      // nothing is reserved yet: it isn't forgotten
+      muchLater();
+      await releaseAbandonedCourseRestarts();
+      const before = await read(f);
+      expect(
+        before.metadata.billing.past_course_funding.restart.request
+          .funding_epoch,
+      ).toBe(epoch);
+      const paid = await purchases(f, f.vmId);
+
+      const { reservation_id } = await reservedLate(f);
+      await releaseAbandonedCourseRestarts();
+      // (the payer refuses it as long as it hasn't expired)
+      expect(await stateOf(reservation_id)).toBe("reserved");
+      await expired(reservation_id);
+      const settled = jest.spyOn(
+        await payerApi(f.payer),
+        "settleComputeVmFunding",
+      );
+      await releaseAbandonedCourseRestarts();
+      expect(await stateOf(reservation_id)).toBe("settled");
+      expect(settled).toHaveBeenCalledTimes(1);
+      const vm = await read(f);
+      expect(vm.metadata.billing.past_course_funding.restart).toBeUndefined();
+      expect(rest(vm)).toEqual(rest(before));
+      expect(await purchases(f, f.vmId)).toEqual(paid);
+      await releaseAbandonedCourseRestarts();
+      expect(settled).toHaveBeenCalledTimes(1);
+    });
+
+    it("is released after the end of the agreement, and the answer to that is lost: the next pass does it", async () => {
+      const f = await fixture();
+      await restartLost(f);
+      await takenOver(f);
+      await stops(f);
+      await enforceComputeVmFunding();
+      const { reservation_id } = await reservedLate(f);
+      await expired(reservation_id);
+      muchLater();
+      const api = await payerApi(f.payer);
+      const settle = api.settleComputeVmFunding;
+      const spy = jest
+        .spyOn(api, "settleComputeVmFunding")
+        .mockImplementation(async (opts) => {
+          await settle(opts);
+          throw new Error("the answer is lost");
+        });
+      const stored = async () =>
+        (await read(f)).metadata.billing.past_course_funding.restart;
+      await releaseAbandonedCourseRestarts();
+      spy.mockRestore();
+      expect(await stateOf(reservation_id)).toBe("settled");
+      expect(await stored()).toBeDefined();
+      await releaseAbandonedCourseRestarts();
+      expect(await stored()).toBeUndefined();
+      expect(await stateOf(reservation_id)).toBe("settled");
+    });
+
+    it("the agreement ends while the payer answers to the release", async () => {
+      const f = await fixture();
+      await restartLost(f);
+      const { restart } = (await read(f)).metadata.billing.course_funding;
+      const { reservation_id } = await reserveComputeVmFundingLocal(
+        restart.request,
+      );
+      await takenOver(f);
+      await stops(f);
+      await expired(reservation_id);
+      muchLater();
+      const api = await payerApi(f.payer);
+      const settle = api.settleComputeVmFunding;
+      const spy = jest
+        .spyOn(api, "settleComputeVmFunding")
+        .mockImplementation(async (opts) => {
+          const result = await settle(opts);
+          if (opts.release_undispatched) {
+            spy.mockRestore();
+            expect(await endPersonalVmFunding(f.vmId)).toBeDefined();
+          }
+          return result;
+        });
+      await releaseAbandonedCourseRestarts();
+      const { course_funding, past_course_funding } = (await read(f)).metadata
+        .billing;
+      expect(course_funding).toBeUndefined();
+      expect(past_course_funding.ended_at).toBeDefined();
+      expect(past_course_funding.restart).toBeUndefined();
+      expect(await stateOf(reservation_id)).toBe("settled");
+    });
   });
 
   it("a course's VM stays the course's", async () => {
@@ -3077,6 +3275,43 @@ describe("once a VM that its owner continued has stopped", () => {
         expect(await usual(d)).toEqual([]);
       }, 60_000);
     });
+
+    it.each([
+      ["its owner is charged for the last stretch", "kept"],
+      ["with an earlier approval nothing is charged for it", undefined],
+    ])(
+      "a course's restart was never applied or reserved: %s",
+      async (_what, stopped_vm) => {
+        const f = await fixture();
+        await restartLost(f);
+        await takenOver(f);
+        if (!stopped_vm)
+          await getPool().query(
+            "UPDATE compute_vms SET metadata=metadata #- '{billing,course_funding,stopped_vm}' WHERE id=$1",
+            [f.vmId],
+          );
+        await stops(f);
+        const d: Deleted = {
+          f,
+          id: f.vmId,
+          table: "compute_vms",
+          usd_per_hour: 0.02,
+          end: async () => await endPersonalVmFunding(f.vmId),
+          meter: async () => await meterCourseVm(await read(f), true),
+        };
+        await pass(d, 80);
+        const since = await paidUntil(d);
+        await remove(d);
+        await releaseAbandonedCourseRestarts();
+        await maintain();
+        if (stopped_vm) await charged(d, since);
+        else {
+          expect((await row(d)).billing_state).toBe("closed");
+          expect(await usual(d)).toEqual([]);
+        }
+      },
+      60_000,
+    );
 
     it("a VM whose network use is charged: not before that is known up to the end of the agreement", async () => {
       const f = await fixture("gcp");

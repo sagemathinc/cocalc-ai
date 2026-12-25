@@ -72,8 +72,6 @@ export async function endPersonalVmFunding(
         AND NOT metadata ? '${PENDING_STOP_SETTLEMENT}'
         AND metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
         AND metadata#>>'{billing,course_funding,stopped_vm}'='kept'
-        -- (a reservation for a restart that the course still holds: released first)
-        AND metadata#>'{billing,course_funding,restart}' IS NULL
         AND NOT EXISTS (SELECT 1 FROM compute_vm_personal_consents c
           WHERE c.vm_id=compute_vms.id AND c.state='preparing')
         AND NOT EXISTS (SELECT 1 FROM compute_resource_work w
