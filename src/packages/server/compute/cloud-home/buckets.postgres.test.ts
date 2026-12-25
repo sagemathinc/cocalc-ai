@@ -58,7 +58,8 @@ const good = (name: string, location: string): Replies => ({
       {
         id: "Default Multipart Abort Rule",
         enabled: true,
-        conditions: { prefix: "" },
+        // (as R2 really answers; its documentation says that there is a prefix)
+        conditions: {},
         abortMultipartUploadsTransition: {
           condition: { type: "Age", maxAge: 604800 },
         },
@@ -367,7 +368,6 @@ const oddRules = [
   { conditions: 5 },
   { conditions: null },
   { conditions: [] },
-  { conditions: {} },
   { conditions: { prefix: 42 } },
   { conditions: { prefix: null } },
   { conditions: { prefix: [""] } },

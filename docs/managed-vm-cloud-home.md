@@ -65,9 +65,13 @@ for the same account and location. The check makes several requests. A problem t
 one of them shows counts at once, whatever happens to the others. "As required"
 needs a usable answer to each. An answer in another form than Cloudflare documents
 isn't usable, down to the last part of each lifecycle and lock rule, also of a disabled
-one, except that no `rules` at all in an otherwise empty answer is taken for no rules.
-(To be confirmed with real buckets before the launch, and also that they send no
-`null` for a part that isn't there: that would make every check unusable.) If nothing was found but not all could be read, the bucket keeps its
+one. There are two exceptions. No `rules` at all in an otherwise empty answer is
+taken for no rules. And the `conditions` of a lifecycle rule may have no `prefix`:
+R2 leaves it out for a rule for the whole bucket, also for the one that every new
+bucket has. (Seen with a real bucket, whose other answers were as documented. Not yet
+seen: a real lock rule, and a rule with a date.)
+
+If nothing was found but not all could be read, the bucket keeps its
 last result, good or bad, until that expires. Only one check runs at a time on a
 bay, so a result never replaces that of a check which looked later.
 

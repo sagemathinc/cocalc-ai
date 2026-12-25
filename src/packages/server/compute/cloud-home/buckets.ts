@@ -193,7 +193,8 @@ const TRANSITIONS: Record<string, Form> = {
 const LIFECYCLE_PARTS: Record<string, Form> = {
   id: isString,
   enabled: isBoolean,
-  conditions: object({ prefix: isString }),
+  // (documented as required, but a rule for the whole bucket has none)
+  conditions: object({}, { prefix: isString }),
 };
 const isLifecycleRule = object(LIFECYCLE_PARTS, TRANSITIONS);
 
