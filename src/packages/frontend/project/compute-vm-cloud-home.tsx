@@ -95,7 +95,9 @@ export function VmCloudHomeSaves({
         </Text>
       )}
       {home.restore === "running" && (
-        <Text>Copying the files to its new server</Text>
+        <Text>
+          Copying the files to its new server. SSH works once that is done.
+        </Text>
       )}
       {home.restore === "failed" && (
         <Text type="warning">
