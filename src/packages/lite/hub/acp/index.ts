@@ -388,6 +388,9 @@ import {
 import {
   beginClaudePoolTurnUsage,
   claudePoolAfterLimit,
+  claudePoolAfterRefusedSignIn,
+  claudePoolReconnectMessage,
+  claudeSubscriptionRef,
   dispatchClaudePoolTurn,
   endClaudePoolTurnUsage,
 } from "./claude-pool";
@@ -851,6 +854,11 @@ const ACP_SIGNIN_HOLD_MS = envNumber(
 );
 const ACP_SIGNIN_HOLD_MAX = 20;
 const SIGNIN_HOLD_REASON = "sign-in hold";
+/** Auto went on with another subscription: nothing waits for a sign-in. */
+const SIGNIN_MOVE_REASON = "sign-in refused, moved";
+/** Then the turn pauses instead of trying every subscription in Auto. */
+const ACP_SIGNIN_MAX_MOVES_IN_A_ROW = 2;
+const ACP_SIGNIN_MOVES_PAUSE_MS = 10 * 60_000;
 const SIGNIN_HOLD_NOTICE =
   "**Conversation paused because the subscription's sign-in needs renewing.** Sign in again and it resumes on its own.";
 const ACP_RESOURCE_KILLED_RECOVERY_DELAY_MS = envNumber(
@@ -8871,13 +8879,11 @@ async function executeAcpRequest({
           await wrappedStream({ type: "event", event: memory.event });
         }
         if (pool.hold) {
-          // Every subscription in Auto is at its limit: held like a turn
-          // that reached one, until one has room.
+          // No subscription in Auto can take it (each is at its limit, or
+          // needs reconnecting): held like a turn that ran into that.
           throw withTurnFailure(
-            new Error(
-              "Every Claude subscription in Auto is at its usage limit.",
-            ),
-            pool.hold,
+            new Error(pool.hold.message),
+            pool.hold.failure,
           );
         }
         if (pool.event) {
@@ -8943,7 +8949,17 @@ async function executeAcpRequest({
               recoveryDetail = killed.detail;
             }
           }
-          const failure = turnFailureOf(err);
+          let failure = turnFailureOf(err);
+          if (harness && failure?.kind === "sign-in" && failure.credential_id) {
+            // Say which: Auto chose it, and it is otherwise only in the
+            // activity log.
+            terminalFallbackError = `Claude refused the sign-in of ${claudeSubscriptionRef(failure.credential_id)}. ${terminalFallbackError}`;
+            // Only Auto goes on by itself. A conversation on one chosen
+            // subscription ends here, and offers to reconnect it.
+            if (!request.harness_pool) {
+              failure = { kind: "error" };
+            }
+          }
           try {
             await wrappedStream({
               type: "error",
@@ -10194,6 +10210,19 @@ async function enqueueLimitHold({
   return held;
 }
 
+/** How often this turn just moved on because a sign-in was refused. */
+function signInMovesInARow(job: AcpJobRow): number {
+  let moves = 0;
+  let row: AcpJobRow | undefined = job;
+  while (row?.recovery_reason === SIGNIN_MOVE_REASON && moves < 50) {
+    moves += 1;
+    row = row.recovery_parent_op_id
+      ? getAcpJobByOpId(row.recovery_parent_op_id)
+      : undefined;
+  }
+  return moves;
+}
+
 /** When this job's chain was first held for its sign-in, if it was. */
 function signInHoldStart(job: AcpJobRow): number | undefined {
   let start: number | undefined;
@@ -10246,26 +10275,98 @@ async function enqueueSignInHold({
     reportable != null ? reportable - HOLD_REPORT_MARGIN_MS : Infinity,
   );
   // From when the turn ended, as the continuation is scheduled.
-  const delayMs = deadline - base;
+  let delayMs = deadline - base;
   if (delayMs < 60_000) return undefined;
+  let notice = SIGNIN_HOLD_NOTICE;
+  let reason = SIGNIN_HOLD_REASON;
+  let held_because =
+    "The previous attempt stopped because the subscription's sign-in needed renewing; CoCalc held this turn until it was signed in again.";
+  // Auto: leave that subscription out, and continue on another one now.
+  const moved = await claudePoolAfterRefusedSignIn(
+    failed,
+    outcome.failure,
+    job.started_at ? Math.max(0, now - job.started_at) : undefined,
+  );
+  // At most until then, and sooner after a new sign-in.
+  const holdUntil = (ms: number) => {
+    if (Number.isFinite(ms))
+      delayMs = Math.min(
+        delayMs,
+        Math.max(ACP_LIMIT_HOLD_MARGIN_MS, ms - base),
+      );
+  };
+  // By its id: all collaborators read this (see claudeSubscriptionRef).
+  const from = outcome.failure.credential_id
+    ? claudeSubscriptionRef(outcome.failure.credential_id)
+    : undefined;
+  const refused = `Claude refused the sign-in of ${from ?? "a subscription in Auto"}`;
+  const settings = "in this agent's payment settings";
+  if (
+    moved?.credential_id &&
+    signInMovesInARow(job) >= ACP_SIGNIN_MAX_MOVES_IN_A_ROW
+  ) {
+    // Several refused one after the other: rather a fault at Claude than all
+    // of them expired. Do not walk through the rest.
+    holdUntil(now + ACP_SIGNIN_MOVES_PAUSE_MS);
+    notice = `Conversation paused: Claude refused the sign-in of ${ACP_SIGNIN_MAX_MOVES_IN_A_ROW + 1} subscriptions in Auto in a row, last ${from ?? "one more"}. This may be a passing problem at Claude; otherwise reconnect them ${settings}.`;
+    held_because =
+      "The previous attempts stopped because Claude refused the sign-in of several subscriptions in a row; CoCalc held this turn for a while.";
+  } else if (moved?.credential_id) {
+    delayMs = 0;
+    reason = SIGNIN_MOVE_REASON;
+    const to = claudeSubscriptionRef(moved.credential_id);
+    // Without `from` the turn never started: at dispatch every one was
+    // refused, and one can be used again since.
+    notice = !from
+      ? `A subscription in Auto can be used again: continuing on ${to}.`
+      : moved.renewed
+        ? `${refused}, which was reconnected since: continuing on ${to}.`
+        : `${refused}: continuing on ${to}. Auto leaves the refused one out; reconnect it ${settings}.`;
+    held_because =
+      "The previous attempt stopped because Claude refused a subscription's sign-in; CoCalc continued this turn on another one (Auto).";
+  } else if (moved?.hold_until) {
+    // Whichever comes first: another has room again, or a new sign-in.
+    holdUntil(Date.parse(moved.hold_until) + ACP_LIMIT_HOLD_MARGIN_MS);
+    notice = `Conversation paused: ${refused}, and the others in Auto are at their usage limits. Reconnect it ${settings} to continue sooner.`;
+    held_because =
+      "The previous attempt stopped because Claude refused a subscription's sign-in, and the others in Auto were at their usage limits; CoCalc held this turn until one could be used.";
+  } else if (moved?.reconnect?.length) {
+    // Tried again by itself, too: it may be a passing fault at Claude.
+    if (moved.retry_at) holdUntil(Date.parse(moved.retry_at) + 1000);
+    notice = `Conversation paused: ${claudePoolReconnectMessage(moved.reconnect)}`;
+  }
+  const continues = reason === SIGNIN_MOVE_REASON;
   const ranTools = toolRanOf(outcome) === true;
   const held = await enqueueRecoveryContinuationForJob({
     client,
     job,
-    interruptedNotice: SIGNIN_HOLD_NOTICE,
-    recoveryReason: SIGNIN_HOLD_REASON,
+    interruptedNotice: notice,
+    recoveryReason: reason,
     delayMs,
     maxRetries: ACP_SIGNIN_HOLD_MAX,
     // Not after the sender withdrew it (that clears the intent).
     requireParentFenceIntent: ACP_HOLD_INTENT,
     recoveryGuidance: [
-      "The previous attempt stopped because the subscription's sign-in needed renewing; CoCalc held this turn until it was signed in again.",
+      held_because,
       ranTools
         ? "It had already run tools before it stopped: check the current state of what it was doing before you continue, and do not repeat completed steps."
         : "It had not run any tools before it stopped.",
     ].join(" "),
   });
-  if (held) {
+  if (held && continues && moved?.credential_id) {
+    // Runs on the new one even if the next pick cannot reach the home bay.
+    const refusedCredential = failed.harness_credential;
+    if (refusedCredential?.mode === "account-subscription")
+      repinHeldCredential(
+        held,
+        refusedCredential.credentialId,
+        moved.credential_id,
+      );
+    logger.info("continued ACP turn on another subscription", {
+      failed_op_id: job.op_id,
+      held_op_id: held.op_id,
+    });
+  } else if (held) {
     logger.info("held ACP turn until its sign-in is renewed", {
       failed_op_id: job.op_id,
       held_op_id: held.op_id,

@@ -66,6 +66,9 @@ export interface ClaudeSubscriptionStatus {
   week?: AiSubscriptionWindow;
   /** A turn reached its limit: Auto skips it until then (ISO). */
   limited_until?: string;
+  /** Claude refused its sign-in: nothing runs on it until its owner
+   * reconnects it. Then it is not available now, and has no available_at. */
+  needs_reconnect?: true;
   /** Turns running on it now. */
   running_turns: number;
   /** Its weekly limit used per day recently (percent), from the readings
@@ -88,6 +91,8 @@ export interface AiSubscriptionStatus {
     auto: {
       /** Subscriptions in the pool. */
       members: number;
+      /** Of those, the ones Auto leaves out until they are reconnected. */
+      need_reconnect?: number;
       /** With room for a large turn now. */
       available_now: number;
       /** When one could, if none can now (ISO). */
@@ -273,10 +278,13 @@ export function aiSubscriptionStatus(
       ...(five ? { five_hour: five } : {}),
       ...(week ? { week } : {}),
       ...(m.limited_until ? { limited_until: iso(m.limited_until) } : {}),
+      ...(m.refused ? { needs_reconnect: true } : {}),
       running_turns: running,
       ...weekHistory(m, now),
       available_now: availableAt <= now,
-      ...(availableAt > now ? { available_at: iso(availableAt) } : {}),
+      ...(availableAt > now && iso(availableAt)
+        ? { available_at: iso(availableAt) }
+        : {}),
       ...(isoOf(row.last_used) ? { last_used: isoOf(row.last_used) } : {}),
     };
   });
@@ -287,6 +295,9 @@ export function aiSubscriptionStatus(
   const forecast = claudePoolForecast(members, now);
   const times = members.map((m) => claudePoolAvailableAt(m, cost, now));
   const availableNow = times.filter((t) => t <= now).length;
+  const needReconnect = members.filter((m) => m.refused).length;
+  // undefined if every one needs reconnecting (no time to wait for)
+  const nextAvailable = iso(Math.min(...times));
   const codexUsage = (row: AiSubscriptionCredentialRow) => {
     const m = codexMember(row, now);
     const { five, week } = usageWindows(m, now);
@@ -303,9 +314,10 @@ export function aiSubscriptionStatus(
       subscriptions,
       auto: {
         members: members.length,
+        ...(needReconnect ? { need_reconnect: needReconnect } : {}),
         available_now: availableNow,
-        ...(availableNow === 0 && times.length > 0
-          ? { next_available_at: iso(Math.min(...times)) }
+        ...(availableNow === 0 && nextAvailable
+          ? { next_available_at: nextAvailable }
           : {}),
         weekly_limits_left: Math.round(forecast.remaining * 100) / 100,
         weekly_limits_per_day:

@@ -513,6 +513,7 @@ export const pickClaudePoolSubscription: AgentApi["pickClaudePoolSubscription"] 
         target,
         current_credential_id: opts.current_credential_id,
         limited: opts.limited,
+        refused: opts.refused,
         turn_costs: opts.turn_costs,
       }),
     );

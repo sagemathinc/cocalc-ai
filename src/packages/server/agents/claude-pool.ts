@@ -27,12 +27,18 @@ import {
   CLAUDE_USAGE_HISTORY_METADATA_KEY,
   CLAUDE_POOL_EXCLUDED_METADATA_KEY,
   CLAUDE_POOL_LIMITED_METADATA_KEY,
+  CLAUDE_POOL_REFUSED_METADATA_KEY,
   CLAUDE_POOL_RESERVATION_MS,
   CLAUDE_POOL_RESERVATIONS_METADATA_KEY,
   CLAUDE_TURN_COSTS_METADATA_KEY,
   appendTurnCostSamples,
   claudePoolMemberFromMetadata,
   claudePoolReservedAmount,
+  claudeSignIn,
+  claudeRefusedMark,
+  claudeRefusedRetryAt,
+  CLAUDE_REFUSED_TRIAL_MS,
+  type ClaudeRefusedMark,
   claudeTurnCostEstimate,
   parseClaudePoolReservations,
   parseTurnCostSamples,
@@ -53,6 +59,7 @@ const HOUR_MS = 3600_000;
 // A limit without a reset time: try that subscription again after this long.
 const DEFAULT_LIMITED_MS = 5 * HOUR_MS;
 const MAX_TURN_COSTS = 20;
+const MAX_RECONNECT_IDS = 10;
 
 interface PoolCredential {
   id: string;
@@ -150,6 +157,34 @@ export async function pickClaudePool(
       set(limited.credential_id, CLAUDE_POOL_LIMITED_METADATA_KEY, { until });
     }
 
+    // A refused sign-in: skip that subscription until it is reconnected. Not
+    // if it was reconnected after that turn started: the turn may have used
+    // the previous sign-in, and the new one gets its own chance.
+    const refused = opts.refused;
+    let renewed = false;
+    if (refused && byId.has(refused.credential_id)) {
+      const sign_in = claudeSignIn(byId.get(refused.credential_id)!.metadata);
+      const ago = Number(refused.started_ms_ago);
+      const started = t - (ago > 0 ? ago : 0);
+      renewed = sign_in != null && Date.parse(sign_in) > started;
+      const mark = claudeRefusedMark(byId.get(refused.credential_id)!.metadata);
+      // Several turns running on it are refused together: that is one
+      // refusal. Only a retry counts as another.
+      const retried = mark && claudeRefusedRetryAt(mark, turn, t) <= t;
+      if (!renewed && (!mark || retried))
+        set(refused.credential_id, CLAUDE_POOL_REFUSED_METADATA_KEY, {
+          at: new Date(t).toISOString(),
+          since: mark?.since ?? new Date(t).toISOString(),
+          sign_in,
+          tries: (mark?.tries ?? 0) + 1,
+        } satisfies ClaudeRefusedMark);
+    }
+
+    const updates = (): MetadataUpdate[] =>
+      [...changed].flatMap(([id, values]) =>
+        Object.entries(values).map(([key, value]) => ({ id, key, value })),
+      );
+
     // Observed turns refine the cost estimate.
     const costs = new Map<string, number[]>();
     for (const entry of (opts.turn_costs ?? []).slice(0, MAX_TURN_COSTS)) {
@@ -198,15 +233,29 @@ export async function pickClaudePool(
       opts.current_credential_id != null
         ? label(byId.get(opts.current_credential_id))
         : undefined;
+    const marks = new Map<string, ClaudeRefusedMark>();
+    for (const row of pool) {
+      const mark = claudeRefusedMark(row.metadata);
+      if (mark) marks.set(row.id, mark);
+    }
     const cost = claudeTurnCostEstimate(
       pool.flatMap((row) =>
         parseTurnCostSamples(row.metadata?.[CLAUDE_TURN_COSTS_METADATA_KEY]),
       ),
     );
-    const members = pool.map((row) => ({
-      ...claudePoolMemberFromMetadata(row.id, row.metadata, t),
-      reserved: claudePoolReservedAmount(reservations.get(row.id) ?? {}),
-    }));
+    const members = pool.map((row) => {
+      const { refused: _, ...member } = claudePoolMemberFromMetadata(
+        row.id,
+        row.metadata,
+        t,
+      );
+      const mark = marks.get(row.id);
+      return {
+        ...member,
+        reserved: claudePoolReservedAmount(reservations.get(row.id) ?? {}),
+        ...(mark ? { retry_at: claudeRefusedRetryAt(mark, turn, t) } : {}),
+      };
+    });
     const pick =
       pool.length === 0
         ? undefined
@@ -219,6 +268,14 @@ export async function pickClaudePool(
     let result: ClaudePoolPickResult;
     if (!pick) {
       result = { empty: true };
+    } else if (!("credential_id" in pick) && marks.size === pool.length) {
+      // Nothing but refused ones: only their owner can help, or a retry.
+      result = {
+        empty: true,
+        ...(pick.hold_until != null
+          ? { retry_at: new Date(pick.hold_until).toISOString() }
+          : {}),
+      };
     } else if (!("credential_id" in pick)) {
       result = {
         ...(pick.hold_until != null
@@ -237,6 +294,17 @@ export async function pickClaudePool(
           expires: t + CLAUDE_POOL_RESERVATION_MS,
         },
       });
+      const mark = marks.get(pick.credential_id);
+      if (mark)
+        // This conversation tries it again (its admission and its dispatch
+        // each pick); the others wait for how that ends.
+        set(pick.credential_id, CLAUDE_POOL_REFUSED_METADATA_KEY, {
+          ...mark,
+          trial: {
+            turn,
+            until: new Date(t + CLAUDE_REFUSED_TRIAL_MS).toISOString(),
+          },
+        } satisfies ClaudeRefusedMark);
       const picked = label(byId.get(pick.credential_id));
       result = {
         credential_id: pick.credential_id,
@@ -244,10 +312,12 @@ export async function pickClaudePool(
         ...(current_label ? { current_label } : {}),
       };
     }
-    const updates: MetadataUpdate[] = [];
-    for (const [id, values] of changed)
-      for (const [key, value] of Object.entries(values))
-        updates.push({ id, key, value });
-    return { result, updates };
+    if (marks.size)
+      result = {
+        ...result,
+        reconnect: [...marks.keys()].slice(0, MAX_RECONNECT_IDS),
+      };
+    if (renewed) result = { ...result, renewed: true };
+    return { result, updates: updates() };
   });
 }

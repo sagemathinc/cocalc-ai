@@ -783,12 +783,18 @@ describe("Auto (the Claude subscription pool)", () => {
     failWith,
     picker = jest.fn(async () => picks.shift() ?? {}),
     previous,
+    movedBefore,
+    pinned,
   }: {
     picks: any[];
     failWith?: () => Error;
     picker?: jest.Mock;
     /** The subscription the conversation's previous turn ran on. */
     previous?: string;
+    /** How often this turn already moved on from a refused sign-in. */
+    movedBefore?: number;
+    /** On one chosen subscription, not Auto. */
+    pinned?: boolean;
   }) {
     setClaudePoolPicker(picker);
     const previousEnabled = process.env.COCALC_ACP_HARNESSES;
@@ -820,7 +826,7 @@ describe("Auto (the Claude subscription pool)", () => {
         credentialId: A,
       },
     });
-    const request = { ...base, harness_pool: {} };
+    const request = pinned ? base : { ...base, harness_pool: {} };
     if (previous) {
       const earlier = enqueueAcpJob({
         ...request,
@@ -840,7 +846,35 @@ describe("Auto (the Claude subscription pool)", () => {
         )
         .run(Date.now() - 60_000, Date.now() - 30_000, earlier.op_id);
     }
+    let parent: string | undefined;
+    for (let i = 1; i < (movedBefore ?? 0); i++) {
+      const earlier = enqueueAcpJob({
+        ...request,
+        chat: {
+          ...request.chat!,
+          parent_message_id: `user-moved-${i}`,
+          message_id: `assistant-moved-${i}`,
+        },
+      });
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET state = 'error', recovery_reason = 'sign-in refused, moved', recovery_parent_op_id = ?, started_at = ?, finished_at = ? WHERE op_id = ?",
+        )
+        .run(
+          parent ?? null,
+          Date.now() - 60_000,
+          Date.now() - 30_000,
+          earlier.op_id,
+        );
+      parent = earlier.op_id;
+    }
     const job = enqueueAcpJob(request);
+    if (movedBefore)
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET recovery_reason = 'sign-in refused, moved', recovery_parent_op_id = ? WHERE op_id = ?",
+        )
+        .run(parent ?? null, job.op_id);
     const syncdb = makeSyncdb([
       {
         event: "chat-thread-config",
@@ -998,6 +1032,144 @@ describe("Auto (the Claude subscription pool)", () => {
     expect(
       Math.abs(Number(held[0].available_at) - (hold_until + 60_000)),
     ).toBeLessThan(10_000);
+  });
+
+  const ref = (id: string) => `Claude subscription ${id.slice(0, 8)}`;
+  const refused = () =>
+    withTurnFailure(new Error("Claude could not process this message."), {
+      kind: "sign-in",
+      credential_id: A,
+    });
+  const content = (held: any[]) =>
+    `${(decodeAcpJobRequest(held[0]).chat as any).user_message_content}`;
+
+  it("continues at once on another subscription when Claude refuses one's sign-in", async () => {
+    const { before, held, picker, evaluate, job } = await runPoolTurn({
+      picks: [
+        { credential_id: A, label: "max-a" },
+        {
+          credential_id: B,
+          label: "max-b",
+          current_label: "max-a",
+          reconnect: [A],
+        },
+      ],
+      failWith: refused,
+    });
+    expect(picker).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        refused: { credential_id: A, started_ms_ago: expect.any(Number) },
+      }),
+    );
+    // The error itself names it, not only the activity log.
+    expect(`${job.error}`).toContain(
+      `Claude refused the sign-in of ${ref(A)}.`,
+    );
+    // Not sent again: one continuation, told what happened.
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).not.toBe("sign-in hold");
+    expect(Number(held[0].available_at ?? before)).toBeLessThan(
+      before + 10_000,
+    );
+    const resumed = decodeAcpJobRequest(held[0]);
+    expect(resumed.harness_credential).toMatchObject({ credentialId: B });
+    expect(`${resumed.prompt}`).toMatch(/It had not run any tools/);
+    expect(content(held)).toContain(
+      `Claude refused the sign-in of ${ref(A)}: continuing on ${ref(B)}. Auto leaves the refused one out; reconnect it`,
+    );
+    // All collaborators read these: never the owner's name for it.
+    for (const text of [job.error, content(held), resumed.prompt])
+      expect(`${text}`).not.toMatch(/max-[ab]/);
+  });
+
+  it("ends a turn on one chosen subscription with an error that says which", async () => {
+    const { held, picker, job } = await runPoolTurn({
+      pinned: true,
+      picks: [],
+      failWith: refused,
+    });
+    expect(picker).not.toHaveBeenCalled();
+    expect(held).toHaveLength(0);
+    expect(`${job.error}`).toContain(
+      `Claude refused the sign-in of ${ref(A)}.`,
+    );
+  });
+
+  it("pauses with one message naming them when Claude refuses every one", async () => {
+    const { before, held } = await runPoolTurn({
+      picks: [
+        { credential_id: A, label: "max-a" },
+        { empty: true, reconnect: [A, B] },
+      ],
+      failWith: refused,
+    });
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(Number(held[0].available_at)).toBeGreaterThan(before + 3600_000);
+    expect(content(held)).toContain(
+      `Claude refused the sign-in of ${ref(A)}, ${ref(B)}. Reconnect one of them`,
+    );
+  });
+
+  it("tries again by itself when the home bay says when", async () => {
+    const retry = Date.now() + 10 * 60_000;
+    const { held } = await runPoolTurn({
+      picks: [
+        { credential_id: A },
+        {
+          empty: true,
+          reconnect: [A],
+          retry_at: new Date(retry).toISOString(),
+        },
+      ],
+      failWith: refused,
+    });
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(Math.abs(Number(held[0].available_at) - retry)).toBeLessThan(10_000);
+  });
+
+  it("does not walk through every subscription when each is refused", async () => {
+    // This turn already moved on twice for that reason.
+    const { held } = await runPoolTurn({
+      picks: [{ credential_id: A }, { credential_id: B }],
+      failWith: refused,
+      movedBefore: 2,
+    });
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(Number(held[0].available_at)).toBeGreaterThan(Date.now() + 60_000);
+    expect(content(held)).toContain("of 3 subscriptions in Auto in a row");
+  });
+
+  it("does not start a turn when every one is known to need reconnecting", async () => {
+    const none = { empty: true, reconnect: [A] };
+    const { evaluate, held, job } = await runPoolTurn({ picks: [none, none] });
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(`${job.error}`).toContain(`Claude refused the sign-in of ${ref(A)}`);
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+  });
+
+  it("never goes straight back to the refused one, unless it was reconnected", async () => {
+    // A home bay from before the "refused" field picks it again.
+    const old = await runPoolTurn({
+      picks: [{ credential_id: A }, { credential_id: A }],
+      failWith: refused,
+    });
+    expect(old.held[0].recovery_reason).toBe("sign-in hold");
+  });
+
+  it("goes on with it when it was reconnected meanwhile", async () => {
+    const { held } = await runPoolTurn({
+      picks: [
+        { credential_id: A },
+        { credential_id: A, label: "max-a", renewed: true },
+      ],
+      failWith: refused,
+    });
+    expect(held[0].recovery_reason).not.toBe("sign-in hold");
+    expect(content(held)).toContain("reconnected since");
   });
 
   it("runs on the admitted subscription when the home bay cannot answer", async () => {

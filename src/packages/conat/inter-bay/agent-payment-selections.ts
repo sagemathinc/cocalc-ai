@@ -59,6 +59,10 @@ export interface ClaudePoolPickRequest {
   /** A turn on this subscription just hit its limit (resets_at in seconds,
    * as Claude reports it). */
   limited?: { credential_id: string; resets_at?: number };
+  /** Claude just refused this subscription's sign-in, in a turn that started
+   * `started_ms_ago`: skipped until it is reconnected. A home bay from before
+   * this field ignores it, so it may pick the same one again. */
+  refused?: { credential_id: string; started_ms_ago?: number };
   /** Per-turn 5-hour usage observed since the last pick (fractions). */
   turn_costs?: Array<{ credential_id: string; cost: number }>;
 }
@@ -72,8 +76,16 @@ export interface ClaudePoolPickResult {
    * which one (a new turn is admitted on it, then held). */
   hold_until?: string;
   next_credential_id?: string;
-  /** The pool has no subscription. */
+  /** The pool has no subscription that can be used. */
   empty?: true;
+  /** Ids of the pooled subscriptions Claude refuses. Not their names: the
+   * host writes this into the chat, which all collaborators read. */
+  reconnect?: string[];
+  /** With `empty`: when one of those may be tried again (ISO time). */
+  retry_at?: string;
+  /** The `refused` subscription was reconnected after that turn started, so
+   * it was not marked. */
+  renewed?: true;
 }
 
 export interface AgentPaymentSelectionsApi {

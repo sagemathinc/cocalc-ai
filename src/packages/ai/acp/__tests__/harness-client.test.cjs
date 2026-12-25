@@ -16,6 +16,7 @@ const {
   resolveSessionLoadTimeoutMs,
 } = require("../../dist/acp/harness-client.js");
 const { parseAcpHarnessProfile } = require("@cocalc/util/ai/runtime");
+const { turnFailureOf } = require("@cocalc/conat/ai/acp/turn-outcome");
 const { HarnessAgent } = require("../../dist/acp/harness-agent.js");
 const { setAgentTurnUsageRecorder } = require("../../dist/acp/turn-usage.js");
 const {
@@ -3493,6 +3494,41 @@ for (const kind of ["server_error", "overloaded"])
     );
     assert.ok(JSON.stringify(events).includes("Send the report"));
   });
+for (const [kind, signIn] of [
+  ["revoked", true],
+  // A gateway or firewall: reconnecting would not help.
+  ["forbidden", false],
+]) {
+  test(`a prompt Claude refuses (${kind}) says whether to reconnect`, async (t) => {
+    const client = await start(
+      t,
+      ["--claude-adapter", "--subscription-status"],
+      undefined,
+      [],
+      undefined,
+      undefined,
+      {},
+      true,
+    );
+    await client.open();
+    await assert.rejects(
+      client.prompt(`reject-${kind}`, async () => {}),
+      (error) => {
+        assert.equal(
+          turnFailureOf(error)?.kind,
+          signIn ? "sign-in" : undefined,
+        );
+        if (signIn) {
+          assert.equal(typeof turnFailureOf(error).credential_id, "string");
+          assert.match(error.message, /reconnect your Claude subscription/);
+          assert.match(error.message, /Check the agent activity/);
+        } else assert.doesNotMatch(error.message, /reconnect/i);
+        assert.doesNotMatch(error.message, /secret/);
+        return true;
+      },
+    );
+  });
+}
 test("an agent process killed mid-turn is reported as killed, not as a generic rejection", async (t) => {
   const client = await start(t);
   await client.open();

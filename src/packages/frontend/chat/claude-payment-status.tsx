@@ -83,7 +83,7 @@ export function clearClaudeCredentialsForTests(): void {
 }
 
 // The selected account credential's row, kept current as the list changes.
-function useClaudeCredential(
+export function useClaudeCredential(
   credentialId: string | undefined,
 ): ExternalCredentialInfo | undefined {
   const [row, setRow] = useState<ExternalCredentialInfo>();
