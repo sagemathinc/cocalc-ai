@@ -62,6 +62,7 @@ import {
   stopAcpFenceResumesForThread,
   setAcpJobState,
   removeRetiredAutomationJobs,
+  sweepRetiredAutomationJobs,
   previousThreadSubscriptionCredentialId,
   setAcpJobHarnessCredential,
 } from "../../sqlite/acp-jobs";
@@ -137,8 +138,11 @@ describe("the subscription a conversation's previous turn ran on", () => {
     } as any);
   const start = (op_id: string, at: number) =>
     getAcpDatabase()
-      .prepare("UPDATE acp_jobs SET started_at = ? WHERE op_id = ?")
-      .run(at, op_id);
+      .prepare(
+        `UPDATE acp_jobs SET state = 'completed', started_at = ?,
+           finished_at = ? WHERE op_id = ?`,
+      )
+      .run(at, at + 500, op_id);
   const where = {
     project_id: "00000000-1000-4000-8000-000000000000",
     account_id: "00000000-1000-4000-8000-000000000001",
@@ -198,10 +202,93 @@ describe("the subscription a conversation's previous turn ran on", () => {
     expect(previousThreadSubscriptionCredentialId(where)).toBe("D");
     expect(setAcpJobHarnessCredential("missing", sub("E"))).toBe(false);
   });
+
+  it("is the running turn's, before any finished one's", () => {
+    const [one, two] = [turn(1, sub("A")), turn(2, sub("B"))];
+    start(one.op_id, 1000);
+    start(two.op_id, 2000);
+    getAcpDatabase()
+      .prepare(
+        "UPDATE acp_jobs SET state = 'running', finished_at = NULL WHERE op_id = ?",
+      )
+      .run(two.op_id);
+    expect(previousThreadSubscriptionCredentialId(where)).toBe("B");
+  });
+
+  // turn n of the chat, finished in this order
+  const finished = (n: number, request_json: string) =>
+    getAcpDatabase()
+      .prepare(
+        `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
+           user_message_id, assistant_message_id, assistant_message_date, state,
+           request_json, created_at, updated_at, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01', 'completed', ?, 0, 0, ?, ?)`,
+      )
+      .run(
+        `op-${n}`,
+        where.project_id,
+        where.account_id,
+        where.path,
+        where.thread_id,
+        `u-${n}`,
+        `op-${n}`,
+        request_json,
+        n * 10,
+        n * 10 + 5,
+      );
+
+  it("considers the latest twenty turns, the running one among them", () => {
+    const now = turn(1);
+    getAcpDatabase()
+      .prepare(
+        "UPDATE acp_jobs SET state = 'running', started_at = 9999 WHERE op_id = ?",
+      )
+      .run(now.op_id);
+    finished(1, JSON.stringify({ harness_credential: sub("A") }));
+    for (let n = 2; n <= 19; n += 1) finished(n, "{}");
+    expect(previousThreadSubscriptionCredentialId(where)).toBe("A");
+    // one more, and A is the 21st, or the 20th without the running one
+    finished(20, "{}");
+    expect(previousThreadSubscriptionCredentialId(where)).toBeUndefined();
+    const others = { ...where, exclude_op_id: now.op_id };
+    expect(previousThreadSubscriptionCredentialId(others)).toBe("A");
+    finished(21, "{}");
+    expect(previousThreadSubscriptionCredentialId(others)).toBeUndefined();
+  });
+
+  it("parses only the newest turns' requests, in a long chat", () => {
+    const db = getAcpDatabase();
+    // Reading any of these fails: they aren't valid JSON.
+    for (let n = 1; n <= 300; n += 1) finished(n, "{");
+    // twenty turns, none on a subscription: no 21st is read
+    for (let n = 301; n <= 320; n += 1) finished(n, "{}");
+    expect(previousThreadSubscriptionCredentialId(where)).toBeUndefined();
+    // the newest one ran on a subscription: no second is read
+    finished(321, "{");
+    finished(322, JSON.stringify({ harness_credential: sub("A") }));
+    const prepare = jest.spyOn(db, "prepare");
+    expect(previousThreadSubscriptionCredentialId(where)).toBe("A");
+    const statements = prepare.mock.calls.map(([sql]) => sql);
+    prepare.mockRestore();
+    const plans = statements.map((sql) =>
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all()
+        .map((row: any) => row.detail)
+        .join("; "),
+    );
+    expect(plans).toHaveLength(2);
+    expect(plans[0]).toMatch(/SEARCH acp_jobs USING INDEX \w+ \(.*state=\?/);
+    // in the index's order: a sort would read the whole thread first
+    expect(plans[1]).toMatch(
+      /SEARCH acp_jobs USING INDEX acp_jobs_thread_finished_account_idx \(project_id=\? AND path=\? AND thread_id=\? AND account_id=\?/,
+    );
+    expect(plans[1]).not.toMatch(/TEMP B-TREE/);
+  });
 });
 
 describe("retired thread automations", () => {
-  it("drops their jobs and settings so nothing runs, recovers or retries them", () => {
+  it("drops their jobs and settings so nothing runs, recovers or retries them", async () => {
     const keep = enqueueAcpJob(
       makeRequest({
         userMessageId: "human-1",
@@ -210,36 +297,152 @@ describe("retired thread automations", () => {
       }),
     );
     const db = getAcpDatabase();
-    const legacy = (op_id: string, request: object) =>
+    const legacy = (
+      op_id: string,
+      request: object,
+      state = "queued",
+      recovery_code: string | null = null,
+    ) =>
       db
         .prepare(
           `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
              user_message_id, assistant_message_id, assistant_message_date,
-             state, request_json, created_at, updated_at)
-           VALUES (?, 'p', 'a', 'x.chat', 't', ?, ?, '2026-01-01', 'queued', ?, 0, 0)`,
+             state, recovery_code, request_json, created_at, updated_at)
+           VALUES (?, 'p', 'a', 'x.chat', 't', ?, ?, '2026-01-01', ?, ?, ?, 0, 0)`,
         )
-        .run(op_id, `u-${op_id}`, op_id, JSON.stringify(request));
+        .run(
+          op_id,
+          `u-${op_id}`,
+          op_id,
+          state,
+          recovery_code,
+          JSON.stringify(request),
+        );
     legacy("command-1", { request_kind: "command", command: "date" });
     legacy("scheduled-1", {
       request_kind: "codex",
       prompt: "daily summary",
       chat: { automation_id: "automation-1" },
     });
+    legacy("done-1", { request_kind: "command" }, "completed");
+    legacy("retry-1", { request_kind: "command" }, "error", "retry");
+    legacy("fence-1", { request_kind: "command" }, "error", "fence:stopped");
+    legacy("human-done", { prompt: "hi" }, "completed");
+    legacy("human-retry", { prompt: "hi" }, "error", "retry");
+    legacy("human-fence", { prompt: "hi" }, "error", "fence:stopped");
+    // (as decoding it fails too, it is left as it is)
+    db.prepare(
+      "UPDATE acp_jobs SET request_json='{' WHERE op_id='human-done'",
+    ).run();
     db.exec("CREATE TABLE IF NOT EXISTS acp_automations (automation_id TEXT)");
-    removeRetiredAutomationJobs(db);
-    expect(
-      db
-        .prepare("SELECT op_id FROM acp_jobs ORDER BY op_id")
-        .all()
-        .map((row: any) => row.op_id),
-    ).toEqual([keep.op_id]);
-    expect(
+    const ids = (rows: any[]) => rows.map((row) => row.op_id).sort();
+    const left = () => ids(db.prepare("SELECT op_id FROM acp_jobs").all());
+    const settings = () =>
       db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type='table' AND name='acp_automations'",
         )
-        .all(),
-    ).toEqual([]);
+        .all();
+
+    // at the start: what could run
+    removeRetiredAutomationJobs(db);
+    const kept = ["human-done", "human-fence", "human-retry", keep.op_id];
+    expect(left()).toEqual([...kept, "done-1", "fence-1", "retry-1"].sort());
+    // and nothing recovers the rest
+    expect(ids(listAcpJobsWithRecoveryIntent())).toEqual(["human-retry"]);
+    expect(
+      ids(
+        listAcpJobsWithFenceIntent({ pendingMaxAgeMs: 0, resumingStaleMs: 0 }),
+      ),
+    ).toEqual(["human-fence"]);
+    expect(settings()).toHaveLength(1);
+
+    // once, in steps, in the background: the rest
+    expect(await sweepRetiredAutomationJobs({ stepMs: 0, pauseMs: 0 })).toBe(3);
+    expect(left()).toEqual(kept.sort());
+    expect(settings()).toEqual([]);
+  });
+
+  it("doesn't resend one that the sweep hasn't reached yet", () => {
+    const db = getAcpDatabase();
+    const model = "gpt-5.6-sol";
+    const error = `The '${model}' model is not supported when using Codex with a ChatGPT account.`;
+    const ended = (op_id: string, state: string, request: object) => {
+      const request_json = JSON.stringify({ config: { model }, ...request });
+      db.prepare(
+        `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
+           user_message_id, assistant_message_id, assistant_message_date,
+           state, error, request_json, created_at, updated_at)
+         VALUES (?, 'p', 'a', 'x.chat', 't', ?, ?, '2026-01-01', ?, ?, ?, 0, 0)`,
+      ).run(op_id, `u-${op_id}`, op_id, state, error, request_json);
+      const key = {
+        project_id: "p",
+        account_id: "a",
+        path: "x.chat",
+        thread_id: "t",
+        user_message_id: `u-${op_id}`,
+      };
+      const owner = { account_id: "a", thread_id: "t" };
+      return {
+        plain: key,
+        model: {
+          ...key,
+          modelRecovery: {
+            ...owner,
+            model: "gpt-5.6-terra",
+            expected_model: model,
+          },
+        },
+        payment: {
+          ...key,
+          fundingRecovery: {
+            ...owner,
+            expected_request: request_json,
+            payment_source: "account-api-key" as const,
+          },
+        },
+      };
+    };
+    const claim = () =>
+      claimNextQueuedAcpJobForThread({
+        project_id: "p",
+        path: "x.chat",
+        thread_id: "t",
+      });
+    const automation = { chat: { automation_id: "automation-1" } };
+    const command = ended("command", "canceled", { request_kind: "command" });
+    const scheduled = ended("scheduled", "error", automation);
+    expect(resendCanceledAcpJob(command.plain)?.state).toBe("canceled");
+    expect(resendCanceledAcpJob(scheduled.plain)?.state).toBe("error");
+    expect(resendCanceledAcpJob(scheduled.model)).toBeUndefined();
+    expect(resendCanceledAcpJob(scheduled.payment)).toBeUndefined();
+    expect(getAcpJobByOpId("command")?.state).toBe("canceled");
+    expect(getAcpJobByOpId("scheduled")?.state).toBe("error");
+    expect(claim()).toBeUndefined();
+
+    // a person's message is resent in each of these ways
+    for (const way of ["plain", "model", "payment"] as const) {
+      const human = ended(way, "error", { prompt: "hi" });
+      expect(resendCanceledAcpJob(human[way])?.state).toBe("queued");
+      expect(claim()?.op_id).toBe(way);
+      setAcpJobState({ op_id: way, state: "completed" });
+    }
+  });
+
+  it("reads finished jobs only while the automations' settings are there", async () => {
+    const db = getAcpDatabase();
+    db.exec("CREATE TABLE IF NOT EXISTS acp_automations (automation_id TEXT)");
+    const prepare = jest.spyOn(db, "prepare");
+    const reads = () =>
+      prepare.mock.calls.filter(([sql]) => sql.includes("rowid > ?")).length;
+    try {
+      await sweepRetiredAutomationJobs({ stepMs: 0, pauseMs: 0 });
+      expect(reads()).toBe(1);
+      await sweepRetiredAutomationJobs({ stepMs: 0, pauseMs: 0 });
+      expect(reads()).toBe(1);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 });
 

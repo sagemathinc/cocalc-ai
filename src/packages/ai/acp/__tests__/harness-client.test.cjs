@@ -1106,17 +1106,17 @@ test("in the project, a session moved from the controller gets the project's ins
 
 test("a session whose process stopped mid-turn is told so with its next resumed turn, once", async (t) => {
   // The host's marks (sessionOpenTurns): a turn the agent never ended.
-  const open = new Set();
+  const open = new Map();
   const calls = [];
   let unreadable = false;
   const sessionOpenTurns = {
-    isOpen: (id) => {
+    get: (id) => {
       if (unreadable) throw Error("SQLITE_BUSY");
-      return open.has(id);
+      return open.get(id);
     },
-    open: (id) => {
-      calls.push(["open", id]);
-      open.add(id);
+    set: (id, turn) => {
+      calls.push([turn, id]);
+      open.set(id, turn);
     },
     close: (id) => {
       calls.push(["close", id]);
@@ -1183,7 +1183,7 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
 
   // Never before a native command (it must come first); a store that can't
   // be read claims nothing; a new session has no previous turn.
-  open.add("fixture-session");
+  open.set("fixture-session", "open");
   const native = await client("fixture-session");
   assert.ok(!(await text(native, "/compact")).startsWith("[CoCalc note]"));
   await native.dispose();
@@ -1192,10 +1192,82 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
   assert.equal(await text(unknown), "hello");
   await unknown.dispose();
   unreadable = false;
-  open.add("fixture-session");
+  open.set("fixture-session", "open");
   const fresh = await client(undefined);
   assert.equal(await text(fresh), "hello");
   await fresh.dispose();
+});
+
+test("a turn cut off because the agent's program ended is not a person's Stop", async (t) => {
+  const { interruptedTurnPrompt } = require("../../dist/acp/harness-client");
+  let mark;
+  const sessionOpenTurns = {
+    get: () => mark,
+    set: (_id, turn) => (mark = turn),
+    close: () => (mark = undefined),
+  };
+  const client = async (...flags) =>
+    await inProjectProofClient(
+      t,
+      ["--subscription-status", ...flags],
+      { hostSubscriptionIdentity: hostProof(), sessionOpenTurns },
+      "fixture-session",
+    );
+
+  // SIGTERM in the middle of a tool call: "cancelled", though nobody asked.
+  const ended = await client();
+  let output = "";
+  await assert.rejects(
+    ended.prompt("sigterm", async (event) => {
+      output += event.text ?? "";
+    }),
+    (error) => {
+      assert.equal(error.ended, true);
+      assert.equal(error.killed, false);
+      assert.equal(error.code, "outcome_unknown");
+      assert.match(error.message, /program ended while it was working/);
+      return true;
+    },
+  );
+  assert.equal(output, "working");
+  assert.equal(mark, "ended");
+  // The next turn says so, once.
+  const resumed = await client("--echo-prompt-start");
+  const events = [];
+  await resumed.prompt("hello", async (event) => events.push(event));
+  assert.match(events[0].text, /^\[CoCalc note\]/);
+  assert.equal(mark, undefined);
+  const note = interruptedTurnPrompt("ended");
+  assert.match(note, /had received no Stop for it/);
+  assert.match(note, /go on with your work/);
+  assert.doesNotMatch(note, /Do not resume/);
+
+  // The agent cancels a turn itself, and is still there: as before.
+  const alive = await client();
+  const began = Date.now();
+  const result = await alive.prompt("cancels-itself", async () => {});
+  assert.equal(result.stopReason, "cancelled");
+  assert.ok(Date.now() - began < 10_000);
+  assert.equal(mark, undefined);
+  await alive.dispose();
+
+  // A person's Stop, confirmed: the turn is over, and nothing is claimed.
+  const stopped = await client();
+  const run = stopped.prompt("hang", async () => stopped.cancel());
+  assert.equal((await run).stopReason, "cancelled");
+  assert.equal(mark, undefined);
+  await stopped.dispose();
+  // Not confirmed: the next turn says that a person pressed Stop.
+  const ignored = await client("--ignore-cancel");
+  await assert.rejects(ignored.prompt("hang", async () => ignored.cancel()));
+  assert.equal(mark, "stopped");
+  assert.match(interruptedTurnPrompt("stopped"), /the person pressed Stop/);
+  assert.match(interruptedTurnPrompt("stopped"), /Do not resume them/);
+  // CoCalc ends the agent (before it stops a project, say): not claimed.
+  mark = undefined;
+  const disposed = await client();
+  await assert.rejects(disposed.prompt("hang", async () => disposed.dispose()));
+  assert.equal(mark, "open");
 });
 
 test("in the project, a new session starts with the project's instructions recorded", async (t) => {
@@ -1893,6 +1965,33 @@ for (const [name, updates, expected, expectedFinal = expected] of [
     }
   });
 }
+
+test("thinking is streamed as deltas, with a blank line between two thoughts", async (t) => {
+  const { agent, request, events } = adapter(t);
+  const thought = (text, messageId) => ({
+    ...textChunk(text, messageId),
+    sessionUpdate: "agent_thought_chunk",
+  });
+  await agent.evaluate({
+    ...request,
+    prompt: `text-sequence:${JSON.stringify([
+      thought('It says "', "one"),
+      thought('busy".', "one"),
+      thought("Next.", "two"),
+      textChunk("Done.", "three"),
+    ])}`,
+  });
+  assert.deepEqual(
+    events
+      .filter((event) => event.event?.type === "thinking")
+      .map((event) => event.event),
+    ['It says "', 'busy".', "\n\nNext."].map((text) => ({
+      type: "thinking",
+      text,
+      delta: true,
+    })),
+  );
+});
 
 test("final response excludes intermediate commentary without losing the activity transcript", async (t) => {
   const { agent, request, events } = adapter(t);
@@ -2605,6 +2704,15 @@ test("agent adapter preserves permission policy events and cancellation stop rea
   assert.ok(
     events.some((event) => event.event?.data?.stopReason === "cancelled"),
   );
+  assert.ok(!events.some((event) => event.type === "summary"));
+});
+test("an agent whose program ended mid-turn isn't shown as interrupted by a person", async (t) => {
+  const { agent, request, events } = adapter(t);
+  await assert.rejects(
+    agent.evaluate({ ...request, prompt: "sigterm" }),
+    (error) => error.ended === true,
+  );
+  assert.ok(!events.some((event) => event.event?.kind === "stop"));
   assert.ok(!events.some((event) => event.type === "summary"));
 });
 test("normal completion after interruption is uncertain, not a successful summary", async (t) => {

@@ -22,8 +22,10 @@ export interface ComputeResourceNotice {
   action: "stop" | "delete";
   /** scheduled: it will be deleted, as its owner's account, or the course that paid for
    * it, can't pay for it. Only this has the fields down to no_reservation: for the
-   * owner's account no_funding (the reasons) and keep_days, for a course recipient */
-  phase: "requested" | "completed" | "scheduled";
+   * owner's account no_funding (the reasons) and keep_days, for a course recipient.
+   * unpaid: its owner's account can't pay for it, and there is no such date (with
+   * no_funding only) */
+  phase: "requested" | "completed" | "scheduled" | "unpaid";
   no_funding?: NoFundingReason[];
   /** how long it is kept after this notice at least. The home bay decides about the
    * date (see the receipt). */
@@ -38,11 +40,11 @@ export interface ComputeResourceNotice {
   reason?: "spot_price_above_max" | "no_funding";
 }
 
-/** Of a "scheduled" notice: when it was stored and the date that it says. The same
- * for each try to send it. */
+/** Of a "scheduled" or "unpaid" notice: when it was stored and the date that it says,
+ * if any. The same for each try to send it. */
 export interface ComputeResourceReceipt {
   delivered_at: string;
-  delete_at: string;
+  delete_at?: string;
 }
 
 export function lowCreditThreshold(

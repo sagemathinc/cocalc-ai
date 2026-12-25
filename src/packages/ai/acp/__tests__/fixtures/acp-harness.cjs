@@ -836,6 +836,18 @@ lineReader.on("line", (line) => {
         update("wrong", "another-session");
         return;
       }
+      if (text === "sigterm" || text === "cancels-itself") {
+        // claude-agent-acp ended by SIGTERM in the middle of a tool call: it
+        // cancels its turn, cleans up and exits with 0. Or it cancels a turn
+        // for another reason, and goes on.
+        update("working");
+        process.once("SIGTERM", () => {
+          result(message.id, { stopReason: "cancelled" });
+          setTimeout(() => process.exit(0), 100);
+        });
+        if (text === "sigterm") return process.kill(process.pid, "SIGTERM");
+        return result(message.id, { stopReason: "cancelled" });
+      }
       if (text === "hang") {
         pendingPrompt = message.id;
         update("working");

@@ -232,6 +232,7 @@ export class HarnessAgent implements AcpAgent {
       let activityText = "";
       let finalResponse = "";
       let lastMessageId: string | undefined;
+      let lastThoughtId: string | undefined;
       let toolBoundary = false;
       if (this.interrupted)
         throw new HarnessError(
@@ -296,9 +297,19 @@ export class HarnessAgent implements AcpAgent {
               event: { type: "message", text, delta: true },
             });
           } else if (event.type === "thinking") {
+            // Token deltas, like the message's; the blank line between two
+            // thoughts is put into the text.
+            const thoughtId = event.messageId || undefined;
+            const newThought =
+              thoughtId && lastThoughtId && thoughtId !== lastThoughtId;
+            lastThoughtId = thoughtId ?? lastThoughtId;
             await request.stream({
               type: "event",
-              event: { type: "thinking", text: event.text },
+              event: {
+                type: "thinking",
+                text: newThought ? `\n\n${event.text}` : event.text,
+                delta: true,
+              },
             });
           } else {
             if (

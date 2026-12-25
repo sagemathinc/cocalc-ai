@@ -38,9 +38,10 @@ export class ArtifactCatalogJournal {
     this.filename = filename;
     this.db = new DatabaseSync(filename);
     this.db.exec(`
+      -- First, so that switching to WAL already waits for another lock.
+      PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
-      PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS artifact_sources (
         project_id TEXT NOT NULL,
         chat_path TEXT NOT NULL,
