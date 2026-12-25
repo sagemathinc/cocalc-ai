@@ -140,7 +140,7 @@ it("removes unfinished jobs at the start, before anything can claim them", () =>
   ]);
 });
 
-it("reads neither table whole at the start", () => {
+it("reads neither table whole at the start or for the recovery polls", () => {
   const statements = new Set<string>();
   for (const method of ["prepare", "exec"] as const) {
     const actual = DatabaseSync.prototype[method] as any;
@@ -152,7 +152,10 @@ it("reads neither table whole at the start", () => {
       return actual.call(this, sql);
     } as any);
   }
-  start();
+  const { jobs: worker } = start();
+  worker.listAcpJobsWithFenceIntent({ pendingMaxAgeMs: 0, resumingStaleMs: 0 });
+  worker.listAcpJobsWithRecoveryIntent();
+  worker.listAcpJobsWithIntent("canceled", "x");
   jest.restoreAllMocks();
   const plans = [...statements]
     .filter((sql) => /^\s*(SELECT|UPDATE|DELETE)/.test(sql))
@@ -164,8 +167,9 @@ it("reads neither table whole at the start", () => {
         .map((row: any) => row.detail)
         .join("; "),
     );
-  // (the two clean-ups, the active sessions, and whether there is work)
-  expect(plans.length).toBeGreaterThanOrEqual(4);
+  // (the two clean-ups, the active sessions, whether there is work, and the
+  // three polls)
+  expect(plans.length).toBeGreaterThanOrEqual(7);
   for (const plan of plans) {
     expect(plan).toMatch(/SEARCH acp_(jobs|sessions) USING/);
     expect(plan).not.toMatch(/SCAN/);

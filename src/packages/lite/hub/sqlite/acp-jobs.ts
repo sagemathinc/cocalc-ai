@@ -1568,7 +1568,9 @@ export function listAcpJobsWithRecoveryIntent(limit = 100): AcpJobRow[] {
 
 /** Fence intents with work to do now, least recently attempted first: a
  * pending resume only until its chat shows the interruption (or it expires),
- * and a claimed resume only once its claim is stale. */
+ * and a claimed resume only once its claim is stale. A fence ends the jobs it
+ * marks, so only the ended ones are read: recovery_code lies behind the whole
+ * request, and a project host asks this every 30 seconds. */
 export function listAcpJobsWithFenceIntent({
   limit = 100,
   now = Date.now(),
@@ -1584,7 +1586,8 @@ export function listAcpJobsWithFenceIntent({
   return getAcpDatabase()
     .prepare(
       `SELECT * FROM ${TABLE}
-       WHERE (recovery_code IN (?, ?)
+       WHERE state IN ('canceled', 'interrupted', 'error')
+         AND (recovery_code IN (?, ?)
           OR (recovery_code = ? AND updated_at < ?)
           OR (recovery_code = ?
               AND (recovery_detail IS NULL OR finished_at < ?)))
