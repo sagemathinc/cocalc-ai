@@ -43,7 +43,7 @@ function text(notice: CloudHomeNotice): { title: string; body: string } {
     case "save-fails":
       return {
         title: "The files of your VM aren't being saved",
-        body: `The cloud /home of ${vm} isn't being saved.${reason} ${last} What changed since then is only on the VM. ${next} Until it works again, copy what you can't lose to your CoCalc project.`,
+        body: `The cloud /home of ${vm} isn't being saved.${reason} ${last} What changed since then is only on the VM, and is lost if its server fails. ${next} Until it works again, copy what you can't lose to your CoCalc project.`,
       };
     case "stop-waits":
       return unpaid

@@ -49,6 +49,7 @@ import {
   type HubHeadUnknown,
   type HubHeadVolume,
 } from "./hub-head";
+import { cloudHomeLimits } from "./limits";
 import { endUnpaidTime, lastGoodSaveAt, type SaveWaitsFor } from "./policy";
 import {
   sanitizeSbCloudText,
@@ -462,16 +463,19 @@ export class CloudVolumeRefusedError extends Error {
  * VM's starts, stops and deletion, and created only while the VM is meant to run
  * `instance` and its account isn't deleted.
  * Only on the account's home bay: elsewhere this bay's database doesn't say
- * whether the account is deleted. */
+ * whether the account is deleted, nor how many volumes it has. */
 export async function ensureCloudVolume({
   instance,
   placement,
+  limits = cloudHomeLimits,
 }: {
   /** the server that restores it */
   instance: string;
   /** where a NEW volume goes; asked only when it doesn't exist yet: an
    * existing one keeps the bucket recorded on its row */
   placement: () => Promise<{ bucket: string; region: string }>;
+  /** another one only in tests */
+  limits?: typeof cloudHomeLimits;
 }): Promise<CloudVolume> {
   const { vm_id, generation } = parseCloudHomeInstance(instance);
   const usable = (volume: CloudVolume) => {
@@ -482,21 +486,23 @@ export async function ensureCloudVolume({
   };
   const existing = await getVmCloudVolume(vm_id);
   if (existing) return usable(existing);
+  const { rows: owners } = await getPool().query(
+    "SELECT owner_account_id FROM compute_vms WHERE id=$1",
+    [vm_id],
+  );
+  const owner = owners[0]?.owner_account_id;
+  if (!owner) throw new CloudVolumeRefusedError("the VM is deleted");
   // (it may take a while: not while holding locks)
   const { bucket, region } = await placement();
   if (!bucket || !region) throw new Error("a cloud volume needs a bucket");
+  // (if nobody can tell, the reasons below come first)
+  const allowed = await limits(owner).catch((err: Error) => err);
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
     // The account's fence comes before any lock on a VM or a volume, as in all that
     // changes an account. Its deletion holds it until it is committed, so either
     // the deletion sees this volume, or this sees the deletion.
-    const { rows: owners } = await client.query(
-      "SELECT owner_account_id FROM compute_vms WHERE id=$1",
-      [vm_id],
-    );
-    const owner = owners[0]?.owner_account_id;
-    if (!owner) throw new CloudVolumeRefusedError("the VM is deleted");
     const fenced = {
       db: client,
       account_id: owner,
@@ -546,6 +552,19 @@ export async function ensureCloudVolume({
     );
     let volume = rows[0];
     if (!volume) {
+      // (the account's fence is held, so no other volume of theirs is made meanwhile)
+      if (allowed instanceof Error) throw allowed;
+      const { max_volumes } = allowed;
+      const { rows: counted } = await client.query(
+        `SELECT COUNT(*)::int AS volumes FROM compute_cloud_volumes
+          WHERE owner_account_id=$1 AND state <> 'deleting'`,
+        [owner],
+      );
+      if (counted[0].volumes >= max_volumes) {
+        throw new CloudVolumeRefusedError(
+          `the membership of the VM's owner allows ${max_volumes} cloud drives, and they have ${counted[0].volumes}. Delete a VM that isn't needed any more, with its /home`,
+        );
+      }
       const id = randomUUID();
       const role = "home";
       const { owning_bay_id } = vm;

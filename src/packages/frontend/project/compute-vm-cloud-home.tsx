@@ -247,7 +247,9 @@ function CloudHomeProblem({
                 : "So that nothing is lost, it runs on, and is charged. "}
             </>
           )}
-          {last} {!stop && "What changed since then is only on the VM. "}
+          {last}{" "}
+          {!stop &&
+            "What changed since then is only on the VM, and is lost if its server fails. "}
           {failing_since && (
             <>
               Saves have failed since <When date={failing_since} />.{" "}

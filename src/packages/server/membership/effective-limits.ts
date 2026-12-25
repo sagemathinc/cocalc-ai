@@ -205,6 +205,12 @@ export function normalizeMembershipEffectiveLimits(
     agent_memory_max_mb: normalizeNonNegativeInteger(
       usageLimits?.agent_memory_max_mb,
     ),
+    cloud_home_max_volumes: normalizeNonNegativeInteger(
+      usageLimits?.cloud_home_max_volumes,
+    ),
+    cloud_home_max_gb: normalizeNonNegativeInteger(
+      usageLimits?.cloud_home_max_gb,
+    ),
     blob_account_total_bytes: normalizeNonNegativeInteger(
       usageLimits?.blob_account_total_bytes,
     ),

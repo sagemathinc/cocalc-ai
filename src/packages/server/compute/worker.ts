@@ -65,6 +65,7 @@ import {
   withoutComputeWorkLease,
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
+import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
 import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
 import { recoverTerminalCourseVmFunding } from "./funding/vm-worker-recovery";
@@ -281,6 +282,8 @@ const COMPUTE_DELETED_BILLING_LOCK_KEY = "managed-compute-deleted-billing";
 const COMPUTE_LIVE_EGRESS_LOCK_KEY = "managed-compute-live-egress";
 const COMPUTE_DELETED_VOLUME_BILLING_LOCK_KEY =
   "managed-compute-deleted-volume-billing";
+const COMPUTE_CLOUD_HOME_NOTICES_LOCK_KEY =
+  "managed-compute-cloud-home-notices";
 const COMPUTE_RETAINED_COURSE_ALERT_LOCK_KEY =
   "managed-compute-retained-course-alert";
 const COMPUTE_LIVE_EGRESS_INTERVAL_MS = Math.min(
@@ -7465,6 +7468,8 @@ export function startComputeVmWorker(
   let deletedVolumeBillingRunning = false;
   let lastFundingMaintenance = 0;
   let lastVolumeFollowUps = 0;
+  let cloudHomeNoticesRunning = false;
+  let lastCloudHomeNotices = 0;
   let lastRestartRelease = 0;
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
@@ -7713,6 +7718,24 @@ export function startComputeVmWorker(
         )
         .finally(() => {
           deletedVolumeBillingRunning = false;
+        });
+    }
+    if (
+      !cloudHomeNoticesRunning &&
+      Date.now() - lastCloudHomeNotices >= 60_000
+    ) {
+      lastCloudHomeNotices = Date.now();
+      cloudHomeNoticesRunning = true;
+      // (one worker at a time, so that admins don't get the same alert from each)
+      void withSessionAdvisoryLock({
+        lockKey: COMPUTE_CLOUD_HOME_NOTICES_LOCK_KEY,
+        fn: tellCloudHomeOwners,
+      })
+        .catch((err) =>
+          logger.warn("telling owners about their cloud /home failed", { err }),
+        )
+        .finally(() => {
+          cloudHomeNoticesRunning = false;
         });
     }
     if (!volumeFundingRunning) {

@@ -3,6 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { CLOUD_HOME_DEFAULT_LIMITS } from "./cloud-home-limits";
+
 export type MembershipTierFieldCard =
   | "product"
   | "runtime"
@@ -1024,6 +1026,32 @@ export const MEMBERSHIP_TIER_FIELDS = [
     valueType: "number",
     risks: ["capacity", "abuse"],
     unit: "MB",
+    minimum: 0,
+    integer: true,
+  }),
+  field({
+    id: "usage_limits.cloud_home_max_volumes",
+    path: ["usage_limits", "cloud_home_max_volumes"],
+    card: "dedicated-hosts",
+    label: "VM cloud drives per account",
+    help: `Most cloud drives (a VM's /home in cloud storage) that one account may have, also of stopped VMs. Unset: ${CLOUD_HOME_DEFAULT_LIMITS.cloud_home_max_volumes}. A lower limit deletes none.`,
+    input: "integer",
+    valueType: "number",
+    risks: ["capacity", "abuse"],
+    unit: "drives",
+    minimum: 0,
+    integer: true,
+  }),
+  field({
+    id: "usage_limits.cloud_home_max_gb",
+    path: ["usage_limits", "cloud_home_max_gb"],
+    card: "dedicated-hosts",
+    label: "Size of a VM cloud drive",
+    help: `Most that the files in the /home of one VM may use on its disk. Unset: ${CLOUD_HOME_DEFAULT_LIMITS.cloud_home_max_gb}. Above it, /home isn't saved while the VM runs. It is still saved when the VM is stopped.`,
+    input: "integer",
+    valueType: "number",
+    risks: ["capacity", "abuse"],
+    unit: "GB",
     minimum: 0,
     integer: true,
   }),
