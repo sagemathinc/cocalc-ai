@@ -157,6 +157,7 @@ function harness(
   const createCalls: any[] = [];
   const deleteCalls: any[] = [];
   const saveCalls: any[] = [];
+  const decideCalls: any[] = [];
   const jsonLines: any[] = [];
   const machineCalls: any[] = [];
   const progressMessages: string[] = [];
@@ -232,6 +233,10 @@ function harness(
                   ssh_user: "user",
                   operating_system: "windows",
                 };
+              },
+              listHeldServers: async () => [{ vm_id: "held-1" }],
+              decideHeldServer: async (callOpts: any) => {
+                decideCalls.push(callOpts);
               },
               saveVmHome: async (callOpts: any) => {
                 saveCalls.push(callOpts);
@@ -338,6 +343,7 @@ function harness(
     createCalls,
     deleteCalls,
     saveCalls,
+    decideCalls,
     jsonLines,
     machineCalls,
     progressMessages,
@@ -1077,6 +1083,18 @@ describe("a cloud drive", () => {
       ],
     );
     assert.equal(process.exitCode, code);
+  });
+
+  it("whose server is held: an admin lists it and decides", async () => {
+    const list = await run("held-servers");
+    assert.deepEqual(list.callbackResults, [[{ vm_id: "held-1" }]]);
+    const { decideCalls } = await run(
+      "held-server-decide",
+      "held-1",
+      "--decision",
+      "keep",
+    );
+    assert.deepEqual(decideCalls, [{ vm_id: "held-1", decision: "keep" }]);
   });
 
   it("is saved when asked", async () => {
