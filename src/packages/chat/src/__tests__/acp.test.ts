@@ -1319,7 +1319,7 @@ describe("the pieces of one message", () => {
         `${text}\n\nStopped.`,
       );
       // the final response isn't shown a second time
-      const completed = [...log, summary(text)];
+      const completed = numbered([...log, summary(text)]);
       expect(getMountedIntermediateResponseBlocks(completed)).toEqual([]);
       expect(getMountedIntermediateResponseMarkdown(completed)).toBeUndefined();
     }
