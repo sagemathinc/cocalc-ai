@@ -25,6 +25,7 @@ import {
   HarnessRuntimeControl,
   qualifiedHarnessRuntime,
 } from "../harness-profile";
+import { requestAgentSettings } from "../agent-settings-request";
 import { listClaudeCredentials } from "../claude-payment-status";
 import {
   createMemoryPaymentApiForTests,
@@ -1482,4 +1483,30 @@ describe("the picker recovers when a turn reports another pin", () => {
     expect(screen.getAllByText("Opus 5.6").length).toBeGreaterThan(0);
     expect(onDiscover).toHaveBeenCalledTimes(1);
   });
+});
+
+test("a request for this conversation's settings opens them, once", async () => {
+  const runtime = customRuntime(draft, "/home/user");
+  const props = { compact: true, runtime, projectId: "project-a" };
+  const { unmount } = render(
+    <>
+      <HarnessRuntimeControl {...props} threadKey="thread-a" />
+      <HarnessRuntimeControl {...props} threadKey="thread-a" />
+      <HarnessRuntimeControl {...props} threadKey="thread-b" />
+    </>,
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
+  let taken: boolean | undefined;
+  act(() => {
+    taken = requestAgentSettings("project-a", "thread-c");
+  });
+  expect(taken).toBe(false);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  act(() => {
+    taken = requestAgentSettings("project-a", "thread-a");
+  });
+  expect(taken).toBe(true);
+  expect(await screen.findAllByRole("dialog")).toHaveLength(1);
+  unmount();
+  expect(requestAgentSettings("project-a", "thread-a")).toBe(false);
 });

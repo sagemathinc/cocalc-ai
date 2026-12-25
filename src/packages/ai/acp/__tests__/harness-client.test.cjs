@@ -893,6 +893,11 @@ async function inProjectProofClient(t, flags, extra, sessionId) {
   return client;
 }
 
+// a failed check never sends anyone to reconnect a subscription that is fine
+const TEMPORARY_CHECK =
+  /^(?!.*[Rr]econnect).*could not be checked just now.*send your message again/;
+const hubAnswer = (name) => Object.assign(Error("from the hub"), { name });
+
 test("in the project, a silent agent's turn runs on the host's proof for this turn, asked again each turn", async (t) => {
   const nonces = [];
   const client = await inProjectProofClient(t, [], {
@@ -920,10 +925,7 @@ for (const [label, flags] of [
     let revoked = false;
     const client = await inProjectProofClient(t, flags, {
       hostSubscriptionIdentity: async ({ nonce }) => {
-        if (revoked)
-          throw Error(
-            "Claude subscription credential is unavailable or revoked",
-          );
+        if (revoked) throw hubAnswer("CredentialRevokedError");
         return hostProof()({ nonce });
       },
     });
@@ -934,7 +936,7 @@ for (const [label, flags] of [
     const after = [];
     await assert.rejects(
       () => client.prompt("hello again", async (event) => after.push(event)),
-      /could not be verified for this turn/,
+      /was removed or can no longer be used.*Reconnect it/,
     );
     assert.ok(!after.some((event) => event.type === "message"));
   });
@@ -968,13 +970,13 @@ for (const [name, extra, flags, rejected] of [
     "a proof for another project",
     { hostSubscriptionIdentity: hostProof({ projectId: "project-b" }) },
     [],
-    /could not be verified for this turn/,
+    TEMPORARY_CHECK,
   ],
   [
     "a proof for another account",
     { hostSubscriptionIdentity: hostProof({ accountId: "account-b" }) },
     [],
-    /could not be verified for this turn/,
+    TEMPORARY_CHECK,
   ],
   [
     "a proof for another credential",
@@ -984,29 +986,56 @@ for (const [name, extra, flags, rejected] of [
       }),
     },
     [],
-    /could not be verified for this turn/,
+    TEMPORARY_CHECK,
   ],
   [
     "a proof for another turn (stale nonce)",
     { hostSubscriptionIdentity: hostProof({ nonce: "an-earlier-turn" }) },
     [],
-    /could not be verified for this turn/,
+    TEMPORARY_CHECK,
   ],
   [
     "a proof of another kind",
     { hostSubscriptionIdentity: hostProof({ kind: "controller" }) },
     [],
-    /could not be verified for this turn/,
+    TEMPORARY_CHECK,
   ],
   [
+    // only the error's type is the hub's answer, never its words
     "a host that cannot resolve the credential now",
     {
       hostSubscriptionIdentity: async () => {
-        throw Error("Claude subscription credential is unavailable or revoked");
+        throw Error("timeout: credential is unavailable or revoked");
       },
     },
     [],
-    /could not be verified for this turn/,
+    TEMPORARY_CHECK,
+  ],
+  [
+    "a host whose relay is closed",
+    { hostSubscriptionIdentity: async () => undefined },
+    [],
+    TEMPORARY_CHECK,
+  ],
+  [
+    "a credential the hub says is gone",
+    {
+      hostSubscriptionIdentity: async () => {
+        throw hubAnswer("CredentialRevokedError");
+      },
+    },
+    [],
+    /was removed or can no longer be used.*Reconnect it, or select another one/,
+  ],
+  [
+    "a credential the hub refuses to this project",
+    {
+      hostSubscriptionIdentity: async () => {
+        throw hubAnswer("CredentialAccessError");
+      },
+    },
+    [],
+    /^(?!.*[Rr]econnect).*This project may not use the Claude credential/,
   ],
   [
     "a valid proof with a different billing method reported by the agent",
@@ -3535,7 +3564,14 @@ test("internal rejection correlates stderr and nested error hints only in operat
         JSON.stringify({ error: error.message, events, records }),
         /private-|Bearer/,
       );
-      assert.doesNotMatch(error.message, /503|429|overloaded/);
+      // The ID is random and may contain "503" or "429": look at the rest,
+      // where a status would still be found.
+      const rest = error.message.replace(
+        / \[Diagnostic ID: [0-9a-f-]{36}\]$/,
+        "",
+      );
+      assert.ok(!rest.includes(id));
+      assert.doesNotMatch(rest, /503|429|overloaded/);
       return true;
     },
   );

@@ -63,6 +63,7 @@ import {
   needsClaudeSubscriptionSharingConfirm,
 } from "./claude-subscription-sharing";
 import { readClaudePoolSelection } from "./harness-credential-selection";
+import { rememberClaudeTurnCredential } from "./claude-turn-credential";
 
 let lastGeneratedAcpMessageMs = 0;
 const ACP_ACK_TIMEOUT_MS = 2 * 60 * 1000;
@@ -643,6 +644,18 @@ export async function processAcpLLM({
     if (paymentError) throw paymentError;
     await ensureChatStatePersisted();
     markCodexResponseTrace(user_message_id, "chat_state_persisted");
+    // Guidance joins a running turn, which may be paid by another choice.
+    if (claudeRuntime)
+      rememberClaudeTurnCredential({
+        accountId: redux.getStore("account")?.get("account_id"),
+        projectId: project_id,
+        messageId: user_message_id,
+        credentialId:
+          sendMode !== "immediate" &&
+          harnessCredential?.mode === "account-subscription"
+            ? harnessCredential.credentialId
+            : undefined,
+      });
     const acpRequest = {
       project_id,
       prompt: workingInput,

@@ -773,15 +773,18 @@ export async function fetchPaymentSelectionForSend(
   await reloadPaymentSelection(opts);
 }
 
-/** Fresh server read for one conversation. Never throws. */
+/**
+ * Fresh server read for one conversation. Never throws; false when the server
+ * did not answer, so the cached choice may be old.
+ */
 export async function reloadPaymentSelection(
   opts: Conversation,
-): Promise<void> {
+): Promise<boolean> {
   if (!forAccount(opts.accountId) || !opts.projectId || isDraft(opts.threadKey))
-    return;
+    return false;
   await whenSaved(key(opts.projectId, opts.threadKey!));
   const client = api();
-  if (!client) return;
+  if (!client) return false;
   const target = { project_id: opts.projectId, thread_id: opts.threadKey! };
   const startedAt = writeSeq;
   try {
@@ -791,9 +794,11 @@ export async function reloadPaymentSelection(
       startedAt,
     );
     emit();
+    return true;
   } catch (err) {
     // Fall back to the cached choice; the host revalidates at admission.
     console.warn("could not refresh agent payment selection", err);
+    return false;
   }
 }
 

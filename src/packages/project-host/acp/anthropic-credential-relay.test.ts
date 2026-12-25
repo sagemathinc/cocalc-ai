@@ -114,11 +114,25 @@ test("touching records use of the exact credential, and fails when it changed", 
     args: [{ project_id: PROJECT_ID, selector, credential_id: CREDENTIAL_ID }],
   });
   mockCallHub.mockResolvedValueOnce(false);
-  await expect(touchAnthropicAccountCredential(binding)).rejects.toThrow(
-    "unavailable or revoked",
+  await expect(touchAnthropicAccountCredential(binding)).rejects.toBeInstanceOf(
+    CredentialRevokedError,
   );
+});
+
+test("touching never calls a key revoked because the call failed", async () => {
   mockCallHub.mockRejectedValueOnce(Error("hub detail"));
-  await expect(touchAnthropicAccountCredential(binding)).rejects.toThrow(
-    "unavailable or revoked",
+  const failed = await touchAnthropicAccountCredential(binding).catch(
+    (err) => err,
+  );
+  expect(failed).not.toBeInstanceOf(CredentialRevokedError);
+  expect(failed.message).toMatch(/could not be checked just now/);
+  expect(failed.message).not.toMatch(/revoked|reconnect|hub detail/i);
+  mockCallHub.mockRejectedValueOnce(
+    Error(
+      "host is not authorized for this credential project - callHub: name='n'",
+    ),
+  );
+  await expect(touchAnthropicAccountCredential(binding)).rejects.toBeInstanceOf(
+    CredentialAccessError,
   );
 });

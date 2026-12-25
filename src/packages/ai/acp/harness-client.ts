@@ -144,6 +144,19 @@ export interface HarnessProcess {
 const HOST_SUBSCRIPTION_PROOF_TIMEOUT_MS = 10_000;
 
 /**
+ * Shown when the host has no proof for a turn. Only the hub's word that the
+ * credential is gone asks for a reconnect. The words matter: the chat's
+ * sign-in help (isClaudeSignInExpired) and turnFailureFromText read them.
+ */
+const HOST_IDENTITY_ERRORS = {
+  gone: "The Claude sign-in selected for this chat was removed or can no longer be used. Nothing was sent to Claude. Reconnect it, or select another one, in the agent settings.",
+  "not-allowed":
+    "This project may not use the Claude credential selected for this chat. Nothing was sent to Claude. Select another one in the agent settings.",
+  unknown:
+    "The Claude connection of this chat could not be checked just now. Nothing was sent to Claude. Wait a minute, then send your message again. If this keeps happening, report it to the site administrator.",
+} as const;
+
+/**
  * The host's answer for one turn: it resolved this account's subscription
  * credential for this project just now, and holds it behind the in-project
  * relay. A turn accepts it only when every field matches its own binding and
@@ -1138,9 +1151,8 @@ export class AcpHarnessClient {
   }
 
   /**
-   * Whether the host, asked now for this turn, resolves this binding's
-   * subscription credential behind the in-project relay. Only a subscription
-   * agent run in the project can pass; anything unclear is false.
+   * Whether the launcher can be asked, for each turn, to resolve this
+   * binding's subscription credential behind the in-project relay.
    */
   private inProjectHostCheck(): boolean {
     return (
@@ -1149,13 +1161,21 @@ export class AcpHarnessClient {
     );
   }
 
-  private async hostIdentityForThisTurn(): Promise<boolean> {
+  /**
+   * Asks the host now, for this turn. Only "proven" lets the turn run. "gone"
+   * and "not-allowed" are the hub's own answers; anything unclear (a failed or
+   * slow lookup, a proof that does not match) is "unknown".
+   */
+  private async hostIdentityForThisTurn(): Promise<
+    "proven" | "gone" | "not-allowed" | "unknown"
+  > {
     const read = this.process.hostSubscriptionIdentity;
-    if (typeof read !== "function" || !this.inProjectHostCheck()) return false;
+    if (typeof read !== "function" || !this.inProjectHostCheck())
+      return "unknown";
     const credentialId = (
       this.binding.credential as { credentialId?: unknown } | undefined
     )?.credentialId;
-    if (typeof credentialId !== "string" || !credentialId) return false;
+    if (typeof credentialId !== "string" || !credentialId) return "unknown";
     const nonce = randomUUID();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1168,16 +1188,22 @@ export class AcpHarnessClient {
           );
         }),
       ]);
-      return (
-        proof != null &&
+      return proof != null &&
         proof.kind === "in-project-relay" &&
         proof.projectId === this.binding.projectId &&
         proof.accountId === this.binding.accountId &&
         proof.credentialId === credentialId &&
         proof.nonce === nonce
-      );
-    } catch {
-      return false;
+        ? "proven"
+        : "unknown";
+    } catch (error) {
+      // By name: the classes are the launcher's (credential-http-relay.ts).
+      const name = (error as { name?: unknown } | undefined)?.name;
+      return name === "CredentialRevokedError"
+        ? "gone"
+        : name === "CredentialAccessError"
+          ? "not-allowed"
+          : "unknown";
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -1207,17 +1233,14 @@ export class AcpHarnessClient {
     // read goes to Anthropic directly, not through the relay, and a failed or
     // slow read reports nothing, so silence passes with the proof.
     if (this.inProjectHostCheck()) {
-      const proven = await this.hostIdentityForThisTurn();
+      const identity = await this.hostIdentityForThisTurn();
       if (this.canceled || this.disposed || this.failure)
         throw new HarnessError(
           "unavailable",
           "Claude startup was interrupted. No message was sent.",
         );
-      if (!proven)
-        throw new HarnessError(
-          "unavailable",
-          "Your Claude subscription could not be verified for this turn. No message was sent or billed. Retry; if this persists, reconnect in Claude settings.",
-        );
+      if (identity !== "proven")
+        throw new HarnessError("unavailable", HOST_IDENTITY_ERRORS[identity]);
       // With the relay's token the agent reports nothing or "none". An
       // "account" (from config in the project, say) is only what it
       // reports: billing goes through the relay with the host's credential.

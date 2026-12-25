@@ -9,6 +9,15 @@ import {
   sanitizeSharedCodexConfig,
   sendQueuedAcpTurnImmediately,
 } from "../acp-api";
+import { redux } from "@cocalc/frontend/app-framework";
+import type { AgentPaymentSelection } from "@cocalc/util/ai/agent-payment-selection";
+import * as sharing from "../claude-subscription-sharing";
+import { claudeTurnCredential } from "../claude-turn-credential";
+import { qualifiedHarnessRuntime } from "../harness-profile";
+import {
+  createMemoryPaymentApiForTests,
+  resetPaymentSelectionStoreForTests,
+} from "../payment-selection-store";
 
 const mockStreamAcp = jest.fn();
 const mockSteerAcp = jest.fn();
@@ -1431,6 +1440,114 @@ describe("queued ACP controls", () => {
     expect(actions.deleteMessage).toHaveBeenCalledWith(staleFailureReply);
     expect(actions.sendReply).not.toHaveBeenCalled();
     expect(acpState.get("message:user-msg-missing")).toBe("queue");
+  });
+});
+
+describe("which subscription a Claude request was sent with", () => {
+  const PROJECT = "00000000-0000-4000-8000-000000000001";
+  const CREDENTIAL = "00000000-0000-4000-8000-00000000000a";
+  const known = (messageId: string) =>
+    claudeTurnCredential({
+      accountId: "account-a",
+      projectId: PROJECT,
+      messageId,
+    });
+  let server: ReturnType<typeof createMemoryPaymentApiForTests>;
+  beforeEach(() => {
+    jest
+      .spyOn(redux, "getStore")
+      .mockReturnValue({
+        get: () => "account-a",
+        getIn: () => undefined,
+      } as any);
+    jest
+      .spyOn(sharing, "needsClaudeSubscriptionSharingConfirm")
+      .mockReturnValue(false);
+    server = createMemoryPaymentApiForTests();
+    resetPaymentSelectionStoreForTests(server);
+    mockStreamAcp.mockImplementation(async () => queuedAckStream());
+    mockSteerAcp.mockResolvedValue({ ok: true, state: "steered" });
+  });
+  afterEach(() => {
+    resetPaymentSelectionStoreForTests();
+    jest.restoreAllMocks();
+    jest.clearAllMocks();
+    resetAcpApiStateForTests();
+  });
+  const send = async (
+    messageId: string,
+    selection: AgentPaymentSelection,
+    sendMode?: "immediate",
+  ) => {
+    server.rows.set(`thread:${PROJECT}:thread-1:claude-code`, selection);
+    const state = new FakeAcpState();
+    const rows: any[] = [];
+    const actions: any = {
+      syncdb: {
+        commit: jest.fn(),
+        save: jest.fn(async () => {}),
+        set: jest.fn((row) => rows.push(row)),
+      },
+      store: {
+        get: (key) =>
+          ({ project_id: PROJECT, path: "x.chat", acpState: state })[key],
+        setState: jest.fn(),
+      },
+      chatStreams: new Set(),
+      getAllMessages: () => new Map(),
+      getThreadMetadata: () => ({
+        agent_runtime: qualifiedHarnessRuntime("claude-code", "/home/user"),
+      }),
+      getMessagesInThread: () => [],
+      getCodexConfig: jest.fn(),
+      sendReply: jest.fn(),
+    };
+    await processAcpLLM({
+      actions,
+      model: "acp-harness",
+      input: "hello",
+      sendMode,
+      message: {
+        event: "chat",
+        sender_id: "account-a",
+        date: new Date(12345),
+        message_id: messageId,
+        thread_id: "thread-1",
+        history: [
+          {
+            author_id: "account-a",
+            content: "hello",
+            date: new Date(12345).toISOString(),
+          },
+        ],
+      } as any,
+    });
+    expect(actions.sendReply).not.toHaveBeenCalled();
+    // never in the chat, which others read
+    expect(JSON.stringify(rows)).not.toContain(CREDENTIAL);
+  };
+  const subscription = {
+    version: 1,
+    provider: "claude-code",
+    mode: "account-subscription",
+    credential_id: CREDENTIAL,
+  } as const;
+
+  it("is known for a request sent here, and never for guidance or Auto", async () => {
+    await send("m1", subscription);
+    expect(mockStreamAcp.mock.calls[0][0].harness_credential).toMatchObject({
+      credentialId: CREDENTIAL,
+    });
+    expect(known("m1")).toBe(CREDENTIAL);
+    await send("m2", subscription, "immediate");
+    expect(mockSteerAcp).toHaveBeenCalledTimes(1);
+    expect(known("m2")).toBeUndefined();
+    await send("m1", {
+      version: 1,
+      provider: "claude-code",
+      mode: "subscription-pool",
+    });
+    expect(known("m1")).toBeUndefined();
   });
 });
 

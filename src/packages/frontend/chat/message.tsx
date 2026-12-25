@@ -144,8 +144,8 @@ import { CodexModelRecovery } from "./codex-model-recovery";
 import {
   ClaudeSignInRecovery,
   isClaudeSignInExpired,
-  useClaudeSubscriptionCredentialId,
 } from "./claude-sign-in-recovery";
+import { claudeTurnCredential } from "./claude-turn-credential";
 import { AcpPromptModal } from "./acp-prompt-modal";
 import {
   linkifyCommitHashes,
@@ -1189,17 +1189,12 @@ export default function Message({
             credentialId,
           })
       : undefined;
-  // A Claude subscription turn that failed on expired sign-in offers
-  // "Reconnect Claude" instead of the raw error.
-  const claudeSubscriptionCredentialId = useClaudeSubscriptionCredentialId(
-    threadMetadata?.agent_runtime?.profile?.id === "claude-code"
-      ? project_id
-      : undefined,
-    threadLookup.threadLookupKey,
-  );
+  // A Claude turn that failed on its sign-in offers help instead of the raw
+  // error, on every device and whatever is selected now.
   const claudeSignInExpired =
     showCodexErrorHelp &&
-    !!claudeSubscriptionCredentialId &&
+    !lite &&
+    threadMetadata?.agent_runtime?.profile?.id === "claude-code" &&
     isClaudeSignInExpired(renderedMessageValue);
   const acpDisplayName =
     threadMetadata?.agent_runtime?.profile?.id === "claude-code"
@@ -2281,21 +2276,26 @@ export default function Message({
   }
 
   function renderMessageBody({ message_class }) {
-    if (
-      claudeSignInExpired &&
-      project_id &&
-      threadLookup.threadLookupKey &&
-      claudeSubscriptionCredentialId
-    ) {
+    if (claudeSignInExpired && project_id && threadLookup.threadLookupKey) {
+      const requestId = parentMessageId(message);
+      const request = requestId
+        ? actions?.getMessageById(requestId)
+        : undefined;
       const canRetry =
         !!acpResubmitParentMessage &&
         sender_is_viewer(account_id, acpResubmitParentMessage);
       return (
         <ClaudeSignInRecovery
-          key={`${account_id}:${project_id}:${acpResubmitParentMessageId}`}
+          key={`${account_id}:${project_id}:${requestId}`}
           projectId={project_id}
           threadKey={threadLookup.threadLookupKey}
-          credentialId={claudeSubscriptionCredentialId}
+          credentialId={claudeTurnCredential({
+            accountId: account_id,
+            projectId: project_id,
+            messageId: requestId,
+          })}
+          own={!!request && sender_is_viewer(account_id, request)}
+          readOnly={read_only}
           details={renderedMessageValue}
           onRetry={canRetry ? resubmitToAgent : undefined}
         />
