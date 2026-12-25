@@ -35,17 +35,26 @@ const VISUALLY_HIDDEN: CSSProperties = {
 
 const PHASE_TEXT: Record<AcpTurnPhase, string> = {
   working: "Agent is working",
-  tool: "Agent is running a command or tool",
+  // Open does not mean started: it can still wait for an approval.
+  tool: "Agent is waiting for a command or tool",
   compacting: "Agent is summarizing its context",
 };
+
+const WAITS_FOR_TEXT = {
+  answer: "Agent is waiting for your answer",
+  action: "Agent is waiting for you",
+} as const;
 
 /** The time since the turn's last event, in words. */
 export function describeSignOfLife({
   phase = "working",
+  waitsFor,
   lastActivityAtMs,
   now,
 }: {
   phase?: AcpTurnPhase;
+  /** The person it waits for: then its silence is no fault. */
+  waitsFor?: keyof typeof WAITS_FOR_TEXT;
   lastActivityAtMs?: number;
   now: number;
 }): { text: string; stale: boolean } {
@@ -55,10 +64,10 @@ export function describeSignOfLife({
   const elapsed = formatElapsed(age);
   return {
     text:
-      phase === "working" && age >= SILENT_TURN_MS
+      phase === "working" && !waitsFor && age >= SILENT_TURN_MS
         ? `no sign of life for ${elapsed}`
         : `last sign of life ${elapsed} ago`,
-    stale: age >= STALE_ACTIVITY_MS,
+    stale: !waitsFor && age >= STALE_ACTIVITY_MS,
   };
 }
 
@@ -67,6 +76,7 @@ export function RunningTurnLine({
   startedAtMs,
   lastActivityAtMs,
   phase = "working",
+  waitsFor,
   liveStatus,
   onShowAnswer,
 }: {
@@ -74,6 +84,8 @@ export function RunningTurnLine({
   startedAtMs?: number;
   lastActivityAtMs?: number;
   phase?: AcpTurnPhase;
+  /** The turn cannot go on without this from the person. */
+  waitsFor?: keyof typeof WAITS_FOR_TEXT;
   liveStatus?: CodexLiveLogStatus;
   /** Scrolls to the agent's latest output. */
   onShowAnswer?: () => void;
@@ -84,7 +96,13 @@ export function RunningTurnLine({
     return () => clearInterval(timer);
   }, []);
   const start = resolveLiveRunStartMs({ startedAtMs, date });
-  const life = describeSignOfLife({ phase, lastActivityAtMs, now });
+  const life = describeSignOfLife({
+    phase,
+    waitsFor,
+    lastActivityAtMs,
+    now,
+  });
+  const doing = waitsFor ? WAITS_FOR_TEXT[waitsFor] : PHASE_TEXT[phase];
   const disconnected = liveStatus === "reconnecting" || liveStatus === "error";
   return (
     <div
@@ -105,10 +123,10 @@ export function RunningTurnLine({
     >
       {/* Only the phase is announced: the times change every second. */}
       <span role="status" style={VISUALLY_HIDDEN}>
-        {PHASE_TEXT[phase]}
+        {doing}
       </span>
       <span aria-hidden="true" style={{ fontWeight: 600 }}>
-        {PHASE_TEXT[phase]}
+        {doing}
       </span>
       <span>
         started{" "}
@@ -124,8 +142,8 @@ export function RunningTurnLine({
       {disconnected ? (
         <span style={{ color: UI_COLORS.warning }}>
           {liveStatus === "error"
-            ? "activity stream disconnected"
-            : "activity stream reconnecting"}
+            ? "activity stream disconnected, this may be out of date"
+            : "activity stream reconnecting, this may be out of date"}
         </span>
       ) : null}
       {onShowAnswer ? (

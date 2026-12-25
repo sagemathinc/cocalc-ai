@@ -385,7 +385,7 @@ export function describeLastActivity({
     // Say what a quiet turn is doing, like Claude Code's "Thinking…".
     const quiet = toolRunning || phase === "tool" ? "tool" : "thinking";
     return {
-      label: `${quiet === "tool" ? "Running a command" : "Thinking"} · ${formatElapsed(ageMs)}`,
+      label: `${quiet === "tool" ? "Waiting for a command or tool" : "Thinking"} · ${formatElapsed(ageMs)}`,
       ageMs,
       stale,
       quiet,

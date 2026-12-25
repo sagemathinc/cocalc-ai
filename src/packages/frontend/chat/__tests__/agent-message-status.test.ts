@@ -151,7 +151,7 @@ describe("describeLastActivity", () => {
         now: QUIET_ACTIVITY_MS,
         toolRunning: true,
       }).label,
-    ).toBe("Running a command · 0:10");
+    ).toBe("Waiting for a command or tool · 0:10");
   });
 });
 

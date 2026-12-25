@@ -41,6 +41,7 @@ import {
   readerItemAttention,
   readerItemThreadIndex,
   readerItemWaitsFor,
+  runningTurnWaitsFor,
   readerItemWorking,
 } from "./reader-item-log";
 import { readerItems, type ReaderItem } from "./reader-model";
@@ -3409,6 +3410,10 @@ export function ChatRoomThreadPanel({
           startedAtMs={selectedRunningAcpStartedAtMs}
           lastActivityAtMs={selectedRunningCodexActivity.lastActivityAtMs}
           phase={selectedRunningCodexActivity.phase}
+          waitsFor={runningTurnWaitsFor(
+            attentionRecords,
+            selectedRunningCodexDate,
+          )}
           liveStatus={selectedRunningCodexActivity.liveStatus}
           onShowAnswer={
             selectedRunningMessageId

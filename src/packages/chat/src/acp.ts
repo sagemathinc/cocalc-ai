@@ -860,14 +860,12 @@ export function getLiveResponseBlocks(
   let activeSegmentBaseText: string | undefined;
   let pendingGuidanceSplitBaseText: string | undefined;
   let pendingAgentBoundary:
-    | { baseText: string | undefined; strength: "hard" | "soft" }
-    | undefined;
+    { baseText: string | undefined; strength: "hard" | "soft" } | undefined;
   // Guidance that arrived while an agent message was being written. It is
   // shown once that message reaches a markdown block boundary (or ends), so
   // it never splits a sentence, list, or code block.
   let deferredGuidance:
-    | { items: typeof blocks; splitAt: number; blockIndex: number }
-    | undefined;
+    { items: typeof blocks; splitAt: number; blockIndex: number } | undefined;
   const flushDeferredGuidance = () => {
     if (deferredGuidance == null) return;
     blocks.push(...deferredGuidance.items);
@@ -1208,11 +1206,7 @@ function mergeProgressiveEventText({
 }
 
 type NormalizedTextRelation =
-  | "equal"
-  | "previous-prefix"
-  | "next-prefix"
-  | "different"
-  | "empty";
+  "equal" | "previous-prefix" | "next-prefix" | "different" | "empty";
 
 interface NormalizedTextCursor {
   text: string;
