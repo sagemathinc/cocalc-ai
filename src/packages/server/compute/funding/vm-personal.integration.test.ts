@@ -349,6 +349,7 @@ async function standaloneVolumeConsent() {
     lane: "prepaid" as const,
     cap_usd: "2",
     ends_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+    after_end: "kept" as const,
   };
   const opts = { account_id: f.student, terms, operation_id: randomUUID() };
   const preview = await previewVolumePersonalFunding(opts);
@@ -647,6 +648,211 @@ it("funds detached storage after VM deletion through proposal, approval, one cut
       }))!.committed_usd,
     ),
   ).toBe(0);
+});
+
+it("standalone storage can't be reviewed or approved with an earlier text, which said that the disk is deleted", async () => {
+  const f = await standaloneVolumeConsent();
+  const { after_end: _, ...terms } = f.terms;
+  const opts = { account_id: f.student, terms, operation_id: randomUUID() };
+  for (const request of [
+    () => previewVolumePersonalFunding(opts),
+    () => proposeVolumePersonalFunding(opts),
+    () =>
+      withFundingAccountTransaction(f.student, (db) =>
+        approvePersonalVolumeFunding({
+          db,
+          payer_account_id: f.student,
+          intent_id: f.consent.id,
+          terms,
+          review: f.review,
+        }),
+      ),
+  ])
+    await expect(request()).rejects.toThrow("make a new request");
+  await expect(
+    previewVolumePersonalFunding({
+      ...opts,
+      terms: { ...terms, after_end: "deleted" as any },
+    }),
+  ).rejects.toThrow("Invalid personal storage funding terms");
+});
+
+describe("the end of the agreement for a disk that its owner keeps without a VM", () => {
+  type Kept = Awaited<ReturnType<typeof keptAlone>>;
+  async function keptAlone(earlier = false) {
+    const f = await standaloneVolumeConsent();
+    const request = await approveStandalone(f);
+    if (earlier)
+      await getPool().query(
+        "UPDATE compute_vm_personal_consents SET terms=terms-'after_end' WHERE id=$1",
+        [f.consent.id],
+      );
+    const applied = await switchVolumePersonalFunding(request);
+    await requireCourseVolumeService(
+      (await getComputeVolumeById(f.volumeId))!,
+      true,
+    );
+    // (a VM of its owner's that uses it)
+    const vm = randomUUID();
+    await getPool().query(
+      "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state) VALUES ($1,$2,$3,$4,'ready','running')",
+      [vm, f.student, getConfiguredBayId(), f.volumeId],
+    );
+    return { ...f, request, applied, vm };
+  }
+  const read = async (f: Kept) => (await getComputeVolumeById(f.volumeId))!;
+  const consent = async (f: Kept) =>
+    (await getVolumePersonalFunding({
+      account_id: f.student,
+      volume_id: f.volumeId,
+    }))!;
+  const purchases = async (f: Kept) =>
+    (
+      await getPool().query(
+        `SELECT cost,cost_per_hour,period_start,period_end FROM purchases
+          WHERE account_id=$1 AND service='dedicated-host' AND description->>'host_id'=$2 ORDER BY period_start,id`,
+        [f.student, f.volumeId],
+      )
+    ).rows;
+  const work = async (f: Kept) =>
+    (
+      await getPool().query(
+        "SELECT * FROM compute_resource_work WHERE resource_id=ANY($1::uuid[]) AND state='queued'",
+        [[f.volumeId, f.vm]],
+      )
+    ).rows;
+  const look = async () => {
+    await enforceComputeVolumeFunding();
+    await enqueueCourseVolumeDeadlines();
+  };
+  const accounts = (f: Kept) => [f.payer, f.student];
+
+  it.each([
+    ["its end time", async (f: Kept) => await elapse(accounts(f), 30)],
+    [
+      "that it is cancelled",
+      async (f: Kept) => {
+        await clearVolumePersonalFunding({
+          ...f.request,
+          expected_version: f.applied.version,
+          operation_id: randomUUID(),
+        });
+        await elapse(accounts(f), 2);
+      },
+    ],
+    [
+      "an end time long before the first look at it",
+      async (f: Kept) => await elapse(accounts(f), 100 * 60),
+    ],
+  ])(
+    "%s: it is an ordinary one, charged from there, and its VM runs on",
+    async (_why, end) => {
+      const f = await keptAlone();
+      await look();
+      expect(publicVolumeFundingStatus(await read(f))).toMatchObject({
+        after_end: "kept",
+      });
+      for (const time of ["storage_delete_at", "storage_funded_until"])
+        expect(publicVolumeFundingStatus(await read(f))).not.toHaveProperty(
+          time,
+        );
+      expect((await read(f)).metadata.billing.course_funding.alone).toBe(
+        "kept",
+      );
+      expect(await endPersonalVolumeFunding(f.volumeId)).toBe(false);
+
+      await end(f);
+      const until = courseVolumeBinding(await read(f)).storage_delete_at;
+      // (one look ends it, the next opens its usual charge)
+      await look();
+      await look();
+      const volume = await read(f);
+      expect(volume.metadata.billing.course_funding).toBeUndefined();
+      expect(publicVolumeFundingStatus(volume)).toBeUndefined();
+      expect(volume).toMatchObject({
+        desired_state: "ready",
+        state: "ready",
+        funding_mode: "account-prepaid",
+      });
+      const { ended_at, started_at } =
+        volume.metadata.billing.past_course_funding;
+      expect(Date.parse(ended_at)).toBeLessThanOrEqual(Date.parse(until));
+      await enforceComputeVolumeFunding();
+      const queued = await work(f);
+      expect(queued.map((w) => [w.resource_id, w.action])).toEqual([
+        [f.volumeId, "funding_transition"],
+      ]);
+      await handleComputeWork(queued[0]);
+
+      const rows = await purchases(f);
+      const open = rows.filter((r) => !r.period_end);
+      expect(open.map((r) => r.period_start)).toEqual([new Date(ended_at)]);
+      expect(Number(open[0].cost_per_hour)).toBe(0.01);
+      const paid = rows
+        .filter((r) => r.period_end)
+        .reduce((n, r) => n + Number(r.cost), 0);
+      const agreed =
+        ((Date.parse(ended_at) - Date.parse(started_at)) / 3600_000) * 0.01;
+      expect(Math.abs(paid - agreed)).toBeLessThan(0.01);
+      expect((await read(f)).billing_state).toBe("storage");
+
+      expect((await getComputeVmById(f.vm))!.desired_state).toBe("running");
+      const {
+        rows: [hold],
+      } = await getPool().query(
+        "SELECT SUM(remaining_usd) AS held FROM account_funding_holds WHERE payer_account_id=$1",
+        [f.student],
+      );
+      expect(Number(hold.held)).toBe(0);
+      // the consent is closed too, and nothing changes any more
+      await closeEndedVolumePersonalConsents();
+      expect(await consent(f)).toMatchObject({
+        committed_usd: "0.0000000000",
+      });
+      expect(["cancelled", "expired"]).toContain((await consent(f)).state);
+      await look();
+      expect(await purchases(f)).toEqual(rows);
+      expect((await read(f)).desired_state).toBe("ready");
+    },
+    60_000,
+  );
+
+  it("closes its consent if it ended before the time in it", async () => {
+    const f = await keptAlone();
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,service_ended_at}',to_jsonb(NOW())) WHERE id=$1",
+      [f.volumeId],
+    );
+    expect(await endPersonalVolumeFunding(f.volumeId)).toBe(true);
+    expect((await consent(f)).state).toBe("active");
+    await closeEndedVolumePersonalConsents();
+    expect((await consent(f)).state).toBe("cancelled");
+  });
+
+  it("with an earlier approval: nothing is charged after the time in it, nothing deletes the disk, and admins are told", async () => {
+    const f = await keptAlone(true);
+    expect(
+      (await read(f)).metadata.billing.course_funding.alone,
+    ).toBeUndefined();
+    await elapse(accounts(f), 100 * 60);
+    await look();
+    await look();
+    const volume = await read(f);
+    expect(volume.desired_state).toBe("ready");
+    expect(courseVolumeBinding(volume).source.kind).toBe("personal");
+    expect((await work(f)).map((w) => w.action)).toEqual(["stop"]);
+    const rows = await purchases(f);
+    for (const { period_end } of rows) expect(period_end).not.toBeNull();
+    await elapse(accounts(f), 24 * 60);
+    await look();
+    expect((await purchases(f)).length).toBe(rows.length);
+    const [listed] = (await listRetainedCourseStorage()).filter(
+      ({ id }) => id === f.volumeId,
+    );
+    expect(listed.problems).toContainEqual(
+      expect.stringContaining("EARLIER APPROVAL"),
+    );
+  }, 60_000);
 });
 
 it("reads and withdraws personal storage consent without requiring a local resource row", async () => {
@@ -2818,18 +3024,18 @@ describe("once a VM that its owner continued has stopped", () => {
             terms: f.terms,
           })
         ).home_volumes![0];
-      await mark({ alone: true });
-      expect(await shown()).toMatchObject({
-        funding_action: "preserve",
-        storage_delete_at: until,
-      });
-      expect(await shown()).not.toHaveProperty("charged_until");
-      await mark({});
-      expect(await shown()).toMatchObject({
-        funding_action: "preserve",
-        charged_until: until,
-      });
-      expect(await shown()).not.toHaveProperty("storage_delete_at");
+      await mark({ alone: "kept" });
+      expect(await shown()).toMatchObject({ funding_action: "preserve" });
+      for (const time of ["charged_until", "storage_delete_at"])
+        expect(await shown()).not.toHaveProperty(time);
+      for (const earlier of [{ alone: true }, {}]) {
+        await mark(earlier);
+        expect(await shown()).toMatchObject({
+          funding_action: "preserve",
+          charged_until: until,
+        });
+        expect(await shown()).not.toHaveProperty("storage_delete_at");
+      }
 
       // a review that was approved before the upgrade has the same time under its old
       // name: that is no change. Another time is.

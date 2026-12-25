@@ -1,6 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { VolumePersonalFundingApi } from "@cocalc/util/compute-volume-personal-funding";
+import {
+  PERSONAL_VOLUME_KEPT_RULE,
+  type VolumePersonalFundingApi,
+} from "@cocalc/util/compute-volume-personal-funding";
 import VolumePersonalFunding from "./compute-volume-personal-funding";
 
 jest.mock("@cocalc/frontend/components/icon", () => ({ Icon: () => null }));
@@ -42,7 +45,7 @@ async function fill() {
   fireEvent.change(screen.getByLabelText("Additional storage limit (USD)"), {
     target: { value: "2" },
   });
-  fireEvent.change(screen.getByLabelText("Storage funding ends"), {
+  fireEvent.change(screen.getByLabelText("This agreement ends"), {
     target: { value: "2030-01-01T12:00" },
   });
 }
@@ -63,6 +66,12 @@ it("previews storage by keyboard and proposes only the exact reviewed disk terms
   );
   expect(screen.getByText("Research data")).toBeVisible();
   expect(screen.getByText("$0.003")).toBeVisible();
+  // it says that the disk is kept and charged afterwards, and asks for exactly that
+  expect(screen.getByText(PERSONAL_VOLUME_KEPT_RULE)).toBeVisible();
+  expect(screen.queryByText(/deletion/i)).not.toBeInTheDocument();
+  expect(
+    api.previewVolumePersonalFunding.mock.calls[0][0].terms.after_end,
+  ).toBe("kept");
   expect(api.proposeVolumePersonalFunding).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Authorize" }));
   await screen.findByRole("link", { name: "Authorize" });

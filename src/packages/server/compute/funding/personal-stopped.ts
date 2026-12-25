@@ -101,7 +101,8 @@ export async function endPersonalVmFunding(
 }
 
 /** The same for a home volume that came with such a VM (`with_vm`), once that VM
- * isn't funded by the same approval any more, or is deleted. Returns whether it is an
+ * isn't funded by the same approval any more, or is deleted. And for one that its owner
+ * keeps without a VM (`alone`), once that agreement is over. Returns whether it is an
  * ordinary volume now: its charge, owed since the end of the agreement, is opened by
  * the usual follow-up of a funding switch. */
 export async function endPersonalVolumeFunding(id: string): Promise<boolean> {
@@ -114,7 +115,9 @@ export async function endPersonalVolumeFunding(id: string): Promise<boolean> {
       WHERE id=$1 AND owning_bay_id=$2 AND deleted_at IS NULL
         AND desired_state='ready' AND ready_at IS NOT NULL
         AND metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
-        AND metadata#>>'{billing,course_funding,with_vm}' IS NOT NULL
+        AND (metadata#>>'{billing,course_funding,with_vm}' IS NOT NULL
+          OR (metadata#>>'{billing,course_funding,alone}'='kept'
+            AND metadata#>'{billing,course_funding,service_ended_at}' IS NOT NULL))
         AND NOT EXISTS (SELECT 1 FROM compute_vms v
           WHERE v.id::text=compute_volumes.metadata#>>'{billing,course_funding,with_vm}' AND v.deleted_at IS NULL
             AND v.metadata#>>'{billing,course_funding,source,consent_id}'

@@ -25,20 +25,22 @@ const logger = getLogger("compute:funding:volume-funding");
 export const volumeFunding = (v: ComputeVolumeRow) =>
   v.metadata.billing.course_funding;
 
-/** The end of its funding deletes only a disk that its owner paid for on its own,
- * until a time that they chose ("Retain with my credit"), and that is marked as such.
- * What a course paid for is kept for a limited time, and what came with a VM that its
- * owner continued goes on like any other volume they pay for (personal-stopped.ts). One
- * without a mark got its funding from an earlier version, maybe with such a VM: it is
- * kept, and admins are told (retained-course-storage.ts). */
-const fundingEndDeletes = (volume: ComputeVolumeRow): boolean =>
-  courseVolumeBinding(volume).source.kind === "personal" &&
-  volumeFunding(volume).alone === true;
+// The end of its funding deletes no disk. What a course paid for is kept for a limited
+// time. What its owner took over goes on like any other volume they pay for
+// (personal-stopped.ts), if they approved that: it came with a VM that they continued
+// (`with_vm`), or they keep it without one (`alone`, "Retain with my credit"). Funding
+// from an earlier version has neither mark (or `alone: true`: that text said that the
+// disk is deleted). Such a disk is kept, not charged, and admins are told
+// (retained-course-storage.ts).
 
-/** Its personal funding is from an earlier version: see fundingEndDeletes. */
+/** Its owner keeps it without a VM, and pays for it also after this agreement. */
+const keptAlone = (volume: ComputeVolumeRow): boolean =>
+  volumeFunding(volume).alone === "kept";
+
+/** Its personal funding is from an earlier version. */
 export const unmarkedVolume = (volume: ComputeVolumeRow): boolean =>
   courseVolumeBinding(volume).source.kind === "personal" &&
-  !volumeFunding(volume).alone &&
+  !keptAlone(volume) &&
   !volumeFunding(volume).with_vm;
 
 /** ... so its agreement is over, and only its settlement is left. */
@@ -156,11 +158,10 @@ export function publicVolumeFundingStatus(
       ? volumeFundingDeadline(volume, "authorized_until")
       : undefined,
     stop_at: all.length ? volumeFundingDeadline(volume, "stop_at") : undefined,
-    ...(all.length && !data.with_vm
+    ...(data.alone === "kept" ? { after_end: "kept" as const } : {}),
+    ...(all.length && !data.with_vm && data.alone !== "kept"
       ? {
-          [fundingEndDeletes(volume)
-            ? ("storage_delete_at" as const)
-            : ("storage_funded_until" as const)]: volumeFundingDeadline(
+          storage_funded_until: volumeFundingDeadline(
             volume,
             "storage_delete_at",
           ),
@@ -459,6 +460,8 @@ export async function endCourseVolumeService(
     !volumeFunding(current).service_ended_at
   )
     return;
+  // (a VM that uses it runs on: its owner goes on paying for it)
+  if (keptAlone(current)) return;
   volume = current;
   await getPool().query(
     `WITH stopped AS (UPDATE compute_vms SET desired_state='stopped',state='stopping',updated_at=NOW()
@@ -476,25 +479,6 @@ export async function endCourseVolumeService(
       `volume-funding-stop:${volume.id}:${epoch}`,
     ],
   );
-  if (
-    fundingEndDeletes(volume) &&
-    new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
-      Date.now()
-  )
-    await getPool().query(
-      `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()
-      WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3 AND deleted_at IS NULL RETURNING id)
-      INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
-      SELECT $4,'volume',id,'delete_volume',$5,jsonb_build_object('funding_epoch',$3::text),'queued',0,NOW(),NOW(),NOW() FROM expired
-      WHERE NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete_volume' AND state IN ('queued','in_progress'))`,
-      [
-        volume.id,
-        volume.owning_bay_id,
-        epoch,
-        randomUUID(),
-        `course-volume-delete:${volume.id}:${epoch}`,
-      ],
-    );
 }
 
 /** Ends its service, for good, if its funding is refused. If that only couldn't be

@@ -31,6 +31,7 @@ import type { PersonalResourceReviewRequest } from "@cocalc/util/compute-persona
 import { reviewPersonalResourceOnBay } from "./resource-review";
 import { expirePersonalFundingConsents } from "./personal-expiry";
 import { canonicalFundingTerms } from "./approvals";
+import { endPersonalVolumeFunding } from "./personal-stopped";
 import { processPersonalVmHandoffOnBay } from "./vm-personal-remote-resource";
 import { getComputeVmFallbackDecisionLocal } from "./vm-fallback-reason";
 import {
@@ -58,6 +59,7 @@ import {
   reserveCourseVolume,
   requireCourseVolumeService,
   courseVolumeBinding,
+  enforceCourseVolumeFunding,
   meterCourseVolume,
 } from "./volume-funding";
 import {
@@ -1822,6 +1824,7 @@ describePg(
           lane: "prepaid" as const,
           cap_usd: "2.0000000000",
           ends_at: new Date(Date.now() + 3600_000).toISOString(),
+          after_end: "kept" as const,
         };
         await onBay(courseBay, async () => {
           const review = await reviewPersonalVolumeFunding(f.student, terms);
@@ -1988,6 +1991,35 @@ describePg(
               [consentId],
             ),
           ).toEqual({ state: "expired", ...before });
+          // its owner keeps it, and pays for it: it is an ordinary volume then, and
+          // the payer's bay holds nothing for it any more
+          const personal = await onBay(resourceBay, async () => {
+            await enforceCourseVolumeFunding(
+              (await getComputeVolumeById(volumeId))!,
+            );
+            const ending = (await getComputeVolumeById(volumeId))!;
+            expect(
+              ending.metadata.billing.course_funding.service_ended_at,
+            ).toBeDefined();
+            expect(await endPersonalVolumeFunding(volumeId)).toBe(true);
+            return (await getComputeVolumeById(volumeId))!;
+          });
+          expect(personal).toMatchObject({
+            desired_state: "ready",
+            funding_mode: "account-prepaid",
+          });
+          expect(personal.metadata.billing.course_funding).toBeUndefined();
+          expect(personal.metadata.billing.past_course_funding).toMatchObject({
+            alone: "kept",
+            source: { consent_id: consentId },
+          });
+          expect(
+            await row(
+              payerBay,
+              "SELECT committed_usd::numeric=0 AS free FROM compute_vm_personal_consents WHERE id=$1",
+              [consentId],
+            ),
+          ).toEqual({ free: true });
         }
       },
     );

@@ -288,6 +288,12 @@ approved storage funding. This names one disk at its current size; it does not
 authorize a VM, GPU, or larger disk. You can replace an expiring bounded personal
 agreement the same way. Additional capacity remains subject to account limits.
 
+The limit and the end time are for this agreement. Once it is over, because of its
+end time or its limit, or because you cancel it, the disk is like any other disk
+that you pay for. It is kept and charged to your account at its usual price until
+you delete it, also beyond the limit. If your account can't pay for it, CoCalc sends
+you notices with the date and then deletes it.
+
 The old payer remains responsible only for its authorized interval and unsettled
 charges. New storage and protected cleanup use the additional personal cap.
 Cancellation remains available while the disk is attached; a new funding switch

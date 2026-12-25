@@ -13,10 +13,11 @@ import {
   Select,
   Space,
 } from "antd";
-import type {
-  VolumePersonalFundingApi,
-  VolumePersonalFundingConsent,
-  VolumePersonalFundingPreview,
+import {
+  PERSONAL_VOLUME_KEPT_RULE,
+  type VolumePersonalFundingApi,
+  type VolumePersonalFundingConsent,
+  type VolumePersonalFundingPreview,
 } from "@cocalc/util/compute-volume-personal-funding";
 import { moneyToCurrency } from "@cocalc/util/money";
 import { uuid } from "@cocalc/util/misc";
@@ -125,6 +126,7 @@ export default function VolumePersonalFunding({
           expected_funding_version: fundingVersion,
           cap_usd: String(values.cap_usd),
           ends_at: end.toISOString(),
+          after_end: "kept",
         },
       });
       if (revision === generation.current) {
@@ -190,6 +192,7 @@ export default function VolumePersonalFunding({
         This approval covers only this disk at its current size, not a VM or
         GPU. Storage and cleanup share one additional personal limit.
       </p>
+      <p>{PERSONAL_VOLUME_KEPT_RULE}</p>
       {loadError && <Alert type="error" showIcon title={loadError} />}
       {consent && (
         <div role="status">
@@ -211,7 +214,7 @@ export default function VolumePersonalFunding({
               },
               {
                 key: "end",
-                label: "Funding ends",
+                label: "This agreement ends",
                 children: new Date(consent.terms.ends_at).toLocaleString(),
               },
             ]}
@@ -301,7 +304,7 @@ export default function VolumePersonalFunding({
           </Form.Item>
           <Form.Item
             name="ends_at"
-            label="Storage funding ends"
+            label="This agreement ends"
             rules={[{ required: true }]}
           >
             <Input type="datetime-local" />
@@ -344,9 +347,9 @@ export default function VolumePersonalFunding({
                 children: moneyToCurrency(preview.protected_storage_usd),
               },
               {
-                key: "delete",
-                label: "Latest deletion",
-                children: new Date(preview.storage_delete_at).toLocaleString(),
+                key: "end",
+                label: "This agreement ends",
+                children: new Date(preview.terms.ends_at).toLocaleString(),
               },
             ]}
           />
@@ -363,8 +366,8 @@ export default function VolumePersonalFunding({
         </section>
       )}
       <p>
-        Cancellation prevents new authorization, not charges already incurred or
-        reserved cleanup. Copy out important data before deletion. No automatic
+        Cancelling doesn't delete the disk, and doesn't undo charges. To stop
+        paying for it, delete it, after copying out what you need. No automatic
         backup is made.
       </p>
       {error && <Alert type="error" showIcon title={error} />}

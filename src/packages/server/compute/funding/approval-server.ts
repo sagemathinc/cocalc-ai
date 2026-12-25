@@ -45,6 +45,7 @@ import {
   EARLIER_VOLUME_RULE,
   PERSONAL_VM_STOPPED_RULE,
 } from "@cocalc/util/compute-vm-funding";
+import { PERSONAL_VOLUME_KEPT_RULE } from "@cocalc/util/compute-volume-personal-funding";
 import type {
   FundingApprovalIdentity,
   CourseFundingApprovalTerms,
@@ -223,12 +224,12 @@ function fundingReview(
       <dl><dt>Personal payer</dt><dd>${identity(review.payer)}</dd>
       <dt>Volume</dt><dd>${escapeHtml(volume.volume_name)}</dd><dt>Volume ID</dt><dd>${escapeHtml(volume.volume_id)}</dd>
       <dt>Size (GB)</dt><dd>${volume.size_gb}</dd><dt>USD per hour</dt><dd>${escapeHtml(volume.hourly_usd)}</dd>
-      <dt>Maximum additional personal charges</dt><dd>${usd(terms.cap_usd)}</dd>
+      <dt>Maximum additional personal charges until this agreement is over</dt><dd>${usd(terms.cap_usd)}</dd>
       <dt>Funding lane</dt><dd>${terms.lane === "prepaid" ? "Prepaid personal account balance" : "Approved personal postpaid capacity"}</dd>
-      <dt>Funding ends (UTC)</dt><dd>${escapeHtml(terms.ends_at)}</dd>
-      <dt>Reserved storage and cleanup</dt><dd>${usd(volume.protected_storage_usd)}</dd>
-      <dt>Latest deletion (UTC)</dt><dd>${escapeHtml(volume.storage_delete_at)}</dd></dl>
-      <p>The cap includes storage and cleanup. Exhaustion or cancellation can end usable storage earlier; retained storage remains billable through its funded deletion deadline. Approval does not authorize a VM restart, a larger disk, or another payment source.</p>`;
+      <dt>This agreement ends (UTC)</dt><dd>${escapeHtml(terms.ends_at)}</dd>
+      <dt>Reserved storage and cleanup</dt><dd>${usd(volume.protected_storage_usd)}</dd></dl>
+      <h2>Storage And Deletion</h2><p>${escapeHtml(PERSONAL_VOLUME_KEPT_RULE)}</p>
+      <p>Approval does not authorize a VM restart, a larger disk, or another payment source.</p>`;
   }
   if ("kind" in intent.terms && intent.terms.kind === "personalVMfallback") {
     const terms = intent.terms;
