@@ -1164,6 +1164,28 @@ describe("a cloud drive", () => {
           [box("ready", home), box("ready", at(later))],
           "saved",
         ],
+        // (an earlier save isn't a new one because it wasn't known at first)
+        [
+          "not read at first, then the same save",
+          [box("ready"), box("ready"), box("ready", home)],
+          "timeout",
+        ],
+        [
+          "not read at first, then a later save",
+          [
+            box("ready"),
+            box("ready"),
+            box("ready", home),
+            box("ready", home),
+            box("ready", at(later)),
+          ],
+          "saved",
+        ],
+        [
+          "not read at first, then the first save",
+          [box("ready"), box("ready", at(null)), box("ready", home)],
+          "saved",
+        ],
         [
           "not read, then saved",
           [box("ready", home), box("ready"), box("ready", at(later))],

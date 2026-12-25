@@ -507,17 +507,17 @@ function requireDrive(vm: any) {
 
 const DRIVE_EVENTS = ["saved", "ready", "stopped", "deleted"] as const;
 
-/** When the drive was saved last, in ms. Undefined if it never was, and if the VM comes
- * without its drive: that is so while the drive is deleted, or can't be read. */
-function lastSave(vm: any): number | undefined {
-  const at = vm.cloud_home?.last_good_save_at;
-  const ms = at ? new Date(at).valueOf() : NaN;
-  return Number.isNaN(ms) ? undefined : ms;
+/** When the drive was saved last, in ms: -Infinity if it never was. Undefined if that
+ * isn't known, because the VM comes without the drive's status (see hasDrive). */
+function lastSave({ cloud_home }: any): number | undefined {
+  if (!cloud_home) return undefined;
+  const at = cloud_home.last_good_save_at;
+  return at ? new Date(at).valueOf() : -Infinity;
 }
 
 /** One JSON line for the status now and one for each change of it, until `until` (or
  * for as long as asked). The last line says why it ended. "saved" is a save after the
- * one that `first` had. */
+ * one that `first` had, or that the first status had if `first` came without one. */
 async function watchDrive({
   first,
   getVm,
@@ -535,7 +535,7 @@ async function watchDrive({
 }) {
   const deadline = Date.now() + timeoutMs;
   const at = () => new Date().toISOString();
-  const saved = lastSave(first) ?? -Infinity;
+  let saved = lastSave(first);
   let before: string | undefined;
   while (true) {
     let vm: any;
@@ -549,9 +549,11 @@ async function watchDrive({
       const now = JSON.stringify(status);
       if (now !== before) write({ event: "status", at: at(), ...status });
       before = now;
+      const last = lastSave(vm);
+      saved ??= last;
       if (
         until === "saved"
-          ? (lastSave(vm) ?? -Infinity) > saved
+          ? last !== undefined && last > saved!
           : vm.state === until
       ) {
         write({ event: "done", at: at(), reason: until });
@@ -737,7 +739,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--until <event>",
-      `end at this: ${DRIVE_EVENTS.join(", ")} (exit code 1 if it doesn't happen)`,
+      `end at this: ${DRIVE_EVENTS.join(", ")} (exit code 1 if it doesn't happen). saved: a save later than the one in the first status`,
     )
     .option("--timeout <seconds>", "end after this time", "3600")
     .option("--poll <seconds>", "how often to look", "5")

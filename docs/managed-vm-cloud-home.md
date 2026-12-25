@@ -666,6 +666,9 @@ copied while a start restores them.
 | `cocalc vm create --cloud-home`            | creates a VM with one                                                                                                                                                                                     |
 | `cocalc vm delete --delete-home`           | required for such a VM: its files go with it                                                                                                                                                              |
 
+`--until saved` waits for a save later than the one in the first status that there is. If the
+watch begins without a status, a save made before the status is there doesn't count.
+
 ## What the check before a push covers
 
 Right before a push the VM checks that `/home/user` is still the folder this
