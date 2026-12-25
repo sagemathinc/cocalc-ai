@@ -241,6 +241,7 @@ function ActivityStatusComponent({
     activeDescendantThreadIds,
     lastActivityAtMs,
     liveStatus,
+    phase,
     usageWarning,
   } = useCodexLiveActivityStatus({
     enabled: true,
@@ -252,6 +253,7 @@ function ActivityStatusComponent({
     <>
       <div data-testid="activity-last-time">{`${lastActivityAtMs ?? ""}`}</div>
       <div data-testid="activity-live-status">{liveStatus}</div>
+      <div data-testid="activity-phase">{phase ?? "none"}</div>
       <div data-testid="activity-subagents">
         {activeDescendantThreadIds.join(",")}
       </div>
@@ -1531,6 +1533,32 @@ describe("useCodexLog", () => {
         "7d:95",
       );
     });
+  });
+
+  it("follows the turn's phase and counts it as a sign of life", async () => {
+    const report = (seq: number, phase: string) => ({
+      type: "event",
+      seq,
+      time: 1000 * seq,
+      event: { type: "turn_phase", phase },
+    });
+    const stream = new FakeDstream([report(1, "tool")]);
+    dstreamMock.mockResolvedValue(stream);
+
+    render(<ActivityStatusComponent liveLogStream="live-stream-phase" />);
+
+    const phase = () => screen.getByTestId("activity-phase").textContent;
+    expect(phase()).toBe("none");
+    await waitFor(() => expect(phase()).toBe("tool"));
+
+    act(() => stream.push(report(2, "compacting")));
+    await waitFor(() => expect(phase()).toBe("compacting"));
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-last-time").textContent).toBe("2000"),
+    );
+
+    act(() => stream.push(report(3, "from a newer host")));
+    await waitFor(() => expect(phase()).toBe("working"));
   });
 
   it("forces recovery when the full activity stream goes quiet", async () => {
