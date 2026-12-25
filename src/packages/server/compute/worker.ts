@@ -5935,6 +5935,8 @@ const diskLeft = (error: string) =>
   );
 
 async function start(vm: ComputeVmRow) {
+  // (its delete has its own work)
+  if (goingAway(vm)) return;
   if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
     return await remove(vm);
   }
@@ -6029,15 +6031,19 @@ async function start(vm: ComputeVmRow) {
   vm = await ensureVmPublicAddress(vm);
   await ensureProviderComputePublicAddressAttached(vm);
   await renewCurrentComputeWorkLease();
-  vm = (await updateComputeVm(vm.id, {
-    state: "starting",
-    error: null,
-  }))!;
+  const starting = await markStarting(vm, { error: null });
+  if (!starting) return;
+  vm = starting;
   try {
-    await observeVmPhase(vm, "provider_start", async () => {
+    const sent = await observeVmPhase(vm, "provider_start", async () => {
       await refreshCourseVmForProvider(vm);
-      return await startProviderComputeVm(vm);
+      // (once more, as late as possible: that can take a while)
+      const current = await getComputeVmById(vm.id);
+      if (!current || goingAway(current)) return false;
+      await startProviderComputeVm(vm);
+      return true;
     });
+    if (!sent) return;
     const observed = await inspectAndRecordProviderComputeVm(vm);
     const disposition = providerStartDisposition(observed.status);
     if (disposition === "provision") return await provision(vm);
@@ -6071,6 +6077,21 @@ async function start(vm: ComputeVmRow) {
     }
     throw err;
   }
+}
+
+/** Records that the VM is being started, unless it is deleted or to be: a
+ * delete that was asked for since the VM was read stays, and nothing is
+ * returned. */
+async function markStarting(
+  vm: ComputeVmRow,
+  updates: Partial<ComputeVmRow>,
+): Promise<ComputeVmRow | undefined> {
+  const { vm: row, applied } = await updateComputeVmIf(
+    vm.id,
+    (row) => !goingAway(row),
+    () => ({ ...updates, state: "starting" }),
+  );
+  return applied ? row : undefined;
 }
 
 /** The user-facing reason a VM could not start for lack of capacity. */
@@ -6163,8 +6184,7 @@ async function switchToOnDemand(vm: ComputeVmRow) {
     ).toISOString();
   await setProviderComputePricing(vm, "on_demand");
   await renewCurrentComputeWorkLease();
-  const fallback = (await updateComputeVm(vm.id, {
-    state: "starting",
+  const fallback = await markStarting(vm, {
     effective_pricing_model: "on_demand",
     spot_recovery_state: {
       ...(vm.spot_recovery_state ?? {}),
@@ -6174,8 +6194,8 @@ async function switchToOnDemand(vm: ComputeVmRow) {
       attempt: 0,
     },
     error: null,
-  }))!;
-  await startAfterPricingChange(fallback);
+  });
+  if (fallback) await startAfterPricingChange(fallback);
 }
 
 // After a pricing change, an instance changed in place is started; otherwise
@@ -6228,11 +6248,8 @@ async function probeAndReturnToSpot(vm: ComputeVmRow) {
   });
   await setProviderComputePricing(vm, "spot");
   await renewCurrentComputeWorkLease();
-  const spot = (await updateComputeVm(vm.id, {
-    state: "starting",
-    effective_pricing_model: "spot",
-  }))!;
-  await startAfterPricingChange(spot);
+  const spot = await markStarting(vm, { effective_pricing_model: "spot" });
+  if (spot) await startAfterPricingChange(spot);
 }
 
 export function computePostStopTransition(
