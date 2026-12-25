@@ -38,7 +38,8 @@ export const UNPAID_MAX_USD = 5;
 export const FIRST_TRY_MS = 10 * MINUTE;
 
 /** Who has to do something before a save is worth another try:
- * - owner: something about /home itself. Only the owner's own request tries again;
+ * - owner: something about /home itself. The owner's request tries again at once, and
+ *   the timer once an hour: it may be repaired by now, and nobody has to say so;
  * - operator: something about the volume or the tool. Nothing tries again. */
 export type SaveWaitsFor = "owner" | "operator";
 
@@ -81,15 +82,12 @@ export const saveRequested = (v: Pick<SaveState, "save_requested_at">) =>
   v.save_requested_at !== null;
 
 /** When a running VM's /home is saved next. Undefined: not until someone acts.
- * If `saveRequested`, it must be saved with the trigger "owner": the timer's doesn't try
- * what waits for the owner.
+ * If `saveRequested`, it is saved with the trigger "owner".
  * Not whether a save still runs: during a long one this time is already past. The
  * caller must see to it that there is only one. */
 export function nextSaveAt(v: SaveState): Date | undefined {
-  if (v.save_waits_for !== "operator" && saveRequested(v)) {
-    return v.save_requested_at!;
-  }
-  if (v.save_waits_for) return undefined;
+  if (v.save_waits_for === "operator") return undefined;
+  if (saveRequested(v)) return v.save_requested_at!;
   if (!v.save_failing_since) {
     // (push_started_at: also after a push that the hub couldn't confirm, or whose
     // end it never learned)
@@ -100,7 +98,9 @@ export function nextSaveAt(v: SaveState): Date | undefined {
   }
   const again = after(
     latest(v.last_push_error_at, v.push_started_at, v.last_restore_at),
-    v.attempts < RETRY_MAX_ATTEMPTS ? SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS,
+    !v.save_waits_for && v.attempts < RETRY_MAX_ATTEMPTS
+      ? SAVE_RETRY_MS
+      : SAVE_SLOW_RETRY_MS,
   );
   return latest(again, v.save_waits_until)!;
 }
@@ -334,8 +334,8 @@ export function unpaidTryTime(
 }
 
 /** What to do about a server that is to be deleted and whose /home isn't saved yet:
- * try to save it, stop, or wait (without a time: until a save has worked or the owner has
- * agreed). It stops only if nobody pays for it, and then what isn't saved is given up. */
+ * try to save it, stop, or wait (without a time: until an operator has repaired it, or the
+ * owner has agreed). It stops only if nobody pays for it, and then what isn't saved is given up. */
 export function finalSaveStep(
   v: SaveState &
     UnpaidTime &
@@ -352,9 +352,10 @@ export function finalSaveStep(
   // (whatever the timer's saves wait for: it may be repaired by now)
   if (!tried) return "try";
   // (unpaid it is tried again all the same: somebody may repair it in that time)
-  if (v.save_waits_for && !unpaid) return {};
+  if (v.save_waits_for === "operator" && !unpaid) return {};
   // (not v.attempts: a save that worked in between resets that)
-  const soon = unpaid || v.stop_attempts < RETRY_MAX_ATTEMPTS;
+  const soon =
+    unpaid || (!v.save_waits_for && v.stop_attempts < RETRY_MAX_ATTEMPTS);
   const at = after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS);
   if (at.valueOf() <= now) return "try";
   return { wait_until: unpaid && at.valueOf() > end ? new Date(end) : at };

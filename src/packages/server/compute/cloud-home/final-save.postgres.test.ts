@@ -528,6 +528,35 @@ describe("a save that fails while the server is paid", () => {
     });
   });
 
+  test("one that the owner has to repair is tried every hour, and throws nobody out before it works", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say({
+      push: {
+        exit: 0,
+        stdout: JSON.stringify({
+          head: { generation: 2, snapshot: "0".repeat(64) },
+          skipped_total: 1,
+        }),
+      },
+    });
+    const before = pushes(volume);
+    const { result } = await stop(vm, server, {}, 5 * 60);
+    expect(result).toMatchObject({
+      action: "keep-running",
+      try_again_at: expect.any(Date),
+    });
+    // (the first one, and then one an hour)
+    expect([5, 6]).toContain(pushes(volume) - before);
+    expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "owner" });
+    expect(server.quiesced).toBe(1);
+    // the owner deletes the file, and does nothing else
+    volume.say({});
+    await elapse(vm, 60 * MINUTE);
+    expect(await finalSave(server)).toMatchObject({ because: "saved" });
+    expect(server.quiesced).toBe(2);
+    expect(alerts()).toEqual([]);
+  }, 60_000);
+
   test("what waits for an operator is tried once by every stop: it may be repaired", async () => {
     for (const paidTimeLeft of [paid, unpaid]) {
       const { vm, volume, server } = await saved();

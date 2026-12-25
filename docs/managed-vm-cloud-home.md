@@ -434,13 +434,14 @@ if the hub couldn't confirm it or never learned how it ended. One save may take 
 hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a
 row once an hour.
 They don't end, because each saves what changed since: a storage that was down for two
-hours must not end all saving. But a failure that doesn't pass by itself ends them, and
-the row says who has to act (`save_waits_for`):
+hours must not end all saving. If a failure doesn't pass by itself, the row says who has to
+act (`save_waits_for`). What the owner can repair is tried once an hour: nobody has to tell
+CoCalc that a file was deleted. What only an operator can repair isn't tried:
 
-| `save_waits_for` | Why                                                                                                                                              | What tries again                                     |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| `owner`          | a file is too large, `/home` is larger than the membership allows, is empty or isn't the restored folder                                         | the owner's request, and the final save              |
-| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it |
+| `save_waits_for` | Why                                                                                                                                              | What tries again                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `owner`          | a file is too large, `/home` is larger than the membership allows, is empty or isn't the restored folder                                         | the owner's request, the timer once an hour, and the final save |
+| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it            |
 
 A confirmed save ends both, and so does a restore on a new server. After looking at a
 volume whose VM still runs, an operator lets it save again in the database of the
@@ -512,11 +513,11 @@ and a container. If one of them writes to `/home` during the last save, those la
 changes may be missing from it. The owner must be told so where stopping a VM is
 explained: end them first.
 
-| What failed          | Someone pays for the server                                                                                                   | Nobody pays for it                                                                                |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop                   |
-| the owner can fix    | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | The same: it may be repaired in that time                                                         |
-| only an operator can | The same, and the admins are told at once                                                                                     | The same, and the admins are told at once that they have that time, and again when it has stopped |
+| What failed          | Someone pays for the server                                                                                                                                | Nobody pays for it                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                                                       | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop                   |
+| the owner can fix    | It runs on until a save works, or the owner agrees to stop it. Tried again every hour, and at once after a save that the owner asked for has worked        | The same: it may be repaired in that time                                                         |
+| only an operator can | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it. The admins are told at once | The same, and the admins are told at once that they have that time, and again when it has stopped |
 
 Every stop begins with one real try, also if the volume waited for someone before: the
 cause may be repaired by now. For the same reason there is one real try once nobody pays
@@ -730,8 +731,8 @@ something. Everyone who sees the VM sees that; only its owner has the buttons:
   `nextSaveAt` says that a save is due, until one was tried: the next push clears the time
   when it starts, and so does a save that fails before its push could start. One that is
   under way when the owner asks doesn't, however it ends: it may lack the latest changes.
-  Whoever runs the timer must give `saveCloudHome` the
-  trigger `owner` if `saveRequested` says so: only that also tries what waits for the owner.
+  Whoever runs the timer gives `saveCloudHome` the trigger `owner` if `saveRequested` says
+  so.
   While a stop waits, a save that worked also makes its next try due, and the page says that
   the VM is being stopped. It is refused if only an operator can help; then the page offers a support request.
 - **Stop without saving** (`stopVmWithoutSaving`) is offered while a stop waits because its

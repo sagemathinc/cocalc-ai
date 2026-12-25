@@ -832,7 +832,7 @@ describe("saving", () => {
     });
   });
 
-  test("a folder that isn't the restored one is refused, and only the owner's request tries again", async () => {
+  test("a folder that isn't the restored one is refused, until it is that one again", async () => {
     const { vm, volume, server } = await saved();
     renameSync(server.home, `${server.home}-before`);
     mkdirSync(server.home);
@@ -845,10 +845,7 @@ describe("saving", () => {
     expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "owner" });
     rmSync(server.home, { recursive: true });
     renameSync(`${server.home}-before`, server.home);
-    const before = server.commands.length;
-    expect(await saveCloudHome(server, "timer")).toEqual({ kind: "waiting" });
-    expect(server.commands).toHaveLength(before);
-    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     expect(await volumeOf(vm)).toMatchObject({ save_waits_for: null });
   });
 
@@ -1262,7 +1259,10 @@ describe("a /home that is larger than the membership of its owner allows", () =>
     });
     const v = await volumeOf(vm);
     expect(v).toMatchObject({ save_waits_for: "owner", head_generation: 2 });
-    expect(nextSaveAt(v)).toBeUndefined();
+    // (nobody has to say that it is smaller again)
+    expect(nextSaveAt(v)).toEqual(
+      new Date(v.last_push_error_at!.valueOf() + 60 * 60_000),
+    );
     expect(cloudHomeSaveHealth(v)).toMatchObject({
       lasting: true,
       waits_for: "owner",
@@ -1273,7 +1273,7 @@ describe("a /home that is larger than the membership of its owner allows", () =>
     });
     expect(ops(volume)).toHaveLength(pushes);
     rmSync(join(server.home, "large.bin"));
-    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     expect(await volumeOf(vm)).toMatchObject({
       save_waits_for: null,
       save_failing_since: null,

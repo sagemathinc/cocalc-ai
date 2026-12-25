@@ -329,7 +329,7 @@ Table({
     save_waits_for: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "Who must act before a failed save is tried again: owner (tried again when the owner asks), operator (not at all). Null: it is tried again by itself.",
+      desc: "Who must act before a failed save is tried again: owner (tried again when the owner asks, and once an hour), operator (not at all). Null: it is tried again by itself.",
     },
     save_requested_at: {
       type: "timestamp",

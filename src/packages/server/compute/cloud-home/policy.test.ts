@@ -110,12 +110,15 @@ test("what a drive took is counted for each UTC day", () => {
   });
 });
 
-test("nothing is saved by itself while someone has to act", () => {
-  for (const save_waits_for of ["owner", "operator"] as const) {
-    expect(nextSaveAt({ ...running, attempts: 1, save_waits_for })).toBe(
-      undefined,
-    );
-  }
+test("what the owner has to repair is tried every hour, what an operator has to isn't", () => {
+  const failed = {
+    ...running,
+    attempts: 1,
+    save_failing_since: at(20),
+    last_push_error_at: at(22),
+  };
+  expect(nextSaveAt({ ...failed, save_waits_for: "owner" })).toEqual(at(82));
+  expect(nextSaveAt({ ...failed, save_waits_for: "operator" })).toBe(undefined);
 });
 
 test("who has to act after each kind of failure", () => {
@@ -484,12 +487,23 @@ describe("time that nobody pays for", () => {
       expect(step(tried(99), true)).toEqual({ wait_until: at(101) });
     });
 
-    test("what waits for somebody waits while it is paid, and else is tried like any other", () => {
+    test("what waits for the owner is tried every hour while it is paid, what waits for an operator isn't", () => {
+      const v = { ...tried(50), stop_attempts: 1 };
+      expect(step({ ...v, save_waits_for: "owner" }, false)).toEqual({
+        wait_until: at(110),
+      });
+      expect(step({ ...v, ...tried(40), save_waits_for: "owner" }, false)).toBe(
+        "try",
+      );
+      const operator = { ...tried(10), save_waits_for: "operator" };
+      expect(step(operator, false)).toEqual({});
+      expect(step({ ...operator, unpaid_ms: 60 * MINUTE }, false)).toEqual({});
+    });
+
+    test("what waits for somebody is tried like any other while it is unpaid", () => {
       const used = { unpaid_ms: 60 * MINUTE };
       for (const save_waits_for of ["owner", "operator"]) {
         const v = { ...tried(10), save_waits_for };
-        expect(step(v, false)).toEqual({});
-        expect(step({ ...v, ...used }, false)).toEqual({});
         expect(step(v, true)).toBe("try");
         expect(step({ ...v, ...tried(99) }, true)).toEqual({
           wait_until: at(101),

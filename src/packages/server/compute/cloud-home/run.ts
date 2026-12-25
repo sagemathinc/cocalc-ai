@@ -987,7 +987,7 @@ export type SaveOutcome =
    * next save, at the usual time, confirms this one too. */
   | { kind: "unconfirmed" }
   | { kind: "failed"; message: string }
-  /** someone has to act first (save_waits_for): nothing was tried, which a final save
+  /** an operator has to act first (save_waits_for): nothing was tried, which a final save
    * always is. It doesn't mean that there is nothing to save */
   | { kind: "waiting" }
   /** this server has nothing to save there, or no longer */
@@ -1008,10 +1008,7 @@ export async function saveCloudHome(
     return { kind: "not-this-server" };
   }
   const { id, save_waits_for, save_requested_at } = volume;
-  if (
-    (save_waits_for === "operator" && trigger !== "stop") ||
-    (save_waits_for === "owner" && trigger === "timer")
-  ) {
+  if (save_waits_for === "operator" && trigger !== "stop") {
     return { kind: "waiting" };
   }
   const fail = async (
