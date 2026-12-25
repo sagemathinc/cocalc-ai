@@ -71,12 +71,10 @@ one, except that no `rules` at all in an otherwise empty answer is taken for no 
 last result, good or bad, until that expires. Only one check runs at a time on a
 bay, so a result never replaces that of a check which looked later.
 
-Nothing runs the check yet. It should run every hour, and alert if a bucket isn't as
-required or couldn't be read (`problems`, `unread`). It must also alert if no check
-of this bay was completed lately. The check may have thrown, may hang, or may have been
-skipped because another one was running (`undefined`). Look at the stored `checked_at`
-for this, not only at what the check returns: a result that is older than the stored one
-isn't stored, but it is still returned.
+The check runs every hour, and within minutes for a bucket that was just listed.
+`alertCloudHomeBuckets`, a task of its own, tells the admins if a bucket isn't as
+required, or has had no complete check for 3 hours. It looks only at the stored
+results, so it also notices a check that throws, hangs or doesn't run.
 
 A new volume goes to the listed bucket nearest to its VM, by a fixed order of all
 locations, so there are no ties. Where the VM is, is told by the start of its region's
@@ -272,7 +270,7 @@ when the hub's worker starts, before any credential is made.
 ## Restoring and saving
 
 `run.ts` has the steps on a VM: `restoreCloudHome` on a new server, `saveCloudHome`
-from then on. Nothing calls them yet. Each makes one try and records how it ended.
+from then on. Each makes one try and records how it ended.
 Only one of them may run for a VM at a time: that is up to the caller. `nextSaveAt`
 doesn't say it: during a long save its time is already past.
 
@@ -679,8 +677,7 @@ An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, 
 `cocalc admin settings set managed_vm_home_usd_per_gb_month --value-file <file>`. It
 goes to every bay.
 
-Before anything is charged, every bay must run the meter several times an hour, and
-the alert as a task of its own.
+Every bay runs the meter every 10 minutes, and the alert as a task of its own.
 
 ## Deleting a volume
 
@@ -729,9 +726,8 @@ day, 10 times in all. `cleanup_error` says why. To try again, set
 used up, or that aren't finished after 3 days, whatever the reason. It fails if no
 admin can be told.
 
-Nothing runs these two yet. Before a volume can exist, every bay must run both, as
-two separate maintenance tasks: a cleanup that hangs must not hold up the alert.
-More is missing then:
+Every bay runs both, as two separate maintenance tasks: a cleanup that hangs
+doesn't hold up the alert. More is missing before a volume can exist:
 
 - `volume-list.ts` accepts only the form of S3's documentation, and it was never run
   against R2. First, an operator runs `check-volume-list.ts` on staging, for a prefix

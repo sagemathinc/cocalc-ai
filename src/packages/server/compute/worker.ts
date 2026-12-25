@@ -82,6 +82,7 @@ import {
   serverHoldsHome,
   serverWasMade,
 } from "./cloud-home/lifecycle";
+import { cloudHomeMaintenance } from "./cloud-home/maintenance";
 import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
 import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
@@ -7733,6 +7734,7 @@ export function startComputeVmWorker(
   let lastCloudHomeNotices = 0;
   let cloudHomeSavesRunning = false;
   let lastCloudHomeSaves = 0;
+  const cloudHomeUpkeep = cloudHomeMaintenance();
   let lastRestartRelease = 0;
   let queueSchemaReady = false;
   const activeWork = new Set<Promise<void>>();
@@ -7983,6 +7985,7 @@ export function startComputeVmWorker(
           deletedVolumeBillingRunning = false;
         });
     }
+    cloudHomeUpkeep();
     if (
       !cloudHomeNoticesRunning &&
       Date.now() - lastCloudHomeNotices >= 60_000
