@@ -3134,6 +3134,8 @@ export class SyncDoc extends EventEmitter {
     if (!useBackendFsWatch) {
       await this.seedNoWatchDocFromDiskIfEmpty();
     }
+    this.openedHeads = this.headsKey();
+    this.noteOpenedFromDisk();
     if (this.cursors) {
       this.emitOpenPhase("cursors_start");
       await Promise.all([this.init_cursors()]);
@@ -5363,6 +5365,8 @@ export class SyncDoc extends EventEmitter {
         return;
       }
       this.valueOnDisk = valueOnDisk;
+      this.headsOnDisk = undefined;
+      this.noteOpenedFromDisk();
       this.update_has_unsaved_changes();
     } catch (err) {
       if (this.isClosed() || requestId !== this.diskBaselineRequestId) {
@@ -5814,6 +5818,35 @@ export class SyncDoc extends EventEmitter {
   // this.valueOnDisk is deleted until the new version is loaded.
   private valueOnDisk: string | undefined = undefined;
 
+  // The heads of the history when valueOnDisk was the text of this document, if
+  // known.  valueOnDisk doesn't follow what others write to the file, so once
+  // the history has moved on, the file can have another text, also if this
+  // document is back at valueOnDisk.
+  private headsOnDisk: string | undefined = undefined;
+
+  private headsKey = (): string | undefined =>
+    this.patchflowReady()
+      ? JSON.stringify([...this.requirePatchflowSession().getHeads()].sort())
+      : undefined;
+
+  // The heads the document was opened with.
+  private openedHeads: string | undefined = undefined;
+
+  // When opening, the file is read while the history is loaded, so this is
+  // called after each of them. The read can end when the document has been
+  // changed already; then nothing is known.
+  private noteOpenedFromDisk = (): void => {
+    if (
+      this.headsOnDisk == null &&
+      this.openedHeads != null &&
+      this.openedHeads === this.headsKey() &&
+      this.doc != null &&
+      this.valueOnDisk === this.to_str()
+    ) {
+      this.headsOnDisk = this.openedHeads;
+    }
+  };
+
   private hasUnsavedChanges = (): boolean => {
     if (this.valueOnDisk == null) {
       return (
@@ -5883,6 +5916,7 @@ export class SyncDoc extends EventEmitter {
     const value = this.to_str();
     // in the same synchronous step as value (see captureFileProof)
     const proof = this.captureFileProof(value);
+    const heads = this.headsKey();
     // include {ignore:true} with events for this long,
     // so no clients waste resources loading in response to us saving
     // to disk.
@@ -5903,7 +5937,7 @@ export class SyncDoc extends EventEmitter {
       await this.checkReadOnlyAfter(err);
       throw err;
     }
-    await this.wroteFile(value, proof);
+    await this.wroteFile(value, proof, heads);
   };
 
   private checkReadOnlyAfter = async (err: any): Promise<void> => {
@@ -5914,10 +5948,11 @@ export class SyncDoc extends EventEmitter {
     } catch {}
   };
 
-  // value was written to the file
+  // value was written to the file; heads: of the history when it was taken
   private wroteFile = async (
     value: string,
     proof?: FileProof,
+    heads?: string,
   ): Promise<void> => {
     if (this.isClosed()) return;
     this.diskBaselineRequestId += 1;
@@ -5925,6 +5960,7 @@ export class SyncDoc extends EventEmitter {
     this.diskMissingOnLoad = false;
     this.localEditsSinceDiskBaseline = false;
     this.valueOnDisk = value;
+    this.headsOnDisk = heads;
     // a proof in the old epoch would be refused anyway
     if (this.historyTransition != null) return;
     // only after these exact bytes were written
@@ -6158,9 +6194,9 @@ export class SyncDoc extends EventEmitter {
 
   /*
   For an editor that saves all open files every now and then: like save_to_disk,
-  except that nothing is written, and nothing recorded as saved, if this text is
-  the one that was last read from or written to the file. Writing it again could
-  only replace what a program has written to the file since.
+  except that nothing is written, and nothing recorded as saved, if this text was
+  read from or written to the file and nobody has changed the document since.
+  Writing it again could only replace what a program has written to the file.
 
   Text files that are saved with saveSyncedFile always go that way: it looks at
   the file and takes in what a program wrote.
@@ -6180,6 +6216,8 @@ export class SyncDoc extends EventEmitter {
   // False if it isn't known.
   private isInFile = (): boolean =>
     this.valueOnDisk != null &&
+    this.headsOnDisk != null &&
+    this.headsOnDisk === this.headsKey() &&
     !this.hasUnsavedChanges() &&
     this.documentsEqual(this.doc, this.last);
 

@@ -18,19 +18,43 @@ const LINE = '\n{"desc":"from a program","task_id":"2"}';
 
 // Unless its file is watched, a document never hears of a change of it, like a
 // page in the moment before it does.
-async function open({ watched }: { watched?: string } = {}) {
-  const project_id = uuid();
+async function open({
+  project_id = uuid(),
+  existing,
+  watched,
+  slowRead,
+}: {
+  project_id?: string;
+  existing?: string;
+  watched?: string;
+  // the file is read (captured), but its text arrives only after release
+  slowRead?: { captured: () => void; release: Promise<void> };
+} = {}) {
   const file = join(server.path, project_id, "a.tasks");
-  if (watched != null) {
+  if (watched != null || existing != null) {
     // The file is there before it is watched: the watcher says nothing about
     // one that is created and deleted again within moments.
     await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, watched);
+    await writeFile(file, watched ?? existing!);
   }
-  const doc: any = connect().sync.db({
+  const client = connect();
+  const fs = client.fs({ project_id, service: server.service });
+  const slowFs = new Proxy(fs, {
+    get: (target, name) =>
+      name !== "readFile"
+        ? target[name]
+        : async (...args) => {
+            const text = await (target.readFile as any)(...args);
+            slowRead?.captured();
+            await slowRead?.release;
+            return text;
+          },
+  });
+  const doc: any = client.sync.db({
     project_id,
     path: "a.tasks",
     service: server.service,
+    ...(slowRead != null ? { fs: slowFs } : {}),
     primary_keys: ["task_id"],
     string_cols: ["desc"],
     noBackendFsWatch: watched == null,
@@ -47,7 +71,7 @@ async function open({ watched }: { watched?: string } = {}) {
   doc.on("save-to-disk", () => {
     events.save += 1;
   });
-  return { doc, file, recorded, events };
+  return { project_id, doc, file, recorded, events };
 }
 
 const DESC = { short: "buy milk", long: "buy milk ".repeat(500) };
@@ -82,6 +106,18 @@ describe.each(["short", "long"] as const)("a %s task list", (size) => {
     expect(doc.get_last_save_to_disk_time()).toBe(last);
   });
 
+  it("just opened: doesn't replace what a program has just written", async () => {
+    const existing = JSON.stringify({ task_id: "1", desc: DESC[size] });
+    const { doc, file, recorded, events } = await open({ existing });
+    await wait({ until: () => doc.valueOnDisk != null });
+    expect(doc.to_str()).toBe(existing);
+    await appendFile(file, LINE);
+    await doc.autosave_to_disk();
+    expect(readFileSync(file, "utf8")).toBe(existing + LINE);
+    expect(recorded.length).toBe(0);
+    expect(events.save).toBe(0);
+  });
+
   it.each(["committed", "a draft"])("writes a change, %s", async (state) => {
     const { doc, file, text, events } = await saved(size);
     doc.set({ task_id: "1", done: true });
@@ -110,6 +146,87 @@ describe.each(["short", "long"] as const)("a %s task list", (size) => {
     doc.commit();
     await doc.autosave_to_disk();
     expect(readFileSync(file, "utf8")).toBe(doc.to_str());
+  });
+});
+
+// The page last wrote the text that it has again, but the file has another one.
+describe("back at the text that was saved", () => {
+  const desc = (doc) => doc.get_one({ task_id: "1" })?.get("desc");
+
+  const back = async (doc, text: string) => {
+    doc.set({ task_id: "1", desc: "buy milk" });
+    doc.commit();
+    expect(doc.to_str()).toBe(text);
+    await doc.autosave_to_disk();
+  };
+
+  it("after the change of a program was taken in", async () => {
+    const watched = JSON.stringify({ desc: "bread", task_id: "1" });
+    const { doc, file } = await open({ watched });
+    doc.set({ task_id: "1", desc: "buy milk" });
+    doc.commit();
+    await doc.save_to_disk();
+    const text = doc.to_str();
+    expect(readFileSync(file, "utf8")).toBe(text);
+
+    const other = text.replace("buy milk", "from a program");
+    await writeFile(file, other);
+    await wait({
+      until: () => desc(doc) === "from a program",
+      timeout: 15_000,
+    });
+    expect(readFileSync(file, "utf8")).toBe(other);
+
+    await back(doc, text);
+    expect(readFileSync(file, "utf8")).toBe(text);
+  });
+
+  it("after somebody else changed and saved it", async () => {
+    const { project_id, doc, file, text } = await saved("short");
+    const { doc: doc2 } = await open({ project_id });
+    await wait({ until: () => desc(doc2) === "buy milk" });
+    doc2.set({ task_id: "1", desc: "from somebody else" });
+    doc2.commit();
+    await doc2.autosave_to_disk();
+    const other = doc2.to_str();
+    expect(readFileSync(file, "utf8")).toBe(other);
+    await wait({ until: () => doc.to_str() === other });
+    await doc2.close();
+
+    await back(doc, text);
+    expect(readFileSync(file, "utf8")).toBe(text);
+  });
+
+  it("while the file is still being read for opening it", async () => {
+    const { project_id, doc: other, file, text } = await saved("short");
+    let captured, release;
+    const wasRead = new Promise<void>((resolve) => (captured = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const { doc } = await open({
+      project_id,
+      slowRead: { captured, release: released },
+    });
+    await wasRead;
+    expect(doc.to_str()).toBe(text);
+    expect(doc.valueOnDisk).toBe(undefined);
+
+    other.set({ task_id: "1", desc: "from somebody else" });
+    other.commit();
+    await other.autosave_to_disk();
+    const otherText = other.to_str();
+    expect(readFileSync(file, "utf8")).toBe(otherText);
+    await wait({ until: () => doc.to_str() === otherText });
+    await other.close();
+
+    doc.set({ task_id: "1", desc: "buy milk" });
+    doc.commit();
+    release();
+    await wait({ until: () => doc.valueOnDisk != null });
+    // what was read is no longer in the file
+    expect(doc.valueOnDisk).toBe(text);
+    expect(doc.to_str()).toBe(text);
+    await doc.autosave_to_disk();
+    expect(readFileSync(file, "utf8")).toBe(text);
   });
 });
 
