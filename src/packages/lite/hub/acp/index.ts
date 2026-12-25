@@ -51,7 +51,7 @@ import {
   redactChatForLog,
 } from "./agent-delivery-authorization";
 import { buildRecoveryContinuationPrompt } from "./recovery-prompt";
-import { promises as fs, readFileSync } from "node:fs";
+import { promises as fs } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import getLogger from "@cocalc/backend/logger";
@@ -367,8 +367,9 @@ import {
   stopAcpWorker,
   upsertAcpWorker,
 } from "../sqlite/acp-workers";
-import type { AcpWorkerState } from "../sqlite/acp-workers";
+import type { AcpWorkerRow, AcpWorkerState } from "../sqlite/acp-workers";
 import { beginAcpWorkerDrain } from "./worker-drain";
+import { processStartTimeTicks, workerProcessState } from "./worker-process";
 import type { AcpTurnLeaseRow } from "../sqlite/acp-turns";
 import { throttle } from "lodash";
 import { akv, type AKV } from "@cocalc/conat/sync/akv";
@@ -464,20 +465,6 @@ function acpAdmissionContextFromRequest(request: AcpJobRequest) {
     path: request.chat?.path,
     thread_id: request.chat?.thread_id,
   };
-}
-
-function currentProcessStartTimeTicks(): string | undefined {
-  try {
-    const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
-    const commandEnd = stat.lastIndexOf(")");
-    if (commandEnd < 0) return;
-    return stat
-      .slice(commandEnd + 2)
-      .trim()
-      .split(/\s+/)[19];
-  } catch {
-    return;
-  }
 }
 
 const logger = getLogger("lite:hub:acp");
@@ -795,6 +782,7 @@ const ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS = envNumber(
   "COCALC_ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS",
   ACP_ORPHAN_TURN_RECOVERY_GRACE_MS,
 );
+const ACP_QUIET_WORKER_REPORT_MS = 10 * 60_000;
 // Detached workers establish acp_jobs state slightly before ChatStreamWriter
 // creates the matching acp_turns lease. If a worker dies in that narrow
 // pre-lease window, the job is left stuck as `running` forever. Only reclaim
@@ -1286,7 +1274,17 @@ function liveWorkerOwnerIds(host_id: string): Set<string> {
     listLiveAcpWorkers({
       host_id,
       stale_after_ms: ACP_WORKER_STALE_MS,
-    }).map((row) => row.worker_id),
+    })
+      // (a worker can be lost right after a sign of life)
+      .filter(
+        (row) =>
+          row.pid == null ||
+          workerProcessState({
+            ...row,
+            last_sign_at: row.last_heartbeat_at,
+          }) !== "gone",
+      )
+      .map((row) => row.worker_id),
   );
   for (const row of listAcpWorkers({
     host_id,
@@ -1297,6 +1295,7 @@ function liveWorkerOwnerIds(host_id: string): Set<string> {
       workerRowStillLikelyOwnsTurns({
         worker_id: row.worker_id,
         pid: row.pid ?? undefined,
+        pid_start_time_ticks: row.pid_start_time_ticks,
         heartbeat_at: row.last_heartbeat_at,
       })
     ) {
@@ -1304,16 +1303,6 @@ function liveWorkerOwnerIds(host_id: string): Set<string> {
     }
   }
   return live;
-}
-
-function isPidAlive(pid?: number | null): boolean {
-  if (!Number.isInteger(pid) || (pid ?? 0) <= 0) return false;
-  try {
-    process.kill(pid as number, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function recoveryReferenceAt({
@@ -1337,10 +1326,12 @@ function recoveryReferenceAt({
 function workerRowStillLikelyOwnsTurns({
   worker_id,
   pid,
+  pid_start_time_ticks,
   heartbeat_at,
 }: {
   worker_id: string;
   pid?: number | null;
+  pid_start_time_ticks?: string | null;
   heartbeat_at?: number | null;
 }): boolean {
   const now = Date.now();
@@ -1348,9 +1339,13 @@ function workerRowStillLikelyOwnsTurns({
     heartbeat_at,
   });
   if (
-    isPidAlive(pid) &&
     referenceAt > 0 &&
-    now - referenceAt < ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS
+    now - referenceAt < ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS &&
+    workerProcessState({
+      pid,
+      pid_start_time_ticks,
+      last_sign_at: referenceAt,
+    }) !== "gone"
   ) {
     logStaleWorkerTreatedAsLive(logger, {
       worker_id,
@@ -1385,6 +1380,7 @@ function preferredWorkerForRetainedSession(
       workerRowStillLikelyOwnsTurns({
         worker_id: worker.worker_id,
         pid: worker.pid,
+        pid_start_time_ticks: worker.pid_start_time_ticks,
         heartbeat_at: worker.last_heartbeat_at,
       }));
   if (live) return owner.worker_id;
@@ -1407,6 +1403,7 @@ function releaseStaleQueuedJobAffinity(job: AcpJobRow): AcpJobRow {
       workerRowStillLikelyOwnsTurns({
         worker_id: worker.worker_id,
         pid: worker.pid,
+        pid_start_time_ticks: worker.pid_start_time_ticks,
         heartbeat_at: worker.last_heartbeat_at,
       }));
   if (live) return job;
@@ -1436,6 +1433,49 @@ function nextQueuedAcpJobForThread({
   return listed ? releaseStaleQueuedJobAffinity(listed) : undefined;
 }
 
+function lastSignOfTurn(
+  turn: Pick<AcpTurnLeaseRow, "heartbeat_at" | "started_at">,
+  worker?: AcpWorkerRow,
+): number {
+  return Math.max(
+    Number(worker?.last_heartbeat_at ?? 0),
+    Number(turn.heartbeat_at ?? 0),
+    Number(turn.started_at ?? 0),
+  );
+}
+
+// Turns that were reported by turnMayStillBeRunning, so that each is only once.
+const reportedQuietTurns = new Set<string>();
+
+/** Whether a turn mustn't be ended, since its worker may still be running it.
+ * If the worker's own process is certainly there, that is so however long ago
+ * its last sign of life was: it can be frozen, e.g. by its disk, and go on. */
+function turnMayStillBeRunning(turn: AcpTurnLeaseRow): boolean {
+  const worker = getAcpWorker(`${turn.owner_instance_id ?? ""}`.trim());
+  const last_sign_at = lastSignOfTurn(turn, worker);
+  if (
+    worker == null ||
+    worker.state === "stopped" ||
+    workerProcessState({ ...worker, last_sign_at }) !== "same"
+  ) {
+    return turnStillLikelyOwnedByLiveWorker(turn);
+  }
+  const quiet_ms = Date.now() - last_sign_at;
+  const key = `${worker.worker_id}\0${acpTurnLeaseKey(turn)}`;
+  if (quiet_ms > ACP_QUIET_WORKER_REPORT_MS && !reportedQuietTurns.has(key)) {
+    reportedQuietTurns.add(key);
+    logger.warn("ACP turn left running: its worker is quiet, but there", {
+      project_id: turn.project_id,
+      path: turn.path,
+      message_id: turn.message_id,
+      worker_id: worker.worker_id,
+      pid: worker.pid,
+      quiet_ms,
+    });
+  }
+  return true;
+}
+
 function turnStillLikelyOwnedByLiveWorker(
   turn: Pick<
     AcpTurnLeaseRow,
@@ -1448,11 +1488,8 @@ function turnStillLikelyOwnedByLiveWorker(
     workerRowStillLikelyOwnsTurns({
       worker_id: workerId || "unknown-worker",
       pid: worker?.pid ?? turn.pid,
-      heartbeat_at: Math.max(
-        Number(worker?.last_heartbeat_at ?? 0),
-        Number(turn.heartbeat_at ?? 0),
-        Number(turn.started_at ?? 0),
-      ),
+      pid_start_time_ticks: worker?.pid_start_time_ticks,
+      heartbeat_at: lastSignOfTurn(turn, worker),
     })
   ) {
     return true;
@@ -1496,6 +1533,7 @@ function jobStillLikelyOwnedByLiveWorker({
   return workerRowStillLikelyOwnsTurns({
     worker_id: workerId,
     pid: worker.pid,
+    pid_start_time_ticks: worker.pid_start_time_ticks,
     heartbeat_at: Math.max(
       Number(worker.last_heartbeat_at ?? 0),
       Number(started_at ?? 0),
@@ -6985,15 +7023,13 @@ export async function recoverOrphanedAcpTurns(
     logger.warn("failed to list running acp turn leases", err);
     return 0;
   }
-  const liveOwnerIds = opts.liveOwnerIds;
-  if (liveOwnerIds?.size) {
-    running = running.filter((row) => !liveOwnerIds.has(row.owner_instance_id));
-  } else {
-    running = running.filter(
-      (row) => row.owner_instance_id !== ACP_INSTANCE_ID,
-    );
-  }
-  running = running.filter((row) => !turnStillLikelyOwnedByLiveWorker(row));
+  running = running.filter(
+    (row) =>
+      // (this worker's own turns: recoverCurrentWorkerStuckAcpTurns)
+      row.owner_instance_id !== ACP_INSTANCE_ID &&
+      !opts.liveOwnerIds?.has(row.owner_instance_id) &&
+      !turnMayStillBeRunning(row),
+  );
   if (!running.length) return 0;
   const interruptedNotice =
     opts.interruptedNotice ?? RESTART_INTERRUPTED_NOTICE;
@@ -7039,7 +7075,7 @@ export async function recoverOrphanedAcpTurns(
     const orphan: OrphanedAcpTurn = { lease: found, job: recoverySourceJob };
     if (
       !isStillOrphaned(orphan) ||
-      turnStillLikelyOwnedByLiveWorker(turn) ||
+      turnMayStillBeRunning(turn) ||
       // (another worker has just taken the job, and has yet to begin its turn)
       (recoverySourceJob && jobStillLikelyOwnedByLiveWorker(recoverySourceJob))
     ) {
@@ -8203,7 +8239,7 @@ export async function runDetachedAcpQueueWorker(
         bundle_version: workerContext.bundle_version,
         bundle_path: workerContext.bundle_path,
         pid: process.pid,
-        pid_start_time_ticks: currentProcessStartTimeTicks(),
+        pid_start_time_ticks: processStartTimeTicks(process.pid),
         state: workerContext.state,
         started_at: workerContext.started_at ?? Date.now(),
         last_heartbeat_at: workerContext.last_heartbeat_at ?? Date.now(),
@@ -15640,6 +15676,7 @@ export function getAcpAgentRuntimeStatus(): {
 }
 
 export const acpTestInternals = {
+  instanceId: ACP_INSTANCE_ID,
   publishLimitNoticeAfterHold,
   signInRenewable,
   releaseRenewedSignInHolds,

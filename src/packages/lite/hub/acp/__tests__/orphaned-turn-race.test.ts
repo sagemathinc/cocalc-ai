@@ -41,7 +41,19 @@ import {
   releaseAcpProjectFenceResumesAfterStart,
   repairInterruptedAcpTurn,
 } from "../index";
+import { bootTimeMs, processStartTimeTicks } from "../worker-process";
 
+const mockWarn = jest.fn();
+jest.mock("@cocalc/backend/logger", () => {
+  const logger = () => ({
+    debug: () => {},
+    info: () => {},
+    warn: (...args: any[]) => mockWarn(...args),
+    error: () => {},
+    extend: logger,
+  });
+  return { __esModule: true, default: logger, getLogger: logger };
+});
 jest.mock("@cocalc/conat/hub/call-hub", () => ({
   __esModule: true,
   default: jest.fn(async () => undefined),
@@ -116,6 +128,7 @@ beforeEach(() => {
   }
   rows = [];
   onSave = undefined;
+  mockWarn.mockClear();
   acquire.mockReset().mockImplementation(async () => chat());
   worker(DEAD, NO_PROCESS, Date.now() - 60_000);
   worker(LIVE, process.pid, Date.now());
@@ -128,13 +141,19 @@ afterAll(() => {
   closeAcpDatabase();
 });
 
-function worker(worker_id: string, pid: number, last_heartbeat_at: number) {
+function worker(
+  worker_id: string,
+  pid: number,
+  last_heartbeat_at: number,
+  pid_start_time_ticks?: string,
+) {
   upsertAcpWorker({
     worker_id,
     host_id: "host",
     bundle_version: "1",
     bundle_path: "/bundle",
     pid,
+    pid_start_time_ticks,
     state: "active",
     started_at: last_heartbeat_at - 1000,
     last_heartbeat_at,
@@ -462,5 +481,95 @@ describe("while the project's host ends the same turn since its runtime was lost
     expect(listQueuedAcpJobs()).toHaveLength(0);
     await projectRunsAgain();
     expectContinuedOnce(job.op_id);
+  });
+});
+
+describe("whether the worker of a turn is still there", () => {
+  const MINUTE = 60_000;
+
+  /** The turn's worker had the number of a process that runs now, and its last
+   * sign of life was this long ago. */
+  function lastSeen(ago: number, startTime?: string) {
+    const job = lostTurn();
+    const last = Date.now() - ago;
+    const db = getAcpDatabase();
+    db.prepare("UPDATE acp_turns SET started_at=?, heartbeat_at=?").run(
+      last,
+      last,
+    );
+    db.prepare("UPDATE acp_jobs SET started_at=?").run(last);
+    db.prepare("DELETE FROM acp_workers WHERE worker_id=?").run(DEAD);
+    worker(DEAD, process.pid, last, startTime);
+    return job;
+  }
+
+  async function expectTurn(op_id: string, state: "running" | "interrupted") {
+    // (without a list of live workers: each turn's own worker is what counts)
+    await recoverOrphanedAcpTurns(client, { autoResume: true });
+    expect(getAcpJobByOpId(op_id)?.state).toBe(state);
+    expect(listRunningAcpTurnLeases()).toHaveLength(
+      state === "running" ? 1 : 0,
+    );
+    expect(continuations(op_id)).toHaveLength(state === "running" ? 0 : 1);
+  }
+  const sinceBoot = (ago: number) =>
+    Math.min(ago, Date.now() - bootTimeMs()! - 5000);
+  const quietWarnings = () =>
+    mockWarn.mock.calls.filter(([text]) => `${text}`.includes("is quiet"));
+
+  it.each([5_000, 30_000])(
+    "isn't if another process has its number (last seen %i ms ago)",
+    async (ago) => {
+      await expectTurn(lastSeen(ago, "1").op_id, "interrupted");
+    },
+  );
+
+  it("is if its own process is there, however long it was quiet", async () => {
+    // (but not since before the machine was booted, which is another test)
+    const ago = sinceBoot(11 * MINUTE);
+    const job = lastSeen(ago, processStartTimeTicks(process.pid));
+    await expectTurn(job.op_id, "running");
+    await expectTurn(job.op_id, "running");
+    // one line for the turn, not one for each pass
+    expect(quietWarnings()).toHaveLength(ago > 10 * MINUTE ? 1 : 0);
+  });
+
+  it("isn't reported as quiet before 10 minutes", async () => {
+    const start = processStartTimeTicks(process.pid);
+    await expectTurn(lastSeen(sinceBoot(3 * MINUTE), start).op_id, "running");
+    expect(quietWarnings()).toHaveLength(0);
+  });
+
+  it("isn't if it was last seen before the machine was booted", async () => {
+    const beforeBoot = Date.now() - bootTimeMs()! + 5000;
+    const start = processStartTimeTicks(process.pid);
+    const job = lastSeen(beforeBoot, start);
+    await recoverOrphanedAcpTurns(client, { autoResume: true });
+    // (whether it is continued depends on how long ago that was)
+    expect(getAcpJobByOpId(job.op_id)?.state).toBe("interrupted");
+    expect(listRunningAcpTurnLeases()).toHaveLength(0);
+  });
+
+  it("goes by the time if its start isn't known", async () => {
+    await expectTurn(lastSeen(MINUTE).op_id, "running");
+    getAcpDatabase().prepare("DELETE FROM acp_turns").run();
+    getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+    await expectTurn(lastSeen(3 * MINUTE).op_id, "interrupted");
+  });
+
+  it("never ends this worker's own turns", async () => {
+    const job = lostTurn();
+    // The id of this process is made up at its start; its rows show it.
+    const own = acpTestInternals.instanceId;
+    const db = getAcpDatabase();
+    db.prepare("UPDATE acp_turns SET owner_instance_id=?").run(own);
+    db.prepare("UPDATE acp_jobs SET worker_id=?").run(own);
+    await recoverOrphanedAcpTurns(client, {
+      // (its own row is late, so that it isn't in the list)
+      liveOwnerIds: new Set([LIVE]),
+      autoResume: true,
+    });
+    expect(getAcpJobByOpId(job.op_id)?.state).toBe("running");
+    expect(listRunningAcpTurnLeases()).toHaveLength(1);
   });
 });
