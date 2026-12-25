@@ -1878,10 +1878,16 @@ describe.each([
       const connect = pool.connect.bind(pool);
       // (it locks the row twice: when it begins, and then)
       let locks = 0;
-      const spy = jest.spyOn(pool, "connect").mockImplementation((async () => {
-        if (++locks === 2) await turn("no");
-        return await connect();
-      }) as any);
+      const spy = jest.spyOn(pool, "connect").mockImplementation(((
+        // (a single query of the pool has a callback)
+        ...callback: []
+      ) =>
+        callback.length
+          ? connect(...callback)
+          : (async () => {
+              if (++locks === 2) await turn("no");
+              return await connect();
+            })()) as any);
       try {
         await handleComputeWork(order);
       } finally {
