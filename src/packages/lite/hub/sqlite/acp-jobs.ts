@@ -2144,7 +2144,9 @@ export function requeueRunningAcpJob({
           AND state = 'running'
           AND worker_id IS ?
           AND COALESCE(requeue_count, 0) = ?
-          AND started_at IS ?`;
+          AND started_at IS ?
+          -- (not after a person's Stop: acpJobStopAsked)
+          AND (stop_asked_at IS NULL OR stop_asked_at < started_at)`;
   const claimParams = [op_id, observedWorker, observedCount, observedStartedAt];
   if (observedCount < maxRequeues) {
     const requeued = db

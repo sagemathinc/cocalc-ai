@@ -2549,6 +2549,26 @@ describe("requeuing orphaned running jobs", () => {
     expect(observe(job.op_id).state).toBe("running");
   });
 
+  it("leaves a job alone that a person stopped, but not for an earlier run", () => {
+    const job = runningJob("worker-a");
+    const observed = observe(job.op_id);
+    const stoppedAt = (when: number) =>
+      getAcpDatabase()
+        .prepare("UPDATE acp_jobs SET stop_asked_at=? WHERE op_id=?")
+        .run(when, job.op_id);
+    stoppedAt(observed.started_at!);
+    for (const maxRequeues of [3, 0]) {
+      expect(
+        requeueRunningAcpJob({ op_id: job.op_id, observed, maxRequeues }),
+      ).toBe("unchanged");
+    }
+    expect(observe(job.op_id).state).toBe("running");
+    stoppedAt(observed.started_at! - 1);
+    expect(requeueRunningAcpJob({ op_id: job.op_id, observed })).toBe(
+      "requeued",
+    );
+  });
+
   it("matches a NULL owner only to NULL", () => {
     const job = runningJob("worker-a");
     const observed = { ...observe(job.op_id), worker_id: null };

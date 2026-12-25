@@ -208,7 +208,7 @@ function aMinuteAgo(op_id: string) {
   return getAcpJobByOpId(op_id)!;
 }
 
-function send(name = "1") {
+function send(name = "1", thread_id = THREAD) {
   enqueueAcpJob({
     project_id: PROJECT,
     account_id: "00000000-1000-4000-8000-000000000001",
@@ -218,7 +218,7 @@ function send(name = "1") {
     chat: {
       project_id: PROJECT,
       path: "a.chat",
-      thread_id: THREAD,
+      thread_id,
       parent_message_id: `user-${name}`,
       message_id: `turn-${name}`,
       message_date: `2026-03-16T00:00:0${name}.000Z`,
@@ -457,6 +457,34 @@ describe("a Stop of a turn whose worker was lost", () => {
     await recoverOrphanedRunningAcpJobsWithoutLease({ client, graceMs: 0 });
     expect(getAcpJobByOpId(op_id)?.state).toBe("interrupted");
     expect(queued()).toEqual([]);
+  });
+
+  it("the same, while the clean-up waits for the chat of another one", async () => {
+    const jobs = ["thread-1", "thread-2"].map((thread_id, i) => {
+      send(`${i + 1}`, thread_id);
+      return aMinuteAgo(
+        claimNextQueuedAcpJobForThread({
+          project_id: PROJECT,
+          path: "a.chat",
+          thread_id,
+          worker_id: DEAD,
+        })!.op_id,
+      );
+    });
+    const { waiting, letIn } = nextChatWaits();
+    const late = recoverOrphanedRunningAcpJobsWithoutLease({
+      client,
+      graceMs: 0,
+    });
+    await waiting;
+    const [first] = queued();
+    const second = jobs.find(({ op_id }) => op_id !== first)!;
+    expect(getAcpJobByOpId(second.op_id)?.state).toBe("running");
+    await stop(undefined, second.thread_id);
+    letIn();
+    await late;
+    expect(getAcpJobByOpId(second.op_id)?.state).toBe("interrupted");
+    expect(queued()).toEqual([first]);
   });
 });
 

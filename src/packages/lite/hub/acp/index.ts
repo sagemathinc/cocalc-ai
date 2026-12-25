@@ -7430,7 +7430,8 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
       continue;
     }
     const orphanedRequest = decodeAcpJobRequest(job);
-    if (acpJobStopAsked(job)) {
+    // (the jobs before it may have taken a while)
+    if (acpJobStopAsked(getAcpJobByOpId(job.op_id) ?? job)) {
       // A person's Stop: it isn't run again.
       if (
         !setAcpJobState({
