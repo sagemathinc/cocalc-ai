@@ -1659,8 +1659,10 @@ describe("site license seat pools", () => {
   });
 
   it("moves a pool whose end was only rounded to the end of the license's day", async () => {
-    // An order's date: midnight, for the license and its pools.
-    const end = dayjs().add(60, "day").startOf("day").toDate();
+    // An order's date: midnight, for the license and its pools. Fixed hours in
+    // UTC, so that no daylight saving change makes the day 25 hours long.
+    const hours = (n: number) => n * 60 * 60 * 1000;
+    const end = new Date(Date.UTC(new Date().getUTCFullYear() + 1, 5, 15));
     const { admin_account_id, accounts, site_license, pool, otherPool, terms } =
       await provisionPoolsWithSeats(end);
     // The settings page sends the end of that day with every save of a pool.
@@ -1668,17 +1670,17 @@ describe("site license seat pools", () => {
       actor_account_id: admin_account_id,
       package_id: pool.id,
       seat_count: 12,
-      expires_at: dayjs(end).endOf("day").toDate(),
+      expires_at: new Date(end.valueOf() + hours(24) - 1),
     });
-    // Another day is another date.
-    const nextDay = dayjs(end).add(24, "hour").toDate();
+    // Exactly 24 hours later is another date.
+    const nextDay = new Date(end.valueOf() + hours(24));
     await updateSiteLicensePool({
       actor_account_id: admin_account_id,
       package_id: otherPool.id,
       expires_at: nextDay,
     });
 
-    const extended = dayjs(end).add(1, "year").endOf("day").toDate();
+    const extended = new Date(end.valueOf() + hours(24 * 366) - 1);
     const { pools } = await updateSiteLicense({
       actor_account_id: admin_account_id,
       site_license_id: site_license.id,

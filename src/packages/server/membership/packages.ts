@@ -456,7 +456,7 @@ function siteLicenseGrantOverride<T extends string | Date | null>({
 
 // What a pool's update gives an existing seat. A seat that was given its own
 // tier or end date keeps them, but never outlasts its pool: ending or
-// shortening a license ends every seat.
+// shortening a pool ends every seat in it.
 function updatedGrantTerms(
   pkg: MembershipPackageRecord,
   metadata?: Record<string, unknown> | null,
