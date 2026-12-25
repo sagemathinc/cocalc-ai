@@ -810,7 +810,10 @@ export function ActionBox({
     ) {
       return (
         <div>
-          <Checkbox onChange={(e) => set_overwrite((e.target as any).checked)}>
+          <Checkbox
+            checked={overwrite}
+            onChange={(e) => set_overwrite((e.target as any).checked)}
+          >
             Overwrite existing files or directories
           </Checkbox>
         </div>

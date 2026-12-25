@@ -3,7 +3,13 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { copyPaths, deleteFiles, deleteMatchingFiles } from "./file-operations";
+import {
+  copyPaths,
+  deleteFiles,
+  deleteMatchingFiles,
+  moveFiles,
+  renameFile,
+} from "./file-operations";
 
 const mockDeleteSnapshot = jest.fn();
 const mockPruneSnapshotPath = jest.fn();
@@ -21,6 +27,126 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
     },
   },
 }));
+
+const mockConfirmReplaceFiles = jest.fn();
+jest.mock("@cocalc/frontend/project/confirm-replace-files", () => ({
+  confirmReplaceFiles: (...args: any[]) => mockConfirmReplaceFiles(...args),
+}));
+
+const mockMigrateStarsOnMove = jest.fn();
+jest.mock("@cocalc/frontend/project/page/flyouts/store", () => ({
+  migrateStarsOnMove: (...args: any[]) => mockMigrateStarsOnMove(...args),
+}));
+
+// Paths that exist, true for a folder; move behaves like the sandbox's.
+function fakeFilesystem(existing: Record<string, boolean>) {
+  const move = jest.fn(
+    async (_src: string, dest: string, options?: { overwrite?: boolean }) => {
+      if (existing[dest] != null && !options?.overwrite) {
+        throw Object.assign(new Error(`EEXIST: file already exists, ${dest}`), {
+          code: "EEXIST",
+        });
+      }
+    },
+  );
+  const stat = jest.fn(async (path: string) => ({
+    isDirectory: () => existing[path],
+  }));
+  return { move, stat };
+}
+
+describe("move and rename never replace a file without asking", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  async function runMove(filesystem, src = ["/home/user/a", "/home/user/b"]) {
+    const setActivity = jest.fn();
+    const log = jest.fn();
+    await moveFiles({
+      src,
+      dest: "/home/user/old",
+      projectId: "project-1",
+      fs: () => filesystem as any,
+      setActivity,
+      log,
+    });
+    return { log, final: setActivity.mock.calls.at(-1)[0] };
+  }
+
+  it("moves without a question when nothing is in the way", async () => {
+    const filesystem = fakeFilesystem({});
+    const { log, final } = await runMove(filesystem);
+    expect(mockConfirmReplaceFiles).not.toHaveBeenCalled();
+    expect(filesystem.move).toHaveBeenCalledTimes(2);
+    expect(log.mock.calls[0][0].files).toEqual([
+      "/home/user/a",
+      "/home/user/b",
+    ]);
+    expect(final.error).toBeUndefined();
+  });
+
+  it("keeps the existing file when the person says no", async () => {
+    const filesystem = fakeFilesystem({ "/home/user/old/a": false });
+    mockConfirmReplaceFiles.mockResolvedValue(false);
+    const { log, final } = await runMove(filesystem);
+    expect(mockConfirmReplaceFiles).toHaveBeenCalledWith(["/home/user/old/a"]);
+    expect(
+      filesystem.move.mock.calls.some(([, , options]) => options?.overwrite),
+    ).toBe(false);
+    // the other file is moved, and only that one is logged and starred
+    expect(log.mock.calls[0][0].files).toEqual(["/home/user/b"]);
+    expect(mockMigrateStarsOnMove).toHaveBeenCalledWith(
+      "project-1",
+      ["/home/user/b"],
+      "/home/user/old",
+    );
+    expect(final.error).toBeUndefined();
+  });
+
+  it("replaces only the confirmed file when the person says yes", async () => {
+    const filesystem = fakeFilesystem({ "/home/user/old/a": false });
+    mockConfirmReplaceFiles.mockResolvedValue(true);
+    await runMove(filesystem);
+    expect(
+      filesystem.move.mock.calls.filter(([, , options]) => options?.overwrite),
+    ).toEqual([["/home/user/a", "/home/user/old/a", { overwrite: true }]]);
+  });
+
+  it("never replaces a folder", async () => {
+    const filesystem = fakeFilesystem({ "/home/user/old/a": true });
+    const { final } = await runMove(filesystem);
+    expect(mockConfirmReplaceFiles).not.toHaveBeenCalled();
+    expect(`${final.error}`).toContain("a folder already exists");
+    expect(filesystem.move).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks when Lite reports the file that is in the way", async () => {
+    const filesystem = fakeFilesystem({});
+    filesystem.stat.mockResolvedValue({ isDirectory: () => false });
+    filesystem.move.mockRejectedValueOnce(new Error("dest already exists."));
+    mockConfirmReplaceFiles.mockResolvedValue(false);
+    await runMove(filesystem, ["/home/user/a"]);
+    expect(mockConfirmReplaceFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks before a rename replaces a file", async () => {
+    const filesystem = fakeFilesystem({ "/home/user/b": false });
+    mockConfirmReplaceFiles.mockResolvedValue(false);
+    const log = jest.fn();
+    await renameFile({
+      src: "/home/user/a",
+      dest: "/home/user/b",
+      fs: () => filesystem as any,
+      isDir: async () => false,
+      setActivity: jest.fn(),
+      log,
+    });
+    expect(mockConfirmReplaceFiles).toHaveBeenCalledWith(["/home/user/b"]);
+    expect(filesystem.move).toHaveBeenCalledTimes(1);
+    expect(log).not.toHaveBeenCalled();
+  });
+});
 
 describe("project redux file operations", () => {
   beforeEach(() => {

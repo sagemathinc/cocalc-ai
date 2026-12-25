@@ -10,6 +10,7 @@ import { redux } from "@cocalc/frontend/app-framework";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type { CopyOptions, FilesystemClient } from "@cocalc/conat/files/fs";
 import { migrateStarsOnMove } from "@cocalc/frontend/project/page/flyouts/store";
+import { confirmReplaceFiles } from "@cocalc/frontend/project/confirm-replace-files";
 import { normalizeCpSourcePath } from "@cocalc/frontend/project/copy-paths";
 import { notifyProjectFilesystemChange } from "@cocalc/frontend/project/user-filesystem-change";
 import { getProjectHomeDirectory } from "@cocalc/frontend/project/home-directory";
@@ -261,6 +262,66 @@ export async function copyPathBetweenProjects({
   }
 }
 
+function isAlreadyExistsError(err: unknown): boolean {
+  const message = `${(err as any)?.message ?? err ?? ""}`;
+  return (
+    (err as any)?.code === "EEXIST" ||
+    message.includes("EEXIST") ||
+    // fs-extra's move, used by CoCalc Lite, sets no code
+    message.includes("dest already exists")
+  );
+}
+
+// Move without replacing anything, then ask once about the files that are
+// already there. Returns the sources that were moved, and the first error.
+async function moveAskingToReplace(
+  filesystem: FilesystemClient,
+  moves: { src: string; dest: string }[],
+): Promise<{ moved: string[]; error?: unknown }> {
+  const moved: string[] = [];
+  const conflicts: { src: string; dest: string }[] = [];
+  let error: unknown = undefined;
+  const run = async (
+    todo: { src: string; dest: string }[],
+    overwrite: boolean,
+  ) => {
+    await Promise.all(
+      todo.map(async (item) => {
+        try {
+          await filesystem.move(item.src, item.dest, { overwrite });
+          moved.push(item.src);
+        } catch (err) {
+          if (overwrite || !isAlreadyExistsError(err)) {
+            error ??= err;
+            return;
+          }
+          let isDirectory: boolean;
+          try {
+            isDirectory = (await filesystem.stat(item.dest)).isDirectory();
+          } catch {
+            error ??= err;
+            return;
+          }
+          if (isDirectory) {
+            // never replace a whole folder
+            error ??= new Error(`a folder already exists at ${item.dest}`);
+          } else {
+            conflicts.push(item);
+          }
+        }
+      }),
+    );
+  };
+  await run(moves, false);
+  if (
+    conflicts.length > 0 &&
+    (await confirmReplaceFiles(conflicts.map(({ dest }) => dest)))
+  ) {
+    await run(conflicts, true);
+  }
+  return { moved, error };
+}
+
 export async function renameFile({
   src,
   dest,
@@ -281,13 +342,16 @@ export async function renameFile({
   const status = `Renaming ${src} to ${dest}`;
   setActivity({ id, status });
   try {
-    await fs().rename(src, dest);
-    log({
-      event: "file_action",
-      action: "renamed",
-      src,
-      dest: dest + ((await isDir(dest)) ? "/" : ""),
-    });
+    const result = await moveAskingToReplace(fs(), [{ src, dest }]);
+    error = result.error;
+    if (result.moved.length > 0) {
+      log({
+        event: "file_action",
+        action: "renamed",
+        src,
+        dest: dest + ((await isDir(dest)) ? "/" : ""),
+      });
+    }
   } catch (err) {
     error = err;
   } finally {
@@ -314,21 +378,20 @@ export async function moveFiles({
   setActivity({ id, status });
   let error: any = undefined;
   try {
-    const filesystem = fs();
-    await Promise.all(
-      src.map(async (path) =>
-        filesystem.move(path, moveDestinationPath(dest, path), {
-          overwrite: true,
-        }),
-      ),
+    const result = await moveAskingToReplace(
+      fs(),
+      src.map((path) => ({ src: path, dest: moveDestinationPath(dest, path) })),
     );
-    await migrateStarsOnMove(projectId, src, dest);
-    log({
-      event: "file_action",
-      action: "moved",
-      files: src,
-      dest: normalizeDirectoryDestination(dest),
-    });
+    error = result.error;
+    if (result.moved.length > 0) {
+      await migrateStarsOnMove(projectId, result.moved, dest);
+      log({
+        event: "file_action",
+        action: "moved",
+        files: result.moved,
+        dest: normalizeDirectoryDestination(dest),
+      });
+    }
   } catch (err) {
     error = err;
   } finally {
