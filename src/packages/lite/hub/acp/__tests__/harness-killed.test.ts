@@ -74,6 +74,39 @@ describe("harness killed mid-turn", () => {
     ).toBe("**Claude's process was killed unexpectedly.**");
   });
 
+  it("says that nobody pressed Stop when the agent's program ended", async () => {
+    const err = Object.assign(new Error(`ended ${diagnostic}`), {
+      ended: true,
+    });
+    const options = { err, projectId, memoryBefore: {}, agent: "Claude" };
+    const failure = await harnessKilledFailure({
+      ...options,
+      resumable: true,
+      readMemory: async () => ({}),
+    });
+    expect(failure?.message).toBe(
+      `Claude was cut off: its program ended while it was working. Nobody pressed Stop. It is being resumed automatically. ${diagnostic}`,
+    );
+    expect(
+      failureRecoveryDirective("acp_harness_killed", failure?.detail),
+    ).toMatchObject({
+      interruptedNotice:
+        "**Claude was cut off: its program ended. Nobody pressed Stop.**",
+      agentEnded: true,
+      maxRetries: 1,
+    });
+    // Out of memory explains more, and isn't resumed at once.
+    const oom = await harnessKilledFailure({
+      ...options,
+      resumable: true,
+      memoryBefore: { oomKills: 0 },
+      readMemory: async () => ({ oomKills: 1 }),
+    });
+    expect(
+      failureRecoveryDirective("acp_harness_killed", oom?.detail)?.agentEnded,
+    ).toBeUndefined();
+  });
+
   it("leaves other failures alone", async () => {
     expect(
       await harnessKilledFailure({

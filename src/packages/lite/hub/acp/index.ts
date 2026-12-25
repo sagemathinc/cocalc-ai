@@ -857,6 +857,8 @@ const ACP_RESOURCE_KILLED_RECOVERY_DELAY_MS = envNumber(
   "COCALC_ACP_RESOURCE_KILLED_RECOVERY_DELAY_MS",
   5 * 60_000,
 );
+// Not at once: what ended it may still be going on.
+const ACP_HARNESS_ENDED_RECOVERY_DELAY_MS = 15_000;
 const WORKER_INTERRUPTED_NOTICE =
   "**Conversation interrupted because the ACP worker stopped unexpectedly.**";
 const ACP_RECOVERY_CHAT_SENDER_ID = DEFAULT_AGENT_CHAT_SENDER_ID;
@@ -908,6 +910,7 @@ type AcpFailureRecoveryDirective = {
   delayMs: number;
   maxRetries: number;
   recoveryGuidance?: string;
+  agentEnded?: boolean;
 };
 
 function failureRecoveryDirective(
@@ -978,7 +981,19 @@ function failureRecoveryDirective(
       };
     }
     case CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled: {
-      const { agent, oom } = parseHarnessKilledDetail(detail);
+      const { agent, oom, ended } = parseHarnessKilledDetail(detail);
+      if (ended)
+        return {
+          code,
+          interruptedNotice: `**${agent} was cut off: its program ended. Nobody pressed Stop.**`,
+          recoveryReason: "agent program ended",
+          delayMs: ACP_HARNESS_ENDED_RECOVERY_DELAY_MS,
+          maxRetries: Math.min(
+            HARNESS_KILLED_MAX_RECOVERIES,
+            ACP_AUTO_RECOVERY_MAX_RETRIES,
+          ),
+          agentEnded: true,
+        };
       return {
         code,
         interruptedNotice: oom
@@ -1006,13 +1021,18 @@ function failureRecoveryDirective(
 // in a row, so a turn that keeps exhausting memory does not loop.
 const HARNESS_KILLED_MAX_RECOVERIES = 1;
 
-function harnessKilledDetail(agent: string, oom: boolean): string {
-  return JSON.stringify({ agent, oom });
+function harnessKilledDetail(
+  agent: string,
+  oom: boolean,
+  ended: boolean,
+): string {
+  return JSON.stringify({ agent, oom, ...(ended ? { ended } : {}) });
 }
 
 function parseHarnessKilledDetail(detail?: string): {
   agent: string;
   oom: boolean;
+  ended: boolean;
 } {
   try {
     const parsed = JSON.parse(detail ?? "");
@@ -1022,13 +1042,14 @@ function parseHarnessKilledDetail(detail?: string): {
           ? parsed.agent
           : "The agent",
       oom: parsed?.oom === true,
+      ended: parsed?.ended === true && parsed?.oom !== true,
     };
   } catch {
-    return { agent: "The agent", oom: false };
+    return { agent: "The agent", oom: false, ended: false };
   }
 }
 
-// When a harness turn failed because its agent was killed: an explanation
+// When a harness turn failed because its agent was killed or ended: an explanation
 // for the chat, and the recovery detail. A memory kill is recognized from the
 // project's OOM counter even if the harness itself died without reporting it.
 async function harnessKilledFailure({
@@ -1048,7 +1069,9 @@ async function harnessKilledFailure({
 }): Promise<{ message: string; detail: string } | undefined> {
   const memoryAfter = await readMemory(projectId);
   const oom = oomKilledBetween(memoryBefore, memoryAfter);
-  if (!oom && (err as { killed?: unknown })?.killed !== true) return;
+  // Its program ended in an orderly way (e.g. SIGTERM), and nobody asked.
+  const ended = !oom && (err as { ended?: unknown })?.ended === true;
+  if (!oom && !ended && (err as { killed?: unknown })?.killed !== true) return;
   const diagnostic =
     `${(err as Error)?.message ?? ""}`.match(
       /\[Diagnostic ID: [^\]]+\]/,
@@ -1058,13 +1081,17 @@ async function harnessKilledFailure({
   );
   const next = resumable
     ? "It is being resumed automatically."
-    : "It was already resumed automatically once, so it was not resumed again. Check what is using memory before trying again.";
+    : ended
+      ? "It was already resumed automatically once, so it was not resumed again. Send a message to continue."
+      : "It was already resumed automatically once, so it was not resumed again. Check what is using memory before trying again.";
   const message = oom
     ? `${agent} was stopped because this project ran out of memory${limit ? ` (its limit is ${limit})` : ""}, most likely from a memory-heavy command it was running. ${next}`
-    : `${agent}'s process was killed unexpectedly (SIGKILL). ${next}`;
+    : ended
+      ? `${agent} was cut off: its program ended while it was working. Nobody pressed Stop. ${next}`
+      : `${agent}'s process was killed unexpectedly (SIGKILL). ${next}`;
   return {
     message: diagnostic ? `${message} ${diagnostic}` : message,
-    detail: harnessKilledDetail(agent, oom),
+    detail: harnessKilledDetail(agent, oom, ended),
   };
 }
 
@@ -9822,6 +9849,7 @@ async function enqueueRecoveryContinuationForJob({
   delayMs = 0,
   maxRetries = ACP_AUTO_RECOVERY_MAX_RETRIES,
   recoveryGuidance,
+  agentEnded,
   requireParentFenceIntent,
 }: {
   client: ConatClient;
@@ -9831,6 +9859,7 @@ async function enqueueRecoveryContinuationForJob({
   delayMs?: number;
   maxRetries?: number;
   recoveryGuidance?: string;
+  agentEnded?: boolean;
   /** Enqueue only while the parent still holds this fence intent. */
   requireParentFenceIntent?: string;
 }): Promise<AcpJobRow | undefined> {
@@ -9942,6 +9971,7 @@ async function enqueueRecoveryContinuationForJob({
       recoveryCount,
       originalPrompt: request.prompt,
       recoveryGuidance,
+      agentEnded,
       agentMessage: request.chat?.agent_message === true,
     }),
     // Never "" for a harness: that is the explicit session-reset marker.
@@ -10066,6 +10096,7 @@ async function enqueueFailureRecoveryContinuation({
     delayMs: directive.delayMs,
     maxRetries: directive.maxRetries,
     recoveryGuidance: directive.recoveryGuidance,
+    agentEnded: directive.agentEnded,
     // Not after the sender withdrew it (that clears the intent).
     requireParentFenceIntent: directive.code,
   });
