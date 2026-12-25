@@ -15,6 +15,7 @@ import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
 import { recoverTerminalCourseVmFunding } from "./funding/vm-worker-recovery";
 import { recoverTerminalCourseVolumeFunding } from "./funding/volume-recovery";
 import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-worker";
+import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { deliverComputeResourceNotices } from "./funding/resource-notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
 import { enqueueScheduledComputeStops } from "./scheduled-stop";
@@ -38,6 +39,9 @@ jest.mock("./schema", () => ({
 }));
 jest.mock("./scheduled-stop", () => ({
   enqueueScheduledComputeStops: jest.fn(async () => {}),
+}));
+jest.mock("./cloud-home/notices", () => ({
+  tellCloudHomeOwners: jest.fn(async () => {}),
 }));
 jest.mock("./funding/vm-funding");
 jest.mock("./funding/vm-restart");
@@ -96,6 +100,7 @@ beforeEach(() => {
   jest.mocked(processVmPersonalFundingHandoffs).mockResolvedValue(undefined);
   jest.mocked(finalizeSettledCourseFundingPools).mockResolvedValue(0);
   jest.mocked(deliverComputeResourceNotices).mockResolvedValue(undefined);
+  jest.mocked(tellCloudHomeOwners).mockResolvedValue(undefined);
   jest.mocked(enqueueScheduledComputeStops).mockResolvedValue(0);
   jest.mocked(db.listComputeVmsForBillingEnforcement).mockResolvedValue([]);
   jest.mocked(db.listComputeVmsForEgressMetering).mockResolvedValue([]);
@@ -314,6 +319,41 @@ it("closes the billing of deleted volumes on every pass, one pass at a time", as
     release();
     await jest.advanceTimersByTimeAsync(31_000);
     expect(next.mock.calls.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    stop();
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
+it("tells owners about their cloud /home once a minute, in a locked pass that never overlaps itself", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    const passes = jest.mocked(tellCloudHomeOwners).mock.calls.length;
+    expect(passes).toBeGreaterThanOrEqual(9);
+    expect(passes).toBeLessThanOrEqual(11);
+    expect(withSessionAdvisoryLock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lockKey: "managed-compute-cloud-home-notices",
+      }),
+    );
+    jest.mocked(tellCloudHomeOwners).mockReturnValue(blocked);
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    expect(tellCloudHomeOwners).toHaveBeenCalledTimes(passes + 1);
+    // (one that fails doesn't end them)
+    jest
+      .mocked(tellCloudHomeOwners)
+      .mockRejectedValue(new Error("no database"));
+    release();
+    await jest.advanceTimersByTimeAsync(3 * 60_000);
+    expect(
+      jest.mocked(tellCloudHomeOwners).mock.calls.length,
+    ).toBeGreaterThanOrEqual(passes + 3);
   } finally {
     stop();
     release();

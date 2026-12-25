@@ -496,7 +496,7 @@ that disk. Nothing calls it yet.
 
 `tellCloudHomeOwners` (`notices.ts`) tells owners, and the admins, what is wrong with a
 cloud `/home` before they stop the VM. It is one pass over the next 200 volumes of this
-bay, meant for a maintenance task of every minute or so. Nothing runs it yet.
+bay. The compute worker makes one every minute, in one hub process at a time.
 
 | Notice         | When                                                                                                                                          | Again                                                           | Admins too                                                             |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |

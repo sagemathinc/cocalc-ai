@@ -7,7 +7,7 @@
 // being asked (docs/managed-vm-cloud-home.md: "Notices"). Everything is decided from the
 // volume's row, so a hub that was down, or a notice that couldn't be sent, only makes it
 // later, unless what is wrong has passed by then. Lost changes don't pass: they are told as
-// long as the volume isn't deleted. Nothing runs this yet.
+// long as the volume isn't deleted. The compute worker runs it (worker.ts).
 
 import { v5 as uuidv5 } from "uuid";
 import getLogger from "@cocalc/backend/logger";
@@ -180,8 +180,8 @@ async function noteTold(
 
 let cursor: string | null = null;
 
-/** One pass over the next `limit` volumes of this bay. A maintenance task for every
- * minute or so: while one goes on, another call only waits for it. */
+/** One pass over the next `limit` volumes of this bay. The compute worker calls it every
+ * minute: while one goes on, another call only waits for it. */
 export const tellCloudHomeOwners = reuseInFlight(
   async ({ limit = 200 }: { limit?: number } = {}): Promise<void> => {
     const found = await listCloudVolumes({ after: cursor, limit });
