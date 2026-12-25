@@ -5553,6 +5553,15 @@ async function provisionOnce(
       if (status !== "missing") return await reconcile(vm);
     }
     await clearedForNewServer(vm);
+    if (vm.public_ip || vm.public_address_id || vm.dns_record_id) {
+      // The last server had them: it was lost, or the VM was started while it was
+      // being stopped. The new one gets an address of its own.
+      await releaseVmNetwork(
+        await syncVmProjectAccess({ ...vm, public_ip: null }, false, {
+          retry: true,
+        }),
+      );
+    }
     // (without the id of the disk that is gone)
     const { metadata } = (await getComputeVmById(vm.id)) ?? vm;
     vm = { ...vm, metadata };

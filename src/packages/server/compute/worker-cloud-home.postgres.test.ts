@@ -73,8 +73,10 @@ class FakeProvider {
   of(vm: { id: string }): Machine | undefined {
     return [...this.machines.values()].find(({ vm_id }) => vm_id === vm.id);
   }
+  /** (each server has an address of its own) */
   answer({ id, status }: Machine) {
-    return { instance_id: id, status, public_ip: "192.0.2.9", metadata: {} };
+    const public_ip = `192.0.2.${id.split("-")[1]}`;
+    return { instance_id: id, status, public_ip, metadata: {} };
   }
   async create(vm: ComputeVmRow, opts: any) {
     this.calls.push("create");
@@ -728,6 +730,26 @@ describe("a stop whose save fails", () => {
     expect(stop_instance).toBeNull();
     expect(restored_instance).toBe(`${vm.id}:g2`);
     expect((await charges(vm)).slice(2)).toEqual(["running..."]);
+  });
+
+  it("a start during the last save, once the users are out: gets a new server, with an address of its own", async () => {
+    const vm = await running("a");
+    await ask(vm, "stopped");
+    server(vm).write("b");
+    const { deleteForGood } = cloud;
+    cloud.deleteForGood = async (...args) => {
+      cloud.deleteForGood = deleteForGood;
+      await ask(vm, "running");
+      return deleteForGood.apply(cloud, args);
+    };
+    await until(vm, "ready");
+    expect(cloud.made).toHaveLength(2);
+    expect(server(vm).files).toEqual(["a", "b"]);
+    expect(await read(vm)).toMatchObject({
+      public_ip: "192.0.2.2",
+      instance_generation: 2,
+      error: null,
+    });
   });
 
   it("goes on without a save if its owner agrees to that", async () => {
