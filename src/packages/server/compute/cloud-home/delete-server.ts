@@ -6,7 +6,7 @@
 // Deleting the server of a VM whose /home is in the cloud, at every stop and before
 // every start. Nothing on it is kept, so this is the last place that protects what isn't
 // saved: only a server that has let go of /home may be deleted (after its final save, or
-// once its loss is recorded).
+// once its loss is recorded), or one whose /home is being deleted itself.
 
 import { getComputeVmById, updateComputeVmIf } from "../db";
 import type { ComputeVmRow } from "../types";
@@ -44,7 +44,12 @@ export async function deleteCloudHomeServer(
     // is ever given a cloud volume, that disk has the only copy until the first save.
     throw new Error("this VM has no /home in the cloud");
   }
-  if (volume && volume.restored_instance !== null) {
+  // (a volume that is being deleted can't be saved any more, and nothing lets go of it)
+  if (
+    volume &&
+    volume.restored_instance !== null &&
+    volume.state !== "deleting"
+  ) {
     throw new Error(
       `the server '${volume.restored_instance}' still has /home: its last save isn't done`,
     );

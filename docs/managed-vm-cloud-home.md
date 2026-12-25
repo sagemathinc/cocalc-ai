@@ -490,7 +490,8 @@ that disk.
 
 - It refuses while a server still has `/home` (`restored_instance`). Only the final save,
   or whoever records that the server was lost, lets go of it
-  (`releaseCloudVolumeInstance`).
+  (`releaseCloudVolumeInstance`). A volume whose deletion was requested can't be saved any
+  more, so it holds up nothing.
 - The server is deleted by its recorded id, and is gone only if the provider itself says
   so, in the account it was created in. The account is checked once, on the credentials
   that are then used for everything. An unknown account is refused. A second server with the VM's name is never
@@ -518,6 +519,12 @@ that disk.
 never changed. `lifecycle.ts` has what the compute worker does for such a VM. One worker
 works on a VM at a time, by the lease of its work.
 
+**Whatever sets `cloud_home` must refuse** Spot, also with a fallback to Standard (the
+provider takes a Spot server away without a last save), and a provider that can't delete a
+server together with its boot disk (`bootDisk` of its adapter; today only Nebius can). A
+start refuses both, too, before it makes anything, and so does the owner's change of a
+stopped VM to Spot.
+
 - **Start.** Nothing may be left of the last server, or the start waits. Every server gets a
   new generation of the VM, so a server's name (`<vm>:g<generation>`) stands for one disk.
   The volume is made, or refused, before the server is. The VM becomes ready once `/home`
@@ -530,13 +537,17 @@ works on a VM at a time, by the lease of its work.
 - **Start while a stop waits.** The same server goes on, if it still has `/home`. Else it is
   deleted, and the VM gets a new one.
 - **A server that was shut down** by its user or the provider is started again to be saved,
-  unless nobody pays for that.
+  unless nobody pays for that. It is saved at the address that the provider says it has now.
+  Without one, that is a failed save.
 - **A server that is gone** at the provider, without a stop, has lost what wasn't saved.
   That is recorded (`server-lost`) only after the provider was asked again, in the account
   where the server was made. The owner and the admins are told.
 - **Never for such a VM:** a stop that keeps the server, and a server that is replaced
   because of its machine type, its price model or its SSH access.
-- **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 10 seconds which
+- **A stop that hangs.** Admins are told of every stop that isn't confirmed for an hour
+  (`docs/managed-compute-operations.md`). For such a VM the hour begins again as long as its
+  final save goes on or gives an answer. If that fails, the notices below tell it.
+- **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 15 seconds which
   are due, and makes up to 8 at once.
 
 A restore and a final save can take an hour. Meanwhile their work keeps its lease, but takes

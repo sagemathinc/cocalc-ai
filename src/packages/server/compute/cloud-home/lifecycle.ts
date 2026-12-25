@@ -13,7 +13,10 @@ import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { getComputeVmById } from "../db";
-import { providerComputeInstanceExists } from "../provider";
+import {
+  canDeleteProviderComputeServerForGood,
+  providerComputeInstanceExists,
+} from "../provider";
 import type { ComputeVmRow } from "../types";
 import {
   ensureComputeVmControllerPublicKey,
@@ -23,6 +26,7 @@ import { outsideWorkSlots } from "../work-lease";
 import { CloudVolumePlacementError, placeCloudVolume } from "./buckets";
 import { getCloudHomeConfig } from "./config";
 import { deleteCloudHomeServer, SERVER_SCOPE } from "./delete-server";
+import { isSpot, NO_SPOT_MESSAGE } from "./enabled";
 import {
   cancelFinalSave,
   finalSaveCloudHome,
@@ -37,7 +41,7 @@ import {
   type RestoreOutcome,
 } from "./run";
 import { pinnedSbCloudBinary } from "./sb-cloud-binary";
-import { makeVmShell } from "./vm-ssh";
+import { makeVmShell, type VmShell } from "./vm-ssh";
 import {
   cloudHomeInstance,
   CloudVolumeRefusedError,
@@ -55,12 +59,19 @@ const logger = getLogger("server:compute:cloud-home:lifecycle");
 const WANTED_CHECK_MS = 5_000;
 const SAVES_AT_ONCE = 8;
 /** also how long "Save now" waits at most for its save to begin */
-const SAVES_LOOK_MS = 10_000;
+const SAVES_LOOK_MS = 15_000;
 /** A save records when the next one is due. If it couldn't even do that, the VM isn't
  * tried again sooner than this. */
 const SAVE_APART_MS = 30_000;
 
 const NOT_CONFIGURED = "cloud /home isn't configured on this site";
+
+/** (each step on it fails with this reason, and a save counts as a failed one) */
+const NO_ADDRESS: VmShell = {
+  run: async () => {
+    throw new Error("the VM's server has no address");
+  },
+};
 
 /** The VM's present server, for the steps on it. */
 async function withServer<T>(
@@ -78,16 +89,18 @@ async function withServer<T>(
         return config.r2;
       },
       signal,
-      shell: makeVmShell(
-        {
-          vm_id: vm.id,
-          generation: vm.instance_generation,
-          host: vm.public_ip ?? "",
-          user: vm.ssh_user || "user",
-          privateKeyPath: controller.privateKeyPath,
-        },
-        { signal },
-      ),
+      shell: vm.public_ip
+        ? makeVmShell(
+            {
+              vm_id: vm.id,
+              generation: vm.instance_generation,
+              host: vm.public_ip,
+              user: vm.ssh_user || "user",
+              privateKeyPath: controller.privateKeyPath,
+            },
+            { signal },
+          )
+        : NO_ADDRESS,
     }),
   );
 }
@@ -153,11 +166,20 @@ export async function recordLostServerOf(vm: ComputeVmRow): Promise<void> {
 }
 
 /** Before a server is made for the VM: its volume, and all that a restore needs.
- * Returns why the VM can't be started, if that doesn't pass by itself. */
+ * Returns why the VM can't be started, if that doesn't pass by itself.
+ *
+ * No server may be made that could be taken away or replaced without a last save (Spot),
+ * or that couldn't be deleted together with its disk. */
 export async function prepareHome(
   vm: ComputeVmRow,
 ): Promise<string | undefined> {
+  if (isSpot(vm)) return NO_SPOT_MESSAGE;
   try {
+    if (!canDeleteProviderComputeServerForGood(vm.provider)) {
+      throw new SetupError(
+        `${vm.provider} can't delete a server together with its boot disk`,
+      );
+    }
     if (!(await getCloudHomeConfig())) throw new SetupError(NOT_CONFIGURED);
     await pinnedSbCloudBinary().catch((err) => {
       throw new SetupError(`${(err as Error)?.message ?? err}`);

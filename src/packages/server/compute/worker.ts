@@ -794,6 +794,23 @@ async function noteUnconfirmedStop(
   return row && sameRequest(vm, row) ? row : undefined;
 }
 
+/** The last save of a cloud /home before the VM's stop goes on, or it is known why it
+ * waits (then cloud-home/notices.ts tells whoever has to know). So the hour after which
+ * admins are told of the stop begins again. */
+async function stopGoesOn(vm: ComputeVmRow) {
+  await updateComputeVmIf(
+    vm.id,
+    (row) =>
+      sameRequest(vm, row) &&
+      Date.now() - Date.parse(unconfirmedStop(row)?.since ?? "") >=
+        STOP_GOES_ON_MS,
+    (row) => ({ metadata: withStopNoted(row) }),
+  );
+}
+const STOP_GOES_ON_MS = 10 * 60_000;
+/** Longer than any last save. One that takes this long hangs. */
+const LAST_SAVE_MAX_MS = 4 * 60 * 60_000;
+
 /** The provider answered that the VM is stopped or gone, or its delete goes on. */
 async function withoutStopNote(vm: ComputeVmRow): Promise<ComputeVmRow> {
   if (!unconfirmedStop(vm)) return vm;
@@ -3942,7 +3959,7 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
   if (!cloudHomeEnabled(vm)) return true;
   const paidTimeLeft = paidTimeLeftOf(vm);
   if (await serverHoldsHome(vm)) {
-    const { status } = await inspectAndRecordProviderComputeVm(vm);
+    const { status, instance } = await inspectAndRecordProviderComputeVm(vm);
     if (status === "missing") {
       await recordLostServerOf(vm);
     } else if (status === "stopped") {
@@ -3964,9 +3981,15 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
           15_000,
         );
       }
+    } else {
+      vm = await atItsAddress(vm, instance?.public_ip || null);
     }
   }
   let asked = false;
+  const began = Date.now();
+  const goesOn = setInterval(() => {
+    if (Date.now() - began < LAST_SAVE_MAX_MS) stopGoesOn(vm).catch(() => {});
+  }, STOP_GOES_ON_MS);
   const outcome = await observeVmPhase(vm, "save_home", async () =>
     finalSave(vm, {
       usd_per_hour: Number(vmHourlyRate(asRunning(vm))),
@@ -3981,8 +4004,10 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
         );
       },
     }),
-  );
+  ).finally(() => clearInterval(goesOn));
+  // (then the provider has to delete it, which can hang as any other stop)
   if (outcome === "stop") return true;
+  await stopGoesOn(vm);
   if (outcome === "cancelled") {
     throw retryThroughReconcile("the VM's stop was cancelled", 0);
   }
@@ -4003,6 +4028,31 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     }
   }
   return false;
+}
+
+/** The VM, with the address that the provider says its server has now. The row's can be
+ * missing: a server that was shut down gets it back only once the VM is ready. Null if
+ * the server has none, whatever the row says. */
+async function atItsAddress(
+  vm: ComputeVmRow,
+  public_ip: string | null,
+): Promise<ComputeVmRow> {
+  if (public_ip === vm.public_ip) return vm;
+  if (public_ip && !vm.public_ip) {
+    // (also for "save now" while the stop waits)
+    await updateVmIf(
+      vm.id,
+      (row) => sameRequest(vm, row) && !row.public_ip,
+      () => ({ public_ip }),
+    );
+  } else {
+    logger.warn("a VM's server has another address than its row", {
+      vm: vm.id.slice(0, 8),
+      expected: vm.public_ip,
+      public_ip,
+    });
+  }
+  return { ...vm, public_ip };
 }
 
 /** When users were let in again while a stop waits. Now and then again: this hub may
@@ -7757,7 +7807,6 @@ export function startComputeVmWorker(
   let cloudHomeNoticesRunning = false;
   let lastCloudHomeNotices = 0;
   let cloudHomeSavesRunning = false;
-  let lastCloudHomeSaves = 0;
   const cloudHomeUpkeep = cloudHomeMaintenance();
   let lastRestartRelease = 0;
   let queueSchemaReady = false;
@@ -8028,8 +8077,7 @@ export function startComputeVmWorker(
           cloudHomeNoticesRunning = false;
         });
     }
-    if (!cloudHomeSavesRunning && Date.now() - lastCloudHomeSaves >= 10_000) {
-      lastCloudHomeSaves = Date.now();
+    if (!cloudHomeSavesRunning) {
       cloudHomeSavesRunning = true;
       // (one worker at a time, for as long as there is a save to make)
       void withSessionAdvisoryLock({

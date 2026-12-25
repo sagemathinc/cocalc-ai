@@ -1121,8 +1121,7 @@ export async function listComputeVmsWithUnfinishedGiveUp() {
 }
 
 /** VMs asked to stop that may not have, or that are noted as such, also by
- * their delete. Not one whose server still has its cloud /home: it is meant to run until
- * that is saved, and whoever has to know is told (cloud-home/notices.ts). */
+ * their delete. */
 export async function listComputeVmsWithUnconfirmedStop() {
   const { rows } = await pool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms
@@ -1131,12 +1130,6 @@ export async function listComputeVmsWithUnconfirmedStop() {
         AND (
           (desired_state='stopped' AND state <> 'stopped')
           OR (desired_state<>'running' AND metadata ? '${UNCONFIRMED_STOP}')
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM compute_cloud_volumes AS home
-           WHERE home.vm_id=compute_vms.id AND home.state <> 'deleting'
-             AND home.restored_instance =
-                   compute_vms.id || ':g' || compute_vms.instance_generation
         )`,
   );
   return rows;

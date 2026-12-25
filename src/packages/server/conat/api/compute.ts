@@ -63,6 +63,10 @@ import {
   requestCloudHomeSave,
   stopCloudHomeWithoutSave,
 } from "@cocalc/server/compute/cloud-home/status";
+import {
+  cloudHomeEnabled,
+  NO_SPOT_MESSAGE,
+} from "@cocalc/server/compute/cloud-home/enabled";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
 import {
   acceptCourseRetention,
@@ -3574,6 +3578,9 @@ async function setVmPricingModelLocal(opts: {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  if (opts.pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    throw new Error(NO_SPOT_MESSAGE);
+  }
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot

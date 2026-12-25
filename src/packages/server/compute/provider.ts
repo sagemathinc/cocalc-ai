@@ -22,6 +22,7 @@ import {
 } from "./vm-ssh-identity";
 import { getComputeVmConfig, type ComputeVmConfig } from "./config";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
+import { cloudHomeEnabled } from "./cloud-home/enabled";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
   managedComputeVmResourceBelongsToEnvironment,
@@ -1168,6 +1169,14 @@ export async function findProviderComputeInstanceIdByName(
   );
 }
 
+/** Whether deleteProviderComputeServerForGood works there. */
+export function canDeleteProviderComputeServerForGood(
+  provider: ComputeVmRow["provider"],
+): boolean {
+  const { bootDisk, deleteInstanceOnly } = getComputeProviderAdapter(provider);
+  return !!bootDisk && !!deleteInstanceOnly;
+}
+
 /** Delete the VM's server and its boot disk, also a disk that a start left behind
  * before its id was recorded. Everything on them is lost: only a stop of a VM that
  * keeps nothing on its server may call this (cloud-home/delete-server.ts).
@@ -1245,10 +1254,19 @@ export async function deleteProviderComputeServerForGood(
   }
 }
 
+/** What replaces a VM's server, or may have it replaced, knows nothing of the last save
+ * that a cloud /home needs before. */
+function refuseWithCloudHome(vm: ComputeVmRow) {
+  if (cloudHomeEnabled(vm)) {
+    throw new Error("a server with a cloud /home is never replaced in place");
+  }
+}
+
 export async function setProviderComputePricing(
   vm: ComputeVmRow,
   pricingModel: "spot" | "on_demand",
 ) {
+  refuseWithCloudHome(vm);
   if (providerInstanceIdIsProvisional(vm)) return;
   const { creds } = await context(vm.provider, vm.region);
   await getComputeProviderAdapter(vm.provider).setPricingModel(
@@ -1259,6 +1277,7 @@ export async function setProviderComputePricing(
 }
 
 export async function replaceProviderComputeInstance(vm: ComputeVmRow) {
+  refuseWithCloudHome(vm);
   const adapter = getComputeProviderAdapter(vm.provider);
   if (!adapter.deleteInstanceOnly) {
     throw new Error(

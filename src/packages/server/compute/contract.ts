@@ -37,7 +37,8 @@ export function owedStop(
 // provider answers meanwhile; `overdue` once admins are told. Also begun by a
 // delete whose stop fails. Removed only when the provider answers that the
 // instance is stopped or gone, by a delete whose stop returned, and by the
-// request for a new start.
+// request for a new start. While a stop waits for the last save of a cloud /home, the
+// time begins again as long as that goes on (stopGoesOn in worker.ts).
 export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(
