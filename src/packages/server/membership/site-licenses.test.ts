@@ -27,6 +27,7 @@ import {
   addSiteLicensePool,
   adminProvisionSiteLicense,
   archiveSiteLicensePool,
+  assignSiteLicensePoolSeat,
   cancelSiteLicensePoolRequest,
   cleanupSiteLicenseAccessForAccountDeletionOnSeed,
   getVerifiedEmailAddressesForAccount,
@@ -1485,6 +1486,121 @@ describe("site license seat pools", () => {
         (manager) => manager.account_id === owner_account_id,
       ),
     ).toBe(false);
+  });
+
+  async function provisionPoolsWithSeats(expires_at: Date) {
+    const admin_account_id = uuid();
+    const accounts = {
+      plain: uuid(),
+      dated: uuid(),
+      late: uuid(),
+      claimed: uuid(),
+    };
+    for (const id of [admin_account_id, ...Object.values(accounts)]) {
+      await createTestAccount(id);
+    }
+    await markAdmin(admin_account_id);
+    const { site_license, pools } = await provisionSiteLicenseForTest({
+      actor_account_id: admin_account_id,
+      name: "Seat Terms Campus",
+      organization_name: "Example University",
+      allowed_domains: [],
+      expires_at,
+      pools: [studentTier, instructorTier].map((membership_class) => ({
+        pool_name: membership_class,
+        membership_class,
+        seat_count: 10,
+        requires_approval: false,
+        verification_policy: "manager-approval" as const,
+      })),
+    });
+    const pool = pools.find((p) => p.membership_class === studentTier)!;
+    const otherPool = pools.find((p) => p.membership_class === instructorTier)!;
+    const own = dayjs().add(30, "day").startOf("second").toDate();
+    const late = dayjs().add(3, "year").startOf("second").toDate();
+    for (const [account_id, grant_expires_at] of [
+      [accounts.plain, null],
+      [accounts.dated, own],
+      [accounts.late, late],
+    ] as const) {
+      await assignSiteLicensePoolSeat({
+        actor_account_id: admin_account_id,
+        package_id: pool.id,
+        target_account_id: account_id,
+        grant_expires_at,
+      });
+    }
+    await assignMembershipPackageSeat({
+      package_id: pool.id,
+      account_id: accounts.claimed,
+      assigned_by_account_id: accounts.claimed,
+      metadata: {
+        site_license_id: site_license.id,
+        grant_source: "site-license-external-claim",
+        grant_membership_class: researcherTier,
+        grant_expires_at: own.toISOString(),
+      },
+    });
+    const terms = async (account_id: string) => {
+      const { rows } = await getPool().query(
+        `SELECT membership_class, expires_at FROM membership_grants
+          WHERE account_id=$1 AND revoked_at IS NULL`,
+        [account_id],
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0];
+    };
+    return {
+      admin_account_id,
+      accounts,
+      site_license,
+      pool,
+      otherPool,
+      own,
+      terms,
+    };
+  }
+
+  it("keeps a seat's own end date and tier when its pool is edited, but never past the pool's end", async () => {
+    const end = dayjs().add(1, "year").startOf("second").toDate();
+    const { admin_account_id, accounts, pool, own, terms } =
+      await provisionPoolsWithSeats(end);
+    const update = async (
+      opts: Partial<Parameters<typeof updateSiteLicensePool>[0]>,
+    ) =>
+      await updateSiteLicensePool({
+        actor_account_id: admin_account_id,
+        package_id: pool.id,
+        ...opts,
+      });
+
+    await update({ pool_description: "A new description." });
+    expect(await terms(accounts.plain)).toEqual({
+      membership_class: studentTier,
+      expires_at: end,
+    });
+    expect(await terms(accounts.dated)).toEqual({
+      membership_class: studentTier,
+      expires_at: own,
+    });
+    expect(await terms(accounts.claimed)).toEqual({
+      membership_class: researcherTier,
+      expires_at: own,
+    });
+    expect((await terms(accounts.late)).expires_at).toEqual(end);
+
+    // The pool ends: every seat ends with it, also after one more edit.
+    const ended = dayjs().subtract(1, "minute").startOf("second").toDate();
+    await update({ expires_at: ended });
+    await update({ pool_description: "Ended." });
+    for (const account_id of Object.values(accounts)) {
+      expect((await terms(account_id)).expires_at).toEqual(ended);
+    }
+
+    // Extended again, a seat gets its own date back.
+    await update({ expires_at: end });
+    expect((await terms(accounts.plain)).expires_at).toEqual(end);
+    expect((await terms(accounts.dated)).expires_at).toEqual(own);
   });
 
   it("adds site-license pools after creation", async () => {
