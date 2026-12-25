@@ -157,6 +157,9 @@ it("reads neither table whole at the start or for the recovery polls", () => {
   worker.listAcpJobsWithRecoveryIntent();
   worker.listAcpJobsWithIntent("canceled", "x");
   jest.restoreAllMocks();
+  // also with statistics, which can change SQLite's choice of an index
+  for (let i = 0; i < 200; i += 1) addJob(`${i}`, false);
+  direct.exec("ANALYZE");
   const plans = [...statements]
     .filter((sql) => /^\s*(SELECT|UPDATE|DELETE)/.test(sql))
     .filter((sql) => /acp_(jobs|sessions)\b/.test(sql))
@@ -173,5 +176,11 @@ it("reads neither table whole at the start or for the recovery polls", () => {
   for (const plan of plans) {
     expect(plan).toMatch(/SEARCH acp_(jobs|sessions) USING/);
     expect(plan).not.toMatch(/SCAN/);
+    // every job is in this one, so searching it can still read them all
+    expect(plan).not.toMatch(/acp_jobs_updated_idx/);
   }
+  const fenced = plans.filter((plan) =>
+    /acp_jobs_state_updated_idx \(state=\?/.test(plan),
+  );
+  expect(fenced.length).toBeGreaterThanOrEqual(1);
 });
