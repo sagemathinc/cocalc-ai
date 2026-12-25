@@ -113,6 +113,7 @@ import {
 import {
   endPersonalVmFunding,
   endPersonalVolumeFunding,
+  ownersAgreement,
 } from "./funding/personal-stopped";
 import {
   hasCourseVmFunding,
@@ -2407,7 +2408,11 @@ export async function enforceComputeVolumeFunding({
     if (hasCourseVolumeFunding(volume)) {
       try {
         // (its charge is then opened by the follow-ups of the next pass)
-        if (await endPersonalVolumeFunding(volume.id)) continue;
+        if (
+          ownersAgreement(volume) &&
+          (await endPersonalVolumeFunding(volume.id))
+        )
+          continue;
         await enforceCourseVolumeFunding(volume);
       } catch (err) {
         logger.warn("sponsored volume funding remains pending", {

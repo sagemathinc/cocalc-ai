@@ -43,6 +43,8 @@ import {
 import {
   enforceComputeVmFunding,
   enforceComputeVolumeFunding,
+  closeDeletedComputeVmBilling,
+  closeDeletedComputeVolumeBilling,
   handleComputeWork,
 } from "../worker";
 import { setPolicy } from "./__tests__/policy-source";
@@ -74,7 +76,9 @@ import {
 import { settleComputeVmFundingLocal } from "./vm-settlement";
 import { enableTestSponsorshipRollout } from "./__tests__/rollout-fixture";
 import { recoverTerminalCourseVmFunding } from "./vm-worker-recovery";
+import { recoverTerminalCourseVolumeFunding } from "./volume-recovery";
 import { getComputeVolumeById } from "../volume-db";
+import { publicComputeVmMetadata } from "../public";
 import { setVolumeFundingMode } from "@cocalc/server/conat/api/compute";
 import {
   reserveCourseVolumeGrowth,
@@ -85,12 +89,14 @@ import {
   courseVolumeBinding,
   enqueueCourseVolumeDeadlines,
   meterCourseVolume,
+  assertCourseVolumeAttachable,
   requireCourseVolumeService,
   endCourseVolumeService,
   enforceCourseVolumeFunding,
   publicVolumeFundingStatus,
 } from "./volume-funding";
 
+let mockCourseFundingOn = true;
 jest.mock("@cocalc/server/project-host/admission", () =>
   require("./__tests__/policy-source").mockPolicySource(),
 );
@@ -105,7 +111,7 @@ jest.mock("./approvals", () => ({
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
-    compute_vm_course_funding_enabled: true,
+    compute_vm_course_funding_enabled: mockCourseFundingOn,
     compute_vm_course_retention_enabled:
       "yes 00000000-0000-4000-8000-000000000001",
   }),
@@ -333,7 +339,7 @@ async function stopForHomeHandoff(
   );
 }
 
-async function standaloneVolumeConsent() {
+async function standaloneVolumeConsent({ cap_usd = "2", minutes = 20 } = {}) {
   const f = await fixtureWithHome();
   await getPool().query(
     "UPDATE compute_vms SET home_volume_id=NULL,desired_state='deleted',deleted_at=NOW() WHERE id=$1",
@@ -347,8 +353,9 @@ async function standaloneVolumeConsent() {
     volume_id: f.volumeId,
     expected_funding_version: f.volumeBinding.funding_epoch,
     lane: "prepaid" as const,
-    cap_usd: "2",
-    ends_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+    cap_usd,
+    ends_at: new Date(Date.now() + minutes * 60_000).toISOString(),
+    after_end: "kept" as const,
   };
   const opts = { account_id: f.student, terms, operation_id: randomUUID() };
   const preview = await previewVolumePersonalFunding(opts);
@@ -647,6 +654,260 @@ it("funds detached storage after VM deletion through proposal, approval, one cut
       }))!.committed_usd,
     ),
   ).toBe(0);
+});
+
+it("standalone storage can't be reviewed or approved with an earlier text, which said that the disk is deleted", async () => {
+  const f = await standaloneVolumeConsent();
+  const { after_end: _, ...terms } = f.terms;
+  const opts = { account_id: f.student, terms, operation_id: randomUUID() };
+  for (const request of [
+    () => previewVolumePersonalFunding(opts),
+    () => proposeVolumePersonalFunding(opts),
+    () =>
+      withFundingAccountTransaction(f.student, (db) =>
+        approvePersonalVolumeFunding({
+          db,
+          payer_account_id: f.student,
+          intent_id: f.consent.id,
+          terms,
+          review: f.review,
+        }),
+      ),
+  ])
+    await expect(request()).rejects.toThrow("make a new request");
+  await expect(
+    previewVolumePersonalFunding({
+      ...opts,
+      terms: { ...terms, after_end: "deleted" as any },
+    }),
+  ).rejects.toThrow("Invalid personal storage funding terms");
+});
+
+type Kept = Awaited<ReturnType<typeof keptAlone>>;
+async function keptAlone(
+  earlier = false,
+  limits?: Parameters<typeof standaloneVolumeConsent>[0],
+) {
+  const f = await standaloneVolumeConsent(limits);
+  const request = await approveStandalone(f);
+  if (earlier)
+    await getPool().query(
+      "UPDATE compute_vm_personal_consents SET terms=terms-'after_end' WHERE id=$1",
+      [f.consent.id],
+    );
+  const applied = await switchVolumePersonalFunding(request);
+  await requireCourseVolumeService(
+    (await getComputeVolumeById(f.volumeId))!,
+    true,
+  );
+  // (a VM of its owner's that uses it)
+  const vm = randomUUID();
+  await getPool().query(
+    "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state) VALUES ($1,$2,$3,$4,'ready','running')",
+    [vm, f.student, getConfiguredBayId(), f.volumeId],
+  );
+  return { ...f, request, applied, vm };
+}
+
+describe("the end of the agreement for a disk that its owner keeps without a VM", () => {
+  const read = async (f: Kept) => (await getComputeVolumeById(f.volumeId))!;
+  const consent = async (f: Kept) =>
+    (await getVolumePersonalFunding({
+      account_id: f.student,
+      volume_id: f.volumeId,
+    }))!;
+  const purchases = async (f: Kept) =>
+    (
+      await getPool().query(
+        `SELECT cost,cost_per_hour,period_start,period_end FROM purchases
+          WHERE account_id=$1 AND service='dedicated-host' AND description->>'host_id'=$2 ORDER BY period_start,id`,
+        [f.student, f.volumeId],
+      )
+    ).rows;
+  const work = async (f: Kept) =>
+    (
+      await getPool().query(
+        "SELECT * FROM compute_resource_work WHERE resource_id=ANY($1::uuid[]) AND state='queued'",
+        [[f.volumeId, f.vm]],
+      )
+    ).rows;
+  const look = async () => {
+    await enforceComputeVolumeFunding();
+    await enqueueCourseVolumeDeadlines();
+  };
+  const accounts = (f: Kept) => [f.payer, f.student];
+  /** A renewal is due, and refused, long before the agreement's end time. */
+  const notRenewed = async (f: Kept) => {
+    // (each is due when 5 of its 15 minutes are left)
+    await elapse(accounts(f), 4);
+    let renewals = -1;
+    let before: string;
+    do {
+      expect((renewals += 1)).toBeLessThan(8);
+      await elapse(accounts(f), 12);
+      before = courseVolumeBinding(await read(f)).stop_at;
+      await requireCourseVolumeService(await read(f), false, true);
+    } while (courseVolumeBinding(await read(f)).stop_at !== before);
+    // (the limit is enough for some, a site that has it switched off makes none)
+    expect(renewals > 0).toBe(mockCourseFundingOn);
+    expect(Date.parse((await consent(f)).terms.ends_at)).toBeGreaterThan(
+      Date.now() + 20 * 3600_000,
+    );
+    await elapse(accounts(f), 10);
+    const volume = await read(f);
+    expect(() => assertCourseVolumeAttachable(volume)).toThrow(
+      "Try again in a few minutes",
+    );
+  };
+  afterEach(() => {
+    mockCourseFundingOn = true;
+  });
+
+  it.each([
+    ["its end time", async (f: Kept) => await elapse(accounts(f), 30), {}],
+    [
+      "that it is cancelled",
+      async (f: Kept) => {
+        await clearVolumePersonalFunding({
+          ...f.request,
+          expected_version: f.applied.version,
+          operation_id: randomUUID(),
+        });
+        await elapse(accounts(f), 2);
+      },
+      {},
+    ],
+    [
+      "an end time long before the first look at it",
+      async (f: Kept) => await elapse(accounts(f), 100 * 60),
+      {},
+    ],
+    [
+      "that its limit is used up before its end time",
+      notRenewed,
+      { minutes: 24 * 60, cap_usd: "0.75" },
+    ],
+    [
+      "that CoCalc doesn't renew it",
+      async (f: Kept) => {
+        mockCourseFundingOn = false;
+        await notRenewed(f);
+      },
+      { minutes: 24 * 60 },
+    ],
+  ] as [
+    string,
+    (f: Kept) => Promise<void>,
+    Parameters<typeof standaloneVolumeConsent>[0],
+  ][])(
+    "%s: it is an ordinary one, charged from there, and its VM runs on",
+    async (_why, end, limits) => {
+      const f = await keptAlone(false, limits);
+      await look();
+      expect(publicVolumeFundingStatus(await read(f))).toMatchObject({
+        after_end: "kept",
+      });
+      for (const time of ["storage_delete_at", "storage_funded_until"])
+        expect(publicVolumeFundingStatus(await read(f))).not.toHaveProperty(
+          time,
+        );
+      expect((await read(f)).metadata.billing.course_funding.alone).toBe(
+        "kept",
+      );
+      expect(await endPersonalVolumeFunding(f.volumeId)).toBe(false);
+
+      await end(f);
+      const until = courseVolumeBinding(await read(f)).storage_delete_at;
+      // (one look ends it, the next opens its usual charge)
+      await look();
+      await look();
+      const volume = await read(f);
+      expect(volume.metadata.billing.course_funding).toBeUndefined();
+      expect(publicVolumeFundingStatus(volume)).toBeUndefined();
+      expect(volume).toMatchObject({
+        desired_state: "ready",
+        state: "ready",
+        funding_mode: "account-prepaid",
+      });
+      const { ended_at, started_at } =
+        volume.metadata.billing.past_course_funding;
+      expect(Date.parse(ended_at)).toBeLessThanOrEqual(Date.parse(until));
+      await enforceComputeVolumeFunding();
+      const queued = await work(f);
+      expect(queued.map((w) => [w.resource_id, w.action])).toEqual([
+        [f.volumeId, "funding_transition"],
+      ]);
+      await handleComputeWork(queued[0]);
+
+      const rows = await purchases(f);
+      const open = rows.filter((r) => !r.period_end);
+      expect(open.map((r) => r.period_start)).toEqual([new Date(ended_at)]);
+      expect(Number(open[0].cost_per_hour)).toBe(0.01);
+      const paid = rows
+        .filter((r) => r.period_end)
+        .reduce((n, r) => n + Number(r.cost), 0);
+      const agreed =
+        ((Date.parse(ended_at) - Date.parse(started_at)) / 3600_000) * 0.01;
+      expect(Math.abs(paid - agreed)).toBeLessThan(0.01);
+      expect((await read(f)).billing_state).toBe("storage");
+
+      expect((await getComputeVmById(f.vm))!.desired_state).toBe("running");
+      const {
+        rows: [hold],
+      } = await getPool().query(
+        "SELECT SUM(remaining_usd) AS held FROM account_funding_holds WHERE payer_account_id=$1",
+        [f.student],
+      );
+      expect(Number(hold.held)).toBe(0);
+      // the consent is closed too, and nothing changes any more
+      await closeEndedVolumePersonalConsents();
+      expect(await consent(f)).toMatchObject({
+        committed_usd: "0.0000000000",
+      });
+      expect(["cancelled", "expired"]).toContain((await consent(f)).state);
+      await look();
+      expect(await purchases(f)).toEqual(rows);
+      expect((await read(f)).desired_state).toBe("ready");
+    },
+    60_000,
+  );
+
+  it("closes its consent if it ended before the time in it", async () => {
+    const f = await keptAlone();
+    await getPool().query(
+      "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,service_ended_at}',to_jsonb(NOW())) WHERE id=$1",
+      [f.volumeId],
+    );
+    expect(await endPersonalVolumeFunding(f.volumeId)).toBe(true);
+    expect((await consent(f)).state).toBe("active");
+    await closeEndedVolumePersonalConsents();
+    expect((await consent(f)).state).toBe("cancelled");
+  });
+
+  it("with an earlier approval: nothing is charged after the time in it, nothing deletes the disk, and admins are told", async () => {
+    const f = await keptAlone(true);
+    expect(
+      (await read(f)).metadata.billing.course_funding.alone,
+    ).toBeUndefined();
+    await elapse(accounts(f), 100 * 60);
+    await look();
+    await look();
+    const volume = await read(f);
+    expect(volume.desired_state).toBe("ready");
+    expect(courseVolumeBinding(volume).source.kind).toBe("personal");
+    expect((await work(f)).map((w) => w.action)).toEqual(["stop"]);
+    const rows = await purchases(f);
+    for (const { period_end } of rows) expect(period_end).not.toBeNull();
+    await elapse(accounts(f), 24 * 60);
+    await look();
+    expect((await purchases(f)).length).toBe(rows.length);
+    const [listed] = (await listRetainedCourseStorage()).filter(
+      ({ id }) => id === f.volumeId,
+    );
+    expect(listed.problems).toContainEqual(
+      expect.stringContaining("EARLIER APPROVAL"),
+    );
+  }, 60_000);
 });
 
 it("reads and withdraws personal storage consent without requiring a local resource row", async () => {
@@ -2411,16 +2672,6 @@ describe("once a VM that its owner continued has stopped", () => {
       },
     ],
     [
-      "the course still holds a reservation for a restart",
-      async (f: Fixture) => {
-        await stops(f);
-        await getPool().query(
-          `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,course_funding,restart}','{}') WHERE id=$1`,
-          [f.vmId],
-        );
-      },
-    ],
-    [
       "it is to be deleted",
       async (f: Fixture) => {
         await stops(f);
@@ -2438,6 +2689,213 @@ describe("once a VM that its owner continued has stopped", () => {
     expect(
       (await read(f)).metadata.billing.course_funding.ended_at,
     ).toBeUndefined();
+  });
+
+  /** The course prepares a restart, and its worker is lost after it stored the request:
+   * nothing is reserved for that yet. */
+  const restartLost = async (f: Fixture) => {
+    await getPool().query(
+      "UPDATE compute_vms SET state='stopped',desired_state='stopped',stopped_at=NOW() WHERE id=$1",
+      [f.vmId],
+    );
+    const lost = jest
+      .spyOn(await payerApi(f.payer), "reserveComputeVmFunding")
+      .mockRejectedValue(new Error("the worker is lost"));
+    await expect(
+      prepareCourseVmRestart(await read(f), randomUUID(), null),
+    ).rejects.toThrow("the worker is lost");
+    lost.mockRestore();
+    const { request } = (await read(f)).metadata.billing.course_funding.restart;
+    expect(request.account_id).toBe(f.payer);
+    return request.funding_epoch as string;
+  };
+
+  /** It is still reserved, late: the payer answers although nobody waits for that. */
+  const reservedLate = async (f: Fixture) => {
+    // (takenOver() let 10 minutes pass, which the payer would refuse)
+    await getPool().query(
+      `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,past_course_funding,restart,request,requested_until}',to_jsonb($2::text)) WHERE id=$1`,
+      [f.vmId, new Date(Date.now() + 25 * 60_000).toISOString()],
+    );
+    return await reserveComputeVmFundingLocal(
+      (await read(f)).metadata.billing.past_course_funding.restart.request,
+    );
+  };
+  const stateOf = async (id: string) =>
+    (
+      await getPool().query(
+        "SELECT state FROM compute_funding_reservations WHERE id=$1",
+        [id],
+      )
+    ).rows[0].state;
+  /** ... and has expired since */
+  const expired = async (id: string) =>
+    await getPool().query(
+      `UPDATE compute_funding_reservations SET pricing_snapshot=jsonb_set(pricing_snapshot,'{binding,stop_at}',to_jsonb($2::text)) WHERE id=$1`,
+      [id, new Date(Date.now() - 1000).toISOString()],
+    );
+  const muchLater = () => {
+    const later = Date.now() + 2 * 3600_000;
+    jest.spyOn(restartClock, "now").mockImplementation(() => later);
+  };
+
+  describe("a restart that the course prepared and never applied", () => {
+    /** without what changes with every write */
+    const rest = ({ updated_at: _, metadata, ...vm }: ComputeVmRow) => {
+      const { past_course_funding, ...billing } = metadata.billing;
+      const { restart: __, ...past } = past_course_funding;
+      return { ...vm, metadata: { ...metadata, billing }, past };
+    };
+
+    it("doesn't keep the agreement from ending, also if course funding is switched off", async () => {
+      const f = await fixture();
+      const epoch = await restartLost(f);
+      await takenOver(f);
+      await stops(f);
+      try {
+        mockCourseFundingOn = false;
+        await enforceComputeVmFunding();
+      } finally {
+        mockCourseFundingOn = true;
+      }
+      const vm = await read(f);
+      const { course_funding, past_course_funding } = vm.metadata.billing;
+      expect(course_funding).toBeUndefined();
+      expect(past_course_funding.restart.request.funding_epoch).toBe(epoch);
+      expect(
+        JSON.stringify(publicComputeVmMetadata(vm.metadata)),
+      ).not.toContain(epoch);
+      const open = (await purchases(f, f.vmId)).filter((r) => !r.period_end);
+      expect(
+        open.map((r) => [Number(r.cost_per_hour), r.period_start]),
+      ).toEqual([[0.02, new Date(past_course_funding.ended_at)]]);
+    });
+
+    it("is released later if it is still reserved, and that changes nothing for its owner, who has started the VM again", async () => {
+      const f = await fixture();
+      const epoch = await restartLost(f);
+      await takenOver(f);
+      await stops(f);
+      await enforceComputeVmFunding();
+      await requestScheduledVmState({
+        vm: await read(f),
+        desired_state: "running",
+        actor_kind: "owner",
+        idempotency_key: randomUUID(),
+      });
+      expect(await read(f)).toMatchObject({
+        state: "starting",
+        desired_state: "running",
+      });
+      await getPool().query(
+        "UPDATE compute_vms SET state='ready',ready_at=NOW(),stopped_at=NULL WHERE id=$1",
+        [f.vmId],
+      );
+      await observeRunning(f.vmId);
+      // (the worker opens the charge of a run that has begun)
+      await handleComputeWork({
+        id: randomUUID(),
+        resource_kind: "vm",
+        resource_id: f.vmId,
+        action: "funding_transition",
+        payload: { funding_mode: "account-prepaid" },
+      } as any);
+      await enforceComputeVmFunding();
+      const running = async () =>
+        (await purchases(f, f.vmId)).filter((r) => !r.period_end);
+      expect((await running()).map((r) => Number(r.cost_per_hour))).toEqual([
+        6,
+      ]);
+
+      // nothing is reserved yet: it isn't forgotten
+      muchLater();
+      await releaseAbandonedCourseRestarts();
+      const before = await read(f);
+      expect(
+        before.metadata.billing.past_course_funding.restart.request
+          .funding_epoch,
+      ).toBe(epoch);
+      const paid = await purchases(f, f.vmId);
+
+      const { reservation_id } = await reservedLate(f);
+      await releaseAbandonedCourseRestarts();
+      // (the payer refuses it as long as it hasn't expired)
+      expect(await stateOf(reservation_id)).toBe("reserved");
+      await expired(reservation_id);
+      const settled = jest.spyOn(
+        await payerApi(f.payer),
+        "settleComputeVmFunding",
+      );
+      await releaseAbandonedCourseRestarts();
+      expect(await stateOf(reservation_id)).toBe("settled");
+      expect(settled).toHaveBeenCalledTimes(1);
+      const vm = await read(f);
+      expect(vm.metadata.billing.past_course_funding.restart).toBeUndefined();
+      expect(rest(vm)).toEqual(rest(before));
+      expect(await purchases(f, f.vmId)).toEqual(paid);
+      await releaseAbandonedCourseRestarts();
+      expect(settled).toHaveBeenCalledTimes(1);
+    });
+
+    it("is released after the end of the agreement, and the answer to that is lost: the next pass does it", async () => {
+      const f = await fixture();
+      await restartLost(f);
+      await takenOver(f);
+      await stops(f);
+      await enforceComputeVmFunding();
+      const { reservation_id } = await reservedLate(f);
+      await expired(reservation_id);
+      muchLater();
+      const api = await payerApi(f.payer);
+      const settle = api.settleComputeVmFunding;
+      const spy = jest
+        .spyOn(api, "settleComputeVmFunding")
+        .mockImplementation(async (opts) => {
+          await settle(opts);
+          throw new Error("the answer is lost");
+        });
+      const stored = async () =>
+        (await read(f)).metadata.billing.past_course_funding.restart;
+      await releaseAbandonedCourseRestarts();
+      spy.mockRestore();
+      expect(await stateOf(reservation_id)).toBe("settled");
+      expect(await stored()).toBeDefined();
+      await releaseAbandonedCourseRestarts();
+      expect(await stored()).toBeUndefined();
+      expect(await stateOf(reservation_id)).toBe("settled");
+    });
+
+    it("the agreement ends while the payer answers to the release", async () => {
+      const f = await fixture();
+      await restartLost(f);
+      const { restart } = (await read(f)).metadata.billing.course_funding;
+      const { reservation_id } = await reserveComputeVmFundingLocal(
+        restart.request,
+      );
+      await takenOver(f);
+      await stops(f);
+      await expired(reservation_id);
+      muchLater();
+      const api = await payerApi(f.payer);
+      const settle = api.settleComputeVmFunding;
+      const spy = jest
+        .spyOn(api, "settleComputeVmFunding")
+        .mockImplementation(async (opts) => {
+          const result = await settle(opts);
+          if (opts.release_undispatched) {
+            spy.mockRestore();
+            expect(await endPersonalVmFunding(f.vmId)).toBeDefined();
+          }
+          return result;
+        });
+      await releaseAbandonedCourseRestarts();
+      const { course_funding, past_course_funding } = (await read(f)).metadata
+        .billing;
+      expect(course_funding).toBeUndefined();
+      expect(past_course_funding.ended_at).toBeDefined();
+      expect(past_course_funding.restart).toBeUndefined();
+      expect(await stateOf(reservation_id)).toBe("settled");
+    });
   });
 
   it("a course's VM stays the course's", async () => {
@@ -2598,6 +3056,299 @@ describe("once a VM that its owner continued has stopped", () => {
       finalize: true,
     });
   };
+
+  // What is left of it is charged once, whatever is known at the deletion.
+  describe("the last stretch before a deletion", () => {
+    interface Deleted {
+      f: { payer: string; student: string };
+      /** the VM or the volume */
+      id: string;
+      table: "compute_vms" | "compute_volumes";
+      usd_per_hour: number;
+      /** one try of the usual pass */
+      end: () => Promise<unknown>;
+      meter: () => Promise<unknown>;
+    }
+    const kinds: Record<string, () => Promise<Deleted>> = {
+      "a VM's own disk": async () => {
+        const f = await fixture();
+        await takenOver(f);
+        await stops(f);
+        const end = async () => await endPersonalVmFunding(f.vmId);
+        return {
+          f,
+          id: f.vmId,
+          table: "compute_vms",
+          usd_per_hour: 0.02,
+          end,
+          meter: async () => await meterCourseVm(await read(f), true),
+        };
+      },
+      "a disk that came with a VM": async () => {
+        const f = await fixtureWithHome();
+        await takenOver(f);
+        await requireCourseVolumeService(
+          (await getComputeVolumeById(f.volumeId))!,
+          true,
+        );
+        const stopped = await stops(f);
+        await getPool().query(
+          "UPDATE compute_vms SET home_volume_id=NULL,desired_state='deleted',state='deleted',deleted_at=$2 WHERE id=$1",
+          [f.vmId, stopped],
+        );
+        return keptVolume(f);
+      },
+      "a disk kept without a VM": async () => keptVolume(await keptAlone()),
+    };
+    const keptVolume = (f: {
+      payer: string;
+      student: string;
+      volumeId: string;
+    }): Deleted => ({
+      f,
+      id: f.volumeId,
+      table: "compute_volumes",
+      usd_per_hour: 0.01,
+      end: async () => {
+        await enqueueCourseVolumeDeadlines();
+        await endPersonalVolumeFunding(f.volumeId);
+      },
+      meter: async () =>
+        await meterCourseVolume((await getComputeVolumeById(f.volumeId))!),
+    });
+    const pass = async ({ f }: Deleted, hoursLater: number) =>
+      await elapse([f.payer, f.student], hoursLater * 60);
+    const row = async ({ id, table }: Deleted) =>
+      (await getPool().query(`SELECT * FROM ${table} WHERE id=$1`, [id]))
+        .rows[0];
+    /** The provider has deleted it, and its work is done, which doesn't wait for a
+     * payer. */
+    const remove = async ({ id, table, meter }: Deleted) => {
+      await getPool().query(
+        `UPDATE ${table} SET desired_state='deleted',state='deleted',deleted_at=clock_timestamp() WHERE id=$1`,
+        [id],
+      );
+      await getPool().query(
+        "UPDATE compute_resource_work SET state='done' WHERE resource_id=$1",
+        [id],
+      );
+      await meter().catch(() => {});
+    };
+    /** The maintenance passes. (Each takes a few resources at a time.) */
+    const maintain = async () => {
+      for (let n = 0; n < 4; n += 1) {
+        await recoverTerminalCourseVmFunding();
+        await recoverTerminalCourseVolumeFunding();
+        await closeDeletedComputeVmBilling();
+        await closeDeletedComputeVolumeBilling();
+      }
+    };
+    const ledger = async ({ f, id }: Deleted) =>
+      (
+        await getPool().query(
+          `SELECT cost,period_start,period_end,tag LIKE 'course-compute:%' AS agreed FROM purchases
+            WHERE account_id=$1 AND service='dedicated-host' AND description->>'host_id'=$2 ORDER BY period_start,id`,
+          [f.student, id],
+        )
+      ).rows;
+    /** without what the agreement charged */
+    const usual = async (d: Deleted) =>
+      (await ledger(d)).filter((r) => !r.agreed);
+    const silent = async ({ f }: Deleted) =>
+      jest
+        .spyOn(await payerApi(f.student), "settleComputeVmFunding")
+        .mockRejectedValue(new Error("no answer"));
+    const paidUntil = async (d: Deleted) =>
+      (await row(d)).metadata.billing.course_funding.binding.storage_delete_at;
+
+    /** Charged once from `since` to the deletion, and nothing is held or owed. */
+    const charged = async (d: Deleted, since: string) => {
+      const { deleted_at, billing_state, metadata } = await row(d);
+      expect(billing_state).toBe("closed");
+      expect(metadata.billing.course_funding).toBeUndefined();
+      const all = await ledger(d);
+      const [last, ...more] = await usual(d);
+      expect(more).toEqual([]);
+      expect(last.period_start).toEqual(new Date(since));
+      expect(last.period_end).toEqual(deleted_at);
+      const usd = hours(last.period_start, last.period_end) * d.usd_per_hour;
+      expect(usd).toBeGreaterThan(0.02);
+      expect(Math.abs(Number(last.cost) - usd)).toBeLessThan(0.0051);
+      const { rows } = await getPool().query(
+        "SELECT DISTINCT state FROM compute_funding_reservations WHERE resource_id=$1",
+        [d.id],
+      );
+      expect(rows).toEqual([{ state: "settled" }]);
+      // the same again, also by two at once
+      await maintain();
+      await Promise.all([maintain(), maintain()]);
+      expect(await ledger(d)).toEqual(all);
+    };
+
+    describe.each(Object.keys(kinds))("%s", (kind) => {
+      it("nothing had ended the agreement until after what it pays for", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 80);
+        const since = await paidUntil(d);
+        await remove(d);
+        await maintain();
+        await charged(d, since);
+      }, 60_000);
+
+      it("two passes at once make that charge", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 80);
+        const since = await paidUntil(d);
+        const read = await row(d);
+        await remove(d);
+        await Promise.all([maintain(), maintain()]);
+        await maintain();
+        await charged(d, since);
+        // (one that read it before the other ended the agreement)
+        if (d.table === "compute_volumes")
+          await expect(meterCourseVolume(read)).resolves.toBeUndefined();
+      }, 60_000);
+
+      it("the agreement was settled, and the answer to that was lost", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 5);
+        const api = await payerApi(d.f.student);
+        const settle = api.settleComputeVmFunding;
+        const spy = jest
+          .spyOn(api, "settleComputeVmFunding")
+          .mockImplementation(async (opts) => {
+            await settle(opts);
+            throw new Error("the answer is lost");
+          });
+        await d.end().catch(() => {});
+        spy.mockRestore();
+        await pass(d, 5);
+        const { ended_at } = (await row(d)).metadata.billing.course_funding;
+        await remove(d);
+        await maintain();
+        await charged(d, ended_at);
+      }, 60_000);
+
+      it("its end was stored, and then the payer didn't answer: the agreement pays until there, not until the deletion", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 5);
+        const spy = await silent(d);
+        await d.end().catch(() => {});
+        spy.mockRestore();
+        await pass(d, 5);
+        const { ended_at } = (await row(d)).metadata.billing.course_funding;
+        await remove(d);
+        await maintain();
+        await charged(d, ended_at);
+        const { rows } = await getPool().query(
+          `SELECT pricing_snapshot->'meter' AS meter FROM compute_funding_reservations
+            WHERE resource_id=$1 AND payer_account_id=$2`,
+          [d.id, d.f.student],
+        );
+        expect(rows.map(({ meter }) => new Date(meter.stopped_until))).toEqual([
+          new Date(ended_at),
+        ]);
+      }, 60_000);
+
+      it("the payer doesn't answer: it is deleted all the same, and charged up to there later", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 80);
+        const spy = await silent(d);
+        const before = await ledger(d);
+        await remove(d);
+        await maintain();
+        expect(await ledger(d)).toEqual(before);
+        spy.mockRestore();
+        await delay(50);
+        await maintain();
+        const { ended_at } = (await row(d)).metadata.billing
+          .past_course_funding;
+        await charged(d, ended_at);
+      }, 60_000);
+
+      it("deleted while the agreement still pays for it: nothing else is charged", async () => {
+        const d = await kinds[kind]();
+        await pass(d, 5);
+        await remove(d);
+        await maintain();
+        expect((await row(d)).billing_state).toBe("closed");
+        expect(await usual(d)).toEqual([]);
+      }, 60_000);
+
+      it("with an earlier approval nothing is charged after what the agreement pays for", async () => {
+        const d = await kinds[kind]();
+        await getPool().query(
+          `UPDATE ${d.table} SET metadata=metadata #- '{billing,course_funding,stopped_vm}'
+            #- '{billing,course_funding,with_vm}' #- '{billing,course_funding,alone}' WHERE id=$1`,
+          [d.id],
+        );
+        await pass(d, 80);
+        await remove(d);
+        await maintain();
+        expect((await row(d)).billing_state).toBe("closed");
+        expect(await usual(d)).toEqual([]);
+      }, 60_000);
+    });
+
+    it.each([
+      ["its owner is charged for the last stretch", "kept"],
+      ["with an earlier approval nothing is charged for it", undefined],
+    ])(
+      "a course's restart was never applied or reserved: %s",
+      async (_what, stopped_vm) => {
+        const f = await fixture();
+        await restartLost(f);
+        await takenOver(f);
+        if (!stopped_vm)
+          await getPool().query(
+            "UPDATE compute_vms SET metadata=metadata #- '{billing,course_funding,stopped_vm}' WHERE id=$1",
+            [f.vmId],
+          );
+        await stops(f);
+        const d: Deleted = {
+          f,
+          id: f.vmId,
+          table: "compute_vms",
+          usd_per_hour: 0.02,
+          end: async () => await endPersonalVmFunding(f.vmId),
+          meter: async () => await meterCourseVm(await read(f), true),
+        };
+        await pass(d, 80);
+        const since = await paidUntil(d);
+        await remove(d);
+        await releaseAbandonedCourseRestarts();
+        await maintain();
+        if (stopped_vm) await charged(d, since);
+        else {
+          expect((await row(d)).billing_state).toBe("closed");
+          expect(await usual(d)).toEqual([]);
+        }
+      },
+      60_000,
+    );
+
+    it("a VM whose network use is charged: not before that is known up to the end of the agreement", async () => {
+      const f = await fixture("gcp");
+      await takenOver(f);
+      await stops(f);
+      const d: Deleted = {
+        f,
+        id: f.vmId,
+        table: "compute_vms",
+        usd_per_hour: 0.02,
+        end: async () => undefined,
+        meter: async () => await meterCourseVm(await read(f), true),
+      };
+      await pass(d, 80);
+      const since = await paidUntil(d);
+      await remove(d);
+      await maintain();
+      expect(await usual(d)).toEqual([]);
+      await networkMeasured(f);
+      await maintain();
+      await charged(d, since);
+    }, 60_000);
+  });
 
   // Its owner agreed to a limit, and to charges that end with it.
   describe("whose owner approved an earlier text", () => {
@@ -2818,18 +3569,18 @@ describe("once a VM that its owner continued has stopped", () => {
             terms: f.terms,
           })
         ).home_volumes![0];
-      await mark({ alone: true });
-      expect(await shown()).toMatchObject({
-        funding_action: "preserve",
-        storage_delete_at: until,
-      });
-      expect(await shown()).not.toHaveProperty("charged_until");
-      await mark({});
-      expect(await shown()).toMatchObject({
-        funding_action: "preserve",
-        charged_until: until,
-      });
-      expect(await shown()).not.toHaveProperty("storage_delete_at");
+      await mark({ alone: "kept" });
+      expect(await shown()).toMatchObject({ funding_action: "preserve" });
+      for (const time of ["charged_until", "storage_delete_at"])
+        expect(await shown()).not.toHaveProperty(time);
+      for (const earlier of [{ alone: true }, {}]) {
+        await mark(earlier);
+        expect(await shown()).toMatchObject({
+          funding_action: "preserve",
+          charged_until: until,
+        });
+        expect(await shown()).not.toHaveProperty("storage_delete_at");
+      }
 
       // a review that was approved before the upgrade has the same time under its old
       // name: that is no change. Another time is.
