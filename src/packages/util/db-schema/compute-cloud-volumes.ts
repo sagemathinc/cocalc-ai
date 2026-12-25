@@ -302,6 +302,11 @@ Table({
       pg_type: "JSONB",
       desc: "A start or a stop waits for this server, which gives no usable answer: {instance, since}. It goes on counting through other starts and stops, until the server has answered, or its files were saved. After an admin's 'keep' it counts from that. After a limit the server is held (server_hold).",
     },
+    not_exchanged: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "How often a start's last step on this server ended without the restored folder in the place of /home/user, as the server itself said: {instance, since, times}. After a limit the start fails.",
+    },
     server_hold: {
       type: "map",
       pg_type: "JSONB",

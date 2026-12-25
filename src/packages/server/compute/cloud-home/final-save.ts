@@ -89,8 +89,10 @@ export type FinalSaveResult =
       last_good_save_at: Date | null;
     }
   /** Keep the server, let its user in again, and call this again then, or sooner if
-   * a save has worked or the owner has agreed. Without a time: only then. */
-  | { action: "keep-running"; try_again_at?: Date }
+   * a save has worked or the owner has agreed. Without a time: only then.
+   * `undecided`: it has /home, but the hub can't read which save that came from, so no
+   * last save can begin. Nothing is given up for that: admins must hear of it */
+  | { action: "keep-running"; try_again_at?: Date; undecided?: true }
   /** nobody may touch it before an admin has looked: see restore-grant.ts */
   | { action: "held" }
   /** stillWanted said no, or cancelFinalSave came before the end. Don't delete it. */
@@ -265,7 +267,9 @@ async function decideRestore(
     case "held":
       return { action: "held" };
     case "not-recorded":
-      return end.because.kind === "unknown" ? wait : undefined;
+      return end.because.kind === "unknown"
+        ? { ...wait, undecided: true }
+        : undefined;
     case "unknown":
       return wait;
   }

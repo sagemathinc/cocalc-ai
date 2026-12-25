@@ -86,6 +86,14 @@ export interface LostChanges {
   admins_told?: true;
 }
 
+/** See countNotExchanged in restore-grant.ts. */
+export interface NotExchanged {
+  instance: string;
+  /** the first time */
+  since: string;
+  times: number;
+}
+
 /** One try to restore a server: see restore-grant.ts. */
 export interface RestoreGrant {
   instance: string;
@@ -181,6 +189,7 @@ export interface CloudVolume extends HubHeadVolume {
   restore_number: number;
   restore_grant: RestoreGrant | null;
   no_answer: { instance: string; since: string } | null;
+  not_exchanged: NotExchanged | null;
   server_hold: ServerHold | null;
   /** the room for /home on that server's disk */
   disk_room_bytes: number | null;
@@ -207,7 +216,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   save_failing_since, save_waits_for, save_waits_until, save_requested_at, home_bytes, stored_bytes, stored_bytes_at, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
-  restore_started_instance, restore_started_snapshot, restore_number, restore_grant, no_answer, server_hold,
+  restore_started_instance, restore_started_snapshot, restore_number, restore_grant, no_answer, not_exchanged, server_hold,
   disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
@@ -867,6 +876,7 @@ export const HAS_HOME = (instance: string): Updates => ({
   last_restore_at: NOW,
   restore_grant: null,
   no_answer: null,
+  not_exchanged: null,
   restore_failed_instance: null,
   restore_failed_at: null,
   restore_failures: 0,

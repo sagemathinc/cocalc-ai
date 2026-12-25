@@ -287,18 +287,19 @@ export async function restoreHome(vm: ComputeVmRow): Promise<RestoreOutcome> {
 export async function finalSave(
   vm: ComputeVmRow,
   opts: Omit<FinalSaveOptions, "controllerPublicKey">,
-): Promise<"stop" | "keep-running" | "cancelled" | "held"> {
+): Promise<"stop" | "keep-running" | "undecided" | "cancelled" | "held"> {
   if (!(await getVmCloudVolume(vm.id))) {
     // (its first start didn't get that far)
     return (await opts.stillWanted()) ? "stop" : "cancelled";
   }
   const controllerPublicKey = await ensureComputeVmControllerPublicKey(vm);
-  const { action } = await outsideWorkSlots(() =>
+  const result = await outsideWorkSlots(() =>
     withServer(vm, (server) =>
       finalSaveCloudHome(server, { ...opts, controllerPublicKey }),
     ),
   );
-  return action;
+  const { action } = result;
+  return action === "keep-running" && result.undecided ? "undecided" : action;
 }
 
 /** For a VM that is meant to run, before anything is done with its server: a stop that
