@@ -616,6 +616,18 @@ describe("MentionsActions realtime feed", () => {
       });
       await flushMicrotasks();
       expect(read("n-away")).toBe(false);
+      // The server confirms the two marks. Otherwise their waits go on into
+      // later tests, where the clock is set forward.
+      for (const id of ["n-dm", "n-chat"]) {
+        arrive(id, { read_state: { read: true, saved: false } });
+      }
+      while (
+        Object.keys(
+          collectProjectionDiagnostics().consumers.notifications.pending_acks,
+        ).length > 0
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
     } finally {
       stopDirect();
       stopChat();
