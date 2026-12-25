@@ -143,9 +143,10 @@ function ensureSqlite(): DatabaseSync {
     mkdirSync(path.dirname(filename), { recursive: true });
   }
   sqliteDb = new DatabaseSync(filename);
+  // First, so that switching to WAL already waits for another process's lock.
+  sqliteDb.exec("PRAGMA busy_timeout=5000");
   sqliteDb.exec("PRAGMA journal_mode=WAL");
   sqliteDb.exec("PRAGMA synchronous=NORMAL");
-  sqliteDb.exec("PRAGMA busy_timeout=5000");
   // Checkpoints fsync; keep them off the event loop.
   deferWalCheckpoints(sqliteDb, filename, { label: "quota-queue" });
   return sqliteDb;
