@@ -393,6 +393,7 @@ import {
   claudeSubscriptionRef,
   dispatchClaudePoolTurn,
   endClaudePoolTurnUsage,
+  reportRefusedSignIn,
 } from "./claude-pool";
 import {
   prepareHarnessRequest,
@@ -8957,6 +8958,13 @@ async function executeAcpRequest({
             // Only Auto goes on by itself. A conversation on one chosen
             // subscription ends here, and offers to reconnect it.
             if (!request.harness_pool) {
+              // Flags it in the payment settings; the turn's end does not
+              // wait for that.
+              void reportRefusedSignIn(
+                request,
+                failure,
+                Date.now() - startedAt,
+              );
               failure = { kind: "error" };
             }
           }

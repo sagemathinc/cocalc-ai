@@ -338,3 +338,35 @@ export async function claudePoolAfterRefusedSignIn(
     return;
   }
 }
+
+/**
+ * Claude refused the sign-in of the one subscription a conversation is set to:
+ * flag it, so its owner sees that in the payment settings and Auto leaves it
+ * out, without picking another one. Best effort. (A home bay from before
+ * `report_only` answers with a pick, which is not used.)
+ */
+export async function reportRefusedSignIn(
+  request: AcpRequest,
+  failure: TurnFailure,
+  started_ms_ago: number,
+): Promise<void> {
+  const credential = request.harness_credential;
+  if (
+    request.harness_pool ||
+    !request.chat?.thread_id ||
+    failure.kind !== "sign-in" ||
+    credential?.mode !== "account-subscription" ||
+    failure.credential_id !== credential.credentialId
+  )
+    return;
+  try {
+    await picker({
+      account_id: request.account_id,
+      target: target(request),
+      refused: { credential_id: credential.credentialId, started_ms_ago },
+      report_only: true,
+    });
+  } catch (err) {
+    logger.debug("could not report a refused sign-in", { err: `${err}` });
+  }
+}

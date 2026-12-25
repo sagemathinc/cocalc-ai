@@ -1089,7 +1089,14 @@ describe("Auto (the Claude subscription pool)", () => {
       picks: [],
       failWith: refused,
     });
-    expect(picker).not.toHaveBeenCalled();
+    // Flagged for the payment settings, but no other one is asked for.
+    expect(picker).toHaveBeenCalledTimes(1);
+    expect(picker).toHaveBeenCalledWith(
+      expect.objectContaining({
+        report_only: true,
+        refused: { credential_id: A, started_ms_ago: expect.any(Number) },
+      }),
+    );
     expect(held).toHaveLength(0);
     expect(`${job.error}`).toContain(
       `Claude refused the sign-in of ${ref(A)}.`,

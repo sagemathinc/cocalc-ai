@@ -390,6 +390,16 @@ describe("a refused sign-in", () => {
     expect(next).toMatchObject({ credential_id: A, reconnect: [B] });
   });
 
+  it("can be reported without picking another one", async () => {
+    const writes = setup(rows());
+    expect(await pick({ ...refused(A), report_only: true })).toEqual({});
+    // No reservation, no history: only the mark.
+    expect(writes.map(({ id, key }) => [id, key])).toEqual([
+      [A, "claude_pool_refused"],
+    ]);
+    expect((await pick()).credential_id).toBe(B);
+  });
+
   it("ignores a credential that is not this account's", async () => {
     const writes = setup(rows());
     await pick(refused("cccccccc-cccc-4ccc-8ccc-cccccccccccc"));

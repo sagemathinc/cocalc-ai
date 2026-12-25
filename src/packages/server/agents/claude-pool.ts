@@ -184,6 +184,7 @@ export async function pickClaudePool(
       [...changed].flatMap(([id, values]) =>
         Object.entries(values).map(([key, value]) => ({ id, key, value })),
       );
+    if (opts.report_only) return { result: {}, updates: updates() };
 
     // Observed turns refine the cost estimate.
     const costs = new Map<string, number[]>();

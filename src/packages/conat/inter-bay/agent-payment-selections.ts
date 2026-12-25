@@ -63,6 +63,9 @@ export interface ClaudePoolPickRequest {
    * `started_ms_ago`: skipped until it is reconnected. A home bay from before
    * this field ignores it, so it may pick the same one again. */
   refused?: { credential_id: string; started_ms_ago?: number };
+  /** Only record `refused`, and pick nothing: the conversation is on that one
+   * chosen subscription, not on Auto. */
+  report_only?: boolean;
   /** Per-turn 5-hour usage observed since the last pick (fractions). */
   turn_costs?: Array<{ credential_id: string; cost: number }>;
 }
