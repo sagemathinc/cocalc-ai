@@ -184,6 +184,8 @@ export interface ComputeVm {
   delete_failed?: boolean;
   /** ... for so long that its owner is asked to make a support request */
   delete_needs_support?: boolean;
+  /** ... and its owner can start it instead, which ends the delete */
+  delete_cancelable?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;

@@ -381,7 +381,9 @@ export async function switchVolumePersonalFunding(
           budget,
           cutover,
         );
-        await applyPersonalVolumeBinding(db, volume, binding, cutover);
+        await applyPersonalVolumeBinding(db, volume, binding, cutover, {
+          alone: true,
+        });
         const {
           rows: [updated],
         } = await db.query<ConsentRow>(
@@ -396,12 +398,15 @@ export async function switchVolumePersonalFunding(
   return result;
 }
 
-/** Called only under the owning volume's row and metering locks. */
+/** Called only under the owning volume's row and metering locks. `what`: it came with
+ * that VM, under the same approval, or its owner keeps it alone. Without a mark, nobody
+ * knows what was approved for it (volume-funding.ts). */
 export async function applyPersonalVolumeBinding(
   db: PoolClient,
   volume: ComputeVolumeRow,
   binding: ComputeVmFundingBinding,
   cutover: Date,
+  what: { with_vm?: string; alone?: true },
 ): Promise<void> {
   const previous = volumeFunding(volume);
   const history = volumeFundingBindings(volume).map((old) => {
@@ -430,6 +435,7 @@ export async function applyPersonalVolumeBinding(
         funding_epoch: binding.funding_epoch,
         binding,
         started_at: cutover.toISOString(),
+        ...what,
         history: [...(previous.history ?? []), ...history],
       },
     ],

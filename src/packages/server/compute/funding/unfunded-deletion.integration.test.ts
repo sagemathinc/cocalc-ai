@@ -305,6 +305,10 @@ async function runQueued(id: string) {
 /** What the worker does every 15 seconds for all that isn't deleted yet, and then with
  * the work in the queue, whether that succeeds or fails. */
 async function workerTick() {
+  // (a delete that failed is due: that time is compared with the database's)
+  await getPool().query(
+    "UPDATE compute_vms SET metadata=jsonb_set(metadata,'{unconfirmed_delete,retry_at}',to_jsonb(NOW())) WHERE metadata ? 'unconfirmed_delete'",
+  );
   await enqueueComputeReconciliation();
   await enqueueComputeVolumeReconciliation();
   await work();
@@ -387,6 +391,8 @@ describe("a stopped VM", () => {
     expect(await queued(id)).toMatchObject([{ action: "delete" }]);
     expect(await getComputeVmById(id)).toMatchObject({
       desired_state: "deleted",
+      // (nothing was sent to the provider: a refused delete can be undone)
+      metadata: { delete_unsent: true },
     });
     await runQueued(id);
     expect((await getComputeVmById(id))!.state).toBe("deleted");

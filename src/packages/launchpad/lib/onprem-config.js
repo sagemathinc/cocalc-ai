@@ -1,4 +1,14 @@
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require("fs");
+const {
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} = require("fs");
 const { join } = require("path");
 const net = require("net");
 const PORT_STATE_FILE = "launchpad-port.json";
@@ -16,6 +26,38 @@ function scrubLaunchpadInheritedRuntimeEnv() {
   // route, otherwise hub-system clients try to authenticate to the wrong Conat
   // server and startup crashes with a missing project-host bearer token.
   delete process.env.CONAT_SERVER;
+  // The state folder of the CoCalc server that this was started in: ours is
+  // below our own data folder (nameBayStateDir).
+  delete process.env.COCALC_BAY_STATE_DIR;
+}
+
+// The hub's persist server keeps its durability records there, as on a bay. It
+// refuses to store anything if it is not named, or if others can write to it.
+function nameBayStateDir() {
+  const dir = join(process.env.COCALC_DATA_DIR, "state");
+  process.env.COCALC_BAY_STATE_DIR = dir;
+  let fd;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Opened first, so that what is changed is this folder itself, never one that
+    // a link leads to.
+    fd = openSync(
+      dir,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    const { mode, uid } = fstatSync(fd);
+    if (uid !== process.getuid()) {
+      throw Error("it belongs to another user");
+    }
+    fchmodSync(fd, mode & 0o7755);
+  } catch (err) {
+    // (the persist server refuses it)
+    console.warn(
+      `launchpad: can't store anything in ${dir}, which has to be a folder of ours and not a link: ${err}`,
+    );
+  } finally {
+    if (fd != null) closeSync(fd);
+  }
 }
 
 function fail(message, detail) {
@@ -180,6 +222,7 @@ async function applyLaunchpadDefaults() {
   process.env.DATA ??= dataDir;
   process.env.COCALC_DATA_DIR ??= process.env.DATA;
   process.env.COCALC_PGLITE_DATA_DIR ??= join(process.env.DATA, "pglite");
+  nameBayStateDir();
   if (
     String(process.env.COCALC_PROJECT_RUNTIME ?? "")
       .trim()

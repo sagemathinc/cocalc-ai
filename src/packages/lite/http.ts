@@ -55,6 +55,12 @@ import { plusUpdateStatus } from "./plus-update-status";
 
 const logger = getLogger("lite:static");
 
+// why documents can't be stored: shown by each page that is opened
+let persistProblem: string | undefined;
+export function setPersistProblem(problem: string): void {
+  persistProblem = problem;
+}
+
 type AnyServer = HTTPServer | HTTPSServer;
 
 export async function initHttpServer({ AUTH_TOKEN }): Promise<{
@@ -246,6 +252,9 @@ export async function initApp({
     const payload = await getCustomizePayload();
     payload.configuration.project_id = project_id;
     payload.configuration.account_id = account_id;
+    if (persistProblem != null) {
+      payload.configuration.lite_persist_problem = persistProblem;
+    }
     res.json(payload);
   });
 

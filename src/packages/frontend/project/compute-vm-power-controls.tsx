@@ -55,7 +55,9 @@ export default function VmPowerControls({
       icon={<CaretRightOutlined aria-hidden />}
       disabled={
         !!disabledReason ||
-        ["starting", "stopping", "deleting"].includes(vm.state)
+        ["starting", "stopping"].includes(vm.state) ||
+        ((vm.state === "deleting" || vm.desired_state === "deleted") &&
+          !vm.delete_cancelable)
       }
       title={disabledReason}
       onClick={onStart}

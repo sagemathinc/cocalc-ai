@@ -12,7 +12,7 @@ TEST:
  - This should always work:  "mypy workspaces.py"
 """
 
-import argparse, json, os, platform, re, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, platform, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 from typing import Any, Optional, Callable, List
 
@@ -184,48 +184,39 @@ def static_inputs_changed(static_path: str) -> bool:
     return False
 
 
-def handle_path(s: str,
-                path: Optional[str] = None,
-                verbose: bool = True) -> None:
-    desc = s
-    if path is not None:
-        os.chdir(path)
-        desc += " # in '%s'" % path
+def announce(s: str, path: Optional[str], verbose: bool) -> None:
     if verbose:
-        print(desc)
+        print(s if path is None else f"{s} # in '{path}'")
 
 
+# cmd and run give the folder to the command they start. They must not use
+# os.chdir: thread_map calls them from several threads, and the current folder
+# belongs to the whole process, so commands would run in each other's folder.
 def cmd(s: str,
         path: Optional[str] = None,
         verbose: bool = True,
         noerr=False) -> None:
-    home: str = os.path.abspath(os.curdir)
-    try:
-        handle_path(s, path, verbose)
-        n = os.system(s)
-        if n == 2:
-            raise KeyboardInterrupt
-        if n:
-            msg = f"Error executing '{s}'"
-            if noerr:
-                print(msg)
-            else:
-                raise RuntimeError(msg)
-    finally:
-        os.chdir(home)
+    announce(s, path, verbose)
+    n = subprocess.run(s, shell=True, cwd=path).returncode
+    if n == -signal.SIGINT:
+        raise KeyboardInterrupt
+    if n:
+        msg = f"Error executing '{s}'"
+        if path is not None:
+            msg += f" in '{path}'"
+        if noerr:
+            print(msg)
+        else:
+            raise RuntimeError(msg)
 
 
 def run(s: str, path: Optional[str] = None, verbose: bool = True) -> str:
-    home = os.path.abspath(os.curdir)
-    try:
-        handle_path(s, path, verbose)
-        a = subprocess.run(s, shell=True, stdout=subprocess.PIPE)
-        out = a.stdout.decode('utf8')
-        if a.returncode:
-            raise RuntimeError("Error executing '%s'" % s)
-        return out
-    finally:
-        os.chdir(home)
+    announce(s, path, verbose)
+    a = subprocess.run(s, shell=True, stdout=subprocess.PIPE, cwd=path)
+    out = a.stdout.decode('utf8')
+    if a.returncode:
+        raise RuntimeError("Error executing '%s'" % s)
+    return out
 
 
 def thread_map(callable: Callable,
