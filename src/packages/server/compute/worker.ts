@@ -3800,7 +3800,7 @@ async function syncVmProjectAccess(
       if (shouldEnableConfig && !vm.public_ip && said?.stopped !== true) {
         // (an older one ignores it, and answers as for any other entry)
         throw new Error(
-          "the project can't note that the VM is stopped until it is restarted",
+          "the project didn't confirm that it noted the VM as stopped",
         );
       }
       await updateComputeVmProjectAccessState({

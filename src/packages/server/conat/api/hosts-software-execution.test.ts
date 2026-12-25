@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import type { HostManagedComponentRolloutRequest } from "@cocalc/conat/project-host/api";
 import {
   __test__,
   rolloutHostManagedComponentsInternalHelper,
@@ -1987,6 +1988,115 @@ describe("rolloutHostManagedComponentsInternalHelper", () => {
     ).rejects.toThrow(
       /Recent host diagnostics:[\s\S]*\[supervision-events\][\s\S]*\[conat-router\]/,
     );
+  });
+
+  describe("names each log of the diagnostics as the host's answer does", () => {
+    const LOG = "/mnt/cocalc/data/log";
+    const failedRollout = async (
+      components: HostManagedComponentRolloutRequest["components"],
+      logs: Record<string, { source: string; text: string }>,
+    ): Promise<string> => {
+      const requested: string[] = [];
+      const err = await rolloutHostManagedComponentsInternalHelper({
+        account_id: "account-1",
+        id: "host-1",
+        components,
+        reason: "host_software_upgrade",
+        loadHostForStartStop: async () => ({
+          id: "host-1",
+          status: "running",
+          metadata: {
+            owner: "account-1",
+            software: { project_host: "ph-v1" },
+          },
+        }),
+        assertHostRunningForUpgrade: () => undefined,
+        hostControlClient: async () => ({
+          getRuntimeLog: async ({ source = "project-host" }) => {
+            requested.push(source);
+            return {
+              lines: 25,
+              ...(logs[source] ?? { source: LOG, text: "host log" }),
+            };
+          },
+          rolloutManagedComponents: async () => {
+            throw new Error("exited before becoming healthy");
+          },
+        }),
+        waitForHostHeartbeatAfter: async () => undefined,
+        installedProjectHostArtifactVersion: (row) =>
+          row?.metadata?.software?.project_host,
+        recordProjectHostLocalRollbackInternal: async () => ({
+          host_id: "host-1",
+          rollback_version: "ph-v1",
+          source: "host-agent",
+        }),
+        project_host_local_rollback_error_code: "project_host_local_rollback",
+        setLastKnownGoodArtifactVersionInternal: async () => undefined,
+        runtimeDeploymentsForComponentRollout: () => [],
+        requestedByForRuntimeDeployments: () => "account-1",
+        setProjectHostRuntimeDeployments: async () => undefined,
+        loadEffectiveRuntimeDeployments: async () => [],
+        projectHostRolloutSettleTimeoutMs: 5,
+        projectHostRolloutPollMs: 0,
+      }).then(
+        () => undefined,
+        (err) => err,
+      );
+      // (the hub did ask for it)
+      expect(requested).toContain(`${components[0]}-stdio`);
+      return `${err?.message}`.split("Recent host diagnostics:\n")[1];
+    };
+    const events = {
+      source: "/mnt/cocalc/data/supervision-events.jsonl",
+      text: "missing_process",
+    };
+    const router = {
+      source: "/mnt/cocalc/data/conat-router.log",
+      text: "router log",
+    };
+
+    it("a host that has the stdio log", async () => {
+      expect(
+        await failedRollout(["conat-router"], {
+          "supervision-events": events,
+          "conat-router": router,
+          "conat-router-stdio": {
+            source: `${router.source}.stdio`,
+            text: "crash trace",
+          },
+        }),
+      ).toBe(
+        `[${events.source}]\nmissing_process\n\n[${router.source}]\nrouter log\n\n[${router.source}.stdio]\ncrash trace`,
+      );
+    });
+
+    it("an older host, which answers with its project-host log", async () => {
+      expect(
+        await failedRollout(["conat-router"], {
+          "supervision-events": events,
+          "conat-router": router,
+        }),
+      ).toBe(
+        `[${events.source}]\nmissing_process\n\n[${router.source}]\nrouter log\n\n[${LOG}]\nhost log`,
+      );
+    });
+
+    it("shows a log once that an older host gives for several", async () => {
+      const persist = {
+        source: "/mnt/cocalc/data/conat-persist.log",
+        text: "persist log",
+      };
+      expect(
+        await failedRollout(["conat-router", "conat-persist"], {
+          "supervision-events": events,
+          "conat-router": router,
+          "conat-persist": persist,
+        }),
+      ).toBe(
+        `[${events.source}]\nmissing_process\n\n[${router.source}]\nrouter log\n\n[${LOG}]\nhost log\n\n[${persist.source}]\npersist log`,
+      );
+    });
   });
 
   it("accepts interrupted managed rollout RPCs when status verification converges", async () => {
