@@ -83,8 +83,13 @@ import {
   unfundedDeletionIsDue,
 } from "./funding/unfunded-deletion";
 import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "./funding/personal-stopped";
+import {
   hasCourseVmFunding,
   hasPersonalVmFunding,
+  keptWhenStopped,
   denyCourseVmMutation,
   meterCourseVm,
   meterCourseVmEgress,
@@ -2014,6 +2019,20 @@ export async function enforceComputeVmFunding() {
   for (const vm of rows) {
     if (hasCourseVmFunding(vm)) {
       if (!vm.metadata?.billing?.course_funding?.binding) continue;
+      if (keptWhenStopped(vm) && vm.state === "stopped") {
+        try {
+          const ordinary = await endPersonalVmFunding(vm.id);
+          if (ordinary) {
+            await settleStop(ordinary);
+            continue;
+          }
+        } catch (err) {
+          logger.warn("couldn't end a stopped VM's personal funding yet", {
+            vm_id: vm.id,
+            err: `${err}`,
+          });
+        }
+      }
       try {
         const action = await enforceCourseVmFunding(vm);
         if (action) await queueCourseVmEnforcement(vm, action);
@@ -2229,6 +2248,8 @@ export async function enforceComputeVolumeFunding({
     const fundingMode = volume.funding_mode;
     if (hasCourseVolumeFunding(volume)) {
       try {
+        // (its charge is then opened by the follow-ups of the next pass)
+        if (await endPersonalVolumeFunding(volume.id)) continue;
         await enforceCourseVolumeFunding(volume);
       } catch (err) {
         logger.warn("sponsored volume funding remains pending", {

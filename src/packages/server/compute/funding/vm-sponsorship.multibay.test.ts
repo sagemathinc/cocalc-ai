@@ -678,6 +678,7 @@ describePg(
           ends_at: new Date(Date.now() + 3600_000).toISOString(),
           activation,
           fallback_reasons: activation === "fallback" ? ["course_expired"] : [],
+          stopped_vm: "kept",
         };
         const review = await reviewPersonalVmFundingOnBay(f.student, terms);
         expect(() => canonicalFundingTerms(review)).not.toThrow();
@@ -1487,6 +1488,7 @@ describePg(
             ends_at: new Date(Date.now() + 3600000).toISOString(),
             activation: "immediate" as const,
             fallback_reasons: [],
+            stopped_vm: "kept",
           };
           expect(() => canonicalFundingTerms(terms)).not.toThrow();
           const signedReview = await reviewPersonalVmFundingOnBay(

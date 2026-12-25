@@ -50,6 +50,7 @@ const request = {
     ends_at: new Date(Date.now() + 3600_000).toISOString(),
     activation: "immediate" as const,
     fallback_reasons: [],
+    stopped_vm: "kept",
   },
 };
 const result: PersonalResourceReview = {

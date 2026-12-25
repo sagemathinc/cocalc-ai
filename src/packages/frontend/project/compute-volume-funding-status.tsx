@@ -177,18 +177,28 @@ export default function VolumeFundingStatus({
                   label: "Storage funded until",
                   children: date(funding?.authorized_until),
                 },
-                funding?.source.kind === "personal"
-                  ? {
-                      key: "delete",
-                      label: "Volume deletion deadline",
-                      children: date(funding?.storage_delete_at),
-                    }
-                  : {
-                      key: "reserve",
-                      label:
-                        "Storage reserve ends (the volume is kept for a limited time)",
-                      children: date(funding?.storage_funded_until),
-                    },
+                // (a volume that came with a personally funded VM has neither)
+                ...(funding?.storage_delete_at
+                  ? [
+                      {
+                        key: "delete",
+                        label: "Volume deletion deadline",
+                        children: date(funding.storage_delete_at),
+                      },
+                    ]
+                  : funding?.source.kind === "personal" &&
+                      !funding.storage_funded_until
+                    ? []
+                    : [
+                        {
+                          key: "reserve",
+                          label:
+                            funding?.source.kind === "personal"
+                              ? "Storage reserve ends (nothing is charged after that, and the volume can be deleted)"
+                              : "Storage reserve ends (the volume is kept for a limited time)",
+                          children: date(funding?.storage_funded_until),
+                        },
+                      ]),
                 {
                   key: "asof",
                   label: "Updated",

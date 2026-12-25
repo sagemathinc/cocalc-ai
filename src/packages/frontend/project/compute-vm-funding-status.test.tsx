@@ -89,20 +89,47 @@ test("offers support for a kept disk whose course funding was never set up", () 
   expect(screen.getByRole("alert")).not.toHaveTextContent(/add credit/);
 });
 
-test("shows when personal funding deletes the disk", () => {
-  const { storage_funded_until, ...rest } = funding;
+test("says what happens to a personally funded VM once it has stopped", () => {
+  const { storage_funded_until: _until, ...rest } = funding;
   render(
     <VmFundingStatus
       funding={{
         ...rest,
         source: { kind: "personal", consent_id: "consent" },
-        storage_delete_at: storage_funded_until,
+        stopped_vm: "kept",
+        state: "stopped",
+        stopped_at: new Date(now).toISOString(),
       }}
       now={now}
     />,
   );
-  expect(screen.getByText("Storage deletion deadline")).toBeTruthy();
+  expect(
+    screen.getByText(/it is like any other VM that you pay for/),
+  ).toBeTruthy();
+  expect(screen.getByText(/like that of your other VMs/)).toBeTruthy();
   expect(screen.queryByText("Storage reserve ends")).toBeNull();
+});
+
+test("doesn't say that to an owner who approved an earlier text", () => {
+  render(
+    <VmFundingStatus
+      funding={{
+        ...funding,
+        source: { kind: "personal", consent_id: "consent" },
+        state: "stopped",
+        stopped_at: new Date(now).toISOString(),
+      }}
+      now={now}
+    />,
+  );
+  expect(screen.getByText("Storage reserve ends")).toBeTruthy();
+  expect(
+    screen.getByText(/Nothing is charged after the storage reserve ends/),
+  ).toBeTruthy();
+  for (const text of [/any other VM that you pay for/, /your other VMs/]) {
+    expect(screen.queryByText(text)).toBeNull();
+  }
+  expect(screen.queryByText(/is kept for a limited time/)).toBeNull();
 });
 
 test("loads the grant balance rather than treating a VM reservation as the grant", async () => {
@@ -122,7 +149,7 @@ test("shows resource funding deadlines and preserves the notebook distinction", 
   expect(screen.getByText("Runtime authorized until")).toBeTruthy();
   expect(screen.getByText("Storage reserve ends")).toBeTruthy();
   expect(screen.getByText(/the VM is kept for a limited time/)).toBeTruthy();
-  expect(screen.queryByText("Storage deletion deadline")).toBeNull();
+  expect(screen.queryByText(/any other VM that you pay for/)).toBeNull();
   expect(screen.getByText("$0.12")).toBeTruthy();
   expect(screen.queryByText("$1.02")).toBeNull();
   expect(

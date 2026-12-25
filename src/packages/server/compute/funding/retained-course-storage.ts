@@ -8,6 +8,10 @@
 // limited time (course-retention). That cost is not booked anywhere: it is
 // estimated from the resources themselves, and admins are told about it once a
 // day.
+//
+// The same goes for what its owner continued on their own money before it was asked
+// what happens then (personal-stopped.ts). It has no date, since nobody was told one
+// that still holds: an admin decides, after warning the owner.
 
 import { getLogger } from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
@@ -259,8 +263,12 @@ export async function listRetainedCourseStorage(): Promise<
       `SELECT *,clock_timestamp() AS now,
          EXISTS (SELECT 1 FROM compute_vm_instances i WHERE i.vm_id=r.id) AS create_attempted
        FROM ${table} r WHERE owning_bay_id=$1 AND deleted_at IS NULL
-         AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
-           metadata#>>'{billing,course_funding,source,kind}')='course'`,
+         AND (COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+             metadata#>>'{billing,course_funding,source,kind}')='course'
+           OR (metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
+             AND metadata#>'{billing,course_funding,stopped_vm}' IS NULL
+             AND metadata#>'{billing,course_funding,with_vm}' IS NULL
+             AND metadata#>'{billing,course_funding,alone}' IS NULL))`,
       [getConfiguredBayId()],
     );
     for (const row of rows) {
@@ -274,6 +282,13 @@ export async function listRetainedCourseStorage(): Promise<
           problems: [`FUNDING CAN'T BE READ, nothing is known: ${err}`],
         };
       }
+      if (
+        found &&
+        row.metadata.billing.course_funding.binding?.source?.kind === "personal"
+      )
+        found.problems.unshift(
+          "FUNDED BY ITS OWNER, WHOSE EARLIER APPROVAL ENDED THEN. Nothing deletes it: ask them to approve it again, or warn them before you delete it",
+        );
       if (found)
         result.push({
           kind,
