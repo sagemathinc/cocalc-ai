@@ -1,16 +1,21 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { closeAcpDatabase, initAcpDatabase } from "../acp-database";
 import { closeDatabase, initDatabase } from "../database";
 
-describe("initDatabase", () => {
+describe.each([
+  ["initDatabase", initDatabase],
+  ["initAcpDatabase", initAcpDatabase],
+] as const)("%s", (_name, open) => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(path.join(tmpdir(), "cocalc-lite-sqlite-"));
   });
   afterEach(() => {
     closeDatabase();
+    closeAcpDatabase();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -41,11 +46,33 @@ describe("initDatabase", () => {
     });
     const started = Date.now();
     // blocks until the holder lets go (busy_timeout), then succeeds
-    const db = initDatabase({ filename });
+    const db = open({ filename });
     expect(Date.now() - started).toBeGreaterThanOrEqual(100);
     expect(db.prepare("PRAGMA journal_mode").get()).toMatchObject({
       journal_mode: "wal",
     });
     await exited;
+  });
+});
+
+describe("initAcpDatabase after a failure", () => {
+  it("opens the file again, instead of keeping a handle without its settings", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cocalc-lite-sqlite-"));
+    try {
+      const filename = path.join(dir, "acp.sqlite");
+      writeFileSync(filename, "this is not a database file. ".repeat(100));
+      expect(() => initAcpDatabase({ filename })).toThrow();
+      rmSync(filename);
+      const db = initAcpDatabase({ filename });
+      expect(db.prepare("PRAGMA journal_mode").get()).toMatchObject({
+        journal_mode: "wal",
+      });
+      expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({
+        timeout: 5000,
+      });
+    } finally {
+      closeAcpDatabase();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
