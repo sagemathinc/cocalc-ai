@@ -358,6 +358,15 @@ began under (`switched_on`). A row with another id is over: the next sweep ends 
 three notices, whatever was left before. This doesn't depend on how long the setting was
 off, or on whether a worker or a bay saw that. Saving it as on again also does this.
 
+_Delete Unfunded Disks_ (`compute_vm_unfunded_deletion`, on by default) is for all disks
+that nobody pays for, also those of a course: while it is off, everything above holds as
+if both were off, and turning it on starts a new full period too.
+
+The setting is asked again before the provider is asked to delete a disk. If it was
+turned off since CoCalc ordered that, the order is taken back, and the VM or volume is as
+it was. A deletion that a person asked for goes on, and so does one at the date that the
+owner of a VM set for it.
+
 A value without an id counts as off. So the environment variable for this setting, or
 `yes` written into the database, turns nothing on. Never write an id by hand: with an old
 one, old dates and notices count again.

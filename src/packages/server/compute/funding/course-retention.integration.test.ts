@@ -1137,6 +1137,80 @@ it("deletes nothing on a bay whose setting is old, or if the seed doesn't answer
   await deleted(f);
 });
 
+describe("the setting for all unpaid disks", () => {
+  const ALL = "compute_vm_unfunded_deletion";
+  const turnAll = async (value: string) => {
+    mockSettings[ALL] = value;
+    await query("DELETE FROM server_settings WHERE name=$1", [ALL]);
+    await query("INSERT INTO server_settings (name,value) VALUES ($1,$2)", [
+      ALL,
+      value,
+    ]);
+  };
+  const on = () => `yes ${randomUUID()}`;
+  afterEach(async () => {
+    await query("DELETE FROM server_settings WHERE name=$1", [ALL]);
+  });
+
+  it.each(["vm", "volume"])(
+    "keeps a course's %s while it is off, and gives it the full time after that",
+    async (kind) => {
+      const f = await ended(kind);
+      await sweep();
+      await days(f, 29.5, 0.5);
+      expect(await status(f)).toBeDefined();
+      await turnAll("no");
+      expect(await status(f)).toBeUndefined();
+      await expect(requireCourseDiskAdmission()).rejects.toThrow("turned off");
+      await days(f, 3);
+      await kept(f);
+      await turnAll(on());
+      await sweep();
+      expect(await daysLeft(f)).toBeGreaterThan(29.9);
+      await kept(f);
+      // off and on again, and no sweep saw that
+      await days(f, 29.5, 0.5);
+      await turnAll(on());
+      await pass(f, 2 * DAY);
+      await sweep();
+      await kept(f);
+      expect(await daysLeft(f)).toBeGreaterThan(29.9);
+    },
+  );
+
+  it.each([
+    ["vm", ALL],
+    ["volume", ALL],
+    ["vm", "compute_vm_course_retention_enabled"],
+    ["volume", "compute_vm_course_retention_enabled"],
+  ])(
+    "takes back the order for a course's %s if %s is turned off before the provider is asked",
+    async (kind, name) => {
+      const f = await ended(kind);
+      await sweep();
+      await days(f, 29.5, 0.5);
+      const { state, desired_state } = (await f.read()) as any;
+      await pass(f, 2 * DAY);
+      await sweep();
+      await deleted(f);
+      if (name === ALL) await turnAll("no");
+      else await turn("off");
+      await work(f);
+      expect(mockDeleted).toEqual([]);
+      expect(await f.read()).toMatchObject({ state, desired_state });
+      expect(await last(f)).toMatchObject({
+        state: "ended",
+        reason: "turned-off",
+      });
+      if (name === ALL) await turnAll(on());
+      else await turn("on");
+      await sweep();
+      expect(await last(f)).toMatchObject({ state: "active" });
+      expect(await daysLeft(f)).toBeGreaterThan(29.9);
+    },
+  );
+});
+
 postgresIt("can't be turned off while it deletes", async () => {
   const f = await ended();
   await sweep();

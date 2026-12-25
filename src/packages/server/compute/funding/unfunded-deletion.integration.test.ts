@@ -47,6 +47,8 @@ import {
 import { deliverComputeResourceNotices } from "./resource-notices";
 
 let balance: number;
+/** the setting compute_vm_unfunded_deletion, as this hub has cached it */
+let mockSwitch = "yes";
 let duringSnapshot: (() => void) | undefined;
 // something that happens after this many reads of the account, which still say that
 // it can't pay
@@ -128,6 +130,9 @@ jest.mock("../config", () => ({
   ...jest.requireActual("../config"),
   getComputeVmConfig: async () => ({
     mode: "enabled",
+    unfunded_deletion: jest
+      .requireActual("@cocalc/util/db-schema/site-defaults")
+      .unfunded_deletion_switch(mockSwitch),
     unfunded_volume_delete_days: 30,
     unfunded_volume_max_exposure_usd: 100,
   }),
@@ -191,6 +196,7 @@ const clear = async () => {
 let owner: string;
 beforeEach(async () => {
   await clear();
+  await turn(null);
   jest.mocked(adminAlert).mockClear();
   owner = randomUUID();
   balance = 0;
@@ -212,6 +218,20 @@ beforeEach(async () => {
   );
   setTime(START);
 });
+
+/** An admin saves the setting (null: nobody has); `seen`: and this hub knows it. */
+async function turn(value: string | null, { seen = true } = {}) {
+  if (seen) mockSwitch = value ?? "yes";
+  await getPool().query(
+    "DELETE FROM server_settings WHERE name='compute_vm_unfunded_deletion'",
+  );
+  if (value != null)
+    await getPool().query(
+      "INSERT INTO server_settings (name,value) VALUES ('compute_vm_unfunded_deletion',$1)",
+      [value],
+    );
+}
+const turnedOn = () => `yes ${randomUUID()}`;
 
 const rate = (hourly_cost_usd: string) => ({
   hourly_cost_usd,
@@ -1515,4 +1535,208 @@ it("nothing is told about work from before there were these notices", async () =
   );
   await deliverComputeResourceNotices();
   expect(await told()).toEqual([]);
+});
+
+describe.each([
+  ["a stopped VM", 3, makeVm, vmSweep, getComputeVmById],
+  ["a home volume", 30, makeVolume, volumeSweep, getComputeVolumeById],
+] as [
+  string,
+  number,
+  () => Promise<string>,
+  typeof vmSweep,
+  typeof getComputeVmById,
+][])("%s while deletion is turned off", (_, days, make, sweep, get) => {
+  /** from the first look to the last notice, a day before its date */
+  const date = days * DAY + 6 * HOUR;
+  async function tellAll() {
+    await sweep(0);
+    for (const before of [days, 7, 1])
+      if (before <= days) await sweep(date - before * DAY);
+  }
+
+  it("is kept, and its owner told once, without a date", async () => {
+    await turn("no");
+    const id = await make();
+    await sweep(0);
+    await sweep(5 * HOUR);
+    expect(await told()).toEqual([]);
+    for (const time of [6 * HOUR, DAY, days * DAY, 100 * DAY]) {
+      await sweep(time);
+      expect(unfundedDeleteAt((await get(id)) as any)).toBeUndefined();
+    }
+    expect(await queued(id)).toEqual([]);
+    const notices = await told();
+    expect(notices).toHaveLength(1);
+    expect(notices[0].title).toContain("isn't paid for");
+    expect(notices[0].body_markdown).toContain("still charged");
+    expect(notices[0].body_markdown).toContain("add credit to your account");
+    expect(JSON.stringify(notices)).not.toMatch(/UTC|2030|deletes it/);
+  });
+
+  it("loses its date, and gets the full time once it is turned on again", async () => {
+    const id = await make();
+    await tellAll();
+    expect(unfundedDeleteAt((await get(id)) as any)).toEqual(
+      new Date(START + date),
+    );
+    const before = (await told()).length;
+    await turn("no");
+    await sweep(date - DAY + HOUR);
+    expect(unfundedDeleteAt((await get(id)) as any)).toBeUndefined();
+    await sweep(date + DAY);
+    expect(await queued(id)).toEqual([]);
+    await turn(turnedOn());
+    const on = date + 2 * DAY;
+    await sweep(on);
+    expect(await queued(id)).toEqual([]);
+    // (one without a date, and one with the new one)
+    expect(await told()).toHaveLength(before + 2);
+    expect((await told()).at(-1)!.body_markdown).toContain(at(on + days * DAY));
+    for (const before of [7, 1])
+      if (before < days) await sweep(on + (days - before) * DAY);
+    await sweep(on + days * DAY - 1);
+    expect(await queued(id)).toEqual([]);
+    await sweep(on + days * DAY);
+    expect(await queued(id)).toHaveLength(1);
+  });
+
+  it("isn't deleted by a date from before, if no hub saw that it was off", async () => {
+    const id = await make();
+    await tellAll();
+    await turn(turnedOn());
+    await sweep(date);
+    expect(await queued(id)).toEqual([]);
+    expect(unfundedDeleteAt((await get(id)) as any)).toEqual(
+      new Date(START + date + days * DAY),
+    );
+  });
+
+  it("is kept if it is turned off when it is to be deleted, before this hub knows it", async () => {
+    const id = await make();
+    await tellAll();
+    for (const value of ["no", turnedOn()]) {
+      await turn(value, { seen: false });
+      await sweep(date);
+      expect(await queued(id)).toEqual([]);
+      expect(await get(id)).toMatchObject({ deleted_at: null });
+    }
+    await turn("yes", { seen: false });
+    await sweep(date);
+    expect(await queued(id)).toHaveLength(1);
+  });
+
+  const stateOf = async (id: string) => {
+    const { state, desired_state, metadata } = (await get(id)) as any;
+    return {
+      state,
+      desired_state,
+      enforcement: metadata.billing.enforcement.state,
+    };
+  };
+
+  it.each(["off", "off and on again"])(
+    "is kept if it is turned %s after it was ordered, before the provider is asked",
+    async (to) => {
+      const id = await make();
+      await tellAll();
+      const kept = await stateOf(id);
+      await sweep(date);
+      expect(await queued(id)).toHaveLength(1);
+      expect(await stateOf(id)).not.toEqual(kept);
+      const count = (await told()).length;
+      await turn(to === "off" ? "no" : turnedOn(), { seen: false });
+      await runQueued(id);
+      expect(providerDeletes).toBe(0);
+      expect(await stateOf(id)).toEqual(kept);
+      expect(((await get(id)) as any).metadata).not.toHaveProperty(
+        "unpaid_delete",
+      );
+      expect(((await get(id)) as any).metadata).not.toHaveProperty(
+        "delete_unsent",
+      );
+      expect(await told()).toHaveLength(count);
+      // and then it has the full time
+      await turn(turnedOn());
+      const on = date + DAY;
+      await sweep(on);
+      expect(unfundedDeleteAt((await get(id)) as any)).toEqual(
+        new Date(START + on + days * DAY),
+      );
+      for (const before of [7, 1])
+        if (before < days) await sweep(on + (days - before) * DAY);
+      expect(await queued(id)).toEqual([]);
+      await sweep(on + days * DAY);
+      expect(await queued(id)).toHaveLength(1);
+      await runQueued(id);
+      expect(providerDeletes).toBe(1);
+      expect(await get(id)).toMatchObject({ state: "deleted" });
+    },
+  );
+
+  it("is deleted if its owner asked for that too", async () => {
+    const id = await make();
+    await tellAll();
+    await sweep(date);
+    await turn("no");
+    await getPool().query(
+      `UPDATE compute_${days === 30 ? "volumes" : "vms"} SET metadata=metadata || '{"delete_requested":true}' WHERE id=$1`,
+      [id],
+    );
+    await runQueued(id);
+    expect(providerDeletes).toBe(1);
+    expect(await get(id)).toMatchObject({ state: "deleted" });
+  });
+});
+
+describe("turned off after the provider was asked to delete it", () => {
+  const date = (days: number) => days * DAY + 6 * HOUR;
+  async function failOnce(id: string) {
+    deleteError = "the answer was lost";
+    const [row] = await queued(id);
+    await expect(handleComputeWork(row)).rejects.toThrow(deleteError);
+    await getPool().query(
+      "UPDATE compute_resource_work SET state='failed',updated_at=NOW()-INTERVAL '1 hour',created_at=NOW()-INTERVAL '2 days' WHERE id=$1",
+      [row.id],
+    );
+    expect(providerDeletes).toBe(1);
+    deleteError = undefined;
+    await turn("no");
+    return row;
+  }
+
+  it("a volume isn't tried again, and an admin is told", async () => {
+    const id = await makeVolume();
+    await volumeSweep(0);
+    for (const day of [0, 23, 29, 30]) await volumeSweep(day * DAY + 6 * HOUR);
+    await failOnce(id);
+    jest.mocked(adminAlert).mockClear();
+    await volumeSweep(date(30) + DAY);
+    expect(await queued(id)).toEqual([]);
+    expect(await getComputeVolumeById(id)).toMatchObject({
+      desired_state: "deleted",
+      deleted_at: null,
+    });
+    expect(
+      jest.mocked(adminAlert).mock.calls.map(([{ body }]) => body),
+    ).toEqual([expect.stringContaining("was turned off after that")]);
+    // (nor by work that was already queued)
+    await enqueueComputeWork({
+      resource_kind: "volume",
+      resource_id: id,
+      action: "delete_volume",
+      idempotency_key: "again",
+    });
+    await runQueued(id);
+    expect(providerDeletes).toBe(1);
+  });
+
+  it("a VM's delete goes on", async () => {
+    const id = await makeVm();
+    await vmSweep(0);
+    for (const day of [0, 2, 3]) await vmSweep(day * DAY + 6 * HOUR);
+    await handleComputeWork(await failOnce(id));
+    expect(providerDeletes).toBe(2);
+    expect(await getComputeVmById(id)).toMatchObject({ state: "deleted" });
+  });
 });

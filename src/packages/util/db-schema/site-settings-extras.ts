@@ -35,6 +35,7 @@ import {
   only_pos_int,
   parsableJson,
   course_retention_switch,
+  unfunded_deletion_switch,
   plain_number,
   toFloat,
   to_bool,
@@ -406,6 +407,7 @@ export type SiteSettingsExtrasKeys =
   | "compute_vm_max_boot_disk_gb"
   | "compute_vm_max_volumes_per_account"
   | "compute_vm_max_volume_gb"
+  | "compute_vm_unfunded_deletion"
   | "compute_vm_unfunded_volume_delete_days"
   | "compute_vm_unfunded_volume_max_exposure_usd"
   | "compute_vm_course_retention_enabled"
@@ -2209,6 +2211,21 @@ export const EXTRAS: SettingsExtras = {
     to_val: to_int,
     valid: only_pos_int,
     tags: ["Cloud"],
+    group: "Compute / Managed VMs",
+    subgroup: "Limits",
+  },
+  compute_vm_unfunded_deletion: {
+    name: "Managed Compute VMs: Delete Unfunded Disks",
+    desc: "Delete stopped VMs and persistent home volumes that their owner's account can't pay for, some days after telling them. Off: they are kept, at the site's risk. Their owner is still told that they can't be paid, without a date, and they are still charged. Each time that you turn it on, the full time with all notices starts for each of them. What a person asks to delete is deleted anyway, and so is a VM at the date that its owner set. Disks that a course paid for are only deleted if this and their own setting are on. While this is off, no new course VMs or volumes can be made.",
+    default: "yes",
+    // (the id says which time it was turned on)
+    to_val: (value) => {
+      const on = unfunded_deletion_switch(value);
+      return on == null ? "no" : on ? `yes ${on}` : "yes";
+    },
+    to_display: (value) => `${value}`,
+    valid: only_booleans,
+    tags: ["Cloud", "Pay as you Go", "Security"],
     group: "Compute / Managed VMs",
     subgroup: "Limits",
   },

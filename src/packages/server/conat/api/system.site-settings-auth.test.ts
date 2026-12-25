@@ -772,29 +772,36 @@ describe("site settings dangerous-session auth", () => {
     expect(bayStateWrites).toHaveLength(2);
   });
 
-  it("gives each turning on of the course disk limit its own id, the same on all bays", async () => {
-    listClusterBayRegistryMock.mockResolvedValue([
-      { bay_id: "seed" },
-      { bay_id: "attached-a" },
-    ]);
-    const remote = jest.fn(async (_opts) => undefined);
-    bayOpsMock.mockReturnValue({ setServerSetting: remote });
-    const { setSiteSettingsOnSeed } = await import("./system");
-    const name = "compute_vm_course_retention_enabled";
-    const save = async (value: string) => {
-      await setSiteSettingsOnSeed({ settings: [{ name, value }] });
-      const stored = dbMock.set_server_setting.mock.calls.at(-1)[0].value;
-      expect(remote.mock.calls.at(-1)![0]).toEqual({ name, value: stored });
-      return stored;
-    };
-    const on = [await save("yes")];
-    expect(await save("no")).toBe("no");
-    // (also if one is saved again, or copied from another time)
-    for (const value of ["yes", "true", on[0]]) on.push(await save(value));
-    for (const value of on)
-      expect(value).toMatch(/^yes [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
-    expect(new Set(on).size).toBe(4);
-  });
+  it.each([
+    "compute_vm_course_retention_enabled",
+    "compute_vm_unfunded_deletion",
+  ])(
+    "gives each turning on of %s its own id, the same on all bays",
+    async (name) => {
+      listClusterBayRegistryMock.mockResolvedValue([
+        { bay_id: "seed" },
+        { bay_id: "attached-a" },
+      ]);
+      const remote = jest.fn(async (_opts) => undefined);
+      bayOpsMock.mockReturnValue({ setServerSetting: remote });
+      const { setSiteSettingsOnSeed } = await import("./system");
+      const save = async (value: string) => {
+        await setSiteSettingsOnSeed({ settings: [{ name, value }] });
+        const stored = dbMock.set_server_setting.mock.calls.at(-1)[0].value;
+        expect(remote.mock.calls.at(-1)![0]).toEqual({ name, value: stored });
+        return stored;
+      };
+      const on = [await save("yes")];
+      expect(await save("no")).toBe("no");
+      // (also if one is saved again, or copied from another time)
+      for (const value of ["yes", "true", on[0]]) on.push(await save(value));
+      for (const value of on)
+        expect(value).toMatch(
+          /^yes [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+        );
+      expect(new Set(on).size).toBe(4);
+    },
+  );
 
   it("shows admins only if the course disk limit is on, without its id", async () => {
     const name = "compute_vm_course_retention_enabled";
@@ -810,6 +817,20 @@ describe("site settings dangerous-session auth", () => {
       expect((await getSiteSettings(opts)).settings[0].value).toBe(shown);
       // (what an attached bay compares its own with)
       expect((await getSiteSettingsOnSeed(opts)).settings[0].value).toBe(value);
+    }
+  });
+
+  it("shows admins only if deleting unfunded disks is on, which is the default", async () => {
+    const name = "compute_vm_unfunded_deletion";
+    const { getSiteSettings } = await import("./system");
+    for (const [value, shown] of [
+      ["yes", "yes"],
+      ["yes 6f1c1b0e-5a0e-4f0e-9d3a-0f6a5a1b2c3d", "yes"],
+      ["no", "no"],
+    ]) {
+      getServerSettingsMock = jest.fn(async () => ({ [name]: value }));
+      const opts = { account_id: ACCOUNT_ID, names: [name] };
+      expect((await getSiteSettings(opts)).settings[0].value).toBe(shown);
     }
   });
 

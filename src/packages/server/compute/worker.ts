@@ -79,6 +79,12 @@ import {
   NO_FUNDING_WORK,
 } from "./funding/resource-notices";
 import {
+  checkUnpaidDelete,
+  DELETING_UNFUNDED,
+  deletionSwitch,
+  noteUnpaidDelete,
+} from "./funding/unpaid-delete";
+import {
   advanceUnfundedDeletion,
   UNTOLD_ALERT_MS,
   unfundedDeletionIsDue,
@@ -1641,7 +1647,6 @@ async function vmFunding(vm: ComputeVmRow, snapshots: FundingSnapshots) {
 
 const VM_BLOCKED = "stopped_billing_blocked";
 
-const DELETING_UNFUNDED = "deprovision_pending";
 // a look at the account is used for a deletion only for so long
 const FUNDING_LOOK_MS = 10_000;
 
@@ -1782,7 +1787,7 @@ async function deleteUnfundedVm(
   { id, funding_mode, owner_account_id }: ComputeVmRow,
   since: string,
 ): Promise<void> {
-  const deletable = (vm: ComputeVmRow) => {
+  const deletable = (vm: ComputeVmRow, switched_on: string | null) => {
     const { enforcement, pending_funding_mode } = vm.metadata?.billing ?? {};
     return (
       vm.state === "stopped" &&
@@ -1793,17 +1798,22 @@ async function deleteUnfundedVm(
       !hasCourseVmFunding(vm) &&
       !pending_funding_mode &&
       enforcement?.blocked_at === since &&
-      unfundedDeletionIsDue(enforcement.deletion)
+      unfundedDeletionIsDue(enforcement.deletion, switched_on)
     );
   };
   const vm = await getComputeVmById(id);
-  if (!vm || !deletable(vm)) return;
+  const { unfunded_deletion } = await getComputeVmConfig();
+  if (!vm || !deletable(vm, unfunded_deletion)) return;
   const looked = Date.now();
   const { decision } = await vmFunding(vm, new Map());
   if (decision.action !== "request_drain")
     return await vmIsFunded(vm, since, decision);
   await withLockedComputeVm(id, async (client, row) => {
-    if (!row || !deletable(row) || Date.now() - looked > FUNDING_LOOK_MS)
+    if (
+      !row ||
+      !deletable(row, await deletionSwitch(client, "account", true)) ||
+      Date.now() - looked > FUNDING_LOOK_MS
+    )
       return;
     const { billing } = row.metadata;
     const work = await enqueueComputeWork(
@@ -1828,6 +1838,11 @@ async function deleteUnfundedVm(
         },
       },
     });
+    await noteUnpaidDelete(client, "vm", id, {
+      payer: "account",
+      switched_on: billing.enforcement.deletion.switched_on ?? "",
+      was: row,
+    });
   });
 }
 
@@ -1836,7 +1851,7 @@ async function deleteUnfundedVolume(
   { id, funding_mode, owner_account_id }: ComputeVolumeRow,
   since: string,
 ): Promise<void> {
-  const deletable = (volume: ComputeVolumeRow) => {
+  const deletable = (volume: ComputeVolumeRow, switched_on: string | null) => {
     const { enforcement, pending_funding_mode } =
       volume.metadata?.billing ?? {};
     return (
@@ -1849,18 +1864,23 @@ async function deleteUnfundedVolume(
       !hasCourseVolumeFunding(volume) &&
       !pending_funding_mode &&
       enforcement?.first_detected_at === since &&
-      unfundedDeletionIsDue(enforcement.deletion)
+      unfundedDeletionIsDue(enforcement.deletion, switched_on)
     );
   };
   const volume = await getComputeVolumeById(id);
-  if (!volume || !deletable(volume)) return;
+  const { unfunded_deletion } = await getComputeVmConfig();
+  if (!volume || !deletable(volume, unfunded_deletion)) return;
   const looked = Date.now();
   if ((await accountFunding(volume, new Map())).lane_allowed) {
     await volumeIsFunded(volume, since);
     return;
   }
   await withLockedComputeVolume(id, async (client, row) => {
-    if (!deletable(row) || Date.now() - looked > FUNDING_LOOK_MS) return;
+    if (
+      !deletable(row, await deletionSwitch(client, "account", true)) ||
+      Date.now() - looked > FUNDING_LOOK_MS
+    )
+      return;
     const work = await enqueueComputeWork(
       {
         resource_kind: "volume",
@@ -1885,6 +1905,11 @@ async function deleteUnfundedVolume(
       }),
       { client },
     );
+    await noteUnpaidDelete(client, "volume", id, {
+      payer: "account",
+      switched_on: row.metadata!.billing.enforcement.deletion.switched_on ?? "",
+      was: row,
+    });
   });
 }
 
@@ -1910,15 +1935,18 @@ async function deleteVolumeAgain(volume: ComputeVolumeRow) {
       WHERE resource_id=$1 AND action='delete_volume'`,
     [volume.id],
   );
+  const check = await checkUnpaidDelete("volume", volume.id, { send: false });
+  if (check === "kept") return;
   if (late)
     void adminAlert({
       subject: `A home volume isn't deleted yet: ${volume.id}`,
-      body: `Volume ${volume.id} ('${volume.name}', owner ${volume.owner_account_id}, ${volume.provider} ${volume.region}) is to be deleted since ${new Date(since!).toISOString()}. Its disk may still cost money. Attachment state: ${volume.attachment_state}${volume.attachment_state === "detached" ? "" : " (it is only deleted once it is known to be detached)"}; last error: ${`${volume.error ?? "none"}`.slice(0, 1000)}.`,
+      body: `Volume ${volume.id} ('${volume.name}', owner ${volume.owner_account_id}, ${volume.provider} ${volume.region}) is to be deleted since ${new Date(since!).toISOString()}. Its disk may still cost money. Attachment state: ${volume.attachment_state}${volume.attachment_state === "detached" ? "" : " (it is only deleted once it is known to be detached)"}; last error: ${`${volume.error ?? "none"}`.slice(0, 1000)}.${check === "wait" ? " Automatic deletion was turned off after that, so CoCalc doesn't try again: check at the provider if the disk still exists." : ""}`,
       dedupMinutes: 24 * 60,
       dedupBySubject: true,
     });
   if (
     recent ||
+    check === "wait" ||
     !deletingUnfunded(volume) ||
     volume.attached_vm_id ||
     volume.attachment_state !== "detached"
@@ -2004,16 +2032,19 @@ async function enforceAccountVmFunding(
   }
   // Only now, at the lower rate of a stopped VM, is it known that its disk
   // can't be paid: what is left of a balance can last for weeks.
+  const { unfunded_deletion: switched_on } = await getComputeVmConfig();
   const advanced = await advanceUnfundedDeletion({
     kind: "vm",
     resource: vm,
     since,
     days: DEDICATED_HOST_BILLING_DISK_GRACE_HOURS / 24,
+    switched_on,
     reasons,
     deletion,
     change: changeDeletion("vm", vm, since),
   });
-  if (unfundedDeletionIsDue(advanced)) await deleteUnfundedVm(vm, since);
+  if (unfundedDeletionIsDue(advanced, switched_on))
+    await deleteUnfundedVm(vm, since);
 }
 
 export async function enforceComputeVmFunding() {
@@ -2111,7 +2142,9 @@ async function enforceAccountVolumeFunding(
   volume: ComputeVolumeRow,
   config: Pick<
     Awaited<ReturnType<typeof getComputeVmConfig>>,
-    "unfunded_volume_delete_days" | "unfunded_volume_max_exposure_usd"
+    | "unfunded_deletion"
+    | "unfunded_volume_delete_days"
+    | "unfunded_volume_max_exposure_usd"
   >,
   snapshots: FundingSnapshots,
 ): Promise<void> {
@@ -2156,17 +2189,18 @@ async function enforceAccountVolumeFunding(
         config.unfunded_volume_max_exposure_usd / (24 * hourlyCost),
       ),
     ),
+    switched_on: config.unfunded_deletion,
     reasons: noFundingReasons(snapshot, lane, hourlyCost),
     deletion: enforcement.deletion,
     change: changeDeletion("volume", volume, since),
   });
   void adminAlert({
     subject: `Managed compute volume is unfunded: ${volume.name}`,
-    body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. ${deletion?.delete_at ? `Automatic deletion is scheduled for ${deletion.delete_at}, once its owner got each notice.` : "Automatic deletion is scheduled once its owner is told."} Attachment state: ${volume.attachment_state}.`,
+    body: `Volume ${volume.id} (${volume.size_gb} GB, account ${volume.owner_account_id}, project ${volume.project_id}) is unfunded. Estimated storage is $${(hourlyCost * 730).toFixed(2)}/month; current unfunded exposure is $${exposureUsd.toFixed(2)}. ${deletion?.delete_at ? `Automatic deletion is scheduled for ${deletion.delete_at}, once its owner got each notice.` : config.unfunded_deletion === null ? "Automatic deletion is turned off." : "Automatic deletion is scheduled once its owner is told."} Attachment state: ${volume.attachment_state}.`,
     dedupMinutes: 4 * 60,
     dedupBySubject: true,
   });
-  if (unfundedDeletionIsDue(deletion))
+  if (unfundedDeletionIsDue(deletion, config.unfunded_deletion))
     await deleteUnfundedVolume(volume, since);
 }
 
@@ -7108,6 +7142,12 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   if (row.resource_kind === "volume") {
     let volume = await getComputeVolumeById(row.resource_id);
     if (!isComputeVolumeV2(volume)) return;
+    if (volume.desired_state === "deleted") {
+      const check = await checkUnpaidDelete("volume", volume.id, {
+        send: true,
+      });
+      if (check !== "go") return;
+    }
     if (hasCourseVolumeFunding(volume)) {
       if (
         row.payload?.funding_epoch &&
@@ -7171,6 +7211,11 @@ export async function handleComputeWork(row: ComputeWorkRow) {
   }
   const vm = await getComputeVmById(row.resource_id);
   if (!isComputeVmV2(vm)) return;
+  if (
+    vm.desired_state === "deleted" &&
+    (await checkUnpaidDelete("vm", vm.id, { send: true })) !== "go"
+  )
+    return;
   if (
     row.payload?.funding_epoch &&
     row.payload.funding_epoch !==
