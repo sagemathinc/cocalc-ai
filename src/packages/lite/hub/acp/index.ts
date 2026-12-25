@@ -270,6 +270,7 @@ import {
   requeueRunningAcpJob,
   endedAtRequeueCap,
   resendCanceledAcpJob,
+  stopAcpDeadAgentResumesForThread,
   stopAcpFenceResumesForThread,
   reprioritizeAcpJobImmediate,
   setAcpJobState,
@@ -857,8 +858,15 @@ const ACP_RESOURCE_KILLED_RECOVERY_DELAY_MS = envNumber(
   "COCALC_ACP_RESOURCE_KILLED_RECOVERY_DELAY_MS",
   5 * 60_000,
 );
-// Not at once: what ended it may still be going on.
+// Not at once: what ended it may still be going on. And spread out: it can have
+// ended many agents of a project together.
 const ACP_HARNESS_ENDED_RECOVERY_DELAY_MS = 15_000;
+const ACP_HARNESS_ENDED_RECOVERY_SPREAD_MS = 45_000;
+const HARNESS_DEAD_REASONS = {
+  ended: "agent program ended",
+  oom: "agent stopped: project out of memory",
+  killed: "agent process killed",
+} as const;
 const WORKER_INTERRUPTED_NOTICE =
   "**Conversation interrupted because the ACP worker stopped unexpectedly.**";
 const ACP_RECOVERY_CHAT_SENDER_ID = DEFAULT_AGENT_CHAT_SENDER_ID;
@@ -986,8 +994,10 @@ function failureRecoveryDirective(
         return {
           code,
           interruptedNotice: `**${agent} was cut off: its program ended. Nobody pressed Stop.**`,
-          recoveryReason: "agent program ended",
-          delayMs: ACP_HARNESS_ENDED_RECOVERY_DELAY_MS,
+          recoveryReason: HARNESS_DEAD_REASONS.ended,
+          delayMs:
+            ACP_HARNESS_ENDED_RECOVERY_DELAY_MS +
+            Math.floor(Math.random() * ACP_HARNESS_ENDED_RECOVERY_SPREAD_MS),
           maxRetries: Math.min(
             HARNESS_KILLED_MAX_RECOVERIES,
             ACP_AUTO_RECOVERY_MAX_RETRIES,
@@ -1000,8 +1010,8 @@ function failureRecoveryDirective(
           ? `**${agent} was stopped because this project ran out of memory.**`
           : `**${agent}'s process was killed unexpectedly.**`,
         recoveryReason: oom
-          ? "agent stopped: project out of memory"
-          : "agent process killed",
+          ? HARNESS_DEAD_REASONS.oom
+          : HARNESS_DEAD_REASONS.killed,
         delayMs: Math.max(1_000, ACP_RESOURCE_KILLED_RECOVERY_DELAY_MS),
         maxRetries: Math.min(
           HARNESS_KILLED_MAX_RECOVERIES,
@@ -9794,18 +9804,20 @@ async function prepareQueuedUserMessageForExecution({
   };
 }
 
-async function markRecoveryMessageSuperseded({
+async function markRecoveryMessageCanceled({
   client,
   project_id,
   path,
   thread_id,
   user_message_id,
+  content = "System recovery canceled: a newer user turn superseded this automatic continuation.",
 }: {
   client: ConatClient;
   project_id: string;
   path: string;
   thread_id: string;
   user_message_id: string;
+  content?: string;
 }): Promise<void> {
   await withChatSyncDB({
     client,
@@ -9821,8 +9833,7 @@ async function markRecoveryMessageSuperseded({
           sender_id,
           date,
           prevHistory: syncdbField<MessageHistory[]>(current, "history") ?? [],
-          content:
-            "System recovery canceled: a newer user turn superseded this automatic continuation.",
+          content,
           generating: false,
           message_id: user_message_id,
           thread_id,
@@ -10015,7 +10026,7 @@ async function enqueueRecoveryContinuationForJob({
   });
   if (!queued) {
     try {
-      await markRecoveryMessageSuperseded({
+      await markRecoveryMessageCanceled({
         client,
         project_id,
         path,
@@ -11480,7 +11491,7 @@ export function releaseAcpProjectFenceResumesAfterStart(
   return released;
 }
 
-async function clearSupersededRecoveryProjections({
+async function clearCanceledRecoveryProjections({
   client,
   project_id,
   path,
@@ -12777,7 +12788,7 @@ async function enqueueChatAcpTurn({
   // that sent one of them is told it will not continue.
   for (const superseded of canceled) reportSupersededRecovery(superseded);
   if (projectId && chatPath && threadId && canceled.length) {
-    await clearSupersededRecoveryProjections({
+    await clearCanceledRecoveryProjections({
       client: conatClient,
       project_id: projectId,
       path: chatPath,
@@ -14965,6 +14976,61 @@ async function uploadGeneratedImageBlob(opts: {
   return { uuid, filename, url };
 }
 
+/** A person's Stop, while a turn waits to be resumed whose agent had died: it
+ * stays stopped, its chat says so, and an agent that sent it is told. */
+async function stopDeadAgentResumes(thread: {
+  project_id: string;
+  path: string;
+  thread_id: string;
+}): Promise<boolean> {
+  const { canceled, withdrawn } = stopAcpDeadAgentResumesForThread({
+    ...thread,
+    recovery_reasons: Object.values(HARNESS_DEAD_REASONS),
+    recovery_code: CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
+  });
+  const jobs = [...canceled, ...withdrawn];
+  if (!jobs.length) return false;
+  for (const job of jobs) {
+    const waiting = canceled.includes(job);
+    const outcome: TurnOutcome = {
+      version: 1,
+      state: "canceled",
+      by: "person",
+      // (a continuation that never ran; its chain's earlier attempts say
+      // whether tools ran)
+      ...(waiting ? { tool_ran: false } : {}),
+    };
+    if (waiting) recordAcpJobOutcome(job.op_id, outcome);
+    reportFailedAgentMessageTurn(
+      job,
+      decodeAcpJobRequest(job),
+      undefined,
+      outcome,
+    );
+  }
+  if (conatClient && canceled.length) {
+    for (const { user_message_id } of canceled)
+      await markRecoveryMessageCanceled({
+        client: conatClient,
+        ...thread,
+        user_message_id,
+        content:
+          "System recovery canceled: this conversation was stopped before it resumed.",
+      }).catch((err) => {
+        logger.warn("failed marking a stopped ACP resume in its chat", {
+          ...thread,
+          err,
+        });
+      });
+    await clearCanceledRecoveryProjections({
+      client: conatClient,
+      ...thread,
+      canceled,
+    });
+  }
+  return true;
+}
+
 async function handleInterruptRequest(
   request: AcpInterruptRequest,
 ): Promise<AcpInterruptResponse> {
@@ -14997,6 +15063,13 @@ async function handleInterruptRequest(
   if (project_id && path && threadId) {
     stopAcpFenceResumesForThread({ project_id, path, thread_id: threadId });
   }
+  // ... or one that waits because the agent's program had died.
+  const resumesStopped =
+    !!project_id &&
+    !!path &&
+    !!threadId &&
+    !expectedMessageId &&
+    (await stopDeadAgentResumes({ project_id, path, thread_id: threadId }));
 
   const interruption = await tryInterruptCandidateIds({
     projectId: project_id,
@@ -15094,6 +15167,8 @@ async function handleInterruptRequest(
     }
     return { ok: true, state: "interrupted", threadId };
   }
+  // Nothing was running, only waiting to go on.
+  if (resumesStopped) return { ok: true, state: "interrupted", threadId };
   if (
     !expectedMessageId &&
     conatClient &&

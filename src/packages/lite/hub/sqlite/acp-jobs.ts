@@ -1830,6 +1830,54 @@ export function listAcpJobsWithIntent(
 
 /** Clear this job's recovery intent if it still is `code` (a withdrawal
  * racing the worker or recovery poll that would act on it). */
+/**
+ * A person's Stop after an agent's program died: the thread's turn isn't
+ * resumed. Ends the continuations with these reasons that wait to run, and
+ * takes the intent (`recovery_code`) from jobs whose continuation isn't queued
+ * yet, so none is. Returns both.
+ */
+export function stopAcpDeadAgentResumesForThread({
+  project_id,
+  path,
+  thread_id,
+  recovery_reasons,
+  recovery_code,
+}: {
+  project_id: string;
+  path: string;
+  thread_id: string;
+  recovery_reasons: readonly string[];
+  recovery_code: string;
+}): { canceled: AcpJobRow[]; withdrawn: AcpJobRow[] } {
+  ensureInit();
+  const db = getAcpDatabase();
+  const now = Date.now();
+  const thread = [project_id, path, thread_id] as const;
+  // One statement each: a job that starts in between is running, not queued,
+  // and one that is being queued needs the intent.
+  const canceled = db
+    .prepare(
+      `UPDATE ${TABLE}
+       SET state = 'canceled', error = 'stopped before it resumed',
+           updated_at = ?, finished_at = ?
+       WHERE project_id = ? AND path = ? AND thread_id = ?
+         AND state = 'queued' AND recovery_parent_op_id IS NOT NULL
+         AND recovery_reason IN (${recovery_reasons.map(() => "?").join(",")})
+       RETURNING *`,
+    )
+    .all(now, now, ...thread, ...recovery_reasons) as AcpJobRow[];
+  const withdrawn = db
+    .prepare(
+      `UPDATE ${TABLE}
+       SET recovery_code = NULL, recovery_detail = NULL, updated_at = ?
+       WHERE project_id = ? AND path = ? AND thread_id = ? AND recovery_code = ?
+       RETURNING *`,
+    )
+    .all(now, ...thread, recovery_code) as AcpJobRow[];
+  for (const row of canceled) mirrorAcpJobSession(row);
+  return { canceled, withdrawn };
+}
+
 export function clearAcpJobRecoveryIntentIf(
   op_id: string,
   code: string,

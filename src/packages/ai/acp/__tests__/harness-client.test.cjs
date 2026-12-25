@@ -1238,7 +1238,7 @@ test("a turn cut off because the agent's program ended is not a person's Stop", 
   assert.match(events[0].text, /^\[CoCalc note\]/);
   assert.equal(mark, undefined);
   const note = interruptedTurnPrompt("ended");
-  assert.match(note, /Nobody pressed Stop: your program ended/);
+  assert.match(note, /had received no Stop for it/);
   assert.match(note, /go on with your work/);
   assert.doesNotMatch(note, /Do not resume/);
 
