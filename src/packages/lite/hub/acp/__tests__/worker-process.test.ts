@@ -3,6 +3,9 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import {
   bootTimeMs,
   processStartTimeTicks,
@@ -66,5 +69,35 @@ it("doesn't take another user's process for gone", () => {
     expect(workerProcessState({ pid, last_sign_at: now })).toBe("unknown");
   } finally {
     kill.mockRestore();
+  }
+});
+
+it("takes a process that has ended for gone, before its parent collects it", async () => {
+  // (sleep never collects the child that it got from the shell)
+  const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 60"]);
+  try {
+    const [line] = await once(parent.stdout, "data");
+    const ended = Number(`${line}`);
+    const state = () =>
+      readFileSync(`/proc/${ended}/stat`, "utf8").split(") ")[1][0];
+    const until = Date.now() + 4000;
+    while (state() !== "Z" && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(state()).toBe("Z");
+    const pid_start_time_ticks = processStartTimeTicks(ended);
+    expect(pid_start_time_ticks).toMatch(/^\d+$/);
+    const last_sign_at = Date.now();
+    for (const start of [pid_start_time_ticks, null]) {
+      expect(
+        workerProcessState({
+          pid: ended,
+          pid_start_time_ticks: start,
+          last_sign_at,
+        }),
+      ).toBe("gone");
+    }
+  } finally {
+    parent.kill("SIGKILL");
   }
 });

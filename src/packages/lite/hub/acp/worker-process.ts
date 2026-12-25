@@ -5,21 +5,28 @@
 
 import { readFileSync } from "node:fs";
 
-/** When a process was started, in clock ticks since the boot. With its number,
- * this tells it from a later process that got the same number. */
-export function processStartTimeTicks(pid: number): string | undefined {
+function processStat(
+  pid: number,
+): { state: string; startTimeTicks?: string } | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const commandEnd = stat.lastIndexOf(")");
     if (commandEnd < 0) return;
-    // (the fields after the command begin with the third; this is the 22nd)
-    return stat
+    const fields = stat
       .slice(commandEnd + 2)
       .trim()
-      .split(/\s+/)[19];
+      .split(/\s+/);
+    // (the fields after the command begin with the third; the start is the 22nd)
+    return { state: fields[0], startTimeTicks: fields[19] };
   } catch {
     return;
   }
+}
+
+/** When a process was started, in clock ticks since the boot. With its number,
+ * this tells it from a later process that got the same number. */
+export function processStartTimeTicks(pid: number): string | undefined {
+  return processStat(pid)?.startTimeTicks;
 }
 
 /** When this machine was booted, as milliseconds since the epoch. */
@@ -78,9 +85,10 @@ export function workerProcessState(
   now: number = performance.now(),
 ): "same" | "gone" | "unknown" {
   if (!isPidAlive(pid)) return "gone";
-  const startTime = pid_start_time_ticks
-    ? processStartTimeTicks(pid as number)
-    : undefined;
+  const stat = processStat(pid as number);
+  // It has ended, but its parent hasn't collected it yet.
+  if (stat && /^[ZXx]$/.test(stat.state)) return "gone";
+  const startTime = pid_start_time_ticks ? stat?.startTimeTicks : undefined;
   if (startTime && startTime !== pid_start_time_ticks) return "gone";
   // No process outlives a reboot, whatever has its number and start now.
   if (
