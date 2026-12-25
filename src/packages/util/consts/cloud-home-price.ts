@@ -15,7 +15,7 @@ import { moneyToDbString, toDecimal } from "../money";
 export const CLOUD_HOME_GB = 1e9;
 
 /** As for provider disks. */
-const HOURS_PER_MONTH = 730;
+export const HOURS_PER_MONTH = 730;
 
 /** Dollars, above 0, with at most 6 decimals. */
 export function isCloudHomePrice(value: unknown): boolean {

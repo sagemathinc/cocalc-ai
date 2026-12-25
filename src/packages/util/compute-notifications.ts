@@ -12,6 +12,12 @@ export const LOW_SPONSORED_COMPUTE_THRESHOLD_USD =
   "low_sponsored_compute_threshold_usd";
 export const DEFAULT_LOW_CREDIT_THRESHOLD_USD = 10;
 
+/** What a VM's cloud drive costs its owner now, whether the VM runs or not. */
+export interface CloudDriveCost {
+  gb: number;
+  usd_per_month: number;
+}
+
 // Private bay-service transport, not a public account mutation.
 export interface ComputeResourceNotice {
   id: string;
@@ -36,6 +42,9 @@ export interface ComputeResourceNotice {
   /** The course never had a reservation for it: more credit doesn't help. */
   no_reservation?: boolean;
   observed_at: string;
+  /** The VM has its /home there, and that costs its owner something. If the VM is
+   * deleted for lack of money, so is this. */
+  cloud_drive?: CloudDriveCost;
   /** Why CoCalc stopped or deleted it, when not the user or a schedule. */
   reason?: "spot_price_above_max" | "no_funding";
 }
