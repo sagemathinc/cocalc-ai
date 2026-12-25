@@ -670,11 +670,8 @@ export async function saveCloudHome(
     const outcome = classifySbCloudResult(result);
     const bytes_added = sbCloudBytesAdded(result);
     const duration_ms = Date.now() - began;
-    if (outcome.kind !== "ok") {
-      await countUnconfirmedPush(id, instance, bytes_added);
-    }
     if (outcome.kind === "emptied") {
-      if (!(await recordCloudVolumeEmptied(id, instance))) {
+      if (!(await recordCloudVolumeEmptied(id, instance, bytes_added))) {
         return { kind: "not-this-server" };
       }
       await audit(server, id, "cloud_home_save_failed", {
@@ -684,6 +681,7 @@ export async function saveCloudHome(
       return { kind: "failed", message: "/home was empty when it was saved" };
     }
     if (outcome.kind !== "ok") {
+      await countUnconfirmedPush(id, instance, bytes_added);
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
     const saved = await confirmCloudVolumeSave(

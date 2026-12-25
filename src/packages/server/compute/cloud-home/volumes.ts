@@ -1190,11 +1190,14 @@ export async function recordCloudVolumeSaveFailure(
 export async function recordCloudVolumeEmptied(
   id: string,
   instance: string,
+  bytes_added = 0,
 ): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
     (volume, vm) => mayWrite(volume, vm, instance),
     (v) => ({
+      // (together: it is never counted without being known, nor the other way round)
+      ...added(v, bytes_added),
       emptied_at: NOW,
       last_push_error_at: NOW,
       ...(v.save_failing_since ? {} : { save_failing_since: NOW }),
