@@ -35,6 +35,12 @@ const fundingEndDeletes = (volume: ComputeVolumeRow): boolean =>
   courseVolumeBinding(volume).source.kind === "personal" &&
   volumeFunding(volume).alone === true;
 
+/** Its personal funding is from an earlier version: see fundingEndDeletes. */
+export const unmarkedVolume = (volume: ComputeVolumeRow): boolean =>
+  courseVolumeBinding(volume).source.kind === "personal" &&
+  !volumeFunding(volume).alone &&
+  !volumeFunding(volume).with_vm;
+
 /** ... so its agreement is over, and only its settlement is left. */
 const agreementEnded = (volume: ComputeVolumeRow): boolean =>
   volumeFunding(volume).ended_at != null;

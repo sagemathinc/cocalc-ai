@@ -49,6 +49,8 @@ export interface VmPersonalFundingPreview {
     funding_action?: "switch" | "preserve";
     hourly_usd: string;
     storage_delete_at?: string;
+    /** instead of storage_delete_at: nothing deletes it then (EARLIER_VOLUME_RULE) */
+    charged_until?: string;
   }[];
   as_of: string;
 }
@@ -105,6 +107,10 @@ export interface VmPersonalFundingApi {
  * once it has stopped. Said wherever they are asked for it. */
 export const PERSONAL_VM_STOPPED_RULE =
   "The limit and the end time are for the VM's current run. Once it has stopped, for any reason, it is like any other VM that you pay for: its disk is kept and charged to your account until you delete the VM, also beyond this limit and after the end time. You can start it again at its usual price, without this limit. If your account can't pay for its storage, CoCalc sends you notices with the date and then deletes it.";
+
+/** For a home volume whose own personal funding is from before that rule. */
+export const EARLIER_VOLUME_RULE =
+  "This disk has its own approval from before, which doesn't say what happens to it afterwards. Nothing is charged to you after the time above, and nothing deletes the disk by itself. But the VM can't start once the disk's own funding has ended. After the VM is deleted, you can approve new funding for the disk.";
 
 export interface ComputeVmFundingBinding {
   resource_kind?: "compute-vm" | "compute-volume";

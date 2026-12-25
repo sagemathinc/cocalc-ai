@@ -28,6 +28,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { getLogger } from "@cocalc/backend/logger";
 import { hasCourseVmFunding, payerApi } from "./vm-funding";
+import { unmarkedVolume } from "./volume-funding";
 import {
   reservePersonalVmInTransaction,
   reservePersonalVolumeInTransaction,
@@ -386,6 +387,7 @@ export function sameHomeVolumeReview(
         funding_action,
         funding_mode,
         storage_delete_at,
+        charged_until,
       }) => ({
         id,
         funding_epoch,
@@ -395,11 +397,34 @@ export function sameHomeVolumeReview(
         hourly_usd,
         funding_action: funding_action ?? "switch",
         funding_mode,
+        // (a review from an earlier version has either as storage_delete_at)
         storage_delete_at:
-          funding_action === "preserve" ? storage_delete_at : undefined,
+          funding_action === "preserve"
+            ? (storage_delete_at ?? charged_until)
+            : undefined,
       }),
     );
   return JSON.stringify(identity(a)) === JSON.stringify(identity(b));
+}
+
+/** Does the attached home volume get new funding together with its VM? If a course
+ * pays for it, or if it moved with the VM under an earlier approval, one that didn't say
+ * what happens afterwards. The new one does, for both. (Without new funding the VM
+ * couldn't start any more once that of the volume has ended.) */
+function movesWithVm(
+  vm: ComputeVmRow,
+  volume: ComputeVolumeRow | undefined,
+  { stopped_vm }: VmPersonalFundingTerms,
+): boolean {
+  const funding = volume?.metadata.billing.course_funding;
+  const source = funding?.binding?.source;
+  if (source?.kind !== "personal") return source?.kind === "course";
+  return (
+    stopped_vm === "kept" &&
+    unmarkedVolume(volume!) &&
+    source.consent_id ===
+      vm.metadata.billing.course_funding.binding.source.consent_id
+  );
 }
 
 export async function reviewVm(
@@ -445,8 +470,7 @@ export async function reviewVm(
   const egress = getManagedComputeProviderCapabilities(vm.provider).egressBilled
     ? (process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD ?? "1.00")
     : "0";
-  const changeVolumeFunding =
-    volume?.metadata.billing.course_funding?.binding?.source.kind === "course";
+  const changeVolumeFunding = movesWithVm(vm, volume, terms);
   const volumeQuote =
     volume && changeVolumeFunding
       ? quoteVmFundingAdmission(
@@ -528,7 +552,9 @@ export async function reviewVm(
                   volume.metadata.billing.course_funding?.binding
                     ?.storage_delete_at
                 ? {
-                    storage_delete_at:
+                    [unmarkedVolume(volume)
+                      ? "charged_until"
+                      : "storage_delete_at"]:
                       volume.metadata.billing.course_funding.binding
                         .storage_delete_at,
                   }
@@ -900,10 +926,7 @@ export async function processVmPersonalFundingHandoffs(): Promise<void> {
           );
           const volume = await reviewedHomeVolume(vm, consent.terms, db);
           let home: Parameters<typeof installPersonalVmFunding>[6];
-          if (
-            volume?.metadata.billing.course_funding?.binding?.source.kind ===
-            "course"
-          ) {
+          if (volume && movesWithVm(vm, volume, consent.terms)) {
             const volumeUntil = new Date(
               Math.min(
                 cutover.valueOf() + 25 * 60_000,

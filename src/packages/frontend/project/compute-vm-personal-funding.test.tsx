@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { VmPersonalFundingApi } from "@cocalc/util/compute-vm-funding";
+import { EARLIER_VOLUME_RULE } from "@cocalc/util/compute-vm-funding";
 import VmPersonalFunding from "./compute-vm-personal-funding";
 
 jest.mock("@cocalc/frontend/components/icon", () => ({ Icon: () => null }));
@@ -130,9 +131,10 @@ it("drops a pending preview after changing the resource funding generation", asy
   expect(screen.queryByRole("button", { name: "Authorize" })).toBeNull();
 });
 
-it.each(["switch", "preserve"] as const)(
+it.each(["switch", "preserve", "earlier"] as const)(
   "includes the attached disk in the reviewed scope with %s funding",
-  async (funding_action) => {
+  async (kind) => {
+    const funding_action = kind === "switch" ? "switch" : "preserve";
     const api = service();
     api.previewVmPersonalFunding.mockImplementation(async ({ terms }) => ({
       terms,
@@ -150,6 +152,8 @@ it.each(["switch", "preserve"] as const)(
           hourly_usd: "0.01",
           storage_delete_at:
             funding_action === "switch" ? "2030-01-04T12:00:00Z" : undefined,
+          charged_until:
+            kind === "earlier" ? "2020-01-04T12:00:00Z" : undefined,
         },
       ],
     }));
@@ -181,8 +185,17 @@ it.each(["switch", "preserve"] as const)(
     if (funding_action === "preserve") {
       expect(region).toHaveTextContent("outside this VM cap");
       expect(region).toHaveTextContent("does not extend or cancel");
-      expect(region).toHaveTextContent("Latest storage deletion");
-      expect(region).toHaveTextContent("Existing policy; unchanged");
+      if (kind === "earlier") {
+        expect(region).toHaveTextContent(
+          `Charged to you, at the latest until${new Date("2020-01-04T12:00:00Z").toLocaleString()}`,
+        );
+        expect(region).toHaveTextContent(EARLIER_VOLUME_RULE);
+        expect(region).not.toHaveTextContent("Latest storage deletion");
+      } else {
+        expect(region).toHaveTextContent("Latest storage deletion");
+        expect(region).toHaveTextContent("Existing policy; unchanged");
+        expect(region).not.toHaveTextContent(EARLIER_VOLUME_RULE);
+      }
     } else {
       expect(region).not.toHaveTextContent("Latest storage deletion");
       expect(region).toHaveTextContent("Storage uses the same personal cap");

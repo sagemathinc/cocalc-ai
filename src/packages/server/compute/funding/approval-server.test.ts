@@ -3,7 +3,10 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 
-import { PERSONAL_VM_STOPPED_RULE } from "@cocalc/util/compute-vm-funding";
+import {
+  EARLIER_VOLUME_RULE,
+  PERSONAL_VM_STOPPED_RULE,
+} from "@cocalc/util/compute-vm-funding";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import type { Server } from "node:http";
@@ -598,7 +601,7 @@ describe("isolated financial browser approval", () => {
     ).toBe(0);
     expect(apply).not.toHaveBeenCalled();
   });
-  it.each(["none", "switch", "preserve"] as const)(
+  it.each(["none", "switch", "preserve", "earlier"] as const)(
     "renders personal fallback with %s home funding",
     async (action) => {
       const vm_id = randomUUID();
@@ -640,9 +643,10 @@ describe("isolated financial browser approval", () => {
                     {
                       id: volume_id,
                       name: "Personal home <b>data</b>",
-                      funding_action: action,
+                      funding_action:
+                        action === "switch" ? "switch" : "preserve",
                       funding_mode:
-                        action === "preserve" ? "account-prepaid" : undefined,
+                        action === "switch" ? undefined : "account-prepaid",
                       funding_epoch: randomUUID(),
                       resource_generation: 1,
                       attachment_generation: 1,
@@ -651,6 +655,10 @@ describe("isolated financial browser approval", () => {
                       storage_delete_at:
                         action === "switch"
                           ? "2099-10-04T12:00:00Z"
+                          : undefined,
+                      charged_until:
+                        action === "earlier"
+                          ? "2099-08-01T12:00:00Z"
                           : undefined,
                     },
                   ],
@@ -681,7 +689,16 @@ describe("isolated financial browser approval", () => {
       else {
         expect(body).toContain(volume_id);
         expect(body).toContain("Personal home <b>data</b>");
-        if (action === "preserve") {
+        if (action === "earlier") {
+          expect(body).toContain(EARLIER_VOLUME_RULE);
+          expect(body).toMatch(
+            /Charged to you, at the latest until \(UTC\)\s+2099-08-01/,
+          );
+          expect(body).not.toContain("Latest deletion");
+        } else expect(body).not.toContain(EARLIER_VOLUME_RULE);
+        if (action === "preserve")
+          expect(body).toContain("Latest deletion (UTC)");
+        if (action !== "switch") {
           expect(body).toContain("outside this VM cap");
           expect(body).toContain("does not extend or cancel");
         }

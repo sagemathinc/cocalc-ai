@@ -86,6 +86,8 @@ export function parseVmPersonalFundingTerms(
       "Personal funding requires an explicit lane and activation mode.",
     );
   }
+  if (![undefined, "kept"].includes(terms.stopped_vm))
+    throw Error('stopped_vm can only be "kept".');
   if (
     !Array.isArray(terms.home_volume_ids) ||
     terms.home_volume_ids.length > 100
@@ -159,10 +161,11 @@ the backend stops the VM, checks settlement/backing, switches funding and queues
 a restart. Poll status and vm get; an accepted request is not completed cutover.
 Cancel active/preparing consent can stop the VM; it does not refund prior usage.
 Include an attached course-funded home volume in the review. It receives its
-own reservation within the same cap and survives VM deletion under its own
-retention deadline. Include an already personally funded home volume too: its
-agreement stays unchanged outside the VM cap. VM approval does not extend or
-cancel that disk's funding or retention.
+own reservation within the same cap while the VM runs. Once the VM has stopped
+or is deleted, the volume is charged to your account until you delete it. The
+same goes for one that moved with the VM under an approval from before this
+rule. Include any other personally funded home volume too: its agreement stays
+unchanged outside the VM cap. VM approval does not extend or cancel it.
 Never remove volume scope, change versions automatically, or use vm funding --set
 to bypass a rejected proposal. No command here approves consent or extends timers.
 `,

@@ -536,9 +536,13 @@ its limit covers everything. So for such a VM, and for a home volume without a m
 - nothing is charged after `storage_delete_at`, and what was still reserved is released;
 - the VM can't be started, and nothing deletes it or the volume. The site pays from then
   on, and the daily alert lists it;
-- its owner can review personal funding again on the VM's page, which has the new text,
-  or on the volume's. An admin who wants to delete it first tells the owner the date, and
-  gives them time to copy their files.
+- its owner can review personal funding again on the VM's page, which has the new text.
+  A volume that moved with the VM under the earlier approval moves with it again;
+- any other volume with an approval of its own keeps that one, and the page shows until
+  when it is charged. The VM can't start once the volume's own funding has ended. After
+  the VM is deleted, the owner can approve new funding for the volume;
+- an admin who wants to delete one first tells the owner the date, and gives them time to
+  copy their files.
 
 This lists them:
 

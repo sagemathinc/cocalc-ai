@@ -22,7 +22,10 @@ import type {
   VmPersonalFundingPreview,
   VmPersonalFundingTerms,
 } from "@cocalc/util/compute-vm-funding";
-import { PERSONAL_VM_STOPPED_RULE } from "@cocalc/util/compute-vm-funding";
+import {
+  EARLIER_VOLUME_RULE,
+  PERSONAL_VM_STOPPED_RULE,
+} from "@cocalc/util/compute-vm-funding";
 import { uuid } from "@cocalc/util/misc";
 import { moneyToCurrency } from "@cocalc/util/money";
 import { Icon } from "@cocalc/frontend/components/icon";
@@ -437,9 +440,18 @@ export default function VmPersonalFunding({
                       {moneyToCurrency(volume.hourly_usd, 4)}
                     </Descriptions.Item>
                     {volume.funding_action === "preserve" && (
-                      <Descriptions.Item label="Latest storage deletion">
-                        {volume.storage_delete_at
-                          ? new Date(volume.storage_delete_at).toLocaleString()
+                      <Descriptions.Item
+                        label={
+                          volume.charged_until
+                            ? "Charged to you, at the latest until"
+                            : "Latest storage deletion"
+                        }
+                      >
+                        {(volume.charged_until ?? volume.storage_delete_at)
+                          ? new Date(
+                              (volume.charged_until ??
+                                volume.storage_delete_at)!,
+                            ).toLocaleString()
                           : "Existing policy; unchanged"}
                       </Descriptions.Item>
                     )}
@@ -449,6 +461,7 @@ export default function VmPersonalFunding({
                     {volume.funding_action === "preserve"
                       ? "Its personal funding is unchanged and outside this VM cap. This approval does not extend or cancel the disk's existing agreement."
                       : "Storage uses the same personal cap while the VM runs. Once the VM has stopped or is deleted, this disk is charged to your account until you delete it."}{" "}
+                    {volume.charged_until && `${EARLIER_VOLUME_RULE} `}
                     VM files are not automatically backed up.
                   </Typography.Paragraph>
                 </section>

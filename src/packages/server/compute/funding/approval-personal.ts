@@ -147,6 +147,7 @@ export function validatePersonalVmApprovalReview(
       )
         throw new Error("Independent personal storage funding unavailable");
       if (v.storage_delete_at != null) fundingDate(v.storage_delete_at);
+      if (v.charged_until != null) fundingDate(v.charged_until);
     } else fundingDate(v.storage_delete_at!);
     fundingAmount(v.hourly_usd);
     if (v.funding_epoch != null || v.funding_action !== "preserve")

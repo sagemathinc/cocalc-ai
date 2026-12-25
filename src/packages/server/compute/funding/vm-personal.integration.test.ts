@@ -2671,6 +2671,7 @@ describe("once a VM that its owner continued has stopped", () => {
         await networkMeasured(f);
         await sweep();
         const paid = await total();
+        const paidVolume = await charged(f, f.volumeId);
         const disk =
           72.5 * 0.02 + // (at most: the end of the last authorization, and 72 hours)
           73 * 0.01;
@@ -2716,7 +2717,17 @@ describe("once a VM that its owner continued has stopped", () => {
           stopped.valueOf(),
         );
 
-        // its owner approves again, with the new text
+        // its owner approves again, with the new text. That is for both, so neither
+        // is shown with a time at which it is deleted.
+        const review = await reviewPersonalVmFundingOnBay(f.student, {
+          ...f.terms,
+          expected_funding_version: funding_epoch,
+          stopped_vm: "kept",
+        });
+        expect(review.home_volumes).toMatchObject([
+          { id: f.volumeId, funding_action: "switch" },
+        ]);
+        expect(review.home_volumes[0]).not.toHaveProperty("charged_until");
         const consent_id = randomUUID();
         await getPool().query(
           `INSERT INTO compute_vm_personal_consents (id,payer_account_id,vm_id,operation_id,terms,review,state,version,approval_url,approval_expires_at)
@@ -2734,14 +2745,7 @@ describe("once a VM that its owner continued has stopped", () => {
         );
         await getPool().query(
           "UPDATE compute_vm_personal_consents SET review=$2 WHERE id=$1",
-          [
-            consent_id,
-            await reviewPersonalVmFundingOnBay(f.student, {
-              ...f.terms,
-              expected_funding_version: funding_epoch,
-              stopped_vm: "kept",
-            }),
-          ],
+          [consent_id, review],
         );
         await switchVmPersonalFunding({
           ...f.opts,
@@ -2756,13 +2760,119 @@ describe("once a VM that its owner continued has stopped", () => {
           stopped_vm: "kept",
         });
         expect(
-          (await listRetainedCourseStorage())
-            .filter(({ owner_account_id }) => owner_account_id === f.student)
-            .map((r) => r.id),
-        ).toEqual([f.volumeId]);
+          (await listRetainedCourseStorage()).filter(
+            ({ owner_account_id }) => owner_account_id === f.student,
+          ),
+        ).toEqual([]);
+        // the volume moved with it again, so that the VM can start
+        expect((await volume()).metadata.billing.course_funding).toMatchObject({
+          source: { consent_id },
+          with_vm: f.vmId,
+        });
+        await requireCourseVolumeService(await volume(), true);
+        // it is charged again from then on, and not for the time before
+        await elapse([f.payer, f.student], 3 * 60);
+        await meterCourseVolume(await volume());
+        const again = (await charged(f, f.volumeId)) - paidVolume;
+        expect(Math.abs(again - 3 * 0.01)).toBeLessThan(0.01);
       },
       60_000,
     );
+
+    // (as "Retain with my credit" of an earlier version left it)
+    it("a volume that has an earlier approval of its own keeps it, and is shown with the end of its charges, not with a deletion", async () => {
+      const f = await fixtureWithPersonalHome();
+      const until = "2020-01-04T12:00:00.000Z";
+      const consent_id = randomUUID();
+      const source = { kind: "personal", consent_id };
+      const mark = async (more: object) =>
+        await getPool().query(
+          "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding}',$2) WHERE id=$1",
+          [
+            f.volumeId,
+            {
+              source,
+              funding_epoch: consent_id,
+              binding: {
+                source,
+                payer_account_id: f.student,
+                owner_account_id: f.student,
+                owning_bay_id: getConfiguredBayId(),
+                resource_kind: "compute-volume",
+                resource_id: f.volumeId,
+                resource_generation: 1,
+                reservation_id: randomUUID(),
+                funding_epoch: consent_id,
+                lane: "prepaid",
+                stop_at: "2020-01-01T12:00:00.000Z",
+                storage_delete_at: until,
+              },
+              ...more,
+            },
+          ],
+        );
+      const shown = async () =>
+        (
+          await previewVmPersonalFunding({
+            account_id: f.student,
+            terms: f.terms,
+          })
+        ).home_volumes![0];
+      await mark({ alone: true });
+      expect(await shown()).toMatchObject({
+        funding_action: "preserve",
+        storage_delete_at: until,
+      });
+      expect(await shown()).not.toHaveProperty("charged_until");
+      await mark({});
+      expect(await shown()).toMatchObject({
+        funding_action: "preserve",
+        charged_until: until,
+      });
+      expect(await shown()).not.toHaveProperty("storage_delete_at");
+
+      // a review that was approved before the upgrade has the same time under its old
+      // name: that is no change. Another time is.
+      const { charged_until: _, ...volume } = (
+        await reviewPersonalVmFundingOnBay(f.student, f.terms)
+      ).home_volumes[0];
+      const approved = async (storage_delete_at: string) =>
+        await getPool().query(
+          "UPDATE compute_vm_personal_consents SET review=$2 WHERE id=$1",
+          [f.consentId, { home_volumes: [{ ...volume, storage_delete_at }] }],
+        );
+      await approved("2020-01-05T12:00:00.000Z");
+      await expect(switchVmPersonalFunding(f.opts)).rejects.toThrow(
+        "Home volume quote changed",
+      );
+      await approved(until);
+      await switchVmPersonalFunding(f.opts);
+    });
+
+    it("an approval with the earlier text leaves the volume of the one before as it is", async () => {
+      const f = await fixtureWithHome();
+      await orders["approved before the upgrade, and applied after it"].before(
+        f,
+      );
+      await takenOver(f);
+      const { funding_epoch } = (await read(f)).metadata.billing.course_funding;
+      const { stopped_vm: _, ...earlier } = {
+        ...f.terms,
+        expected_funding_version: funding_epoch,
+      };
+      const action = async (terms) =>
+        (await reviewPersonalVmFundingOnBay(f.student, terms)).home_volumes[0]
+          .funding_action;
+      expect(await action(earlier)).toBe("preserve");
+      expect(await action({ ...earlier, stopped_vm: "kept" })).toBe("switch");
+      // (one that was approved with the new text goes on by itself: it is an ordinary
+      //  volume as soon as its VM has another approval)
+      await getPool().query(
+        "UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,with_vm}',to_jsonb($2::text)) WHERE id=$1",
+        [f.volumeId, f.vmId],
+      );
+      expect(await action({ ...earlier, stopped_vm: "kept" })).toBe("preserve");
+    });
 
     it("such terms can't be reviewed or approved any more", async () => {
       const f = await fixture();
