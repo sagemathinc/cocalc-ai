@@ -326,7 +326,7 @@ the row says who has to act (`save_waits_for`):
 
 | `save_waits_for` | Why                                                                                                                                              | What tries again                                     |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| `owner`          | a file is too large, `/home` is empty or isn't the restored folder                                                                               | the owner's request, and the final save              |
+| `owner`          | a file is too large, `/home` is larger than the membership allows, is empty or isn't the restored folder                                         | the owner's request, and the final save              |
 | `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it |
 
 A confirmed save ends both, and so does a restore on a new server. After looking at a
@@ -354,6 +354,23 @@ read from the row, so a
 notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
 Before any VM gets a cloud `/home`, the notices must exist: one file that is too large ends
 all timed saves, and without a notice the owner learns of it only at the stop.
+
+### Limits of the membership
+
+`limits.ts` has two limits, both of the membership of the VM's owner, also if a course
+pays for the VM. An admin sets them per tier, or for one account:
+
+- `cloud_home_max_gb` (200 if unset): what the files in one `/home` may use on the disk.
+  That is not what is stored in R2, which is compressed and has older saves too: the owner
+  can see it with `du`, and gets below it by deleting files. It is measured before each
+  save. Above it nothing is saved, neither by the timer nor at the owner's request, and
+  the save waits for the owner like one with a file that is too large. **The save at a stop
+  is still made**, whatever the size. If the limit or the size can't be found out, `/home`
+  is saved.
+- `cloud_home_max_volumes` (10 if unset): how many volumes the account may have, those of
+  stopped VMs too. `ensureCloudVolume` refuses one more, so the VM's first start fails.
+  Creating the VM must say so earlier: nothing does yet. Lowering a limit deletes nothing,
+  and an existing volume can always be used.
 
 ## The final save
 

@@ -1063,6 +1063,8 @@ export const STAR_UNLIMITED_USAGE_LIMITS = [
   "sensor_max_active_watchers_per_agent",
   "agent_memory_max_notes",
   "agent_memory_max_mb",
+  "cloud_home_max_volumes",
+  "cloud_home_max_gb",
   "blob_account_total_bytes",
   "blob_account_count",
   "blob_project_total_bytes",

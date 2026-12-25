@@ -763,6 +763,7 @@ describe("delivery", () => {
       ).rejects.toThrow();
     }
     await receiveCloudHomeNotice(notice);
+    mockHome = undefined;
     const other = await saved();
     await expect(
       receiveCloudHomeNotice({ ...notice, account_id: other.vm.owner }),
