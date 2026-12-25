@@ -544,7 +544,15 @@ describe("whether the worker of a turn is still there", () => {
     const beforeBoot = Date.now() - bootTimeMs()! + 5000;
     const start = processStartTimeTicks(process.pid);
     const job = lastSeen(beforeBoot, start);
-    await recoverOrphanedAcpTurns(client, { autoResume: true });
+    // (not at once: the clock may have been set forward)
+    await expectTurn(job.op_id, "running");
+    const later = performance.now() + 60_000;
+    const clock = jest.spyOn(performance, "now").mockReturnValue(later);
+    try {
+      await recoverOrphanedAcpTurns(client, { autoResume: true });
+    } finally {
+      clock.mockRestore();
+    }
     // (whether it is continued depends on how long ago that was)
     expect(getAcpJobByOpId(job.op_id)?.state).toBe("interrupted");
     expect(listRunningAcpTurnLeases()).toHaveLength(0);
