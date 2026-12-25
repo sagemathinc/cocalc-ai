@@ -181,7 +181,9 @@ export function assertCourseVolumeAttachable(volume: ComputeVolumeRow): void {
     new Date(volumeFundingDeadline(volume, "stop_at")).valueOf() <= Date.now()
   )
     fundingConflict(
-      "The home volume is in protected storage and cannot attach or start.",
+      volumeFunding(volume).with_vm || keptAlone(volume)
+        ? "The funding agreement of the home volume has just ended, and its usual charge hasn't begun yet. Try again in a few minutes."
+        : "The home volume is in protected storage and cannot attach or start.",
     );
 }
 

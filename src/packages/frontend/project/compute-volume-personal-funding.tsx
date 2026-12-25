@@ -14,6 +14,7 @@ import {
   Space,
 } from "antd";
 import {
+  EARLIER_PERSONAL_VOLUME_RULE,
   PERSONAL_VOLUME_KEPT_RULE,
   type VolumePersonalFundingApi,
   type VolumePersonalFundingConsent,
@@ -102,6 +103,8 @@ export default function VolumePersonalFunding({
   const outstanding =
     consent &&
     ["pending", "approved", "preparing", "active"].includes(consent.state);
+  // (what it says about a new agreement isn't true of an earlier one)
+  const earlier = !!outstanding && consent.terms.after_end !== "kept";
   const blocked = consent === undefined || !!loadError;
   const previewStale =
     !preview ||
@@ -192,7 +195,11 @@ export default function VolumePersonalFunding({
         This approval covers only this disk at its current size, not a VM or
         GPU. Storage and cleanup share one additional personal limit.
       </p>
-      <p>{PERSONAL_VOLUME_KEPT_RULE}</p>
+      {consent !== undefined && (
+        <p>
+          {earlier ? EARLIER_PERSONAL_VOLUME_RULE : PERSONAL_VOLUME_KEPT_RULE}
+        </p>
+      )}
       {loadError && <Alert type="error" showIcon title={loadError} />}
       {consent && (
         <div role="status">
@@ -366,9 +373,10 @@ export default function VolumePersonalFunding({
         </section>
       )}
       <p>
-        Cancelling doesn't delete the disk, and doesn't undo charges. To stop
-        paying for it, delete it, after copying out what you need. No automatic
-        backup is made.
+        Cancelling doesn't delete the disk, and doesn't undo charges.{" "}
+        {!earlier &&
+          "To stop paying for it, delete it, after copying out what you need. "}
+        No automatic backup is made.
       </p>
       {error && <Alert type="error" showIcon title={error} />}
     </section>

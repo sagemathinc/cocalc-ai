@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
+  EARLIER_PERSONAL_VOLUME_RULE,
   PERSONAL_VOLUME_KEPT_RULE,
   type VolumePersonalFundingApi,
 } from "@cocalc/util/compute-volume-personal-funding";
@@ -128,6 +129,51 @@ it("discards a pending preview after the disk funding version changes", async ()
     ).not.toBeInTheDocument(),
   );
 });
+
+it.each([
+  ["active", undefined, EARLIER_PERSONAL_VOLUME_RULE],
+  ["approved", undefined, EARLIER_PERSONAL_VOLUME_RULE],
+  ["active", "kept", PERSONAL_VOLUME_KEPT_RULE],
+  // (what is offered now is a new one)
+  ["cancelled", undefined, PERSONAL_VOLUME_KEPT_RULE],
+] as const)(
+  "says what follows an agreement that is %s, with after_end %s",
+  async (state, after_end, rule) => {
+    const api = service();
+    api.getVolumePersonalFunding.mockResolvedValue({
+      id: "consent",
+      version: 2,
+      state,
+      terms: {
+        volume_id: "disk",
+        expected_funding_version: "epoch",
+        lane: "prepaid",
+        cap_usd: "2",
+        ends_at: "2030-01-01T12:00:00Z",
+        after_end,
+      },
+      spent_usd: "0",
+      committed_usd: "1",
+      remaining_usd: "1",
+      as_of: new Date().toISOString(),
+    });
+    render(
+      <VolumePersonalFunding
+        volumeId="disk"
+        fundingVersion="epoch"
+        api={api}
+      />,
+    );
+    await screen.findByText(`Storage authorization: ${state}`);
+    const kept = rule === PERSONAL_VOLUME_KEPT_RULE;
+    expect(screen.getByText(rule)).toBeVisible();
+    for (const text of [
+      PERSONAL_VOLUME_KEPT_RULE,
+      /To stop paying for it, delete it/,
+    ])
+      expect(screen.queryAllByText(text)).toHaveLength(kept ? 1 : 0);
+  },
+);
 
 it("keeps cancellation available on attached storage and reuses its operation after a lost response", async () => {
   const api = service();

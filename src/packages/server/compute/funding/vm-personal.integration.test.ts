@@ -85,12 +85,14 @@ import {
   courseVolumeBinding,
   enqueueCourseVolumeDeadlines,
   meterCourseVolume,
+  assertCourseVolumeAttachable,
   requireCourseVolumeService,
   endCourseVolumeService,
   enforceCourseVolumeFunding,
   publicVolumeFundingStatus,
 } from "./volume-funding";
 
+let mockCourseFundingOn = true;
 jest.mock("@cocalc/server/project-host/admission", () =>
   require("./__tests__/policy-source").mockPolicySource(),
 );
@@ -105,7 +107,7 @@ jest.mock("./approvals", () => ({
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
-    compute_vm_course_funding_enabled: true,
+    compute_vm_course_funding_enabled: mockCourseFundingOn,
     compute_vm_course_retention_enabled:
       "yes 00000000-0000-4000-8000-000000000001",
   }),
@@ -333,7 +335,7 @@ async function stopForHomeHandoff(
   );
 }
 
-async function standaloneVolumeConsent() {
+async function standaloneVolumeConsent({ cap_usd = "2", minutes = 20 } = {}) {
   const f = await fixtureWithHome();
   await getPool().query(
     "UPDATE compute_vms SET home_volume_id=NULL,desired_state='deleted',deleted_at=NOW() WHERE id=$1",
@@ -347,8 +349,8 @@ async function standaloneVolumeConsent() {
     volume_id: f.volumeId,
     expected_funding_version: f.volumeBinding.funding_epoch,
     lane: "prepaid" as const,
-    cap_usd: "2",
-    ends_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+    cap_usd,
+    ends_at: new Date(Date.now() + minutes * 60_000).toISOString(),
     after_end: "kept" as const,
   };
   const opts = { account_id: f.student, terms, operation_id: randomUUID() };
@@ -677,29 +679,33 @@ it("standalone storage can't be reviewed or approved with an earlier text, which
   ).rejects.toThrow("Invalid personal storage funding terms");
 });
 
-describe("the end of the agreement for a disk that its owner keeps without a VM", () => {
-  type Kept = Awaited<ReturnType<typeof keptAlone>>;
-  async function keptAlone(earlier = false) {
-    const f = await standaloneVolumeConsent();
-    const request = await approveStandalone(f);
-    if (earlier)
-      await getPool().query(
-        "UPDATE compute_vm_personal_consents SET terms=terms-'after_end' WHERE id=$1",
-        [f.consent.id],
-      );
-    const applied = await switchVolumePersonalFunding(request);
-    await requireCourseVolumeService(
-      (await getComputeVolumeById(f.volumeId))!,
-      true,
-    );
-    // (a VM of its owner's that uses it)
-    const vm = randomUUID();
+type Kept = Awaited<ReturnType<typeof keptAlone>>;
+async function keptAlone(
+  earlier = false,
+  limits?: Parameters<typeof standaloneVolumeConsent>[0],
+) {
+  const f = await standaloneVolumeConsent(limits);
+  const request = await approveStandalone(f);
+  if (earlier)
     await getPool().query(
-      "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state) VALUES ($1,$2,$3,$4,'ready','running')",
-      [vm, f.student, getConfiguredBayId(), f.volumeId],
+      "UPDATE compute_vm_personal_consents SET terms=terms-'after_end' WHERE id=$1",
+      [f.consent.id],
     );
-    return { ...f, request, applied, vm };
-  }
+  const applied = await switchVolumePersonalFunding(request);
+  await requireCourseVolumeService(
+    (await getComputeVolumeById(f.volumeId))!,
+    true,
+  );
+  // (a VM of its owner's that uses it)
+  const vm = randomUUID();
+  await getPool().query(
+    "INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,home_volume_id,state,desired_state) VALUES ($1,$2,$3,$4,'ready','running')",
+    [vm, f.student, getConfiguredBayId(), f.volumeId],
+  );
+  return { ...f, request, applied, vm };
+}
+
+describe("the end of the agreement for a disk that its owner keeps without a VM", () => {
   const read = async (f: Kept) => (await getComputeVolumeById(f.volumeId))!;
   const consent = async (f: Kept) =>
     (await getVolumePersonalFunding({
@@ -726,9 +732,35 @@ describe("the end of the agreement for a disk that its owner keeps without a VM"
     await enqueueCourseVolumeDeadlines();
   };
   const accounts = (f: Kept) => [f.payer, f.student];
+  /** A renewal is due, and refused, long before the agreement's end time. */
+  const notRenewed = async (f: Kept) => {
+    // (each is due when 5 of its 15 minutes are left)
+    await elapse(accounts(f), 4);
+    let renewals = -1;
+    let before: string;
+    do {
+      expect((renewals += 1)).toBeLessThan(8);
+      await elapse(accounts(f), 12);
+      before = courseVolumeBinding(await read(f)).stop_at;
+      await requireCourseVolumeService(await read(f), false, true);
+    } while (courseVolumeBinding(await read(f)).stop_at !== before);
+    // (the limit is enough for some, a site that has it switched off makes none)
+    expect(renewals > 0).toBe(mockCourseFundingOn);
+    expect(Date.parse((await consent(f)).terms.ends_at)).toBeGreaterThan(
+      Date.now() + 20 * 3600_000,
+    );
+    await elapse(accounts(f), 10);
+    const volume = await read(f);
+    expect(() => assertCourseVolumeAttachable(volume)).toThrow(
+      "Try again in a few minutes",
+    );
+  };
+  afterEach(() => {
+    mockCourseFundingOn = true;
+  });
 
   it.each([
-    ["its end time", async (f: Kept) => await elapse(accounts(f), 30)],
+    ["its end time", async (f: Kept) => await elapse(accounts(f), 30), {}],
     [
       "that it is cancelled",
       async (f: Kept) => {
@@ -739,15 +771,34 @@ describe("the end of the agreement for a disk that its owner keeps without a VM"
         });
         await elapse(accounts(f), 2);
       },
+      {},
     ],
     [
       "an end time long before the first look at it",
       async (f: Kept) => await elapse(accounts(f), 100 * 60),
+      {},
     ],
-  ])(
+    [
+      "that its limit is used up before its end time",
+      notRenewed,
+      { minutes: 24 * 60, cap_usd: "0.75" },
+    ],
+    [
+      "that CoCalc doesn't renew it",
+      async (f: Kept) => {
+        mockCourseFundingOn = false;
+        await notRenewed(f);
+      },
+      { minutes: 24 * 60 },
+    ],
+  ] as [
+    string,
+    (f: Kept) => Promise<void>,
+    Parameters<typeof standaloneVolumeConsent>[0],
+  ][])(
     "%s: it is an ordinary one, charged from there, and its VM runs on",
-    async (_why, end) => {
-      const f = await keptAlone();
+    async (_why, end, limits) => {
+      const f = await keptAlone(false, limits);
       await look();
       expect(publicVolumeFundingStatus(await read(f))).toMatchObject({
         after_end: "kept",
