@@ -35,6 +35,7 @@ import {
 } from "./policy";
 import {
   classifySbCloudResult,
+  sbCloudBytesAdded,
   CLOUD_HOME_FOLDER,
   confirmSbCloudRestore,
   HOME_SCRUB_COMMAND,
@@ -656,14 +657,22 @@ export async function saveCloudHome(
     }
     const start = await startCloudVolumeSave(id, instance);
     if (!start) return { kind: "not-this-server" };
-    const outcome = classifySbCloudResult(
-      await runSbCloud(server, volume, () => sbCloudPushCommand(start), {
+    const result = await runSbCloud(
+      server,
+      volume,
+      () => sbCloudPushCommand(start),
+      {
         reason: trigger === "stop" ? "stop" : "refresh",
         permission: "object-read-write",
         timeoutMs: Math.max(1, timeLeft()),
-      }),
+      },
     );
+    const outcome = classifySbCloudResult(result);
+    const bytes_added = sbCloudBytesAdded(result);
     const duration_ms = Date.now() - began;
+    if (outcome.kind !== "ok") {
+      await countUnconfirmedPush(id, instance, bytes_added);
+    }
     if (outcome.kind === "emptied") {
       if (!(await recordCloudVolumeEmptied(id, instance))) {
         return { kind: "not-this-server" };
@@ -677,7 +686,6 @@ export async function saveCloudHome(
     if (outcome.kind !== "ok") {
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
-    const bytes_added = outcome.added ?? 0;
     const saved = await confirmCloudVolumeSave(
       start,
       {
@@ -694,6 +702,7 @@ export async function saveCloudHome(
       await audit(server, id, "cloud_home_saved", { trigger });
       return saved;
     }
+    await countUnconfirmedPush(id, instance, bytes_added);
     if (saved.kind === "not-saved") {
       if (saved.reason === "not-restored") return { kind: "not-this-server" };
       return await fail(
@@ -701,7 +710,6 @@ export async function saveCloudHome(
         saved.reason === "not-started" ? null : "operator",
       );
     }
-    await countUnconfirmedPush(id, instance, bytes_added);
     const { reason } = saved;
     if (reason !== "paused") {
       const attempts = await countCloudVolumeAttempt(id, instance);

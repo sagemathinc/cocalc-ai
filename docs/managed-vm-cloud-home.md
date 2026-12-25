@@ -384,12 +384,13 @@ notice the owner would learn of it only at the stop.
 The limit of the membership is for the files. What a program writes again and again adds
 to the history with each save, and is measured only once a day. So a site setting,
 `managed_vm_home_max_added_gb_per_day` (1000 if unset, `0`: no limit), is for what the saves
-of one volume add on one UTC day (`added_day_bytes`, raised in the transaction that confirms
-the save). Once it is reached, the next saves wait until the day is over
+of one volume add on one UTC day (`added_day_bytes`, for a good save raised in the
+transaction that confirms it). Once it is reached, the next saves wait until the day is over
 (`save_waits_until`): the page and `cocalc vm drive status` say so, and the owner and the
 admins get the notice about saves that fail. One save can go beyond the limit, as nobody
 knows its size before. **The save at a stop is always made**, and so is any other while the
-VM is being stopped. What an upload that failed has added isn't known, and isn't counted.
+VM is being stopped. An upload that stored something counts also if it isn't a save, e.g.
+because files were left out. Only if it ended without a result, nobody knows how much.
 
 ### Limits of the membership
 
@@ -713,8 +714,9 @@ The credential for the hub's own reading of HEAD (`verify`) is always read-only.
 records what the next day costs, one row per volume and UTC day in
 `compute_cloud_volume_storage_days`. `chargeCloudHomes` (`charge.ts`) charges it, every
 5 minutes, like a persistent disk: one open purchase for each volume, closed and replaced
-when its size, its price or who pays changes. Whether the owner has credit makes no
-difference to that. What couldn't be charged is made up for later, and admins are told after
+when its size, its price or who pays changes. One that is billed monthly is also divided
+at the start of each month (UTC), so that each month is on its own statement. Whether the
+owner has credit makes no difference to that. What couldn't be charged is made up for later, and admins are told after
 a day.
 
 - **The size** is the sum of the volume's objects in R2 (1 GB is 10^9 bytes):
@@ -773,7 +775,8 @@ confirmed the VM's deletion.
 
 1. **The request** (`deletion-request.ts`), in one transaction with the deletion of
    the VM or the account. It erases the hub's copy of the password, so the hub can't
-   open the volume from then on. This can't be undone. No new save or restore can
+   open the volume from then on. This can't be undone. So the VM's deletion can't be
+   either, also if its provider refuses it at first (`deleteCanBeCancelled`). No new save or restore can
    start. Older backups of the database still have the encrypted password until they
    expire.
 2. **The objects in R2** (`deletion.ts`), only once the provider's deletion of the VM

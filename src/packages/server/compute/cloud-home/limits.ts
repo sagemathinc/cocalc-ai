@@ -32,14 +32,18 @@ export async function cloudHomeLimits(
   };
 }
 
+const DEFAULT_MAX_ADDED_GB_PER_DAY = 1000;
+
 /** How much the saves of one drive may add on one UTC day, before those of the timer and
- * the owner's requests wait for the next day. Undefined: any amount, also if the setting
- * can't be read: that /home is saved matters more. */
+ * the owner's requests wait for the next day. Undefined: any amount, if the setting is 0,
+ * and also if it can't be read: that /home is saved matters more. */
 export async function maxAddedGbPerDay(): Promise<number | undefined> {
   try {
     const settings = (await getServerSettings()) as Record<string, unknown>;
-    const gb = Number(settings.managed_vm_home_max_added_gb_per_day ?? 1000);
-    return gb > 0 ? gb : undefined;
+    const gb = parseFloat(`${settings.managed_vm_home_max_added_gb_per_day}`);
+    if (gb === 0) return undefined;
+    // (an empty setting isn't "no limit")
+    return gb > 0 && Number.isFinite(gb) ? gb : DEFAULT_MAX_ADDED_GB_PER_DAY;
   } catch (err) {
     logger.warn("cloud /home: the limit of a day could not be read", {
       err: `${err}`,
