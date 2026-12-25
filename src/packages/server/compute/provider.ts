@@ -781,6 +781,8 @@ export async function createProviderComputeVm(
     /** `account`: the provider account of the very credentials this create
      * is sent with (a settings change meanwhile does not change it) */
     beforeSend?: (sent: { account: string | undefined }) => Promise<void>;
+    /** the same before anything is made, also the boot disk */
+    beforeAll?: (sent: { account: string | undefined }) => Promise<void>;
   },
 ): Promise<HostRuntime & { scope_account?: string }> {
   const { config, creds } = await context(vm.provider, vm.region);
@@ -805,6 +807,7 @@ export async function createProviderComputeVm(
     undefined,
     volume,
   );
+  await opts?.beforeAll?.({ account });
   const runtime = await adapter.cloud.createHost(spec, creds, {
     beforeSend: opts?.beforeSend
       ? async () => await opts.beforeSend!({ account })

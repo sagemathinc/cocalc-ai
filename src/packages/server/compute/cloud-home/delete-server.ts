@@ -14,7 +14,13 @@ import {
   deleteProviderComputeServerForGood,
   type ProviderCreateScope,
 } from "../provider";
+import { cloudHomeEnabled } from "./enabled";
 import { getVmCloudVolume } from "./volumes";
+
+/** Where a VM's servers and boot disks are made, recorded before each create: the
+ * provider makes the disk first, so a start that fails can leave one without a server
+ * (and without `provider_create`). */
+export const SERVER_SCOPE = "cloud_home_server_scope";
 
 /** Delete the VM's server and its boot disk at the provider. Throws unless the server is
  * gone. With `left`, its disk isn't, and still costs money: call this again. Once it is,
@@ -32,13 +38,13 @@ export async function deleteCloudHomeServer(
   const vm = await getComputeVmById(vm_id);
   if (!vm) throw new Error("there is no such VM");
   const volume = await getVmCloudVolume(vm_id);
-  if (!volume) {
-    // Its /home is on the disk that this would delete. This goes by the volume alone,
-    // also by one in state "new": if a VM that has its /home on the disk is ever given a
-    // cloud volume, that disk has the only copy until the first save.
+  if (!volume && !cloudHomeEnabled(vm)) {
+    // Its /home is on the disk that this would delete. (One with a cloud /home has no
+    // volume before its first start gets that far.) If a VM that has its /home on the disk
+    // is ever given a cloud volume, that disk has the only copy until the first save.
     throw new Error("this VM has no /home in the cloud");
   }
-  if (volume.restored_instance !== null) {
+  if (volume && volume.restored_instance !== null) {
     throw new Error(
       `the server '${volume.restored_instance}' still has /home: its last save isn't done`,
     );
@@ -49,10 +55,14 @@ export async function deleteCloudHomeServer(
     // (the worker finds out first, see resolveProviderCreate)
     throw new Error("it isn't known yet whether a server is being created");
   }
+  const scope: ProviderCreateScope | undefined =
+    vm.metadata?.[SERVER_SCOPE] ?? create;
+  // (nothing was ever made for it)
+  if (!scope && cloudHomeEnabled(vm)) return { boot_disk: "gone" };
   const result = await deleteProviderComputeServerForGood(vm, {
-    region: create?.region ?? vm.region,
-    zone: create?.zone ?? vm.zone,
-    account: create?.account,
+    region: scope?.region ?? vm.region,
+    zone: scope?.zone ?? vm.zone,
+    account: scope?.account,
   });
   if (result.boot_disk === "gone") await forgetBootDisk(vm);
   return result;
