@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import getPool from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { COMPUTE_VM_V2_SQL, STARTED_VM_METADATA_SQL } from "./contract";
+import {
+  COMPUTE_VM_V2_SQL,
+  deleteCanBeCancelled,
+  STARTED_VM_METADATA_SQL,
+} from "./contract";
 import type { ComputeVmRow } from "./types";
 import { applyPreparedCourseRestart } from "./funding/vm-restart";
 import type { PreparedCourseRestart } from "./funding/vm-restart";
@@ -114,8 +118,18 @@ export async function requestScheduledVmState(opts: {
       [opts.vm.id, getConfiguredBayId()],
     );
     let vm = rows[0];
-    if (!vm || vm.deleted_at || vm.desired_state === "deleted")
+    if (!vm || vm.deleted_at)
       throw new Error("compute VM is deleted or belongs to another bay");
+    // (only a person: an agent's right to start a VM isn't one to undo its delete)
+    if (
+      vm.desired_state === "deleted" &&
+      !(
+        opts.desired_state === "running" &&
+        opts.actor_kind !== "agent" &&
+        deleteCanBeCancelled(vm)
+      )
+    )
+      throw new Error("this VM is being deleted, which can't be undone now");
     const action = opts.desired_state === "running" ? "start" : "stop";
     const replay = await client.query(
       `SELECT 1 FROM compute_resource_events WHERE resource_id=$1 AND action=$2 AND idempotency_key=$3 AND status='requested' LIMIT 1`,
