@@ -1,8 +1,8 @@
 # Cloud /home for managed VMs
 
 **In development.** The code is in `src/packages/server/compute/cloud-home/`.
-Nothing calls it yet, except that an account's deletion also deletes its volumes
-([Deleting a volume](#deleting-a-volume)). Nothing offers or accepts a cloud /home.
+The compute worker calls it for a VM that has one ([In the life of a VM](#in-the-life-of-a-vm)),
+but nothing makes such a VM yet: nothing offers or accepts a cloud /home.
 
 A managed VM with a cloud /home keeps `/home/user` in Cloudflare R2, as one
 encrypted `sb-cloud` volume. The VM's own disk is a working copy: restored when
@@ -379,7 +379,7 @@ Before a server is deleted, `finalSaveCloudHome` (`final-save.ts`) makes one try
 `/home`. It ends the user's programs first, and lets nobody but the hub in, so that
 nothing changes while it is saved. Before that it waits for an earlier save that still
 runs, because ending the user's programs would end that one too. **Only the answer `stop`
-allows the server to be deleted.** Nothing calls it yet.
+allows the server to be deleted.**
 
 What it can't end is what doesn't run as the VM's user: a program started with `sudo`,
 and a container. If one of them writes to `/home` during the last save, those last
@@ -464,7 +464,8 @@ This relies on the caller: a server that nobody pays for must not be started aga
   first `stop`, also when the owner has agreed or nobody pays: the owner may have started
   the VM again since. If a `cancelFinalSave` comes in between all the same, the server keeps
   `/home`, and the result is `cancelled`;
-- after `keep-running`, let the user in again. The timer's saves go on. After a failed
+- after `keep-running`, let the user in again. The timer makes no saves then, since the
+  tries of the stop are saves, but one that the owner asks for is made. After a failed
   try, the next one begins with a save that throws nobody out, and only if that works
   the user's programs are ended again;
 - give `cancelFinalSave` its `paidTimeLeft` too. After it, let the user in again if it
@@ -482,7 +483,7 @@ This relies on the caller: a server that nobody pays for must not be started aga
 
 A stop keeps nothing but the cloud `/home`, also on a provider whose other stopped VMs
 keep their boot disk. `deleteCloudHomeServer` (`delete-server.ts`) deletes the server and
-that disk. Nothing calls it yet.
+that disk.
 
 - It refuses while a server still has `/home` (`restored_instance`). Only the final save,
   or whoever records that the server was lost, lets go of it
@@ -499,16 +500,44 @@ that disk. Nothing calls it yet.
   would get the old disk by its name, and the restore would mix the files of two saves.
 - **After `gone`, read the VM again.** The row that the caller had still has the id of the
   deleted disk, and a server created from it would ask for that disk.
-- **Before a create makes the disk, its account must be on the VM's row.** Today it is
-  recorded right before the server is created (`provider_create`), and Nebius makes the
-  boot disk before that. If the very first start fails in between, the disk is there and
-  its account isn't recorded, so this refuses. The PR that calls it has to record the
-  account first, and test that case.
+- **Before a create makes the disk, its account must be on the VM's row**
+  (`cloud_home_server_scope`): Nebius makes the boot disk first, and a start can fail in
+  between. A VM without it never had a server or a disk.
 - **One at a time.** It looks at the VM and its volume once, before it deletes anything. If
   a restore reports after that look that it is done, a server that has just got `/home` is
   deleted, and every later call refuses, because the volume says that this server has it.
   So for the whole time, from the look to the answer, only one worker may work on the VM,
   or the volume needs a mark that makes such a report fail. This is up to the caller.
+
+## In the life of a VM
+
+`metadata.cloud_home` says that a VM has a cloud `/home`. It is set when the VM is made, and
+never changed. `lifecycle.ts` has what the compute worker does for such a VM. One worker
+works on a VM at a time, by the lease of its work.
+
+- **Start.** Nothing may be left of the last server, or the start waits. Every server gets a
+  new generation of the VM, so a server's name (`<vm>:g<generation>`) stands for one disk.
+  The volume is made, or refused, before the server is. The VM becomes ready once `/home`
+  is restored. If that fails, the VM is stopped with the reason and its files are safe.
+  A stop during the restore ends it within seconds.
+- **Stop and delete.** `finalSaveCloudHome` is tried as often as it says. Until it says
+  `stop`, the VM runs on, in state "stopping". Then the server and its disk are deleted. The
+  run has ended with the server, also in the bill. But the VM isn't "stopped" before the disk
+  is gone too.
+- **Start while a stop waits.** The same server goes on, if it still has `/home`. Else it is
+  deleted, and the VM gets a new one.
+- **A server that was shut down** by its user or the provider is started again to be saved,
+  unless nobody pays for that.
+- **A server that is gone** at the provider, without a stop, has lost what wasn't saved.
+  That is recorded (`server-lost`) only after the provider was asked again, in the account
+  where the server was made. The owner and the admins are told.
+- **Never for such a VM:** a stop that keeps the server, and a server that is replaced
+  because of its machine type, its price model or its SSH access.
+- **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 10 seconds which
+  are due, and makes up to 8 at once.
+
+A restore and a final save can take an hour. Meanwhile their work keeps its lease, but takes
+none of the worker's 4 slots (`outsideWorkSlots`), up to 32 at once.
 
 ## Notices
 
@@ -516,13 +545,13 @@ that disk. Nothing calls it yet.
 cloud `/home` before they stop the VM. It is one pass over the next 200 volumes of this
 bay. The compute worker makes one every minute, in one hub process at a time.
 
-| Notice         | When                                                                                                                                          | Again                                                           | Admins too                                                             |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours                                                     | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
-| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays                                                    | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
-| `no-last-save` | the day's extra try is used, and somebody pays again: a further unpaid stop may have none                                                     | no, once for each such day                                      | no                                                                     |
-| `changes-lost` | it was stopped without that save (it failed, or there was no time left for a try) because nobody paid, or by an agreement not the owner's own | no                                                              | if nobody paid                                                         |
-| `larger-disk`  | the next start needs a larger disk than the VM has                                                                                            | no, once for each server                                        | no                                                                     |
+| Notice         | When                                                                                                                                                                 | Again                                                           | Admins too                                                             |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `save-fails`   | the running VM's saves fail and that doesn't pass by itself, or none was made for 2 hours                                                                            | once a day; if they work and fail again, after 4 hours at least | unless only the owner can repair it                                    |
+| `stop-waits`   | the final save fails, so the VM runs on: after 5 tries, or at the first one if nobody pays                                                                           | once a day, and for each stop; once more if the credit ends     | unless it waits for somebody (`final-save.ts` tells them, if they can) |
+| `no-last-save` | the day's extra try is used, and somebody pays again: a further unpaid stop may have none                                                                            | no, once for each such day                                      | no                                                                     |
+| `changes-lost` | it was stopped without that save (it failed, or there was no time left for a try) because nobody paid, or by an agreement not the owner's own; or its server is gone | no                                                              | unless by an agreement                                                 |
+| `larger-disk`  | the next start needs a larger disk than the VM has                                                                                                                   | no, once for each server                                        | no                                                                     |
 
 Everything is decided from the volume's row, and what was told is noted there
 (`owner_told`), for the owner only after it was delivered. So a hub that was down, or a
@@ -567,11 +596,10 @@ something. Everyone who sees the VM sees that; only its owner has the buttons:
   lost. The stop and that time are sent along, so if either has changed, it is refused
   (`agreeToLoseUnsaved`). It needs a fresh sign-in, like deleting a VM, and an agent can't
   do it for its owner. The VM's reconcile is queued,
-  but not if one is queued already or runs. So a stop that waits must look at the row at
-  least every minute, whatever `try_again_at` says.
+  but not if one is queued already or runs. So a stop that waits looks at the row at every
+  reconcile, whatever `try_again_at` says.
 
-Until the restores and saves are connected to a VM's start and stop, no VM has a cloud
-`/home`, and nothing of this is shown.
+As long as nothing makes a VM with a cloud `/home`, nothing of this is shown.
 
 ## What the check before a push covers
 
