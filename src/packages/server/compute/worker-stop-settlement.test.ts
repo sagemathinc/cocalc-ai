@@ -90,6 +90,7 @@ let lostAt: string | undefined;
 let billingFails = false;
 const billingFailsFor = new Set<string>();
 let createRefused: Error | undefined;
+let duringCreate: (() => Promise<unknown>) | undefined;
 let startRefused: Error | undefined;
 // starts and creates sent to the provider
 let runsSent = 0;
@@ -255,6 +256,7 @@ jest.mock("./provider", () => ({
   },
   createProviderComputeVm: async () => {
     runsSent += 1;
+    await duringCreate?.();
     if (createRefused) throw createRefused;
     instance = "running";
     return { instance_id: "stop-instance", public_ip: "192.0.2.9" };
@@ -404,6 +406,7 @@ beforeEach(async () => {
   billingFails = false;
   billingFailsFor.clear();
   createRefused = undefined;
+  duringCreate = undefined;
   startRefused = undefined;
   runsSent = 0;
   afterProviderStop = undefined;
@@ -1650,6 +1653,80 @@ it("no capacity: a stop whose billing failed is owed, and billed from then", asy
     desired_state: "stopped",
   });
   expect(await ledger(vm)).toEqual(charged(stoppedAt));
+});
+
+describe("no capacity, and meanwhile its owner wants something else", () => {
+  /** What the owner does while the provider looks for a machine. */
+  const refusedWhile = async (
+    act: (vm: ComputeVmRow) => Promise<unknown>,
+    provider: "gcp" | "nebius" = "nebius",
+  ) => {
+    const vm = await runningVm(provider, {
+      state: "recovering",
+      desired_state: "running",
+      metadata: { boot_storage_generation: 1 },
+    });
+    instance = "missing";
+    createRefused = new ComputeCapacityError("m", "eu-north1");
+    duringCreate = async () => {
+      duringCreate = undefined;
+      await act(vm);
+    };
+    await expect(work(vm, "reconcile", stoppedAt)).rejects.toThrow(
+      "no longer wants this start",
+    );
+    return vm;
+  };
+  const ask = async (vm: ComputeVmRow, desired_state: "running" | "stopped") =>
+    await requestScheduledVmState({
+      vm: (await getComputeVmById(vm.id))!,
+      desired_state,
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    });
+
+  it.each(["gcp", "nebius"] as const)("%s: it is deleted", async (provider) => {
+    const vm = await refusedWhile(
+      (vm) =>
+        getPool().query(
+          `UPDATE compute_vms SET desired_state='deleted', state='deleting',
+           metadata=metadata || '{"delete_requested":true}' WHERE id=$1`,
+          [vm.id],
+        ),
+      provider,
+    );
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      desired_state: "deleted",
+      state: "deleting",
+    });
+    await work(vm, "delete", stoppedAt + MINUTE);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      state: "deleted",
+      deleted_at: expect.any(Date),
+    });
+    expect(deletesSent).toBe(1);
+  });
+
+  it("it is stopped: it ends as a stop of theirs, without the reason", async () => {
+    const vm = await refusedWhile((vm) => ask(vm, "stopped"));
+    await work(vm, "reconcile", stoppedAt + MINUTE);
+    expect(await getComputeVmById(vm.id)).toMatchObject({
+      state: "stopped",
+      desired_state: "stopped",
+      error: null,
+    });
+  });
+
+  it("it is stopped and started again: that start is made", async () => {
+    const vm = await refusedWhile(async (vm) => {
+      await ask(vm, "stopped");
+      await ask(vm, "running");
+    });
+    createRefused = undefined;
+    await work(vm, "reconcile", stoppedAt + MINUTE);
+    expect(instance).toBe("running");
+    expect((await getComputeVmById(vm.id))!.desired_state).toBe("running");
+  });
 });
 
 it("a VM without boot storage: the running charge ends at the stop, and nothing is billed after it", async () => {
