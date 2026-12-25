@@ -6,6 +6,11 @@ jest.mock("js-cookie", () => ({
   remove: (...args) => removeCookie(...args),
 }));
 
+const alert_message = jest.fn();
+jest.mock("@cocalc/frontend/alerts", () => ({
+  alert_message: (...args) => alert_message(...args),
+}));
+
 jest.mock("@cocalc/frontend/client/client", () => ({
   ACCOUNT_ID_COOKIE: "account_id",
 }));
@@ -111,6 +116,25 @@ describe("lite init", () => {
     expect(removeCookie).toHaveBeenCalledWith("account_id");
     expect(webapp_client.emit).not.toHaveBeenCalled();
     expect(recreate_account_table).not.toHaveBeenCalled();
+  });
+
+  it("says why documents can't be stored, until it is closed", async () => {
+    const redux = {
+      getActions: () => ({
+        setState: jest.fn(),
+        open_project: jest.fn(async () => {}),
+      }),
+    };
+    const lite = await import("./index");
+    lite.init(redux as any, {} as any);
+    expect(alert_message).not.toHaveBeenCalled();
+    const lite_persist_problem = "only 1024 files";
+    lite.init(redux as any, { lite_persist_problem } as any);
+    expect(alert_message).toHaveBeenCalledTimes(1);
+    expect(alert_message.mock.calls[0][0]).toMatchObject({
+      message: lite_persist_problem,
+      block: true,
+    });
   });
 
   it("keeps explicit settings routes in the foreground", async () => {

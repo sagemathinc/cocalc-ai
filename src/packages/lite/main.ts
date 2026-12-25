@@ -16,6 +16,10 @@ import {
   server as createPersistServer,
   installPersistExitGuard,
 } from "@cocalc/backend/conat/persist";
+import {
+  litePersistProblem,
+  usePersistRecordsForLite,
+} from "@cocalc/backend/conat/persist-durability";
 import { type Client } from "@cocalc/conat/core/client";
 import { setConatClient } from "@cocalc/conat/client";
 import { once } from "@cocalc/util/async-utils";
@@ -26,7 +30,7 @@ import {
   PRESERVED_COCALC_ENV_KEYS,
   restoreEnv,
 } from "./preserved-env";
-import { initHttpServer, initApp } from "./http";
+import { initHttpServer, initApp, setPersistProblem } from "./http";
 import { localPathFileserver } from "@cocalc/backend/conat/files/local-path";
 import { createLiteJupyterFilesystemHandlers } from "./jupyter-ipynb";
 import { init as initBugCounter } from "@cocalc/project/bug-counter";
@@ -177,6 +181,13 @@ export async function main(opts?: {
   logger.debug("create persist server");
   // 028 E-1: a natural exit must not close (and checkpoint) the disk streams
   installPersistExitGuard();
+  usePersistRecordsForLite({ dataDir: data });
+  const problem = litePersistProblem();
+  if (problem != null) {
+    logger.error("documents can't be stored", { problem });
+    console.error(`\nWARNING: ${problem}\n`);
+    setPersistProblem(problem);
+  }
   persistServer = createPersistServer({ client: conatClient });
 
   logger.debug("start project services");

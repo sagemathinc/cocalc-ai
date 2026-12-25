@@ -6,7 +6,12 @@ pnpm test ./dkv-basics.test.ts
 */
 import { KEY_GC_THRESH } from "@cocalc/conat/sync/core-stream";
 import { DKV } from "@cocalc/conat/sync/dkv";
-import { connect, before, after } from "@cocalc/backend/conat/test/setup";
+import {
+  connect,
+  before,
+  after,
+  delay,
+} from "@cocalc/backend/conat/test/setup";
 import { wait } from "@cocalc/backend/conat/test/util";
 
 beforeAll(before);
@@ -77,6 +82,21 @@ describe("create a general kv and do basic operations", () => {
     kv2.delete("large");
     await wait({ until: () => kv.length == 0 && kv2.length == 0 });
   }, 15_000);
+
+  it("a key with a ttl is deleted, for everybody, when something is written after that time", async () => {
+    kv.set("short", 1);
+    await kv.save();
+    kv.set("short", 2, { ttl: 200 });
+    await kv.save();
+    expect(kv.get("short")).toBe(2);
+    await wait({ until: () => kv2.get("short") == 2 });
+    await delay(300);
+    kv.set("other", 1);
+    await wait({ until: () => !kv.has("short") && !kv2.has("short") });
+    expect(kv.getAll()).toEqual({ other: 1 });
+    kv.delete("other");
+    await wait({ until: () => kv.length == 0 && kv2.length == 0 });
+  });
 
   it("checks that time works", async () => {
     const key = "x".repeat(1000);
