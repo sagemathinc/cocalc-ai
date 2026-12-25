@@ -69,12 +69,14 @@ import {
 export type CloudVolumeState = "new" | "ready" | "error" | "deleting";
 
 /** Null in the row: its server was released, but not by a final save. */
-export type ReleasedBecause = "saved" | "discarded" | "no-credit";
+export type ReleasedBecause = "saved" | GivenUpBecause;
+/** server-lost: its provider doesn't have it any more, and CoCalc didn't delete it */
+export type GivenUpBecause = "discarded" | "no-credit" | "server-lost";
 
-/** A server was stopped without its final save, and its owner hadn't agreed to that. */
+/** A server ended without its final save, and its owner hadn't agreed to that. */
 export interface LostChanges {
   instance: string;
-  because: "discarded" | "no-credit";
+  because: GivenUpBecause;
   /** that save was tried in this stop */
   tried: boolean;
   /** as it was then */
