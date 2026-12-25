@@ -69,7 +69,7 @@ export function cloudHomeProblems(
       kind: "changes-lost",
       episode: lost.instance,
       lasts: false,
-      admins: lost.because === "no-credit",
+      admins: lost.because !== "discarded",
       lost,
     }),
   );
@@ -241,6 +241,7 @@ function notice(
           at: lost.at,
           unpaid: lost.because === "no-credit",
           tried: lost.tried,
+          ...(lost.because === "server-lost" ? { gone: true } : {}),
         }
       : null,
     sizes: health.needs_larger_disk,
@@ -308,12 +309,16 @@ const FOR_ADMINS: { [kind in CloudHomeNoticeKind]?: string } = {
     "It was stopped because nobody paid, and without a final save (it failed, or the time for it was used up that day): changes since the last good save are lost.",
 };
 
+const SERVER_LOST =
+  "Its provider doesn't have its server any more, and CoCalc didn't delete it: changes since the last good save are lost.";
+
 function alertAdmins(v: CloudVolume, { kind, lost }: Due) {
+  const what = lost?.because === "server-lost" ? SERVER_LOST : FOR_ADMINS[kind];
   const vm_id = lost ? parseCloudHomeInstance(lost.instance).vm_id : v.vm_id;
   void adminAlert({
     // (an alert with the same subject is dropped for a day, and each loss is another one)
     subject: `Cloud /home of a VM, ${kind}: volume ${v.id}${lost ? `, server ${lost.instance}` : ""}`,
-    body: `The VM ${vm_id}: ${FOR_ADMINS[kind]} The reason is in \`error\` of its row in compute_cloud_volumes. See docs/managed-vm-cloud-home.md.`,
+    body: `The VM ${vm_id}: ${what} The reason is in \`error\` of its row in compute_cloud_volumes. See docs/managed-vm-cloud-home.md.`,
     dedupMinutes: TELL_AGAIN_MS / 60_000,
     dedupBySubject: true,
   });

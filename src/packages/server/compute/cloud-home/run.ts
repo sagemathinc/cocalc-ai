@@ -89,6 +89,8 @@ export const runSeconds = (timeoutMs: number) =>
   Math.floor((timeoutMs - Math.min(30_000, timeoutMs / 10)) / 1000);
 
 export const EARLIER_RUN = "an earlier save or restore is still running";
+/** a restore looks again after this whether that one has ended */
+const EARLIER_RUN_WAIT_MS = 30_000;
 
 /** One server of a VM. */
 export interface CloudHomeServer {
@@ -98,6 +100,9 @@ export interface CloudHomeServer {
   r2: CloudHomeR2Parent;
   /** numbers and names of phases only, nothing of sb-cloud's text */
   onProgress?: (progress: SbCloudProgress) => void;
+  /** Aborted (also for the shell) once a restore isn't wanted any more: that is no
+   * failure of it */
+  signal?: AbortSignal;
   /** others only in tests */
   readHead?: typeof readCloudVolumeHeadOnHub;
   mint?: typeof mintCloudVolumeCredentials;
@@ -280,7 +285,7 @@ export type RestoreOutcome =
   | { kind: "not-yet"; retry_at?: Date }
   /** The VM must not become ready. This server isn't tried again. */
   | { kind: "failed"; message: string }
-  /** the VM has another server now, or is being deleted */
+  /** the VM has another server now, or is being deleted, or `signal` was aborted */
   | { kind: "superseded" };
 
 /** Put /home on a new server: the last save, or an empty one if nothing was ever
@@ -308,6 +313,14 @@ export async function restoreCloudHome(
     return outcome;
   } catch (err) {
     if (err instanceof ComputeWorkLeaseLostError) throw err;
+    if (server.signal?.aborted) return { kind: "superseded" };
+    if ((err as Error)?.message === EARLIER_RUN) {
+      // (that of a hub that was restarted since. It ends in its time)
+      return {
+        kind: "not-yet",
+        retry_at: new Date(Date.now() + EARLIER_RUN_WAIT_MS),
+      };
+    }
     const message = `Restoring /home failed: ${text(err)}`;
     const failures = await recordCloudVolumeRestoreFailure(
       volume.id,
