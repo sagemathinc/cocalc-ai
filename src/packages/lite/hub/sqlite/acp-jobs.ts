@@ -831,6 +831,10 @@ export function listHeldAcpJobs(
  * The Claude subscription this account's latest started turn in the thread
  * (other than `exclude_op_id`) ran on: Auto keeps a conversation there, so
  * Claude's prompt cache (per account) stays warm. Recent turns only.
+ *
+ * A thread runs one turn at a time, so its latest started one is the running
+ * one or else the latest finished one. An index has these in order. Ordering
+ * by started_at would read every request the thread ever had.
  */
 export function previousThreadSubscriptionCredentialId({
   project_id,
@@ -846,22 +850,27 @@ export function previousThreadSubscriptionCredentialId({
   exclude_op_id?: string;
 }): string | undefined {
   ensureInit();
-  const row = getAcpDatabase()
-    .prepare(
-      `SELECT json_extract(request_json, '$.harness_credential.credentialId') AS id
-       FROM (
-         SELECT request_json FROM ${TABLE}
-         WHERE project_id = ? AND account_id = ? AND path = ? AND thread_id = ?
-           AND op_id <> ? AND started_at IS NOT NULL
-         ORDER BY started_at DESC, rowid DESC LIMIT 20
-       )
-       WHERE json_extract(request_json, '$.harness_credential.mode') = 'account-subscription'
-       LIMIT 1`,
-    )
-    .get(project_id, account_id, path, thread_id, exclude_op_id ?? "") as
-    | { id?: unknown }
-    | undefined;
-  return typeof row?.id === "string" && row.id ? row.id : undefined;
+  for (const turns of [
+    "state = 'running' ORDER BY started_at DESC",
+    `${FINISHED_JOB} AND started_at IS NOT NULL ORDER BY finished_at DESC`,
+  ]) {
+    const row = getAcpDatabase()
+      .prepare(
+        `SELECT json_extract(request_json, '$.harness_credential.credentialId') AS id
+         FROM (
+           SELECT request_json FROM ${TABLE}
+           WHERE project_id = ? AND path = ? AND thread_id = ?
+             AND account_id = ? AND op_id <> ? AND ${turns} LIMIT 20
+         )
+         WHERE json_extract(request_json, '$.harness_credential.mode') = 'account-subscription'
+         LIMIT 1`,
+      )
+      .get(project_id, path, thread_id, account_id, exclude_op_id ?? "") as
+      | { id?: unknown }
+      | undefined;
+    if (row) return typeof row.id === "string" && row.id ? row.id : undefined;
+  }
+  return undefined;
 }
 
 /** Record the credential a job actually runs on (Auto may pick another one

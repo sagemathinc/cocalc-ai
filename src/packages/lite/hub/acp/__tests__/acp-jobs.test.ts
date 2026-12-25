@@ -138,8 +138,11 @@ describe("the subscription a conversation's previous turn ran on", () => {
     } as any);
   const start = (op_id: string, at: number) =>
     getAcpDatabase()
-      .prepare("UPDATE acp_jobs SET started_at = ? WHERE op_id = ?")
-      .run(at, op_id);
+      .prepare(
+        `UPDATE acp_jobs SET state = 'completed', started_at = ?,
+           finished_at = ? WHERE op_id = ?`,
+      )
+      .run(at, at + 500, op_id);
   const where = {
     project_id: "00000000-1000-4000-8000-000000000000",
     account_id: "00000000-1000-4000-8000-000000000001",
@@ -198,6 +201,67 @@ describe("the subscription a conversation's previous turn ran on", () => {
     expect(after.updated_at).toBe(before.updated_at);
     expect(previousThreadSubscriptionCredentialId(where)).toBe("D");
     expect(setAcpJobHarnessCredential("missing", sub("E"))).toBe(false);
+  });
+
+  it("is the running turn's, before any finished one's", () => {
+    const [one, two] = [turn(1, sub("A")), turn(2, sub("B"))];
+    start(one.op_id, 1000);
+    start(two.op_id, 2000);
+    getAcpDatabase()
+      .prepare(
+        "UPDATE acp_jobs SET state = 'running', finished_at = NULL WHERE op_id = ?",
+      )
+      .run(two.op_id);
+    expect(previousThreadSubscriptionCredentialId(where)).toBe("B");
+  });
+
+  it("reads only the newest turns of a long chat", () => {
+    const db = getAcpDatabase();
+    const add = db.prepare(
+      `INSERT INTO acp_jobs (op_id, project_id, account_id, path, thread_id,
+         user_message_id, assistant_message_id, assistant_message_date, state,
+         request_json, created_at, updated_at, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01', 'completed', ?, 0, 0, ?, ?)`,
+    );
+    const finished = (n: number, request_json: string) =>
+      add.run(
+        `op-${n}`,
+        where.project_id,
+        where.account_id,
+        where.path,
+        where.thread_id,
+        `u-${n}`,
+        `op-${n}`,
+        request_json,
+        n * 10,
+        n * 10 + 5,
+      );
+    // Reading any of these fails: they aren't valid JSON.
+    for (let n = 1; n <= 300; n += 1) finished(n, "{");
+    // twenty turns, none on a subscription: no 21st is read
+    for (let n = 301; n <= 320; n += 1) finished(n, "{}");
+    expect(previousThreadSubscriptionCredentialId(where)).toBeUndefined();
+    // the newest one ran on a subscription: no second is read
+    finished(321, "{");
+    finished(322, JSON.stringify({ harness_credential: sub("A") }));
+    const prepare = jest.spyOn(db, "prepare");
+    expect(previousThreadSubscriptionCredentialId(where)).toBe("A");
+    const statements = prepare.mock.calls.map(([sql]) => sql);
+    prepare.mockRestore();
+    const plans = statements.map((sql) =>
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all()
+        .map((row: any) => row.detail)
+        .join("; "),
+    );
+    expect(plans).toHaveLength(2);
+    expect(plans[0]).toMatch(/SEARCH acp_jobs USING INDEX \w+ \(.*state=\?/);
+    // in the index's order: a sort would read the whole thread first
+    expect(plans[1]).toMatch(
+      /SEARCH acp_jobs USING INDEX acp_jobs_thread_finished_account_idx \(project_id=\? AND path=\? AND thread_id=\? AND account_id=\?/,
+    );
+    expect(plans[1]).not.toMatch(/TEMP B-TREE/);
   });
 });
 
