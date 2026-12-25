@@ -37,8 +37,9 @@ export function isPidAlive(pid?: number | null): boolean {
   try {
     process.kill(pid as number, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // (it is there, but belongs to another user)
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
   }
 }
 

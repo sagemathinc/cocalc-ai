@@ -863,7 +863,7 @@ describe("acp job queue ordering", () => {
         path: third.running.path,
         thread_id: third.running.thread_id,
       }),
-    ).toBe(2);
+    ).toEqual({ withdrawn: 2, canceled: [] });
     expect(getAcpJobByOpId(third.running.op_id)?.recovery_code).toBe(
       ACP_FENCE_INTENT_STOPPED,
     );

@@ -40,3 +40,14 @@ it("takes a worker last seen before the boot for gone, if the boot is known", ()
   // (an explicit undefined would be read from the machine again)
   expect(workerProcessState(worker, 0)).toBe("same");
 });
+
+it("doesn't take another user's process for gone", () => {
+  const kill = jest.spyOn(process, "kill").mockImplementation(() => {
+    throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+  });
+  try {
+    expect(workerProcessState({ pid, last_sign_at: now })).toBe("unknown");
+  } finally {
+    kill.mockRestore();
+  }
+});

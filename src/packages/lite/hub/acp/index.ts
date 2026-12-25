@@ -274,6 +274,7 @@ import {
   requeueRunningAcpJob,
   endedAtRequeueCap,
   resendCanceledAcpJob,
+  ACP_LOST_WORKER_INTENT,
   acpJobStopAsked,
   stopAcpDeadAgentResumes,
   stopAcpFenceResumesForThread,
@@ -6044,6 +6045,8 @@ type OrphanedAcpTurn = {
   ended?: boolean;
   /** This process also ended its job, so it is the one to continue it. */
   endedJob?: boolean;
+  /** Its job is to be continued, unless a person stops it before that. */
+  toContinue?: boolean;
 };
 
 function runningJobOfTurn(turn: AcpTurnLeaseRow): AcpJobRow | undefined {
@@ -6088,6 +6091,7 @@ function endOrphanedAcpTurn(
       op_id: job.op_id,
       state: outcomeUnknown ? "error" : "interrupted",
       error: reason,
+      recovery_code: orphan.toContinue ? ACP_LOST_WORKER_INTENT : undefined,
       worker_id: job.worker_id ?? lease.owner_instance_id,
       onlyIfRunning: true,
     });
@@ -7057,13 +7061,29 @@ export async function recoverOrphanedAcpTurns(
     reason: recoveryReason,
   });
   let recovered = 0;
-  const continueTurn = async (job: AcpJobRow) => {
+  const continueTurn = async ({
+    job,
+    endedJob,
+    toContinue,
+  }: OrphanedAcpTurn) => {
+    if (!job || !endedJob || !toContinue) return;
     try {
+      if (acpJobStopAsked(getAcpJobByOpId(job.op_id) ?? job)) {
+        // A person's Stop came while it was still recorded as running.
+        await stopDeadAgentResumes({
+          project_id: job.project_id,
+          path: job.path,
+          thread_id: job.thread_id,
+          message_id: job.assistant_message_id,
+        });
+        return;
+      }
       const resumed = await enqueueRecoveryContinuationForJob({
         client,
         job,
         interruptedNotice,
         recoveryReason,
+        requireParentFenceIntent: ACP_LOST_WORKER_INTENT,
       });
       if (resumed) {
         logger.warn("queued ACP recovery continuation", {
@@ -7078,6 +7098,8 @@ export async function recoverOrphanedAcpTurns(
         op_id: job.op_id,
         err,
       });
+    } finally {
+      clearAcpJobRecoveryIntentIf(job.op_id, ACP_LOST_WORKER_INTENT);
     }
   };
   const recoverOne = async (found: AcpTurnLeaseRow): Promise<boolean> => {
@@ -7096,24 +7118,29 @@ export async function recoverOrphanedAcpTurns(
     const request = recoverySourceJob
       ? decodeAcpJobRequest(recoverySourceJob)
       : undefined;
+    const stopped = !!recoverySourceJob && acpJobStopAsked(recoverySourceJob);
     const autoResumeDecision =
-      autoResume && recoverySourceJob
+      autoResume && recoverySourceJob && !stopped
         ? shouldAutoResumeRecoveredTurn({
             turn,
             job: recoverySourceJob,
           })
         : { ok: false as const };
     const shouldAutoResume = autoResumeDecision.ok;
+    orphan.toContinue = shouldAutoResume || stopped;
     // A harness turn (Claude) that is resumed continues in its session with
     // a prompt to check what already completed, as for Codex. Only one that
     // is not resumed is left with an unknown outcome for the user to decide.
     const outcomeUnknown =
-      !shouldAutoResume && request?.runtime?.kind === "acp";
+      !shouldAutoResume && !stopped && request?.runtime?.kind === "acp";
     const turnNotice = outcomeUnknown
       ? "ACP harness completion is unknown after worker loss; inspect the workspace before explicitly continuing. This turn was not automatically resent."
-      : interruptedNotice;
-    const turnReason = outcomeUnknown ? turnNotice : recoveryReason;
-    if (autoResume && recoverySourceJob && !shouldAutoResume) {
+      : stopped
+        ? INTERRUPT_STATUS_TEXT
+        : interruptedNotice;
+    const turnReason = outcomeUnknown || stopped ? turnNotice : recoveryReason;
+    const turnReasonId = stopped ? "interrupt" : interruptedReasonId;
+    if (autoResume && recoverySourceJob && !shouldAutoResume && !stopped) {
       logger.warn("skipping ACP recovery continuation", {
         interrupted_op_id: recoverySourceJob.op_id,
         reason: autoResumeDecision.reason,
@@ -7132,15 +7159,13 @@ export async function recoverOrphanedAcpTurns(
               recoverySourceJob?.account_id ?? (turn as any).account_id,
           },
           interruptedNotice: turnNotice,
-          interruptedReasonId,
+          interruptedReasonId: turnReasonId,
           recoveryReason: turnReason,
           orphan,
           outcomeUnknown,
         })
       ) {
-        if (shouldAutoResume && orphan.job && orphan.endedJob) {
-          await continueTurn(orphan.job);
-        }
+        await continueTurn(orphan);
         return true;
       }
     } catch (err) {
@@ -7213,7 +7238,7 @@ export async function recoverOrphanedAcpTurns(
             sender_id: rowSender,
             generating: false,
             acp_interrupted: !outcomeUnknown,
-            acp_interrupted_reason: interruptedReasonId,
+            acp_interrupted_reason: turnReasonId,
             acp_interrupted_text: turnNotice,
           };
           if (turn.message_id) {
@@ -7279,9 +7304,7 @@ export async function recoverOrphanedAcpTurns(
     try {
       const reason = turnReason;
       if (!endOrphanedAcpTurn(orphan, { reason, outcomeUnknown })) return false;
-      if (shouldAutoResume && orphan.job && orphan.endedJob) {
-        await continueTurn(orphan.job);
-      }
+      await continueTurn(orphan);
       return true;
     } catch (err) {
       logger.warn("failed to finalize orphaned acp lease", {
@@ -7407,6 +7430,30 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
       continue;
     }
     const orphanedRequest = decodeAcpJobRequest(job);
+    if (acpJobStopAsked(job)) {
+      // A person's Stop: it isn't run again.
+      if (
+        !setAcpJobState({
+          op_id: job.op_id,
+          state: "interrupted",
+          error: INTERRUPT_STATUS_TEXT,
+          worker_id: job.worker_id ?? undefined,
+          outcome: { version: 1, state: "canceled", by: "person" },
+          onlyIfRunning: true,
+        })
+      ) {
+        continue;
+      }
+      noteDetachedWorkerQueueProgress();
+      await settleTerminalizedOrphanedJob({
+        client: opts.client,
+        job,
+        request: orphanedRequest,
+      });
+      recovered += 1;
+      terminalized += 1;
+      continue;
+    }
     if (orphanedRequest.runtime !== undefined) {
       setAcpJobState({
         op_id: job.op_id,
@@ -9999,6 +10046,9 @@ async function prepareQueuedUserMessageForExecution({
   };
 }
 
+const STOPPED_BEFORE_RESUME_TEXT =
+  "System recovery canceled: this conversation was stopped before it resumed.";
+
 async function markRecoveryMessageCanceled({
   client,
   project_id,
@@ -10227,6 +10277,10 @@ async function enqueueRecoveryContinuationForJob({
         path,
         thread_id,
         user_message_id,
+        ...(requireParentFenceIntent === ACP_LOST_WORKER_INTENT &&
+        getAcpJobByOpId(parentOpId)?.recovery_code !== ACP_LOST_WORKER_INTENT
+          ? { content: STOPPED_BEFORE_RESUME_TEXT }
+          : {}),
       });
     } catch (err) {
       logger.warn("failed marking raced ACP recovery as superseded", {
@@ -12372,13 +12426,24 @@ function expectedInterruptCandidateIds({
   expected_message_id: string;
   expected_session_id?: string;
 }): string[] {
+  const chatThread = chatThreadOfTurn({
+    project_id,
+    path,
+    thread_id,
+    expected_message_id,
+    expected_session_id,
+  });
+  if (!chatThread) return [];
   const matching = listRunningAcpTurnLeases().filter(
     (row) =>
       row.project_id === project_id &&
       row.path === path &&
       row.message_id === expected_message_id &&
-      (row.thread_id === thread_id || row.session_id === thread_id) &&
-      (!expected_session_id || row.session_id === expected_session_id),
+      (row.thread_id === chatThread || row.session_id === thread_id) &&
+      // (a turn that is just starting has none yet)
+      (!expected_session_id ||
+        !row.session_id ||
+        row.session_id === expected_session_id),
   );
   return [
     ...new Set(
@@ -12391,7 +12456,9 @@ function expectedInterruptCandidateIds({
 
 /** The chat thread of the turn that a Stop names. The page's Interrupt gives the
  * agent's session id as its thread, but jobs are kept by chat thread. The turn
- * may have ended; if its lease doesn't match, the id stays as given. */
+ * may have ended, or not have its session yet: then it is the one that its job
+ * was sent with. If neither matches, the id stays as given. Undefined: the Stop
+ * is for another session, so it mustn't do anything. */
 function chatThreadOfTurn({
   project_id,
   path,
@@ -12404,16 +12471,26 @@ function chatThreadOfTurn({
   thread_id: string;
   expected_message_id: string;
   expected_session_id?: string;
-}): string {
+}): string | undefined {
   const lease = getAcpTurnLeaseByMessageId({
     project_id,
     path,
     message_id: expected_message_id,
   });
-  return lease?.thread_id &&
-    lease.session_id === thread_id &&
-    (!expected_session_id || lease.session_id === expected_session_id)
-    ? lease.thread_id
+  const found = getAcpJobByOpId(expected_message_id);
+  const job =
+    found?.project_id === project_id && found.path === path ? found : undefined;
+  if (
+    lease &&
+    expected_session_id &&
+    (lease.session_id || job?.session_id) !== expected_session_id
+  ) {
+    return;
+  }
+  const chatThread = lease?.thread_id || job?.thread_id;
+  return chatThread &&
+    (lease?.session_id === thread_id || job?.session_id === thread_id)
+    ? chatThread
     : thread_id;
 }
 
@@ -15242,7 +15319,8 @@ function stopDeadAgentSession(
   );
 }
 
-/** A person's Stop, for a turn whose agent had died: it isn't resumed, its chat
+/** A person's Stop, for a turn whose agent had died, whose worker was lost, or
+ * that its project's restart cut off: it isn't resumed, its chat
  * says so, and an agent that sent it is told. With `message_id` only that turn
  * (stopAcpDeadAgentResumes). "asked": one is
  * still recorded as running (it may be just ending), and its worker does the
@@ -15256,12 +15334,19 @@ async function stopDeadAgentResumes({
   thread_id: string;
   message_id?: string;
 }): Promise<false | "asked" | "stopped"> {
-  const { asked, canceled, withdrawn } = stopAcpDeadAgentResumes({
+  // (what it withdraws is shown and reported by processAcpFenceIntent)
+  const fenced = stopAcpFenceResumesForThread({ ...thread, message_id });
+  const dead = stopAcpDeadAgentResumes({
     ...thread,
     message_id,
     recovery_reasons: Object.values(HARNESS_DEAD_REASONS),
-    recovery_code: CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
+    recovery_codes: [
+      CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
+      ACP_LOST_WORKER_INTENT,
+    ],
   });
+  const { asked, withdrawn } = dead;
+  const canceled = [...fenced.canceled, ...dead.canceled];
   for (const job of [
     ...withdrawn,
     ...canceled.map((row) => getAcpJobByOpId(row.recovery_parent_op_id ?? "")),
@@ -15277,6 +15362,7 @@ async function stopDeadAgentResumes({
   ];
   if (!jobs.length) {
     if (asked.length) return "asked";
+    if (fenced.withdrawn) return "stopped";
     // Nothing waits to go on (it was resumed once already, say), but its session
     // may still be told to.
     const job = message_id ? getAcpJobByOpId(message_id) : undefined;
@@ -15311,8 +15397,7 @@ async function stopDeadAgentResumes({
         client: conatClient,
         ...thread,
         user_message_id,
-        content:
-          "System recovery canceled: this conversation was stopped before it resumed.",
+        content: STOPPED_BEFORE_RESUME_TEXT,
       }).catch((err) => {
         logger.warn("failed marking a stopped ACP resume in its chat", {
           ...thread,
@@ -15357,24 +15442,26 @@ async function handleInterruptRequest(
   ) {
     return { ok: false, state: "stale", threadId };
   }
-  // A turn whose agent's program died is resumed by itself: not after this.
+  const chatThread = expectedMessageId
+    ? chatThreadOfTurn({
+        project_id,
+        path,
+        thread_id: threadId,
+        expected_message_id: expectedMessageId,
+        expected_session_id: request.expected_session_id,
+      })
+    : threadId;
+  // A turn that was cut off (its agent's program died, its worker was lost, its
+  // project restarted) is resumed by itself: not after this.
   // Before "stale": that turn doesn't run any more.
   const deadAgent =
     !!project_id &&
     !!path &&
-    !!threadId &&
+    !!chatThread &&
     (await stopDeadAgentResumes({
       project_id,
       path,
-      thread_id: expectedMessageId
-        ? chatThreadOfTurn({
-            project_id,
-            path,
-            thread_id: threadId,
-            expected_message_id: expectedMessageId,
-            expected_session_id: request.expected_session_id,
-          })
-        : threadId,
+      thread_id: chatThread,
       message_id: expectedMessageId || undefined,
     }));
   if (expectedMessageId && !candidateIds.length) {
@@ -15393,11 +15480,6 @@ async function handleInterruptRequest(
       return { ok: true, state: "queued", threadId };
     return { ok: false, state: "stale", threadId };
   }
-  // Interrupting also cancels a resume that a project restart left pending.
-  if (project_id && path && threadId) {
-    stopAcpFenceResumesForThread({ project_id, path, thread_id: threadId });
-  }
-
   const interruption = await tryInterruptCandidateIds({
     projectId: project_id,
     threadId,
