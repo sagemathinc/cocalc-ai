@@ -6,11 +6,8 @@
 // How many cloud /homes an account may have, and how large each may be: limits of its
 // membership (docs/managed-vm-cloud-home.md: "Limits of the membership").
 
+import { CLOUD_HOME_DEFAULT_LIMITS as DEFAULTS } from "@cocalc/util/cloud-home-limits";
 import { getDedicatedHostAdmissionSnapshotForAccount } from "@cocalc/server/project-host/admission";
-
-// (as the descriptions of these limits in the tier editor say)
-export const DEFAULT_MAX_VOLUMES = 10;
-export const DEFAULT_MAX_GB = 200;
 
 export interface CloudHomeLimits {
   max_volumes: number;
@@ -25,7 +22,8 @@ export async function cloudHomeLimits(
   const { effective_limits: limits } =
     await getDedicatedHostAdmissionSnapshotForAccount(account_id);
   return {
-    max_volumes: limits?.cloud_home_max_volumes ?? DEFAULT_MAX_VOLUMES,
-    max_bytes: (limits?.cloud_home_max_gb ?? DEFAULT_MAX_GB) * 1e9,
+    max_volumes:
+      limits?.cloud_home_max_volumes ?? DEFAULTS.cloud_home_max_volumes,
+    max_bytes: (limits?.cloud_home_max_gb ?? DEFAULTS.cloud_home_max_gb) * 1e9,
   };
 }

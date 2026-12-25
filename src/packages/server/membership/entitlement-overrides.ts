@@ -18,6 +18,7 @@ import type {
   ProjectDefaultOverrides,
 } from "@cocalc/conat/hub/api/purchases";
 import { normalizeMembershipEffectiveLimits } from "./effective-limits";
+import { CLOUD_HOME_DEFAULT_LIMITS } from "@cocalc/util/cloud-home-limits";
 import { MEMBERSHIP_ENTITLEMENT_OVERRIDE_DESCRIPTIONS } from "@cocalc/util/membership-entitlement-overrides";
 
 export type AccountEntitlementOverrideInput = Omit<
@@ -935,6 +936,12 @@ function applyNumericRulesByKey(
   return result;
 }
 
+/** What an unset limit means, where a rule for one account is told apart from it.
+ * Otherwise "at least 100" would lower a default of 200, and "at most 20" raise one of
+ * 10: without a base, a rule's value is taken as it is. */
+const DEFAULT_LIMITS: Partial<Record<keyof MembershipUsageLimits, number>> =
+  CLOUD_HOME_DEFAULT_LIMITS;
+
 function applyUsageLimitOverrides(
   base: MembershipUsageLimits | undefined,
   overrides: AccountUsageLimitOverrides | undefined,
@@ -946,7 +953,8 @@ function applyUsageLimitOverrides(
     if (rule) {
       (result as Record<string, number | undefined>)[key] =
         applyNumericLimitRule(
-          numberFromUnknown((result as Record<string, unknown>)[key]),
+          numberFromUnknown((result as Record<string, unknown>)[key]) ??
+            DEFAULT_LIMITS[key],
           rule,
         );
     }

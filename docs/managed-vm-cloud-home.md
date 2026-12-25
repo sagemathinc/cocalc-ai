@@ -351,14 +351,15 @@ since when saves fail, why (without anything secret), and when the last good sav
 after 5 failures in a row, if someone has to act, or if nothing was saved for 2 hours
 (`overdue`: no save has to have failed for that, the hub may be unable to check any). It is
 read from the row, so a
-notice that couldn't be sent can be sent later. Nothing shows or sends any of it yet.
-Before any VM gets a cloud `/home`, the notices must exist: one file that is too large ends
-all timed saves, and without a notice the owner learns of it only at the stop.
+notice that couldn't be sent can be sent later. The notices (`notices.ts`) and the VM's
+page show it. They matter: one file that is too large ends all timed saves, and without a
+notice the owner would learn of it only at the stop.
 
 ### Limits of the membership
 
 `limits.ts` has two limits, both of the membership of the VM's owner, also if a course
-pays for the VM. An admin sets them per tier, or for one account:
+pays for the VM. An admin sets them per tier, or for one account. A rule for an account
+("at least", "at most") works on the tier's number, or on the default if it has none:
 
 - `cloud_home_max_gb` (200 if unset): what the files in one `/home` may use on the disk.
   That is not what is stored in R2, which is compressed and has older saves too: the owner
@@ -366,7 +367,7 @@ pays for the VM. An admin sets them per tier, or for one account:
   save. Above it nothing is saved, neither by the timer nor at the owner's request, and
   the save waits for the owner like one with a file that is too large. **The save at a stop
   is still made**, whatever the size. If the limit or the size can't be found out, `/home`
-  is saved.
+  is saved. So one whose size can't be counted within a minute is saved whatever its size.
 - `cloud_home_max_volumes` (10 if unset): how many volumes the account may have, those of
   stopped VMs too. `ensureCloudVolume` refuses one more, so the VM's first start fails.
   Creating the VM must say so earlier: nothing does yet. Lowering a limit deletes nothing,

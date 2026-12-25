@@ -3,6 +3,8 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { CLOUD_HOME_DEFAULT_LIMITS } from "./cloud-home-limits";
+
 export const MEMBERSHIP_ENTITLEMENT_OVERRIDE_DESCRIPTIONS = {
   features: {
     bandwidth_relay_abuse_exempt: {
@@ -311,15 +313,13 @@ export const MEMBERSHIP_ENTITLEMENT_OVERRIDE_DESCRIPTIONS = {
     cloud_home_max_volumes: {
       label: "VM cloud drives per account",
       unit: "drives",
-      adminDescription:
-        "Most cloud drives (a VM's /home in cloud storage) that one account may have, also of stopped VMs. Unset: 10. A lower limit deletes none.",
+      adminDescription: `Most cloud drives (a VM's /home in cloud storage) that one account may have, also of stopped VMs. Unset: ${CLOUD_HOME_DEFAULT_LIMITS.cloud_home_max_volumes}. A lower limit deletes none.`,
       userDescription: "Most cloud drives that your VMs may have in all.",
     },
     cloud_home_max_gb: {
       label: "Size of a VM cloud drive",
       unit: "GB",
-      adminDescription:
-        "Most that the files in the /home of one VM may use on its disk, if it is saved to a cloud drive. Unset: 200. Above it, /home isn't saved while the VM runs. It is still saved when the VM is stopped.",
+      adminDescription: `Most that the files in the /home of one VM may use on its disk, if it is saved to a cloud drive. Unset: ${CLOUD_HOME_DEFAULT_LIMITS.cloud_home_max_gb}. Above it, /home isn't saved while the VM runs. It is still saved when the VM is stopped.`,
       userDescription:
         "Most that /home of one VM may use. Above it, it is saved only when the VM is stopped.",
     },
