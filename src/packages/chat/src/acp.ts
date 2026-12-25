@@ -666,6 +666,7 @@ function compactProgressiveProjectionEvents(
   };
 
   for (const evt of events ?? []) {
+    if (isTurnPhase(evt)) continue;
     const time = typeof evt?.time === "number" ? evt.time : undefined;
     if (time != null) {
       while (
@@ -859,12 +860,14 @@ export function getLiveResponseBlocks(
   let activeSegmentBaseText: string | undefined;
   let pendingGuidanceSplitBaseText: string | undefined;
   let pendingAgentBoundary:
-    { baseText: string | undefined; strength: "hard" | "soft" } | undefined;
+    | { baseText: string | undefined; strength: "hard" | "soft" }
+    | undefined;
   // Guidance that arrived while an agent message was being written. It is
   // shown once that message reaches a markdown block boundary (or ends), so
   // it never splits a sentence, list, or code block.
   let deferredGuidance:
-    { items: typeof blocks; splitAt: number; blockIndex: number } | undefined;
+    | { items: typeof blocks; splitAt: number; blockIndex: number }
+    | undefined;
   const flushDeferredGuidance = () => {
     if (deferredGuidance == null) return;
     blocks.push(...deferredGuidance.items);
@@ -1049,12 +1052,20 @@ export function getLiveResponseBlocks(
   return blocks;
 }
 
+// A report of what the turn is doing says nothing about its text: it must not
+// split a paragraph into two blocks.
+function isTurnPhase(evt?: AcpStreamMessage): boolean {
+  return evt?.type === "event" && evt.event?.type === "turn_phase";
+}
+
 function agentMessageBoundaryStrength(
   evt?: AcpStreamMessage,
 ): "hard" | "soft" | undefined {
   if (!evt) return undefined;
   if (evt.type === "event") {
-    return evt.event?.type === "message" ? undefined : "soft";
+    return evt.event?.type === "message" || isTurnPhase(evt)
+      ? undefined
+      : "soft";
   }
   return evt.type === "status" || evt.type === "summary" || evt.type === "error"
     ? "hard"
@@ -1197,7 +1208,11 @@ function mergeProgressiveEventText({
 }
 
 type NormalizedTextRelation =
-  "equal" | "previous-prefix" | "next-prefix" | "different" | "empty";
+  | "equal"
+  | "previous-prefix"
+  | "next-prefix"
+  | "different"
+  | "empty";
 
 interface NormalizedTextCursor {
   text: string;

@@ -17,7 +17,10 @@ import { Tooltip } from "@cocalc/frontend/components/tip";
 import StaticMarkdown from "@cocalc/frontend/editors/slate/static-markdown";
 import { ChatSourceContent } from "./source-file-context";
 import type { InlineCodeLink } from "@cocalc/chat";
-import type { AcpStreamMessage } from "@cocalc/conat/ai/acp/types";
+import type {
+  AcpStreamMessage,
+  AcpTurnPhase,
+} from "@cocalc/conat/ai/acp/types";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import {
   formatSiteFundedTurnUsageWarning,
@@ -38,7 +41,7 @@ const activityScrollPositions = new Map<string, number>();
 const SCROLL_BOTTOM_SENTINEL = Number.POSITIVE_INFINITY;
 const SCROLL_BOTTOM_EPSILON = 1;
 
-function formatElapsed(ms: number): string {
+export function formatElapsed(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
@@ -101,7 +104,7 @@ function renderSteerStatus(state: AttachedSteerState, text: string) {
   }
   if (agentDirection === "incoming" && state === "sent") {
     return {
-      label: "Agent guidance received",
+      label: "Agent message received during this turn",
       borderColor: UI_COLORS.infoBg,
       background: UI_COLORS.infoBg,
       pillBackground: UI_COLORS.infoBg,
@@ -144,7 +147,7 @@ function renderSteerStatus(state: AttachedSteerState, text: string) {
       };
     default:
       return {
-        label: "Guidance sent",
+        label: "Sent into this turn",
         borderColor: UI_COLORS.infoBg,
         background: UI_COLORS.infoBg,
         pillBackground: UI_COLORS.infoBg,
@@ -346,16 +349,18 @@ export function describeLastActivity({
   lastActivityAtMs,
   now = Date.now(),
   toolRunning = false,
+  phase,
 }: {
   generating: boolean;
   lastActivityAtMs?: number;
   now?: number;
   toolRunning?: boolean;
+  phase?: AcpTurnPhase;
 }): {
   label?: string;
   ageMs?: number;
   stale: boolean;
-  quiet?: "thinking" | "tool";
+  quiet?: "thinking" | "tool" | "compacting";
 } {
   if (!generating) {
     return { label: undefined, ageMs: undefined, stale: false };
@@ -368,9 +373,17 @@ export function describeLastActivity({
   }
   const ageMs = Math.max(0, now - lastActivityAtMs);
   const stale = ageMs >= STALE_ACTIVITY_MS;
+  if (phase === "compacting") {
+    return {
+      label: `Summarizing its context · ${formatElapsed(ageMs)}`,
+      ageMs,
+      stale,
+      quiet: "compacting",
+    };
+  }
   if (ageMs >= QUIET_ACTIVITY_MS) {
     // Say what a quiet turn is doing, like Claude Code's "Thinking…".
-    const quiet = toolRunning ? "tool" : "thinking";
+    const quiet = toolRunning || phase === "tool" ? "tool" : "thinking";
     return {
       label: `${quiet === "tool" ? "Running a command" : "Thinking"} · ${formatElapsed(ageMs)}`,
       ageMs,
@@ -388,6 +401,8 @@ interface AgentMessageStatusProps {
   generating: boolean;
   durationLabel: string;
   lastActivityAtMs?: number;
+  /** What the running turn reports it is doing, if its host says so. */
+  phase?: AcpTurnPhase;
   startedAtMs?: number;
   fontSize?: number;
   project_id?: string;
@@ -435,6 +450,7 @@ interface AgentActivityChipProps {
   liveStatus?: CodexLiveLogStatus;
   activeSubagents?: number;
   toolRunning?: boolean;
+  phase?: AcpTurnPhase;
 }
 
 export function AgentActivityChip({
@@ -449,6 +465,7 @@ export function AgentActivityChip({
   activeSubagents = 0,
   agentLabel = "Codex",
   toolRunning = false,
+  phase,
 }: AgentActivityChipProps) {
   const runStartMs = resolveLiveRunStartMs({ startedAtMs, date });
   const lastActivityInfo = useMemo(
@@ -458,8 +475,9 @@ export function AgentActivityChip({
         lastActivityAtMs,
         now: Date.now(),
         toolRunning,
+        phase,
       }),
-    [generating, lastActivityAtMs, durationLabel, toolRunning],
+    [generating, lastActivityAtMs, durationLabel, toolRunning, phase],
   );
   const lastActivityColor = lastActivityInfo.stale
     ? UI_COLORS.warning
@@ -584,7 +602,9 @@ export function AgentActivityChip({
                     ? "No new output yet: the agent is thinking. On hard problems this can take several minutes before its next step. "
                     : lastActivityInfo.quiet === "tool"
                       ? "Waiting for a command or tool call to finish. "
-                      : ""}
+                      : lastActivityInfo.quiet === "compacting"
+                        ? "The conversation got long, so the agent is summarizing it before it goes on. This can take a few minutes. "
+                        : ""}
                   Last backend activity{" "}
                   <TimeAgo date={new Date(lastActivityAtMs)} /> at{" "}
                   {formatTimestampTitle(lastActivityAtMs)}
@@ -638,6 +658,7 @@ export function AgentMessageStatus({
   generating,
   durationLabel,
   lastActivityAtMs,
+  phase,
   startedAtMs,
   fontSize,
   project_id,
@@ -907,6 +928,7 @@ export function AgentMessageStatus({
           liveStatus={activityLiveStatus}
           activeSubagents={activeSubagents}
           toolRunning={hasOpenToolWork(effectiveLogEvents)}
+          phase={phase}
         />
         {activityToggle && (
           <Button

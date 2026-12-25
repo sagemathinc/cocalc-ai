@@ -72,6 +72,7 @@ import { ArtifactBrowserButton } from "./artifact-discovery";
 import { THREAD_SEARCH_EVENT } from "./thread-search-request";
 import { useChatEmbeddingOptions } from "./embedding-options";
 import { AgentMessageStatus } from "./agent-message-status";
+import { RunningTurnLine } from "./running-turn-line";
 import CodexConfigButton, { codexModelOptionsForCatalog } from "./codex";
 import { ThreadAnchorButton } from "./thread-anchor-button";
 import { ThreadBadge } from "./thread-badge";
@@ -1056,6 +1057,9 @@ export function ChatRoomThreadPanel({
     selectedThreadId,
     selectedThreadMeta,
   ]);
+  const showTurnOutputRef = useRef<((messageId: string) => void) | undefined>(
+    undefined,
+  );
   const [interruptRequested, setInterruptRequested] = useState(false);
   const threadSearchResults = useMemo(() => {
     const needle = threadSearchQuery.trim().toLowerCase();
@@ -2282,6 +2286,7 @@ export function ChatRoomThreadPanel({
             activityLiveStatus={selectedRunningCodexActivity.liveStatus}
             usageWarning={selectedRunningCodexActivity.usageWarning}
             lastActivityAtMs={selectedRunningCodexActivity.lastActivityAtMs}
+            phase={selectedRunningCodexActivity.phase}
             activeDescendantThreadIds={
               selectedRunningCodexActivity.activeDescendantThreadIds
             }
@@ -3344,6 +3349,7 @@ export function ChatRoomThreadPanel({
             activityJumpToken={activityJumpToken}
             activityJumpAttentionId={activityJumpAttentionId}
             onOpenGitBrowser={readOnly ? undefined : onOpenGitBrowser}
+            showTurnOutputRef={showTurnOutputRef}
             suppressInlineCodexStatusDate={
               selectedRunningCodexDate != null
                 ? `${selectedRunningCodexDate}`
@@ -3392,6 +3398,25 @@ export function ChatRoomThreadPanel({
           </>
         ) : null}
       </div>
+      {/* The reader's toolbar shows the running turn's status itself. */}
+      {!readOnly &&
+      !showReader &&
+      selectedRunningCodexMessage != null &&
+      selectedRunningCodexDate != null ? (
+        <RunningTurnLine
+          key={selectedRunningCodexDate}
+          date={selectedRunningCodexDate}
+          startedAtMs={selectedRunningAcpStartedAtMs}
+          lastActivityAtMs={selectedRunningCodexActivity.lastActivityAtMs}
+          phase={selectedRunningCodexActivity.phase}
+          liveStatus={selectedRunningCodexActivity.liveStatus}
+          onShowAnswer={
+            selectedRunningMessageId
+              ? () => showTurnOutputRef.current?.(selectedRunningMessageId)
+              : undefined
+          }
+        />
+      ) : null}
     </div>
   );
 }
