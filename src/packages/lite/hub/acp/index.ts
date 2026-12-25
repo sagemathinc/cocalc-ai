@@ -368,6 +368,7 @@ import {
   upsertAcpWorker,
 } from "../sqlite/acp-workers";
 import type { AcpWorkerRow, AcpWorkerState } from "../sqlite/acp-workers";
+import { RunBeside } from "./run-beside";
 import { beginAcpWorkerDrain } from "./worker-drain";
 import { processStartTimeTicks, workerProcessState } from "./worker-process";
 import type { AcpTurnLeaseRow } from "../sqlite/acp-turns";
@@ -783,6 +784,8 @@ const ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS = envNumber(
   ACP_ORPHAN_TURN_RECOVERY_GRACE_MS,
 );
 const ACP_QUIET_WORKER_REPORT_MS = 10 * 60_000;
+// What is left after this is for the next poll.
+const ACP_ORPHAN_RECOVERY_MAX_MS = 60_000;
 // Detached workers establish acp_jobs state slightly before ChatStreamWriter
 // creates the matching acp_turns lease. If a worker dies in that narrow
 // pre-lease window, the job is left stuck as `running` forever. Only reclaim
@@ -6785,7 +6788,12 @@ async function repairInterruptedAcpTurnOnce({
 
         if (touched) {
           syncdb.commit();
-          await syncdb.save();
+          await withSaveDeadline(
+            syncdb.save(),
+            // (others wait for this one)
+            orphan ? ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS : undefined,
+            { project_id, path },
+          );
           await saveChatFileToDiskBestEffort({
             syncdb,
             reason: "repair-interrupted",
@@ -7014,6 +7022,10 @@ export async function recoverOrphanedAcpTurns(
     interruptedNotice?: string;
     recoveryReason?: string;
     autoResume?: boolean;
+    /** Once it is true, the turns that are left are for a later call. */
+    isOver?: () => boolean;
+    /** Turns that earlier calls are still busy with, e.g. since a chat hangs. */
+    inProgress?: Set<string>;
   } = {},
 ): Promise<number> {
   let running;
@@ -7068,7 +7080,7 @@ export async function recoverOrphanedAcpTurns(
       });
     }
   };
-  for (const found of running) {
+  const recoverOne = async (found: AcpTurnLeaseRow): Promise<boolean> => {
     // (the turns before it may have taken a while)
     const turn = getAcpTurnLease(found) ?? found;
     const recoverySourceJob = runningJobOfTurn(turn);
@@ -7079,7 +7091,7 @@ export async function recoverOrphanedAcpTurns(
       // (another worker has just taken the job, and has yet to begin its turn)
       (recoverySourceJob && jobStillLikelyOwnedByLiveWorker(recoverySourceJob))
     ) {
-      continue;
+      return false;
     }
     const request = recoverySourceJob
       ? decodeAcpJobRequest(recoverySourceJob)
@@ -7129,8 +7141,7 @@ export async function recoverOrphanedAcpTurns(
         if (shouldAutoResume && orphan.job && orphan.endedJob) {
           await continueTurn(orphan.job);
         }
-        recovered += 1;
-        continue;
+        return true;
       }
     } catch (err) {
       logger.warn("failed to repair orphaned acp turn via shared path", {
@@ -7138,7 +7149,7 @@ export async function recoverOrphanedAcpTurns(
         err,
       });
     }
-    if (!isStillOrphaned(orphan)) continue;
+    if (!isStillOrphaned(orphan)) return false;
     try {
       const syncdb = await acquireChatSyncDB({
         client,
@@ -7267,16 +7278,28 @@ export async function recoverOrphanedAcpTurns(
     }
     try {
       const reason = turnReason;
-      if (!endOrphanedAcpTurn(orphan, { reason, outcomeUnknown })) continue;
+      if (!endOrphanedAcpTurn(orphan, { reason, outcomeUnknown })) return false;
       if (shouldAutoResume && orphan.job && orphan.endedJob) {
         await continueTurn(orphan.job);
       }
-      recovered += 1;
+      return true;
     } catch (err) {
       logger.warn("failed to finalize orphaned acp lease", {
         turn,
         err,
       });
+    }
+    return false;
+  };
+  for (const found of running) {
+    if (opts.isOver?.()) break;
+    const key = acpTurnLeaseKey(found);
+    if (opts.inProgress?.has(key)) continue;
+    opts.inProgress?.add(key);
+    try {
+      if (await recoverOne(found)) recovered += 1;
+    } finally {
+      opts.inProgress?.delete(key);
     }
   }
   logger.warn("finished orphaned acp turn recovery", {
@@ -7317,6 +7340,8 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
     client?: ConatClient;
     recoveryReason?: string;
     graceMs?: number;
+    /** Once it is true, the jobs that are left are for a later call. */
+    isOver?: () => boolean;
   } = {},
 ): Promise<number> {
   const recoveryReason =
@@ -7336,6 +7361,7 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
   let terminalized = 0;
   let requeued = 0;
   for (const job of listRunningAcpJobs()) {
+    if (opts.isOver?.()) break;
     const messageDate = `${job.assistant_message_date ?? ""}`.trim();
     if (!messageDate) continue;
     const terminalTurn = getAcpTurnLease({
@@ -8325,6 +8351,33 @@ export async function runDetachedAcpQueueWorker(
       idle_exit_ms: idleExitMs,
     });
     startRetiredAutomationJobSweep();
+    const inProgress = new Set<string>();
+    const lostWorkers = new RunBeside({
+      maxMs: ACP_ORPHAN_RECOVERY_MAX_MS,
+      run: async (isOver) => {
+        if (workerContext) {
+          await recoverOrphanedAcpTurns(client, {
+            liveOwnerIds: liveWorkerOwnerIds(workerContext.host_id),
+            interruptedNotice: WORKER_INTERRUPTED_NOTICE,
+            recoveryReason: "ACP worker stopped unexpectedly",
+            autoResume: true,
+            isOver,
+            inProgress,
+          });
+        }
+        await recoverOrphanedRunningAcpJobsWithoutLease({
+          client,
+          recoveryReason:
+            workerContext != null
+              ? "ACP worker stopped unexpectedly"
+              : "ACP worker stopped before turn startup",
+          isOver,
+        });
+      },
+      onError: (err) => {
+        logger.warn("failed to clean up after lost ACP workers", err);
+      },
+    });
     let idleSince = 0;
     let lastRecoveryAt = Date.now();
     while (true) {
@@ -8338,26 +8391,9 @@ export async function runDetachedAcpQueueWorker(
         await recoverCurrentWorkerStuckAcpTurns(client, {
           recoveryReason: "backend lost live Codex turn",
         });
-        const currentWorkerRunningJobs = workerContext
-          ? countRunningAcpJobsForWorker(workerContext.worker_id)
-          : 0;
-        if (currentWorkerRunningJobs === 0) {
-          if (workerContext) {
-            await recoverOrphanedAcpTurns(client, {
-              liveOwnerIds: liveWorkerOwnerIds(workerContext.host_id),
-              interruptedNotice: WORKER_INTERRUPTED_NOTICE,
-              recoveryReason: "ACP worker stopped unexpectedly",
-              autoResume: true,
-            });
-          }
-        }
-        await recoverOrphanedRunningAcpJobsWithoutLease({
-          client,
-          recoveryReason:
-            workerContext != null
-              ? "ACP worker stopped unexpectedly"
-              : "ACP worker stopped before turn startup",
-        });
+        // Also while this worker is busy, which can be for hours. The loop
+        // doesn't wait: a chat that can't be opened takes 10 s per turn.
+        lostWorkers.start();
         await recoverPendingFailureRecoveryIntents({ client });
         reconcileOrphanedAcpSyncAttention(client);
       }
@@ -8374,6 +8410,8 @@ export async function runDetachedAcpQueueWorker(
       }
       throwIfWorkerFatalError();
       if (workerStopReason) {
+        // (a turn that it has ended is still to be continued)
+        await lostWorkers.finish();
         logger.warn("stopping ACP queue worker after drain", {
           instance: ACP_INSTANCE_ID,
           pid: process.pid,
@@ -8381,6 +8419,7 @@ export async function runDetachedAcpQueueWorker(
         });
         return;
       } else if (
+        !lostWorkers.isRunning() &&
         shouldStopDetachedWorkerForIdle({
           hasWork,
           idleSince,
