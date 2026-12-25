@@ -6005,6 +6005,107 @@ describe("a VM that can't be paid, on another bay than its owner", () => {
   });
 });
 
+describe("what is wrong with a VM's cloud /home, told on its owner's bay", () => {
+  const id = randomUUID();
+  const sqlOn = async (bay, text, params = []) =>
+    await runInBay(
+      cluster,
+      bay,
+      `const getPool = require("@cocalc/database/pool").default;
+       return (await getPool().query(${JSON.stringify(text)}, ${JSON.stringify(params)})).rows;`,
+    );
+  const sql = async (text, params) => await sqlOn(SEED, text, params);
+  // The VM was stopped because nobody paid, and its final save had failed.
+  const lost = JSON.stringify([
+    {
+      instance: `${id}:g1`,
+      because: "no-credit",
+      tried: true,
+      last_good_save_at: "2026-12-24T10:00:00.000Z",
+      at: "2026-12-24T11:00:00.000Z",
+    },
+  ]);
+  let owner;
+  /** What the owner sees. Their bay makes this list from what it has stored, every few
+   * seconds. */
+  const told = async () =>
+    (await owner.client.call("notifications.list", { limit: 200 })).filter(
+      ({ summary }) =>
+        summary?.resource_id === id && summary?.cloud_home_notice,
+    );
+  /** What the owner's bay has stored. */
+  const stored = async () =>
+    (
+      await sqlOn(
+        ATTACHED,
+        `SELECT 1 FROM notification_targets JOIN notification_events USING (event_id)
+          WHERE target_account_id=$1 AND payload_json->>'resource_id'=$2`,
+        [owner.account_id, id],
+      )
+    ).length;
+  /** Once its owner was told, the loss isn't on the volume any more. */
+  const allTold = async () =>
+    (
+      await sql(
+        "SELECT lost_changes IS NULL AS told FROM compute_cloud_volumes WHERE id=$1",
+        [id],
+      )
+    )[0].told;
+
+  before(async () => {
+    owner = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "cloud-home-owner",
+    });
+    owner.client = await client(owner);
+    await sql(
+      `INSERT INTO compute_vms (id,owner_account_id,owning_bay_id,name,public_hostname,bootstrap_revision,provider,region,funding_mode,instance_generation,stop_generation,
+         state,desired_state,metadata,billing_state,created_at,stopped_at)
+       VALUES ($1,$2,$3,'cloud-vm',$4,2,'nebius','region','site-funded',1,1,'stopped','stopped','{}','stopped',NOW(),NOW())`,
+      [id, owner.account_id, SEED, `${id}.example`],
+    );
+    await sql(
+      `INSERT INTO compute_cloud_volumes (id,vm_id,owner_account_id,owning_bay_id,role,bucket,region,state,lost_changes,created_at)
+       VALUES ($1,$1,$2,$3,'home','b','enam','ready',$4::jsonb,NOW())`,
+      [id, owner.account_id, SEED, lost],
+    );
+  });
+  after(async () => {
+    await sql("DELETE FROM compute_cloud_volumes WHERE id=$1", [id]);
+    await sql("DELETE FROM compute_resource_work WHERE resource_id=$1", [id]);
+    await sql("DELETE FROM compute_vms WHERE id=$1", [id]);
+  });
+
+  it("comes from the worker of the VM's bay by itself, and once", async () => {
+    await eventually(allTold, {
+      timeoutMs: 150_000,
+      what: "the worker to tell the owner",
+    });
+    assert.equal(await stored(), 1);
+    const [notice] = await eventually(
+      async () => {
+        const notices = await told();
+        return notices.length > 0 && notices;
+      },
+      { what: "the owner to see it" },
+    );
+    assert.equal(notice.summary.title, "Changes on your VM are lost: cloud-vm");
+    assert.match(notice.summary.body_markdown, /after 2026-12-24 10:00 UTC/);
+
+    // The owner's bay stored it, and its answer never came: it is sent again.
+    await sql(
+      "UPDATE compute_cloud_volumes SET lost_changes=$2::jsonb WHERE id=$1",
+      [id, lost],
+    );
+    await eventually(allTold, {
+      timeoutMs: 150_000,
+      what: "the worker to tell the owner again",
+    });
+    assert.equal(await stored(), 1);
+    assert.equal((await told()).length, 1);
+  });
+});
+
 describe("billing exposure in admin health across bays", () => {
   // With central billing, purchases are authoritative only on the seed, and
   // each bay reports only the hosts it is responsible for (a rehomed host's
