@@ -1658,6 +1658,73 @@ describe("site license seat pools", () => {
     expect((await terms(accounts.plain)).expires_at).toEqual(shortened);
   });
 
+  it("moves a pool whose end was only rounded to the end of the license's day", async () => {
+    // An order's date: midnight, for the license and its pools.
+    const end = dayjs().add(60, "day").startOf("day").toDate();
+    const { admin_account_id, accounts, site_license, pool, otherPool, terms } =
+      await provisionPoolsWithSeats(end);
+    // The settings page sends the end of that day with every save of a pool.
+    await updateSiteLicensePool({
+      actor_account_id: admin_account_id,
+      package_id: pool.id,
+      seat_count: 12,
+      expires_at: dayjs(end).endOf("day").toDate(),
+    });
+    // Another day is another date.
+    const nextDay = dayjs(end).add(24, "hour").toDate();
+    await updateSiteLicensePool({
+      actor_account_id: admin_account_id,
+      package_id: otherPool.id,
+      expires_at: nextDay,
+    });
+
+    const extended = dayjs(end).add(1, "year").endOf("day").toDate();
+    const { pools } = await updateSiteLicense({
+      actor_account_id: admin_account_id,
+      site_license_id: site_license.id,
+      expires_at: extended,
+    });
+    expect(pools.find(({ id }) => id === pool.id)!.expires_at).toEqual(
+      extended,
+    );
+    expect((await terms(accounts.plain)).expires_at).toEqual(extended);
+    expect(pools.find(({ id }) => id === otherPool.id)!.expires_at).toEqual(
+      nextDay,
+    );
+    const { rows } = await getPool().query(
+      `SELECT metadata FROM site_license_audit_log
+        WHERE site_license_id=$1 AND action='site-license-updated'`,
+      [site_license.id],
+    );
+    expect(rows).toEqual([
+      {
+        metadata: expect.objectContaining({
+          moved_pool_ids: [pool.id],
+          kept_pool_ids: [otherPool.id],
+        }),
+      },
+    ]);
+
+    // A pool without an end doesn't end with a license that has one, and the
+    // other way round.
+    const setEnds = async (poolEnd: Date | null, licenseEnd: Date | null) => {
+      await updateSiteLicensePool({
+        actor_account_id: admin_account_id,
+        package_id: otherPool.id,
+        expires_at: poolEnd,
+      });
+      const updated = await updateSiteLicense({
+        actor_account_id: admin_account_id,
+        site_license_id: site_license.id,
+        expires_at: licenseEnd,
+      });
+      return updated.pools.find(({ id }) => id === otherPool.id)!.expires_at;
+    };
+    expect((await setEnds(null, null)) ?? null).toBeNull();
+    expect(await setEnds(nextDay, extended)).toEqual(nextDay);
+    expect((await setEnds(null, end)) ?? null).toBeNull();
+  });
+
   it("adds site-license pools after creation", async () => {
     const admin_account_id = uuid();
     const owner_account_id = uuid();
