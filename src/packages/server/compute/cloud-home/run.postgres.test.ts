@@ -1333,7 +1333,7 @@ describe("the most that may be added to a drive on one day", () => {
     server.write("a.txt");
     expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     // (nor is one that makes no sense "no limit": an empty one is stored as NaN)
-    for (const gb of [undefined, null, "", NaN, "x", -5, Infinity]) {
+    for (const gb of [undefined, null, "", NaN, "x", "0oops", -5, Infinity]) {
       setting = { managed_vm_home_max_added_gb_per_day: gb as any };
       server.write("b.txt");
       expect(await saveCloudHome(server, "timer")).toMatchObject({
