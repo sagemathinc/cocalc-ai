@@ -64,6 +64,7 @@ export async function cloudHomeOffer(
  * Returns how many such VMs they may have. */
 export async function requireCloudHomeOffer({
   account_id,
+  by_agent,
   provider,
   region,
   spot,
@@ -73,6 +74,8 @@ export async function requireCloudHomeOffer({
   windows,
 }: {
   account_id: string;
+  /** an agent asks for it, with a grant of its owner */
+  by_agent: boolean;
   provider: ManagedComputeProviderId;
   region: string;
   /** also only as a fallback */
@@ -86,6 +89,12 @@ export async function requireCloudHomeOffer({
   const offer = await cloudHomeOffer(account_id);
   if (!offer) {
     throw new Error("a cloud drive for /home isn't available on this site");
+  }
+  if (by_agent) {
+    // (each VM that an agent creates has a time at which it is deleted)
+    throw new Error(
+      "an agent can't create a VM with a cloud drive: its owner has to do that",
+    );
   }
   if (windows) throw new Error("Windows VMs can't have a cloud drive");
   if (!offer.providers.includes(provider)) {

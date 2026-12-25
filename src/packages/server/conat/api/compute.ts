@@ -1181,6 +1181,7 @@ export async function createVm(
     opts.cloud_home === true
       ? await requireCloudHomeOffer({
           account_id: accountId,
+          by_agent: actorKind === "agent",
           provider,
           region,
           spot:

@@ -30,6 +30,8 @@ nobody sees the choice, and the hub's log says why.
 - for Spot, also as a fallback: such a server can be taken away before its last save;
 - together with a persistent home volume, or with a time at which the VM is deleted;
 - if a course pays for the VM;
+- if an agent asks for it, as each VM that an agent creates has a time at which it is
+  deleted. The VM's owner has to create it;
 - above the account's limit of drives, or twice that many new ones within 24 hours, also
   if they were deleted.
 

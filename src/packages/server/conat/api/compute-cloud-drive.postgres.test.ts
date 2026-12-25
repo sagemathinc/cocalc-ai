@@ -109,6 +109,10 @@ jest.mock("@cocalc/server/compute/owner-resource-mutation", () => ({
   routeComputeOwnerMutation: async () => undefined,
   requireComputeOwnerFreshAuth: async () => undefined,
 }));
+jest.mock("@cocalc/server/conat/project-remote-access", () => ({
+  ...jest.requireActual("@cocalc/server/conat/project-remote-access"),
+  resolveProjectReferenceAllowRemote: async (project: object) => project,
+}));
 jest.mock("@cocalc/server/compute/provider", () => ({
   ...jest.requireActual("@cocalc/server/compute/provider"),
   getProviderComputeRegions: async () => new Set(["us-west1"]),
@@ -286,6 +290,21 @@ test("what can't have one is refused, and nothing is made", async () => {
     ],
   ] as [object, string][]) {
     await expect(create(overrides)).rejects.toThrow(why);
+  }
+  expect(await count("compute_vms")).toBe(0);
+});
+
+test("an agent can't create one, with or without a time at which it is deleted", async () => {
+  const project_id = randomUUID();
+  const agent = {
+    account_id: undefined,
+    project_id,
+    agent_auth: { project_id, account_id: owner, token_fingerprint: "f" },
+  };
+  for (const ttl_minutes of [undefined, 60]) {
+    await expect(create({ ...agent, ttl_minutes })).rejects.toThrow(
+      "its owner has to do that",
+    );
   }
   expect(await count("compute_vms")).toBe(0);
 });
