@@ -42,6 +42,23 @@ export function isPidAlive(pid?: number | null): boolean {
   }
 }
 
+// How long a sign of life from before the boot has to stay the last one. The
+// boot's time is the clock's minus the uptime, so it moves with the clock: once
+// that is set forward, the last sign of a worker that runs can seem to be from
+// before the boot, until it gives the next one.
+export const BEFORE_BOOT_CONFIRM_MS = 60_000;
+const beforeBootSince = new Map<string, number>();
+
+/** Whether this has been the worker's last sign of life for so long already,
+ * by a clock that nobody sets. */
+function staysBeforeBoot(worker: string, now: number): boolean {
+  const since = beforeBootSince.get(worker);
+  if (since != null) return now - since >= BEFORE_BOOT_CONFIRM_MS;
+  if (beforeBootSince.size >= 1000) beforeBootSince.clear();
+  beforeBootSince.set(worker, now);
+  return false;
+}
+
 /** Whether the process that a worker recorded is there: "same" if it certainly
  * is, "gone" if it certainly isn't, and "unknown" if some process has its
  * number, but it isn't known whether that is the worker's. */
@@ -57,13 +74,21 @@ export function workerProcessState(
     last_sign_at: number;
   },
   bootedAt: number | undefined = bootTimeMs(),
+  now: number = performance.now(),
 ): "same" | "gone" | "unknown" {
   if (!isPidAlive(pid)) return "gone";
-  // No process outlives a reboot, whatever has its number now.
-  if (last_sign_at > 0 && bootedAt && last_sign_at < bootedAt) return "gone";
   const startTime = pid_start_time_ticks
     ? processStartTimeTicks(pid as number)
     : undefined;
-  if (!startTime) return "unknown";
-  return startTime === pid_start_time_ticks ? "same" : "gone";
+  if (startTime && startTime !== pid_start_time_ticks) return "gone";
+  // No process outlives a reboot, whatever has its number and start now.
+  if (
+    last_sign_at > 0 &&
+    bootedAt &&
+    last_sign_at < bootedAt &&
+    staysBeforeBoot(`${pid}:${pid_start_time_ticks}:${last_sign_at}`, now)
+  ) {
+    return "gone";
+  }
+  return startTime ? "same" : "unknown";
 }
