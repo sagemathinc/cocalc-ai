@@ -1104,7 +1104,7 @@ async function harnessKilledFailure({
     memoryAfter.limitBytes ?? memoryBefore.limitBytes,
   );
   const next = resumable
-    ? "It is being resumed automatically."
+    ? "CoCalc will try to resume it automatically."
     : ended
       ? "It was already resumed automatically once, so it was not resumed again. Send a message to continue."
       : "It was already resumed automatically once, so it was not resumed again. Check what is using memory before trying again.";

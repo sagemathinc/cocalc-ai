@@ -42,7 +42,7 @@ describe("harness killed mid-turn", () => {
       readMemory: async () => ({ oomKills: 4, limitBytes: 16e9 }),
     });
     expect(failure?.message).toBe(
-      `Claude was stopped because this project ran out of memory (its limit is 16 GB), most likely from a memory-heavy command it was running. It is being resumed automatically. ${diagnostic}`,
+      `Claude was stopped because this project ran out of memory (its limit is 16 GB), most likely from a memory-heavy command it was running. CoCalc will try to resume it automatically. ${diagnostic}`,
     );
     const directive = failureRecoveryDirective(
       "acp_harness_killed",
@@ -85,7 +85,7 @@ describe("harness killed mid-turn", () => {
       readMemory: async () => ({}),
     });
     expect(failure?.message).toBe(
-      `Claude was cut off: its program ended while it was working. CoCalc had received no Stop. It is being resumed automatically. ${diagnostic}`,
+      `Claude was cut off: its program ended while it was working. CoCalc had received no Stop. CoCalc will try to resume it automatically. ${diagnostic}`,
     );
     expect(
       failureRecoveryDirective("acp_harness_killed", failure?.detail),

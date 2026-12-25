@@ -151,7 +151,8 @@ describe("a Stop with the message id that the page sends, after the agent's prog
       session_id: "claude-session",
       owner_instance_id: lease.owner_instance_id,
       pid: 1,
-    } as any);
+      approver_account_id: makeRequest().account_id,
+    });
     setSessionOpenTurn("claude-session", "ended");
     turns.finalizeAcpTurnLease({ ...lease, state: "error" });
     if (recorded) record(op_id);
