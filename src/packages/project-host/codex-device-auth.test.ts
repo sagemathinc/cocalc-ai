@@ -146,6 +146,11 @@ describe("codex device auth", () => {
       for (let i = 0; i < 5; i++)
         await new Promise((resolve) => setTimeout(resolve, 5));
     };
+    // That can take longer than any fixed time, so wait for the release itself.
+    const leaseReleased = async () => {
+      while (releaseCodexDeviceAuthLeaseMock.mock.calls.length == 0)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    };
     beforeEach(async () => {
       // earlier tests' cleanups (real fs) finish first
       await flush();
@@ -209,6 +214,7 @@ describe("codex device auth", () => {
         state: "completed",
         credentialId: "cred-1",
       });
+      await leaseReleased();
       expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
     });
 
@@ -231,6 +237,7 @@ describe("codex device auth", () => {
       });
       expect(verify).not.toHaveBeenCalled();
       expect(pushSubscriptionAuthToRegistryMock).not.toHaveBeenCalled();
+      await leaseReleased();
       expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
     });
 
@@ -246,6 +253,7 @@ describe("codex device auth", () => {
       expect(releaseCodexDeviceAuthLeaseMock).not.toHaveBeenCalled();
       settled.resolve({ code: null, signal: "SIGTERM" });
       await flush();
+      await leaseReleased();
       expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
     });
 
@@ -329,6 +337,7 @@ describe("codex device auth", () => {
       // cleaned up once the run is settled
       first.settled.resolve({ code: null, signal: "SIGTERM" });
       await flush();
+      await leaseReleased();
       expect(releaseCodexDeviceAuthLeaseMock).toHaveBeenCalledTimes(1);
     });
 
