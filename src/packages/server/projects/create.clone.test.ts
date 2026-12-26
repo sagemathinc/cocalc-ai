@@ -588,15 +588,66 @@ describe("projects.createProject clone routing", () => {
       );
     });
 
-    it("sends the default along to the bay of the host", async () => {
+    it("lets the bay of the host choose, and sends only a named image", async () => {
       getDefaultRootfsWithoutNetworkMock.mockResolvedValue(CATALOG_DEFAULT);
       resolveHostBayMock.mockResolvedValue({ bay_id: "bay-7", epoch: 1 });
       const createProject = (await import("./create")).default;
       await createProject({ account_id: ACCOUNT_ID });
-      expect(remoteCreateMock.mock.calls[0][0].options).toMatchObject({
+      const filledIn = remoteCreateMock.mock.calls[0][0].options;
+      expect(filledIn.rootfs_image).toBeUndefined();
+      expect(filledIn.rootfs_image_id).toBeUndefined();
+
+      await createProject({
+        account_id: ACCOUNT_ID,
         rootfs_image: CATALOG_ROOTFS_IMAGE,
         rootfs_image_id: CATALOG_ROOTFS_IMAGE_ID,
       });
+      expect(remoteCreateMock.mock.calls[1][0].options).toMatchObject({
+        rootfs_image: CATALOG_ROOTFS_IMAGE,
+        rootfs_image_id: CATALOG_ROOTFS_IMAGE_ID,
+      });
+    });
+
+    it("uses this bay's default for a project from another bay", async () => {
+      getDefaultRootfsWithoutNetworkMock.mockResolvedValue(CATALOG_DEFAULT);
+      const { createProjectOnOwningBay } = await import("./create");
+      await createProjectOnOwningBay(creationRequest());
+      expect(getDefaultRootfsWithoutNetworkMock).toHaveBeenCalledTimes(1);
+      expect(insertedImage()).toEqual(CATALOG_DEFAULT);
+    });
+
+    it("goes on without the default if the account may not select it", async () => {
+      const refused = {
+        image: CATALOG_ROOTFS_IMAGE,
+        image_id: "not-in-this-catalog",
+      };
+      getDefaultRootfsWithoutNetworkMock.mockResolvedValue(refused);
+      const createProject = (await import("./create")).default;
+      await createProject({ account_id: ACCOUNT_ID });
+      // the row, the image state and what the host gets: neither name nor id
+      expect(insertedImage()).toEqual({ image: "", image_id: null });
+      expect(initializeProjectRootfsStatesMock).toHaveBeenCalledTimes(1);
+      const state = initializeProjectRootfsStatesMock.mock.calls[0][0];
+      expect(state.image || null).toBeNull();
+      expect(state.image_id ?? null).toBeNull();
+      expect(hostControlCreateProjectMock).toHaveBeenCalledTimes(1);
+      expect(
+        JSON.stringify(hostControlCreateProjectMock.mock.calls[0]),
+      ).not.toMatch(new RegExp(`${refused.image}|${refused.image_id}`));
+
+      queryMock.mockClear();
+      await expect(
+        createProject({
+          account_id: ACCOUNT_ID,
+          rootfs_image: refused.image,
+          rootfs_image_id: refused.image_id,
+        }),
+      ).rejects.toThrow();
+      expect(
+        queryMock.mock.calls.some(([sql]) =>
+          sql.startsWith("INSERT INTO projects "),
+        ),
+      ).toBe(false);
     });
 
     it("stays without one if there is no such default", async () => {
