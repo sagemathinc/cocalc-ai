@@ -8,6 +8,10 @@ import {
   getAnthropicAccountCredential,
   touchAnthropicAccountCredential,
 } from "./anthropic-credential-relay";
+import {
+  CredentialAccessError,
+  CredentialRevokedError,
+} from "./credential-http-relay";
 
 jest.mock("@cocalc/conat/hub/call-hub", () => ({
   __esModule: true,
@@ -75,6 +79,28 @@ test("fails closed on malformed IDs and wrong provider profiles", async () => {
   });
   await expect(getAnthropicAccountCredential(binding)).rejects.toThrow(
     "unavailable or revoked",
+  );
+});
+
+test("tells a revoked key from a lookup that failed", async () => {
+  mockCallHub.mockResolvedValueOnce(undefined);
+  await expect(getAnthropicAccountCredential(binding)).rejects.toBeInstanceOf(
+    CredentialRevokedError,
+  );
+  mockCallHub.mockRejectedValueOnce(Error("timeout"));
+  await expect(
+    getAnthropicAccountCredential(binding),
+  ).rejects.not.toBeInstanceOf(CredentialRevokedError);
+});
+
+test("tells the hub's refusal for this project from a lookup that failed", async () => {
+  mockCallHub.mockRejectedValueOnce(
+    Error(
+      "host is not authorized for this credential project - callHub: name='n'",
+    ),
+  );
+  await expect(getAnthropicAccountCredential(binding)).rejects.toBeInstanceOf(
+    CredentialAccessError,
   );
 });
 

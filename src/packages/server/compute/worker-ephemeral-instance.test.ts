@@ -317,14 +317,17 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
         ...overrides.metadata,
       },
     });
-  const work = (action: "stop" | "reconcile" | "delete") =>
-    handleComputeWork({
+  const work = (action: "stop" | "reconcile" | "delete") => {
+    // (written before a delete is queued)
+    if (action === "delete") vmRow = { ...vmRow, desired_state: "deleted" };
+    return handleComputeWork({
       id: "w",
       resource_kind: "vm",
       resource_id: vmRow.id,
       action,
       idempotency_key: `${action}-1`,
     } as any);
+  };
 
   // the reconcile path: the server is already gone
   for (const action of ["stop", "reconcile"] as const) {
@@ -395,7 +398,11 @@ describe("the projects' SSH config of a VM that stops and starts", () => {
       state: "ready",
       metadata: { ssh_config: "unknown", sync_failures: 1 },
     });
-    // retried, until the project was restarted
+    // it says what is missing, not that a restart would bring it
+    expect(mockGrants[0].error).toBe(
+      "the project didn't confirm that it noted the VM as stopped",
+    );
+    // retried, until the project confirms it
     mockGrants[0].updated_at = new Date(Date.now() - 61_000);
     await work("reconcile");
     expect(mockGrants[0].metadata.sync_failures).toBe(2);

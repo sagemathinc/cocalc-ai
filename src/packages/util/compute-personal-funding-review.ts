@@ -35,6 +35,8 @@ export interface PersonalVmApprovalReview {
     size_gb: number;
     hourly_usd: string;
     storage_delete_at?: string;
+    /** instead of storage_delete_at: nothing deletes it then (EARLIER_VOLUME_RULE) */
+    charged_until?: string;
   }[];
 }
 

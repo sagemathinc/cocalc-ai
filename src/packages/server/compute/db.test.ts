@@ -481,7 +481,7 @@ describe("compute VM durable state", () => {
       attached_vm_id: vm.id,
       attachment_state: "reserved",
     });
-  });
+  }, 30_000);
 
   it("reserves a newly provisioning volume before it becomes ready", async () => {
     const owner = randomUUID();

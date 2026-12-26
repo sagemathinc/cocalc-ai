@@ -457,6 +457,32 @@ lineReader.on("line", (line) => {
           },
         });
       }
+      if (text === "retries") {
+        // Claude Code sends a failed model request again by itself.
+        const sdk = (sdkMessage, sessionId = "fixture-session") =>
+          send({
+            method: "_claude/sdkMessage",
+            params: { sessionId, message: sdkMessage },
+          });
+        const retry = {
+          type: "system",
+          subtype: "api_retry",
+          attempt: 2,
+          max_retries: 10,
+          retry_delay_ms: 8000.4,
+          error_status: 529,
+          error: "overloaded",
+          private: "private detail",
+        };
+        sdk(retry);
+        sdk({ ...retry, attempt: 3, error_status: null, error: "secret text" });
+        sdk({ ...retry, subtype: "other" });
+        sdk({ ...retry, attempt: "4" });
+        sdk(null);
+        sdk({ ...retry, attempt: 5 }, "another-session");
+        update("Answered.");
+        return result(message.id, { stopReason: "end_turn" });
+      }
       if (text === "limit-rejected" || text === "limit-warning") {
         // Claude reports the credential's limits with the turn, then fails
         // the prompt with a generic internal error (as for a weekly limit).
@@ -774,6 +800,31 @@ lineReader.on("line", (line) => {
           id: message.id,
           error: { code: -32000, message: "secret rejection details" },
         });
+      // As the Claude adapter reports a 5xx that outlasted its own retries.
+      if (text === "reject-server_error" || text === "reject-overloaded") {
+        // The turn had already run a tool: only its last request failed.
+        send({
+          method: "session/update",
+          params: {
+            sessionId: "fixture-session",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "before-reject",
+              title: "Send the report",
+              kind: "execute",
+              status: "completed",
+            },
+          },
+        });
+        return send({
+          id: message.id,
+          error: {
+            code: -32603,
+            message: "Internal error: API Error: 503 secret detail",
+            data: { errorKind: text.slice("reject-".length) },
+          },
+        });
+      }
       if (text === "killed") {
         // As the Claude adapter reports its child being OOM-killed.
         process.stderr.write(
@@ -810,6 +861,18 @@ lineReader.on("line", (line) => {
       if (text === "wrong-session") {
         update("wrong", "another-session");
         return;
+      }
+      if (text === "sigterm" || text === "cancels-itself") {
+        // claude-agent-acp ended by SIGTERM in the middle of a tool call: it
+        // cancels its turn, cleans up and exits with 0. Or it cancels a turn
+        // for another reason, and goes on.
+        update("working");
+        process.once("SIGTERM", () => {
+          result(message.id, { stopReason: "cancelled" });
+          setTimeout(() => process.exit(0), 100);
+        });
+        if (text === "sigterm") return process.kill(process.pid, "SIGTERM");
+        return result(message.id, { stopReason: "cancelled" });
       }
       if (text === "hang") {
         pendingPrompt = message.id;

@@ -44,6 +44,12 @@ export function assertCodexFundingModelReady({
 }): void {
   const preference = config.paymentSource ?? "auto";
   if (paymentSource.source === "none") {
+    if (preference === "subscription")
+      throw new Error(
+        paymentSource.subscriptions?.length
+          ? "Choose which ChatGPT subscription this chat uses, then send again."
+          : "No ChatGPT plan is connected. Connect one, then send again.",
+      );
     throw new Error(
       paymentSource.unavailableReason ||
         "Sign in with ChatGPT (or add an OpenAI API key) in Settings → AI before starting this turn.",

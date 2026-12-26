@@ -55,10 +55,6 @@ jest.mock("@cocalc/frontend/webapp-client", () => ({
     },
   },
 }));
-jest.mock("@cocalc/frontend/project/compute-vms", () => ({
-  providerErrorSummary: (error: string) =>
-    /no capacity/i.test(error) ? "No capacity for this machine" : "failed",
-}));
 jest.mock("@cocalc/frontend/auth/fresh-auth", () => ({
   useFreshAuthAction: () => ({
     runFreshAuthAction: async (fn) => {
@@ -396,6 +392,21 @@ it("says why a start failed", async () => {
     await screen.findByRole("button", { name: /No capacity for this machine/ }),
   );
   expect(await screen.findByText(/no capacity for gpu-1x/)).toBeInTheDocument();
+});
+
+it("says in plain words why the VM failed, with the error itself as a detail", async () => {
+  const user = userEvent.setup();
+  const error =
+    "could not start after 5 attempts: Error: SSH readiness timed out: Error: connect ETIMEDOUT 192.0.2.1:22";
+  (listKernelVms as jest.Mock).mockResolvedValue([{ ...vm("stopped"), error }]);
+  render(<RemoteKernelVm project_id="p" kernel="reflect-hs2" />);
+  await user.click(
+    await screen.findByRole("button", { name: /CoCalc can't reach this VM/ }),
+  );
+  expect(await screen.findByText(/couldn't connect to it/)).toBeInTheDocument();
+  const details = screen.getByText("Technical details").closest("details")!;
+  expect(details).not.toHaveAttribute("open");
+  expect(details).toHaveTextContent(error);
 });
 
 it("(control) shows no failure for a VM that was simply stopped", async () => {
@@ -779,6 +790,20 @@ describe("the run gate", () => {
     }
   });
 
+  it("doesn't call a stop because of the Spot price a failed start", async () => {
+    const error =
+      "Nebius stopped this Spot VM because its spot price rose above this VM's cap.";
+    const { run } = gated({ ...vm("stopped"), error });
+    await screen.findByRole("button", { name: /its Spot price/ });
+    void run();
+    const dialog = await screen.findByRole("dialog", {
+      name: "hs2 is stopped",
+    });
+    expect(dialog).toHaveTextContent("Stopped because of its Spot price.");
+    expect(dialog).toHaveTextContent(error);
+    expect(dialog).not.toHaveTextContent("last start failed");
+  });
+
   it("drops held runs when the kernel changes", async () => {
     const { view, run } = gated(vm("stopped"));
     await screen.findByText("VM stopped");
@@ -1064,6 +1089,10 @@ describe("the run gate", () => {
         expect(await settled(run())).toBe(false);
         expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
           expect.stringContaining("Restart the kernel"),
+        );
+        // restarting the project may not change anything about it
+        expect(actions.set_kernel_error).not.toHaveBeenCalledWith(
+          expect.stringMatching(/restart\w* the project/i),
         );
         await pass(20_000);
       }

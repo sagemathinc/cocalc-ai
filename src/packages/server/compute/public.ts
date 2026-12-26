@@ -36,11 +36,13 @@ export function publicComputeVmMetadata(
     pending_alerts: _pendingAlerts,
     delivered_alerts: _deliveredAlerts,
     provider_create: _providerCreate,
+    cloud_home_server_scope: _cloudHomeServerScope,
     conflicting_instances: _conflictingInstances,
     pending_stop_settlement: _pendingStopSettlement,
     unconfirmed_stop: _unconfirmedStop,
     unconfirmed_delete: _unconfirmedDelete,
     delete_requested: _deleteRequested,
+    delete_unsent: _deleteUnsent,
     provider_deleted_at: _providerDeletedAt,
     billing,
     runtime,
@@ -49,6 +51,7 @@ export function publicComputeVmMetadata(
   if (billing != null && typeof billing === "object") {
     const {
       course_funding: _courseFunding,
+      past_course_funding: _pastCourseFunding,
       // what its owner's account can't pay for, and what they were told about it
       enforcement: _enforcement,
       ...publicBilling

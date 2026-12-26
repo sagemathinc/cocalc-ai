@@ -45,7 +45,10 @@ import {
   resizeVolume,
   setVolumeFundingMode,
 } from "@cocalc/server/conat/api/compute";
-import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
+import {
+  estimateDedicatedHostRate,
+  reconcileDedicatedHostPurchaseSessionForAccount,
+} from "@cocalc/server/project-host/spend";
 
 jest.setTimeout(60_000);
 
@@ -457,6 +460,219 @@ describe("a rate change re-rates only from the change (through the resize API)",
     expect(rows[0].cost).toBeCloseTo(1.44, 2);
     expect(rows[1]).toMatchObject({ rate: 0.72 });
     near(rows[1].start_ago, 0);
+  });
+});
+
+describe("a new volume whose first charge can't be opened", () => {
+  // (created an hour ago, not ready yet)
+  const created = async (funding_mode: "account-prepaid" | "site-funded") => {
+    const v = await volume(funding_mode, new Date(Date.now() - HOUR));
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=NULL,billing_updated_at=NULL,billing_state='pending' WHERE id=$1",
+      [v.id],
+    );
+    return v;
+  };
+  const down = () => {
+    throw new Error("home bay unreachable");
+  };
+
+  it("is charged from when that works again, and not for the time before", async () => {
+    const { id } = await created("account-prepaid");
+    (
+      reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(down);
+    await expect(work(id, "provision_volume")).rejects.toThrow("unreachable");
+    expect(await purchases(id)).toHaveLength(0);
+    // (ready for 3 hours when the sweep finds it)
+    const ready = new Date(Date.now() - 3 * HOUR);
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2 WHERE id=$1 AND ready_at IS NOT NULL",
+      [id, ready],
+    );
+    await sweep(id);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    near(rows[0].start_ago, 0);
+    expect(rows[0].end_ago).toBeNull();
+    expect((await row(id)).billing_state).toBe("storage");
+    // (nothing is left to do)
+    expect(await sweep(id)).toEqual([]);
+  });
+
+  it("begins once: if only the reply was lost, the charge that there is goes on", async () => {
+    const { id } = await owing(3);
+    const reconcileSession =
+      reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock;
+    const really = reconcileSession.getMockImplementation()!;
+    reconcileSession.mockImplementationOnce(async (opts) => {
+      await really(opts);
+      return down();
+    });
+    await expect(reconcile(id, "account-prepaid")).rejects.toThrow(
+      "unreachable",
+    );
+    await getPool().query(
+      `UPDATE purchases SET period_start=period_start-interval '1 hour'
+        WHERE description->>'host_id'=$1`,
+      [id],
+    );
+    await sweep(id);
+    const rows = await purchases(id);
+    expect(rows).toHaveLength(1);
+    near(rows[0].start_ago, 3600);
+    expect((await row(id)).billing_state).toBe("storage");
+  });
+
+  it("is never charged, if it is deleted before that works", async () => {
+    const { id } = await created("account-prepaid");
+    (
+      reconcileDedicatedHostPurchaseSessionForAccount as jest.Mock
+    ).mockImplementationOnce(down);
+    await expect(work(id, "provision_volume")).rejects.toThrow("unreachable");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2,desired_state='deleted' WHERE id=$1",
+      [id, new Date(Date.now() - 3 * HOUR)],
+    );
+    await work(id, "delete_volume");
+    expect(await purchases(id)).toHaveLength(0);
+    expect((await row(id)).billing_state).toBe("closed");
+  });
+
+  // (ready for `hours`, and its first charge couldn't be opened)
+  const owing = async (hours: number) => {
+    const v = await created("account-prepaid");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2 WHERE id=$1",
+      [v.id, new Date(Date.now() - hours * HOUR)],
+    );
+    return v;
+  };
+
+  it("can be switched to another funding, which is charged from then", async () => {
+    const { id } = await owing(3);
+    await switchTo(id, "account-postpaid");
+    const rows = await purchases(id);
+    expect(rows.map(({ lane }) => lane)).toEqual(["credit"]);
+    near(rows[0].start_ago, 0);
+    expect((await row(id)).billing_state).toBe("storage");
+  });
+
+  it("can grow, and is charged for its size from when the charge begins", async () => {
+    const { id, owner } = await owing(3);
+    expect(await resize(id, owner, 20, rate("0.72"))).toContain(
+      "resize_volume",
+    );
+    await sweep(id);
+    const rows = await purchases(id);
+    expect(rows.at(-1)).toMatchObject({ rate: 0.72, end_ago: null });
+    for (const { start_ago } of rows) near(start_ago, 0);
+  });
+
+  // (another funding was requested before it was ready, which is allowed)
+  const switchingEarly = async () => {
+    const { id } = await created("account-prepaid");
+    await beginComputeVolumeFundingTransition(id, "account-postpaid");
+    await getPool().query(
+      "UPDATE compute_volumes SET ready_at=$2 WHERE id=$1",
+      [id, new Date(Date.now() - 3 * HOUR)],
+    );
+    expect((await row(id)).billing_state).toBe("transitioning");
+    return id;
+  };
+
+  it("is charged from a switch requested before it was ready", async () => {
+    const id = await switchingEarly();
+    await sweep(id);
+    const rows = await purchases(id);
+    expect(rows.map(({ lane }) => lane)).toEqual(["credit"]);
+    near(rows[0].start_ago, 0);
+    expect(rows[0].end_ago).toBeNull();
+  });
+
+  it("is never charged, if its deletion comes before such a switch", async () => {
+    const id = await switchingEarly();
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+      [id],
+    );
+    await work(id, "delete_volume");
+    expect(await purchases(id)).toHaveLength(0);
+  });
+
+  it("is never charged, if it is deleted after it got another rate", async () => {
+    const { id } = await owing(3);
+    await getPool().query(
+      `UPDATE compute_volumes SET desired_state='deleted',
+         metadata=jsonb_set(metadata,'{billing,rate_since}',to_jsonb($2::text)) WHERE id=$1`,
+      [id, new Date(Date.now() - HOUR).toISOString()],
+    );
+    await work(id, "delete_volume");
+    expect(await purchases(id)).toHaveLength(0);
+    expect((await row(id)).billing_state).toBe("closed");
+  });
+
+  it("admins are told if it fails for an hour", async () => {
+    const [short, long] = [await owing(59 / 60), await owing(61 / 60)];
+    expect((await row(long.id)).billing_updated_at).toBeNull();
+    await enforceComputeVolumeFunding();
+    const told = (id: string) =>
+      (adminAlert as jest.Mock).mock.calls.filter(([a]: any[]) =>
+        `${a?.body}`.includes(id),
+      );
+    expect(told(short.id)).toEqual([]);
+    expect(told(long.id)).toHaveLength(1);
+    expect(told(long.id)[0][0].body).toMatch(/first charge/);
+  });
+
+  it.each([
+    "a switch was begun and dropped",
+    "a switch waits, without its time",
+    "a switch was asked for just now",
+  ])("admins are told of that also if %s", async (what) => {
+    const told = (id: string) =>
+      (adminAlert as jest.Mock).mock.calls.filter(([a]: any[]) =>
+        `${a?.body}`.includes(id),
+      );
+    for (const [hours, alerts] of [
+      [2, 1],
+      [0.5, 0],
+    ]) {
+      const { id } = await owing(hours);
+      if (what === "a switch was begun and dropped") {
+        (
+          spend.closeDedicatedHostPurchaseSessionForAccount as jest.Mock
+        ).mockImplementationOnce(down);
+        await expect(switchTo(id, "account-postpaid")).rejects.toThrow(
+          "unreachable",
+        );
+      } else {
+        await beginComputeVolumeFundingTransition(id, "account-postpaid");
+        if (what === "a switch waits, without its time") {
+          await getPool().query(
+            "UPDATE compute_volumes SET metadata=metadata #- '{billing,pending_since}' WHERE id=$1",
+            [id],
+          );
+        }
+      }
+      const { billing_state, billing_updated_at, metadata } = await row(id);
+      expect([billing_state, billing_updated_at]).toEqual([
+        "transitioning",
+        null,
+      ]);
+      expect(metadata.billing.pending_funding_mode ?? null).toBe(
+        what === "a switch was begun and dropped" ? null : "account-postpaid",
+      );
+      await enforceComputeVolumeFunding();
+      expect(told(id)).toHaveLength(alerts);
+      for (const [{ body }] of told(id)) expect(body).toMatch(/first charge/);
+    }
+  });
+
+  it("isn't charged before it is ready", async () => {
+    const { id } = await created("account-prepaid");
+    expect(await sweep(id)).toEqual([]);
+    expect(await purchases(id)).toHaveLength(0);
   });
 });
 
@@ -1383,6 +1599,10 @@ describe("a volume's whole history, each hour charged once", () => {
       [0.72, 8.64],
       [1.08, null],
     ]);
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+      [id],
+    );
     await work(id, "delete_volume");
     rows = await purchases(id);
     expect(rows.map((r) => r.cost)).toEqual([2.16, 8.64, 6.48]);

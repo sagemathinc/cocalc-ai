@@ -27,7 +27,8 @@ import {
 } from "./vm-personal-cutover";
 import { randomUUID } from "node:crypto";
 import { getLogger } from "@cocalc/backend/logger";
-import { payerApi } from "./vm-funding";
+import { hasCourseVmFunding, payerApi } from "./vm-funding";
+import { unmarkedVolume } from "./volume-funding";
 import {
   reservePersonalVmInTransaction,
   reservePersonalVolumeInTransaction,
@@ -38,6 +39,7 @@ import {
 } from "./approvals";
 import {
   normalizePersonalVmApprovalTerms,
+  requireStoppedVmTerms,
   registerVmPersonalFundingApprovalHandler,
 } from "./approval-personal";
 import type { PersonalVmApprovalReview } from "./approval-personal";
@@ -385,6 +387,7 @@ export function sameHomeVolumeReview(
         funding_action,
         funding_mode,
         storage_delete_at,
+        charged_until,
       }) => ({
         id,
         funding_epoch,
@@ -394,11 +397,34 @@ export function sameHomeVolumeReview(
         hourly_usd,
         funding_action: funding_action ?? "switch",
         funding_mode,
+        // (a review from an earlier version has either as storage_delete_at)
         storage_delete_at:
-          funding_action === "preserve" ? storage_delete_at : undefined,
+          funding_action === "preserve"
+            ? (storage_delete_at ?? charged_until)
+            : undefined,
       }),
     );
   return JSON.stringify(identity(a)) === JSON.stringify(identity(b));
+}
+
+/** Does the attached home volume get new funding together with its VM? If a course
+ * pays for it, or if it moved with the VM under an earlier approval, one that didn't say
+ * what happens afterwards. The new one does, for both. (Without new funding the VM
+ * couldn't start any more once that of the volume has ended.) */
+function movesWithVm(
+  vm: ComputeVmRow,
+  volume: ComputeVolumeRow | undefined,
+  { stopped_vm }: VmPersonalFundingTerms,
+): boolean {
+  const funding = volume?.metadata.billing.course_funding;
+  const source = funding?.binding?.source;
+  if (source?.kind !== "personal") return source?.kind === "course";
+  return (
+    stopped_vm === "kept" &&
+    unmarkedVolume(volume!) &&
+    source.consent_id ===
+      vm.metadata.billing.course_funding.binding.source.consent_id
+  );
 }
 
 export async function reviewVm(
@@ -444,8 +470,7 @@ export async function reviewVm(
   const egress = getManagedComputeProviderCapabilities(vm.provider).egressBilled
     ? (process.env.COCALC_COURSE_VM_EGRESS_RESERVE_USD ?? "1.00")
     : "0";
-  const changeVolumeFunding =
-    volume?.metadata.billing.course_funding?.binding?.source.kind === "course";
+  const changeVolumeFunding = movesWithVm(vm, volume, terms);
   const volumeQuote =
     volume && changeVolumeFunding
       ? quoteVmFundingAdmission(
@@ -524,9 +549,9 @@ export async function reviewVm(
                   ).toISOString(),
                 }
               : volume.metadata.billing.course_funding?.binding
-                    ?.storage_delete_at
+                    ?.storage_delete_at && unmarkedVolume(volume)
                 ? {
-                    storage_delete_at:
+                    charged_until:
                       volume.metadata.billing.course_funding.binding
                         .storage_delete_at,
                   }
@@ -543,6 +568,7 @@ export async function previewPersonalVmFunding(
 ): Promise<VmPersonalFundingPreview> {
   await assertFundingPayerHomeBay(account);
   const terms = normalize(input);
+  requireStoppedVmTerms(terms);
   const review = await resolvePersonalVmReview(account, terms);
   const policy = await withFundingAccountTransaction(account, (db) =>
     getComputeFundingPolicyInTransaction(db, {
@@ -553,6 +579,7 @@ export async function previewPersonalVmFunding(
   return {
     terms,
     hourly_usd: review.hourly_usd,
+    stopped_hourly_usd: review.stopped_hourly_usd,
     protected_storage_usd: review.protected_storage_usd,
     egress_cap_usd: review.egress_cap_usd,
     available_usd: policy.available_backing_usd,
@@ -586,9 +613,12 @@ async function resolvePersonalVmReview(
 export function initVmPersonalFundingApprovalHandler(): void {
   if (registered) return;
   registerVmPersonalFundingApprovalHandler({
-    resolveReview: async ({ payer_account_id, terms }) =>
-      resolvePersonalVmReview(payer_account_id, normalize(terms)),
+    resolveReview: async ({ payer_account_id, terms }) => {
+      requireStoppedVmTerms(terms);
+      return await resolvePersonalVmReview(payer_account_id, normalize(terms));
+    },
     apply: async ({ db, payer_account_id, intent_id, terms, review }) => {
+      requireStoppedVmTerms(terms);
       // Approval records consent, not service. Remote resource changes are
       // fenced at handoff; no inter-bay call may run under this account lock.
       const current =
@@ -892,11 +922,8 @@ export async function processVmPersonalFundingHandoffs(): Promise<void> {
             exposureBudget,
           );
           const volume = await reviewedHomeVolume(vm, consent.terms, db);
-          let home: Parameters<typeof installPersonalVmFunding>[5];
-          if (
-            volume?.metadata.billing.course_funding?.binding?.source.kind ===
-            "course"
-          ) {
+          let home: Parameters<typeof installPersonalVmFunding>[6];
+          if (volume && movesWithVm(vm, volume, consent.terms)) {
             const volumeUntil = new Date(
               Math.min(
                 cutover.valueOf() + 25 * 60_000,
@@ -919,6 +946,7 @@ export async function processVmPersonalFundingHandoffs(): Promise<void> {
             db,
             vm,
             binding,
+            consent.terms,
             consent.handoff_operation_id!,
             cutover,
             home,
@@ -970,7 +998,9 @@ async function closeEndedPersonalConsents(): Promise<void> {
               ? ""
               : "AND (a.home_bay_id IS NULL OR BTRIM(a.home_bay_id)='' OR a.home_bay_id=$1)"
           })
-      AND (v.desired_state='deleted' OR v.deleted_at IS NOT NULL OR (c.terms->>'ends_at')::timestamptz<=clock_timestamp())
+      AND (v.desired_state='deleted' OR v.deleted_at IS NOT NULL OR (c.terms->>'ends_at')::timestamptz<=clock_timestamp()
+        -- (its VM has stopped since, and is an ordinary one: personal-stopped.ts)
+        OR (c.state='active' AND v.metadata#>'{billing,course_funding}' IS NULL))
     ORDER BY c.id LIMIT 20`,
     [getConfiguredBayId(), closedConsentCursor],
   );
@@ -999,7 +1029,9 @@ async function closeEndedPersonalConsents(): Promise<void> {
             [
               consent.id,
               consent.version,
-              (vm.desired_state === "deleted" || vm.deleted_at != null) &&
+              (vm.desired_state === "deleted" ||
+                vm.deleted_at != null ||
+                (consent.state === "active" && !hasCourseVmFunding(vm))) &&
                 !retainedVolumes.length,
             ],
           );

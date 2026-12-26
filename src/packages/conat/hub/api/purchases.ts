@@ -139,6 +139,8 @@ export interface MembershipUsageLimits {
   sensor_max_active_watchers_per_agent?: number;
   agent_memory_max_notes?: number;
   agent_memory_max_mb?: number;
+  cloud_home_max_volumes?: number;
+  cloud_home_max_gb?: number;
   blob_account_total_bytes?: number;
   blob_account_count?: number;
   blob_project_total_bytes?: number;
@@ -248,6 +250,8 @@ export interface AccountUsageLimitOverrides {
   sensor_max_active_watchers_per_agent?: NumericLimitRule;
   agent_memory_max_notes?: NumericLimitRule;
   agent_memory_max_mb?: NumericLimitRule;
+  cloud_home_max_volumes?: NumericLimitRule;
+  cloud_home_max_gb?: NumericLimitRule;
   blob_account_total_bytes?: NumericLimitRule;
   blob_account_count?: NumericLimitRule;
   blob_project_total_bytes?: NumericLimitRule;

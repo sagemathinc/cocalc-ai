@@ -42,6 +42,7 @@ import {
 import { createProjectCliTokenLease } from "../codex/codex-project";
 import { startProviderRelaySession } from "../codex/site-funded-proxy";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
+import { CredentialRevokedError } from "./credential-http-relay";
 import {
   getAnthropicAccountCredential,
   touchAnthropicAccountCredential,
@@ -1252,6 +1253,25 @@ describe("launchClaudeInProject", () => {
       expect(await policy.credentialValue()).toBe(`Bearer ${REAL_TOKEN}`);
       spy.mockReturnValue(now + 61_000);
       await expect(policy.credentialValue()).rejects.toThrow(/revoked/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("never sends the old token when the recheck fails, and tells why it failed", async () => {
+    await launchClaudeInProject(binding, conversation);
+    const policy = (startProviderRelaySession as jest.Mock).mock.calls[0][0];
+    const now = Date.now();
+    const spy = jest.spyOn(Date, "now").mockReturnValue(now + 61_000);
+    try {
+      const lookup = getClaudeSubscriptionCredential as jest.Mock;
+      for (const err of [Error("timeout"), new CredentialRevokedError()]) {
+        lookup.mockRejectedValue(err);
+        // the same error, so the relay can answer each case differently
+        await expect(policy.credentialValue()).rejects.toBe(err);
+      }
+      lookup.mockResolvedValue({ payload: `token:${REAL_TOKEN}` });
+      expect(await policy.credentialValue()).toBe(`Bearer ${REAL_TOKEN}`);
     } finally {
       spy.mockRestore();
     }

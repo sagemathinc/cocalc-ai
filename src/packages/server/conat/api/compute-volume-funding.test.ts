@@ -13,10 +13,16 @@ import { insertComputeVolume } from "@cocalc/server/compute/volume-db";
 import { enqueueComputeWork } from "@cocalc/server/compute/db";
 import { assertDedicatedHostAdmissionForAccount } from "@cocalc/server/project-host/admission";
 import { requireDangerousSessionAuth } from "./dangerous-session-auth";
-import { getComputeVmConfig } from "@cocalc/server/compute/config";
+import {
+  getComputeVmConfig,
+  getCourseRetentionSettings,
+} from "@cocalc/server/compute/config";
 import { getCatalog as getHostCatalog } from "./hosts";
 import { estimateDedicatedHostRate } from "@cocalc/server/project-host/spend";
 
+jest.mock("@cocalc/server/compute/funding/course-retention", () => ({
+  addRetentionDates: async () => {},
+}));
 jest.mock("@cocalc/server/compute/config");
 jest.mock("@cocalc/server/compute/provider");
 jest.mock("@cocalc/server/compute/db");
@@ -57,7 +63,7 @@ const request = {
   size_gb: 93,
   idempotency_key: "volume-operation",
   funding_source: source,
-  accept_course_retention: true,
+  accept_course_retention: 2,
 };
 const api = initHubApi(async ({ name, args }) => {
   const transformed = await transformArgs({ name, args, account_id: student });
@@ -75,6 +81,9 @@ beforeEach(() => {
     max_volume_gb: 1024,
     max_volumes_per_account: 10,
   } as any);
+  jest
+    .mocked(getCourseRetentionSettings)
+    .mockResolvedValue({ enabled: true, days: 30, alert_usd: 25 });
   jest.mocked(estimateDedicatedHostRate).mockResolvedValue({
     hourly_cost_usd: "0.01",
     pricing_snapshot: { provider: "nebius" },
@@ -126,6 +135,7 @@ it("the authenticated volume caller reserves the selected course source without 
           course_funding: expect.objectContaining({
             source,
             retention_agreement: expect.objectContaining({
+              version: 2,
               accepted_by: student,
               max_grace_hours: 72,
               independent_of_vm: true,
@@ -152,15 +162,30 @@ it("the authenticated volume caller reserves the selected course source without 
     }),
   );
 });
-it.each([false, undefined])(
-  "rejects creation without explicit independent retention acknowledgment (%s)",
+// true is what a page or CLI from before these terms sends. It showed others.
+it.each([true, false, undefined, 1, "2", 3])(
+  "refuses a request that doesn't say that the current terms were shown (%p)",
   async (accept) => {
     await expect(
-      api.createVolume({ ...request, accept_course_retention: accept }),
-    ).rejects.toThrow(/independent course-funded storage policy/);
+      api.createVolume({ ...request, accept_course_retention: accept as any }),
+    ).rejects.toThrow(/Reload the page, or upgrade the CoCalc CLI/);
     expect(insertComputeVolume).not.toHaveBeenCalled();
   },
 );
+it("makes no course volume while the site doesn't limit how long it keeps them", async () => {
+  const off = { enabled: false, days: 30, alert_usd: 25 };
+  jest.mocked(getCourseRetentionSettings).mockResolvedValue(off);
+  await expect(api.createVolume(request)).rejects.toThrow("are turned off");
+  expect(insertComputeVolume).not.toHaveBeenCalled();
+  jest.mocked(getHostCatalog).mockResolvedValue({ entries: [] } as any);
+  expect(
+    (await getCatalog({ account_id: student })).sponsored_home_volumes,
+  ).toBe(false);
+  // the student's own volume doesn't depend on it
+  await expect(
+    api.createVolume({ ...request, funding_source: undefined }),
+  ).rejects.toThrow("No personal payment");
+});
 it("does not queue provider work when payer reservation fails", async () => {
   jest
     .mocked(reserveCourseVolume)
