@@ -7779,12 +7779,14 @@ export async function listHostCloudOrphans({
       "cloud orphan inspection is only supported for cloud hosts",
     );
   }
-  const instances = await listCloudOrphanInstances(normalizedProvider);
+  const { orphans: instances, regions_without_answer } =
+    await listCloudOrphanInstances(normalizedProvider);
   return {
     provider: normalizedProvider,
     refreshed_at: new Date().toISOString(),
     count: instances.length,
     instances,
+    ...(regions_without_answer.length ? { regions_without_answer } : {}),
   };
 }
 
@@ -11255,7 +11257,8 @@ export async function deleteHostInternal({
   await deleteHostInternalHelper({
     account_id,
     id,
-    loadOwnedHost,
+    // The rule of the order (deleteHost), checked again when it runs.
+    loadHostForDestructiveAction,
     normalizeProviderId,
     setHostDesiredStateInternal: async ({ id, desiredState }) =>
       await setHostDesiredState(id, desiredState),

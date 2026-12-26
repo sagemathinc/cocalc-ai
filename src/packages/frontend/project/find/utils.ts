@@ -134,3 +134,22 @@ export function getScopeContext(scopePath: string): FindScopeContext {
   }
   return { kind: "normal", homePath: scopePath || "/" };
 }
+
+// The lines of a listing.  When the listing was cut off, its last line may be
+// only part of a path, so it is dropped unless the newline is there.
+export function listingLines({
+  stdout,
+  truncated,
+}: {
+  stdout?: Buffer;
+  truncated?: boolean;
+}): string[] {
+  const lines = Buffer.from(stdout ?? "")
+    .toString()
+    .split("\n");
+  const last = lines.pop();
+  if (last && !truncated) {
+    lines.push(last);
+  }
+  return lines.filter(Boolean);
+}

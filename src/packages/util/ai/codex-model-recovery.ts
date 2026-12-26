@@ -19,7 +19,11 @@ export function codexModelRecoveryConfig(
     model,
     reasoning: undefined,
     serviceTier: "standard",
-    // A rejected ChatGPT request must never fall back to a paid API key.
-    paymentSource: "subscription",
+    // A rejected ChatGPT request must never fall back to a paid API key, nor
+    // move to another subscription than the one it was admitted with.
+    paymentSource:
+      config?.paymentSource === "subscription-credential"
+        ? "subscription-credential"
+        : "subscription",
   };
 }
