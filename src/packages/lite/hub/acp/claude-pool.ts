@@ -50,11 +50,28 @@ export function setClaudePoolPicker(next?: ClaudePoolPicker): void {
 export type ClaudePoolMarker = NonNullable<AcpRequest["harness_pool"]>;
 
 export class ClaudePoolEmptyError extends Error {
-  constructor() {
+  /** With the ids of the subscriptions Claude refuses, if there are any. */
+  constructor(reconnect: string[] = []) {
     super(
-      "Auto has no Claude subscription to use. Connect a Claude subscription, or add one to Auto, in this agent's payment settings.",
+      reconnect.length
+        ? claudePoolReconnectMessage(reconnect)
+        : "Auto has no Claude subscription to use. Connect a Claude subscription, or add one to Auto, in this agent's payment settings.",
     );
   }
+}
+
+/**
+ * How a chat's text names a subscription. All collaborators read the chat, and
+ * an agent that sent a message gets its error, so never the owner's name for
+ * it (often an email address): the owner's own browser shows that instead
+ * (frontend/chat/claude-subscription-ref.ts).
+ */
+export function claudeSubscriptionRef(credential_id: string): string {
+  return `Claude subscription ${credential_id.slice(0, 8)}`;
+}
+
+export function claudePoolReconnectMessage(reconnect: string[]): string {
+  return `Auto has no Claude subscription it can use: Claude refused the sign-in of ${reconnect.map(claudeSubscriptionRef).join(", ")}. Reconnect ${reconnect.length === 1 ? "it" : "one of them"} in this agent's payment settings.`;
 }
 
 function target(request: AcpRequest) {
@@ -114,7 +131,7 @@ function previousSubscription(request: AcpRequest): string | undefined {
 
 async function pick(
   request: AcpRequest,
-  extra: Pick<ClaudePoolPickRequest, "limited"> = {},
+  extra: Pick<ClaudePoolPickRequest, "limited" | "refused"> = {},
   current: string | undefined = requestSubscription(request),
 ): Promise<ClaudePoolPickResult> {
   const turn_costs = takeTurnCosts(request.account_id);
@@ -146,7 +163,7 @@ export async function admitClaudePoolTurn<T extends AcpRequest>(
     {},
     previousSubscription(request) ?? requestSubscription(request),
   );
-  if (result.empty) throw new ClaudePoolEmptyError();
+  if (result.empty) throw new ClaudePoolEmptyError(result.reconnect);
   // Nothing has room now: admit on the current subscription, else the one
   // with room first; dispatch then holds the turn until one has.
   const credential_id =
@@ -167,8 +184,9 @@ export interface ClaudePoolDispatch<T> {
   request: T;
   /** Shown in the turn's activity: the subscription it runs on. */
   event?: Extract<AcpStreamEvent, { type: "payment" }>;
-  /** Nothing has room: fail the turn as this limit, so it is held. */
-  hold?: TurnFailure;
+  /** No subscription can take it now: fail the turn as this, with this
+   * message, so it is held. */
+  hold?: { failure: TurnFailure; message: string };
 }
 
 /**
@@ -195,6 +213,15 @@ export async function dispatchClaudePoolTurn<T extends AcpRequest>(
     });
     return { request };
   }
+  // Held until one is reconnected, like a turn whose sign-in was refused.
+  if (result.empty && result.reconnect?.length)
+    return {
+      request,
+      hold: {
+        failure: { kind: "sign-in" },
+        message: claudePoolReconnectMessage(result.reconnect),
+      },
+    };
   if (result.empty) throw new ClaudePoolEmptyError();
   if (!result.credential_id) {
     const resets_at = result.hold_until
@@ -203,9 +230,12 @@ export async function dispatchClaudePoolTurn<T extends AcpRequest>(
     return {
       request,
       hold: {
-        kind: "limit",
-        scope: "credential",
-        ...(resets_at && Number.isFinite(resets_at) ? { resets_at } : {}),
+        failure: {
+          kind: "limit",
+          scope: "credential",
+          ...(resets_at && Number.isFinite(resets_at) ? { resets_at } : {}),
+        },
+        message: "Every Claude subscription in Auto is at its usage limit.",
       },
     };
   }
@@ -268,5 +298,75 @@ export async function claudePoolAfterLimit(
     return result.empty ? undefined : result;
   } catch {
     return;
+  }
+}
+
+/**
+ * Claude refused the sign-in of the subscription an Auto turn ran on: mark
+ * it, so Auto leaves it out until it is reconnected, and pick another to
+ * continue on (or learn when one has room, or that none is left). Undefined
+ * when this is not an Auto turn, or the home bay cannot answer or did not
+ * understand: then the turn is held until that subscription is reconnected,
+ * as for a pinned one.
+ */
+export async function claudePoolAfterRefusedSignIn(
+  request: AcpRequest,
+  failure: TurnFailure,
+  started_ms_ago?: number,
+): Promise<ClaudePoolPickResult | undefined> {
+  if (!request.harness_pool || failure.kind !== "sign-in") return;
+  if (!request.chat?.thread_id) return;
+  const refused =
+    failure.credential_id && isValidUUID(failure.credential_id)
+      ? {
+          credential_id: failure.credential_id,
+          ...(started_ms_ago != null ? { started_ms_ago } : {}),
+        }
+      : undefined;
+  try {
+    const result = await pick(request, refused ? { refused } : {});
+    // Back to the one Claude just refused only if it was reconnected since. A
+    // home bay from before `refused` may pick it again without knowing.
+    if (
+      refused &&
+      result.credential_id === refused.credential_id &&
+      !result.renewed
+    )
+      return;
+    return result.empty && !result.reconnect?.length ? undefined : result;
+  } catch {
+    return;
+  }
+}
+
+/**
+ * Claude refused the sign-in of the one subscription a conversation is set to:
+ * flag it, so its owner sees that in the payment settings and Auto leaves it
+ * out, without picking another one. Best effort. (A home bay from before
+ * `report_only` answers with a pick, which is not used.)
+ */
+export async function reportRefusedSignIn(
+  request: AcpRequest,
+  failure: TurnFailure,
+  started_ms_ago: number,
+): Promise<void> {
+  const credential = request.harness_credential;
+  if (
+    request.harness_pool ||
+    !request.chat?.thread_id ||
+    failure.kind !== "sign-in" ||
+    credential?.mode !== "account-subscription" ||
+    failure.credential_id !== credential.credentialId
+  )
+    return;
+  try {
+    await picker({
+      account_id: request.account_id,
+      target: target(request),
+      refused: { credential_id: credential.credentialId, started_ms_ago },
+      report_only: true,
+    });
+  } catch (err) {
+    logger.debug("could not report a refused sign-in", { err: `${err}` });
   }
 }

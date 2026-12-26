@@ -3,13 +3,22 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+
 import {
+  getRuntimePackagesNotInstalled,
   maybeActivateRuntimeUser,
   rewriteGroup,
   rewritePasswd,
   rewriteShadow,
   rewriteUbuntuAptSources,
 } from "./runtime-bootstrap";
+
+jest.mock("node:child_process", () => ({
+  ...jest.requireActual("node:child_process"),
+  spawn: jest.fn(),
+}));
 
 const runtime = {
   user: "user",
@@ -241,5 +250,79 @@ describe("runtime bootstrap writable state repair", () => {
       ),
       { mode: 0o644 },
     );
+  });
+
+  describe("with an image that lacks sudo", () => {
+    let present: Set<string>;
+    let commands: string[];
+    let installs: boolean;
+
+    beforeEach(() => {
+      const fs = require("node:fs/promises");
+      for (const name of ["mkdir", "chmod", "chown", "rm", "writeFile"]) {
+        jest.spyOn(fs, name).mockResolvedValue(undefined);
+      }
+      jest.spyOn(fs, "readFile").mockResolvedValue("");
+      present = new Set([
+        "/bin/bash",
+        "/etc/ssl/certs",
+        "/usr/bin/apt-get",
+        "/usr/lib/x86_64-linux-gnu/libatomic.so.1",
+      ]);
+      jest.spyOn(fs, "access").mockImplementation(async (path) => {
+        if (!present.has(path as string)) throw new Error("ENOENT");
+      });
+      commands = [];
+      installs = false;
+      (spawn as unknown as jest.Mock).mockImplementation((command, args) => {
+        commands.push([command, ...args].join(" "));
+        const child: any = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        const isInstall = args[0] === "install";
+        if (isInstall && installs) present.add("/usr/bin/sudo");
+        setImmediate(() =>
+          child.emit("close", isInstall && !installs ? 100 : 0),
+        );
+        return child;
+      });
+    });
+
+    it("goes on if sudo can't be installed, and says that it is missing until it is there", async () => {
+      await maybeActivateRuntimeUser();
+      expect(commands).toEqual([
+        "/usr/bin/apt-get update",
+        "/usr/bin/apt-get install -y --no-install-recommends sudo",
+      ]);
+      expect(process.setuid).toHaveBeenCalledWith(2001);
+      await expect(getRuntimePackagesNotInstalled()).resolves.toEqual(["sudo"]);
+
+      present.add("/usr/bin/sudo");
+      await expect(getRuntimePackagesNotInstalled()).resolves.toEqual([]);
+    });
+
+    it("goes on without a package manager", async () => {
+      present.delete("/usr/bin/apt-get");
+      await maybeActivateRuntimeUser();
+      expect(commands).toEqual([]);
+      expect(process.setuid).toHaveBeenCalledWith(2001);
+      await expect(getRuntimePackagesNotInstalled()).resolves.toEqual(["sudo"]);
+      present.add("/usr/bin/sudo");
+      await getRuntimePackagesNotInstalled();
+    });
+
+    it("reports nothing if sudo was installed", async () => {
+      installs = true;
+      await maybeActivateRuntimeUser();
+      expect(process.setuid).toHaveBeenCalledWith(2001);
+      await expect(getRuntimePackagesNotInstalled()).resolves.toEqual([]);
+    });
+
+    it("reports nothing where projects don't install packages", async () => {
+      process.env.COCALC_RUNTIME_BOOTSTRAP = "";
+      await maybeActivateRuntimeUser();
+      expect(commands).toEqual([]);
+      await expect(getRuntimePackagesNotInstalled()).resolves.toEqual([]);
+    });
   });
 });

@@ -42,8 +42,10 @@ import type { HostLroState } from "../hooks/use-host-ops";
 import { HostBillingEnforcementStatus } from "./host-billing-enforcement";
 import { HostBootstrapProgress } from "./host-bootstrap-progress";
 import {
+  getHostOpFailure,
   getHostOpLabel,
   getHostOpPhase,
+  HostOpFailureReason,
   HostOpProgress,
 } from "./host-op-progress";
 import {
@@ -410,7 +412,8 @@ function ActiveOperation({
   if (status !== "failed" && status !== "queued" && status !== "running") {
     return null;
   }
-  const failed = status === "failed";
+  const failure = getHostOpFailure(op);
+  const failed = failure != null;
   const percent = activeOpPercent(op);
   const label = getHostOpLabel(op);
   const phase = displayPhaseLabel ?? getHostOpPhase(op);
@@ -437,8 +440,7 @@ function ActiveOperation({
         <Space size={6}>
           {failed ? <ExclamationCircleFilled /> : <SyncOutlined spin />}
           <Typography.Text strong style={{ color: tone.text, fontSize: 12 }}>
-            {label}
-            {phase ? `: ${phase}` : ""}
+            {failure ? failure.title : `${label}${phase ? `: ${phase}` : ""}`}
           </Typography.Text>
         </Space>
         {percent != null && !failed ? (
@@ -457,6 +459,7 @@ function ActiveOperation({
           status={percent == null ? "active" : "normal"}
         />
       ) : null}
+      <HostOpFailureReason reason={failure?.reason} />
     </div>
   );
 }
@@ -593,6 +596,7 @@ function operationStatus(op?: HostLroState): {
   percent?: number;
   label: string;
   phase?: string;
+  reason?: string;
   tone: Tone;
 } {
   if (!op) {
@@ -604,9 +608,18 @@ function operationStatus(op?: HostLroState): {
     };
   }
   const status = op.summary?.status ?? "queued";
-  const failed = status === "failed";
+  const failure = getHostOpFailure(op);
+  if (failure) {
+    return {
+      active: false,
+      failed: true,
+      label: failure.title,
+      reason: failure.reason,
+      tone: "red",
+    };
+  }
   const active = status === "queued" || status === "running";
-  if (!active && !failed) {
+  if (!active) {
     return {
       active: false,
       failed: false,
@@ -616,11 +629,11 @@ function operationStatus(op?: HostLroState): {
   }
   return {
     active,
-    failed,
+    failed: false,
     percent: activeOpPercent(op),
     label: getHostOpLabel(op),
     phase: getHostOpPhase(op),
-    tone: failed ? "red" : "blue",
+    tone: "blue",
   };
 }
 
@@ -986,6 +999,8 @@ function DetailsPopover({
                       size="small"
                       status={operation.percent == null ? "active" : "normal"}
                     />
+                  ) : operation.failed ? (
+                    <HostOpFailureReason reason={operation.reason} />
                   ) : (
                     <Typography.Text type="secondary">
                       All actions are complete.

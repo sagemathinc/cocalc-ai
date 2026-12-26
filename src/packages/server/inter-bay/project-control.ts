@@ -62,9 +62,9 @@ import {
   assertCanStartUsingRuntimeSponsor,
   loadProjectRuntimeSponsor,
 } from "@cocalc/server/projects/runtime-sponsor-db";
+import { markProjectRuntimeSlotRunning } from "@cocalc/server/projects/runtime-slot-run";
 import {
   getProjectRuntimeSlotDenial,
-  heartbeatProjectRuntimeSlot,
   releaseProjectRuntimeSlot,
   reserveProjectRuntimeSlot,
   RuntimeSponsorSlotsExhaustedError,
@@ -352,11 +352,10 @@ export async function handleProjectControlStart(
     mark("project_start", projectStartStarted);
     if (!bypassRuntimeSlotAdmission) {
       const heartbeatStarted = Date.now();
-      await heartbeatProjectRuntimeSlot({
+      await markProjectRuntimeSlotRunning({
         sponsor_account_id: sponsor.sponsor_account_id,
         project_id: req.project_id,
         host_id: sponsor.host_id,
-        state: "running",
         ttl_ms: PROJECT_RUNTIME_SLOT_TTL_MS,
       });
       mark("slot_heartbeat", heartbeatStarted);
@@ -546,11 +545,10 @@ export async function handleProjectControlRestart(
       account_id: req.account_id,
       lro_op_id: req.lro_op_id,
     });
-    await heartbeatProjectRuntimeSlot({
+    await markProjectRuntimeSlotRunning({
       sponsor_account_id: sponsor.sponsor_account_id,
       project_id: req.project_id,
       host_id: sponsor.host_id,
-      state: "running",
       ttl_ms: PROJECT_RUNTIME_SLOT_TTL_MS,
     });
   } catch (err) {

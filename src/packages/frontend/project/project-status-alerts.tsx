@@ -6,7 +6,11 @@
 import { Button, Space } from "antd";
 import type { MouseEvent, ReactNode } from "react";
 
-import { getAlertName, type Alert } from "@cocalc/comm/project-status/types";
+import {
+  getAlertName,
+  type Alert,
+  type RuntimePackage,
+} from "@cocalc/comm/project-status/types";
 
 export type VisibleProjectStatusAlert = Exclude<Alert, { type: "cpu-cgroup" }>;
 
@@ -47,8 +51,17 @@ export function projectStatusAlertKey(
   if (alert.type === "component") {
     return `${alert.type}:${alert.names.join(",")}`;
   }
+  if (alert.type === "runtime-packages") {
+    return `${alert.type}:${alert.packages.join(",")}`;
+  }
   return alert.type;
 }
+
+const WITHOUT_RUNTIME_PACKAGE: Record<RuntimePackage, string> = {
+  sudo: "you can't install system software or run commands as root",
+  "ca-certificates": "programs may fail to open https connections",
+  libatomic: "some programs may not start",
+};
 
 function describeAlert(alert: VisibleProjectStatusAlert): ReactNode {
   switch (alert.type) {
@@ -87,6 +100,20 @@ function describeAlert(alert: VisibleProjectStatusAlert): ReactNode {
           <code>{alert.names.join(", ")}</code>.
         </>
       );
+    case "runtime-packages":
+      return (
+        <>
+          The image of this project lacks{" "}
+          <code>{alert.packages.join(", ")}</code>, and installing{" "}
+          {alert.packages.length > 1 ? "them" : "it"} at the start of the
+          project failed. The project runs, but{" "}
+          {alert.packages
+            .map((name) => WITHOUT_RUNTIME_PACKAGE[name])
+            .join("; ")}
+          . If the project has no internet access, choose another image in the
+          project settings. Otherwise, restart the project to try again.
+        </>
+      );
   }
 }
 
@@ -106,7 +133,8 @@ export function ProjectStatusAlertDetails({
           <div style={{ marginTop: 4 }}>{describeAlert(alert)}</div>
         </div>
       ))}
-      {onOpenInfo != null ? (
+      {onOpenInfo != null &&
+      alerts.some(({ type }) => type !== "runtime-packages") ? (
         <Button size="small" onClick={onOpenInfo}>
           Open process list
         </Button>

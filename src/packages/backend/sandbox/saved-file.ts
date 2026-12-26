@@ -258,6 +258,17 @@ export class TextHistory {
     );
   }
 
+  /**
+   * If somebody typed after this save. The seq of a save without a proof can
+   * be from before the entries with the saved text itself. So if the document
+   * still has that text, nothing was typed.
+   */
+  typedSince(saved: SavedFile): boolean {
+    if (!this.typedAfter(saved.seq)) return false;
+    const now = this.current();
+    return now != null && !isTextOf(now.text, saved);
+  }
+
   /** The time of the newest entry up to seq, or undefined without one. */
   timeOfSeq(seq: number): number | undefined {
     let newest: number | undefined;

@@ -4,6 +4,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import getLogger from "@cocalc/backend/logger";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { lockAccountRehomeFence } from "@cocalc/database/postgres/account-rehome-fence";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
@@ -20,6 +21,8 @@ import {
 } from "@cocalc/server/purchases/credit-transfers/portability";
 import { isBillingAuthorityEnabled } from "@cocalc/server/purchases/billing-authority/config";
 
+const logger = getLogger("server:accounts:financial-rehome");
+
 type Row = Record<string, any>;
 type IdMaps = Record<
   "purchases" | "subscriptions" | "statements",
@@ -29,7 +32,7 @@ type Operation = Pick<
   AccountFinancialHandoff,
   "op_id" | "account_id" | "source_bay_id" | "dest_bay_id"
 >;
-type Snapshot = {
+export type Snapshot = {
   rows: Record<string, Row[]>;
   transfers: CreditTransferPortableState;
 };
@@ -46,6 +49,7 @@ const tables: Record<string, { owner: string; key: string }> = {
   account_usage_windows: { owner: "account_id", key: "id" },
   account_funding_holds: { owner: "payer_account_id", key: "id" },
   compute_funding_pools: { owner: "payer_account_id", key: "id" },
+  compute_funding_pool_approvals: { owner: "payer_account_id", key: "id" },
   compute_funding_grants: { owner: "@pool", key: "id" },
   compute_vm_personal_consents: { owner: "payer_account_id", key: "id" },
   compute_funding_reservations: { owner: "payer_account_id", key: "id" },
@@ -76,6 +80,14 @@ const transferOwners = {
   credit_transfer_entries: "account_id",
   credit_transfer_ledger_observations: "account_id",
 };
+/** Every table that moves with an account, in the order of the import. */
+export const financialRehomeTables: readonly string[] = [
+  ...Object.keys(tables),
+  ...Object.keys(transferOwners),
+];
+// Added to the list later: a handoff frozen before that doesn't have it, and a
+// retry sends the same frozen text again.
+const APPROVALS = "compute_funding_pool_approvals";
 const ledgerTables = ["purchases", "subscriptions", "statements"] as const;
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -84,6 +96,18 @@ export function financialRehomeEnabled(): boolean {
     !isBillingAuthorityEnabled() &&
     process.env.COCALC_ENABLE_FINANCIAL_REHOME === "yes"
   );
+}
+
+/** The rows of one table in a handoff. Each table must be there, except for
+ * the approvals of course funding: without them the payer has to approve again,
+ * while a refusal would leave the account frozen.
+ */
+export function snapshotRows(rows: Snapshot["rows"], table: string): Row[] {
+  const value = rows[table];
+  if (value === undefined && table === APPROVALS) return [];
+  if (!Array.isArray(value))
+    throw Error(`Missing financial participant ${table}`);
+  return value;
 }
 
 async function exists(client: PoolClient, table: string) {
@@ -465,9 +489,21 @@ export async function acceptAccountFinancialState(
     for (const [table, spec] of Object.entries(tables).reverse()) {
       if (spec.owner === "@notification" || !(await exists(client, table)))
         continue;
-      await client.query(`DELETE FROM ${table} WHERE ${where(spec.owner)}`, [
-        h.account_id,
-      ]);
+      const { rows: removed } = await client.query(
+        `DELETE FROM ${table} WHERE ${where(spec.owner)}
+         ${table === APPROVALS ? "RETURNING id" : ""}`,
+        [h.account_id],
+      );
+      if (table !== APPROVALS || !removed.length) continue;
+      // Those that an earlier move without this table left behind are lost here.
+      const { rows }: Snapshot = JSON.parse(h.snapshot);
+      const returning = new Set(snapshotRows(rows, table).map(({ id }) => id));
+      const lost = removed.filter(({ id }) => !returning.has(id)).length;
+      if (lost)
+        logger.warn(
+          "course funding approvals removed that the handoff doesn't have; the payer has to approve again",
+          { op_id: h.op_id, approvals: lost },
+        );
     }
   }
   return true;
@@ -621,11 +657,13 @@ export async function importAccountFinancialState(
       maps[table][row.id] = id;
     }
   }
+  if (state.rows[APPROVALS] === undefined)
+    logger.warn(
+      "handoff without course funding approvals, from an older version; taken as none",
+      { op_id: h.op_id },
+    );
   for (const [table, spec] of Object.entries(tables)) {
-    const rows = state.rows[table];
-    if (!Array.isArray(rows))
-      throw Error(`Missing financial participant ${table}`);
-    for (const original of rows) {
+    for (const original of snapshotRows(state.rows, table)) {
       if (!spec.owner.startsWith("@") && original[spec.owner] !== h.account_id)
         throw Error("Financial snapshot owner mismatch");
       const row = remapFinancialRow(table, original, maps);

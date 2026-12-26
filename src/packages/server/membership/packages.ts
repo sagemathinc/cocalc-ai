@@ -454,6 +454,35 @@ function siteLicenseGrantOverride<T extends string | Date | null>({
   return `${value}` as T;
 }
 
+// What a pool's update gives an existing seat. A seat that was given its own
+// tier or end date keeps them, but never outlasts its pool: ending or
+// shortening a pool ends every seat in it.
+function updatedGrantTerms(
+  pkg: MembershipPackageRecord,
+  metadata?: Record<string, unknown> | null,
+): { membership_class: MembershipClass; expires_at: Date | null } {
+  const poolExpiresAt = pkg.expires_at ?? null;
+  const ownExpiresAt = siteLicenseGrantOverride({
+    pkg,
+    metadata,
+    key: "grant_expires_at",
+    fallback: poolExpiresAt,
+  });
+  return {
+    membership_class: siteLicenseGrantOverride({
+      pkg,
+      metadata,
+      key: "grant_membership_class",
+      fallback: pkg.membership_class,
+    }),
+    expires_at:
+      ownExpiresAt != null &&
+      (poolExpiresAt == null || ownExpiresAt < poolExpiresAt)
+        ? ownExpiresAt
+        : poolExpiresAt,
+  };
+}
+
 function getPackageDomains(
   metadata?: Record<string, unknown> | null,
 ): string[] {
@@ -2179,16 +2208,20 @@ async function syncUpdatedGrantForAssignment({
   if (!assignment.account_id || !assignment.grant_id) {
     return;
   }
+  const { membership_class, expires_at } = updatedGrantTerms(
+    pkg,
+    assignment.metadata,
+  );
   const grant = {
     id: assignment.grant_id,
     account_id: assignment.account_id,
-    membership_class: pkg.membership_class,
+    membership_class,
     source: grantSourceForAssignment(pkg, assignment.metadata),
     package_id: pkg.id,
     purchase_id: pkg.purchase_id ?? null,
     granted_by_account_id: assignment.assigned_by_account_id ?? null,
     starts_at: pkg.starts_at ?? null,
-    expires_at: pkg.expires_at ?? null,
+    expires_at,
     metadata: {
       ...normalizeMetadata(assignment.metadata),
       assignment_id: assignment.id,

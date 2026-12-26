@@ -25,10 +25,17 @@ import {
   readCloudVolumeHeadOnHub,
   type HubHeadUnknown,
 } from "./hub-head";
-import { cloudHomeLimits } from "./limits";
-import { bytesNeeded, saveWaitsFor, type SaveWaitsFor } from "./policy";
+import { cloudHomeLimits, maxAddedGbPerDay } from "./limits";
+import {
+  addedOnDay,
+  bytesNeeded,
+  nextUtcDay,
+  saveWaitsFor,
+  type SaveWaitsFor,
+} from "./policy";
 import {
   classifySbCloudResult,
+  sbCloudBytesAdded,
   CLOUD_HOME_FOLDER,
   confirmSbCloudRestore,
   HOME_SCRUB_COMMAND,
@@ -607,6 +614,7 @@ export async function saveCloudHome(
     why: string,
     waits_for: SaveWaitsFor | null,
     counted = false,
+    waits_until: Date | null = null,
   ): Promise<SaveOutcome> => {
     const message = `Saving /home failed: ${why}`;
     const recorded = await recordCloudVolumeSaveFailure(
@@ -616,6 +624,7 @@ export async function saveCloudHome(
       waits_for,
       counted,
       save_requested_at,
+      waits_until,
     );
     if (!recorded) return { kind: "not-this-server" };
     await audit(server, id, "cloud_home_save_failed", { trigger, waits_for });
@@ -635,19 +644,34 @@ export async function saveCloudHome(
     if (trigger !== "stop" && volume.stop_instance !== instance) {
       const why = await overLimit(server, volume, timeLeft());
       if (why) return await fail(why, "owner");
+      const max_gb = await maxAddedGbPerDay();
+      const now = Date.now();
+      if (max_gb && addedOnDay(volume, now) >= max_gb * 1e9) {
+        return await fail(
+          `more than ${max_gb} GB were added to the cloud drive today, and saves go on after midnight (UTC). It is still saved when the VM is stopped`,
+          null,
+          false,
+          nextUtcDay(now),
+        );
+      }
     }
     const start = await startCloudVolumeSave(id, instance);
     if (!start) return { kind: "not-this-server" };
-    const outcome = classifySbCloudResult(
-      await runSbCloud(server, volume, () => sbCloudPushCommand(start), {
+    const result = await runSbCloud(
+      server,
+      volume,
+      () => sbCloudPushCommand(start),
+      {
         reason: trigger === "stop" ? "stop" : "refresh",
         permission: "object-read-write",
         timeoutMs: Math.max(1, timeLeft()),
-      }),
+      },
     );
+    const outcome = classifySbCloudResult(result);
+    const bytes_added = sbCloudBytesAdded(result);
     const duration_ms = Date.now() - began;
     if (outcome.kind === "emptied") {
-      if (!(await recordCloudVolumeEmptied(id, instance))) {
+      if (!(await recordCloudVolumeEmptied(id, instance, bytes_added))) {
         return { kind: "not-this-server" };
       }
       await audit(server, id, "cloud_home_save_failed", {
@@ -657,9 +681,9 @@ export async function saveCloudHome(
       return { kind: "failed", message: "/home was empty when it was saved" };
     }
     if (outcome.kind !== "ok") {
+      await countUnconfirmedPush(id, instance, bytes_added);
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
-    const bytes_added = outcome.added ?? 0;
     const saved = await confirmCloudVolumeSave(
       start,
       {
@@ -676,6 +700,7 @@ export async function saveCloudHome(
       await audit(server, id, "cloud_home_saved", { trigger });
       return saved;
     }
+    await countUnconfirmedPush(id, instance, bytes_added);
     if (saved.kind === "not-saved") {
       if (saved.reason === "not-restored") return { kind: "not-this-server" };
       return await fail(
@@ -683,7 +708,6 @@ export async function saveCloudHome(
         saved.reason === "not-started" ? null : "operator",
       );
     }
-    await countUnconfirmedPush(id, instance, bytes_added);
     const { reason } = saved;
     if (reason !== "paused") {
       const attempts = await countCloudVolumeAttempt(id, instance);

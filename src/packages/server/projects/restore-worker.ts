@@ -16,8 +16,8 @@ import {
   assertCanStartUsingRuntimeSponsor,
   loadProjectRuntimeSponsor,
 } from "@cocalc/server/projects/runtime-sponsor-db";
+import { markProjectRuntimeSlotRunning } from "@cocalc/server/projects/runtime-slot-run";
 import {
-  heartbeatProjectRuntimeSlot,
   releaseProjectRuntimeSlot,
   reserveProjectRuntimeSlot,
 } from "@cocalc/server/projects/runtime-slots";
@@ -178,11 +178,10 @@ async function startProjectAfterRestore({
     });
     reserved = true;
     await project.start({ account_id, lro_op_id: op.op_id });
-    await heartbeatProjectRuntimeSlot({
+    await markProjectRuntimeSlotRunning({
       sponsor_account_id: sponsor.sponsor_account_id,
       project_id,
       host_id: sponsor.host_id,
-      state: "running",
       ttl_ms: RESTORE_START_RUNTIME_SLOT_TTL_MS,
     });
   } catch (err) {

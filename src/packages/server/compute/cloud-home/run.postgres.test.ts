@@ -39,7 +39,21 @@ import {
   SAVE_OVERDUE_MS,
 } from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
+import { runCloudStorageMeter } from "./storage-meter";
 import { sbCloudRunCommand } from "./vm-commands";
+
+/** of this site */
+let setting: { managed_vm_home_max_added_gb_per_day?: string } = {};
+jest.mock("@cocalc/database/settings/server-settings", () => {
+  const real = jest.requireActual("@cocalc/database/settings/server-settings");
+  return {
+    ...real,
+    getServerSettings: async () => ({
+      ...(await real.getServerSettings()),
+      ...setting,
+    }),
+  };
+});
 
 useCloudHomeDatabase();
 
@@ -1202,5 +1216,130 @@ describe("a /home that is larger than the membership of its owner allows", () =>
     server.write("more.txt");
     expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     expect(volume.files).toContain("more.txt");
+  });
+});
+
+describe("the most that may be added to a drive on one day", () => {
+  const capped = async (gb: string | undefined) => {
+    setting = { managed_vm_home_max_added_gb_per_day: gb };
+    const s = await saved();
+    const today = new Date().toISOString().slice(0, 10);
+    const added = (bytes: number, day = today) =>
+      setVolume(s.vm, `added_day='${day}', added_day_bytes=${bytes}`);
+    return { ...s, today, added };
+  };
+  const midnight = () => new Date(Math.ceil(Date.now() / 864e5) * 864e5);
+  afterEach(() => {
+    setting = {};
+  });
+
+  test("each save counts, and a measurement doesn't take it back", async () => {
+    const { vm, server, today, added } = await capped("5");
+    await added(1e9);
+    server.write("a.txt", "x".repeat(100_000));
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    const v = await volumeOf(vm);
+    expect(v.added_day).toBe(today);
+    expect(v.last_push_bytes).toBeGreaterThan(0);
+    expect(v.added_day_bytes).toBe(1e9 + v.last_push_bytes!);
+    await runCloudStorageMeter({ measure: async () => 3e9 });
+    expect(await volumeOf(vm)).toMatchObject({
+      pushed_bytes_since_measured: 0,
+      added_day_bytes: v.added_day_bytes,
+    });
+    // (nothing new is nothing more)
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect((await volumeOf(vm)).added_day_bytes).toBe(v.added_day_bytes);
+  });
+
+  test.each([
+    ["files that were left out", { skipped_total: 3 }, 0],
+    ["an empty folder", { emptied: true }, 0],
+    ["a failure after it was stored", { error: "broken" }, 1],
+    ["another save than the one in the cloud", {}, 0],
+  ])(
+    "what a push stored counts, though it isn't a save: %s",
+    async (_, said, exit) => {
+      const { vm, volume, server, added } = await capped("5");
+      await added(1e9);
+      const { pushed_bytes_since_measured: before } = await volumeOf(vm);
+      const head = { generation: 2, snapshot: SNAP };
+      const summary = { data_added: 4e9 };
+      volume.say({
+        push: { exit, stdout: JSON.stringify({ head, summary, ...said }) },
+      });
+      expect(await saveCloudHome(server, "owner")).toMatchObject({
+        kind: "failed",
+      });
+      expect(await volumeOf(vm)).toMatchObject({
+        added_day_bytes: 5e9,
+        pushed_bytes_since_measured: (before ?? 0) + 4e9,
+        head_generation: 1,
+      });
+      // (so its owner's next one waits)
+      volume.say({});
+      await setVolume(vm, "save_waits_for=NULL");
+      expect(await saveCloudHome(server, "owner")).toMatchObject({
+        message: expect.stringContaining("more than 5 GB"),
+      });
+    },
+  );
+
+  test("at the limit its saves wait for the next day, and it is told", async () => {
+    const { vm, volume, server, added } = await capped("5");
+    await added(5e9 - 1);
+    server.write("a.txt");
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    await added(5e9);
+    server.write("b.txt");
+    const pushes = ops(volume).length;
+    for (const trigger of ["timer", "owner"] as const) {
+      expect(await saveCloudHome(server, trigger)).toMatchObject({
+        kind: "failed",
+        message: expect.stringMatching(
+          /more than 5 GB were added to the cloud drive today.*after midnight \(UTC\).*still saved when the VM is stopped/,
+        ),
+      });
+    }
+    expect(ops(volume)).toHaveLength(pushes);
+    const v = await volumeOf(vm);
+    expect(nextSaveAt(v)).toEqual(midnight());
+    expect(cloudHomeSaveHealth(v)).toMatchObject({
+      lasting: true,
+      waits_for: null,
+      why: expect.stringContaining("more than 5 GB"),
+    });
+    // the next day it goes on
+    await added(5e9, "2026-01-01");
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.files).toContain("b.txt");
+    expect(cloudHomeSaveHealth(await volumeOf(vm)).lasting).toBe(false);
+  });
+
+  test("a stop is never held up, nor any save while the VM is being stopped", async () => {
+    const { vm, volume, server, added } = await capped("5");
+    await added(9e12);
+    server.write("a.txt");
+    expect(await saveCloudHome(server, "stop")).toEqual(SAVED);
+    await setVolume(vm, `stop_instance='${server.instance}'`);
+    server.write("b.txt");
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.files).toContain("b.txt");
+  });
+
+  test("only 0 is no limit; without a setting it is 1000 GB", async () => {
+    const { server, added } = await capped("0");
+    await added(9e12);
+    server.write("a.txt");
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    // (nor is one that makes no sense "no limit": an empty one is stored as NaN)
+    for (const gb of [undefined, null, "", NaN, "x", "0oops", -5, Infinity]) {
+      setting = { managed_vm_home_max_added_gb_per_day: gb as any };
+      server.write("b.txt");
+      expect(await saveCloudHome(server, "timer")).toMatchObject({
+        kind: "failed",
+        message: expect.stringContaining("more than 1000 GB"),
+      });
+    }
   });
 });

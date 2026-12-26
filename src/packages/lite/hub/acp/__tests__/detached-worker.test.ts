@@ -52,6 +52,7 @@ import {
   listAcpJobsByRecoveryParent,
   listAcpJobsWithRecoveryIntent,
   listQueuedAcpJobs,
+  recordAcpJobSignInSeen,
   setAcpJobState,
 } from "../../sqlite/acp-jobs";
 import { setAcpAdmissionLimitsProvider } from "../admission";
@@ -613,7 +614,8 @@ it.each([
   ["a limit with a reset time", { resets: true, ranTool: true }],
   ["a limit without one", { resets: false, ranTool: false }],
   ["any other failure", { other: true }],
-  ["a sign-in that needs renewing", { signIn: true }],
+  ["a sign-in that needs renewing", { signIn: "before" }],
+  ["a sign-in updated while the attempt ran", { signIn: "during" }],
 ] as const)(
   "holds a turn that hit a usage limit until it resets: %s",
   async (
@@ -622,11 +624,11 @@ it.each([
       resets?: boolean;
       ranTool?: boolean;
       other?: boolean;
-      signIn?: boolean;
+      signIn?: "before" | "during";
     },
   ) => {
-    // What the home bay shows: a token refresh the failing attempt made.
-    let updated_at = Date.now() + 5 * 60_000;
+    // What the home bay shows.
+    let updated_at = Date.now() + (how.signIn === "before" ? -5 : 5) * 60_000;
     const originalUpdatedAt = hubApi.agent.credentialUpdatedAt;
     const credentialUpdatedAt = jest.fn(async () => ({ updated_at }));
     hubApi.agent.credentialUpdatedAt = credentialUpdatedAt as any;
@@ -731,19 +733,27 @@ it.each([
           recovery_reason: "sign-in hold",
         });
         expect(
-          Math.abs(Number(held[0].available_at) - (before + 24 * 60 * 60_000)),
+          Math.abs(Number(held[0].available_at) - (before + 10 * 60_000)),
         ).toBeLessThan(10_000);
         expect(`${decodeAcpJobRequest(held[0]).prompt}`).toMatch(
           /sign-in needed renewing/,
         );
-        // The hold asked the home bay what it shows now, so that update
-        // (whatever the clocks) does not release it, and the next one does.
+        // The hold asked the home bay what it shows now.
         expect(credentialUpdatedAt).toHaveBeenCalledWith(
           expect.objectContaining({
             credential_id: "33333333-3333-4333-8333-333333333333",
           }),
         );
         const release = acpTestInternals.releaseRenewedSignInHolds;
+        const seen = getAcpJobByOpId(held[0].op_id)?.signin_seen_at ?? null;
+        if (how.signIn === "during") {
+          // It may be a sign-in that the attempt did not use.
+          expect(seen).toBeNull();
+          expect(await release(undefined, Date.now() + 60_000)).toBe(1);
+          return;
+        }
+        // In the database, where the host's own process finds it.
+        expect(seen).toBe(updated_at);
         expect(await release()).toBe(0);
         updated_at += 1_000;
         expect(await release()).toBe(1);
@@ -786,12 +796,24 @@ describe("Auto (the Claude subscription pool)", () => {
     failWith,
     picker = jest.fn(async () => picks.shift() ?? {}),
     previous,
+    movedBefore,
+    pinned,
+    heldBefore,
+    toolRan = true,
   }: {
     picks: any[];
     failWith?: () => Error;
     picker?: jest.Mock;
     /** The subscription the conversation's previous turn ran on. */
     previous?: string;
+    /** How often this turn already moved on from a refused sign-in. */
+    movedBefore?: number;
+    /** On one chosen subscription, not Auto. */
+    pinned?: boolean;
+    /** How often it was held for its sign-in; its first attempt ran tools. */
+    heldBefore?: number;
+    /** Whether that one did; null: not known; "gone": it has no row. */
+    toolRan?: boolean | null | "gone";
   }) {
     setClaudePoolPicker(picker);
     const previousEnabled = process.env.COCALC_ACP_HARNESSES;
@@ -823,7 +845,7 @@ describe("Auto (the Claude subscription pool)", () => {
         credentialId: A,
       },
     });
-    const request = { ...base, harness_pool: {} };
+    const request = pinned ? base : { ...base, harness_pool: {} };
     if (previous) {
       const earlier = enqueueAcpJob({
         ...request,
@@ -843,7 +865,75 @@ describe("Auto (the Claude subscription pool)", () => {
         )
         .run(Date.now() - 60_000, Date.now() - 30_000, earlier.op_id);
     }
+    let parent: string | undefined;
+    for (let i = 1; i < (movedBefore ?? 0); i++) {
+      const earlier = enqueueAcpJob({
+        ...request,
+        chat: {
+          ...request.chat!,
+          parent_message_id: `user-moved-${i}`,
+          message_id: `assistant-moved-${i}`,
+        },
+      });
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET state = 'error', recovery_reason = 'sign-in refused, moved', recovery_parent_op_id = ?, started_at = ?, finished_at = ? WHERE op_id = ?",
+        )
+        .run(
+          parent ?? null,
+          Date.now() - 60_000,
+          Date.now() - 30_000,
+          earlier.op_id,
+        );
+      parent = earlier.op_id;
+    }
+    // Before the job itself: a newer request would end its recovery.
+    let heldParent: string | null = null;
+    for (let i = 0; i < (heldBefore ?? 0); i++) {
+      const earlier = enqueueAcpJob({
+        ...request,
+        chat: {
+          ...request.chat!,
+          parent_message_id: `user-held-${i}`,
+          message_id: `assistant-held-${i}`,
+        },
+      });
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET state = 'error', recovery_reason = ?, recovery_parent_op_id = ?, outcome_json = ?, started_at = ?, finished_at = ? WHERE op_id = ?",
+        )
+        .run(
+          i ? "sign-in hold" : null,
+          heldParent,
+          JSON.stringify({
+            version: 1,
+            state: "failed",
+            failure: { kind: "sign-in", credential_id: A },
+            ...(i > 0
+              ? { tool_ran: false }
+              : typeof toolRan === "boolean"
+                ? { tool_ran: toolRan }
+                : {}),
+          }),
+          Date.now() - 60_000,
+          Date.now() - 30_000,
+          earlier.op_id,
+        );
+      heldParent = earlier.op_id;
+    }
     const job = enqueueAcpJob(request);
+    if (movedBefore)
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET recovery_reason = 'sign-in refused, moved', recovery_parent_op_id = ? WHERE op_id = ?",
+        )
+        .run(parent ?? null, job.op_id);
+    if (heldBefore)
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET recovery_reason = 'sign-in hold', recovery_parent_op_id = ? WHERE op_id = ?",
+        )
+        .run(toolRan === "gone" ? randomUUID() : heldParent, job.op_id);
     const syncdb = makeSyncdb([
       {
         event: "chat-thread-config",
@@ -1001,6 +1091,218 @@ describe("Auto (the Claude subscription pool)", () => {
     expect(
       Math.abs(Number(held[0].available_at) - (hold_until + 60_000)),
     ).toBeLessThan(10_000);
+  });
+
+  const ref = (id: string) => `Claude subscription ${id.slice(0, 8)}`;
+  const refused = () =>
+    withTurnFailure(new Error("Claude could not process this message."), {
+      kind: "sign-in",
+      credential_id: A,
+    });
+  const content = (held: any[]) =>
+    `${(decodeAcpJobRequest(held[0]).chat as any).user_message_content}`;
+
+  it("continues at once on another subscription when Claude refuses one's sign-in", async () => {
+    const { before, held, picker, evaluate, job } = await runPoolTurn({
+      picks: [
+        { credential_id: A, label: "max-a" },
+        {
+          credential_id: B,
+          label: "max-b",
+          current_label: "max-a",
+          reconnect: [A],
+        },
+      ],
+      failWith: refused,
+    });
+    expect(picker).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        refused: { credential_id: A, started_ms_ago: expect.any(Number) },
+      }),
+    );
+    // The error itself names it, not only the activity log.
+    expect(`${job.error}`).toContain(
+      `Claude refused the sign-in of ${ref(A)}.`,
+    );
+    // Not sent again: one continuation, told what happened.
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).not.toBe("sign-in hold");
+    expect(Number(held[0].available_at ?? before)).toBeLessThan(
+      before + 10_000,
+    );
+    const resumed = decodeAcpJobRequest(held[0]);
+    expect(resumed.harness_credential).toMatchObject({ credentialId: B });
+    expect(`${resumed.prompt}`).toMatch(/It had not run any tools/);
+    expect(content(held)).toContain(
+      `Claude refused the sign-in of ${ref(A)}: continuing on ${ref(B)}. Auto leaves the refused one out; reconnect it`,
+    );
+    // All collaborators read these: never the owner's name for it.
+    for (const text of [job.error, content(held), resumed.prompt])
+      expect(`${text}`).not.toMatch(/max-[ab]/);
+  });
+
+  it("says once that Claude refused the sign-in", async () => {
+    const { job } = await runPoolTurn({
+      pinned: true,
+      picks: [],
+      // As the harness client words it.
+      failWith: () =>
+        withTurnFailure(
+          new Error(
+            "Claude refused the subscription's sign-in. Check the agent activity to see what finished.",
+          ),
+          { kind: "sign-in", credential_id: A },
+        ),
+    });
+    expect(`${job.error}`).toBe(
+      `Claude refused the sign-in of ${ref(A)}. Check the agent activity to see what finished.`,
+    );
+  });
+
+  it("pauses a turn on one chosen subscription, and says which to reconnect", async () => {
+    const { held, picker, job } = await runPoolTurn({
+      pinned: true,
+      picks: [],
+      failWith: refused,
+    });
+    // Flagged for the payment settings, but no other one is asked for.
+    expect(picker).toHaveBeenCalledTimes(1);
+    expect(picker).toHaveBeenCalledWith(
+      expect.objectContaining({
+        report_only: true,
+        refused: { credential_id: A, started_ms_ago: expect.any(Number) },
+      }),
+    );
+    expect(`${job.error}`).toContain(
+      `Claude refused the sign-in of ${ref(A)}.`,
+    );
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(decodeAcpJobRequest(held[0]).harness_credential).toMatchObject({
+      credentialId: A,
+    });
+    expect(content(held)).toContain(
+      `Conversation paused: Claude refused the sign-in of ${ref(A)}. Reconnect it`,
+    );
+  });
+
+  it.each([
+    [1, 30],
+    [2, 90],
+    [3, 270],
+  ])(
+    "tries a chosen subscription again by itself, later each time (held %d before: %d minutes)",
+    async (heldBefore, minutes) => {
+      const { before, held } = await runPoolTurn({
+        pinned: true,
+        picks: [],
+        failWith: refused,
+        heldBefore,
+      });
+      expect(held).toHaveLength(1);
+      expect(
+        Math.abs(Number(held[0].available_at) - (before + minutes * 60_000)),
+      ).toBeLessThan(10_000);
+      const resumed = decodeAcpJobRequest(held[0]);
+      expect(resumed.harness_credential).toMatchObject({ credentialId: A });
+      // The first attempt did, though this one did not.
+      expect(`${resumed.prompt}`).toMatch(/had already run tools/);
+    },
+  );
+
+  it.each([
+    [false, "It had not run any tools before it stopped."],
+    [null, "It may already have run tools before it stopped: check"],
+    ["gone", "It may already have run tools before it stopped: check"],
+  ] as const)(
+    "tells a resumed turn what is known about tools (first attempt: %s)",
+    async (toolRan, text) => {
+      const { held } = await runPoolTurn({
+        pinned: true,
+        picks: [],
+        failWith: refused,
+        heldBefore: 1,
+        toolRan,
+      });
+      expect(`${decodeAcpJobRequest(held[0]).prompt}`).toContain(text);
+    },
+  );
+
+  it("pauses with one message naming them when Claude refuses every one", async () => {
+    const { before, held } = await runPoolTurn({
+      picks: [
+        { credential_id: A, label: "max-a" },
+        { empty: true, reconnect: [A, B] },
+      ],
+      failWith: refused,
+    });
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(Number(held[0].available_at)).toBeGreaterThan(before + 3600_000);
+    expect(content(held)).toContain(
+      `Claude refused the sign-in of ${ref(A)}, ${ref(B)}. Reconnect one of them`,
+    );
+  });
+
+  it("tries again by itself when the home bay says when", async () => {
+    const retry = Date.now() + 10 * 60_000;
+    const { held } = await runPoolTurn({
+      picks: [
+        { credential_id: A },
+        {
+          empty: true,
+          reconnect: [A],
+          retry_at: new Date(retry).toISOString(),
+        },
+      ],
+      failWith: refused,
+    });
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(Math.abs(Number(held[0].available_at) - retry)).toBeLessThan(10_000);
+  });
+
+  it("does not walk through every subscription when each is refused", async () => {
+    // This turn already moved on twice for that reason.
+    const { held } = await runPoolTurn({
+      picks: [{ credential_id: A }, { credential_id: B }],
+      failWith: refused,
+      movedBefore: 2,
+    });
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+    expect(Number(held[0].available_at)).toBeGreaterThan(Date.now() + 60_000);
+    expect(content(held)).toContain("of 3 subscriptions in Auto in a row");
+  });
+
+  it("does not start a turn when every one is known to need reconnecting", async () => {
+    const none = { empty: true, reconnect: [A] };
+    const { evaluate, held, job } = await runPoolTurn({ picks: [none, none] });
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(`${job.error}`).toContain(`Claude refused the sign-in of ${ref(A)}`);
+    expect(held).toHaveLength(1);
+    expect(held[0].recovery_reason).toBe("sign-in hold");
+  });
+
+  it("never goes straight back to the refused one, unless it was reconnected", async () => {
+    // A home bay from before the "refused" field picks it again.
+    const old = await runPoolTurn({
+      picks: [{ credential_id: A }, { credential_id: A }],
+      failWith: refused,
+    });
+    expect(old.held[0].recovery_reason).toBe("sign-in hold");
+  });
+
+  it("goes on with it when it was reconnected meanwhile", async () => {
+    const { held } = await runPoolTurn({
+      picks: [
+        { credential_id: A },
+        { credential_id: A, label: "max-a", renewed: true },
+      ],
+      failWith: refused,
+    });
+    expect(held[0].recovery_reason).not.toBe("sign-in hold");
+    expect(content(held)).toContain("reconnected since");
   });
 
   it("runs on the admitted subscription when the home bay cannot answer", async () => {
@@ -5983,7 +6285,8 @@ describe("the agent that sent a message is told how its turn ended", () => {
 
 describe("held sign-in turns resume once the account signs in again", () => {
   const credentialId = "33333333-3333-4333-8333-333333333333";
-  const held = (heldAt: number) => {
+  /** On a chosen Claude subscription, unless `extra` says otherwise. */
+  const held = (heldAt: number, extra: object = {}) => {
     const request = {
       ...makeRequest(),
       runtime: {
@@ -6010,6 +6313,7 @@ describe("held sign-in turns resume once the account signs in again", () => {
         message_id: randomUUID(),
         parent_message_id: randomUUID(),
       },
+      ...extra,
     } as any;
     const job = enqueueAcpJob(request, {
       available_at: heldAt + 24 * 60 * 60_000,
@@ -6027,16 +6331,23 @@ describe("held sign-in turns resume once the account signs in again", () => {
     ["an update near the hold (it may be a sign-in)", { updated_at: -1 }, true],
     ["its credential signed in again", { updated_at: 3 }, true],
     [
-      "a new credential replacing a revoked one",
+      "Auto: a new credential replacing a revoked one",
       { updated_at: 3, revoked: true, newest_updated_at: 4 },
       true,
+      { harness_pool: {} },
+    ],
+    [
+      "chosen: another one, its own is revoked",
+      { updated_at: 3, revoked: true, newest_updated_at: 4 },
+      false,
     ],
     ["only revoked", { updated_at: 3, revoked: true }, false],
     ["no answer (the home bay is down)", "fail", false],
-  ] as const)("%s", async (_name, answer, release) => {
+  ] as [string, any, boolean, object?][])("%s", async (...row) => {
+    const [, answer, release, extra] = row;
     getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
     const heldAt = Date.now() - 60_000;
-    const job = held(heldAt);
+    const job = held(heldAt, extra);
     const lookup = jest.fn(async () => {
       if (answer === "fail") throw new Error("timeout");
       const a = answer as any;
@@ -6115,10 +6426,25 @@ describe("held sign-in turns resume once the account signs in again", () => {
     ).toBeUndefined();
   });
 
-  it("signed in as a new credential: the released turn runs with it", async () => {
+  it("Codex, signed in as a new credential: the released turn runs with it", async () => {
     getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
     const heldAt = Date.now() - 60_000;
-    const job = held(heldAt);
+    const job = held(heldAt, {
+      runtime: undefined,
+      harness_credential: undefined,
+      config: { paymentSource: "subscription", credentialId },
+    });
+    // The failed attempt names its subscription.
+    getAcpDatabase()
+      .prepare("UPDATE acp_jobs SET outcome_json = ? WHERE op_id = ?")
+      .run(
+        JSON.stringify({
+          version: 1,
+          state: "failed",
+          failure: { kind: "sign-in", credential_id: credentialId },
+        }),
+        job.op_id,
+      );
     const replacement = "44444444-4444-4444-8444-444444444444";
     const lookup = jest.fn(async () => ({
       updated_at: heldAt - 60 * 60_000,
@@ -6129,9 +6455,60 @@ describe("held sign-in turns resume once the account signs in again", () => {
     expect(await acpTestInternals.releaseRenewedSignInHolds(lookup)).toBe(1);
     const row = getAcpJobByOpId(job.op_id)!;
     expect(row.available_at ?? null).toBeNull();
+    expect((decodeAcpJobRequest(row) as any).config.credentialId).toBe(
+      replacement,
+    );
+  });
+
+  it.each([
+    ["revoked", { revoked: true, updated: true }],
+    ["missing", { updated: false }],
+  ])(
+    "on a chosen subscription that is %s, never takes another one",
+    async (_name, own: { revoked?: boolean; updated: boolean }) => {
+      getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+      const heldAt = Date.now() - 60_000;
+      const job = held(heldAt);
+      let newest_updated_at = heldAt + 60_000;
+      const lookup = jest.fn(async () => ({
+        ...(own.updated ? { updated_at: heldAt - 60 * 60_000 } : {}),
+        ...(own.revoked ? { revoked: true } : {}),
+        newest_updated_at,
+        newest_credential_id: "44444444-4444-4444-8444-444444444444",
+      }));
+      const release = acpTestInternals.releaseRenewedSignInHolds;
+      expect(await release(lookup)).toBe(0);
+      newest_updated_at += 60_000; // e.g. renamed
+      expect(await release(lookup)).toBe(0);
+      const row = getAcpJobByOpId(job.op_id)!;
+      expect(row.available_at).toBe(heldAt + 24 * 60 * 60_000);
+      expect(
+        (decodeAcpJobRequest(row) as any).harness_credential.credentialId,
+      ).toBe(credentialId);
+    },
+  );
+
+  it("on a chosen subscription, waits for that one, not for another", async () => {
+    getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+    const heldAt = Date.now() - 60_000;
+    const job = held(heldAt);
+    const other = "44444444-4444-4444-8444-444444444444";
+    // Another subscription was connected, reconnected or renamed since.
+    let updated_at = heldAt - 60 * 60_000;
+    const lookup = jest.fn(async () => ({
+      updated_at,
+      newest_updated_at: heldAt + 3 * 60_000,
+      newest_credential_id: other,
+    }));
+    const release = acpTestInternals.releaseRenewedSignInHolds;
+    expect(await release(lookup)).toBe(0);
+    expect(await release(lookup)).toBe(0);
+    updated_at = heldAt + 60_000; // now its own
+    expect(await release(lookup)).toBe(1);
     expect(
-      (decodeAcpJobRequest(row) as any).harness_credential.credentialId,
-    ).toBe(replacement);
+      (decodeAcpJobRequest(getAcpJobByOpId(job.op_id)!) as any)
+        .harness_credential.credentialId,
+    ).toBe(credentialId);
   });
 
   it("renewed in place: it keeps its credential", async () => {
@@ -6148,6 +6525,188 @@ describe("held sign-in turns resume once the account signs in again", () => {
       (decodeAcpJobRequest(getAcpJobByOpId(job.op_id)!) as any)
         .harness_credential.credentialId,
     ).toBe(credentialId);
+  });
+
+  // The turn's worker holds it, and the host's own process releases it: they
+  // share only the database. Here the worker's lookup failed each time.
+  it.each(["sign-in hold", "sign-in refused, moved"])(
+    "one update releases a turn once, however often it is held again (before: %s)",
+    async (earlier) => {
+      getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+      const minute = 60_000;
+      const T0 = Date.now();
+      const set = getAcpDatabase().prepare(
+        "UPDATE acp_jobs SET recovery_reason = ?, recovery_parent_op_id = ? WHERE op_id = ?",
+      );
+      // Connected just before it was first refused.
+      let updated_at = T0 - minute;
+      const lookup = jest.fn(async () => ({ updated_at }));
+      const release = acpTestInternals.releaseRenewedSignInHolds;
+      const before = held(T0 - 1_000);
+      set.run(earlier === "sign-in hold" ? null : earlier, null, before.op_id);
+      let parent = before.op_id;
+      let now = T0;
+      let releases = 0;
+      // Held four times, each polled every minute for half an hour.
+      for (let i = 0; i < 4; i++) {
+        const job = held(now);
+        set.run("sign-in hold", parent, job.op_id);
+        parent = job.op_id;
+        for (let poll = 0; poll < 30; poll++) {
+          now += minute;
+          releases += await release(lookup, now);
+        }
+        getAcpDatabase()
+          .prepare(
+            "UPDATE acp_jobs SET state = 'error', available_at = NULL WHERE op_id = ?",
+          )
+          .run(job.op_id);
+        expect(releases).toBe(1); // the first time, as it may be a sign-in
+      }
+      const last = held(now);
+      set.run("sign-in hold", parent, last.op_id);
+      expect(await release(lookup, now + minute)).toBe(0);
+      updated_at = now + minute; // signed in again
+      expect(await release(lookup, now + 2 * minute)).toBe(1);
+      expect(await release(lookup, now + 3 * minute)).toBe(0);
+    },
+  );
+
+  describe("Codex, what was updated around the failed attempt", () => {
+    const minute = 60_000;
+    const release = acpTestInternals.releaseRenewedSignInHolds;
+    const codex = {
+      runtime: undefined,
+      harness_credential: undefined,
+      config: { paymentSource: "subscription", credentialId },
+    };
+    /** An attempt that ran from..to and failed, and the turn held for it. */
+    const failAndHold = async (
+      from: number,
+      to: number,
+      lookup: any,
+      attempt = held(from, codex),
+      first = true,
+    ) => {
+      getAcpDatabase()
+        .prepare(
+          `UPDATE acp_jobs SET state = 'error', available_at = NULL,
+             started_at = ?, outcome_json = ?${first ? ", recovery_reason = NULL" : ""}
+           WHERE op_id = ?`,
+        )
+        .run(
+          from,
+          JSON.stringify({
+            version: 1,
+            state: "failed",
+            failure: { kind: "sign-in", credential_id: credentialId },
+          }),
+          attempt.op_id,
+        );
+      const job = held(to, codex);
+      getAcpDatabase()
+        .prepare(
+          "UPDATE acp_jobs SET recovery_parent_op_id = ? WHERE op_id = ?",
+        )
+        .run(attempt.op_id, job.op_id);
+      await acpTestInternals.takeSignInHoldBaseline(
+        getAcpJobByOpId(job.op_id)!,
+        lookup,
+      );
+      return job;
+    };
+
+    it.each([
+      ["signed in while it ran", 3, true, 1],
+      ["signed in while it ran, no answer when it was held", 3, false, 1],
+      ["updated before it began", -3, true, 0],
+      ["updated before it began, no answer when it was held", -3, false, 0],
+    ])("%s", async (_name, at, answered, releases) => {
+      getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+      const T0 = Date.now();
+      const lookup = jest.fn(async () => ({ updated_at: T0 + at * minute }));
+      const atHold = answered ? lookup : jest.fn(async () => ({}));
+      await failAndHold(T0, T0 + 4 * minute, atHold);
+      expect(await release(lookup, T0 + 5 * minute)).toBe(releases);
+      expect(await release(lookup, T0 + 6 * minute)).toBe(0);
+    });
+
+    it.each([
+      ["", true, 0, false],
+      [", no answers when held", false, 0, false],
+      [", the home bay's clock ahead", true, 30_000, false],
+      [", its clock ahead and no answers when held", false, 30_000, false],
+      [", an Auto move in between", true, 0, true],
+      [", an Auto move and no answers when held", false, 30_000, true],
+    ])(
+      "each attempt refreshes its token: released early once, then only by time%s",
+      async (_name, answered, ahead, moves) => {
+        getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+        let now = Date.now();
+        let updated_at = 0;
+        const lookup = jest.fn(async () => ({ updated_at }));
+        const atHold = answered ? lookup : jest.fn(async () => ({}));
+        let job: ReturnType<typeof held> | undefined;
+        const released: number[] = [];
+        for (let attempt = 0; attempt < 4; attempt++) {
+          // By the attempt itself, a second before it is refused.
+          updated_at = now + 2 * minute - 1_000 + ahead;
+          if (job && moves) {
+            const moved = held(now, codex);
+            getAcpDatabase()
+              .prepare(
+                "UPDATE acp_jobs SET recovery_reason = 'sign-in refused, moved', recovery_parent_op_id = ? WHERE op_id = ?",
+              )
+              .run(job.op_id, moved.op_id);
+            getAcpDatabase()
+              .prepare(
+                "UPDATE acp_jobs SET state = 'error', available_at = NULL WHERE op_id = ?",
+              )
+              .run(job.op_id);
+            job = moved;
+          }
+          job = await failAndHold(now, now + 2 * minute, atHold, job, !job);
+          now += 2 * minute;
+          let early = 0;
+          for (let poll = 0; poll < 20; poll++) {
+            now += minute;
+            early += await release(lookup, now);
+          }
+          released.push(early);
+        }
+        expect(released).toEqual([1, 0, 0, 0]);
+        updated_at = now; // signed in
+        expect(await release(lookup, now + minute)).toBe(1);
+      },
+    );
+
+    it("one update counts once, also with the home bay's clock 5 minutes ahead and no answers when held", async () => {
+      getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+      let now = Date.now();
+      const updated_at = now + 5 * minute;
+      const lookup = jest.fn(async () => ({ updated_at }));
+      const noAnswer = jest.fn(async () => ({}));
+      let job: ReturnType<typeof held> | undefined;
+      const released: number[] = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
+        job = await failAndHold(now, now + minute / 2, noAnswer, job, !job);
+        now += minute;
+        released.push(await release(lookup, now));
+      }
+      expect(released).toEqual([1, 0, 0, 0]);
+    });
+  });
+
+  it("waits for its worker's baseline before it compares", async () => {
+    getAcpDatabase().prepare("DELETE FROM acp_jobs").run();
+    const heldAt = Date.now();
+    const job = held(heldAt);
+    const updated_at = heldAt - 1_000; // by the failing attempt itself
+    const lookup = jest.fn(async () => ({ updated_at }));
+    const release = acpTestInternals.releaseRenewedSignInHolds;
+    expect(await release(lookup, heldAt + 5_000)).toBe(0);
+    recordAcpJobSignInSeen(job.op_id, updated_at);
+    expect(await release(lookup, heldAt + 60_000)).toBe(0);
   });
 
   it("asks once per credential per pass", async () => {
