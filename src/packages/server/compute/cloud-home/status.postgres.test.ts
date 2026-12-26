@@ -37,7 +37,15 @@ jest.mock("@cocalc/server/conat/api/dangerous-session-auth", () => ({
   ...jest.requireActual("@cocalc/server/conat/api/dangerous-session-auth"),
   requireDangerousSessionAuth: (opts) => mockFreshAuth(opts),
 }));
-beforeEach(() => mockFreshAuth.mockReset());
+let mockPrice: string | undefined;
+jest.mock("./storage-price", () => ({
+  ...jest.requireActual("./storage-price"),
+  getCloudHomeUsdPerGbMonth: async () => mockPrice,
+}));
+beforeEach(() => {
+  mockFreshAuth.mockReset();
+  mockPrice = undefined;
+});
 
 useCloudHomeDatabase();
 
@@ -122,6 +130,10 @@ test("the state of the saves, and nothing secret", async () => {
     stop: null,
     changes_lost: false,
     needs_larger_disk: null,
+    restore: null,
+    stored_bytes: null,
+    stored_bytes_at: null,
+    usd_per_month: null,
   };
   expect(await seen(vm)).toEqual(well);
   volume.say(FAILS);
@@ -134,6 +146,30 @@ test("the state of the saves, and nothing secret", async () => {
   // stopped, by the owner's agreement, or because nobody paid
   for (const because of ["discarded", "no-credit"] as const) {
     const next = await nextServer(vm, volume);
+    // (while it is restored, and if that failed)
+    const {
+      restore_started_instance,
+      restore_started_snapshot,
+      restore_failed_instance,
+    } = await volumeOf(vm);
+    expect(await seen(vm)).toMatchObject({ restore: null });
+    await setVolume(
+      vm,
+      `restore_started_instance='${next.instance}',restore_started_snapshot=head_snapshot`,
+    );
+    expect(await seen(vm)).toMatchObject({ restore: "running" });
+    await setVolume(vm, `restore_failed_instance='${next.instance}'`);
+    expect(await seen(vm)).toMatchObject({ restore: "failed" });
+    await getPool().query(
+      `UPDATE compute_cloud_volumes SET restore_started_instance=$2,
+              restore_started_snapshot=$3,restore_failed_instance=$4 WHERE vm_id=$1`,
+      [
+        vm.id,
+        restore_started_instance,
+        restore_started_snapshot,
+        restore_failed_instance,
+      ],
+    );
     // (the last server's failures aren't about this one)
     expect(await seen(vm)).toMatchObject({ on_server: false, why: null });
     await restoreCloudHome(next, placement);
@@ -152,6 +188,18 @@ test("the state of the saves, and nothing secret", async () => {
      delete_reason='volume-delete', delete_requested_by=owner_account_id`,
   );
   expect(await seen(vm)).toBeUndefined();
+});
+
+test("what is stored, and its price if there is one", async () => {
+  const { vm } = await saved();
+  await setVolume(vm, "stored_bytes=12500000000,stored_bytes_at=NOW()");
+  expect(await seen(vm)).toMatchObject({
+    stored_bytes: 12.5e9,
+    stored_bytes_at: expect.any(Date),
+    usd_per_month: null,
+  });
+  mockPrice = "0.05";
+  expect(await seen(vm)).toMatchObject({ usd_per_month: "0.63" });
 });
 
 test("only the VM's owner can have it saved, which is due then until it was tried", async () => {

@@ -3533,6 +3533,40 @@ export class ChatActions extends Actions<ChatState> {
     return true;
   };
 
+  /** Stop a turn that waits to be resumed, after its agent's program died
+   * (`acp_resume_at`). False: it isn't waiting any more. */
+  stopWaitingResume = async (message: ChatMessage): Promise<boolean> => {
+    const project_id = this.store?.get("project_id");
+    const path = this.store?.get("path");
+    const message_id = field<string>(message, "message_id");
+    const thread_id = field<string>(message, "thread_id");
+    const message_date = toISOString(dateValue(message));
+    const sender_id = senderId(message);
+    if (
+      !project_id ||
+      !path ||
+      !message_id ||
+      !thread_id ||
+      !message_date ||
+      !sender_id
+    )
+      return false;
+    const result = await webapp_client.conat_client.interruptAcp({
+      project_id,
+      threadId: thread_id,
+      chat: {
+        project_id,
+        path,
+        sender_id,
+        message_date,
+        message_id,
+        thread_id,
+      },
+      expected_message_id: message_id,
+    });
+    return result?.ok === true;
+  };
+
   private async requestCodexInterrupt({
     threadId,
     messageDate,

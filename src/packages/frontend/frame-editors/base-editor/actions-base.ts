@@ -2550,8 +2550,12 @@ export class BaseEditorActions<
 
   private openAnywaysModalIsOpen = false;
   // With strict, a failed save to disk is also thrown to the caller, e.g.,
-  // so course assign can refuse to copy a stale file.
-  async save(explicit: boolean, opts?: { strict?: boolean }): Promise<void> {
+  // so course assign can refuse to copy a stale file.  With autosave, a document
+  // with nothing new may leave its file alone.
+  async save(
+    explicit: boolean,
+    opts?: { strict?: boolean; autosave?: boolean },
+  ): Promise<void> {
     if (
       !this.store.get("is_loaded") ||
       this._syncstring == null ||
@@ -2585,7 +2589,12 @@ export class BaseEditorActions<
     this.setState({ is_saving: true });
     try {
       await saveToDiskWithFileServerRetry({
-        save: () => this._syncstring.save_to_disk(),
+        // (what was typed is in the document only since the call above, so the
+        // document decides if there is something new)
+        save: () =>
+          opts?.autosave && this._syncstring.autosave_to_disk != null
+            ? this._syncstring.autosave_to_disk()
+            : this._syncstring.save_to_disk(),
         shouldRetry: () => this._state !== "closed" && !this.isClosed(),
       });
     } catch (err) {

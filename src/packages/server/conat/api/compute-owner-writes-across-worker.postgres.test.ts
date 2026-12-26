@@ -41,6 +41,7 @@ import {
   extendVmAutoStop,
   setVmFundingMode,
   setVmMachineType,
+  setVmPricingModel,
   startVm,
 } from "./compute";
 
@@ -491,4 +492,113 @@ it("an auto-stop extension that waited for fresh auth does not restart a VM that
   await expect(extend()).rejects.toThrow("no longer running");
   expect(duringAuthorization).toBeUndefined();
   expect((await getComputeVmById(vm.id))!.desired_state).toBe("stopped");
+});
+
+describe("the owner changes a stopped VM's pricing", () => {
+  type Model = "spot" | "on_demand";
+  const stoppedVm = async (desired: Model, effective = desired) => {
+    const vm = await insertVm({
+      state: "stopped",
+      desired_state: "stopped",
+      ready_at: new Date(Date.now() - 3600_000),
+      public_ip: ADDRESS,
+      metadata: {
+        billing: {
+          stopped_rate: rate,
+          running_rates: { on_demand: rate, spot: rate },
+        },
+      },
+    });
+    await getPool().query(
+      `UPDATE compute_vms SET desired_pricing_model=$2, effective_pricing_model=$3,
+              on_demand_hourly_price='0.01', spot_hourly_price='0.005' WHERE id=$1`,
+      [vm.id, desired, effective],
+    );
+    return vm;
+  };
+  const change = async (vm: ComputeVmRow, pricing_model: Model) =>
+    await setVmPricingModel({
+      account_id: vm.owner_account_id,
+      id_or_name: vm.id,
+      pricing_model,
+      idempotency_key: randomUUID(),
+    });
+  const stored = async (vm: ComputeVmRow) => {
+    const row = (await getComputeVmById(vm.id))!;
+    return [row.desired_pricing_model, row.effective_pricing_model];
+  };
+
+  it.each([
+    ["on_demand", "spot"],
+    ["spot", "on_demand"],
+  ] as const)(
+    "from %s to %s and back, and once more: it is stored each time",
+    async (from, to) => {
+      const vm = await stoppedVm(from);
+      for (const model of [to, from, to]) {
+        expect(await change(vm, model)).toMatchObject({
+          desired_pricing_model: model,
+          effective_pricing_model: model,
+        });
+        expect(await stored(vm)).toEqual([model, model]);
+      }
+    },
+  );
+
+  it.each(["gcp", "nebius"])(
+    "to Standard, if it is Spot though Standard was wanted already: %s",
+    async (provider) => {
+      const vm = await stoppedVm("on_demand", "spot");
+      await getPool().query("UPDATE compute_vms SET provider=$2 WHERE id=$1", [
+        vm.id,
+        provider,
+      ]);
+      expect(await change(vm, "on_demand")).toMatchObject({
+        desired_pricing_model: "on_demand",
+        effective_pricing_model: "on_demand",
+      });
+      expect(await stored(vm)).toEqual(["on_demand", "on_demand"]);
+    },
+  );
+
+  it("to Spot, if it only fell back to Standard: nothing changes", async () => {
+    const vm = await stoppedVm("spot", "on_demand");
+    const before = await getComputeVmById(vm.id);
+    await change(vm, "spot");
+    expect(await getComputeVmById(vm.id)).toEqual(before);
+    for (const table of ["compute_resource_work", "compute_resource_events"]) {
+      const { rows } = await getPool().query(
+        `SELECT 1 FROM ${table} WHERE resource_id=$1`,
+        [vm.id],
+      );
+      expect(rows).toEqual([]);
+    }
+  });
+
+  /** It is started and becomes ready. Whether the worker looks for Spot then. */
+  const looksForSpot = async (vm: ComputeVmRow) => {
+    await requestScheduledVmState({
+      vm: (await getComputeVmById(vm.id))!,
+      desired_state: "running",
+      actor_kind: "human",
+      idempotency_key: randomUUID(),
+    });
+    for (let n = 0; n < 2; n += 1) {
+      await work((await getComputeVmById(vm.id))!, "reconcile");
+    }
+    expect((await getComputeVmById(vm.id))!.state).toBe("ready");
+    const { rows } = await getPool().query(
+      "SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='probe_spot'",
+      [vm.id],
+    );
+    return rows.length > 0;
+  };
+
+  it("to Standard: the worker doesn't take it back to Spot", async () => {
+    const vm = await stoppedVm("spot");
+    await change(vm, "on_demand");
+    expect(await looksForSpot(vm)).toBe(false);
+    // (unlike one that only fell back)
+    expect(await looksForSpot(await stoppedVm("spot", "on_demand"))).toBe(true);
+  });
 });

@@ -121,11 +121,24 @@ async function makeVolume(set?: string) {
   return { id, vm, owner };
 }
 
+/** One whose first day is long over. (That record isn't in `records`.) */
+async function makeOldVolume() {
+  const volume = await makeVolume("charge_from=NOW() - interval '8 days'");
+  await query(
+    `INSERT INTO compute_cloud_volume_storage_days
+       (volume_id, day, owner_account_id, measured_bytes, measured_at,
+        billed_bytes, usd_per_gb_month)
+     VALUES ($1, CURRENT_DATE - 60, $2, 1, NOW(), 1, 0.05)`,
+    [volume.id, volume.owner],
+  );
+  return volume;
+}
+
 const records = async (id: string) =>
   (
     await query(
       `SELECT *, day - DATE '1970-01-01' AS day FROM compute_cloud_volume_storage_days
-        WHERE volume_id=$1 ORDER BY 2`,
+        WHERE volume_id=$1 AND day > CURRENT_DATE - 50 ORDER BY 2`,
       [id],
     )
   )
@@ -252,7 +265,7 @@ describe("the size in R2", () => {
 
 describe("the meter", () => {
   test("records, on each day, what the next one costs", async () => {
-    const { id, owner } = await makeVolume();
+    const { id, owner } = await makeOldVolume();
     expect(await run(5 * GB)).toEqual([{ id, bytes: 5 * GB }]);
     const [first, ...none] = await records(id);
     expect(none).toEqual([]);
@@ -289,7 +302,7 @@ describe("the meter", () => {
   });
 
   test("a day's record is final: neither a later size nor a new price changes it", async () => {
-    const { id } = await makeVolume();
+    const { id } = await makeOldVolume();
     await setPrice("0.08");
     await run(3 * GB);
     const before = await records(id);
@@ -307,7 +320,7 @@ describe("the meter", () => {
   });
 
   test("without a price it measures, but records no day, and says so", async () => {
-    const { id } = await makeVolume();
+    const { id } = await makeOldVolume();
     for (const value of [undefined, "", "0", "free"]) {
       await setPrice(value);
       expect(await getCloudHomeUsdPerGbMonth()).toBeUndefined();
@@ -472,7 +485,9 @@ describe("the meter", () => {
         pushed_bytes_since_measured: "7",
         measure_error: null,
       });
-      expect(await records(id)).toMatchObject([{ measured: 2 * GB }]);
+      // (a first measurement in the last hours of a day is also that of the next day)
+      const measured = (await records(id)).map((day) => day.measured);
+      expect(new Set(measured)).toEqual(new Set([2 * GB]));
     },
   );
 
@@ -657,6 +672,119 @@ describe("the meter", () => {
   );
 });
 
+describe("the first day of a volume", () => {
+  // (only there the database has the time of the test)
+  const onPglite =
+    process.env.COCALC_TEST_USE_PGLITE === "1" ? test : test.skip;
+  const DAY = "2026-11-10";
+  const at = (time: string, day = DAY) => new Date(`${day}T${time}Z`);
+  const clock = (now: Date) =>
+    jest.useFakeTimers({
+      now,
+      doNotFake: [
+        "nextTick",
+        "setImmediate",
+        "clearImmediate",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "queueMicrotask",
+        "performance",
+        "hrtime",
+      ],
+    });
+  afterEach(() => jest.useRealTimers());
+  const sizes = async (id: string) =>
+    (await records(id)).map(({ day, billed }) => [
+      new Date(day * DAY_MS).toISOString().slice(0, 10),
+      billed / GB,
+    ]);
+  const bill = (volume_id: string) =>
+    getCloudVolumeStorageBilling({
+      volume_id,
+      from: at("00:00", "2026-11-01"),
+      to: at("00:00", "2026-12-01"),
+    });
+
+  onPglite("is billed from its first measurement on", async () => {
+    clock(at("10:00"));
+    const { id } = await makeVolume();
+    await run(GB);
+    expect(await sizes(id)).toEqual([[DAY, 1]]);
+    expect(Number((await row(id)).charge_from)).toBe(Number(at("10:00")));
+    clock(at("15:00"));
+    expect(await bill(id)).toMatchObject([
+      { from: at("10:00"), to: at("15:00"), billed_bytes: GB },
+    ]);
+  });
+
+  onPglite("the second day has the size at the end of the first", async () => {
+    clock(at("10:00"));
+    const { id } = await makeVolume();
+    await run(GB);
+    const next = Number((await row(id)).measure_next_at);
+    expect(next).toBeGreaterThanOrEqual(Number(at("22:00")));
+    // (and if that fails, there is time for one more)
+    expect(next).toBeLessThan(Number(at("22:45")));
+    clock(new Date(next));
+    await run(200 * GB);
+    expect(await sizes(id)).toEqual([
+      [DAY, 1],
+      ["2026-11-11", 200],
+    ]);
+    expect(Number((await row(id)).charge_from)).toBe(Number(at("10:00")));
+    expect(Number((await row(id)).measure_next_at)).toBeGreaterThanOrEqual(
+      Number(at("00:00", "2026-11-11")),
+    );
+    clock(at("06:00", "2026-11-11"));
+    expect(await bill(id)).toMatchObject([
+      { from: at("10:00"), billed_bytes: GB },
+      { from: at("00:00", "2026-11-11"), billed_bytes: 200 * GB },
+    ]);
+  });
+
+  onPglite(
+    "deleted before midnight, it doesn't pay for the second day",
+    async () => {
+      clock(at("22:30"));
+      const { id } = await makeVolume();
+      // (so late, one measurement is for both)
+      await run(5 * GB);
+      expect(await sizes(id)).toEqual([
+        [DAY, 5],
+        ["2026-11-11", 5],
+      ]);
+      clock(at("23:00"));
+      await setVolume(id, DELETING);
+      clock(at("12:00", "2026-11-11"));
+      expect(await bill(id)).toMatchObject([
+        { from: at("22:30"), to: at("23:00"), billed_bytes: 5 * GB },
+      ]);
+    },
+  );
+
+  onPglite(
+    "without a price it isn't billed until there is one, and then not for the time before",
+    async () => {
+      clock(at("10:00"));
+      const { id } = await makeVolume();
+      await setPrice();
+      await run(GB);
+      expect((await row(id)).charge_from).toBeNull();
+      await setPrice("0.05");
+      clock(at("13:00", "2026-11-11"));
+      await due(id);
+      await run(GB);
+      expect(await sizes(id)).toEqual([["2026-11-11", 1]]);
+      clock(at("14:00", "2026-11-11"));
+      expect(await bill(id)).toMatchObject([
+        { from: at("13:00", "2026-11-11"), to: at("14:00", "2026-11-11") },
+      ]);
+    },
+  );
+});
+
 describe("what is billed", () => {
   const T = (text: string) => new Date(`2026-${text}Z`);
   async function record(id: string, day: string, billed: number, price = 0.05) {
@@ -741,8 +869,8 @@ describe("what is billed", () => {
     }
   });
 
-  test("nothing of the time to come, and not the day of the first measurement", async () => {
-    const { id } = await makeVolume(CHARGED);
+  test("nothing of the time to come", async () => {
+    const { id } = await makeOldVolume();
     await run(GB);
     const [{ day }] = await records(id);
     const now = Date.now();
