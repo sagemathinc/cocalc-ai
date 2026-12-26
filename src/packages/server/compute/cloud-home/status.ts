@@ -9,6 +9,7 @@
 
 import getLogger from "@cocalc/backend/logger";
 import type { ComputeVmCloudHome } from "@cocalc/conat/hub/api/compute";
+import { cloudHomeUsdPerMonth } from "@cocalc/util/consts/cloud-home-price";
 import { agreeToLoseUnsaved } from "./final-save";
 import {
   cloudHomeSaveHealth,
@@ -17,6 +18,7 @@ import {
   SAVE_OVERDUE_MS,
   saveRequested,
 } from "./policy";
+import { getCloudHomeUsdPerGbMonth } from "./storage-price";
 import {
   cloudHomeInstance,
   getVmCloudVolume,
@@ -42,11 +44,18 @@ const savedInStop = ({ last_push_at, ...v }: CloudVolume, now: number) =>
 export function cloudHomeStatus(
   v: CloudVolume,
   vm: Vm,
-  now = Date.now(),
+  {
+    usd_per_gb_month,
+    now = Date.now(),
+  }: {
+    usd_per_gb_month?: string;
+    now?: number;
+  } = {},
 ): ComputeVmCloudHome {
   const health = cloudHomeSaveHealth(v, now);
   // (a server that was let go, or one that hasn't got /home yet, has nothing to save)
-  const on_server = v.restored_instance === cloudHomeInstance(vm);
+  const instance = cloudHomeInstance(vm);
+  const on_server = v.restored_instance === instance;
   const stopping = on_server && health.stop_id !== null;
   return {
     last_good_save_at: health.last_good_save_at,
@@ -69,8 +78,23 @@ export function cloudHomeStatus(
         }
       : null,
     // (the next restore clears it)
-    changes_lost:
-      v.released_because === "discarded" || v.released_because === "no-credit",
+    changes_lost: !!v.released_because && v.released_because !== "saved",
+    restore: on_server
+      ? null
+      : v.restore_failed_instance === instance
+        ? "failed"
+        : v.restore_started_instance === instance &&
+            v.restore_started_snapshot &&
+            v.released_instance !== instance &&
+            !["stopped", "deleted"].includes(vm.state ?? "")
+          ? "running"
+          : null,
+    stored_bytes: v.stored_bytes,
+    stored_bytes_at: v.stored_bytes_at,
+    usd_per_month:
+      v.stored_bytes === null || !usd_per_gb_month
+        ? null
+        : cloudHomeUsdPerMonth(v.stored_bytes, usd_per_gb_month),
     needs_larger_disk: on_server ? health.needs_larger_disk : null,
   };
 }
@@ -81,8 +105,10 @@ export async function cloudHomeStatuses(
   vms: Vm[],
 ): Promise<Map<string, ComputeVmCloudHome>> {
   let volumes: CloudVolume[];
+  let usd_per_gb_month: string | undefined;
   try {
     volumes = await getVmCloudVolumes(vms.map(({ id }) => id));
+    if (volumes.length) usd_per_gb_month = await getCloudHomeUsdPerGbMonth();
   } catch (err) {
     logger.warn("cloud /home: can't read the state of VMs", { err: `${err}` });
     return new Map();
@@ -92,7 +118,7 @@ export async function cloudHomeStatuses(
     vms.flatMap((vm) => {
       const volume = byVm.get(vm.id);
       return volume && volume.state !== "deleting"
-        ? [[vm.id, cloudHomeStatus(volume, vm)] as const]
+        ? [[vm.id, cloudHomeStatus(volume, vm, { usd_per_gb_month })] as const]
         : [];
     }),
   );

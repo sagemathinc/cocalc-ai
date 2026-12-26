@@ -96,6 +96,24 @@ export function readerItemWaitsFor(
 }
 
 /**
+ * What a running turn cannot go on without: an answer or an action of the
+ * person. A request the agent does not wait for, or one of another turn, is
+ * not that.
+ */
+export function runningTurnWaitsFor(
+  records: readonly AcpAttentionRecord[],
+  turnDate: number | undefined,
+): "answer" | "action" | undefined {
+  return readerItemWaitsFor(
+    records.filter((record) => {
+      if (!record.is_blocking) return false;
+      const date = Date.parse(record.message_date ?? "");
+      return !Number.isFinite(date) || date === turnDate;
+    }),
+  );
+}
+
+/**
  * The item holds the thread's running turn: the one the thread panel finds
  * (resolveSelectedThreadRunningCodexMessage), which sees past a stale
  * `generating` flag on a turn that has ended.

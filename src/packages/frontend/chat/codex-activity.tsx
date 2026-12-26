@@ -217,7 +217,7 @@ function renderSteerStatus(state: AttachedSteerMessage["state"], text: string) {
   }
   if (agentDirection === "incoming" && state === "sent") {
     return {
-      label: "Agent guidance received",
+      label: "Agent message received during this turn",
       borderColor: UI_COLORS.infoBg,
       background: UI_COLORS.infoBg,
       pillBackground: UI_COLORS.infoBg,
@@ -260,7 +260,7 @@ function renderSteerStatus(state: AttachedSteerMessage["state"], text: string) {
       };
     default:
       return {
-        label: "Guidance sent",
+        label: "Sent into this turn",
         borderColor: UI_COLORS.infoBg,
         background: UI_COLORS.infoBg,
         pillBackground: UI_COLORS.infoBg,

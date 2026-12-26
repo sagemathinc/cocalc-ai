@@ -907,32 +907,65 @@ it("still deletes a course VM at the deadline its user set", async () => {
   expect((await f.read()).desired_state).toBe("deleted");
 });
 
-it("still deletes what was paid for personally when its funding ends", async () => {
+it("the end of personal funding deletes nothing, and admins are told of what has an earlier approval", async () => {
   const vm = await vmFixture();
   await endOfFunding(vm);
   const volume = await volumeFixture();
+  const withVm = await volumeFixture();
+  // (its funding is from an earlier version, which wrote no mark)
+  const unmarked = await volumeFixture();
+  const toldDeleted = await volumeFixture();
   // Only the kind of the source decides; the deadlines are local state.
   for (const [table, id] of [
     ["compute_vms", vm.id],
     ["compute_volumes", volume.id],
+    ["compute_volumes", withVm.id],
+    ["compute_volumes", unmarked.id],
+    ["compute_volumes", toldDeleted.id],
   ])
     await getPool().query(
       `UPDATE ${table} SET metadata=jsonb_set(metadata,'{billing,course_funding,binding,source,kind}','"personal"') WHERE id=$1`,
       [id],
     );
-  await elapse([vm.student, volume.student], 80 * HOUR);
-  expect(await enforceCourseVmFunding(await vm.read())).toBe("delete");
+  // (it came with a VM that its owner continued)
+  await getPool().query(
+    `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,with_vm}',to_jsonb($2::text)) WHERE id=$1`,
+    [withVm.id, vm.id],
+  );
+  await getPool().query(
+    `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,alone}','"kept"') WHERE id=$1`,
+    [volume.id],
+  );
+  // (its owner was told that it is deleted)
+  await getPool().query(
+    `UPDATE compute_volumes SET metadata=jsonb_set(metadata,'{billing,course_funding,alone}','true') WHERE id=$1`,
+    [toldDeleted.id],
+  );
+  await elapse(
+    [vm, volume, withVm, unmarked, toldDeleted].map((f) => f.student),
+    80 * HOUR,
+  );
+  expect(await enforceCourseVmFunding(await vm.read())).toBeUndefined();
   await enqueueCourseFundingDeadlines();
   await enqueueCourseVolumeDeadlines();
-  expect(await work(vm.id)).toEqual(["stop", "delete"]);
-  expect(await work(volume.id)).toEqual(["delete_volume"]);
-  expect((await vm.read()).desired_state).toBe("deleted");
-  expect((await volume.read()).desired_state).toBe("deleted");
-  expect(publicVmFundingStatus(await vm.read())).toHaveProperty(
-    "storage_delete_at",
-  );
-  // (in SQL too: what is paid for personally is not in the alert)
+  expect(await work(vm.id)).toEqual(["stop"]);
+  expect((await vm.read()).desired_state).toBe("stopped");
+  for (const f of [volume, withVm, unmarked, toldDeleted]) {
+    expect(await work(f.id)).toEqual([]);
+    expect((await f.read()).desired_state).toBe("ready");
+  }
+  // (in SQL too: only what has no mark is in the alert)
   expect(await retained(volume)).toBeUndefined();
+  expect(await retained(withVm)).toBeUndefined();
+  for (const f of [unmarked, toldDeleted, vm])
+    expect((await retained(f))!.problems).toContainEqual(
+      expect.stringContaining("EARLIER APPROVAL"),
+    );
+  await getPool().query(
+    `UPDATE compute_vms SET metadata=jsonb_set(metadata,'{billing,course_funding,stopped_vm}','"kept"') WHERE id=$1`,
+    [vm.id],
+  );
+  expect(await retained(vm)).toBeUndefined();
 });
 
 it("stops a VM whose funding ended however many others are kept", async () => {

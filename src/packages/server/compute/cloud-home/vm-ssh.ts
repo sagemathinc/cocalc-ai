@@ -156,9 +156,12 @@ function runSsh(
     stdin?: string | Buffer;
     timeoutMs?: number;
     onStderr?: (chunk: string) => void;
+    signal?: AbortSignal;
   },
 ): Promise<VmShellResult> {
+  const { signal } = opts;
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const child = spawn(sshBin, args, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stdout_cut = false;
@@ -166,6 +169,12 @@ function runSsh(
     const timer = opts.timeoutMs
       ? setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs)
       : undefined;
+    const kill = () => child.kill("SIGKILL");
+    signal?.addEventListener("abort", kill);
+    const ended = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", kill);
+    };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
@@ -180,13 +189,14 @@ function runSsh(
       opts.onStderr?.(chunk);
     });
     child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
+      ended();
       reject(err);
     });
-    child.on("close", (code, signal) => {
-      if (timer) clearTimeout(timer);
+    child.on("close", (code, killed) => {
+      ended();
+      if (signal?.aborted) return reject(signal.reason);
       resolve({
-        exit_code: code ?? (signal ? 128 : 1),
+        exit_code: code ?? (killed ? 128 : 1),
         stdout,
         stdout_cut,
         stderr,
@@ -198,10 +208,16 @@ function runSsh(
 }
 
 /** A shell on the VM instance whose every command runs over a connection
- * that verifies the instance's pinned host key. */
+ * that verifies the instance's pinned host key. Once `signal` is aborted, every
+ * command fails, also one that runs. That ends only the connection: what it started
+ * on the VM can go on. */
 export function makeVmShell(
   target: VmShellTarget,
-  { store = dbHostKeyStore, sshBin = "ssh" } = {},
+  {
+    store = dbHostKeyStore,
+    sshBin = "ssh",
+    signal,
+  }: { store?: HostKeyStore; sshBin?: string; signal?: AbortSignal } = {},
 ): VmShell {
   const alias = vmHostKeyAlias(target.vm_id, target.generation);
   async function pinnedKey(dir: string): Promise<string> {
@@ -223,7 +239,7 @@ export function makeVmShell(
         strict: false,
         command: "true",
       }),
-      { timeoutMs: 30_000 },
+      { timeoutMs: 30_000, signal },
     );
     if (first.exit_code !== 0) {
       throw new Error(
@@ -250,7 +266,7 @@ export function makeVmShell(
             strict: true,
             command,
           }),
-          opts,
+          { ...opts, signal },
         );
         if (
           result.exit_code === 255 &&

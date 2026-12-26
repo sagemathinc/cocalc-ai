@@ -81,8 +81,8 @@ import {
 } from "@cocalc/lite/hub/sqlite/acp-session-instructions";
 import {
   closeSessionTurn,
-  isSessionTurnOpen,
-  openSessionTurn,
+  getSessionOpenTurn,
+  setSessionOpenTurn,
 } from "@cocalc/lite/hub/sqlite/acp-session-open-turns";
 import { getClaudeSubscriptionCredential } from "./claude-subscription-registry";
 import { CredentialRevokedError } from "./credential-http-relay";
@@ -997,10 +997,10 @@ export async function launchClaudeInProject(
         set: setSessionInstructionsVersion,
       },
       // Also there: the sessions whose process stopped mid-turn (a restart),
-      // so their next turn says the cut-off tools were not a person's doing.
+      // so their next turn says what is known of the cut-off tools.
       sessionOpenTurns: {
-        isOpen: isSessionTurnOpen,
-        open: openSessionTurn,
+        get: getSessionOpenTurn,
+        set: setSessionOpenTurn,
         close: closeSessionTurn,
       },
       // The harness calls these around every turn of the qualified Claude

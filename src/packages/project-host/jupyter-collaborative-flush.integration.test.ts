@@ -86,7 +86,11 @@ describe("collecting a notebook", () => {
   beforeAll(async () => {
     const client = connect();
     fs = client.fs({ project_id, service: server.service });
-    syncClient = new SyncClient(client);
+    // The flush doesn't use the editor's connection. On a host it uses the
+    // host's (main.ts gives it to initFileServer, file-server.ts). Documents of
+    // the same connection share a table, which gets an edit only when the
+    // server sends it back: that can be after live.save() returned.
+    syncClient = new SyncClient(connect());
     saves = runtimeIpynbSaves({ client, project_id, notebook_path: NOTEBOOK });
     await fs.mkdir("hw", { recursive: true });
     // what was on disk when the notebook was last opened, long ago
@@ -138,6 +142,8 @@ describe("collecting a notebook", () => {
     // no save recorded yet: decided by time (the file is an hour older)
     expect(await saves.saves()).toEqual([]);
     const result = await flush();
+    // (undefined would mean that it saw no live history)
+    expect(result).toMatchObject({ path: NOTEBOOK });
     expect(result?.from_disk).toBeUndefined();
     expect(await onDisk()).toContain("edited live in CoCalc");
     expect((await saves.saves())?.length).toBe(1);

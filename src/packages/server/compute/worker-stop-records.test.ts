@@ -13,6 +13,7 @@ import { after, before, getPool } from "@cocalc/server/test";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import {
   getComputeVmById,
+  updateComputeVm,
   insertComputeInstance,
   listDeletedVmsWithProjectSshConfig,
 } from "./db";
@@ -101,7 +102,10 @@ async function grant(vm: ComputeVmRow) {
 const work = async (
   vm: ComputeVmRow,
   action: "stop" | "delete" | "reconcile",
-) =>
+) => {
+  // (written before a delete is queued)
+  if (action === "delete")
+    await updateComputeVm(vm.id, { desired_state: "deleted" });
   await handleComputeWork({
     id: randomUUID(),
     resource_kind: "vm",
@@ -109,6 +113,7 @@ const work = async (
     action,
     idempotency_key: randomUUID(),
   } as any);
+};
 
 beforeAll(async () => {
   await before({ noConat: true });

@@ -29,6 +29,15 @@ export function cloudHomePriceFromSetting(value: unknown): string | undefined {
   return isCloudHomePrice(value) ? `${value}`.trim() : undefined;
 }
 
+/** To show, in dollars and cents: at least a cent, as what is stored isn't free. */
+export function cloudHomeUsdPerMonth(
+  bytes: number,
+  usd_per_gb_month: string,
+): string {
+  const usd = toDecimal(usd_per_gb_month).mul(bytes).div(CLOUD_HOME_GB);
+  return usd.gt(0) && usd.lt(0.01) ? "0.01" : usd.toFixed(2);
+}
+
 export function cloudHomeUsdPerHour(
   bytes: number,
   usd_per_gb_month: string,

@@ -338,10 +338,11 @@ function openDb(dbPath: string): DatabaseSync {
   if (cached) return cached;
   ensureDbDir(resolved);
   const db = new DatabaseSync(resolved);
+  // First, so that switching to WAL already waits for another process's lock.
+  db.exec("PRAGMA busy_timeout=5000");
   db.exec("PRAGMA journal_mode=WAL");
   db.exec("PRAGMA synchronous=NORMAL");
   db.exec("PRAGMA foreign_keys=ON");
-  db.exec("PRAGMA busy_timeout=5000");
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY,

@@ -194,7 +194,7 @@ differ. The existing operation key is preserved across forwarding and retry.
 2. Run the payer audit and identify the reservation/resource UUID holding credit.
 3. Inspect the resource on its owning bay, its current provider identity and
    generation, metering timestamp, financial stop, and the end of its storage
-   reserve (for personal funding: its storage deletion deadline).
+   reserve.
 4. Compare the provider's observed state with the durable operation and billing
    history. Resolve lost replies through the existing worker's idempotent retry
    path, not by creating a replacement VM under the same identity.
@@ -358,6 +358,29 @@ began under (`switched_on`). A row with another id is over: the next sweep ends 
 three notices, whatever was left before. This doesn't depend on how long the setting was
 off, or on whether a worker or a bay saw that. Saving it as on again also does this.
 
+_Delete Unfunded Disks_ (`compute_vm_unfunded_deletion`, on by default) is for all disks
+that nobody pays for, also those of a course: while it is off, everything above holds as
+if both were off, and turning it on starts a new full period too.
+
+The setting is asked again when the work of an order begins, and for a volume once more
+right before the provider is asked. If it was turned off since CoCalc ordered that, the
+order is taken back, and the VM or volume is kept. A course's volume may have been detached
+from its VM by then: a person has to attach it again. A VM isn't looked at again after its
+work has begun, so one that is just being stopped to be deleted can still be deleted. A
+deletion that a person asked for goes on, and so does one at the date that the
+owner of a VM set for it.
+
+A hub of a version without this setting doesn't know that it is off. So don't run one any
+more once it is turned off; going back to such a version deletes unpaid disks again. What
+such a hub ordered and hadn't sent to the provider yet isn't carried out by a newer hub:
+the disk is kept, admins are told, and its owner gets the full time with all notices.
+After going back to such a version and forward again, don't change the setting before you
+have looked at the VMs and volumes whose `metadata` has `unpaid_delete`, and at the volumes
+in state `deleting`: the earlier hub may have asked the provider without a trace in the row.
+
+Also right before an order, the bay asks the seed, as described below for the course's
+setting. If the seed doesn't answer or has another value, nothing is ordered.
+
 A value without an id counts as off. So the environment variable for this setting, or
 `yes` written into the database, turns nothing on. Never write an id by hand: with an old
 one, old dates and notices count again.
@@ -446,12 +469,14 @@ SELECT kind, id, state, desired_state, source, other_source,
 ```
 
 4. Any row or error stops the upgrade, also if a user asked for the deletion. A row
-   can be right: a deletion at the deadline of **personal** funding (`source` is
-   `personal`) still happens with this rule. **Do not start the old version again to
-   finish a deletion:** its sweeps run first, and can queue the deletion of other
-   resources whose funding ended meanwhile. Keep everything stopped, let a developer
-   decide on each row and correct only that one, and run the query again. A row may
-   stay only if the developer has decided that it is right.
+   can be right only if a user asked for that deletion, or set its date. With this rule
+   the end of **personal** funding (`source` is `personal`) deletes nothing, also not a
+   home volume that its owner keeps without a VM (`alone`). So an older version's
+   deletions for that reason are never right, whatever mark the volume has. **Do not
+   start the old version again to finish a deletion:** its sweeps run first, and can
+   queue the deletion of other resources whose funding ended meanwhile. Keep everything
+   stopped, let a developer decide on each row and correct only that one, and run the
+   query again. A row may stay only if the developer has decided that it is right.
 5. (Not if both upgrades are due, see above.) Install the new version with
    `upgrade-bay-release.sh` in its full mode, with
    `--skip-host-upgrade`: without that, the script first asks the stopped hubs for
@@ -497,14 +522,118 @@ person records for each site, with their name and the time:
 
 If nothing is, turn both settings off until the release with the limit runs
 everywhere. If something is, change no setting until a developer has decided on
-each: either setting can stop its renewal, and the deadlines of personal funding,
-and in older versions those of a course, delete.
+each: either setting can stop its renewal, and an older version can delete when the
+funding ends, a course's and personal.
 
 A kept VM without a home volume can start again when its original pool and grant
 have credit and have not ended; the hold of its new run is a normal reservation.
 A closed pool cannot be reopened. The owner can also switch a kept resource to
-personal funding, or delete it. A user's deletion, an explicit VM deletion
-deadline and personal funding deadlines still delete.
+personal funding, or delete it. A user's deletion and an explicit VM deletion
+deadline still delete. The end of personal funding doesn't, also not a home volume
+that its owner keeps without a VM.
+
+**A VM that its owner continued with personal funding** runs within the limit and until
+the end time that they approved. Once it has stopped, it is an ordinary VM of its owner's:
+
+- The worker stores the end of the agreement (`ended_at` in
+  `metadata.billing.course_funding`), settles the agreement's reservations and those of
+  the course up to that time, and releases what they still hold. Then it moves the
+  agreement to `metadata.billing.past_course_funding`, and the usual stopped charge
+  begins at that same time. Until then the VM can't be started.
+- That takes about a minute, but on a provider with charged network use as long as it
+  takes to measure that use (about as long as after any stop). It is tried again every
+  minute if a payer's bay doesn't answer. Nothing is deleted meanwhile, and the time is
+  charged once it is done.
+- A home volume that moved with the VM (`with_vm`) follows in the same way, also if the
+  VM is deleted.
+- So does a home volume that its owner keeps without a VM (`alone` is `kept`), once its
+  own agreement is over. A VM that uses it runs on.
+- The disk is charged by the agreement until `storage_delete_at` in its binding at most.
+  If the worker looks for the first time after that, `ended_at` is that time, and the
+  usual charge begins there.
+
+That is only so if the owner approved it: `stopped_vm` is `kept` in the terms of their
+approval (`compute_vm_personal_consents`), and from there in the VM's funding. Requests
+with earlier terms can't be approved any more. For a home volume without a VM the same
+is `after_end` in the terms, and `alone` in the volume's funding. **An approval from
+before that** said that its limit covers everything. So for such a VM, and for a home
+volume without `with_vm` whose `alone` is missing or anything else than `kept` (an
+earlier version wrote `alone: true`):
+
+- nothing is charged after `storage_delete_at`, and what was still reserved is released;
+- the VM can't be started, and nothing deletes it or the volume. The site pays from then
+  on, and the daily alert lists it;
+- its owner can review personal funding again on the VM's page, which has the new text.
+  A volume that moved with the VM under the earlier approval moves with it again;
+- any other volume with an approval of its own keeps that one, and the page shows until
+  when it is charged. The VM can't start once the volume's own funding has ended. After
+  the VM is deleted, the owner can approve new funding for the volume;
+- an admin who wants to delete one first tells the owner the date, and gives them time to
+  copy their files.
+
+This lists them:
+
+```sql
+SELECT 'vm' AS kind, id, owner_account_id, state,
+       metadata#>>'{billing,course_funding,binding,storage_delete_at}' AS paid_until
+  FROM compute_vms
+ WHERE deleted_at IS NULL
+   AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+         metadata#>>'{billing,course_funding,source,kind}')='personal'
+   AND metadata#>'{billing,course_funding,stopped_vm}' IS NULL
+UNION ALL
+SELECT 'volume', id, owner_account_id, state,
+       metadata#>>'{billing,course_funding,binding,storage_delete_at}'
+  FROM compute_volumes
+ WHERE deleted_at IS NULL
+   AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+         metadata#>>'{billing,course_funding,source,kind}')='personal'
+   AND metadata#>'{billing,course_funding,with_vm}' IS NULL
+   AND metadata#>>'{billing,course_funding,alone}' IS DISTINCT FROM 'kept';
+```
+
+**Going back from this rule.** A version without it deletes such a VM, and its volume, 72
+hours after the funding of its last run, whatever was approved, also if its agreement is
+only half ended. It can delete a home volume that its owner keeps without a VM at the
+`storage_delete_at` of its agreement. It leaves those alone that are ordinary already. So:
+
+1. Turn off _Course Compute: New Sponsorship_ and _Managed Compute VMs: Course Funding_,
+   so that no new course VM is created. The owner of an existing one can still take it
+   over: that is why the query is run again in step 3.
+2. Wait until this query has no rows on any bay. A stopped VM of the new kind leaves it
+   by itself within minutes, or once its network use is measured. A running one has to
+   stop first, by its owner or at the end time they approved. A volume that its owner
+   keeps without a VM leaves it once its agreement is over. For one with an earlier
+   approval see above. An approval (`consent`) that isn't used yet has to be used, cancelled
+   by its owner, or reach its end time: the older version would apply it by its own rule.
+   One that was used is listed too, whatever its state, while the bay of its VM or volume
+   hasn't confirmed the switch (`handoff` is `pending`). The workers finish that, so the
+   hubs have to run until then.
+3. Stop **all** hubs of all bays (as in steps 1 and 2 of "Upgrading" above), run the query
+   again, and only then start the older version. No two versions may run side by side.
+
+```sql
+SELECT 'vm' AS kind, id, owner_account_id, state,
+       metadata#>>'{billing,course_funding,ended_at}' AS ended_at
+  FROM compute_vms
+ WHERE deleted_at IS NULL
+   AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+         metadata#>>'{billing,course_funding,source,kind}')='personal'
+UNION ALL
+SELECT 'volume', id, owner_account_id, state,
+       metadata#>>'{billing,course_funding,ended_at}'
+  FROM compute_volumes
+ WHERE deleted_at IS NULL
+   AND COALESCE(metadata#>>'{billing,course_funding,binding,source,kind}',
+         metadata#>>'{billing,course_funding,source,kind}')='personal'
+UNION ALL
+SELECT 'consent', id, payer_account_id, state, NULL
+  FROM compute_vm_personal_consents
+ WHERE (state IN ('pending','approved','preparing')
+        AND (terms ? 'stopped_vm' OR terms ? 'after_end'))
+    OR handoff#>>'{remote_vm,state}'='pending'
+    OR handoff#>>'{remote_volume,state}'='pending';
+```
 
 **Turning course funding on.** Three settings are off by default: _Limit How Long
 Course Disks Are Kept_ (`compute_vm_course_retention_enabled`), _Course Compute: New

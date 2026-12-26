@@ -121,6 +121,28 @@ const FAILING = `save_failing_since=NOW()-interval '1 hour', attempts=5,
   error='Saving /home failed: no \`route\` to host'`;
 
 describe("saves that fail", () => {
+  test("a /home over the limit: no more saves by themselves, a stop still saves, and what a lost server means", async () => {
+    const { vm, server } = await saved();
+    server.limits = async () => ({ max_bytes: 1, max_volumes: 1 });
+    server.write("more.txt");
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      kind: "failed",
+    });
+    await tellCloudHomeOwners();
+    const [{ kind, text }] = await told(vm);
+    expect(kind).toBe("save-fails");
+    for (const said of [
+      "isn't being saved",
+      "the membership of the VM's owner allows",
+      "It is still saved when the VM is stopped",
+      "The last good save was at",
+      "is lost if its server fails",
+      "CoCalc doesn't try again by itself",
+    ]) {
+      expect(text).toContain(said);
+    }
+  });
+
   test("nothing is said while all is well, or a failure may still pass", async () => {
     const { vm } = await saved();
     await tellCloudHomeOwners();
@@ -763,6 +785,7 @@ describe("delivery", () => {
       ).rejects.toThrow();
     }
     await receiveCloudHomeNotice(notice);
+    mockHome = undefined;
     const other = await saved();
     await expect(
       receiveCloudHomeNotice({ ...notice, account_id: other.vm.owner }),

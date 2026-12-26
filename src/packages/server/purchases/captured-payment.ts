@@ -102,6 +102,44 @@ export async function recordCapturedPayment(opts: {
   }
 }
 
+/** The money of this payment was released as ordinary credit. */
+export class CapturedPaymentReleasedError extends Error {
+  code = "captured_payment_released";
+}
+
+/** For a payment whose product can't be delivered, also not later: its credit is
+ * no longer reserved, and fulfillCapturedPayment never delivers the product.
+ * Does nothing if the product was delivered.
+ */
+export async function releaseCapturedPayment(opts: {
+  account_id: string;
+  payment_id: string;
+  purpose: string;
+  reason: string;
+}): Promise<void> {
+  const client = await getTransactionClient();
+  try {
+    await lockAccountSpending(client, opts.account_id);
+    await client.query(
+      `UPDATE payment_fulfillments
+          SET state='fulfilled', result=$4::jsonb, fulfilled_at=NOW()
+        WHERE payment_id=$1 AND account_id=$2 AND purpose=$3 AND state='pending'`,
+      [
+        opts.payment_id,
+        opts.account_id,
+        opts.purpose,
+        JSON.stringify({ released: true, reason: opts.reason }),
+      ],
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /** The callback must perform database-only product fulfillment on this client.
  * Its debit, result and release of captured funds commit atomically. Do not send
  * mail, call a provider, or commit/release this transaction in the callback.
@@ -124,8 +162,13 @@ export async function fulfillCapturedPayment<T>(
         "captured payment fulfillment not found for this account and purpose",
       );
     if (payment.state === "fulfilled") {
+      const result = payment.result as any;
+      if (result?.released === true) {
+        // (the catch below ends the transaction)
+        throw new CapturedPaymentReleasedError(`${result.reason}`);
+      }
       await client.query("COMMIT");
-      return payment.result as T;
+      return result as T;
     }
     // Expose only this payment's funds to the debit within the locked transaction.
     // A callback failure rolls this update back along with all product changes.

@@ -428,6 +428,13 @@ function proratedSubscriptionRefund(
   return moneyRound2Up(subscriptionRefundBasis(subscription).mul(fraction));
 }
 
+// The account already has this membership or a better one, so trying again later
+// is no use: it only works if that membership ends, and then the person may not
+// want it anymore.
+export class MembershipChangeRefusedError extends Error {
+  code = "membership_change_refused";
+}
+
 export async function computeMembershipPricing({
   account_id,
   targetClass,
@@ -475,10 +482,12 @@ export async function computeMembershipPricing({
   const targetPriority = targetTier?.priority ?? 0;
   if (existingClass) {
     if (existingClass == targetClass) {
-      throw Error(`already subscribed to ${targetClass}`);
+      throw new MembershipChangeRefusedError(
+        `already subscribed to ${targetClass}`,
+      );
     }
     if (targetPriority <= existingPriority) {
-      throw Error("unsupported membership change");
+      throw new MembershipChangeRefusedError("unsupported membership change");
     }
   }
 
@@ -567,7 +576,9 @@ export async function computeMembershipChange({
     existingClass == targetClass &&
     !replacingLegacyMigrationGrant
   ) {
-    throw Error(`already subscribed to ${targetClass}`);
+    throw new MembershipChangeRefusedError(
+      `already subscribed to ${targetClass}`,
+    );
   }
 
   const existingTier = existingClass ? tiers[existingClass] : undefined;
@@ -585,7 +596,7 @@ export async function computeMembershipChange({
     }
   }
   if (change == "downgrade" && !allowDowngrade) {
-    throw Error("unsupported membership change");
+    throw new MembershipChangeRefusedError("unsupported membership change");
   }
 
   let refund = toDecimal(0);

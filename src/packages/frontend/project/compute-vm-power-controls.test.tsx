@@ -95,6 +95,32 @@ test("a VM whose stop is not confirmed can be stopped again by keyboard, also wh
   expect(onStop).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+  ["deleting", undefined, false],
+  ["failed", undefined, false],
+  ["deleting", true, true],
+  ["failed", true, true],
+])(
+  "a VM that is being deleted (%s) can be started only if its delete can be undone (%s)",
+  async (state, delete_cancelable, enabled) => {
+    const user = userEvent.setup();
+    const onStart = jest.fn();
+    render(
+      <VmPowerControls
+        vm={{ ...vm, state, desired_state: "deleted", delete_cancelable }}
+        accountId="student"
+        accountMode={false}
+        onStart={onStart}
+        onStop={jest.fn()}
+      />,
+    );
+    const start = screen.getByRole("button", { name: "Start" });
+    expect(start.hasAttribute("disabled")).toBe(!enabled);
+    await user.click(start);
+    expect(onStart).toHaveBeenCalledTimes(enabled ? 1 : 0);
+  },
+);
+
 test("a VM that is stopping as usual can't be stopped again", () => {
   render(
     <VmPowerControls

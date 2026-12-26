@@ -8,6 +8,7 @@ import {
   AttachedSteerStatusList,
   describeLastActivity,
   hasOpenToolWork,
+  pendingRetry,
   QUIET_ACTIVITY_MS,
   reconcileAvailableSubagentEvents,
   resolveActivityDurationLabel,
@@ -151,7 +152,7 @@ describe("describeLastActivity", () => {
         now: QUIET_ACTIVITY_MS,
         toolRunning: true,
       }).label,
-    ).toBe("Running a command · 0:10");
+    ).toBe("Waiting for a command or tool · 0:10");
   });
 });
 
@@ -184,6 +185,105 @@ describe("hasOpenToolWork", () => {
     });
     expect(hasOpenToolWork([terminal("start")])).toBe(true);
     expect(hasOpenToolWork([terminal("start"), terminal("exit")])).toBe(false);
+  });
+});
+
+describe("pendingRetry", () => {
+  const harness = (kind: string, data: object): any => ({
+    type: "event",
+    event: { type: "harness", source: "acp", kind, data },
+  });
+  const retry = (data: object = {}) =>
+    harness("retry", {
+      attempt: 2,
+      maxRetries: 10,
+      delayMs: 8000,
+      status: 529,
+      ...data,
+    });
+  const text: any = { type: "event", event: { type: "message", text: "Hi" } };
+
+  it("holds until the agent sends something new", () => {
+    expect(pendingRetry(undefined)).toBeUndefined();
+    expect(pendingRetry([text])).toBeUndefined();
+    expect(pendingRetry([text, retry()])).toEqual({
+      attempt: 2,
+      maxRetries: 10,
+      delayMs: 8000,
+      why: "The model answered with an error (HTTP 529).",
+    });
+    expect(pendingRetry([retry(), text])).toBeUndefined();
+    expect(
+      pendingRetry([
+        retry(),
+        harness("update", { sessionUpdate: "tool_call", toolCallId: "a" }),
+      ]),
+    ).toBeUndefined();
+    // a report of usage is no answer of the model
+    expect(
+      pendingRetry([
+        retry({ attempt: 3 }),
+        harness("update", { sessionUpdate: "usage_update" }),
+      ])?.attempt,
+    ).toBe(3);
+  });
+
+  it("says why in plain words", () => {
+    expect(pendingRetry([retry({ reason: "overloaded" })])?.why).toBe(
+      "The model is overloaded.",
+    );
+    expect(pendingRetry([retry({ status: undefined })])?.why).toBe(
+      "The model did not answer.",
+    );
+  });
+
+  it("is shown instead of thinking, also right after the notice", () => {
+    const at = (now: number, retryDelayMs?: number) =>
+      describeLastActivity({
+        generating: true,
+        lastActivityAtMs: 0,
+        now,
+        retryDelayMs,
+      }).label;
+    expect(at(2_000, 8_000)).toBe("Trying again · 0:02");
+    expect(at(37_000, 8_000)).toBe("Trying again · 0:37");
+    expect(at(70_000, 60_000)).toBe("Trying again · 1:10");
+    expect(at(70_000)).toBe("Thinking · 1:10");
+  });
+
+  it("gives way to thinking when only silence follows the retry", () => {
+    render(
+      React.createElement(AgentMessageStatus, {
+        show: true,
+        generating: true,
+        durationLabel: "4:10",
+        lastActivityAtMs: Date.now() - 240_000,
+        date: 1000,
+        logRefs: {},
+        activityContext: {} as any,
+        logEvents: [retry()],
+      }),
+    );
+    expect(screen.queryByText(/^Trying again/)).toBeNull();
+    expect(screen.getByText("Thinking · 4:00")).toBeTruthy();
+  });
+
+  it("appears on the turn while it runs, and not afterwards", () => {
+    const show = (generating: boolean) =>
+      React.createElement(AgentMessageStatus, {
+        show: true,
+        generating,
+        durationLabel: "0:20",
+        lastActivityAtMs: Date.now(),
+        date: 1000,
+        logRefs: {},
+        activityContext: {} as any,
+        logEvents: [retry()],
+      });
+    const { rerender } = render(show(true));
+    expect(screen.getByText(/^Trying again/)).toBeTruthy();
+    rerender(show(false));
+    expect(screen.queryByText(/^Trying again/)).toBeNull();
   });
 });
 
@@ -447,9 +547,11 @@ describe("AttachedSteerStatusList", () => {
     );
 
     expect(
-      screen.getByRole("region", { name: "Agent guidance received" }),
+      screen.getByRole("region", {
+        name: "Agent message received during this turn",
+      }),
     ).toBeVisible();
-    expect(screen.queryByText("Guidance sent")).toBeNull();
+    expect(screen.queryByText("Sent into this turn")).toBeNull();
   });
 
   it("keeps quoted guidance distinct from the user's follow-up", () => {
@@ -466,13 +568,13 @@ describe("AttachedSteerStatusList", () => {
       }),
     );
 
-    const card = screen.getByRole("region", { name: "Guidance sent" });
+    const card = screen.getByRole("region", { name: "Sent into this turn" });
     expect(
       screen.getByText("quoted request").closest("blockquote"),
     ).toBeTruthy();
     expect(screen.getByText("follow-up guidance")).toBeTruthy();
     expect(screen.getByText("code")).toBeTruthy();
-    expect(card).toContainElement(screen.getByText("Guidance sent"));
+    expect(card).toContainElement(screen.getByText("Sent into this turn"));
   });
 
   it("constrains pasted images to the guidance card", () => {
@@ -489,7 +591,7 @@ describe("AttachedSteerStatusList", () => {
       }),
     );
 
-    const card = screen.getByRole("region", { name: "Guidance sent" });
+    const card = screen.getByRole("region", { name: "Sent into this turn" });
     expect(card).toHaveClass("cocalc-steer-guidance-card");
     expect(
       card.querySelector(".cocalc-steer-guidance-content img"),

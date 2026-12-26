@@ -7,6 +7,7 @@ import { EXTRAS } from "../db-schema/site-settings-extras";
 import {
   cloudHomePriceFromSetting,
   cloudHomeUsdPerHour,
+  cloudHomeUsdPerMonth,
   isCloudHomePrice,
 } from "./cloud-home-price";
 
@@ -63,4 +64,10 @@ test("1 GB is 10^9 bytes, a month is 730 hours", () => {
   // 200 GB for a month at 5 cents: $10
   expect(Number(cloudHomeUsdPerHour(200e9, "0.05")) * 730).toBeCloseTo(10, 6);
   expect(Number(cloudHomeUsdPerHour(0, "0.05"))).toBe(0);
+});
+
+it("shows a month's price in cents, and never as free", () => {
+  expect(cloudHomeUsdPerMonth(12.5e9, "0.05")).toBe("0.63");
+  expect(cloudHomeUsdPerMonth(1, "0.05")).toBe("0.01");
+  expect(cloudHomeUsdPerMonth(0, "0.05")).toBe("0.00");
 });
