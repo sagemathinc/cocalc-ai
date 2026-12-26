@@ -15,6 +15,10 @@ export type NoFundingReason = (typeof NO_FUNDING_REASONS)[number];
 /** The deletion of a stopped VM or a home volume that its owner's account can't
  * pay for: metadata.billing.enforcement.deletion. It begins with the first notice. */
 export interface UnfundedDeletion {
+  /** The value of unfunded_deletion_switch that it began under: it counts only while
+   * that is the same. Null: nothing was to be deleted, and its owner was only told that
+   * it isn't paid. None: "" (from before there was a switch). */
+  switched_on?: string | null;
   /** between the first notice and delete_at, if no notice is late */
   days: number;
   /** what its owner was told: not before the first notice is delivered */

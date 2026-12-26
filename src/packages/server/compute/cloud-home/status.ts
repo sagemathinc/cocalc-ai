@@ -69,8 +69,7 @@ export function cloudHomeStatus(
         }
       : null,
     // (the next restore clears it)
-    changes_lost:
-      v.released_because === "discarded" || v.released_because === "no-credit",
+    changes_lost: !!v.released_because && v.released_because !== "saved",
     needs_larger_disk: on_server ? health.needs_larger_disk : null,
   };
 }

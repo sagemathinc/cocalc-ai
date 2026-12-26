@@ -5,9 +5,16 @@ import {
   volumeCourseSource,
   volumeResizeFunding,
 } from "./compute-volume-funding";
-import { requireSponsoredHomeVolumes } from "@cocalc/util/compute-volume-funding";
+import {
+  COURSE_RETENTION_AGREEMENT,
+  requireSponsoredHomeVolumes,
+} from "@cocalc/util/compute-volume-funding";
 import stableStringify from "json-stable-stringify";
 import { uuid } from "@cocalc/util/misc";
+
+/** The version of the terms that this page showed, if they were accepted. */
+export const acceptedCourseRetention = (accepted: unknown) =>
+  accepted ? COURSE_RETENTION_AGREEMENT : undefined;
 
 export interface VmCreationAttempt {
   fingerprint: string;
@@ -168,7 +175,9 @@ export async function createVmWithHomeVolume({
       size_gb: values.new_home_volume_size_gb,
       funding_mode: values.funding_mode,
       funding_source: values.funding_source,
-      accept_course_retention: values.accept_course_retention,
+      accept_course_retention: acceptedCourseRetention(
+        values.accept_course_retention,
+      ),
       idempotency_key: volumeKey,
     });
     onVolumeCreated(volume);
@@ -212,6 +221,8 @@ export async function createVmWithHomeVolume({
     operating_system: values.operating_system,
     funding_mode: values.funding_mode,
     funding_source: values.funding_source,
+    // (the dialog says this before the VM is created)
+    accept_course_retention: acceptedCourseRetention(values.funding_source),
     architecture: values.architecture,
     region: values.region,
     zone: values.zone,

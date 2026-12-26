@@ -48,7 +48,9 @@ import {
   isInsideKeyboardBoundary,
   KeyboardBoundary,
 } from "@cocalc/frontend/keyboard/boundary";
-import { providerErrorSummary } from "@cocalc/frontend/project/compute-vms";
+import VmError, {
+  explainVmError,
+} from "@cocalc/frontend/project/compute-vm-error";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import { withTimeout } from "@cocalc/util/async-utils";
@@ -94,7 +96,7 @@ const VM_UNKNOWN_MESSAGE =
 const VM_REPLACED_MESSAGE =
   "This notebook's kernel is on another VM now than when you ran the code (another VM of the same name, or the kernel was set up on another one), so the code did not run. Run it again to use that VM.";
 const OLD_KERNEL_MESSAGE =
-  "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again. (Restarting the project once makes this automatic.)";
+  "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again.";
 
 /** The kernel actions this needs (the notebook's actions). */
 export interface RemoteKernelVmActions {
@@ -801,9 +803,11 @@ function KernelVmChip({
     setSshTimedOut(false);
   };
   const problem = actionError?.message ?? failure;
-  const problemTitle =
-    actionError?.title ?? (failure ? providerErrorSummary(failure) : "");
-  const problemDetails = problem ? (
+  const explained = failure ? explainVmError(vm) : undefined;
+  const problemTitle = actionError?.title ?? explained?.title ?? "";
+  const problemDetails = !problem ? null : !actionError ? (
+    <VmError vm={vm} />
+  ) : (
     <Typography.Paragraph
       type="secondary"
       copyable={{ text: problem }}
@@ -811,7 +815,7 @@ function KernelVmChip({
     >
       {problem}
     </Typography.Paragraph>
-  ) : null;
+  );
   const elapsed =
     startedAt != null
       ? Math.max(0, Math.round((now - startedAt) / 1000))
@@ -1029,7 +1033,7 @@ function KernelVmChip({
             </Typography.Paragraph>
             {down && problem && (
               <Typography.Paragraph type="danger">
-                {actionError
+                {actionError || explained?.notOfStart
                   ? problemTitle
                   : `Its last start failed: ${problemTitle}`}
                 .

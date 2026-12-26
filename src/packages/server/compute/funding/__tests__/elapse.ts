@@ -20,7 +20,8 @@ function earlier(value: any, ms: number): any {
 }
 
 /** Time passes for these accounts' funded resources: every time stored on
- * their reservations (as payer) and their VMs and volumes (as owner) moves
+ * their reservations (as payer) and their VMs, volumes and retentions (as
+ * owner) moves
  * `minutes` into the past, so the real clock is that much later for them.
  * Pools, grants, consents and usage windows don't move. */
 export async function elapse(accounts: string[], minutes: number) {
@@ -41,6 +42,11 @@ export async function elapse(accounts: string[], minutes: number) {
         "billing_updated_at",
         "metadata",
       ],
+    ],
+    [
+      "compute_course_retentions",
+      "owner_account_id=ANY($1::uuid[])",
+      ["started_at", "delete_at", "ended_at", "notices"],
     ],
     [
       "compute_vms",

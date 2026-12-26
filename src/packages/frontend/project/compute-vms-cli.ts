@@ -96,6 +96,7 @@ export function vmCreateCli(opts: {
       shellQuote(values.funding_source.pool_id),
       "--funding-grant",
       shellQuote(values.funding_source.grant_id),
+      "--accept-course-retention",
     );
   }
   if (values.zone) args.push("--zone", values.zone);

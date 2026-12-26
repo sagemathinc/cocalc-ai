@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isFederatedProtectedSetting } from "@cocalc/util/ai/federated-connectors";
 import { createInterBayFederatedGateClient } from "@cocalc/conat/inter-bay/federated-gate";
 import {
@@ -119,7 +120,10 @@ import {
   assertProjectCollaboratorAccessAllowRemote,
   resolveProjectReferenceAllowRemote,
 } from "@cocalc/server/conat/project-remote-access";
-import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import {
+  getServerSettings,
+  resetServerSettingsCache,
+} from "@cocalc/database/settings/server-settings";
 import { getAIUsageStatus } from "@cocalc/server/ai/usage-status";
 import {
   AI_USAGE_UNITS_PER_DOLLAR,
@@ -156,7 +160,11 @@ import {
   isAiLaunchDisabled,
   LAUNCH_KILL_SWITCHES,
 } from "@cocalc/server/launch/kill-switches";
-import { to_bool } from "@cocalc/util/db-schema/site-defaults";
+import {
+  course_retention_switch,
+  unfunded_deletion_switch,
+  to_bool,
+} from "@cocalc/util/db-schema/site-defaults";
 import { EXTRAS as SITE_SETTINGS_EXTRAS } from "@cocalc/util/db-schema/site-settings-extras";
 import { getProjectRecoveryNotificationConfiguration } from "@cocalc/server/projects/recovery-notification-configuration";
 import { is_valid_email_address, isValidUUID } from "@cocalc/util/misc";
@@ -940,6 +948,23 @@ function normalizeSiteSettingUpdate({
   return { name: normalizedName, value: `${value ?? ""}` };
 }
 
+const SWITCHES_WITH_ID: { [name: string]: (value: unknown) => unknown } = {
+  compute_vm_course_retention_enabled: course_retention_switch,
+  compute_vm_unfunded_deletion: unfunded_deletion_switch,
+};
+
+/** Each time that an admin turns one of these on is a new one, also for a bay that
+ * never sees that it was off (course_retention_switch). */
+function newSwitchId(update: SiteSettingUpdate) {
+  const isOn = SWITCHES_WITH_ID[update.name];
+  if (!isOn) return update;
+  const value = update.value.trim();
+  // (an empty value is on too, if that is the default)
+  return /^(yes|true)\b/i.test(value) || (!value && isOn(value) != null)
+    ? { ...update, value: `yes ${randomUUID()}` }
+    : update;
+}
+
 function normalizeSiteSettingName(name: string): string {
   const normalizedName = `${name ?? ""}`.trim();
   if (!SITE_SETTING_NAMES.has(normalizedName)) {
@@ -993,6 +1018,8 @@ export async function getSiteSettingsOnSeed({
     names == null || names.length === 0
       ? [...SITE_SETTING_NAMES].sort()
       : [...new Set(names.map(normalizeSiteSettingName))].sort();
+  // (another process of this bay can have saved one)
+  resetServerSettingsCache();
   const settings = await getServerSettings();
   const { rows } = await getPool().query(
     "SELECT name, readonly FROM server_settings WHERE name = ANY($1::text[])",
@@ -1373,7 +1400,7 @@ export async function setSiteSettingsOnSeed({
       `setSiteSettingsOnSeed must run on seed bay '${seedBayId}', not '${localBayId}'`,
     );
   }
-  const updates = settings.map(normalizeSiteSettingUpdate);
+  const updates = settings.map(normalizeSiteSettingUpdate).map(newSwitchId);
   // Before anything is applied.
   updates.forEach(({ name }) => assertNotFederatedGate(name));
   await assertSessionLimitSettings(updates);
@@ -1413,12 +1440,12 @@ export async function syncSiteSettingsToBaysOnSeed(): Promise<SiteSettingsSyncRe
       `syncSiteSettingsToBaysOnSeed must run on seed bay '${seedBayId}', not '${localBayId}'`,
     );
   }
+  // First the version: if a setting is saved meanwhile, the bays are recorded as
+  // behind it, and the next repair sends them the new value.
+  const version = await getGlobalConfigVersion(SERVER_SETTINGS_CONFIG_SCOPE);
   return await propagateSiteSettingsToBays(
     await getConfiguredSiteSettingUpdates(),
-    {
-      scope: SERVER_SETTINGS_CONFIG_SCOPE,
-      version: await getGlobalConfigVersion(SERVER_SETTINGS_CONFIG_SCOPE),
-    },
+    { scope: SERVER_SETTINGS_CONFIG_SCOPE, version },
   );
 }
 
@@ -1628,16 +1655,31 @@ export async function getSiteSettings({
   await assertAdmin(account_id);
   const localBayId = getConfiguredBayId();
   const seedBayId = getConfiguredClusterSeedBayId();
-  if (localBayId !== seedBayId) {
-    return await getInterBayBridge()
-      .bayOps(seedBayId, { timeout_ms: 15_000 })
-      .getSiteSettings({
-        account_id,
-        names,
-        source_bay_id: localBayId,
-      });
-  }
-  return await getSiteSettingsOnSeed({ names });
+  const result =
+    localBayId !== seedBayId
+      ? await getInterBayBridge()
+          .bayOps(seedBayId, { timeout_ms: 15_000 })
+          .getSiteSettings({
+            account_id,
+            names,
+            source_bay_id: localBayId,
+          })
+      : await getSiteSettingsOnSeed({ names });
+  return {
+    ...result,
+    settings: result.settings.map((setting) =>
+      // (its id is only for the bays)
+      SWITCHES_WITH_ID[setting.name]
+        ? {
+            ...setting,
+            value:
+              SWITCHES_WITH_ID[setting.name](setting.value) == null
+                ? "no"
+                : "yes",
+          }
+        : setting,
+    ),
+  };
 }
 
 export async function manageApiKeys({

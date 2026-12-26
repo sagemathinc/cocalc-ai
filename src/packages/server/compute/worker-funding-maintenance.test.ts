@@ -5,15 +5,18 @@
 
 import {
   enforceComputeVmFunding,
+  enforceComputeVolumeFunding,
   handleComputeWork,
   startComputeVmWorker,
 } from "./worker";
 import * as db from "./db";
 import * as provider from "./provider";
 import * as funding from "./funding/vm-funding";
+import { releaseAbandonedCourseRestarts } from "./funding/vm-restart";
 import { recoverTerminalCourseVmFunding } from "./funding/vm-worker-recovery";
 import { recoverTerminalCourseVolumeFunding } from "./funding/volume-recovery";
 import { finalizeSettledCourseFundingPools } from "./funding/pool-lifecycle-worker";
+import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { deliverComputeResourceNotices } from "./funding/resource-notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
 import { enqueueScheduledComputeStops } from "./scheduled-stop";
@@ -23,7 +26,12 @@ import * as access from "./project-access";
 import { listManagedVmDnsRecords } from "../cloud/dns";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import * as volumeFunding from "./funding/volume-funding";
+import * as personalStopped from "./funding/personal-stopped";
 
+jest.mock("./funding/unpaid-delete", () => ({
+  ...jest.requireActual("./funding/unpaid-delete"),
+  checkUnpaidDelete: async () => "go",
+}));
 jest.mock("./db");
 jest.mock("./provider");
 jest.mock("./config");
@@ -38,7 +46,11 @@ jest.mock("./schema", () => ({
 jest.mock("./scheduled-stop", () => ({
   enqueueScheduledComputeStops: jest.fn(async () => {}),
 }));
+jest.mock("./cloud-home/notices", () => ({
+  tellCloudHomeOwners: jest.fn(async () => {}),
+}));
 jest.mock("./funding/vm-funding");
+jest.mock("./funding/vm-restart");
 jest.mock("./funding/vm-worker-recovery");
 jest.mock("./funding/volume-funding");
 jest.mock("./funding/volume-recovery");
@@ -94,6 +106,7 @@ beforeEach(() => {
   jest.mocked(processVmPersonalFundingHandoffs).mockResolvedValue(undefined);
   jest.mocked(finalizeSettledCourseFundingPools).mockResolvedValue(0);
   jest.mocked(deliverComputeResourceNotices).mockResolvedValue(undefined);
+  jest.mocked(tellCloudHomeOwners).mockResolvedValue(undefined);
   jest.mocked(enqueueScheduledComputeStops).mockResolvedValue(0);
   jest.mocked(db.listComputeVmsForBillingEnforcement).mockResolvedValue([]);
   jest.mocked(db.listComputeVmsForEgressMetering).mockResolvedValue([]);
@@ -246,6 +259,25 @@ it("claims work while egress and provider inventory calls are pending, preservin
   }
 });
 
+it("looks for abandoned restarts every five minutes, also if one look fails", async () => {
+  const release = jest
+    .mocked(releaseAbandonedCourseRestarts)
+    .mockRejectedValueOnce(new Error("no database"));
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(4 * 60_000);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(
+      jest.mocked(recoverTerminalCourseVmFunding).mock.calls.length,
+    ).toBeGreaterThan(10);
+    await jest.advanceTimersByTimeAsync(2 * 60_000);
+    expect(release).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
 it("closes the billing of deleted VMs in a locked pass of its own that never overlaps itself", async () => {
   let release!: () => void;
   const blocked = new Promise<undefined>((resolve) => {
@@ -300,6 +332,41 @@ it("closes the billing of deleted volumes on every pass, one pass at a time", as
   }
 });
 
+it("tells owners about their cloud /home once a minute, in a locked pass that never overlaps itself", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stop = startComputeVmWorker();
+  try {
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    const passes = jest.mocked(tellCloudHomeOwners).mock.calls.length;
+    expect(passes).toBeGreaterThanOrEqual(9);
+    expect(passes).toBeLessThanOrEqual(11);
+    expect(withSessionAdvisoryLock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lockKey: "managed-compute-cloud-home-notices",
+      }),
+    );
+    jest.mocked(tellCloudHomeOwners).mockReturnValue(blocked);
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    expect(tellCloudHomeOwners).toHaveBeenCalledTimes(passes + 1);
+    // (one that fails doesn't end them)
+    jest
+      .mocked(tellCloudHomeOwners)
+      .mockRejectedValue(new Error("no database"));
+    release();
+    await jest.advanceTimersByTimeAsync(3 * 60_000);
+    expect(
+      jest.mocked(tellCloudHomeOwners).mock.calls.length,
+    ).toBeGreaterThanOrEqual(passes + 3);
+  } finally {
+    stop();
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+  }
+});
+
 it("queues what a volume's billing still owes once a minute, though the funding pass runs four times as often", async () => {
   const volume = {
     id: "volume",
@@ -329,6 +396,44 @@ it("queues what a volume's billing still owes once a minute, though the funding 
   } finally {
     stop();
   }
+});
+
+describe("a volume's funding", () => {
+  const pass = async (kind: string) => {
+    const volume = {
+      id: "volume",
+      role: "home",
+      state: "ready",
+      desired_state: "ready",
+      funding_mode: "account-prepaid",
+      metadata: {
+        billing: { course_funding: { binding: { source: { kind } } } },
+      },
+    } as any;
+    jest.mocked(volumeFunding.hasCourseVolumeFunding).mockReturnValue(true);
+    jest
+      .mocked(volumes.listComputeVolumesForInventory)
+      .mockResolvedValue([volume]);
+    const end = jest
+      .spyOn(personalStopped, "endPersonalVolumeFunding")
+      .mockRejectedValue(new Error("the database doesn't answer"));
+    await enforceComputeVolumeFunding({ follow_ups: false });
+    return { volume, end };
+  };
+
+  it("is enforced for a course's without asking whether its owner's agreement ends", async () => {
+    const { volume, end } = await pass("course");
+    expect(end).not.toHaveBeenCalled();
+    expect(volumeFunding.enforceCourseVolumeFunding).toHaveBeenCalledWith(
+      volume,
+    );
+  });
+
+  it("asks that for one that its owner pays for", async () => {
+    const { end } = await pass("personal");
+    expect(end).toHaveBeenCalledWith("volume");
+    expect(volumeFunding.enforceCourseVolumeFunding).not.toHaveBeenCalled();
+  });
 });
 
 it("completes provider deletion without requiring a missing binding or an available payer", async () => {

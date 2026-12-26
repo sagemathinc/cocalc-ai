@@ -7,7 +7,7 @@
 // being asked (docs/managed-vm-cloud-home.md: "Notices"). Everything is decided from the
 // volume's row, so a hub that was down, or a notice that couldn't be sent, only makes it
 // later, unless what is wrong has passed by then. Lost changes don't pass: they are told as
-// long as the volume isn't deleted. Nothing runs this yet.
+// long as the volume isn't deleted. The compute worker runs it (worker.ts).
 
 import { v5 as uuidv5 } from "uuid";
 import getLogger from "@cocalc/backend/logger";
@@ -69,7 +69,7 @@ export function cloudHomeProblems(
       kind: "changes-lost",
       episode: lost.instance,
       lasts: false,
-      admins: lost.because === "no-credit",
+      admins: lost.because !== "discarded",
       lost,
     }),
   );
@@ -180,8 +180,8 @@ async function noteTold(
 
 let cursor: string | null = null;
 
-/** One pass over the next `limit` volumes of this bay. A maintenance task for every
- * minute or so: while one goes on, another call only waits for it. */
+/** One pass over the next `limit` volumes of this bay. The compute worker calls it every
+ * minute: while one goes on, another call only waits for it. */
 export const tellCloudHomeOwners = reuseInFlight(
   async ({ limit = 200 }: { limit?: number } = {}): Promise<void> => {
     const found = await listCloudVolumes({ after: cursor, limit });
@@ -241,6 +241,7 @@ function notice(
           at: lost.at,
           unpaid: lost.because === "no-credit",
           tried: lost.tried,
+          ...(lost.because === "server-lost" ? { gone: true } : {}),
         }
       : null,
     sizes: health.needs_larger_disk,
@@ -308,12 +309,16 @@ const FOR_ADMINS: { [kind in CloudHomeNoticeKind]?: string } = {
     "It was stopped because nobody paid, and without a final save (it failed, or the time for it was used up that day): changes since the last good save are lost.",
 };
 
+const SERVER_LOST =
+  "Its provider doesn't have its server any more, and CoCalc didn't delete it: changes since the last good save are lost.";
+
 function alertAdmins(v: CloudVolume, { kind, lost }: Due) {
+  const what = lost?.because === "server-lost" ? SERVER_LOST : FOR_ADMINS[kind];
   const vm_id = lost ? parseCloudHomeInstance(lost.instance).vm_id : v.vm_id;
   void adminAlert({
     // (an alert with the same subject is dropped for a day, and each loss is another one)
     subject: `Cloud /home of a VM, ${kind}: volume ${v.id}${lost ? `, server ${lost.instance}` : ""}`,
-    body: `The VM ${vm_id}: ${FOR_ADMINS[kind]} The reason is in \`error\` of its row in compute_cloud_volumes. See docs/managed-vm-cloud-home.md.`,
+    body: `The VM ${vm_id}: ${what} The reason is in \`error\` of its row in compute_cloud_volumes. See docs/managed-vm-cloud-home.md.`,
     dedupMinutes: TELL_AGAIN_MS / 60_000,
     dedupBySubject: true,
   });

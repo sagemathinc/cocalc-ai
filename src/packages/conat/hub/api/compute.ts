@@ -184,6 +184,8 @@ export interface ComputeVm {
   delete_failed?: boolean;
   /** ... for so long that its owner is asked to make a support request */
   delete_needs_support?: boolean;
+  /** ... and its owner can start it instead, which ends the delete */
+  delete_cancelable?: boolean;
   instance_generation: number;
   current_instance_timing?: ComputeVmInstanceTiming | null;
   provider_instance_id: string;
@@ -235,6 +237,9 @@ export interface ComputeVmInstanceTiming {
 
 export interface CreateComputeVmRequest {
   funding_source?: CourseVmFundingSource;
+  /** With funding_source: the version of the terms (COURSE_RETENTION_AGREEMENT)
+   * that was shown and accepted. */
+  accept_course_retention?: number;
   account_id?: string;
   browser_id?: string;
   session_hash?: string;
@@ -328,7 +333,8 @@ export interface ComputeVolume {
 
 export interface CreateComputeVolumeRequest {
   funding_source?: CourseVmFundingSource;
-  accept_course_retention?: boolean;
+  /** as for a VM */
+  accept_course_retention?: number;
   account_id?: string;
   browser_id?: string;
   session_hash?: string;

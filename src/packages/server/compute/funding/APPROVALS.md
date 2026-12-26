@@ -119,7 +119,8 @@ same generation/epoch before activating charges. Approval is not activation.
 The actual isolated HTML review displays the personal cap, lane, end time,
 immediate versus conditional activation, allowed exhaustion/expiry triggers,
 named VM and volumes, generation/epoch, compute price, protected storage/egress,
-and exact storage deletion deadlines. Revocation/suspension are not fallback
+the price of the stopped VM's disk, and what happens once the VM has stopped (it is
+then like any other VM of its owner's: `PERSONAL_VM_STOPPED_RULE`). Revocation/suspension are not fallback
 triggers. No browser/CLI endpoint may call the handler's `apply` directly.
 
 ## Course-Funded GCP Egress
@@ -148,25 +149,25 @@ Enforcement deliberately uses two clocks:
   observation guard stops sponsored service. Worker health and provider API
   failures must be monitored because no in-VM mechanism is trusted as the
   financial enforcement boundary.
-Managed GCP VMs use one interface and Standard network tier; Tier 1 bandwidth
-is not enabled. For the supported machine families, [Google's documented
-maximum traffic rate to destinations outside the
-VPC](https://docs.cloud.google.com/compute/docs/network-bandwidth#egress_to_destinations_outside_of_a_vpc_network)
-is 7 Gbit/s. At the conservative
-CoCalc rate of `$0.10` per decimal GB, that is at most `$0.0875` per second:
-`$5.25` during one 60-second poll, `$26.25` during five minutes, or `$78.75`
-during the 15-minute stale-data window, plus [up to 30 seconds before an
-automatic provider stop begins](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime#restrictions).
-These are conservative exposure calculations, not normal charges or timing guarantees.
-The deployment's active-VM limits, course shutdown timers, and site exposure
-policy bound aggregate risk; operators must size and monitor them together.
-An extended control-plane outage increases exposure linearly at no more than
-that per-VM bandwidth bound until the configured shutdown timer or service
-recovery stops the VM. Finalized egress over the student's
-bounded grant is posted as a payer purchase even for prepaid funding. This can
-create a payer balance due; it is operator credit risk bounded operationally by
-the site exposure limit and active-VM limits, and must be collected under the
-deployment's normal billing terms.
+  Managed GCP VMs use one interface and Standard network tier; Tier 1 bandwidth
+  is not enabled. For the supported machine families, [Google's documented
+  maximum traffic rate to destinations outside the
+  VPC](https://docs.cloud.google.com/compute/docs/network-bandwidth#egress_to_destinations_outside_of_a_vpc_network)
+  is 7 Gbit/s. At the conservative
+  CoCalc rate of `$0.10` per decimal GB, that is at most `$0.0875` per second:
+  `$5.25` during one 60-second poll, `$26.25` during five minutes, or `$78.75`
+  during the 15-minute stale-data window, plus [up to 30 seconds before an
+  automatic provider stop begins](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime#restrictions).
+  These are conservative exposure calculations, not normal charges or timing guarantees.
+  The deployment's active-VM limits, course shutdown timers, and site exposure
+  policy bound aggregate risk; operators must size and monitor them together.
+  An extended control-plane outage increases exposure linearly at no more than
+  that per-VM bandwidth bound until the configured shutdown timer or service
+  recovery stops the VM. Finalized egress over the student's
+  bounded grant is posted as a payer purchase even for prepaid funding. This can
+  create a payer balance due; it is operator credit risk bounded operationally by
+  the site exposure limit and active-VM limits, and must be collected under the
+  deployment's normal billing terms.
 
 ## Paid Credit Transfers
 

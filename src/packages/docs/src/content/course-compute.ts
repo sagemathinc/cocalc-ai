@@ -104,19 +104,44 @@ Continuing with personal funding requires your explicit authorization for that
 resource, an additional monetary cap, and an end time. Advance fallback is also
 limited to the reasons you approved, such as credit exhaustion or the stated
 expiry. A provider failure or unknown funding error is not permission to change
-payers. Reaching the personal limit stops compute; it does not authorize another
-unbounded charge.
+payers. Reaching the personal limit, or the end time, stops the VM.
+
+The limit and the end time are for the VM's current run. Once it has stopped, for
+any reason, it is like any other VM that you pay for:
+
+- Its disk is kept, and charged to your account until you delete the VM, also
+  beyond the limit and after the end time. The same is true for a home volume that
+  moved to personal funding with it.
+- You can start it again, at its usual price and without the limit.
+- If your account can't pay for its storage, CoCalc sends you notices with the date
+  and then deletes it.
 
 ## Stop, retain, and delete
 
 **Stopping is not deleting.** A stopped VM can still have billable disks.
 The allowance also pays for the disks for up to 72 hours after a VM stops.
 
-**The end of course funding stops a VM but does not delete it.** The VM's disks
-and course-funded home volumes are kept, and after those 72 hours neither the
-course nor the student is charged for them. CoCalc keeps them for a limited time,
-not for good, so copy what you need, or switch them to personal funding, which has
-its own deadlines. You can also delete them, or set a deletion deadline.
+**The end of course funding stops a VM. Its disk is deleted later.** The same is
+true for a course-funded home volume. After those 72 hours neither the course nor
+the student is charged for the disk. Once the course can no longer pay for it,
+CoCalc keeps it for 30 more days (a site can choose from 7 to 365) and then deletes
+it, with everything on it. "Can pay" means that the allowance and the course's pool
+are still open and have enough unused credit for the disk for that whole time.
+
+CoCalc sends the student and the instructor a notice when this time starts, 7 days
+before the deletion, and 1 day before it. The notices are in CoCalc: CoCalc doesn't
+check that anybody reads them, and an email is not certain to arrive. The funding
+status of the VM or volume always shows the date. To keep the data before then:
+
+- The student can move the VM or volume to personal funding, with a limit of their
+  own (see above). Nothing is ever charged to the student without this.
+- The instructor can add credit, if the pool is still open. A closed pool can't be
+  reopened. With enough credit the deletion is called off, and the student can
+  start the VM again. If the credit runs out later, only the days that were left
+  remain, but at least 7.
+- The student can copy the files out while the VM or volume has funding.
+
+You can also delete the disk yourself, or set a deletion deadline for the VM.
 
 Separately attached home volumes have their own policy;
 do not assume that deleting a VM also deletes or stops billing its home volume.
@@ -169,6 +194,8 @@ A course-funded creation includes all three identifiers: **--funding-payer**,
 **--funding-pool**, and **--funding-grant**. Keep those together; omitting the
 source is not an instruction to spend the course allowance. The server checks
 the beneficiary, available backing, and current policy again at admission.
+With them, **--accept-course-retention** accepts how long CoCalc keeps the disk
+once the course can no longer pay for it.
 
 For account-authenticated personal-funding changes, use **vm personal-funding**
 to preview and propose bounded terms, inspect status, or cancel consent. An
@@ -242,8 +269,8 @@ An unknown funding error, manual stop, or reached scheduled stop is not a
 fallback reason. This path still needs deployment-specific live acceptance;
 do not force it using a CLI workaround.
 
-Include an attached course-funded home volume in **home_volume_ids**. Its size,
-rate, and latest deletion date appear in the same personal approval. VM and disk
+Include an attached course-funded home volume in **home_volume_ids**. Its size
+and rate appear in the same personal approval. VM and disk
 receive separate reservations within the approved combined cap; deleting the VM
 does not delete that disk. Automatic fallback requires both to use the same
 course allowance when switching both resources. An already personally funded home
@@ -260,6 +287,13 @@ limit and end time, approve on the separate financial page, then apply the
 approved storage funding. This names one disk at its current size; it does not
 authorize a VM, GPU, or larger disk. You can replace an expiring bounded personal
 agreement the same way. Additional capacity remains subject to account limits.
+
+The limit and the end time are for this agreement. Once it is over, for any
+reason (its end time, its limit, because you cancel it, or because CoCalc can't
+renew it), the disk is like any other disk that you pay for. It is kept and charged
+to your account at its usual price until you delete it, also beyond the limit. If
+your account can't pay for it, CoCalc sends you notices with the date and then
+deletes it.
 
 The old payer remains responsible only for its authorized interval and unsettled
 charges. New storage and protected cleanup use the additional personal cap.

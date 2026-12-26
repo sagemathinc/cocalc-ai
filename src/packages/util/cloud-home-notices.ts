@@ -37,8 +37,9 @@ export interface CloudHomeNotice {
   /** nobody pays for the VM now */
   unpaid: boolean;
   /** for changes-lost: when the VM was stopped, whether because nobody paid, and whether
-   * its final save was tried in that stop */
-  lost: { at: string; unpaid: boolean; tried: boolean } | null;
+   * its final save was tried in that stop. `gone`: it wasn't stopped, its server was
+   * lost at the provider, and `at` is when CoCalc noticed that. */
+  lost: { at: string; unpaid: boolean; tried: boolean; gone?: boolean } | null;
   /** for larger-disk */
   sizes: {
     home_bytes: number;

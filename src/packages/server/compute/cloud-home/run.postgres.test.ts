@@ -338,7 +338,8 @@ describe("starting", () => {
         error: null,
       });
     }
-    // measured the next time, also if nothing changed; and then no more
+    // measured the next time, also if nothing changed; and then no more (but each save
+    // compares /home with the limit first)
     server.intercept = undefined;
     const measured = () =>
       server.commands.filter((c) => c.startsWith("du ")).length;
@@ -347,7 +348,7 @@ describe("starting", () => {
       expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
       expect((await volumeOf(vm)).home_bytes).toBe(server.homeBytes);
     }
-    expect(measured()).toBe(before + 1);
+    expect(measured()).toBe(before + 2 + 1);
     expect(volume.head!.generation).toBe(6);
   });
 
@@ -1105,5 +1106,101 @@ describe("saving", () => {
       ComputeWorkLeaseLostError,
     );
     expect((await volumeOf(vm)).attempts).toBe(0);
+  });
+});
+
+describe("a /home that is larger than the membership of its owner allows", () => {
+  const limited = async () => {
+    const s = await saved();
+    const { server } = s;
+    let max_bytes = server.homeBytes;
+    const asked: string[] = [];
+    server.limits = async (account_id) => {
+      asked.push(account_id);
+      return { max_bytes, max_volumes: 1 };
+    };
+    const allow = (bytes: number) => (max_bytes = bytes);
+    return { ...s, asked, allow };
+  };
+  const grow = (server: FakeServer) =>
+    server.write("large.bin", "x".repeat(3_000_000));
+
+  test("isn't saved while the VM runs, until it is small enough again", async () => {
+    const { vm, volume, server, asked } = await limited();
+    server.write("notes.txt", "changed");
+    // (as much as is allowed is allowed)
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(asked).toEqual([vm.owner]);
+    grow(server);
+    const pushes = ops(volume).length;
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      kind: "failed",
+      message: expect.stringMatching(
+        /it has 1 GB, and the membership of the VM's owner allows 0\.\d+ GB\. It is still saved when the VM is stopped/,
+      ),
+    });
+    const v = await volumeOf(vm);
+    expect(v).toMatchObject({ save_waits_for: "owner", head_generation: 2 });
+    expect(nextSaveAt(v)).toBeUndefined();
+    expect(cloudHomeSaveHealth(v)).toMatchObject({
+      lasting: true,
+      waits_for: "owner",
+    });
+    // the owner's own request doesn't go around it
+    expect(await saveCloudHome(server, "owner")).toMatchObject({
+      kind: "failed",
+    });
+    expect(ops(volume)).toHaveLength(pushes);
+    rmSync(join(server.home, "large.bin"));
+    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+    expect(await volumeOf(vm)).toMatchObject({
+      save_waits_for: null,
+      save_failing_since: null,
+      error: null,
+    });
+  });
+
+  test("is saved again once more is allowed", async () => {
+    const { server, allow } = await limited();
+    grow(server);
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      kind: "failed",
+    });
+    allow(1e9);
+    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+  });
+
+  test("is saved when the VM is stopped, also by a save that ends nothing", async () => {
+    const { vm, volume, server, asked } = await limited();
+    grow(server);
+    expect(await saveCloudHome(server, "stop")).toEqual(SAVED);
+    expect(volume.files).toContain("large.bin");
+    server.write("more.txt");
+    await setVolume(vm, `stop_instance='${server.instance}'`);
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.files).toContain("more.txt");
+    expect(asked).toEqual([]);
+    // (one of an earlier server says nothing)
+    await setVolume(vm, `stop_instance='${vm.id}:g9'`);
+    server.write("later.txt");
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      kind: "failed",
+    });
+  });
+
+  test("is saved if nobody can tell the limit, or its size", async () => {
+    const { volume, server } = await limited();
+    grow(server);
+    const { limits } = server;
+    server.limits = async () => {
+      throw new Error("no answer");
+    };
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    server.limits = limits;
+    server.intercept = (command) =>
+      command.startsWith("du ") ? { exit_code: 1 } : undefined;
+    server.write("more.txt");
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.files).toContain("more.txt");
   });
 });

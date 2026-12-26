@@ -13,7 +13,6 @@ import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import type { ComputeVolumeRow } from "../types";
 import { getComputeVolumeById } from "../volume-db";
 import {
-  fundingEndDeletes,
   normalizeVmFundingSource,
   payerApi,
   requireSponsoredVmAdmission,
@@ -25,6 +24,28 @@ const logger = getLogger("compute:funding:volume-funding");
 
 export const volumeFunding = (v: ComputeVolumeRow) =>
   v.metadata.billing.course_funding;
+
+// The end of its funding deletes no disk. What a course paid for is kept for a limited
+// time. What its owner took over goes on like any other volume they pay for
+// (personal-stopped.ts), if they approved that: it came with a VM that they continued
+// (`with_vm`), or they keep it without one (`alone`, "Retain with my credit"). Funding
+// from an earlier version has neither mark (or `alone: true`: that text said that the
+// disk is deleted). Such a disk is kept, not charged, and admins are told
+// (retained-course-storage.ts).
+
+/** Its owner keeps it without a VM, and pays for it also after this agreement. */
+const keptAlone = (volume: ComputeVolumeRow): boolean =>
+  volumeFunding(volume).alone === "kept";
+
+/** Its personal funding is from an earlier version. */
+export const unmarkedVolume = (volume: ComputeVolumeRow): boolean =>
+  courseVolumeBinding(volume).source.kind === "personal" &&
+  !keptAlone(volume) &&
+  !volumeFunding(volume).with_vm;
+
+/** ... so its agreement is over, and only its settlement is left. */
+const agreementEnded = (volume: ComputeVolumeRow): boolean =>
+  volumeFunding(volume).ended_at != null;
 
 export function hasCourseVolumeFunding(
   volume: Pick<ComputeVolumeRow, "metadata">,
@@ -137,11 +158,10 @@ export function publicVolumeFundingStatus(
       ? volumeFundingDeadline(volume, "authorized_until")
       : undefined,
     stop_at: all.length ? volumeFundingDeadline(volume, "stop_at") : undefined,
-    ...(all.length
+    ...(data.alone === "kept" ? { after_end: "kept" as const } : {}),
+    ...(all.length && !data.with_vm && data.alone !== "kept"
       ? {
-          [fundingEndDeletes(all[0])
-            ? ("storage_delete_at" as const)
-            : ("storage_funded_until" as const)]: volumeFundingDeadline(
+          storage_funded_until: volumeFundingDeadline(
             volume,
             "storage_delete_at",
           ),
@@ -161,7 +181,9 @@ export function assertCourseVolumeAttachable(volume: ComputeVolumeRow): void {
     new Date(volumeFundingDeadline(volume, "stop_at")).valueOf() <= Date.now()
   )
     fundingConflict(
-      "The home volume is in protected storage and cannot attach or start.",
+      volumeFunding(volume).with_vm || keptAlone(volume)
+        ? "The funding agreement of the home volume has just ended, and its usual charge hasn't begun yet. Try again in a few minutes."
+        : "The home volume is in protected storage and cannot attach or start.",
     );
 }
 
@@ -229,6 +251,7 @@ export async function requireCourseVolumeService(
 ): Promise<void> {
   if (!hasCourseVolumeFunding(volume)) return;
   assertCourseVolumeAttachable(volume);
+  if (agreementEnded(volume)) return;
   for (const binding of volumeFundingBindings(volume)) {
     const api = await payerApi(binding.payer_account_id);
     const request = { account_id: binding.payer_account_id, binding, dispatch };
@@ -314,13 +337,16 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
   );
   if (
     !current ||
-    volumeFunding(current).funding_epoch !==
+    // (none, if its agreement has ended since: it is an ordinary volume now)
+    volumeFunding(current)?.funding_epoch !==
       volumeFunding(volume).funding_epoch ||
     !volumeFunding(current).binding
   )
     return;
   volume = current;
-  const end = volume.deleted_at ?? current.meter_as_of;
+  // (that stays the end if it is deleted later: personal-stopped.ts)
+  const ended = volumeFunding(volume).ended_at ?? volume.deleted_at;
+  const end = new Date(ended ?? current.meter_as_of);
   const protectedAt =
     volumeFunding(volume).service_ended_at ??
     volumeFundingDeadline(volume, "stop_at");
@@ -383,7 +409,7 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
       running_started_at: start?.toISOString() ?? null,
       running_until: runEnd.toISOString(),
       stopped_until: runEnd < end ? end.toISOString() : undefined,
-      deleted: volume.deleted_at != null,
+      deleted: ended != null,
     });
     spent = spent.plus(result.charged_usd);
     if (result.committed_usd == null) commitmentKnown = false;
@@ -408,13 +434,19 @@ async function meterLockedVolume(volume: ComputeVolumeRow): Promise<void> {
 export async function endCourseVolumeService(
   volume: ComputeVolumeRow,
 ): Promise<void> {
-  if (!hasCourseVolumeFunding(volume) || !volumeFunding(volume).binding) return;
+  if (
+    !hasCourseVolumeFunding(volume) ||
+    !volumeFunding(volume).binding ||
+    agreementEnded(volume)
+  )
+    return;
   const epoch = volumeFunding(volume).funding_epoch;
   await getPool().query(
     `UPDATE compute_volumes SET
     metadata=jsonb_set(metadata,'{billing,course_funding,service_ended_at}',to_jsonb(LEAST(clock_timestamp(),$3::timestamptz))),updated_at=NOW()
     WHERE id=$1 AND metadata#>>'{billing,course_funding,funding_epoch}'=$2
       AND metadata#>>'{billing,course_funding,service_ended_at}' IS NULL
+      AND metadata#>>'{billing,course_funding,ended_at}' IS NULL
       AND metadata#>>'{billing,course_funding,binding,authorized_until}'=$4
       AND COALESCE(metadata#>'{billing,course_funding,growth}','[]'::jsonb)=$5::jsonb`,
     [
@@ -432,6 +464,8 @@ export async function endCourseVolumeService(
     !volumeFunding(current).service_ended_at
   )
     return;
+  // (a VM that uses it runs on: its owner goes on paying for it)
+  if (keptAlone(current)) return;
   volume = current;
   await getPool().query(
     `WITH stopped AS (UPDATE compute_vms SET desired_state='stopped',state='stopping',updated_at=NOW()
@@ -449,25 +483,6 @@ export async function endCourseVolumeService(
       `volume-funding-stop:${volume.id}:${epoch}`,
     ],
   );
-  if (
-    fundingEndDeletes(courseVolumeBinding(volume)) &&
-    new Date(volumeFundingDeadline(volume, "storage_delete_at")).valueOf() <=
-      Date.now()
-  )
-    await getPool().query(
-      `WITH expired AS (UPDATE compute_volumes SET desired_state='deleted',state='deleting',updated_at=NOW()
-      WHERE id=$1 AND owning_bay_id=$2 AND metadata#>>'{billing,course_funding,funding_epoch}'=$3 AND deleted_at IS NULL RETURNING id)
-      INSERT INTO compute_resource_work (id,resource_kind,resource_id,action,idempotency_key,payload,state,attempt,not_before,created_at,updated_at)
-      SELECT $4,'volume',id,'delete_volume',$5,jsonb_build_object('funding_epoch',$3::text),'queued',0,NOW(),NOW(),NOW() FROM expired
-      WHERE NOT EXISTS (SELECT 1 FROM compute_resource_work WHERE resource_id=$1 AND action='delete_volume' AND state IN ('queued','in_progress'))`,
-      [
-        volume.id,
-        volume.owning_bay_id,
-        epoch,
-        randomUUID(),
-        `course-volume-delete:${volume.id}:${epoch}`,
-      ],
-    );
 }
 
 /** Ends its service, for good, if its funding is refused. If that only couldn't be

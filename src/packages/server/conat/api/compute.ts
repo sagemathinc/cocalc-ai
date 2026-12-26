@@ -23,6 +23,8 @@ import {
   DELETE_REQUESTED,
   owedStop,
   unconfirmedStop,
+  beginDelete,
+  deleteCanBeCancelled,
 } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
@@ -39,13 +41,17 @@ import {
 import { mapParallelLimit } from "@cocalc/util/async-utils";
 import {
   normalizeVmFundingSource,
-  requireSponsoredVmAdmission,
   hasCourseVmFunding,
+  keptWhenStopped,
   denyCourseVmMutation,
   reserveCourseVmLaunch,
   requireCourseVmService,
   publicVmFundingStatus,
 } from "@cocalc/server/compute/funding/vm-funding";
+import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "@cocalc/server/compute/funding/personal-stopped";
 import {
   createStopSchedule,
   extendScheduledVmStop,
@@ -57,7 +63,16 @@ import {
   requestCloudHomeSave,
   stopCloudHomeWithoutSave,
 } from "@cocalc/server/compute/cloud-home/status";
+import {
+  cloudHomeEnabled,
+  NO_SPOT_MESSAGE,
+} from "@cocalc/server/compute/cloud-home/enabled";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
+import {
+  acceptCourseRetention,
+  requireCourseDiskAdmission,
+} from "@cocalc/server/compute/funding/course-disk";
+import { addRetentionDates } from "@cocalc/server/compute/funding/course-retention";
 import {
   hasCourseVolumeFunding,
   publicVolumeFundingStatus,
@@ -145,6 +160,7 @@ import {
   requestComputeVolumeSize,
   resolveOwnedComputeVolume,
   updateComputeVolume,
+  withLockedComputeVolume,
 } from "@cocalc/server/compute/volume-db";
 import {
   COMPUTE_VOLUME_BILLING_OWED_ERROR,
@@ -534,6 +550,7 @@ async function publicVmWithTiming(
     ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
     ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
     ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
+    ...(deleteCanBeCancelled(vm) ? { delete_cancelable: true } : {}),
     deletes_at: publicDeletesAt(vm),
     ...(cloudHome ? { cloud_home: cloudHome } : {}),
     funding_status: publicVmFundingStatus(vm),
@@ -568,27 +585,39 @@ async function publicVms(vms: ComputeVmRow[]): Promise<ComputeVm[]> {
   const timingsByVmId = new Map(
     timings.map((timing) => [timing.vm_id, timing]),
   );
-  return await Promise.all(
+  const result = await Promise.all(
     vms.map((vm) =>
       publicVmWithTiming(vm, timingsByVmId.get(vm.id), cloudHomes.get(vm.id)),
     ),
   );
+  await addRetentionDates(result);
+  return result;
 }
 
 async function publicVm(vm: ComputeVmRow): Promise<ComputeVm> {
   return (await publicVms([vm]))[0]!;
 }
 
-function publicVolume(volume: ComputeVolumeRow): ComputeVolume {
-  const { idempotency_key: _key, ...result } = volume;
-  const status = publicVolumeFundingStatus(volume);
-  return {
-    ...result,
-    metadata: publicComputeVmMetadata(volume.metadata),
-    deletes_at: publicDeletesAt(volume),
-    funding_source: status?.source,
-    funding_status: status,
-  };
+async function publicVolumes(
+  volumes: ComputeVolumeRow[],
+): Promise<ComputeVolume[]> {
+  const result = volumes.map((volume) => {
+    const { idempotency_key: _key, ...rest } = volume;
+    const status = publicVolumeFundingStatus(volume);
+    return {
+      ...rest,
+      metadata: publicComputeVmMetadata(volume.metadata),
+      deletes_at: publicDeletesAt(volume),
+      funding_source: status?.source,
+      funding_status: status,
+    };
+  });
+  await addRetentionDates(result);
+  return result;
+}
+
+async function publicVolume(volume: ComputeVolumeRow): Promise<ComputeVolume> {
+  return (await publicVolumes([volume]))[0]!;
 }
 
 async function resolveOwned(
@@ -971,7 +1000,7 @@ export async function getCatalog(opts: {
   );
   let sponsoredHomeVolumes = false;
   try {
-    await requireSponsoredVmAdmission();
+    await requireCourseDiskAdmission();
     sponsoredHomeVolumes = true;
   } catch {
     /* Existing personal compute remains available during funding rollout. */
@@ -1052,7 +1081,7 @@ export async function createVm(
   if (placed !== undefined) return placed;
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
-    await requireSponsoredVmAdmission();
+    await requireCourseDiskAdmission();
     if (opts.funding_mode === "site-funded")
       throw new Error("Course-funded VMs require an account funding lane");
     if (opts.allow_on_demand_fallback)
@@ -1060,6 +1089,9 @@ export async function createVm(
         "Course funding does not allow unreserved Standard price fallback",
       );
   }
+  const agreement =
+    fundingSource &&
+    acceptCourseRetention(opts.accept_course_retention, accountId);
   const stopSchedule = createStopSchedule(
     opts.stop_after_minutes,
     actorKind === "agent",
@@ -1476,6 +1508,7 @@ export async function createVm(
                 course_funding: {
                   source: fundingSource,
                   funding_epoch: randomUUID(),
+                  retention_agreement: agreement,
                 },
               }
             : {}),
@@ -1545,15 +1578,14 @@ export async function createVolume(
 ) {
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
-    await requireSponsoredVmAdmission();
+    await requireCourseDiskAdmission();
     if (opts.funding_mode === "site-funded")
       throw new Error("Course volumes require an account funding lane");
-    if (opts.accept_course_retention !== true)
-      throw new Error(
-        "Course volumes require acceptance of their independent course-funded storage policy",
-      );
   }
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);
+  const agreement =
+    fundingSource &&
+    acceptCourseRetention(opts.accept_course_retention, accountId);
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   if (opts.project_id) {
@@ -1692,9 +1724,7 @@ export async function createVolume(
                   source: fundingSource,
                   funding_epoch: randomUUID(),
                   retention_agreement: {
-                    version: 1,
-                    accepted_by: accountId,
-                    accepted_at: new Date().toISOString(),
+                    ...agreement,
                     max_grace_hours: 72,
                     independent_of_vm: true,
                   },
@@ -1751,13 +1781,13 @@ export async function listVolumes(opts: {
       account_id: accountId,
       kind: "volume",
     });
-  return (
+  return await publicVolumes(
     await listOwnedComputeVolumes({
       owner_account_id: accountId,
       project_id: opts.project_id,
       include_deleted: opts.include_deleted,
-    })
-  ).map(publicVolume);
+    }),
+  );
 }
 
 export async function getVolume(opts: {
@@ -2066,11 +2096,18 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  const next = await withLockedComputeVolume(volume.id, async (client) => {
+    // (so CoCalc's own order to delete it, if any, isn't taken back)
+    await client.query(
+      `UPDATE compute_volumes SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+      [volume.id, JSON.stringify({ [DELETE_REQUESTED]: true })],
+    );
+    return (await updateComputeVolume(
+      volume.id,
+      { desired_state: "deleted", state: "deleting", error: null },
+      { client },
+    ))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -2351,12 +2388,12 @@ export async function listProjectVolumes(opts: {
       kind: "volume",
       include_deleted: opts.include_deleted,
     });
-  return (
+  return await publicVolumes(
     await listProjectComputeVolumes({
       project_id: projectId,
       include_deleted: opts.include_deleted,
-    })
-  ).map(publicVolume);
+    }),
+  );
 }
 
 export async function getProjectVolume(opts: {
@@ -2798,9 +2835,20 @@ async function requestState(opts: {
   if (opts.desired_state === "running") {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
-  const vm = await resolveOwned(accountId, opts.id_or_name);
+  let vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    if (keptWhenStopped(vm) && vm.state === "stopped") {
+      // Its limit was for the run that ended: it starts as any other VM of its
+      // owner's. Usually that is done already, by the worker.
+      const ordinary = await endPersonalVmFunding(vm.id);
+      if (!ordinary)
+        throw new Error(
+          "This VM's last run is still being settled. That can take several minutes after a stop: try again soon.",
+        );
+      vm = ordinary;
+      if (vm.home_volume_id) await endPersonalVolumeFunding(vm.home_volume_id);
+    }
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {
@@ -3534,10 +3582,19 @@ async function setVmPricingModelLocal(opts: {
   if (opts.pricing_model !== "spot" && opts.pricing_model !== "on_demand") {
     throw new Error("pricing_model must be spot or on_demand");
   }
-  if (vm.desired_pricing_model === opts.pricing_model) {
+  // (one that is to be Spot and is Standard now only fell back. The other way round,
+  // it has to be made Standard)
+  if (
+    vm.desired_pricing_model === opts.pricing_model &&
+    (opts.pricing_model === "spot" ||
+      vm.effective_pricing_model === "on_demand")
+  ) {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  if (opts.pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    throw new Error(NO_SPOT_MESSAGE);
+  }
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
@@ -3688,11 +3745,13 @@ async function deleteVmLocal(opts: {
   const { vm: deleting } = await updateComputeVmIf(
     vm.id,
     () => true,
-    ({ metadata }) => ({
-      desired_state: "deleted",
-      state: "deleting",
-      metadata: { ...metadata, [DELETE_REQUESTED]: true },
-    }),
+    (row) => {
+      const updates = beginDelete(row);
+      return {
+        ...updates,
+        metadata: { ...updates.metadata, [DELETE_REQUESTED]: true },
+      };
+    },
   );
   const next = deleting!;
   await appendComputeEvent({

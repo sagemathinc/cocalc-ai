@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import getLogger from "@cocalc/backend/logger";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type {
@@ -11,6 +12,11 @@ import type {
   IncomingMessage,
   ServerResponse,
 } from "node:http";
+
+const logger = getLogger("project-host:acp:credential-http-relay");
+
+// A provider that takes longer than this to begin its answer is worth a line.
+const SLOW_ANSWER_MS = 30_000;
 
 const MAX_REQUEST_BYTES = 128 * 1024 * 1024;
 // The header of the former per-sidecar socket relay: never forwarded.
@@ -242,21 +248,56 @@ export async function forwardProviderRequest({
   const send =
     policy.upstream.protocol === "https:" ? httpsRequest : httpRequest;
   let sent = 0;
+  const startedAt = Date.now();
+  let answeredAfterMs: number | undefined;
+  let answerStatus: number | undefined;
+  let logged = false;
+  // One line for a request that failed or was slow: only times and status.
+  const logRequest = (outcome: string, status?: number) => {
+    if (logged) return;
+    logged = true;
+    logger.warn("provider request was slow or failed", {
+      outcome,
+      status,
+      answered_after_ms: answeredAfterMs,
+      elapsed_ms: Date.now() - startedAt,
+    });
+  };
+  let timedOut = false;
   let providerRequest: ClientRequest;
   try {
     providerRequest = send(
       target,
       { method: request.method, headers },
-      (providerResponse) => forwardResponse(providerResponse, response),
+      (providerResponse) => {
+        answeredAfterMs = Date.now() - startedAt;
+        const status = providerResponse.statusCode ?? 502;
+        answerStatus = status;
+        if (status === 429 || status >= 500) logRequest("error-status", status);
+        providerResponse.once("close", () => {
+          if (!providerResponse.complete) {
+            // The answer was cut off. pipe() doesn't end the caller's response
+            // then: without this the caller waits for the rest.
+            if (!response.destroyed && !isClosed())
+              logRequest(timedOut ? "timeout" : "broken-off", status);
+            response.destroy();
+          }
+          // Only at the end: a slow answer that is cut off is named as that.
+          if ((answeredAfterMs ?? 0) >= SLOW_ANSWER_MS)
+            logRequest("slow", status);
+        });
+        forwardResponse(providerResponse, response);
+      },
     );
   } catch {
     request.resume();
     fail(response, 502, "Provider request could not be started");
     return;
   }
-  providerRequest.setTimeout(10 * 60_000, () =>
-    providerRequest.destroy(Error("provider timeout")),
-  );
+  providerRequest.setTimeout(10 * 60_000, () => {
+    timedOut = true;
+    providerRequest.destroy(Error("provider timeout"));
+  });
   requests.add(providerRequest);
   providerRequest.once("close", () => requests.delete(providerRequest));
   request.on("data", (chunk: Buffer) => {
@@ -267,12 +308,23 @@ export async function forwardProviderRequest({
     }
   });
   request.on("error", () => providerRequest.destroy());
-  providerRequest.on("error", () =>
+  providerRequest.on("error", () => {
+    // Not when the caller went away or the relay closed: no provider failure.
+    // (request.destroyed is also true once the whole request was read.)
+    if (!response.destroyed && !isClosed() && sent <= MAX_REQUEST_BYTES)
+      logRequest(
+        timedOut
+          ? "timeout"
+          : answerStatus === undefined
+            ? "no-answer"
+            : "broken-off",
+        answerStatus,
+      );
     fail(
       response,
       sent > MAX_REQUEST_BYTES ? 413 : 502,
       "Provider unavailable",
-    ),
-  );
+    );
+  });
   request.pipe(providerRequest);
 }

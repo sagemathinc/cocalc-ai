@@ -567,6 +567,18 @@ export function buildEntitlementOverrideSchemaDoc() {
           descriptions.usage_limits.agent_memory_max_mb.adminDescription,
       }),
       fieldDoc({
+        path: "usage_limits.cloud_home_max_volumes",
+        ...descriptions.usage_limits.cloud_home_max_volumes,
+        description:
+          descriptions.usage_limits.cloud_home_max_volumes.adminDescription,
+      }),
+      fieldDoc({
+        path: "usage_limits.cloud_home_max_gb",
+        ...descriptions.usage_limits.cloud_home_max_gb,
+        description:
+          descriptions.usage_limits.cloud_home_max_gb.adminDescription,
+      }),
+      fieldDoc({
         path: "usage_limits.blob_account_total_bytes",
         ...descriptions.usage_limits.blob_account_total_bytes,
         unit: "bytes",

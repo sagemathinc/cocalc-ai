@@ -454,7 +454,11 @@ export class LambdaProvider implements CloudProvider {
   ): Promise<RemoteInstance[]> {
     const client = new LambdaClient({ apiKey: creds.apiKey });
     const list = await client.listInstances();
-    return (Array.isArray(list) ? list : [])
+    // (not "there are none": the caller would take every VM as gone)
+    if (!Array.isArray(list)) {
+      throw new Error("lambda did not answer with a list of instances");
+    }
+    return list
       .filter((vm: any) =>
         opts?.namePrefix ? (vm?.name ?? "").startsWith(opts.namePrefix) : true,
       )

@@ -19,8 +19,9 @@ describe("managed compute CLI equivalents", () => {
   it("preserves an explicit course source in the CLI equivalent", () => {
     const command = vmCreateCli({ api: "", values: { funding_source } });
     expect(command).toContain(
-      `--funding-payer ${funding_source.payer_account_id} --funding-pool ${funding_source.pool_id} --funding-grant ${funding_source.grant_id}`,
+      `--funding-payer ${funding_source.payer_account_id} --funding-pool ${funding_source.pool_id} --funding-grant ${funding_source.grant_id} --accept-course-retention`,
     );
+    expect(vmCreateCli({ api: "", values: {} })).not.toContain("--accept");
   });
   it("requires explicit independent course retention before either command", () => {
     const values = { funding_source, create_home_volume: true };

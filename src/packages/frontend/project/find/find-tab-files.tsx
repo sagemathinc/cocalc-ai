@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type VirtuosoGridHandle } from "react-virtuoso";
 import { useActions } from "@cocalc/frontend/app-framework";
 import { SearchInput, Loading } from "@cocalc/frontend/components";
+import { StoppedEarlyAlert } from "@cocalc/frontend/components/stopped-early-alert";
 import { useProjectContext } from "@cocalc/frontend/project/context";
 import useFs from "@cocalc/frontend/project/listing/use-fs";
 import { should_open_in_foreground } from "@cocalc/frontend/lib/should-open-in-foreground";
@@ -19,7 +20,7 @@ import { FindPathRow } from "./rows";
 import { FindResultsGrid } from "./result-grid";
 import { useFindTabState } from "./state";
 import { type FindFilesState, type FindPrefill } from "./types";
-import { normalizeGlobQuery, stripDotSlash } from "./utils";
+import { listingLines, normalizeGlobQuery, stripDotSlash } from "./utils";
 
 const DEFAULT_STATE: FindFilesState = {
   query: "",
@@ -51,6 +52,7 @@ export function FilesTab({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<string[]>([]);
+  const [stoppedEarly, setStoppedEarly] = useState(false);
   const [lastQuery, setLastQuery] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const listRef = useRef<VirtuosoGridHandle>(null);
@@ -63,6 +65,7 @@ export function FilesTab({
   const runSearch = useCallback(
     async (override?: string) => {
       const q = (override ?? state.query).trim();
+      setStoppedEarly(false);
       if (!q) {
         setResults([]);
         setLastQuery(null);
@@ -83,13 +86,12 @@ export function FilesTab({
           ...(state.respectIgnore ? [] : ["-I"]),
           ...(state.caseSensitive ? ["-s"] : ["-i"]),
         ];
-        const { stdout, stderr } = await fs.fd(scopePath ?? "", {
+        const { stdout, stderr, truncated } = await fs.fd(scopePath ?? "", {
           pattern: normalized,
           options,
         });
-        const text = Buffer.from(stdout).toString();
-        const next = text.split("\n").filter(Boolean).map(stripDotSlash);
-        setResults(next);
+        setResults(listingLines({ stdout, truncated }).map(stripDotSlash));
+        setStoppedEarly(!!truncated);
         setLastQuery(q);
         if (stderr?.length) {
           setError(Buffer.from(stderr).toString());
@@ -230,6 +232,7 @@ export function FilesTab({
         on_clear={() => {
           setState({ query: "", filter: "" });
           setResults([]);
+          setStoppedEarly(false);
           setLastQuery(null);
           setError(null);
         }}
@@ -280,7 +283,8 @@ export function FilesTab({
         <Alert style={{ marginTop: "10px" }} type="error" title={error} />
       ) : null}
       {loading ? <Loading /> : null}
-      {!loading && lastQuery && resultCount === 0 ? (
+      {!loading && stoppedEarly ? <StoppedEarlyAlert /> : null}
+      {!loading && !stoppedEarly && lastQuery && resultCount === 0 ? (
         <Alert
           style={{ marginTop: "10px" }}
           type="warning"

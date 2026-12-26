@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { VmPersonalFundingApi } from "@cocalc/util/compute-vm-funding";
+import { EARLIER_VOLUME_RULE } from "@cocalc/util/compute-vm-funding";
 import VmPersonalFunding from "./compute-vm-personal-funding";
 
 jest.mock("@cocalc/frontend/components/icon", () => ({ Icon: () => null }));
@@ -84,6 +85,7 @@ it("previews by keyboard and only proposes the exact reviewed authorization", as
       cap_usd: "2",
       activation: "immediate",
       fallback_reasons: [],
+      stopped_vm: "kept",
     }),
   });
   await user.click(screen.getByRole("button", { name: "Authorize" }));
@@ -129,13 +131,15 @@ it("drops a pending preview after changing the resource funding generation", asy
   expect(screen.queryByRole("button", { name: "Authorize" })).toBeNull();
 });
 
-it.each(["switch", "preserve"] as const)(
+it.each(["switch", "preserve", "earlier"] as const)(
   "includes the attached disk in the reviewed scope with %s funding",
-  async (funding_action) => {
+  async (kind) => {
+    const funding_action = kind === "switch" ? "switch" : "preserve";
     const api = service();
     api.previewVmPersonalFunding.mockImplementation(async ({ terms }) => ({
       terms,
       hourly_usd: "0.1",
+      stopped_hourly_usd: "0.0137",
       protected_storage_usd: "0.5",
       egress_cap_usd: "0.05",
       available_usd: "10",
@@ -148,6 +152,8 @@ it.each(["switch", "preserve"] as const)(
           hourly_usd: "0.01",
           storage_delete_at:
             funding_action === "switch" ? "2030-01-04T12:00:00Z" : undefined,
+          charged_until:
+            kind === "earlier" ? "2020-01-04T12:00:00Z" : undefined,
         },
       ],
     }));
@@ -167,16 +173,38 @@ it.each(["switch", "preserve"] as const)(
       name: "Personal storage: Student data",
     });
     expect(region).toHaveTextContent("Home volume hourly rate");
-    expect(region).toHaveTextContent("Latest storage deletion");
+    expect(
+      screen.getByRole("region", { name: "Personal funding preview" }),
+    ).toHaveTextContent("Hourly rate while stopped$0.0137");
+    expect(
+      screen.getByText(/also beyond this limit and after the end time/),
+    ).toBeVisible();
     expect(region).toHaveTextContent(
       "Deleting the VM does not delete this disk",
     );
     if (funding_action === "preserve") {
       expect(region).toHaveTextContent("outside this VM cap");
       expect(region).toHaveTextContent("does not extend or cancel");
-      expect(region).toHaveTextContent("Existing policy; unchanged");
-    } else
+      if (kind === "earlier") {
+        expect(region).toHaveTextContent(
+          `Charged to you, at the latest until${new Date("2020-01-04T12:00:00Z").toLocaleString()}`,
+        );
+        expect(region).toHaveTextContent(EARLIER_VOLUME_RULE);
+        expect(region).not.toHaveTextContent("Latest storage deletion");
+      } else {
+        expect(region).toHaveTextContent("Latest storage deletion");
+        expect(region).toHaveTextContent(
+          "None: it is kept, and charged to you until you delete it",
+        );
+        expect(region).not.toHaveTextContent(EARLIER_VOLUME_RULE);
+      }
+    } else {
+      expect(region).not.toHaveTextContent("Latest storage deletion");
       expect(region).toHaveTextContent("Storage uses the same personal cap");
+      expect(region).toHaveTextContent(
+        "this disk is charged to your account until you delete it",
+      );
+    }
     await user.click(screen.getByRole("button", { name: "Authorize" }));
     expect(
       api.proposeVmPersonalFunding.mock.calls[0][0].terms.home_volume_ids,
@@ -222,6 +250,7 @@ it("applies only an existing approval bound to the current resource version", as
       ends_at: "2030-01-01T00:00:00Z",
       activation: "immediate",
       fallback_reasons: [],
+      stopped_vm: "kept",
     },
     spent_usd: "0",
     committed_usd: "0",

@@ -198,6 +198,10 @@ export let startupCheck:
   | (() => {
       ok: boolean;
       reason?: string;
+      // CoCalc Lite: the reason in words for the person whose machine it is
+      message?: string;
+      // CoCalc Lite: at most this many connections to databases on disk
+      maxDiskStreams?: number;
       overrides?: string[];
       // non-secret diagnostics of the records root (ALT-D2)
       records?: Record<string, unknown>;
@@ -263,6 +267,8 @@ export function initContext(opts: {
   startupCheck?: () => {
     ok: boolean;
     reason?: string;
+    message?: string;
+    maxDiskStreams?: number;
     overrides?: string[];
     records?: Record<string, unknown>;
   };
