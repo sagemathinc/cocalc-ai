@@ -249,7 +249,7 @@ export async function removeSelfHostConnectorInternalHelper({
 export async function deleteHostInternalHelper({
   account_id,
   id,
-  loadOwnedHost,
+  loadHostForDestructiveAction,
   normalizeProviderId,
   setHostDesiredStateInternal,
   enqueueCloudVmWork,
@@ -263,7 +263,10 @@ export async function deleteHostInternalHelper({
 }: {
   account_id?: string;
   id: string;
-  loadOwnedHost: (id: string, account_id?: string) => Promise<any>;
+  loadHostForDestructiveAction: (
+    id: string,
+    account_id?: string,
+  ) => Promise<any>;
   normalizeProviderId: (provider: any) => string | undefined;
   setHostDesiredStateInternal: (opts: {
     id: string;
@@ -282,7 +285,7 @@ export async function deleteHostInternalHelper({
   markHostProjectsUnprovisioned: (host_id: string) => Promise<void>;
   clearHostRuntimeDeployments: (opts: { host_id: string }) => Promise<void>;
 }): Promise<void> {
-  const row = await loadOwnedHost(id, account_id);
+  const row = await loadHostForDestructiveAction(id, account_id);
   // (before anything is changed)
   assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
   const machineCloud = normalizeProviderId(row.metadata?.machine?.cloud);

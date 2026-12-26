@@ -41,6 +41,7 @@ jest.mock("./deletion", () => ({
   cleanUpDeletedCloudVolumes: mockTask("deletion"),
   alertStuckCloudVolumeDeletions: mockTask("deletion-alert"),
 }));
+jest.mock("./charge", () => ({ chargeCloudHomes: mockTask("charge") }));
 jest.mock("./storage-meter", () => ({
   runCloudStorageMeter: mockTask("meter"),
   alertUnmeteredCloudVolumes: mockTask("meter-alert"),
@@ -63,6 +64,7 @@ describe("the tasks", () => {
     expect([...mockRan].sort()).toEqual([
       "bucket-alert",
       "bucket-check",
+      "charge",
       "deletion",
       "deletion-alert",
       "meter",
@@ -71,6 +73,7 @@ describe("the tasks", () => {
     expect(mockStart).toHaveBeenCalledTimes(1);
     expect(mockLock.mock.calls.map(([{ lockKey }]) => lockKey).sort()).toEqual([
       "cloud-home-bucket-alert",
+      "cloud-home-charge",
       "cloud-home-deletion-alert",
       "cloud-home-meter-alert",
     ]);

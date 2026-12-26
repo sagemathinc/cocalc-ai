@@ -3339,6 +3339,68 @@ export async function archiveSiteLicensePool({
   });
 }
 
+// Whether a pool ends together with its license. An order gives both the same
+// moment, and the settings page makes it the end of that day when either is
+// saved, so the two can lie some hours apart and still mean the same date.
+function endsWithSiteLicense(
+  poolEnd: Date | null,
+  licenseEnd: Date | null,
+): boolean {
+  if (poolEnd == null || licenseEnd == null) {
+    return poolEnd == null && licenseEnd == null;
+  }
+  return (
+    Math.abs(poolEnd.getTime() - licenseEnd.getTime()) < 24 * 60 * 60 * 1000
+  );
+}
+
+// Moves the pools that ended together with the license to its new end date,
+// and their seats with them. A pool that had another date keeps it, and so
+// does an archived one.
+async function moveSiteLicensePoolsToNewEnd({
+  site_license_id,
+  previous_expires_at,
+  expires_at,
+  client,
+}: {
+  site_license_id: string;
+  previous_expires_at?: Date | null;
+  expires_at?: Date | null;
+  client: PoolClient;
+}): Promise<{ moved: string[]; kept: string[] }> {
+  const previousEnd = previous_expires_at ?? null;
+  const moved: string[] = [];
+  const kept: string[] = [];
+  if (previousEnd?.getTime() === expires_at?.getTime()) {
+    return { moved, kept };
+  }
+  const { rows } = await client.query<{
+    id: string;
+    expires_at: Date | string | null;
+  }>(
+    `SELECT id, expires_at
+       FROM membership_packages
+      WHERE kind='site'
+        AND metadata->>'site_license_id'=$1
+        AND metadata->>'archived_at' IS NULL
+      ORDER BY id`,
+    [site_license_id],
+  );
+  for (const row of rows) {
+    if (!endsWithSiteLicense(asDate(row.expires_at), previousEnd)) {
+      kept.push(row.id);
+      continue;
+    }
+    await updateMembershipPackageRecord({
+      package_id: row.id,
+      expires_at: expires_at ?? null,
+      client,
+    });
+    moved.push(row.id);
+  }
+  return { moved, kept };
+}
+
 // Changes that read the license owner and write rows owned by it (adding a
 // pool, transferring ownership) serialize on the license row, so a pool can
 // never be created for a previous owner.
@@ -3610,6 +3672,15 @@ export async function updateSiteLicense({
         metadata ?? null,
       ],
     );
+    const pools =
+      expires_at === undefined
+        ? { moved: [], kept: [] }
+        : await moveSiteLicensePoolsToNewEnd({
+            site_license_id: siteLicenseId,
+            previous_expires_at: current.expires_at,
+            expires_at: nextExpiresAt,
+            client,
+          });
     if (
       allowed_domains !== undefined ||
       starts_at !== undefined ||
@@ -3641,6 +3712,8 @@ export async function updateSiteLicense({
         })
           .filter(([, value]) => value !== undefined)
           .map(([field]) => field),
+        ...(pools.moved.length > 0 ? { moved_pool_ids: pools.moved } : {}),
+        ...(pools.kept.length > 0 ? { kept_pool_ids: pools.kept } : {}),
       },
       client,
     });

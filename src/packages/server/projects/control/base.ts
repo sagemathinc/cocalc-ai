@@ -59,6 +59,7 @@ import {
   getMembershipProjectDefaultsForAccount,
   getMembershipRuntimeSchedulingForAccount,
 } from "@cocalc/server/membership/project-defaults";
+import { membershipAllowsProjectNetwork } from "@cocalc/server/membership/project-network";
 import { applyProjectEntitlementOverrideToRunQuota } from "@cocalc/server/membership/project-entitlement-overrides";
 import { assertLocalProjectOwnership } from "@cocalc/server/conat/project-local-access";
 import type { ManagedProjectEgressOverride } from "@cocalc/conat/files/file-server";
@@ -153,18 +154,12 @@ export function withCocalcAiRuntimeSemantics(
   run_quota: Quota,
   project_network?: boolean,
 ): Quota {
-  const sharedComputePriority = Number(run_quota.shared_compute_priority);
   return {
     ...run_quota,
-    // A tier may set project internet access explicitly (CoCalc Star's free
-    // tier allows it). Otherwise: free accounts have priority 0, and all paid,
-    // admin, and site-license tiers have a positive priority. Derive network
-    // access from the resolved runtime account after sponsorship/course
-    // attribution instead of the legacy site default, which historically
-    // enabled internet for every project.
-    network:
-      project_network ??
-      (Number.isFinite(sharedComputePriority) && sharedComputePriority > 0),
+    network: membershipAllowsProjectNetwork({
+      shared_compute_priority: run_quota.shared_compute_priority,
+      project_network,
+    }),
     member_host: true,
   };
 }

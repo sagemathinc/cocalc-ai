@@ -19,6 +19,7 @@ import {
   sbCloudRetryMayHelp,
   useSbCloudRestored,
   type SbCloudOutcome,
+  sbCloudBytesAdded,
 } from "./sb-cloud";
 import { FOLDER_REFUSED_EXIT } from "./vm-home-guard";
 import { VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
@@ -37,25 +38,27 @@ describe("sb-cloud's results", () => {
   it("takes a push's new data from its summary, never the bytes it read", () => {
     const head =
       '"head":{"generation":9,"snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}';
-    const added = (summary: string) =>
-      (
-        classifySbCloudResult({
-          exit_code: 0,
-          stdout: `{${head},"summary":${summary}}`,
-          stderr: "",
-        }) as { added?: number }
-      ).added;
+    const added = (summary: string, more = "") =>
+      sbCloudBytesAdded({
+        stdout: `{${head}${more},"summary":${summary}}`,
+        stdout_cut: false,
+      });
     expect(added('{"data_added":1234,"total_bytes_processed":50000000}')).toBe(
       1234,
     );
-    expect(added('{"data_added":0,"total_bytes_processed":50000000}')).toBe(0);
-    for (const bad of [
+    // (also if it isn't a save)
+    for (const more of [',"skipped_total":3', ',"emptied":true']) {
+      expect(added('{"data_added":1234}', more)).toBe(1234);
+    }
+    for (const none of [
+      '{"data_added":0,"total_bytes_processed":50000000}',
       '{"data_added":-1}',
       '{"data_added":"7"}',
       '{"data_added":1.5}',
       "{}",
+      "null",
     ]) {
-      expect(added(bad)).toBeUndefined();
+      expect(added(none)).toBe(0);
     }
   });
 

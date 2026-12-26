@@ -7779,12 +7779,14 @@ export async function listHostCloudOrphans({
       "cloud orphan inspection is only supported for cloud hosts",
     );
   }
-  const instances = await listCloudOrphanInstances(normalizedProvider);
+  const { orphans: instances, regions_without_answer } =
+    await listCloudOrphanInstances(normalizedProvider);
   return {
     provider: normalizedProvider,
     refreshed_at: new Date().toISOString(),
     count: instances.length,
     instances,
+    ...(regions_without_answer.length ? { regions_without_answer } : {}),
   };
 }
 
@@ -9780,6 +9782,24 @@ async function requireAdminForHostMaintenance(
   return { owner, row: await loadHostForRootfsManagement(id, owner) };
 }
 
+// The rule of the order, asked again by the worker before the operation
+// changes anything on the host.
+export async function assertHostOpStillAllowed({
+  kind,
+  account_id,
+  id,
+}: {
+  kind: "host-relocate" | "host-public-route";
+  account_id?: string;
+  id: string;
+}): Promise<void> {
+  if (kind === HOST_RELOCATE_LRO_KIND) {
+    await requireAdminForHostMaintenance(account_id, id);
+  } else {
+    await loadHostForRootfsManagement(id, account_id);
+  }
+}
+
 export async function relocateHost({
   account_id,
   browser_id,
@@ -11237,7 +11257,8 @@ export async function deleteHostInternal({
   await deleteHostInternalHelper({
     account_id,
     id,
-    loadOwnedHost,
+    // The rule of the order (deleteHost), checked again when it runs.
+    loadHostForDestructiveAction,
     normalizeProviderId,
     setHostDesiredStateInternal: async ({ id, desiredState }) =>
       await setHostDesiredState(id, desiredState),

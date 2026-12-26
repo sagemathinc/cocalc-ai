@@ -138,6 +138,25 @@ describe("how long course disks are kept", () => {
   });
 });
 
+describe("the most that a cloud /home adds in a day", () => {
+  it("is a whole decimal number: what only begins with one isn't 0, no limit", () => {
+    const { managed_vm_home_max_added_gb_per_day: gb } = EXTRAS;
+    const valid = gb.valid as (value) => boolean;
+    expect(gb.to_val!(gb.default)).toBe(1000);
+    for (const good of ["0", "5", " 2.5 ", 1000]) {
+      expect(valid(good)).toBe(true);
+      expect(gb.to_val!(good as string)).toBe(Number(good));
+    }
+    for (const bad of [
+      ...["0oops", "0 GB", "5xyz", "0x10", "1e3", "0,5", "1000 GB"],
+      ...["", "-5", ".5", "x", null, undefined, [0], NaN, Infinity],
+    ]) {
+      expect(valid(bad)).toBe(false);
+      expect(gb.to_val!(bad as string)).toBeNaN();
+    }
+  });
+});
+
 describe("dangerous project-host provider settings", () => {
   it("keeps self-host creation visibly opt-in", () => {
     const setting = site_settings_conf.project_hosts_self_host_alpha_enabled;

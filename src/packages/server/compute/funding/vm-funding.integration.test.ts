@@ -435,10 +435,12 @@ describe("actual sponsored VM reservation and settlement", () => {
         [binding.reservation_id, running_started_at],
       );
       const base = { account_id: payer, binding, running_started_at };
+      // the same instant for both: a second ago(60) can be a millisecond later
+      const meteredUntil = ago(60);
       const metered = await settleComputeVmFundingLocal({
         ...base,
-        meter_as_of: ago(60),
-        running_until: ago(60),
+        meter_as_of: meteredUntil,
+        running_until: meteredUntil,
       });
       expect(Number(metered.charged_usd)).toBeGreaterThan(0);
       const end = ago(120);

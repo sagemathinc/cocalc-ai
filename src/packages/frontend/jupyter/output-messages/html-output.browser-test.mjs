@@ -325,15 +325,21 @@ try {
     0: html(
       '<style>html,body{height:100%}</style><div style="height:100%">fills</div><script>1</script>',
     ),
+    // (not text: its height changes when the theme's font arrives)
     1: html(
-      '<h3>above</h3><div style="height:100vh">vh</div><script>1</script>',
+      '<div style="height:60px">above</div><div style="height:100vh">vh</div><script>1</script>',
     ),
+    // The 100vh box comes once the frame fits the 200px above it: together
+    // they are higher than 500px while the frame is still lower.
     2: html(
+      '<div style="height:200px">above</div><div id="late"></div><script>var t = setInterval(function () { if (innerHeight < 200 || innerHeight > 220) return; clearInterval(t); document.getElementById("late").style.height = "100vh"; }, 50);</script>',
+    ),
+    3: html(
       '<div id="grow" style="height:100px">grows</div><script>var n = 0; var t = setInterval(function () { document.getElementById("grow").style.height = (100 + 200 * ++n) + "px"; if (n === 3) clearInterval(t); }, 300);</script>',
     ),
   });
   await page.waitForFunction(
-    () => document.querySelectorAll("#cell iframe").length === 3,
+    () => document.querySelectorAll("#cell iframe").length === 4,
   );
   await page.waitForTimeout(2500);
   const settled = await frameHeights();
@@ -342,12 +348,12 @@ try {
   assert.deepEqual(later, settled, `frames settled (${settled} -> ${later})`);
   // (Such content has no height of its own: it gets 500px.)
   assert.ok(
-    later.slice(0, 2).every((h) => h >= 500 && h <= 520),
+    later.slice(0, 3).every((h) => h >= 500 && h <= 520),
     `frame-sized content gets a fixed height (${later})`,
   );
   assert.ok(
-    Math.abs(later[2] - 700) <= 16,
-    `growing content is followed (${later[2]})`,
+    Math.abs(later[3] - 700) <= 16,
+    `growing content is followed (${later[3]})`,
   );
 
   // 9. Static export: an isolated output's frame is sized by the exported

@@ -18,6 +18,12 @@ import {
 export const CLAUDE_POOL_EXCLUDED_METADATA_KEY = "claude_pool_excluded";
 /** Credential metadata: { until: ISO time } after a turn hit its limit. */
 export const CLAUDE_POOL_LIMITED_METADATA_KEY = "claude_pool_limited";
+/** Credential metadata: a ClaudeRefusedMark after Claude refused its sign-in.
+ * It names the sign-in refused (CLAUDE_SIGN_IN_METADATA_KEY), so reconnecting
+ * ends it by itself (claudeRefusedMark). */
+export const CLAUDE_POOL_REFUSED_METADATA_KEY = "claude_pool_refused";
+/** Credential metadata: when it was last connected or reconnected (ISO). */
+export const CLAUDE_SIGN_IN_METADATA_KEY = "verified_at";
 /** Credential metadata: { samples: number[] }, recent per-turn 5-hour usage. */
 export const CLAUDE_TURN_COSTS_METADATA_KEY = "claude_turn_costs";
 /** Credential metadata: turns running on it now, by an opaque turn key:
@@ -29,7 +35,15 @@ const MAX_RESERVATIONS = 100;
  * the recent rate. Appended by Auto's picks, which see every member. */
 export const CLAUDE_USAGE_HISTORY_METADATA_KEY = "claude_usage_history";
 
+const MINUTE_MS = 60_000;
 const HOUR_MS = 3600_000;
+/** A refused subscription is tried again by one turn after this long, then
+ * after 3 times as long each time, at most a day: a passing fault at Claude
+ * refuses good sign-ins too, and nothing else would bring them back. */
+export const CLAUDE_REFUSED_RETRY_MS = 10 * MINUTE_MS;
+const CLAUDE_REFUSED_RETRY_MAX_MS = 24 * HOUR_MS;
+/** How long the turn that tries it has it to itself. */
+export const CLAUDE_REFUSED_TRIAL_MS = 10 * MINUTE_MS;
 const FIVE_HOURS_MS = 5 * HOUR_MS;
 const WEEK_MS = 7 * 24 * HOUR_MS;
 
@@ -212,11 +226,101 @@ export function claudeTurnCostEstimate(
   };
 }
 
+/** Its current sign-in, as the refused mark names it. */
+export function claudeSignIn(
+  metadata: Record<string, unknown> | null | undefined,
+): string | null {
+  const value = metadata?.[CLAUDE_SIGN_IN_METADATA_KEY];
+  return typeof value === "string" ? value : null;
+}
+
+export interface ClaudeRefusedMark {
+  /** When Claude last refused it (ISO). */
+  at: string;
+  /** When Claude first refused this sign-in (ISO). */
+  since: string;
+  /** The sign-in refused: claudeSignIn then. */
+  sign_in: string | null;
+  /** Times it was refused, counting only the first turn and the retries. */
+  tries: number;
+  /** The conversation that tries it again now, until then (ISO). */
+  trial?: { turn: string; until: string };
+}
+
+/**
+ * The mark, while it stands: Claude refused this subscription's sign-in, and
+ * it was neither reconnected since nor did Claude report its limits since (a
+ * turn on it worked, so the sign-in is good).
+ */
+export function claudeRefusedMark(
+  metadata: Record<string, unknown> | null | undefined,
+): ClaudeRefusedMark | undefined {
+  const mark = metadata?.[CLAUDE_POOL_REFUSED_METADATA_KEY] as
+    | Partial<Record<keyof ClaudeRefusedMark, any>>
+    | null
+    | undefined;
+  const at = typeof mark?.at === "string" ? Date.parse(mark.at) : NaN;
+  if (!Number.isFinite(at)) return;
+  if ((mark!.sign_in ?? null) !== claudeSignIn(metadata)) return;
+  const usage = metadata?.[CLAUDE_USAGE_METADATA_KEY] as
+    | { observed_at?: unknown }
+    | null
+    | undefined;
+  const observed =
+    typeof usage?.observed_at === "string"
+      ? Date.parse(usage.observed_at)
+      : NaN;
+  if (observed > at) return;
+  const { since, tries, trial } = mark!;
+  return {
+    at: mark!.at,
+    since:
+      typeof since === "string" && Number.isFinite(Date.parse(since))
+        ? since
+        : mark!.at,
+    sign_in: mark!.sign_in ?? null,
+    tries: Number.isInteger(tries) && tries > 0 ? tries : 1,
+    ...(typeof trial?.turn === "string" && typeof trial?.until === "string"
+      ? { trial: { turn: trial.turn, until: trial.until } }
+      : {}),
+  };
+}
+
+export function claudeSignInRefused(
+  metadata: Record<string, unknown> | null | undefined,
+): boolean {
+  return claudeRefusedMark(metadata) != null;
+}
+
+/** How long to wait after it was refused this many times. */
+export function claudeRefusedRetryMs(tries: number): number {
+  return Math.min(
+    CLAUDE_REFUSED_RETRY_MAX_MS,
+    CLAUDE_REFUSED_RETRY_MS * 3 ** (tries - 1),
+  );
+}
+
+/** When a turn of this conversation may try it again: at once if it is the
+ * one trying it, and not while another one is. */
+export function claudeRefusedRetryAt(
+  mark: ClaudeRefusedMark,
+  turn: string,
+  now = Date.now(),
+): number {
+  const until = mark.trial ? Date.parse(mark.trial.until) : NaN;
+  if (until > now) return mark.trial!.turn === turn ? now : until;
+  return Date.parse(mark.at) + claudeRefusedRetryMs(mark.tries);
+}
+
 export interface ClaudePoolMember {
   credential_id: string;
   usage?: ClaudeRateLimitSnapshot;
   /** A turn hit this subscription's limit; unusable until then (ms). */
   limited_until?: number;
+  /** Claude refused its sign-in: not usable until it is reconnected. */
+  refused?: boolean;
+  /** For a pick instead of `refused`: when one turn may try it again (ms). */
+  retry_at?: number;
   /** Usage reserved by turns running on it now. */
   reserved?: number;
   /** Recent weekly readings (CLAUDE_USAGE_HISTORY_METADATA_KEY). */
@@ -245,6 +349,7 @@ export function claudePoolMemberFromMetadata(
     credential_id,
     ...(usage ? { usage } : {}),
     ...(Number.isFinite(until) && until > now ? { limited_until: until } : {}),
+    ...(claudeSignInRefused(metadata) ? { refused: true } : {}),
     ...(history.length ? { history } : {}),
   };
 }
@@ -288,8 +393,10 @@ export function claudePoolAvailableAt(
   cost: ClaudeTurnCostEstimate,
   now = Date.now(),
 ): number {
+  // Only a person can change that, so there is no time to wait for.
+  if (member.refused) return Infinity;
   const w = claudePoolWindows(member, now);
-  let at = now;
+  let at = Math.max(now, member.retry_at ?? now);
   if (member.limited_until && member.limited_until > now)
     at = Math.max(at, member.limited_until);
   if (w.week + cost.typical >= 1)
@@ -318,7 +425,7 @@ export function claudePoolScore(
 export type ClaudePoolPick =
   | { credential_id: string }
   /** Nothing can take a turn now: the earliest time one can, and which one
-   * (none if the pool is empty). */
+   * (none if the pool is empty, or every member needs reconnecting). */
   | { hold_until?: number; next_credential_id?: string };
 
 /**
@@ -337,6 +444,7 @@ export function pickClaudePoolCredential({
   current?: string;
   now?: number;
 }): ClaudePoolPick {
+  members = members.filter((member) => !member.refused);
   if (members.length === 0) return {};
   const eligible = members
     .filter((member) => claudePoolAvailableAt(member, cost, now) <= now)
@@ -501,6 +609,8 @@ export function claudePoolForecast(
   members: ClaudePoolMember[],
   now = Date.now(),
 ): ClaudePoolForecast {
+  // Room on a subscription that Claude refuses is no use.
+  members = members.filter((member) => !member.refused);
   const recent = claudePoolRecentRate(members, now);
   let ratePerHour = 0;
   const state: (PoolState & { credential_id: string })[] = members.map(
