@@ -890,19 +890,39 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "decide about a held server: keep (its files are right: save them) or give-up (delete it with what isn't saved) (admin only)",
     )
     .requiredOption("--decision <decision>", "keep or give-up")
+    .requiredOption(
+      "--instance <instance>",
+      'the server that you looked at: "instance" in held-servers',
+    )
+    .requiredOption(
+      "--since <time>",
+      '"since" in held-servers. If it is held anew by now, nothing is done',
+    )
+    .option(
+      "--decided-keep",
+      '"decided" in held-servers was "keep": this takes that back',
+    )
     .action(
       async (
         vm_id: string,
-        opts: { decision: "keep" | "give-up" },
+        opts: {
+          decision: "keep" | "give-up";
+          instance: string;
+          since: string;
+          decidedKeep?: boolean;
+        },
         command: Command,
       ) => {
         await withContext(command, "vm held-server-decide", async (ctx) => {
           requireAccountAuth(ctx, "vm held-server-decide");
           await ctx.hub.compute.decideHeldServer({
             vm_id,
+            instance: opts.instance,
+            since: opts.since,
+            decided: opts.decidedKeep ? "keep" : null,
             decision: opts.decision,
           });
-          return { vm_id, decision: opts.decision };
+          return { vm_id, instance: opts.instance, decision: opts.decision };
         });
       },
     );

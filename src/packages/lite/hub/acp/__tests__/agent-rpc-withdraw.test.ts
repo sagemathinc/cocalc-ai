@@ -17,6 +17,10 @@ import {
   restoreAgentRpcReport,
   takeAgentRpcReportByOpId,
 } from "../../sqlite/agent-rpc-reports";
+import {
+  getSessionOpenTurn,
+  setSessionOpenTurn,
+} from "../../sqlite/acp-session-open-turns";
 import { drainAgentRpcReports } from "../agent-rpc-report";
 import { parseTurnOutcome } from "@cocalc/conat/ai/acp/turn-outcome";
 import { acpTestInternals, withdrawAgentMessageTurn } from "../index";
@@ -196,6 +200,10 @@ describe("the sender takes back its message", () => {
         tool_ran: true,
       },
     });
+    // (its agent never ended the turn)
+    const session_id = getAcpJobByOpId(mine.op_id)!.session_id!;
+    setSessionOpenTurn(session_id, "open");
+    set(mine.op_id, { finished_at: Date.now() });
     expect(await withdraw(attempt)).toMatchObject({
       outcome: "accepted",
       reason: "Withdrawn: its turn will not resume",
@@ -204,6 +212,8 @@ describe("the sender takes back its message", () => {
         outcome: { state: "canceled", by: "sender", tool_ran: true },
       },
     });
+    // its session's next turn isn't told to go on with it
+    expect(getSessionOpenTurn(session_id)).toBe("withdrawn");
     expect(getAcpJobByOpId(mine.op_id)?.recovery_code ?? null).toBeNull();
     // The recovery poll has nothing left to hold.
     await acpTestInternals.recoverPendingFailureRecoveryIntents({

@@ -28,6 +28,7 @@ export type CloudVolumeAuditAction =
   | "cloud_home_save_failed"
   | "cloud_home_save_overdue"
   | "cloud_home_server_held"
+  /** an admin's decision about it. "failure": it was refused, and nothing was done */
   | "cloud_home_server_hold_ended"
   | "cloud_home_unsaved_discarded"
   | "cloud_home_unsaved_lost"

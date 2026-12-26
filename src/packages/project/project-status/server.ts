@@ -29,6 +29,7 @@ import {
   AlertType,
   ComponentName,
   ProjectStatus,
+  RuntimePackage,
 } from "@cocalc/comm/project-status/types";
 import { cgroup_stats } from "@cocalc/comm/project-status/utils";
 import { createPublisher } from "@cocalc/conat/project/project-status";
@@ -40,6 +41,7 @@ import { ProjectInfo } from "@cocalc/util/types/project-info/types";
 import { get_ProjectInfoServer, ProjectInfoServer } from "../project-info";
 import { getIdentity } from "@cocalc/project/conat/connection";
 import { session_id } from "@cocalc/project/consts";
+import { getRuntimePackagesNotInstalled } from "../runtime-bootstrap";
 
 // TODO: only return the "next" value, if it is significantly different from "prev"
 //function threshold(prev?: number, next?: number): number | undefined {
@@ -47,6 +49,8 @@ import { session_id } from "@cocalc/project/consts";
 //}
 
 const logger = getLogger("project-status:server");
+
+const CHECK_PACKAGES_INTERVAL_MS = 60_000;
 
 function quantize(val, order) {
   const q = Math.round(Math.pow(10, order));
@@ -82,6 +86,8 @@ export class ProjectStatusServer extends EventEmitter {
   private mem_rss?: number;
   private mem_tot?: number;
   private components: { [name in ComponentName]?: number | undefined } = {};
+  private packagesNotInstalled: RuntimePackage[] = [];
+  private packagesCheckedAt: number = 0; // timestamp
   private lastEmit: number = 0; // timestamp, when status was emitted last
 
   constructor(
@@ -99,6 +105,7 @@ export class ProjectStatusServer extends EventEmitter {
     this.project_info.on("info", (info) => {
       //this.dbg(`got info timestamp=${info.timestamp}`);
       this.info = info;
+      void this.checkPackages();
       this.update();
       this.emitInfo();
     });
@@ -142,6 +149,13 @@ export class ProjectStatusServer extends EventEmitter {
 
   public clearComponentAlert(name: ComponentName) {
     delete this.components[name];
+  }
+
+  private async checkPackages(): Promise<void> {
+    const now = Date.now();
+    if (now - this.packagesCheckedAt < CHECK_PACKAGES_INTERVAL_MS) return;
+    this.packagesCheckedAt = now;
+    this.packagesNotInstalled = await getRuntimePackagesNotInstalled();
   }
 
   // this derives elevated levels from the project info object
@@ -269,6 +283,12 @@ export class ProjectStatusServer extends EventEmitter {
     if (componentNames.length > 0) {
       alerts.push({ type: "component", names: componentNames });
     }
+    if (this.packagesNotInstalled.length > 0) {
+      alerts.push({
+        type: "runtime-packages",
+        packages: this.packagesNotInstalled,
+      });
+    }
     return alerts;
   }
 
@@ -352,6 +372,7 @@ export class ProjectStatusServer extends EventEmitter {
       throw Error("Cannot start ProjectStatusServer twice");
     }
     this.running = true;
+    await this.checkPackages();
     await this.init();
 
     const status = await this.get_status();

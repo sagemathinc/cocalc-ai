@@ -863,7 +863,7 @@ describe("acp job queue ordering", () => {
         path: third.running.path,
         thread_id: third.running.thread_id,
       }),
-    ).toBe(2);
+    ).toMatchObject({ withdrawn: [{}, {}], canceled: [] });
     expect(getAcpJobByOpId(third.running.op_id)?.recovery_code).toBe(
       ACP_FENCE_INTENT_STOPPED,
     );
@@ -2128,7 +2128,12 @@ describe("acp job queue ordering", () => {
 
   function rejectedModelJob(
     error = "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
-    paymentSource: "auto" | "subscription" | "account-api-key" = "auto",
+    paymentSource:
+      | "auto"
+      | "subscription"
+      | "subscription-credential"
+      | "account-api-key" = "auto",
+    credentialId?: string,
   ) {
     const request = {
       ...makeRequest({
@@ -2140,6 +2145,7 @@ describe("acp job queue ordering", () => {
       config: {
         model: "gpt-5.6-sol",
         paymentSource,
+        ...(credentialId ? { credentialId } : {}),
         reasoning: "ultra" as const,
         serviceTier: "fast" as const,
         workingDirectory: "/tmp",
@@ -2183,6 +2189,25 @@ describe("acp job queue ordering", () => {
       },
     });
     expect(resendCanceledAcpJob(options)).toBeUndefined();
+  });
+
+  it("retries a model rejection on the subscription the turn was admitted with", () => {
+    // What admission stores for every turn on a ChatGPT subscription.
+    const { request, options } = rejectedModelJob(
+      undefined,
+      "subscription-credential",
+      "subscription-1",
+    );
+    const retried = resendCanceledAcpJob(options);
+    expect(retried?.state).toBe("queued");
+    expect(decodeAcpJobRequest(retried!).config).toEqual({
+      ...request.config,
+      model: "gpt-5.6-terra",
+      paymentSource: "subscription-credential",
+      credentialId: "subscription-1",
+      reasoning: undefined,
+      serviceTier: "standard",
+    });
   });
 
   it("retries a failed job with only its funding changed", () => {
@@ -2522,6 +2547,26 @@ describe("requeuing orphaned running jobs", () => {
       }),
     ).toBe("unchanged");
     expect(observe(job.op_id).state).toBe("running");
+  });
+
+  it("leaves a job alone that a person stopped, but not for an earlier run", () => {
+    const job = runningJob("worker-a");
+    const observed = observe(job.op_id);
+    const stoppedAt = (when: number) =>
+      getAcpDatabase()
+        .prepare("UPDATE acp_jobs SET stop_asked_at=? WHERE op_id=?")
+        .run(when, job.op_id);
+    stoppedAt(observed.started_at!);
+    for (const maxRequeues of [3, 0]) {
+      expect(
+        requeueRunningAcpJob({ op_id: job.op_id, observed, maxRequeues }),
+      ).toBe("unchanged");
+    }
+    expect(observe(job.op_id).state).toBe("running");
+    stoppedAt(observed.started_at! - 1);
+    expect(requeueRunningAcpJob({ op_id: job.op_id, observed })).toBe(
+      "requeued",
+    );
   });
 
   it("matches a NULL owner only to NULL", () => {

@@ -44,6 +44,8 @@ export function SaveVersionAs({
   const [saving, setSaving] = useState<boolean>(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<InputRef>(null);
+  // whether the name field was used since the dialog was last opened
+  const usedRef = useRef<boolean>(false);
   const id = useId();
   const inputId = `${id}-path`;
   const helpId = `${id}-help`;
@@ -58,6 +60,7 @@ export function SaveVersionAs({
       }),
     );
     setError("");
+    usedRef.current = false;
     setOpen(true);
   };
 
@@ -65,6 +68,10 @@ export function SaveVersionAs({
     if (saving) return;
     setOpen(false);
     buttonRef.current?.focus();
+  };
+
+  const markUsed = () => {
+    usedRef.current = true;
   };
 
   const showError = (err: string) => {
@@ -144,7 +151,9 @@ export function SaveVersionAs({
         onCancel={close}
         destroyOnHidden
         afterOpenChange={(visible) => {
-          if (visible) {
+          // This runs when the opening animation has ended. Selecting the name
+          // then would make the next key replace what was already typed.
+          if (visible && !usedRef.current) {
             inputRef.current?.focus({ cursor: "all" });
           }
         }}
@@ -161,7 +170,10 @@ export function SaveVersionAs({
           status={error ? "error" : undefined}
           aria-invalid={error ? true : undefined}
           aria-describedby={error ? `${errorId} ${helpId}` : helpId}
+          onKeyDown={markUsed}
+          onPointerDown={markUsed}
           onChange={(event) => {
+            markUsed();
             setTarget(event.target.value);
             if (error) setError("");
           }}

@@ -7,6 +7,7 @@ pnpm test ./dkv-merge.test.ts
 
 */
 
+import { randomUUID } from "node:crypto";
 import { dkv as createDkv } from "@cocalc/backend/conat/sync";
 import { once } from "@cocalc/util/async-utils";
 import { DiffMatchPatch } from "@cocalc/util/dmp";
@@ -15,7 +16,8 @@ import { before, after } from "@cocalc/backend/conat/test/setup";
 beforeAll(before);
 
 async function getKvs(opts?) {
-  const name = `test${Math.round(1000 * Math.random())}`;
+  // Every test needs a store of its own.
+  const name = `test-${randomUUID()}`;
   // We disable autosave so that we have more precise control of how conflicts
   // get resolved, etc. for testing purposes.
   const kv1 = await createDkv({

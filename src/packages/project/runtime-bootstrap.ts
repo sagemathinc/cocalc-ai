@@ -21,6 +21,7 @@ import {
   DEFAULT_PROJECT_RUNTIME_UID,
   DEFAULT_PROJECT_RUNTIME_USER,
 } from "@cocalc/util/project-runtime";
+import type { RuntimePackage } from "@cocalc/comm/project-status/types";
 import { getLogger } from "./logger";
 
 const logger = getLogger("runtime-bootstrap");
@@ -31,12 +32,6 @@ export type RuntimeIdentity = {
   gid: number;
   home: string;
   shell: string;
-};
-
-type MissingRuntimePackages = {
-  sudo: boolean;
-  caCertificates: boolean;
-  libatomic: boolean;
 };
 
 const DISABLED_RUNTIME_PASSWORD_HASH =
@@ -370,29 +365,53 @@ async function applyUbuntuAptMirrorPolicy(): Promise<void> {
   }
 }
 
-async function detectMissingRuntimePackages(): Promise<MissingRuntimePackages> {
-  return {
-    sudo: (await findExecutable(["/usr/bin/sudo", "/bin/sudo"])) == null,
-    caCertificates: !(await hasCaCertificates()),
-    libatomic: !(await hasLibatomic()),
-  };
+async function getMissingRuntimePackages(): Promise<RuntimePackage[]> {
+  const packages: RuntimePackage[] = [];
+  if ((await findExecutable(["/usr/bin/sudo", "/bin/sudo"])) == null) {
+    packages.push("sudo");
+  }
+  if (!(await hasCaCertificates())) {
+    packages.push("ca-certificates");
+  }
+  if (!(await hasLibatomic())) {
+    packages.push("libatomic");
+  }
+  return packages;
+}
+
+let runtimePackagesNotInstalled = false;
+
+// The packages that the image lacks and that couldn't be installed when the
+// project started, without those that have been added since.
+export async function getRuntimePackagesNotInstalled(): Promise<
+  RuntimePackage[]
+> {
+  if (!runtimePackagesNotInstalled) return [];
+  const packages = await getMissingRuntimePackages();
+  runtimePackagesNotInstalled = packages.length > 0;
+  return packages;
+}
+
+// Without these packages the project itself still works, so it goes on if they
+// can't be installed, e.g., because it has no internet access. The project
+// status tells the user what is missing, and the next start tries again.
+async function tryToInstallMissingRuntimePackages(): Promise<void> {
+  try {
+    await installMissingRuntimePackages();
+  } catch (err) {
+    runtimePackagesNotInstalled = true;
+    logger.warn(
+      "runtime bootstrap: starting without packages that couldn't be installed",
+      { err: `${err}` },
+    );
+  }
 }
 
 async function installMissingRuntimePackages(): Promise<void> {
   logger.info("runtime bootstrap: checking required packages", {
     user: process.env.COCALC_RUNTIME_USER ?? DEFAULT_PROJECT_RUNTIME_USER,
   });
-  const missing = await detectMissingRuntimePackages();
-  const packages: string[] = [];
-  if (missing.sudo) {
-    packages.push("sudo");
-  }
-  if (missing.caCertificates) {
-    packages.push("ca-certificates");
-  }
-  if (missing.libatomic) {
-    packages.push("libatomic");
-  }
+  const packages = await getMissingRuntimePackages();
   if (!packages.length) {
     logger.info("runtime bootstrap: required packages already present");
     return;
@@ -504,10 +523,10 @@ async function installMissingRuntimePackages(): Promise<void> {
     await runCommand(updateCaTrust, []).catch(() => {});
   }
 
-  const remaining = await detectMissingRuntimePackages();
-  if (remaining.sudo || remaining.caCertificates || remaining.libatomic) {
+  const remaining = await getMissingRuntimePackages();
+  if (remaining.length) {
     throw new Error(
-      `runtime bootstrap failed to provision required packages: sudo missing=${remaining.sudo}, ca-certificates missing=${remaining.caCertificates}, libatomic missing=${remaining.libatomic}`,
+      `runtime bootstrap failed to provision required packages: ${remaining.join(", ")}`,
     );
   }
   logger.info("runtime bootstrap: required packages are installed");
@@ -628,7 +647,7 @@ export async function prepareRuntimeUser(): Promise<
   // 1777 /tmp and root-owned apt state to verify repository metadata later.
   await repairRuntimeWritableState();
   await applyUbuntuAptMirrorPolicy();
-  await installMissingRuntimePackages();
+  await tryToInstallMissingRuntimePackages();
   await ensureRuntimeFiles(runtime);
   process.env.HOME = runtime.home;
   process.env.USER = runtime.user;

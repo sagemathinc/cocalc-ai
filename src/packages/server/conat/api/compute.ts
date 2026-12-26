@@ -3949,6 +3949,9 @@ export async function decideHeldServer(opts: {
   browser_id?: string;
   session_hash?: string;
   vm_id: string;
+  instance: string;
+  since: string;
+  decided: "keep" | null;
   decision: "keep" | "give-up";
 }) {
   const accountId = requireAccount(opts.account_id);
@@ -3959,12 +3962,17 @@ export async function decideHeldServer(opts: {
     session_hash: opts.session_hash,
     require_second_factor: "if_enabled",
   });
-  const { vm_id, decision } = opts;
+  const { vm_id, instance, since, decided, decision } = opts;
   if (!is_valid_uuid_string(vm_id)) throw new Error("invalid vm_id");
   if (decision !== "keep" && decision !== "give-up") {
     throw new Error("decision must be keep or give-up");
   }
-  await decideHeldComputeServer({ vm_id, decision, account_id: accountId });
+  await decideHeldComputeServer({
+    vm_id,
+    seen: { instance, since, decided },
+    decision,
+    account_id: accountId,
+  });
 }
 
 export async function listAgentGrants(opts: {

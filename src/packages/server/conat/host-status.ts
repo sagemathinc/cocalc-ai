@@ -39,6 +39,11 @@ import {
   classifyHostProvisionedInventory,
   shouldDeleteHostProjectUpdate,
 } from "./host-project-ownership";
+import {
+  isRunEndedByItself,
+  parseRuntimeGeneration,
+  releaseRuntimeSlotOfEndedRun,
+} from "@cocalc/server/projects/runtime-slot-run";
 import { appendProjectOutboxEventForProject } from "@cocalc/database/postgres/project-events-outbox";
 import {
   ensureProjectMaintenanceStatusTable,
@@ -618,6 +623,7 @@ export async function initHostStatusService() {
         // can cause split-brain if multiple hosts still have a local row.
         const client = await pool.connect();
         let changed = false;
+        let endedGeneration: number | undefined;
         try {
           await client.query("BEGIN");
           const result = await client.query(
@@ -660,11 +666,18 @@ export async function initHostStatusService() {
                 THEN COALESCE($2::jsonb->>'tools_version', state->>'tools_version')
               END
                   ))
-                )`,
+                )
+              RETURNING state->>'runtime_generation' AS runtime_generation`,
             [project_id, stateObj, stateTime],
           );
           if ((result.rowCount ?? 0) > 0) {
             changed = true;
+            if (isRunEndedByItself(stateObj)) {
+              // the run this report ended, from the update that ended it
+              endedGeneration = parseRuntimeGeneration(
+                result.rows?.[0]?.runtime_generation,
+              );
+            }
             await appendProjectOutboxEventForProject({
               db: client,
               event_type: "project.state_changed",
@@ -678,6 +691,13 @@ export async function initHostStatusService() {
           throw err;
         } finally {
           client.release();
+        }
+        if (endedGeneration != null) {
+          // Not awaited: the sponsor's bay can be slow, and the host is waiting.
+          void releaseRuntimeSlotOfEndedRun({
+            project_id,
+            runtime_generation: endedGeneration,
+          });
         }
         if (changed) {
           await publishProjectAccountFeedEventsBestEffort({

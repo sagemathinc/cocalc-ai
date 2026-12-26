@@ -457,6 +457,32 @@ lineReader.on("line", (line) => {
           },
         });
       }
+      if (text === "retries") {
+        // Claude Code sends a failed model request again by itself.
+        const sdk = (sdkMessage, sessionId = "fixture-session") =>
+          send({
+            method: "_claude/sdkMessage",
+            params: { sessionId, message: sdkMessage },
+          });
+        const retry = {
+          type: "system",
+          subtype: "api_retry",
+          attempt: 2,
+          max_retries: 10,
+          retry_delay_ms: 8000.4,
+          error_status: 529,
+          error: "overloaded",
+          private: "private detail",
+        };
+        sdk(retry);
+        sdk({ ...retry, attempt: 3, error_status: null, error: "secret text" });
+        sdk({ ...retry, subtype: "other" });
+        sdk({ ...retry, attempt: "4" });
+        sdk(null);
+        sdk({ ...retry, attempt: 5 }, "another-session");
+        update("Answered.");
+        return result(message.id, { stopReason: "end_turn" });
+      }
       if (text === "limit-rejected" || text === "limit-warning") {
         // Claude reports the credential's limits with the turn, then fails
         // the prompt with a generic internal error (as for a weekly limit).
@@ -799,6 +825,19 @@ lineReader.on("line", (line) => {
           },
         });
       }
+      // As the Claude adapter reports a sign-in Claude refused.
+      if (text === "reject-revoked" || text === "reject-forbidden")
+        return send({
+          id: message.id,
+          error: {
+            code: -32603,
+            message:
+              text === "reject-revoked"
+                ? "Internal error: Failed to authenticate: OAuth token revoked. secret detail"
+                : "Internal error: Failed to authenticate. API Error: 403 secret detail",
+            data: { errorKind: "authentication_failed" },
+          },
+        });
       if (text === "killed") {
         // As the Claude adapter reports its child being OOM-killed.
         process.stderr.write(

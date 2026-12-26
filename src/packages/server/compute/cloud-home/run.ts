@@ -36,6 +36,7 @@ import {
 } from "./policy";
 import {
   beginRestore,
+  countNotExchanged,
   endGrant,
   grantRestore,
   holdServer,
@@ -100,6 +101,7 @@ import {
   type CloudVolume,
   type CloudVolumeNotInitialized,
   type RestoreGrant,
+  type NotExchanged,
   type RestoreResult,
 } from "./volumes";
 import { decideCloudVolumeStart } from "./volume-start";
@@ -302,6 +304,15 @@ function explain(outcome: SbCloudOutcome): string {
 
 const OTHER_SAVE =
   "/home was saved from somewhere else meanwhile. Start the VM again";
+
+/** A start fails after both: a short fault of the server's disk doesn't end one. */
+const NOT_EXCHANGED_TIMES = 5;
+const NOT_EXCHANGED_MS = 10 * 60_000;
+const isOverLimit = ({ times, since }: NotExchanged) =>
+  times >= NOT_EXCHANGED_TIMES &&
+  Date.now() - Date.parse(since) >= NOT_EXCHANGED_MS;
+const NOT_EXCHANGED =
+  "the restored files couldn't be put in their place on this VM's server. The saved files are as they were. Start the VM again to get a new server";
 
 const notAsRecorded = (what: string) =>
   `the saved /home isn't as it was recorded (${what}), so support has to look at it. Nothing was deleted`;
@@ -577,7 +588,12 @@ const onServerOf = (
  * - held
  * - unknown: not to be found out now */
 export type SettledRestore =
-  | { kind: "none" | "recorded" | "not-restored" | "held" | "unknown" }
+  | { kind: "none" | "recorded" | "held" | "unknown" }
+  | {
+      kind: "not-restored";
+      /** for a start: it isn't the first time */
+      again?: NotExchanged;
+    }
   | {
       kind: "not-recorded";
       because: Exclude<RestoreResult, { kind: "recorded" }>;
@@ -608,8 +624,14 @@ export async function settleRestore(
       return await recordStart(server, volume, grant, opts);
     case "not-exchanged":
       await hasAnswered(id, instance);
-      await endGrant(id, grant);
-      return { kind: "not-restored" };
+      if (opts.stopping) {
+        await endGrant(id, grant);
+        return { kind: "not-restored" };
+      }
+      return {
+        kind: "not-restored",
+        again: await countNotExchanged(id, grant),
+      };
   }
   if (answer?.refused && needsAPerson(answer.refused)) {
     await hold(server, volume, answer.refused);
@@ -701,8 +723,19 @@ async function restore(
         return notYet(EARLIER_RUN_WAIT_MS);
     }
   };
-  const before = await settled(await settleRestore(server, volume));
+  const earlier = await settleRestore(server, volume);
+  const before = await settled(earlier);
   if (before) return before;
+  const again = "again" in earlier ? earlier.again : undefined;
+  if (again && isOverLimit(again)) {
+    void adminAlert({
+      subject: `A VM's restored /home can't be put in its place (${instance})`,
+      body: `The files of volume ${id} are on the server ${instance}, but the last step of the restore, which puts them in the place of /home/user, hasn't worked ${again.times} times since ${again.since}. The start has failed, and the server is to be deleted. The saved files are as they were. The hub's log has what the server answered.`,
+      dedupMinutes: 24 * 60,
+      dedupBySubject: true,
+    });
+    return failed(NOT_EXCHANGED);
+  }
 
   const { install = ensureSbCloudInstalled } = server;
   await install(server.shell);
@@ -765,7 +798,9 @@ async function restore(
     return await hold(server, volume, answer.refused);
   }
   // (what happened there is found out before anything else is done)
-  if (answer?.state !== "finished") return notYet(5_000);
+  if (answer?.state !== "finished") {
+    return notYet(again ? EARLIER_RUN_WAIT_MS : 5_000);
+  }
   return (await settled(await recordStart(server, volume, grant)))!;
 }
 

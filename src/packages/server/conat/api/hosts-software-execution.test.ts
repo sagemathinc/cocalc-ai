@@ -1607,8 +1607,12 @@ describe("rolloutHostManagedComponentsInternalHelper", () => {
       async () => undefined,
     );
 
-    await expect(
-      rolloutHostManagedComponentsInternalHelper({
+    // On jest's fake clock: with real timers the minimum observation time (1 ms
+    // here) could pass on a slow machine before the clock was first looked at,
+    // and the stale observation then counted as the final one.
+    jest.useFakeTimers();
+    try {
+      const rollout = rolloutHostManagedComponentsInternalHelper({
         account_id: "account-1",
         id: "host-1",
         components: ["project-host"],
@@ -1634,15 +1638,20 @@ describe("rolloutHostManagedComponentsInternalHelper", () => {
         projectHostRolloutSettleTimeoutMs: 50,
         projectHostRolloutPollMs: 0,
         projectHostRolloutMinObservationMs: 1,
-      }),
-    ).resolves.toEqual({
-      results: [
-        {
-          component: "project-host",
-          action: "restart_scheduled",
-        },
-      ],
-    });
+      });
+      rollout.catch(() => undefined);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await expect(rollout).resolves.toEqual({
+        results: [
+          {
+            component: "project-host",
+            action: "restart_scheduled",
+          },
+        ],
+      });
+    } finally {
+      jest.useRealTimers();
+    }
 
     expect(setLastKnownGoodArtifactVersionInternal).toHaveBeenCalledWith(
       expect.objectContaining({

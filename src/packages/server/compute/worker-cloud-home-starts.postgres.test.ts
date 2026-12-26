@@ -23,7 +23,7 @@ import {
   whilePlacing,
   expectLoss,
 } from "./cloud-home/__tests__/fake-worker";
-import { volumeOf } from "./cloud-home/__tests__/fake-vm";
+import { setVolume, volumeOf } from "./cloud-home/__tests__/fake-vm";
 import { CloudVolumePlacementError } from "./cloud-home/buckets";
 import {
   beginDelete,
@@ -77,6 +77,36 @@ describe("a start that fails", () => {
     expect(Date.now() - asked).toBeLessThan(15_000);
     expect(r2.head).toEqual(saved);
     expect(cloud.machines.size + cloud.disks.size).toBe(0);
+  });
+
+  it("the last step of its restore fails each time: it is stopped, and admins are told", async () => {
+    const vm = await running("a");
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    const saved = r2.head;
+    cloud.onCreate = ({ on }) => {
+      on.intercept = (command) =>
+        command.includes('"action":"finish"') ? { exit_code: 1 } : undefined;
+    };
+    await ask(vm, "running");
+    await work(vm, "start");
+    // (a reconcile makes each further try)
+    for (let i = 0; i < 6; i++) await work(vm);
+    expect(await read(vm)).toMatchObject({ desired_state: "running" });
+    await setVolume(
+      vm,
+      `not_exchanged=jsonb_set(not_exchanged,'{since}',to_jsonb('${new Date(Date.now() - 3 * 3_600_000).toISOString()}'::text))`,
+    );
+    await until(vm, "stopped");
+    expect((await read(vm)).error).toMatch(/couldn't be put in their place/);
+    expect(alerts).toEqual([
+      expect.stringContaining("restored /home can't be put in its place"),
+    ]);
+    expect(r2.head).toEqual(saved);
+    expect(cloud.machines.size + cloud.disks.size).toBe(0);
+    await ask(vm, "running");
+    await until(vm, "ready");
+    expect(server(vm).files).toEqual(["a"]);
   });
 
   it("the site isn't set up: nothing is made, and admins are told", async () => {

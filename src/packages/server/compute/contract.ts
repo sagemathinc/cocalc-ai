@@ -44,7 +44,9 @@ export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(
   vm: Pick<ComputeVmRow, "metadata">,
-): { since: string; overdue?: boolean; home?: boolean } | undefined {
+):
+  | { since: string; overdue?: boolean; home?: boolean; bucket?: true }
+  | undefined {
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 

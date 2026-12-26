@@ -356,6 +356,20 @@ An earlier copy that doesn't end within the 3 hours is a failed restore: nothing
 is needed. So with a restore under way, the admins' alert comes up to 3 hours after the first
 silence.
 
+Two cases aren't silence, and have limits of their own:
+
+- **A start whose exchange fails each time.** After each try the server says that the exchange
+  hasn't happened, and that no late one can still do it, so nothing on it is the only copy.
+  After five such answers, and at least 10 minutes after the first of them, the start has
+  failed: the VM is stopped, its server deleted, and admins are told. So a short fault of its
+  disk doesn't end a start. A try without an answer doesn't count, and doesn't begin the count
+  anew; only a new server does (`not_exchanged` on the row).
+- **A stop while the hub can't read the bucket.** The server says that it has `/home`, but the
+  hub can't read which save that came from, so it doesn't know what the final save has to be
+  based on. The stop waits, and asks again every minute. Nothing is given up without a person,
+  also if nobody pays. Admins are told after an hour, and then have it in a daily list
+  (`alertUndecidedStops`).
+
 Each restore and save is recorded with its time, its size and where the VM and the drive are
 (`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
 saves of a VM at most one every 15 minutes).
@@ -386,7 +400,11 @@ server that is switched off. One that doesn't needs another rule here first.)
    switches it off again a few minutes later.
    A start that its owner asks for isn't sent to the provider: it ends at once, with the same
    message.
-3. Decide with `cocalc vm held-server-decide <vm id> --decision keep` or `give-up`:
+3. Decide with `cocalc vm held-server-decide <vm id>` and these options: `--decision keep` or
+   `--decision give-up`, and `--instance` and `--since` with what the list says there. Add
+   `--decided-keep` if `decided` was `keep` in it: `give-up` then takes that back. If the list
+   isn't right any more (another server is held, the same one is held anew, or another admin
+   has decided), the decision is refused and nothing is done: look at the list again.
    - `keep`: `/home/user` is right as it is now. (Put it right before.) It is saved from then
      on: when its owner starts the VM, or by the stop that waits. CoCalc switches the server
      on for that, also if its owner's account can't pay. It has 30 minutes from the decision
@@ -395,7 +413,9 @@ server that is switched off. One that doesn't needs another rule here first.)
    - `give-up`: nothing on the server is needed. It is deleted, and what wasn't saved is
      lost. If the VM was in use, its owner is told so. The next start restores the last save.
 
-   Who decided what is recorded (`cloud_home_server_hold_ended`).
+   Who decided what is recorded in the same step (`cloud_home_server_hold_ended`, with the
+   status `success`). A decision that was refused is recorded as `failure`, with the reason. (A
+   second `keep` isn't recorded: that was decided before.)
 
 The list and the decision are about the bay that is asked. With more than one bay, ask the one
 that the daily alert names.
@@ -658,7 +678,8 @@ stopped VM to Spot.
   begins before anything is done for the final save. It begins again as long as that save
   goes on or gives an answer; if it fails, the notices below tell it. So the alert means that
   the save can't even be tried: the provider doesn't answer, the server that was shut down
-  doesn't start, or it can't be found out who pays. The server may run, and its disk exists.
+  doesn't start, it can't be found out who pays, or the hub can't read the bucket right after a
+  restore. The server may run, and its disk exists.
   If the save works after that alert, and then the server can't be deleted, admins are told
   once more an hour later.
 - **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 15 seconds which

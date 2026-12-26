@@ -7,7 +7,8 @@
 // nothing that the worker does may touch its files before an admin has looked.
 
 import { randomUUID } from "node:crypto";
-import type { PoolClient } from "@cocalc/database/pool";
+import { getClient, type PoolClient } from "@cocalc/database/pool";
+import type { HeldComputeServer } from "@cocalc/conat/hub/api/compute";
 import { getPool } from "@cocalc/server/test";
 import {
   alerts,
@@ -57,8 +58,36 @@ beforeAll(() =>
     [admin],
   ),
 );
-const decide = (vm: { id: string }, decision: "keep" | "give-up") =>
-  decideHeldServer({ vm_id: vm.id, decision, account_id: admin });
+/** Its line in the list. */
+const listed = async (vm: { id: string }) =>
+  (await listHeldServers()).find(({ vm_id }) => vm_id === vm.id)!;
+const decide = async (
+  vm: { id: string },
+  decision: "keep" | "give-up",
+  line?: HeldComputeServer,
+) => {
+  const { instance, since, decided } = line ?? (await listed(vm));
+  const seen = { instance, since, decided };
+  await decideHeldServer({ vm_id: vm.id, seen, decision, account_id: admin });
+};
+/** What is recorded about the VM's holds, the oldest first. */
+const recorded = async (vm: { id: string }) =>
+  (
+    await getPool().query(
+      `SELECT action, status, actor_account_id, details FROM compute_resource_events
+        WHERE resource_id=$1
+          AND action IN ('cloud_home_server_hold_ended', 'cloud_home_unsaved_lost')
+        ORDER BY created_at, action`,
+      [(await volumeOf(vm)).id],
+    )
+  ).rows;
+const decisions = async (vm: { id: string }) =>
+  (await recorded(vm))
+    .filter(({ action }) => action === "cloud_home_server_hold_ended")
+    .map(
+      ({ status, details }) =>
+        `${details.decision}: ${details.refused ?? status}`,
+    );
 
 /** "a" is saved, "b" isn't. */
 async function inUse() {
@@ -323,9 +352,25 @@ it("give-up: it is deleted, and its owner is told that changes are lost", async 
   const vm = await held();
   await ask(vm, "stopped");
   await work(vm);
+  const seen = await listed(vm);
   await decide(vm, "give-up");
   await until(vm, "stopped");
   expectLoss("b");
+  expect(await recorded(vm)).toEqual([
+    expect.objectContaining({
+      action: "cloud_home_server_hold_ended",
+      status: "success",
+      actor_account_id: admin,
+      details: {
+        instance: seen.instance,
+        since: seen.since,
+        decided: null,
+        decision: "give-up",
+        why: "mark",
+      },
+    }),
+    expect.objectContaining({ action: "cloud_home_unsaved_lost" }),
+  ]);
   expect(cloud.machines.size).toBe(0);
   expect((await volumeOf(vm)).lost_changes).toEqual([
     expect.objectContaining({ instance: `${vm.id}:g2` }),
@@ -334,7 +379,356 @@ it("give-up: it is deleted, and its owner is told that changes are lost", async 
   await ask(vm, "running");
   await until(vm, "ready");
   expect(server(vm).files).toEqual(["a"]);
-  await expect(decide(vm, "give-up")).rejects.toThrow("no held server");
+  await expect(decide(vm, "give-up", seen)).rejects.toThrow("look at the list");
+  expect(await decisions(vm)).toEqual(["give-up: success", "give-up: changed"]);
+});
+
+describe("a decision is about the hold that the admin saw in the list", () => {
+  /** All that a decision could change. */
+  const rows = async (vm: { id: string }) => {
+    const [{ updated_at: _, ...home }] = (
+      await getPool().query(
+        "SELECT * FROM compute_cloud_volumes WHERE vm_id=$1",
+        [vm.id],
+      )
+    ).rows;
+    const { error, metadata } = await read(vm);
+    return { home, error, metadata };
+  };
+  /** It is refused, that is recorded, and nothing else happened. */
+  async function isRefused(
+    vm: { id: string },
+    decision: "keep" | "give-up",
+    seen: HeldComputeServer,
+    refused: "changed" | "decided" | "other-server" = "changed",
+  ) {
+    const before = await rows(vm);
+    const events = (await recorded(vm)).length;
+    await expect(decide(vm, decision, seen)).rejects.toThrow(
+      {
+        changed: "look at the list again",
+        decided: "already decided",
+        "other-server": "another server now",
+      }[refused],
+    );
+    expect(await rows(vm)).toEqual(before);
+    // (one that says the same again isn't recorded again)
+    const added = (await recorded(vm)).slice(events);
+    expect(added).toEqual(
+      refused === "decided"
+        ? []
+        : [
+            expect.objectContaining({
+              action: "cloud_home_server_hold_ended",
+              status: "failure",
+              details: expect.objectContaining({ decision, refused }),
+            }),
+          ],
+    );
+  }
+
+  it("late, and another server is held by now: that one stays as it is", async () => {
+    const vm = await held();
+    const seen = await listed(vm);
+    await ask(vm, "stopped");
+    await decide(vm, "give-up");
+    await until(vm, "stopped");
+    expectLoss("b");
+    await ask(vm, "running");
+    await until(vm, "ready");
+    server(vm).write("c");
+    const { id } = await volumeOf(vm);
+    expect(await holdServer(id, `${vm.id}:g3`, "folder")).toBe(true);
+    await isRefused(vm, "give-up", seen);
+    await isRefused(vm, "keep", seen);
+    // (also with the time of the present hold: both have to be right)
+    const { since } = await listed(vm);
+    await isRefused(vm, "give-up", { ...seen, since });
+    await decide(vm, "keep");
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    expect(r2.files.sort()).toEqual(["a", "c"]);
+  });
+
+  it("late, and the same server is held a second time: somebody has to look again", async () => {
+    const vm = await held();
+    const seen = await listed(vm);
+    await ask(vm, "stopped");
+    await work(vm);
+    await decide(vm, "keep");
+    await silentFor(vm, 31);
+    cloud.of(vm)!.status = "stopped";
+    await work(vm).catch(() => {});
+    const now = await listed(vm);
+    expect(now).toMatchObject({ instance: seen.instance, decided: null });
+    expect(now.since).not.toBe(seen.since);
+    await isRefused(vm, "give-up", seen);
+    await isRefused(vm, "keep", seen);
+    await staysUntouched(vm);
+    await decide(vm, "keep", now);
+    await until(vm, "stopped");
+    expect(r2.files.sort()).toEqual(["a", "b"]);
+  });
+
+  it("give-up after another admin's keep: only by one who has seen that", async () => {
+    const vm = await held();
+    const seen = await listed(vm);
+    await ask(vm, "stopped");
+    await decide(vm, "keep");
+    await isRefused(vm, "give-up", seen);
+    await isRefused(vm, "keep", seen, "decided");
+    const kept = await listed(vm);
+    expect(kept).toEqual({ ...seen, decided: "keep" });
+    await isRefused(vm, "keep", kept, "decided");
+    expect(await decisions(vm)).toEqual(["keep: success", "give-up: changed"]);
+    await decide(vm, "give-up", kept);
+    await until(vm, "stopped");
+    expectLoss("b");
+    expect((await decisions(vm)).pop()).toBe("give-up: success");
+  });
+
+  it("give-up when the hold is gone: the server isn't taken for lost", async () => {
+    const vm = await held();
+    const seen = await listed(vm);
+    await ask(vm, "stopped");
+    await work(vm);
+    await decide(vm, "keep");
+    await ask(vm, "running");
+    await until(vm, "ready");
+    expect((await volumeOf(vm)).server_hold).toBeNull();
+    await isRefused(vm, "give-up", seen);
+    await isRefused(vm, "give-up", { ...seen, decided: "keep" });
+    expect(await volumeOf(vm)).toMatchObject({
+      restored_instance: `${vm.id}:g2`,
+      lost_changes: null,
+    });
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    expect(r2.files.sort()).toEqual(["a", "b"]);
+  });
+
+  it("keep, but the VM has another server by now: refused", async () => {
+    const vm = await held();
+    const generation = (n: number) =>
+      getPool().query(
+        "UPDATE compute_vms SET instance_generation=$2 WHERE id=$1",
+        [vm.id, n],
+      );
+    await generation(3);
+    await isRefused(vm, "keep", await listed(vm), "other-server");
+    await generation(2);
+    await ask(vm, "stopped");
+    await staysUntouched(vm);
+  });
+
+  it("a refused one doesn't tell the owner that the VM can be started again", async () => {
+    const vm = await held();
+    const seen = await listed(vm);
+    await ask(vm, "stopped");
+    await work(vm);
+    const { owner_account_id: account_id } = await read(vm);
+    await transaction((db) =>
+      deleteCloudVolumesOfAccount(db, {
+        account_id,
+        actor_account_id: null,
+        initiator: "test",
+      }),
+    );
+    expect((await read(vm)).error).toBe(HELD_SERVER_MESSAGE);
+    await expect(decide(vm, "keep", seen)).rejects.toThrow(
+      "can't be saved any more",
+    );
+    await isRefused(vm, "give-up", { ...seen, decided: "keep" });
+    expect((await read(vm)).error).toBe(HELD_SERVER_MESSAGE);
+    expect(await decisions(vm)).toEqual(["keep: deleting", "give-up: changed"]);
+  });
+
+  /** Of two at once, exactly one is done, and the other one is told so. */
+  async function oneOfBoth(
+    vm: { id: string },
+    both: readonly ("keep" | "give-up")[],
+    during: (begin: () => Promise<void>) => Promise<void> = (begin) => begin(),
+  ) {
+    const seen = await listed(vm);
+    let ends: Promise<PromiseSettledResult<void>[]> | undefined;
+    await during(async () => {
+      ends = Promise.allSettled(
+        both.map((decision) => decide(vm, decision, seen)),
+      );
+    });
+    const [first, second] = await ends!;
+    const done = first.status === "fulfilled" ? 0 : 1;
+    const [won, other] = [both[done], both[1 - done]];
+    const again = won === "keep" && other === "keep";
+    expect([first, second][done].status).toBe("fulfilled");
+    // (in full: another error, like a deadlock, would be a fault)
+    expect([first, second][1 - done]).toMatchObject({
+      status: "rejected",
+      reason: {
+        message: again
+          ? "an admin has already decided that its files are saved"
+          : 'it isn\'t held any more as it was in your list: look at the list again ("cocalc vm held-servers")',
+      },
+    });
+    expect((await decisions(vm)).sort()).toEqual(
+      [`${won}: success`, ...(again ? [] : [`${other}: changed`])].sort(),
+    );
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    if (won === "keep") expect(r2.files.sort()).toEqual(["a", "b"]);
+    else expectLoss("b");
+    expect(
+      (await recorded(vm)).filter(
+        ({ action }) => action === "cloud_home_unsaved_lost",
+      ),
+    ).toHaveLength(won === "keep" ? 0 : 1);
+  }
+
+  const pairs = [
+    ["keep", "give-up"],
+    ["give-up", "keep"],
+    ["keep", "keep"],
+    ["give-up", "give-up"],
+  ] as const;
+  it.each(pairs)(
+    "%s and %s at the same moment: one of them is done, all of it",
+    async (...both) => await oneOfBoth(await held(), both),
+  );
+
+  // (PGlite has only one connection)
+  const postgresIt = process.env.COCALC_TEST_USE_PGLITE ? it.skip : it;
+
+  /** Somebody else has the volume's row while `act` runs, until so many wait. */
+  async function whileLocked(
+    vm: { id: string },
+    waiting: number,
+    act: () => Promise<void>,
+    change = "id=id",
+  ) {
+    // (a third connection: the test's pool has only two)
+    const other = getClient();
+    await other.connect();
+    try {
+      await other.query("BEGIN");
+      await other.query(
+        `UPDATE compute_cloud_volumes SET ${change} WHERE vm_id=$1`,
+        [vm.id],
+      );
+      await act();
+      for (let n = 0; n < waiting; ) {
+        const { rows } = await other.query(
+          `SELECT count(*)::INT AS n FROM pg_stat_activity
+            WHERE datname=current_database() AND wait_event_type='Lock'`,
+        );
+        n = rows[0].n;
+      }
+      await other.query("COMMIT");
+    } finally {
+      await other.end();
+    }
+  }
+
+  postgresIt.each(pairs)(
+    "%s and %s, both begun before either can write: they don't block each other",
+    async (...both) => {
+      const vm = await held();
+      await oneOfBoth(vm, both, (begin) => whileLocked(vm, 2, begin));
+    },
+  );
+
+  postgresIt.each(["keep", "give-up"] as const)(
+    "%s, while the hold is being changed: it waits for that, and is refused",
+    async (decision) => {
+      const vm = await held();
+      const seen = await listed(vm);
+      let answer: Promise<unknown> | undefined;
+      await whileLocked(
+        vm,
+        1,
+        async () => {
+          answer = decide(vm, decision, seen).then(
+            () => "done",
+            (err) => err.message,
+          );
+        },
+        `server_hold=jsonb_set(server_hold, '{since}', '"2026-01-01T00:00:00.000Z"')`,
+      );
+      expect(await answer).toContain("look at the list again");
+      expect(await decisions(vm)).toEqual([`${decision}: changed`]);
+      expect(await volumeOf(vm)).toMatchObject({
+        server_hold: { why: "mark", since: "2026-01-01T00:00:00.000Z" },
+        restored_instance: `${vm.id}:g2`,
+      });
+    },
+  );
+
+  const DECISION = "action <> 'cloud_home_server_hold_ended'";
+  const LOSS = "action <> 'cloud_home_unsaved_lost'";
+  it.each([
+    ["keep", "its record", "compute_resource_events", DECISION],
+    ["keep", "the VM's message", "compute_vms", "error IS NOT NULL"],
+    ["give-up", "its record", "compute_resource_events", DECISION],
+    ["give-up", "the loss", "compute_resource_events", LOSS],
+    ["give-up", "the VM's message", "compute_vms", "error IS NOT NULL"],
+  ] as const)(
+    "%s, and %s can't be written: nothing of it was done, and it can be decided again",
+    async (decision, _what, table, check) => {
+      const vm = await held();
+      await ask(vm, "stopped");
+      await work(vm).catch(() => {});
+      const before = await rows(vm);
+      expect(before.error).toBe(HELD_SERVER_MESSAGE);
+      await getPool().query(
+        `ALTER TABLE ${table} ADD CONSTRAINT fails CHECK (${check}) NOT VALID`,
+      );
+      try {
+        await expect(decide(vm, decision)).rejects.toThrow('"fails"');
+      } finally {
+        await getPool().query(`ALTER TABLE ${table} DROP CONSTRAINT fails`);
+      }
+      expect(await rows(vm)).toEqual(before);
+      expect(await recorded(vm)).toEqual([]);
+      await staysUntouched(vm);
+      await decide(vm, decision);
+      await until(vm, "stopped");
+      if (decision === "keep") {
+        expect(r2.files.sort()).toEqual(["a", "b"]);
+      } else {
+        expectLoss("b");
+      }
+    },
+  );
+
+  it("one that doesn't name what is in the list is refused, as by an older command line", async () => {
+    const vm = await held();
+    const seen = await listed(vm);
+    const nothing = {
+      instance: undefined,
+      since: undefined,
+      decided: undefined,
+    };
+    for (const wrong of [
+      nothing,
+      { instance: undefined },
+      { since: undefined },
+      { decided: undefined },
+      { instance: `${randomUUID()}:g2` },
+      { instance: "x" },
+      { since: "today" },
+      { since: "2026-12-26" },
+      { decided: "yes" },
+    ]) {
+      for (const decision of ["keep", "give-up"] as const) {
+        await expect(
+          decide(vm, decision, { ...seen, ...wrong } as HeldComputeServer),
+        ).rejects.toThrow("name the held server as it is in the list");
+      }
+    }
+    expect(await recorded(vm)).toEqual([]);
+    expect(await listed(vm)).toEqual(seen);
+    await ask(vm, "stopped");
+    await staysUntouched(vm);
+  });
 });
 
 it("its owner deletes the VM with its /home: that needs no admin", async () => {
@@ -383,6 +777,7 @@ it("the account is closed: the server stays, and only an admin can give it up", 
   await updateComputeVm(vm.id, { desired_state: "deleted" });
   await staysUntouched(vm);
   await expect(decide(vm, "keep")).rejects.toThrow("can't be saved any more");
+  expect(await decisions(vm)).toEqual(["keep: deleting"]);
   await staysUntouched(vm);
   await decide(vm, "give-up");
   await until(vm, "deleted");

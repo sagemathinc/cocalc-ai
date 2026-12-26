@@ -7,6 +7,7 @@
 
 import { getPool } from "@cocalc/server/test";
 import {
+  alertTexts,
   r2,
   cloud,
   read,
@@ -18,10 +19,12 @@ import {
   loseStartAnswer,
   unanswered,
   unknownPayers,
+  server,
   shutDown,
   askToDelete,
 } from "./cloud-home/__tests__/fake-worker";
-import { elapse, volumeOf } from "./cloud-home/__tests__/fake-vm";
+import { elapse, setVolume, volumeOf } from "./cloud-home/__tests__/fake-vm";
+import { alertUndecidedStops } from "./cloud-home/held-servers";
 import { runCloudHomeSaves } from "./cloud-home/lifecycle";
 import { cloudHomeStatuses } from "./cloud-home/status";
 import {
@@ -173,6 +176,53 @@ describe("admins are told of a stop that isn't confirmed for an hour", () => {
       expect(cloud.calls).not.toContain("start");
     },
   );
+
+  it("if its restore has just ended, and R2 can't be read: its files stay, also if nobody pays", async () => {
+    const vm = await running("a");
+    await ask(vm, "stopped");
+    await until(vm, "stopped");
+    cloud.onCreate = ({ on }) => {
+      on.edit = (command) => {
+        // (what was restored isn't recorded any more)
+        if (command.includes('"action":"finish"'))
+          r2.hubReads = { kind: "unknown", reason: "failed" };
+        return command;
+      };
+    };
+    await ask(vm, "running");
+    await work(vm, "start").catch(() => {});
+    expect((await volumeOf(vm)).restore_grant).toBeTruthy();
+    expect(server(vm).files).toEqual(["a"]);
+    await ask(vm, "stopped");
+    await getPool().query(
+      "INSERT INTO purchases (account_id,cost,service,time) VALUES ($1,1000,'other',NOW())",
+      [(await read(vm)).owner_account_id],
+    );
+    expect(await pass(vm, 50)).toEqual([]);
+    const alerts = await pass(vm, 25);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].body).toContain("couldn't read the bucket");
+    expect(alerts[0].body).not.toContain("couldn't look at its server");
+    // (hours later it is told once, and nothing was given up)
+    expect(await pass(vm, 5 * 60)).toHaveLength(1);
+    expect(server(vm).files).toEqual(["a"]);
+    expect((await read(vm)).state).toBe("stopping");
+    // and it is in the daily list
+    await getPool().query(
+      "INSERT INTO accounts (account_id, email_address, groups) VALUES (gen_random_uuid(), 'admin@example.com', ARRAY['admin'])",
+    );
+    alertTexts.length = 0;
+    await setVolume(
+      vm,
+      `restore_grant=jsonb_set(restore_grant,'{at}',to_jsonb('${new Date(Date.now() - 2 * 3_600_000).toISOString()}'::text))`,
+    );
+    expect(await alertUndecidedStops()).toBe(1);
+    expect(alertTexts.join()).toContain(vm.id);
+    r2.hubReads = undefined;
+    await until(vm, "stopped");
+    expect(r2.files).toEqual(["a"]);
+    expect(await alertUndecidedStops()).toBe(0);
+  });
 
   it("a time that runs already is kept", async () => {
     const vm = await running("a");

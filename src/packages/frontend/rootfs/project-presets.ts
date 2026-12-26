@@ -3,6 +3,8 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { ROOTFS_STANDARD_PROJECT_TAGS } from "@cocalc/util/rootfs-project-default";
+
 export type RootfsProjectPreset = "standard" | "gpu" | "teaching";
 
 export const ROOTFS_PROJECT_PRESET_LABELS: Record<RootfsProjectPreset, string> =
@@ -14,7 +16,7 @@ export const ROOTFS_PROJECT_PRESET_LABELS: Record<RootfsProjectPreset, string> =
 
 export const ROOTFS_PROJECT_PRESET_TAGS: Record<RootfsProjectPreset, string[]> =
   {
-    standard: ["preset:standard", "standard", "base", "cpu"],
+    standard: ROOTFS_STANDARD_PROJECT_TAGS,
     gpu: ["preset:gpu", "gpu", "cuda", "pytorch", "tensorflow"],
     teaching: [
       "preset:teaching",

@@ -56,6 +56,8 @@ interface TakeInOptions {
   deleted?: boolean;
   // for a page that is waiting to save
   forPage?: boolean;
+  // no page saved in time (see leaveToPage)
+  noPage?: boolean;
   // Do nothing if it isn't known what was in the file before.
   opening?: boolean;
 }
@@ -978,7 +980,7 @@ export class SyncFsService extends EventEmitter {
   private async takeInNow(
     path: string,
     meta0: WatchMeta,
-    { deleted, forPage, opening }: TakeInOptions,
+    { deleted, forPage, noPage, opening }: TakeInOptions,
   ): Promise<TakeInResult> {
     const meta = this.normalizeMeta(path, meta0);
     if (!this.canInitMeta(meta)) return { status: "none" };
@@ -1147,6 +1149,14 @@ export class SyncFsService extends EventEmitter {
         ) {
           // The next save keeps both texts.
           return { status: "unproven", sha256: hash };
+        } else if (
+          !noPage &&
+          !deleted &&
+          saved != null &&
+          history.typedSince(saved)
+        ) {
+          // The same after a save of which the version isn't known.
+          return { status: "unproven", sha256: hash };
         }
         if (this.leaveToPage(path, meta, forPage)) {
           return { status: "unproven", sha256: hash };
@@ -1241,7 +1251,9 @@ export class SyncFsService extends EventEmitter {
     const timer = setTimeout(() => {
       this.leftToPage.delete(path);
       if (this.closed) return;
-      this.takeIn(path, meta).catch((err) => this.emit("error", err));
+      this.takeIn(path, meta, { noPage: true }).catch((err) =>
+        this.emit("error", err),
+      );
     }, this.leftToPageMs);
     timer.unref?.();
     this.leftToPage.set(path, timer);

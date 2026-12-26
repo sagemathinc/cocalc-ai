@@ -86,6 +86,14 @@ export interface LostChanges {
   admins_told?: true;
 }
 
+/** See countNotExchanged in restore-grant.ts. */
+export interface NotExchanged {
+  instance: string;
+  /** the first time */
+  since: string;
+  times: number;
+}
+
 /** One try to restore a server: see restore-grant.ts. */
 export interface RestoreGrant {
   instance: string;
@@ -181,6 +189,7 @@ export interface CloudVolume extends HubHeadVolume {
   restore_number: number;
   restore_grant: RestoreGrant | null;
   no_answer: { instance: string; since: string } | null;
+  not_exchanged: NotExchanged | null;
   server_hold: ServerHold | null;
   /** the room for /home on that server's disk */
   disk_room_bytes: number | null;
@@ -207,7 +216,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   save_failing_since, save_waits_for, save_waits_until, save_requested_at, home_bytes, stored_bytes, stored_bytes_at, stop_instance, stop_id, stop_requested_at,
   stop_attempt_at, stop_attempts, stop_paid_until, discard_agreed_at, discard_agreed_by, discard_shown_save_at,
   owner_told, lost_changes, unpaid_day, unpaid_ms, unpaid_usd, unpaid_usd_per_hour, unpaid_instance, unpaid_counted_at, unpaid_try_day,
-  restore_started_instance, restore_started_snapshot, restore_number, restore_grant, no_answer, server_hold,
+  restore_started_instance, restore_started_snapshot, restore_number, restore_grant, no_answer, not_exchanged, server_hold,
   disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
@@ -418,7 +427,17 @@ interface VmNow {
  * Like updateComputeVmIf (../db.ts). `instance` is the server the write is
  * about. Returns the volume as written, or as found when it didn't apply. */
 export async function updateCloudVolumeIf(
-  { id, instance }: { id: string; instance: string },
+  {
+    id,
+    instance,
+    writes_vm,
+  }: {
+    id: string;
+    instance: string;
+    /** `also` writes the VM's row too. That is locked for it from the beginning: two that
+     * only share it would wait for each other */
+    writes_vm?: true;
+  },
   applies: (volume: CloudVolume, vm: VmNow) => boolean,
   updates: (volume: CloudVolume) => Updates,
   /** what else belongs to this change: both are written, or neither */
@@ -435,7 +454,7 @@ export async function updateCloudVolumeIf(
     // the VM before the volume, as everywhere (ensureCloudVolume)
     const { rows: vms } = await client.query(
       `SELECT instance_generation, desired_state, deleted_at, stop_generation
-         FROM compute_vms WHERE id=$1 FOR SHARE`,
+         FROM compute_vms WHERE id=$1 ${writes_vm ? "FOR NO KEY UPDATE" : "FOR SHARE"}`,
       [vm_id],
     );
     const current =
@@ -867,6 +886,7 @@ export const HAS_HOME = (instance: string): Updates => ({
   last_restore_at: NOW,
   restore_grant: null,
   no_answer: null,
+  not_exchanged: null,
   restore_failed_instance: null,
   restore_failed_at: null,
   restore_failures: 0,
@@ -1215,6 +1235,19 @@ function lostChanges(
   return { lost_changes: JSON.stringify([...(v.lost_changes ?? []), lost]) };
 }
 
+/** What is written once this server's copy is done with. */
+export const release = (
+  v: CloudVolume,
+  instance: string,
+  because: ReleasedBecause | null,
+): Updates => ({
+  restored_instance: null,
+  released_instance: instance,
+  released_because: because,
+  ...lostChanges(v, instance, because),
+  ...endUnpaidTime(v, instance, Date.now()),
+});
+
 /** This server's copy is done with: saved by the final push, or lost with the
  * server. No server may save until the next one has restored. Only its own
  * hold is released, never a successor's. Returns whether it had one. */
@@ -1231,13 +1264,7 @@ export async function releaseCloudVolumeInstance(
   const { applied } = await updateCloudVolumeIf(
     { id: volume.id, instance },
     (v) => v.restored_instance === instance && applies(v),
-    (v) => ({
-      restored_instance: null,
-      released_instance: instance,
-      released_because: because,
-      ...lostChanges(v, instance, because),
-      ...endUnpaidTime(v, instance, Date.now()),
-    }),
+    (v) => release(v, instance, because),
     also,
   );
   return applied;
