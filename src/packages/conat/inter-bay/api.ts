@@ -1350,6 +1350,7 @@ export interface AccountLocalHeartbeatProjectRuntimeSlotRequest {
   host_id?: string | null;
   ttl_ms?: number;
   metadata?: Record<string, unknown>;
+  runtime_generation?: number;
 }
 
 export interface AccountLocalHeartbeatProjectRuntimeSlotsBatchRequest {
@@ -1365,6 +1366,12 @@ export interface AccountLocalReleaseProjectRuntimeSlotRequest {
   sponsor_account_id: string;
   project_id: string;
   state?: Extract<ProjectRuntimeSlotState, "released" | "failed">;
+}
+
+export interface AccountLocalReleaseEndedProjectRuntimeSlotRequest {
+  sponsor_account_id: string;
+  project_id: string;
+  runtime_generation: number;
 }
 
 export interface AccountLocalListProjectRuntimeSlotsRequest {
@@ -2832,6 +2839,7 @@ export type AccountLocalMethod =
   | "heartbeat-project-runtime-slot"
   | "heartbeat-project-runtime-slots-batch"
   | "release-project-runtime-slot"
+  | "release-ended-project-runtime-slot"
   | "list-project-runtime-slots"
   | "upsert-membership-grant"
   | "revoke-membership-grant"
@@ -4297,6 +4305,9 @@ export interface InterBayAccountLocalApi
   ) => Promise<AccountLocalHeartbeatProjectRuntimeSlotsBatchResult>;
   releaseProjectRuntimeSlot: (
     opts: AccountLocalReleaseProjectRuntimeSlotRequest,
+  ) => Promise<boolean>;
+  releaseEndedProjectRuntimeSlot: (
+    opts: AccountLocalReleaseEndedProjectRuntimeSlotRequest,
   ) => Promise<boolean>;
   listProjectRuntimeSlots: (
     opts: AccountLocalListProjectRuntimeSlotsRequest,
@@ -7169,6 +7180,15 @@ export function createInterBayAccountLocalClient({
       method: "release-project-runtime-slot",
     }),
   });
+  const releaseEndedProjectRuntimeSlotClient = createServiceClient<
+    Pick<InterBayAccountLocalApi, "releaseEndedProjectRuntimeSlot">
+  >({
+    ...serviceClientOptions({ client, timeout }),
+    subject: accountLocalSubject({
+      dest_bay,
+      method: "release-ended-project-runtime-slot",
+    }),
+  });
   const listProjectRuntimeSlotsClient = createServiceClient<
     Pick<InterBayAccountLocalApi, "listProjectRuntimeSlots">
   >({
@@ -8376,6 +8396,10 @@ export function createInterBayAccountLocalClient({
       ),
     releaseProjectRuntimeSlot: async (opts) =>
       await releaseProjectRuntimeSlotClient.releaseProjectRuntimeSlot(opts),
+    releaseEndedProjectRuntimeSlot: async (opts) =>
+      await releaseEndedProjectRuntimeSlotClient.releaseEndedProjectRuntimeSlot(
+        opts,
+      ),
     listProjectRuntimeSlots: async (opts) =>
       await listProjectRuntimeSlotsClient.listProjectRuntimeSlots(opts),
     upsertMembershipGrant: async (opts) =>
@@ -9522,6 +9546,20 @@ export function createInterBayAccountLocalHandler({
       impl: {
         releaseProjectRuntimeSlot: async (opts) =>
           await impl.releaseProjectRuntimeSlot(opts),
+      },
+    }),
+    createServiceHandler<
+      Pick<InterBayAccountLocalApi, "releaseEndedProjectRuntimeSlot">
+    >({
+      ...options,
+      service: "inter-bay-account-local",
+      subject: accountLocalSubject({
+        dest_bay: bay_id,
+        method: "release-ended-project-runtime-slot",
+      }),
+      impl: {
+        releaseEndedProjectRuntimeSlot: async (opts) =>
+          await impl.releaseEndedProjectRuntimeSlot(opts),
       },
     }),
     createServiceHandler<
