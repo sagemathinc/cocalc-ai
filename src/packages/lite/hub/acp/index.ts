@@ -10318,6 +10318,10 @@ async function enqueueRecoveryContinuationForJob({
       : {}),
   });
   if (!queued) {
+    // Queued by another caller at the same time (the worker and the recovery
+    // poll, say): then this is its line in the chat, unless it was canceled.
+    const next = continuationOf(sourceJob);
+    if (next && next.state !== "canceled") return undefined;
     try {
       await markRecoveryMessageCanceled({
         client,
@@ -11304,6 +11308,12 @@ function claimHoldIntentAfterReport(job: AcpJobRow): boolean {
   return false;
 }
 
+/** This continuation waits for its time. (Not if it was canceled before the
+ * hold was reported: that is reported by itself.) */
+function waitsToResume(next: AcpJobRow | undefined): next is AcpJobRow {
+  return next?.available_at != null && next.state !== "canceled";
+}
+
 /** The continuation queued for this job, if one was. */
 function continuationOf(job: AcpJobRow): AcpJobRow | undefined {
   return listAcpJobsByRecoveryParent({
@@ -11338,13 +11348,13 @@ async function recoverPendingFailureRecoveryIntents({
           void publishLimitNoticeAfterHold(request.chat?.message_id, false);
           continue;
         }
-        if (held?.available_at != null && held.available_at > Date.now())
+        if (waitsToResume(held) && held.available_at! > Date.now())
           reportFailedAgentMessageTurn(
             job,
             request,
             job.error ?? undefined,
             outcome,
-            { resume_at: held.available_at },
+            { resume_at: held.available_at! },
           );
         // Resuming now (the reset passed while the host was down): the
         // continuation reports how it ends.
@@ -11354,7 +11364,7 @@ async function recoverPendingFailureRecoveryIntents({
         // failed, recovered here).
         void publishLimitNoticeAfterHold(
           request.chat?.message_id,
-          held?.available_at != null,
+          waitsToResume(held),
         );
         // Last, once its report is durable (a failed write throws, and the
         // next poll tries again; the outbox keeps it to one report). A
@@ -12274,13 +12284,13 @@ async function runQueuedAcpJob(job: AcpJobRow): Promise<void> {
         else {
           // The agent that sent the message hears it is paused, and until
           // when.
-          if (resumed?.available_at)
+          if (waitsToResume(resumed))
             reportFailedAgentMessageTurn(
               job,
               refreshedRequest,
               result.error,
               result.outcome,
-              { resume_at: resumed.available_at },
+              { resume_at: resumed.available_at! },
             );
           // Queued (or declined), and its held report durable: the intent
           // has done its job (cleared last, so a crash before here is
@@ -12291,7 +12301,7 @@ async function runQueuedAcpJob(job: AcpJobRow): Promise<void> {
         // if it was not withdrawn meanwhile.
         void publishLimitNoticeAfterHold(
           refreshedRequest.chat?.message_id,
-          !withdrawn && resumed?.available_at != null,
+          !withdrawn && waitsToResume(resumed),
         );
       } catch (err) {
         // The persisted intent stays: the recovery poll holds it later.
@@ -12725,14 +12735,15 @@ function chatThreadOfTurn({
   const found = getAcpJobByOpId(expected_message_id);
   const job =
     found?.project_id === project_id && found.path === path ? found : undefined;
-  const session_id = lease?.session_id || job?.session_id;
-  if (
-    expected_session_id &&
-    // (without a lease its session may not be known)
-    (lease || session_id) &&
-    session_id !== expected_session_id
-  ) {
-    return;
+  if (expected_session_id) {
+    const session_id = lease?.session_id || job?.session_id;
+    // Without a lease its session may not be known: a harness job takes the
+    // thread's current one when it starts, not the one it was sent with. The
+    // message names the turn, so in doubt the Stop counts.
+    const known =
+      !!lease ||
+      (!!job && !!session_id && decodeAcpJobRequest(job).runtime === undefined);
+    if (known && session_id !== expected_session_id) return;
   }
   const chatThread = lease?.thread_id || job?.thread_id;
   return chatThread &&

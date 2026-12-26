@@ -99,7 +99,10 @@ type Kind = keyof typeof KINDS;
 let attempt_id: string;
 
 /** Another agent's message, whose turn runs. */
-function runs(kind: Kind, { session_id = SESSION, lease = true } = {}) {
+function runs(
+  kind: Kind,
+  { session_id = SESSION, lease = true, codex = false } = {},
+) {
   const message_id = randomUUID();
   const context = {
     project_id: PROJECT,
@@ -115,13 +118,17 @@ function runs(kind: Kind, { session_id = SESSION, lease = true } = {}) {
     account_id: ACCOUNT,
     session_id: session_id || undefined,
     prompt: "hi",
-    runtime: { version: 1, kind: "acp", profile: { id: "claude-code" } },
-    harness_credential: {
-      version: 1,
-      provider: "anthropic",
-      mode: "account-subscription",
-      credentialId: A,
-    },
+    ...(codex
+      ? { config: { workingDirectory: "/tmp" } }
+      : {
+          runtime: { version: 1, kind: "acp", profile: { id: "claude-code" } },
+          harness_credential: {
+            version: 1,
+            provider: "anthropic",
+            mode: "account-subscription",
+            credentialId: A,
+          },
+        }),
     ...(kind === "sign-in refused, moved" ? { harness_pool: {} } : {}),
     chat: {
       ...context,
@@ -303,14 +310,76 @@ describe.each(Object.keys(KINDS) as Kind[])("a Stop: %s", (kind) => {
     expect(continuations(op_id)).toEqual([]);
   });
 
-  it("when it is queued and reported, but its worker isn't done yet", async () => {
+  /** Queued and reported, but its worker hasn't cleared the intent yet. */
+  const almostDone = async () => {
     const op_id = runs(kind);
     ends(op_id, kind);
     await poll();
     getAcpDatabase()
       .prepare("UPDATE acp_jobs SET recovery_code = ? WHERE op_id = ?")
       .run(HOLD, op_id);
-    expect(await stop(op_id)).toMatchObject({ ok: true, state: "interrupted" });
+    return { op_id, waiting: continuations(op_id)[0] };
+  };
+
+  it.each(["the turn", "the waiting message", "its reply"])(
+    "when it is queued, but its worker isn't done yet, with the id of %s",
+    async (which) => {
+      const { op_id, waiting } = await almostDone();
+      expect(
+        which === "the turn"
+          ? await stop(op_id)
+          : await stop(
+              which === "its reply" ? waiting.op_id : waiting.user_message_id,
+              THREAD,
+            ),
+      ).toMatchObject({ ok: true, state: "interrupted" });
+      // (before anyone looks at it again)
+      expect(getAcpJobByOpId(op_id)?.recovery_code ?? null).toBeNull();
+      await expectStopped(op_id, BY_PERSON);
+    },
+  );
+
+  it("a canceled waiting message isn't reported as held after that", async () => {
+    const { op_id, waiting } = await almostDone();
+    expect(
+      await acpTestInternals.handleAcpControlRequest({
+        project_id: PROJECT,
+        account_id: ACCOUNT,
+        path: PATH,
+        thread_id: THREAD,
+        user_message_id: waiting.user_message_id,
+        action: "cancel",
+      } as any),
+    ).toMatchObject({ ok: true, state: "canceled" });
+    await expectStopped(op_id, { kind: "canceled" });
+  });
+
+  it("nobody stops it, and two queue it at the same time: it waits", async () => {
+    const op_id = runs(kind);
+    ends(op_id, kind);
+    // (the second one, while the first one writes its line in the chat)
+    acquire.mockImplementationOnce(async () => {
+      await poll();
+      return chat();
+    });
+    await poll();
+    const [waiting, ...more] = continuations(op_id);
+    expect(more).toEqual([]);
+    expect(waiting.state).toBe("queued");
+    expect(texts()).toHaveLength(1);
+    expect(texts()[0]).not.toContain("System recovery canceled");
+  });
+
+  it("two queue it at the same time, and it is stopped before the second one writes", async () => {
+    const op_id = runs(kind);
+    ends(op_id, kind);
+    acquire.mockImplementationOnce(async () => {
+      await poll();
+      await stop(op_id);
+      return chat();
+    });
+    await poll();
+    expect(texts()).toEqual([STOPPED]);
     await expectStopped(op_id, BY_PERSON);
   });
 
@@ -346,8 +415,8 @@ describe.each(Object.keys(KINDS) as Kind[])("a Stop: %s", (kind) => {
 describe("a Stop of a turn that has just begun, and has no lease yet", () => {
   const asked = (op_id: string) => getAcpJobByOpId(op_id)?.stop_asked_at;
 
-  it("doesn't count if it names another session", async () => {
-    const op_id = runs("usage limit hold", { lease: false });
+  it("doesn't count if it names another session (Codex)", async () => {
+    const op_id = runs("usage limit hold", { lease: false, codex: true });
     for (const thread of [THREAD, SESSION])
       expect(await stop(op_id, thread, "other-session")).toMatchObject({
         ok: false,
@@ -358,8 +427,12 @@ describe("a Stop of a turn that has just begun, and has no lease yet", () => {
     expect(asked(op_id)).toEqual(expect.any(Number));
   });
 
-  it("counts if its session isn't known yet", async () => {
-    const op_id = runs("usage limit hold", { lease: false, session_id: "" });
+  it.each([
+    ["Codex, its first turn", { codex: true, session_id: "" }],
+    // Claude goes on in the thread's session, whatever it was sent with.
+    ["Claude, sent in an earlier session", { session_id: "earlier-session" }],
+  ])("counts if its session isn't known yet: %s", async (_, options) => {
+    const op_id = runs("usage limit hold", { lease: false, ...options });
     await stop(op_id, THREAD, SESSION);
     expect(asked(op_id)).toEqual(expect.any(Number));
   });

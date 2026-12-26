@@ -2031,10 +2031,24 @@ export function stopAcpDeadAgentResumes({
            AND NOT EXISTS (SELECT 1 FROM ${TABLE} AS next
              WHERE next.recovery_parent_op_id = ${TABLE}.op_id
                AND next.state != 'queued')
-           ${message_id ? "AND assistant_message_id = ?" : ""}
+           ${
+             message_id
+               ? `AND (assistant_message_id = ?
+                    -- (or its continuation is named, which waits)
+                    OR EXISTS (SELECT 1 FROM ${TABLE} AS next
+                      WHERE next.recovery_parent_op_id = ${TABLE}.op_id
+                        AND (next.assistant_message_id = ?
+                          OR next.user_message_id = ?)))`
+               : ""
+           }
          RETURNING *`,
       )
-      .all(now, ...thread, ...recovery_codes, ...only) as AcpJobRow[];
+      .all(
+        now,
+        ...thread,
+        ...recovery_codes,
+        ...(message_id ? [message_id, message_id, message_id] : []),
+      ) as AcpJobRow[];
     rows.canceled = db
       .prepare(
         `UPDATE ${TABLE}
