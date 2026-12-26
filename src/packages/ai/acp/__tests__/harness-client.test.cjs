@@ -757,6 +757,10 @@ test("a Claude subscription in the project without a pinned relay route refuses 
 
 test("an account API-key session is unchanged: no pinned route, no apiKeyHelper override", () => {
   const meta = claudeAccountApiKeySessionMeta("guidance");
+  // Only the notice that a model request is sent again.
+  assert.deepEqual(meta.claudeCode.emitRawSDKMessages, [
+    { type: "system", subtype: "api_retry" },
+  ]);
   assert.deepEqual(meta.claudeCode.options.settings, {
     env: { CLAUDE_CODE_USE_FOUNDRY: "0" },
   });
@@ -1782,6 +1786,39 @@ test("failed first sign-in never publishes an unresumable native session ID", as
   );
   await reconnected.agent.evaluate(reconnected.request);
   assert.equal(reconnected.events.at(-1).type, "summary");
+});
+
+test("a model request that is sent again is reported, without the agent's own text", async (t) => {
+  const { agent, request, events } = adapter(
+    t,
+    ["--claude-adapter", "--subscription-status"],
+    undefined,
+    false,
+    undefined,
+    true,
+  );
+  await agent.evaluate({ ...request, prompt: "retries" });
+  assert.deepEqual(
+    events
+      .filter(
+        ({ event }) => event?.type === "harness" && event.kind === "retry",
+      )
+      .map(({ event }) => event.data),
+    [
+      {
+        type: "retry",
+        attempt: 2,
+        maxRetries: 10,
+        delayMs: 8000,
+        status: 529,
+        reason: "overloaded",
+      },
+      { type: "retry", attempt: 3, maxRetries: 10, delayMs: 8000 },
+    ],
+  );
+  assert.equal(events.at(-1).type, "summary");
+  assert.equal(events.at(-1).finalResponse, "Answered.");
+  assert.doesNotMatch(JSON.stringify(events), /private detail|secret text/);
 });
 
 test("a Claude limit rejection is the failure of the turn it ended", async (t) => {
