@@ -825,6 +825,19 @@ lineReader.on("line", (line) => {
           },
         });
       }
+      // As the Claude adapter reports a sign-in Claude refused.
+      if (text === "reject-revoked" || text === "reject-forbidden")
+        return send({
+          id: message.id,
+          error: {
+            code: -32603,
+            message:
+              text === "reject-revoked"
+                ? "Internal error: Failed to authenticate: OAuth token revoked. secret detail"
+                : "Internal error: Failed to authenticate. API Error: 403 secret detail",
+            data: { errorKind: "authentication_failed" },
+          },
+        });
       if (text === "killed") {
         // As the Claude adapter reports its child being OOM-killed.
         process.stderr.write(

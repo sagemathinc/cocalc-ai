@@ -34,6 +34,8 @@ import type {
   AcpHarnessCredential,
   AcpHarnessProfile,
 } from "@cocalc/util/ai/runtime";
+import { withTurnFailure } from "@cocalc/conat/ai/acp/turn-outcome";
+import { claudeSignInRefusal } from "@cocalc/util/ai/claude-sign-in";
 import { harnessTransport } from "./harness-transport";
 import getLogger from "@cocalc/backend/logger";
 import {
@@ -855,7 +857,7 @@ export class AcpHarnessClient {
           `${this.agentName()}'s process was killed (SIGKILL) while it was working. [Diagnostic ID: ${diagnosticId}]`,
           true,
         );
-      throw new HarnessError(
+      const rejected = new HarnessError(
         protocolRejection
           ? "rejected"
           : prompt || mutation
@@ -870,6 +872,18 @@ export class AcpHarnessClient {
               : "ACP runtime unavailable or setup timed out") +
           ` [Diagnostic ID: ${diagnosticId}]`,
       );
+      // Said as data, so the host need not guess it from the text above.
+      const { credential } = this.binding;
+      if (
+        protocolRejection &&
+        credential.mode === "account-subscription" &&
+        claudeSignInRefusal(error)
+      )
+        withTurnFailure(rejected, {
+          kind: "sign-in",
+          credential_id: credential.credentialId,
+        });
+      throw rejected;
     } finally {
       this.pendingRequests--;
       if (timer) clearTimeout(timer);
@@ -897,6 +911,11 @@ export class AcpHarnessClient {
       recovery = subscription
         ? "Sign-in is required. Open agent settings and reconnect your Claude subscription."
         : "Authentication is required. Open agent settings and check the selected connection.";
+    } else if (subscription && claudeSignInRefusal(error)) {
+      // The turn may have run tools before that request: say so, and do not
+      // ask for the whole message to be sent again.
+      recovery =
+        "Claude refused the subscription's sign-in. Check the agent activity to see what finished. Then open agent settings and reconnect your Claude subscription.";
     } else if (
       (method === "session/load" || method === "session/resume") &&
       code === -32002
