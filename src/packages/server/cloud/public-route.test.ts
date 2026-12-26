@@ -272,6 +272,34 @@ describe("project-host public route migration", () => {
     });
   });
 
+  it("stores which operation changes the route before it changes anything", async () => {
+    const { migrateHostPublicRouteInternal } = await import("./public-route");
+    row.metadata.public_route = { status: "preparing", op_id: "older-op" };
+    let stored: any;
+    for (const change of [
+      ensurePublicIngressMock,
+      ensureCloudflareProjectHostSslRuleMock,
+      reconcileBootstrapMock,
+      ensureAddressDnsMock,
+      ensureHostDnsMock,
+      ensureTunnelMock,
+    ]) {
+      const result = await change();
+      change.mockClear();
+      change.mockImplementation(async () => {
+        stored ??= structuredClone(row.metadata.public_route);
+        return result;
+      });
+    }
+    await migrateHostPublicRouteInternal({
+      id: row.id,
+      mode: "cloudflare-proxy",
+      op_id: "test-op",
+    });
+    expect(stored).toMatchObject({ status: "preparing", op_id: "test-op" });
+    expect(row.metadata.public_route.status).toBe("active");
+  });
+
   it("reconciles and persists direct ingress after a runtime address change", async () => {
     const { reconcileDirectCloudflareRouteForHost } =
       await import("./public-route");

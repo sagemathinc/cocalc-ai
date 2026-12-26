@@ -9902,6 +9902,39 @@ describe("hosts.deleteHost and the deletion that runs later", () => {
   });
 });
 
+describe("hosts.assertHostOpStillAllowed", () => {
+  beforeEach(() => {
+    queryMock = jest.fn(async (sql: string) => {
+      if (sql.includes("SELECT * FROM project_hosts WHERE id=$1")) {
+        return {
+          rows: [{ id: HOST_ID, metadata: { owner: "owner-account" } }],
+        };
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    });
+    isAdminMock = jest.fn(
+      async (account_id: string) => account_id === "admin-account",
+    );
+  });
+
+  it.each([
+    ["host-relocate", "admin-account", true],
+    ["host-relocate", "owner-account", false],
+    ["host-relocate", "former-admin-account", false],
+    ["host-public-route", "admin-account", true],
+    ["host-public-route", "owner-account", true],
+    ["host-public-route", "former-admin-account", false],
+  ] as const)("%s by %s: %s", async (kind, account_id, allowed) => {
+    const { assertHostOpStillAllowed } = await import("./hosts");
+    const asked = assertHostOpStillAllowed({ kind, account_id, id: HOST_ID });
+    if (allowed) {
+      await expect(asked).resolves.toBeUndefined();
+    } else {
+      await expect(asked).rejects.toThrow("not authorized");
+    }
+  });
+});
+
 describe("hosts.drainHostInternal", () => {
   beforeEach(() => {
     isAdminMock = jest.fn(async () => true);
