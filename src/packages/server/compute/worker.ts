@@ -66,6 +66,7 @@ import {
   withoutComputeWorkLease,
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
+import { payerChanged } from "./cloud-home/charge";
 import {
   deleteCloudHomeServer,
   SERVER_SCOPE,
@@ -1584,7 +1585,8 @@ async function transitionVmFunding(
       ? "running"
       : "stopped";
   if (vm.funding_mode !== target) {
-    if (vm.funding_mode === "site-funded") {
+    const before = vm.funding_mode;
+    if (before === "site-funded") {
       await reconcileVmBilling(vm, billingState);
     } else {
       // (first, so that it is found if this is interrupted once closed; with
@@ -1597,15 +1599,22 @@ async function transitionVmFunding(
         )) ?? vm;
       await closeVmBilling(vm);
     }
+    const changed = new Date();
     vm = (await updateVmPatchingBilling(
       vm.id,
       {
         funding_mode: target,
         billing_state: "transitioning",
-        billing_updated_at: new Date(),
+        billing_updated_at: changed,
       },
       // (and what was told and decided about the funding before is over)
-      () => ({
+      (billing) => ({
+        ...(cloudHomeEnabled(vm)
+          ? payerChanged(billing, {
+              until: changed.toISOString(),
+              funding_mode: before,
+            })
+          : {}),
         funding_mode: target,
         pending_funding_mode: null,
         enforcement: undefined,
@@ -2145,6 +2154,8 @@ async function enforceAccountVmFunding(
       });
     return;
   }
+  // (it has no disk that costs anything, and its files stay: nothing is deleted)
+  if (cloudHomeEnabled(blocked!)) return;
   // Only now, at the lower rate of a stopped VM, is it known that its disk
   // can't be paid: what is left of a balance can last for weeks.
   const { unfunded_deletion: switched_on } = await getComputeVmConfig();

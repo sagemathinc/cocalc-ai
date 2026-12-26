@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { cloudHomeEnabled } from "./cloud-home/enabled";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 
 // The v2 rollout intentionally leaves pre-v2 rows and provider resources
@@ -69,20 +70,20 @@ export const DELETE_IS_DUE_SQL = `
 // Written together with the request to delete the VM. Taken away before the provider is
 // asked, and put back only if exactly that was refused. So it is gone for good once a
 // try had no clear answer, or its worker was lost, whatever later tries are answered;
-// and a VM whose delete was begun by an earlier version never has it.
+// and a VM whose delete was begun by an earlier version never has it. Nor has one with a
+// cloud /home: its delete can't be taken back, since /home is deleted with it at once.
 const DELETE_UNSENT = "delete_unsent";
 
 /** What to write to begin a VM's delete. */
-export const beginDelete = ({
-  desired_state,
-  metadata,
-}: ComputeVmRow): Partial<ComputeVmRow> => ({
+export const beginDelete = (vm: ComputeVmRow): Partial<ComputeVmRow> => ({
   desired_state: "deleted",
   state: "deleting",
   metadata: {
-    ...metadata,
+    ...vm.metadata,
     // (if it had begun already, nobody knows here what was sent)
-    ...(desired_state !== "deleted" ? { [DELETE_UNSENT]: true } : {}),
+    ...(vm.desired_state !== "deleted" && !cloudHomeEnabled(vm)
+      ? { [DELETE_UNSENT]: true }
+      : {}),
   },
 });
 
@@ -141,9 +142,11 @@ export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
 
 /** Whether a VM that is to be deleted can be started instead, which ends its delete:
  * the last try failed, and nothing is left that can still delete it. Not a course's VM,
- * whose funding ends with the request to delete it, nor an expired one. */
+ * whose funding ends with the request to delete it, nor one with a cloud /home, which
+ * is deleted by then, nor an expired one. */
 export const deleteCanBeCancelled = (vm: ComputeVmRow): boolean =>
   vm.desired_state === "deleted" &&
+  !cloudHomeEnabled(vm) &&
   !!unconfirmedDelete(vm) &&
   !deleteTriedByEarlierVersion(vm) &&
   !vmDeletedAt(vm) &&
