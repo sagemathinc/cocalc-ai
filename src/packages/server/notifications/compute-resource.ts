@@ -41,6 +41,21 @@ function scheduledDeletion(notice: ComputeResourceNotice, delete_at: string) {
   };
 }
 
+/** Its owner's account can't pay for it, and CoCalc doesn't delete it for that now. */
+function unpaid({
+  resource_kind,
+  resource_name,
+  no_funding,
+}: ComputeResourceNotice) {
+  const vm = resource_kind === "vm";
+  const kind = vm ? "VM" : "home volume";
+  const pay = no_funding!.map((reason) => HOW_TO_PAY[reason]);
+  return {
+    title: `${vm ? "VM" : "Home volume"} isn't paid for: ${resource_name}`,
+    body_markdown: `Your account can't pay for ${vm ? "the disk of your VM" : "your home volume"} "${resource_name}" now. Its storage is still charged to your account.\n\nTo keep the ${kind}, ${pay.join(", and ")}. If you don't need it any more, delete it: that ends the charge.`,
+  };
+}
+
 /** A course can't pay for a disk, and CoCalc keeps it until delete_at. */
 function courseDeletion(
   notice: ComputeResourceNotice,
@@ -73,6 +88,11 @@ function courseDeletion(
       };
 }
 
+const hasReasons = ({ no_funding }: ComputeResourceNotice) =>
+  Array.isArray(no_funding) &&
+  no_funding.length > 0 &&
+  no_funding.every((reason) => NO_FUNDING_REASONS.includes(reason));
+
 /** Internal bay-service endpoint. Delivery follows account authority, while the
  * work record and all resource operations remain at the owning bay.
  *
@@ -89,7 +109,7 @@ export async function receiveComputeResourceNotice(
   if (
     !["vm", "volume"].includes(notice.resource_kind) ||
     !["stop", "delete"].includes(notice.action) ||
-    !["requested", "completed", "scheduled"].includes(notice.phase) ||
+    !["requested", "completed", "scheduled", "unpaid"].includes(notice.phase) ||
     (notice.phase === "scheduled"
       ? notice.action !== "delete" ||
         notice.reason != null ||
@@ -102,12 +122,14 @@ export async function receiveComputeResourceNotice(
             !(Number.isFinite(notice.keep_days) && notice.keep_days! > 0) ||
             (notice.delete_at != null &&
               !Number.isFinite(Date.parse(notice.delete_at))) ||
-            !Array.isArray(notice.no_funding) ||
-            !notice.no_funding.length ||
-            !notice.no_funding.every((x) => NO_FUNDING_REASONS.includes(x)))
+            !hasReasons(notice))
       : notice.delete_at != null ||
         notice.keep_days != null ||
-        notice.no_funding != null ||
+        (notice.phase === "unpaid"
+          ? notice.action !== "delete" ||
+            notice.reason != null ||
+            !hasReasons(notice)
+          : notice.no_funding != null) ||
         notice.recipient != null ||
         notice.no_reservation != null) ||
     typeof notice.resource_name !== "string" ||
@@ -138,8 +160,11 @@ export async function receiveComputeResourceNotice(
         )
           throw Error("Conflicting resource notification identity");
         const { created_at, delete_at } = existing.rows[0];
-        return notice.phase === "scheduled"
-          ? { delivered_at: new Date(created_at).toISOString(), delete_at }
+        return notice.phase === "scheduled" || notice.phase === "unpaid"
+          ? {
+              delivered_at: new Date(created_at).toISOString(),
+              ...(delete_at ? { delete_at } : {}),
+            }
           : undefined;
       }
       // (after any wait above, right before it is stored)
@@ -188,10 +213,12 @@ export async function receiveComputeResourceNotice(
                 : scheduledDeletion(notice, delete_at)),
               delete_at,
             }
-          : {
-              title: `${kind} ${action}: ${notice.resource_name}`,
-              body_markdown: `${kind} ${action}. ${reason}${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
-            }),
+          : notice.phase === "unpaid"
+            ? unpaid(notice)
+            : {
+                title: `${kind} ${action}: ${notice.resource_name}`,
+                body_markdown: `${kind} ${action}. ${reason}${detail} Jupyter notebooks saved in your CoCalc project are not deleted. Checked ${new Date(notice.observed_at).toISOString()}.`,
+              }),
         // (an instructor has no page with the disks of students)
         ...(notice.recipient === "instructor"
           ? {}
@@ -223,8 +250,11 @@ export async function receiveComputeResourceNotice(
           ],
         },
       });
-      return delete_at
-        ? { delivered_at: new Date(now).toISOString(), delete_at }
+      return delete_at || notice.phase === "unpaid"
+        ? {
+            delivered_at: new Date(now).toISOString(),
+            ...(delete_at ? { delete_at } : {}),
+          }
         : undefined;
     },
   });

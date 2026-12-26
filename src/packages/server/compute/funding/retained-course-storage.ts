@@ -268,7 +268,7 @@ export async function listRetainedCourseStorage(): Promise<
            OR (metadata#>>'{billing,course_funding,binding,source,kind}'='personal'
              AND metadata#>'{billing,course_funding,stopped_vm}' IS NULL
              AND metadata#>'{billing,course_funding,with_vm}' IS NULL
-             AND metadata#>'{billing,course_funding,alone}' IS NULL))`,
+             AND metadata#>>'{billing,course_funding,alone}' IS DISTINCT FROM 'kept'))`,
       [getConfiguredBayId()],
     );
     for (const row of rows) {
