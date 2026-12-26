@@ -8,17 +8,14 @@
 // can't be built from data: only from the permit of the write that allows them
 // (volumes.ts). The function that builds any command stays in this file.
 
+import { dirname } from "node:path";
 import {
   CLOUD_HOME_FOLDER,
   SB_CLOUD_BIN,
   SB_CLOUD_STATE_HOME,
   sbCloudKeyFileEnv,
 } from "./sb-cloud";
-import {
-  ifMarkedFolderCommand,
-  markFolderCommand,
-  type GuardedFolder,
-} from "./vm-home-guard";
+import { ifMarkedFolderCommand, type GuardedFolder } from "./vm-home-guard";
 import {
   removeVmSecretsCommand,
   SB_CLOUD_RUN_DIR,
@@ -26,6 +23,7 @@ import {
 } from "./vm-secrets";
 import { requireCloudVolumeRole, type CloudVolumeRole } from "./volume-role";
 import {
+  parseCloudHomeInstance,
   useCloudVolumeInit,
   useCloudVolumePushStart,
   type CloudVolumeInit,
@@ -40,7 +38,7 @@ function safeName(name: string): string {
   return name;
 }
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -151,6 +149,10 @@ export function sbCloudRunCommand(
   );
 }
 
+/** Held by each run that uses the volume's secrets on the VM. */
+export const runLock = (role: CloudVolumeRole) =>
+  `${SB_CLOUD_STATE_HOME}/${requireCloudVolumeRole(role)}/run.lock`;
+
 function oneAtATime(
   role: CloudVolumeRole,
   command: string,
@@ -160,7 +162,7 @@ function oneAtATime(
   return [
     "python3 -I -c",
     shellQuote(RUN_PROGRAM),
-    `${SB_CLOUD_STATE_HOME}/${requireCloudVolumeRole(role)}/run.lock`,
+    runLock(role),
     `${Math.max(1, Math.floor(seconds))}`,
     shellQuote(command),
     shellQuote(cleanup),
@@ -184,27 +186,10 @@ function restoreMark(role: CloudVolumeRole): string {
 export function sbCloudCommand(
   opts: SbCloudVolume & {
     /** head: the volume's HEAD in R2 only (`status --json`, no folder) */
-    op: "pull" | "status" | "head";
-    /** pull: the hub has checked that it fits the disk. sb-cloud's own check counts
-     * the holes of sparse files, so it can refuse what does fit */
-    fits?: boolean;
+    op: "status" | "head";
   },
 ): string {
   switch (opts.op) {
-    case "pull":
-      // An earlier restore's mark goes first: if this pull is interrupted,
-      // the half-restored folder must not pass for a restored one.
-      return `rm -f -- ${shellQuote(restoreMark(opts.role))} && ${sbCloud(
-        opts,
-        [
-          "pull",
-          "--json",
-          "--progress",
-          ...(opts.fits ? ["--no-space-check"] : []),
-          "--to",
-          shellQuote(CLOUD_HOME_FOLDER),
-        ],
-      )}`;
     case "status":
       return sbCloud(opts, ["status", "--json", shellQuote(CLOUD_HOME_FOLDER)]);
     case "head":
@@ -212,37 +197,57 @@ export function sbCloudCommand(
   }
 }
 
+/** The new folder that a restore fills, before it takes the place of /home/user. */
+export const RESTORE_FOLDER = `${dirname(CLOUD_HOME_FOLDER)}/.cocalc-restore`;
+
+/** What vm-restore.ts runs as the VM's user: a pull of exactly this save into the new
+ * folder, recorded as the one of /home/user, with its secrets from stdin; and what
+ * removes those. */
+export function sbCloudPullCommands(
+  opts: SbCloudVolume & {
+    snapshot: string;
+    /** The hub knows what room the files need, and that is checked before. sb-cloud's
+     * own check counts the holes of sparse files, so it can refuse what does fit */
+    fits: boolean;
+  },
+): { command: string; cleanup: string } {
+  const { role, snapshot, fits } = opts;
+  const pull = sbCloud(opts, [
+    "pull",
+    "--json",
+    "--progress",
+    ...(fits ? ["--no-space-check"] : []),
+    "--rev",
+    shellQuote(snapshot),
+    "--to",
+    shellQuote(RESTORE_FOLDER),
+    "--record-as",
+    shellQuote(CLOUD_HOME_FOLDER),
+  ]);
+  return {
+    // (in the same session as the secrets: see withVmSecretsCommand)
+    command: withVmSecretsCommand(role, pull),
+    cleanup: removeVmSecretsCommand(role),
+  };
+}
+
 /** A restored folder: which volume, on which server. */
 export interface RestoredVolume {
   role: CloudVolumeRole;
   /** the volume's id */
   name: string;
-  vmId: string;
   /** the VM's server: `<vm id>:g<generation>` */
   instance: string;
 }
 
-function guardedFolder(v: RestoredVolume): GuardedFolder {
-  if (
-    !v.instance.startsWith(`${v.vmId}:g`) ||
-    !/^\d{1,15}$/.test(v.instance.slice(v.vmId.length + 2))
-  ) {
-    throw new Error("invalid cloud /home VM instance");
-  }
+export function guardedFolder(v: RestoredVolume): GuardedFolder {
+  parseCloudHomeInstance(v.instance);
   return {
     folder: CLOUD_HOME_FOLDER,
     mark: restoreMark(v.role),
     volume: safeName(v.name),
     instance: v.instance,
   };
-}
-
-/** Records on the VM that /home/user is the folder this server started from;
- * without it no push runs. Run only once the restore is complete and checked, or
- * for the first save of a volume that was never saved
- * (docs/managed-vm-cloud-home.md: "The first save"). */
-export function markRestoredCommand(v: RestoredVolume): string {
-  return markFolderCommand(guardedFolder(v));
 }
 
 function sbCloudVolume(v: PermittedVolume): SbCloudVolume & RestoredVolume {

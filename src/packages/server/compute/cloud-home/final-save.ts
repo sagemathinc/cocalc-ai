@@ -27,17 +27,29 @@ import {
 } from "./policy";
 import {
   EARLIER_RUN,
+  adoptHome,
   runSeconds,
   saveCloudHome,
   SAVE_TIMEOUT_MS,
+  settleRestore,
   type CloudHomeServer,
 } from "./run";
+import {
+  hasHold,
+  isHeld,
+  isSeenHold,
+  NO_HOLD,
+  openGrant,
+  type SeenHold,
+  type WithDecision,
+} from "./restore-grant";
 import { quiesceUserCommand } from "./sb-cloud";
 import {
   getVmCloudVolume,
   NOW,
   parseCloudHomeInstance,
   recordCloudVolumeSaveFailure,
+  release,
   releaseCloudVolumeInstance,
   updateCloudVolumeIf,
   type CloudVolume,
@@ -52,6 +64,7 @@ const logger = getLogger("server:compute:cloud-home:final-save");
 const QUIESCE_TIMEOUT_MS = 60_000;
 /** to find out who pays */
 const PAYMENT_TIMEOUT_MS = 10_000;
+const SETTLE_AGAIN_MS = 60_000;
 /** an operator who hasn't acted is told again after this */
 const ALERT_AGAIN_MINUTES = 24 * 60;
 
@@ -87,6 +100,8 @@ export type FinalSaveResult =
   /** Keep the server, let its user in again, and call this again then, or sooner if
    * a save has worked or the owner has agreed. Without a time: only then. */
   | { action: "keep-running"; try_again_at?: Date }
+  /** nobody may touch it before an admin has looked: see restore-grant.ts */
+  | { action: "held" }
   /** stillWanted said no, or cancelFinalSave came before the end. Don't delete it. */
   | { action: "cancelled" };
 
@@ -101,6 +116,8 @@ export async function finalSaveCloudHome(
   const { usd_per_hour, paidTimeLeft, stillWanted } = opts;
   let answer: Promise<boolean> | undefined;
   const wanted = async () => await (answer ??= stillWanted());
+  const undecided = await decideRestore(server);
+  if (undecided) return undecided;
   let volume = await beginStop(instance);
   // (stillWanted isn't asked: a server that was let go can't be used again)
   if (letGoBefore(volume, instance)) return stopNow(volume);
@@ -228,6 +245,39 @@ export async function finalSaveCloudHome(
     action: "keep-running",
     try_again_at: next === "try" ? new Date() : next.wait_until,
   };
+}
+
+/** Whether the server has /home at all, if a restore was about to end when the stop came.
+ * Undefined once that is known, and the stop can go on. */
+async function decideRestore(
+  server: CloudHomeServer,
+): Promise<FinalSaveResult | undefined> {
+  const { instance } = server;
+  const volume = await latest(instance);
+  if (!volume) return;
+  if (isHeld(volume, instance)) return { action: "held" };
+  const wait: FinalSaveResult = {
+    action: "keep-running",
+    try_again_at: new Date(Date.now() + SETTLE_AGAIN_MS),
+  };
+  if (hasHold(volume, instance)) {
+    // (an admin says that its /home is right: then it is saved like any other)
+    const { kind } = await adoptHome(server, volume);
+    if (kind === "failed") return { action: "held" };
+    return kind === "restored" ? undefined : wait;
+  }
+  const grant = openGrant(volume, instance);
+  // (its files are deleted with the VM)
+  if (!grant || volume.state === "deleting") return;
+  const end = await settleRestore(server, volume, { stopping: true });
+  switch (end.kind) {
+    case "held":
+      return { action: "held" };
+    case "not-recorded":
+      return end.because.kind === "unknown" ? wait : undefined;
+    case "unknown":
+      return wait;
+  }
 }
 
 interface Payment {
@@ -552,6 +602,35 @@ export async function recordLostServer(instance: string): Promise<void> {
     "server-lost",
     () => true,
     (v, db) => recordCloudVolumeEvent(givenUp(v, instance, "server-lost"), db),
+  );
+}
+
+/** An admin has looked at a held server, and nothing on it is needed. If it had /home, what
+ * it hadn't saved is lost, and its owner is told. All of it in one step, and only while the
+ * hold is the one that the admin saw. */
+export async function giveUpHeldServer(
+  id: string,
+  seen: SeenHold,
+  also: WithDecision,
+): ReturnType<typeof updateCloudVolumeIf> {
+  const { instance } = seen;
+  let lost = false;
+  return await updateCloudVolumeIf(
+    { id, instance, writes_vm: true },
+    (v) => isSeenHold(v, seen),
+    (v) => {
+      lost = v.restored_instance === instance;
+      return {
+        ...NO_HOLD,
+        ...(lost ? release(v, instance, "server-lost") : {}),
+      };
+    },
+    async (v, db) => {
+      if (lost) {
+        await recordCloudVolumeEvent(givenUp(v, instance, "server-lost"), db);
+      }
+      await also(v, db);
+    },
   );
 }
 

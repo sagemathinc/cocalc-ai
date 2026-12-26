@@ -287,6 +287,26 @@ Table({
       type: "string",
       desc: "The save that restore_started_instance starts from. Null: an empty folder.",
     },
+    restore_number: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The number of the last try to restore, or to find out how one ended. A server does nothing for a lower one than it has seen.",
+    },
+    restore_grant: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "A server was permitted to put the restored folder in the place of /home/user, and it isn't known yet whether it did: {instance, snapshot, number, stop_generation, at}. Until that is known, the server isn't deleted and nothing else is restored.",
+    },
+    no_answer: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "A start or a stop waits for this server, which gives no usable answer: {instance, since}. It goes on counting through other starts and stops, until the server has answered, or its files were saved. After an admin's 'keep' it counts from that. After a limit the server is held (server_hold).",
+    },
+    server_hold: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "A server whose records don't agree with this row, so its files may be the only copy: {instance, since, why, keep?}. It isn't deleted before an admin has looked (keep: they said that its /home/user is right) or its owner deletes the VM.",
+    },
     disk_room_bytes: {
       type: "integer",
       pg_type: "BIGINT",

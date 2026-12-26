@@ -17,7 +17,6 @@ import {
   sbCloudKeyFile as keyFileOf,
   sbCloudKeyFileEnv,
   sbCloudRetryMayHelp,
-  useSbCloudRestored,
   type SbCloudOutcome,
   sbCloudBytesAdded,
 } from "./sb-cloud";
@@ -523,23 +522,14 @@ describe("confirming a restore", () => {
         stderr: "",
         ...r,
       },
-      { volume_id: "vol-1", instance: "vm:g3", head },
+      head,
     );
   const good = { head, restored: head.snapshot };
 
   it("needs the expected version, as HEAD and as what was restored", () => {
-    const r = confirm({ ...good, head: { ...head, host: "x" } });
-    if (r.kind !== "restored") throw new Error(r.kind);
-    // what it confirms is kept inside, for this volume and server, and used once
-    expect(() => useSbCloudRestored({ ...r.restored })).toThrow(
-      "no restore was confirmed",
-    );
-    expect(useSbCloudRestored(r.restored)).toEqual({
-      volume_id: "vol-1",
-      instance: "vm:g3",
-      ...head,
+    expect(confirm({ ...good, head: { ...head, host: "x" } })).toEqual({
+      kind: "restored",
     });
-    expect(() => useSbCloudRestored(r.restored)).toThrow("used already");
     for (const json of [
       { head },
       { restored: head.snapshot },

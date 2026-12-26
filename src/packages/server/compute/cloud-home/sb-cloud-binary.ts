@@ -6,10 +6,11 @@
 // Installing sb-cloud on a managed VM. It is a self-contained binary the hub
 // has on disk (COCALC_SB_CLOUD_BINARY, or <data>/sb-cloud/sb-cloud), sent to
 // the VM over the pinned SSH connection: no download from the VM, no release
-// coupling. The hub sends it only if its sha256 is the pinned one
-// (SB_CLOUD_SHA256, or the site setting managed_vm_home_sb_cloud_sha256): a
-// binary replaced on the hub's disk is never sent to VMs, which hold R2
-// credentials and volume passwords, without an admin's explicit pin.
+// coupling. The hub sends it, and runs it itself, only if its sha256 is the one in
+// the site setting managed_vm_home_sb_cloud_sha256: a binary replaced on the hub's
+// disk is never sent to VMs, which hold R2 credentials and volume passwords, without
+// an admin's explicit pin. No build is part of CoCalc: without the setting, none is
+// allowed.
 
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
@@ -29,24 +30,19 @@ export function sbCloudBinaryPath(): string {
   );
 }
 
-/** The sha256 of the sb-cloud binary the hub may install on VMs (the static
- * build of 2026-12-16). That build knows neither --fail-on-empty nor
- * --fail-on-skip, so every push with it fails without saving anything: pin one
- * that knows both before anything pushes. The site setting managed_vm_home_sb_cloud_sha256
- * overrides it. */
-export const SB_CLOUD_SHA256 =
-  "5112683665b4418ceee3ee0935cb3ef06fadf04d08e94a9f8baa15ecfb0a636c";
-
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
-/** The pinned sha256: the site setting if set, else SB_CLOUD_SHA256. A
- * setting that isn't a sha256 is an error, never ignored. */
+/** The pinned sha256. Without one, nothing may be installed or run. */
 export async function expectedSbCloudSha256(): Promise<string> {
   const settings = (await getServerSettings()) as Record<string, unknown>;
   const value = `${settings.managed_vm_home_sb_cloud_sha256 ?? ""}`
     .trim()
     .toLowerCase();
-  if (!value) return SB_CLOUD_SHA256;
+  if (!value) {
+    throw new SbCloudBinaryPinError(
+      "no build of sb-cloud is allowed: the site setting managed_vm_home_sb_cloud_sha256 is empty; an admin must set it",
+    );
+  }
   if (!SHA256_RE.test(value)) {
     throw new SbCloudBinaryPinError(
       "the site setting managed_vm_home_sb_cloud_sha256 is not a sha256 (64 hex digits); an admin must fix it",
@@ -55,7 +51,7 @@ export async function expectedSbCloudSha256(): Promise<string> {
   return value;
 }
 
-/** The hub's sb-cloud binary isn't the pinned one: nothing is installed. */
+/** The hub has no sb-cloud binary that it may use: nothing is installed or run. */
 export class SbCloudBinaryPinError extends Error {
   constructor(message: string) {
     super(message);
@@ -73,7 +69,9 @@ async function sbCloudBinary() {
   try {
     info = await stat(path);
   } catch {
-    throw new Error(`the sb-cloud binary is missing on the hub (${path})`);
+    throw new SbCloudBinaryPinError(
+      `the sb-cloud binary is missing on the hub (${path})`,
+    );
   }
   const key = `${path}:${info.size}:${info.mtimeMs}`;
   if (binaryCache?.key === key) return binaryCache;

@@ -75,6 +75,7 @@ import {
   clearForNewServer,
   cloudHomeEnabled,
   finalSave,
+  holdOfServer,
   keepServer,
   prepareHome,
   recordLostServerOf,
@@ -83,6 +84,7 @@ import {
   serverHoldsHome,
   serverWasMade,
 } from "./cloud-home/lifecycle";
+import { HELD_SERVER_MESSAGE } from "./cloud-home/run";
 import { cloudHomeMaintenance } from "./cloud-home/maintenance";
 import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
@@ -4105,19 +4107,27 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
   if (await serverHoldsHome(vm)) {
     await noteWaitForSave(vm);
     const { status, instance } = await inspectAndRecordProviderComputeVm(vm);
+    const hold = await holdOfServer(vm);
     if (status === "missing") {
       await recordLostServerOf(vm);
+    } else if (hold === "held") {
+      await switchOffHeldServer(vm, status === "stopped");
+      return false;
     } else if (status === "stopped") {
       // Shut down by its user, or by the provider: it is started again to save its
-      // files. Not if nobody pays for that: then they can't be saved.
-      const paid = await paidTimeLeft().catch((err) => {
-        rethrowLeaseLoss(err);
-        logger.warn("can't find out who pays for a VM that was shut down", {
-          vm_id: vm.id,
-          err: `${err}`,
-        });
-        return undefined;
-      });
+      // files. Not if nobody pays for that: then they can't be saved. (But one that was
+      // held, and that an admin keeps, was switched off by CoCalc.)
+      const paid =
+        hold === "kept"
+          ? Infinity
+          : await paidTimeLeft().catch((err) => {
+              rethrowLeaseLoss(err);
+              logger.warn(
+                "can't find out who pays for a VM that was shut down",
+                { vm_id: vm.id, err: `${err}` },
+              );
+              return undefined;
+            });
       if (paid === undefined) return false;
       if (paid > 0) {
         await startProviderComputeVm(vm);
@@ -4154,6 +4164,10 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     await saveIsOver(vm);
     return true;
   }
+  if (outcome === "held") {
+    await switchOffHeldServer(vm);
+    return false;
+  }
   await saveGoesOn(vm);
   if (outcome === "cancelled") {
     throw retryThroughReconcile("the VM's stop was cancelled", 0);
@@ -4175,6 +4189,27 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     }
   }
   return false;
+}
+
+/** Until an admin has looked at a server its files stay as they are, on its disk. That can
+ * take days, so it doesn't run on meanwhile, for nothing or at its owner's cost: it is
+ * switched off, and its charge ends then, as by any stop. If that fails it is tried again,
+ * and after an hour admins are told, as for any stop. */
+async function switchOffHeldServer(vm: ComputeVmRow, off = false) {
+  if (!off) {
+    await observeVmPhase(vm, "provider_stop", async () =>
+      stopProviderComputeVm(vm),
+    );
+  }
+  vm = (await getComputeVmById(vm.id)) ?? vm;
+  if (vm.error !== HELD_SERVER_MESSAGE) {
+    await updateComputeVm(vm.id, { error: HELD_SERVER_MESSAGE });
+  }
+  if (!billedAs(vm, "stopped") || owedStop(vm)) {
+    const at = observedStopAt(vm) ?? new Date();
+    await settleStop((await recordStop(vm, at)).vm);
+  }
+  await saveGoesOn(vm);
 }
 
 /** The VM, with the address that the provider says its server has now. The row's can be
@@ -6040,6 +6075,14 @@ async function start(vm: ComputeVmRow) {
   // (nor is it started before the end of a run found only now is charged)
   if (runEndedUnasked(vm))
     vm = await settleStop((await recordStop(vm, observedStopAt(vm)!)).vm);
+  // (a held server isn't changed or switched on at the provider, only off)
+  if (
+    cloudHomeEnabled(vm) &&
+    observed.status !== "missing" &&
+    (await holdOfServer(vm)) === "held"
+  ) {
+    return await stopFailedStart(vm, HELD_SERVER_MESSAGE);
+  }
   let disposition = providerStartDisposition(observed.status);
   if (disposition === "provision") return await provision(vm);
   if (disposition === "wait") return;

@@ -65,12 +65,18 @@ async function requestDeletion(
       `UPDATE compute_cloud_volumes
           SET state='deleting', password_encrypted=NULL,
               delete_requested_at=NOW(), delete_requested_by=$2,
-              delete_reason=$3, cleanup_attempts=0, cleanup_error=NULL,
+              delete_reason=$3::text, cleanup_attempts=0, cleanup_error=NULL,
               cleanup_next_at=NOW() + $4 * interval '1 millisecond',
               -- (its last hours may not be charged yet: the row stays until a pass
               --  of charge.ts did that, whether or not a purchase is open)
               billing_state=CASE WHEN charge_from IS NULL
                                  THEN billing_state ELSE 'open' END,
+              -- (its owner deletes the VM with all that is on it. Nobody else can
+              --  decide that for a server that is held.)
+              server_hold=CASE WHEN $3::text='vm-delete'
+                               THEN NULL ELSE server_hold END,
+              restore_grant=CASE WHEN $3::text='vm-delete'
+                                 THEN NULL ELSE restore_grant END,
               updated_at=NOW()
         WHERE id=$1`,
       [id, request.actor_account_id, request.reason, FIRST_CLEANUP_DELAY_MS],

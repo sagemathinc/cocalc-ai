@@ -92,6 +92,12 @@ test("nothing for a VM without a cloud /home, and no alert while all is well", (
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+test("while the files are copied to a new server, it says when SSH works", () => {
+  saves(vm({ on_server: false, restore: "running" }));
+  expect(screen.getByText(/SSH works once that is done/)).toBeVisible();
+  expect(buttons()).toEqual([]);
+});
+
 test("the last save, and Save now by keyboard, for the owner only", async () => {
   const user = userEvent.setup();
   const v = vm();

@@ -30,13 +30,8 @@
 //   snapshot being there: a push that failed can leave one behind;
 // - no failure is ever read as "this volume is new".
 //
-// NOT READY FOR CALLERS: the pinned build (SB_CLOUD_SHA256) lacks flags and
-// checks that this file expects. Without --fail-on-empty and --fail-on-skip,
-// every push is refused (exit 2). It reports neither key_problem nor key_file
-// and ignores SBCLOUD_KEY_FILE, so a wrong password is a plain "error". It
-// also lacks the check for a HEAD that names an incomplete snapshot (exit 5).
-// The pin has to move before anything a site can reach runs sb-cloud; see
-// docs/managed-vm-cloud-home.md.
+// Which build of sb-cloud a site needs: docs/managed-vm-cloud-home.md ("The build of
+// sb-cloud").
 
 import {
   FOLDER_REFUSED_EXIT,
@@ -44,7 +39,6 @@ import {
   type FolderRefusal,
 } from "./vm-home-guard";
 import { parseVmSecretsResult, VM_SECRETS_FAILED_EXIT } from "./vm-secrets";
-import { Permits, type Permit } from "./volume-permits";
 
 /** The folder a volume is restored into and pushed from. */
 export const CLOUD_HOME_FOLDER = "/home/user";
@@ -316,21 +310,9 @@ export function classifySbCloudResult(
   return { kind: "error", message };
 }
 
-export type SbCloudRestored = Permit<"restore">;
-
-const restores = new Permits<
-  "restore",
-  { volume_id: string; instance: string; generation: number; snapshot: string }
->("restore", "no restore was confirmed");
-
-/** For recordCloudVolumeRestore alone. */
-export const useSbCloudRestored = (restored: SbCloudRestored) =>
-  restores.use(restored);
-
 export type SbCloudRestore =
-  /** The folder holds exactly the expected version. Only `restored` lets the
-   * restore be recorded, once. */
-  | { kind: "restored"; restored: SbCloudRestored }
+  /** the folder holds exactly the expected version */
+  | { kind: "restored" }
   /** the pull failed */
   | { kind: "failed"; outcome: SbCloudOutcome }
   /** it restored something else, or HEAD moved, or it doesn't say */
@@ -338,19 +320,11 @@ export type SbCloudRestore =
   /** some files are from an older version, because the save left them out */
   | { kind: "stale-files" };
 
-/** Whether a pull of this volume on this server restored `head`, the HEAD that the
- * hub read in R2 before. The one check before a folder is marked as restored
- * (markRestoredCommand) and the restore is recorded (recordCloudVolumeRestore). */
+/** Whether a pull restored `head`, the HEAD that the hub read in R2 before. */
 export function confirmSbCloudRestore(
   result: Parameters<typeof classifySbCloudResult>[0],
-  expected: {
-    volume_id: string;
-    instance: string;
-    head: { generation: number; snapshot: string };
-  },
+  { generation, snapshot }: { generation: number; snapshot: string },
 ): SbCloudRestore {
-  const { volume_id, instance } = expected;
-  const { generation, snapshot } = expected.head;
   const outcome = classifySbCloudResult(result);
   if (outcome.kind !== "ok") return { kind: "failed", outcome };
   const json = resultJson(result) ?? {};
@@ -365,10 +339,7 @@ export function confirmSbCloudRestore(
   if (hasFiles(json, "stale") || json.stale_incomplete !== undefined) {
     return { kind: "stale-files" };
   }
-  return {
-    kind: "restored",
-    restored: restores.issue({ volume_id, instance, generation, snapshot }),
-  };
+  return { kind: "restored" };
 }
 
 /** Attempts in all, the first included, to open a volume whose key files
@@ -512,8 +483,9 @@ export function describeSbCloudProgress(
  * kept a VM's identity in ~/.cocalc-managed-vm/ssh-host-keys, and anyone
  * with the volume could then impersonate the VM). Run after every restore
  * and before every push of the home volume, as a backstop: the bootstrap of
- * a VM without a home volume keeps its host keys in /etc/ssh. */
-export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f -name '*_host_*' -delete; }`;
+ * a VM without a home volume keeps its host keys in /etc/ssh. Only by the names
+ * that sshd gives them: any other file there is the owner's. */
+export const HOME_SCRUB_COMMAND = `rm -rf -- "$HOME/.cocalc-managed-vm/ssh-host-keys" && { test ! -d "$HOME/.ssh" || find "$HOME/.ssh" -maxdepth 1 -type f \\( -name 'ssh_host_*_key' -o -name 'ssh_host_*_key.pub' \\) -delete; }`;
 
 /** Before the final save at stop: nothing of the user's may write to /home
  * after it is scanned. Run as the VM user (passwordless sudo), over the

@@ -1712,7 +1712,7 @@ export const EXTRAS: SettingsExtras = {
   },
   managed_vm_home_sb_cloud_sha256: {
     name: "Managed VM /home: sb-cloud sha256",
-    desc: "sha256 of the sb-cloud binary the hub may install on managed VMs (64 hex digits). Empty: the pin built into this CoCalc version. Nothing is installed when the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) doesn't match. Set it only after checking the new binary's sha256 against its release.",
+    desc: "sha256 of the sb-cloud binary that the hub may run and install on managed VMs (64 hex digits). Empty: none, so no VM with a cloud /home starts, and one that runs isn't stopped, because its last save can't be confirmed. The same if the hub's binary (COCALC_SB_CLOUD_BINARY or <data>/sb-cloud/sb-cloud) has another sha256. Set it only after checking the new binary's sha256 against its release. Never go back to an older build.",
     default: "",
     valid: (val) =>
       !`${val ?? ""}`.trim() || /^[0-9a-fA-F]{64}$/.test(`${val}`.trim()),

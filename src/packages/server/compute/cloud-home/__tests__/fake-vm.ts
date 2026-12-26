@@ -71,7 +71,8 @@ head = read("head")
 if op == "init":
     write("repo", True); end(0, head=head)
 if not read("repo"): end(1, error="no repository")
-folder = args[-1].replace("//", "/")
+named = dict(zip(args, args[1:]))
+folder = (named.get("--to") or args[-1]).replace("//", "/")
 base = os.path.join(os.environ["HOME"], "base")
 def size():
     return sum(os.path.getsize(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names)
@@ -102,10 +103,11 @@ if op == "push":
     end(0, head=head, summary={"data_added": 7, "total_bytes_processed": size()})
 if op == "pull":
     sys.stderr.write(json.dumps({"phase": "restore", "bytes_done": 5, "bytes_total": 9, "path": "/secret"}) + "\n")
-    shutil.copytree(path(head["snapshot"]), folder, symlinks=True, dirs_exist_ok=True)
+    if os.path.exists(os.path.join(folder, "refuse-me")): end(1, refused="other-version")
+    shutil.copytree(path(named["--rev"]), folder, symlinks=True, dirs_exist_ok=True)
     os.makedirs(os.environ["HOME"], exist_ok=True)
-    open(base, "w").write(head["snapshot"])
-    end(0, head=head, restored=head["snapshot"])
+    open(base, "w").write(named["--rev"])
+    end(0, head=head, restored=named["--rev"])
 end(2, error="usage")
 `;
 
@@ -169,7 +171,11 @@ export class FakeR2 {
   }
   /** the files of the last save */
   get files(): string[] {
-    return this.head ? readdirSync(join(this.dir, this.head.snapshot)) : [];
+    return this.head
+      ? readdirSync(join(this.dir, this.head.snapshot)).filter(
+          (name) => name !== ".ssh",
+        )
+      : [];
   }
   get runs(): Run[] {
     const file = join(this.dir, "runs");
@@ -220,8 +226,9 @@ const mint = (async ({ permission, ttl_seconds, reason }) => {
 /** A new, empty disk with a shell. */
 export class FakeServer implements CloudHomeServer {
   readonly dir = makeDir();
-  /** /home/user */
-  readonly home = join(this.dir, "home");
+  /** /home */
+  readonly homes = join(this.dir, "homes");
+  readonly home = join(this.homes, "user");
   /** the secrets' folder, on tmpfs */
   readonly run = join("/dev/shm", `cloud-home-vm-${randomUUID()}`);
   readonly commands: string[] = [];
@@ -232,6 +239,20 @@ export class FakeServer implements CloudHomeServer {
   /** The connection is lost so many ms after a command began. The command goes on, as
    * on a real VM. */
   dropAfterMs?: number;
+  /** What runs instead of a command: to break a program off at some line */
+  edit: (command: string) => string = (command) => command;
+  /** the server's own note that it has /home */
+  get mark(): any {
+    const file = join(this.dir, "state", "restored-home.json");
+    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+  }
+  /** as if something had changed it */
+  set mark(value: object) {
+    writeFileSync(
+      join(this.dir, "state", "restored-home.json"),
+      JSON.stringify(value),
+    );
+  }
   /** Called before each command: may throw, or answer instead. */
   intercept?: (
     command: string,
@@ -248,9 +269,20 @@ export class FakeServer implements CloudHomeServer {
     readonly volume: FakeR2,
   ) {
     made.push(this.run);
-    mkdirSync(this.home);
+    mkdirSync(this.home, { recursive: true });
     mkdirSync(join(this.dir, "state", "home"), { recursive: true });
+    mkdirSync(join(this.dir, "bin"));
+    // (a container's file system may have no UUID)
+    writeFileSync(
+      join(this.dir, "bin", "findmnt"),
+      "#!/bin/sh\necho uuid-1\n",
+      {
+        mode: 0o755,
+      },
+    );
   }
+  keys = ["ssh-ed25519 AAAA user", "ssh-ed25519 BBBB hub"];
+  sshKeys = async () => this.keys;
   readHead = () => this.volume.readHead();
   install = async () => {
     this.installs.push(Date.now());
@@ -262,7 +294,10 @@ export class FakeServer implements CloudHomeServer {
     writeFileSync(join(this.home, name), text);
   }
   get files(): string[] {
-    return readdirSync(this.home).sort();
+    // (without the VM's SSH keys: they are in every one)
+    return readdirSync(this.home)
+      .filter((name) => name !== ".ssh")
+      .sort();
   }
   /** what /home takes on the disk */
   get homeBytes(): number {
@@ -281,7 +316,10 @@ export class FakeServer implements CloudHomeServer {
       let instead = await this.intercept?.(command);
       // Never run here: it would end the processes of whoever runs the tests.
       // (sbCloudRunCommand ends only the process group that it started itself)
-      const others = command.replace("os.killpg(run.pid, signal.SIGKILL)", "");
+      const others = command
+        .replaceAll("os.killpg(run.pid, signal.SIGKILL)", "")
+        // (vm-restore.ts: as this user, on this server's own folders)
+        .replace(/^sudo -n (?=python3 )[^]*\.cocalc-restore[^]*$/, "");
       if (!instead && /sudo|authorized_keys|kill/i.test(others)) {
         if (!command.includes("quiesce:")) throw new Error("not in a test");
         this.quiesced += 1;
@@ -296,20 +334,22 @@ export class FakeServer implements CloudHomeServer {
           ...instead,
         };
       }
-      const here = command
+      const here = this.edit(command)
         .replaceAll(
           "/usr/local/bin/sb-cloud",
           join(this.volume.dir, "sb-cloud"),
         )
         .replaceAll("/dev/shm/sb-cloud", this.run)
         .replaceAll("/var/lib/sb-cloud", join(this.dir, "state"))
-        .replaceAll("/home/user", this.home);
+        .replaceAll("/home/user", this.home)
+        .replaceAll("/home/.cocalc-", `${this.homes}/.cocalc-`)
+        .replace(/^sudo -n (?=python3 )/, "");
       return await new Promise((resolve) => {
         const child = spawn("sh", ["-c", here], {
           // (to end all that it started)
           detached: true,
           env: {
-            PATH: process.env.PATH,
+            PATH: `${join(this.dir, "bin")}:${process.env.PATH}`,
             HOME: this.home,
             // (as a user's session may have it)
             XDG_CACHE_HOME: join(this.home, ".cache"),

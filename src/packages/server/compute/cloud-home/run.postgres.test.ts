@@ -94,6 +94,49 @@ describe("starting", () => {
     ]);
   });
 
+  test("how long it took, how much it was and where is recorded, for each restore and save", async () => {
+    const { vm, volume, server } = await saved();
+    const next = await nextServer(vm, volume);
+    Object.assign(next, { at: { provider: "nebius", vm_region: "eu-north1" } });
+    expect(await start(next)).toEqual(RESTORED);
+    const { rows } = await getPool().query(
+      `SELECT action, details FROM compute_resource_events
+        WHERE resource_id=$1 AND details->>'took_ms' IS NOT NULL ORDER BY created_at`,
+      [(await volumeOf(vm)).id],
+    );
+    const { home_bytes } = await volumeOf(vm);
+    const took_ms = expect.any(Number);
+    expect(rows).toEqual([
+      {
+        action: "cloud_home_restored",
+        details: { instance: server.instance, took_ms, drive_region: "enam" },
+      },
+      {
+        action: "cloud_home_saved",
+        details: {
+          instance: server.instance,
+          trigger: "timer",
+          took_ms,
+          added_bytes: 7,
+          files_bytes: home_bytes,
+          drive_region: "enam",
+        },
+      },
+      {
+        action: "cloud_home_restored",
+        details: {
+          instance: next.instance,
+          provider: "nebius",
+          vm_region: "eu-north1",
+          took_ms,
+          copy_ms: expect.any(Number),
+          files_bytes: home_bytes,
+          drive_region: "enam",
+        },
+      },
+    ]);
+  });
+
   test("the next server gets all of /home, hidden files and caches too", async () => {
     const { vm, volume, server } = await saved();
     server.write(".cache");
@@ -123,7 +166,10 @@ describe("starting", () => {
     server.write("notes.txt", "changed since");
     const before = server.commands.length;
     expect(await start(server)).toEqual(RESTORED);
-    expect(server.commands).toHaveLength(before);
+    // (it is only asked whether it says the same)
+    expect(server.commands.slice(before)).toEqual([
+      expect.stringContaining('"action":"look"'),
+    ]);
     expect(ops(volume)).toEqual(["init", "push"]);
     expect(readFileSync(join(server.home, "notes.txt"), "utf8")).toBe(
       "changed since",
@@ -180,7 +226,7 @@ describe("starting", () => {
     expect(third.files).toEqual(["notes.txt"]);
   });
 
-  test("the same save may be restored again on the same server", async () => {
+  test("a restore that is done isn't made again to be recorded", async () => {
     const { vm, volume } = await saved();
     const next = await nextServer(vm, volume);
     let looks = 0;
@@ -188,7 +234,7 @@ describe("starting", () => {
     expect(await start(next)).toMatchObject({ kind: "not-yet" });
     next.readHead = () => volume.readHead();
     expect(await start(next)).toEqual(RESTORED);
-    expect(ops(volume).filter((op) => op === "pull")).toHaveLength(2);
+    expect(ops(volume).filter((op) => op === "pull")).toHaveLength(1);
   });
 
   test("progress is told in numbers, without names of files", async () => {
@@ -205,30 +251,31 @@ describe("starting", () => {
     expect(JSON.stringify(next.progress)).not.toContain("secret");
   });
 
-  test("SSH host keys in /home are neither restored nor saved", async () => {
+  test("a server's own SSH keys in /home are neither restored nor saved, and its owner's files are", async () => {
+    const own = ["id_ed25519", "my_host_key", "ssh_host_notes"];
+    const keys = ["ssh_host_rsa_key", "ssh_host_rsa_key.pub"];
     const { vm, volume, server } = await firstServer();
     await start(server);
     await server.shell.run(
-      `mkdir -p "$HOME/.ssh" "$HOME/.cocalc-managed-vm/ssh-host-keys" && touch "$HOME/.ssh/id_ed25519" "$HOME/.ssh/ssh_host_key"`,
+      `mkdir -p "$HOME/.ssh" "$HOME/.cocalc-managed-vm/ssh-host-keys" && cd "$HOME/.ssh" && touch ${[...own, ...keys].join(" ")}`,
     );
     expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     const next = await nextServer(vm, volume);
     await start(next);
-    expect(existsSync(join(next.home, ".ssh", "id_ed25519"))).toBe(true);
+    const inSsh = ({ home }: typeof next) =>
+      readdirSync(join(home, ".ssh")).filter((f) => f !== "authorized_keys");
     for (const server_ of [server, next]) {
-      expect(existsSync(join(server_.home, ".ssh", "ssh_host_key"))).toBe(
-        false,
-      );
+      expect(inSsh(server_)).toEqual(own);
       expect(
         existsSync(join(server_.home, ".cocalc-managed-vm", "ssh-host-keys")),
       ).toBe(false);
     }
     // also if the save has one
     const saved_ = join(volume.dir, volume.head!.snapshot, ".ssh");
-    writeFileSync(join(saved_, "ssh_host_key"), "");
+    for (const key of keys) writeFileSync(join(saved_, key), "");
     const third = await nextServer(vm, volume);
     await start(third);
-    expect(readdirSync(join(third.home, ".ssh"))).toEqual(["id_ed25519"]);
+    expect(inSsh(third)).toEqual(own);
   });
 
   test("the key file that the password opened is remembered for the next run", async () => {
@@ -248,9 +295,13 @@ describe("starting", () => {
     const { vm, volume, server } = await saved();
     await setVolume(vm, "home_bytes=100000000000");
     const next = await nextServer(vm, volume);
-    let room = "109999999999\n0\t/home/user\n";
     next.intercept = (command) =>
-      command.startsWith("df ") ? { stdout: room } : undefined;
+      command.includes('"action":"prepare"')
+        ? {
+            exit_code: 1,
+            stdout: JSON.stringify({ refused: "no-room", room: 109999999999 }),
+          }
+        : undefined;
     const outcome = await start(next);
     expect(outcome).toMatchObject({ kind: "failed" });
     expect((outcome as any).message).toMatch(
@@ -263,10 +314,8 @@ describe("starting", () => {
       restore_failures: 1,
       head_generation: 1,
     });
-    // one byte more is enough, wherever it is
+    await setVolume(vm, "home_bytes=1000");
     const larger = await nextServer(vm, volume);
-    room = "109999999999\n1\n";
-    larger.intercept = next.intercept;
     expect(await start(larger)).toEqual(RESTORED);
     expect(larger.files).toEqual(["notes.txt"]);
   });
@@ -280,13 +329,7 @@ describe("starting", () => {
       kind: "failed",
       message: expect.stringContaining("1000000.0 GB"),
     });
-    const other = await nextServer(vm, volume);
-    other.intercept = (command) =>
-      command.startsWith("df ") ? { stdout: "a lot" } : undefined;
-    expect(await start(other)).toMatchObject({
-      kind: "failed",
-      message: expect.stringContaining("could not be read"),
-    });
+    expect(ops(volume)).toEqual(["init", "push"]);
   });
 
   test("the size is what the files need on a disk, not their length", async () => {
@@ -396,11 +439,22 @@ describe("starting", () => {
     });
     // the next start says the same
     const third = await nextServer(vm, volume);
-    third.intercept = next.intercept;
+    third.intercept = (command) =>
+      command.startsWith("df ")
+        ? { stdout: "50000000000\n0\n" }
+        : command.includes('"action":"prepare"')
+          ? {
+              exit_code: 1,
+              stdout: JSON.stringify({ refused: "no-room", room: 5e10 }),
+            }
+          : undefined;
     expect(await start(third)).toMatchObject({
       kind: "failed",
       message: expect.stringContaining("larger disk"),
     });
+    expect(
+      third.commands.filter((c) => c.includes('"action":"prepare"')),
+    ).toEqual([expect.stringContaining('"needed":50000000001')]);
     // (the room is that of the new server: nothing is known of the old one's)
     expect(await told()).toBeNull();
   });
@@ -507,10 +561,9 @@ describe("starting", () => {
       message: expect.stringMatching(reason),
     });
     expect((await volumeOf(vm)).restored_instance).toBe(server.instance);
-    const marks = (s: FakeServer) =>
-      s.commands.filter((c) => / mark '/.test(c));
-    expect(marks(server)).toHaveLength(1);
-    expect(marks(next)).toHaveLength(0);
+    expect(server.mark).toMatchObject({ instance: server.instance });
+    expect(next.mark).toBeNull();
+    expect(next.files).toEqual([]);
   });
 
   test("a save that is gone or behind in R2 is no empty start", async () => {
@@ -876,6 +929,7 @@ describe("saving", () => {
     const { vm, volume, server } = await saved();
     const before = await volumeOf(vm);
     rmSync(join(server.home, "notes.txt"));
+    rmSync(join(server.home, ".ssh"), { recursive: true });
     // sb-cloud refuses to save it over the files. But if HEAD is empty already (made
     // while the files went, and the hub died before it could record it), sb-cloud says
     // that nothing changed

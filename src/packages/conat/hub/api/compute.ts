@@ -75,6 +75,29 @@ export interface ComputeOrphan {
   metadata: Record<string, any>;
 }
 
+/** A VM's server that nobody may touch before an admin has looked at it */
+export interface HeldComputeServer {
+  vm_id: string;
+  vm_name: string;
+  owner_account_id: string;
+  provider: string;
+  region: string;
+  volume_id: string;
+  /** "deleting": it can't be saved any more */
+  volume_state: string;
+  /** `<vm id>:g<generation>` */
+  instance: string;
+  since: string;
+  /** what on the server isn't as recorded */
+  why: string;
+  /** an admin has said so, and it isn't done yet */
+  decided: "keep" | null;
+  /** by the provider's last answer: then only its disk costs something */
+  off: boolean;
+  /** while it isn't off */
+  usd_per_hour: number | null;
+}
+
 export interface ComputeAgentGrant {
   grant_id: string;
   owner_account_id: string;
@@ -471,6 +494,8 @@ export const compute = {
   revokeAgentGrant: authFirstRequireAccount,
   listOrphans: authFirstRequireAccount,
   resolveOrphan: authFirstRequireAccount,
+  listHeldServers: authFirstRequireAccount,
+  decideHeldServer: authFirstRequireAccount,
 };
 
 export interface ComputeApi
@@ -720,4 +745,21 @@ export interface ComputeApi
     orphan_id: string;
     action: "stop" | "delete" | "ignore";
   }) => Promise<ComputeOrphan>;
+  /** (admins) those of this bay */
+  listHeldServers: (opts: {
+    account_id?: string;
+  }) => Promise<HeldComputeServer[]>;
+  /** (admins) keep: its files are right, and are saved from now on. give-up: nothing on it
+   * is needed, and it is deleted. instance, since and decided are those in the list that the
+   * admin saw: if they aren't the present ones any more, nothing is done */
+  decideHeldServer: (opts: {
+    account_id?: string;
+    browser_id?: string;
+    session_hash?: string;
+    vm_id: string;
+    instance: string;
+    since: string;
+    decided: "keep" | null;
+    decision: "keep" | "give-up";
+  }) => Promise<void>;
 }

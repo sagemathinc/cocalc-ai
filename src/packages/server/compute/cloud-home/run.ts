@@ -12,6 +12,7 @@
 // for a VM at a time, which is up to the caller.
 
 import getLogger from "@cocalc/backend/logger";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import { ComputeWorkLeaseLostError } from "../work-lease";
 import { recordCloudVolumeEventBestEffort } from "./audit";
 import {
@@ -34,6 +35,21 @@ import {
   type SaveWaitsFor,
 } from "./policy";
 import {
+  beginRestore,
+  endGrant,
+  grantRestore,
+  holdServer,
+  hasAnswered,
+  hasHold,
+  holdKeptServerAgain,
+  isHeld,
+  keptSince,
+  nextRestoreNumber,
+  noAnswerSince,
+  openGrant,
+  recordKeptServer,
+} from "./restore-grant";
+import {
   classifySbCloudResult,
   sbCloudBytesAdded,
   CLOUD_HOME_FOLDER,
@@ -46,13 +62,21 @@ import {
 import { ensureSbCloudInstalled } from "./sb-cloud-binary";
 import {
   EARLIER_RUN_EXIT,
-  markRestoredCommand,
   RUN_TIME_OVER_EXIT,
-  sbCloudCommand,
   sbCloudInitCommand,
   sbCloudPushCommand,
   sbCloudRunCommand,
 } from "./vm-commands";
+import {
+  adoptHomeCommand,
+  finishRestoreCommand,
+  lookAtMarkCommand,
+  needsAPerson,
+  parseRestoreAnswer,
+  prepareRestoreCommand,
+  settleRestoreCommand,
+  type RestoreAnswer,
+} from "./vm-restore";
 import { vmSecretsInput } from "./vm-secrets";
 import type { VmShell, VmShellResult } from "./vm-ssh";
 import { getCloudVolumePassword, learnCloudVolumeKeyFile } from "./volume-keys";
@@ -66,17 +90,16 @@ import {
   lookAtCloudVolume,
   parseCloudHomeInstance,
   recordCloudVolumeEmptied,
-  recordCloudVolumeEmptyStart,
   recordCloudVolumeInitialized,
-  recordCloudVolumeRestore,
+  recordCloudVolumeStart,
   recordCloudVolumeRestoreFailure,
   recordCloudVolumeSaveFailure,
   serverMaySaveCloudVolume,
   startCloudVolumeInit,
-  startCloudVolumeRestore,
   startCloudVolumeSave,
   type CloudVolume,
   type CloudVolumeNotInitialized,
+  type RestoreGrant,
   type RestoreResult,
 } from "./volumes";
 import { decideCloudVolumeStart } from "./volume-start";
@@ -98,6 +121,14 @@ export const runSeconds = (timeoutMs: number) =>
 export const EARLIER_RUN = "an earlier save or restore is still running";
 /** a restore looks again after this whether that one has ended */
 const EARLIER_RUN_WAIT_MS = 30_000;
+/** for a step on the server that takes no longer than its disk needs */
+const ANSWER_TIMEOUT_MS = 90_000;
+const ANSWER_SECONDS = 60;
+/** For so long a server that has /home by our records may say nothing before it is held:
+ * the VM isn't ready, so nobody pays for it. */
+const NO_ANSWER_MS = 30 * 60_000;
+/** One that is being restored has more: an earlier run may still copy all the files. */
+const NO_RESTORE_MS = RESTORE_TIMEOUT_MS + 60 * 60_000;
 
 /** One server of a VM. */
 export interface CloudHomeServer {
@@ -110,11 +141,15 @@ export interface CloudHomeServer {
   /** Aborted (also for the shell) once a restore isn't wanted any more: that is no
    * failure of it */
   signal?: AbortSignal;
+  /** the VM's present SSH keys, for the restored /home */
+  sshKeys: () => Promise<string[]>;
   /** others only in tests */
   readHead?: typeof readCloudVolumeHeadOnHub;
   mint?: typeof mintCloudVolumeCredentials;
   install?: typeof ensureSbCloudInstalled;
   limits?: typeof cloudHomeLimits;
+  /** where it runs, for the record of how long restores and saves take */
+  at?: { provider: string; vm_region: string };
 }
 
 const text = (err: unknown) => `${(err as Error)?.message ?? err}`;
@@ -155,20 +190,23 @@ async function onVm(
   return r.stdout;
 }
 
-/** One sb-cloud run on the VM. `command` is built last, so that the permit it is
- * built from isn't used up if the credential can't be had. */
+/** One sb-cloud run on the VM, for at most so many seconds. `command` is built last, so
+ * that the permit it is built from isn't used up if the credential can't be had. */
 async function runSbCloud(
   server: CloudHomeServer,
   volume: CloudVolume,
-  command: () => string,
+  command: (seconds: number) => string,
   {
     reason,
     permission,
     timeoutMs,
+    ranAs = (result) => result,
   }: {
     reason: CloudHomeCredentialReason;
     permission: "object-read-only" | "object-read-write";
     timeoutMs: number;
+    /** sb-cloud's own result, if `command` prints more than that */
+    ranAs?: (result: VmShellResult) => VmShellResult | undefined;
   },
 ): Promise<VmShellResult> {
   const { r2, shell, mint = mintCloudVolumeCredentials } = server;
@@ -192,27 +230,15 @@ async function runSbCloud(
     const { account_id } = r2;
     // (what comes before it is part of its time)
     const left = Math.max(1, end - Date.now());
-    const result = await shell.run(
-      sbCloudRunCommand(role, command(), runSeconds(left)),
-      {
-        stdin: vmSecretsInput({ account_id, credentials, password }),
-        timeoutMs: left,
-        onStderr: progressListener(server),
-      },
-    );
-    await learnCloudVolumeKeyFile(volume, result);
-    const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
-    switch (result.exit_code) {
-      case EARLIER_RUN_EXIT:
-        throw new Error(EARLIER_RUN);
-      case RUN_TIME_OVER_EXIT:
-      case 128: // (the hub's own limit)
-        throw new Error(`it took longer than ${minutes} min`);
-      case 137: // (SIGKILL)
-        throw new Error(
-          "it was ended on the server, probably because no memory was left",
-        );
-    }
+    const result = await shell.run(command(runSeconds(left)), {
+      stdin: vmSecretsInput({ account_id, credentials, password }),
+      timeoutMs: left,
+      onStderr: progressListener(server),
+    });
+    const ran = ranAs(result);
+    if (ran) await learnCloudVolumeKeyFile(volume, ran);
+    checkEnd(result, timeoutMs);
+    if (ran) checkEnd(ran, timeoutMs);
     return result;
   } finally {
     await retireCloudVolumeCredentials({
@@ -220,6 +246,22 @@ async function runSbCloud(
       parent_access_key_id: r2.parent_access_key_id,
       ...about,
     });
+  }
+}
+
+/** Throws if it was ended before it had a result. */
+function checkEnd({ exit_code }: VmShellResult, timeoutMs: number) {
+  const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
+  switch (exit_code) {
+    case EARLIER_RUN_EXIT:
+      throw new Error(EARLIER_RUN);
+    case RUN_TIME_OVER_EXIT:
+    case 128: // (the hub's own limit)
+      throw new Error(`it took longer than ${minutes} min`);
+    case 137: // (SIGKILL)
+      throw new Error(
+        "it was ended on the server, probably because no memory was left",
+      );
   }
 }
 
@@ -258,26 +300,32 @@ function explain(outcome: SbCloudOutcome): string {
   }
 }
 
+const OTHER_SAVE =
+  "/home was saved from somewhere else meanwhile. Start the VM again";
+
 const notAsRecorded = (what: string) =>
   `the saved /home isn't as it was recorded (${what}), so support has to look at it. Nothing was deleted`;
 
+type ServerName = Pick<CloudHomeServer, "instance" | "at">;
+
 async function audit(
-  { instance }: CloudHomeServer,
+  { instance, at }: ServerName,
   volume_id: string,
   action:
     | "cloud_home_restored"
     | "cloud_home_restore_failed"
     | "cloud_home_saved"
-    | "cloud_home_save_failed",
+    | "cloud_home_save_failed"
+    | "cloud_home_server_held",
   details: Record<string, string | number | boolean | null> = {},
 ) {
-  const failed = action.endsWith("_failed");
+  const failed = /_(failed|held)$/.test(action);
   await recordCloudVolumeEventBestEffort({
     volume_id,
     action,
     status: failed ? "failure" : "success",
     sampled: details.trigger === "timer",
-    details: { instance, ...details },
+    details: { instance, ...at, ...details },
   });
   if (failed) logger.warn(action, { volume_id, instance, ...details });
 }
@@ -307,15 +355,30 @@ export async function restoreCloudHome(
   const { volume, vm } = await lookAtCloudVolume({ id, instance });
   // (first: what is true of an old server is no answer for the VM any more)
   if (!volume || !vm.wanted) return { kind: "superseded" };
-  if (serverMaySaveCloudVolume(volume, instance)) return { kind: "restored" };
+  if (isHeld(volume, instance))
+    return { kind: "failed", message: HELD_SERVER_MESSAGE };
+  if (hasHold(volume, instance)) {
+    return await adoptHome(server, volume);
+  }
+  if (serverMaySaveCloudVolume(volume, instance)) {
+    return await confirmHome(server, volume);
+  }
   if (volume.restore_failed_instance === instance) {
     return { kind: "failed", message: volume.error ?? "it failed before" };
   }
   try {
-    const outcome = await restore(server, volume);
-    if (outcome.kind === "failed") throw new Error(outcome.message);
+    const began = Date.now();
+    const copied: Copied = {};
+    const outcome = await restore(server, volume, copied);
+    if (outcome.kind === "failed" && outcome.message !== HELD_SERVER_MESSAGE) {
+      throw new Error(outcome.message);
+    }
     if (outcome.kind === "restored") {
-      await audit(server, volume.id, "cloud_home_restored");
+      await audit(server, volume.id, "cloud_home_restored", {
+        ...copied,
+        took_ms: Date.now() - began,
+        drive_region: volume.region,
+      });
     }
     return outcome;
   } catch (err) {
@@ -323,10 +386,11 @@ export async function restoreCloudHome(
     if (server.signal?.aborted) return { kind: "superseded" };
     if ((err as Error)?.message === EARLIER_RUN) {
       // (that of a hub that was restarted since. It ends in its time)
-      return {
-        kind: "not-yet",
-        retry_at: new Date(Date.now() + EARLIER_RUN_WAIT_MS),
-      };
+      const since = await noAnswerSince(volume.id, instance);
+      if (!since) return { kind: "superseded" };
+      if (Date.now() - since.valueOf() < NO_RESTORE_MS) {
+        return notYet(EARLIER_RUN_WAIT_MS);
+      }
     }
     const message = `Restoring /home failed: ${text(err)}`;
     const failures = await recordCloudVolumeRestoreFailure(
@@ -342,13 +406,251 @@ export async function restoreCloudHome(
   }
 }
 
-async function restore(
+const notYet = (ms: number): RestoreOutcome => ({
+  kind: "not-yet",
+  retry_at: new Date(Date.now() + ms),
+});
+
+/** One command of vm-restore.ts that is over in seconds. Undefined if nobody knows what
+ * it did. */
+async function askServer(
+  { shell, instance }: CloudHomeServer,
+  command: string,
+): Promise<RestoreAnswer | undefined> {
+  try {
+    const result = await shell.run(command, { timeoutMs: ANSWER_TIMEOUT_MS });
+    const answer = parseRestoreAnswer(result);
+    if (answer && !answer.error) return answer;
+    logger.warn("cloud /home: no answer from a server", {
+      instance,
+      exit_code: result.exit_code,
+      error: answer?.error,
+    });
+  } catch (err) {
+    if (err instanceof ComputeWorkLeaseLostError) throw err;
+    logger.warn("cloud /home: a server didn't answer", {
+      instance,
+      err: text(err),
+    });
+  }
+}
+
+/** A server that may have /home gave no usable answer. It is waited for, but not without
+ * end: then it is held. */
+async function noAnswer(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+): Promise<"wait" | "held" | "superseded"> {
+  const { instance } = server;
+  const since = await noAnswerSince(volume.id, instance);
+  if (!since) return "superseded";
+  // (nothing is copied any more on one that an admin keeps)
+  const limit =
+    openGrant(volume, instance) && !hasHold(volume, instance)
+      ? NO_RESTORE_MS
+      : NO_ANSWER_MS;
+  if (Date.now() - since.valueOf() < limit) return "wait";
+  await hold(server, volume, "no-answer");
+  return "held";
+}
+
+const afterNoAnswer = async (
+  server: CloudHomeServer,
+  volume: CloudVolume,
+): Promise<RestoreOutcome> => {
+  switch (await noAnswer(server, volume)) {
+    case "wait":
+      return notYet(EARLIER_RUN_WAIT_MS);
+    case "held":
+      return { kind: "failed", message: HELD_SERVER_MESSAGE };
+    case "superseded":
+      return { kind: "superseded" };
+  }
+};
+
+/** What the owner reads while nobody may touch the server. */
+export const HELD_SERVER_MESSAGE =
+  "CoCalc couldn't confirm that the files on this VM's server are as it has recorded them, so nothing on it was changed. CoCalc's admins have been told and will look at it. The server is switched off meanwhile, with its disk as it is, and isn't charged then";
+
+/** Nobody touches the server any more before a person has looked: its files may be the
+ * only copy of something. */
+async function hold(
+  server: ServerName,
+  volume: CloudVolume,
+  why: string,
+): Promise<RestoreOutcome> {
+  const { instance } = server;
+  if (!(await holdServer(volume.id, instance, why))) {
+    return { kind: "superseded" };
+  }
+  await tellOfHold(server, volume, why);
+  return { kind: "failed", message: HELD_SERVER_MESSAGE };
+}
+
+/** An admin keeps the files of this server, but it hasn't said within the time for that
+ * that it has marked them: it is held again. */
+export async function holdAgainIfTooLate(
+  server: ServerName,
+  volume: CloudVolume,
+): Promise<boolean> {
+  const { instance } = server;
+  const since = keptSince(volume, instance);
+  if (!since || Date.now() - since.valueOf() < NO_ANSWER_MS) return false;
+  const why = "no-answer";
+  if (!(await holdKeptServerAgain(volume.id, instance, since, why))) {
+    return false;
+  }
+  await tellOfHold(server, volume, why);
+  return true;
+}
+
+async function tellOfHold(
+  server: ServerName,
+  volume: CloudVolume,
+  why: string,
+) {
+  const { instance } = server;
+  // (another subject: the same one is sent only once a day)
+  const again = hasHold(volume, instance) ? " again, after 'keep'" : "";
+  await audit(server, volume.id, "cloud_home_server_held", { why });
+  void adminAlert({
+    subject: `A VM's server is held${again}: its /home isn't as recorded (${instance})`,
+    body: `What the server ${instance} says about its /home doesn't agree with the row of its volume ${volume.id}: "${why}". Nothing on it was touched, and it isn't deleted, only switched off. Its owner isn't charged for it then. Somebody has to look: see "A held server" in docs/managed-vm-cloud-home.md.`,
+    dedupMinutes: 24 * 60,
+    dedupBySubject: true,
+  });
+}
+
+/** This server has /home by the hub's records. It must say the same: if it doesn't, that
+ * is never a reason to restore over what is there. */
+async function confirmHome(
   server: CloudHomeServer,
   volume: CloudVolume,
 ): Promise<RestoreOutcome> {
+  const { instance } = server;
+  const answer = await askServer(
+    server,
+    lookAtMarkCommand(
+      onServerOf(volume, instance, volume.restore_started_snapshot),
+      ANSWER_SECONDS,
+    ),
+  );
+  if (answer?.state === "finished") {
+    if (volume.no_answer) await hasAnswered(volume.id, instance);
+    return { kind: "restored" };
+  }
+  if (answer?.refused) return await hold(server, volume, answer.refused);
+  return await afterNoAnswer(server, volume);
+}
+
+/** An admin has looked: /home/user is right as it is. */
+export async function adoptHome(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+): Promise<RestoreOutcome> {
+  const { instance } = server;
+  const answer = await askServer(
+    server,
+    adoptHomeCommand(
+      {
+        ...onServerOf(volume, instance, volume.restore_started_snapshot),
+        number: volume.restore_number,
+      },
+      ANSWER_SECONDS,
+    ),
+  );
+  if (answer?.state !== "finished") return await afterNoAnswer(server, volume);
+  return (await recordKeptServer(volume.id, instance))
+    ? { kind: "restored" }
+    : { kind: "superseded" };
+}
+
+const onServerOf = (
+  { id, role, bucket, key_file }: CloudVolume,
+  instance: string,
+  snapshot: string | null,
+) => ({ volume: { id, role, bucket, keyFile: key_file }, instance, snapshot });
+
+/** How the last step of an earlier try ended, once nothing can change that any more:
+ * - recorded: this server has /home, and the volume's row says so now
+ * - not-restored: it hasn't, and there is nothing on it to save
+ * - held
+ * - unknown: not to be found out now */
+export type SettledRestore =
+  | { kind: "none" | "recorded" | "not-restored" | "held" | "unknown" }
+  | {
+      kind: "not-recorded";
+      because: Exclude<RestoreResult, { kind: "recorded" }>;
+    };
+
+export async function settleRestore(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+  opts: { stopping?: boolean } = {},
+): Promise<SettledRestore> {
+  const { instance } = server;
+  const { id } = volume;
+  const grant = openGrant(volume, instance);
+  if (!grant) return { kind: "none" };
+  const number = await nextRestoreNumber(id, grant);
+  // (another worker has found it out)
+  if (number === undefined) return { kind: "unknown" };
+  const answer = await askServer(
+    server,
+    settleRestoreCommand(
+      { ...onServerOf(volume, instance, grant.snapshot), number },
+      ANSWER_SECONDS,
+    ),
+  );
+  switch (answer?.state) {
+    case "finished":
+      await hasAnswered(id, instance);
+      return await recordStart(server, volume, grant, opts);
+    case "not-exchanged":
+      await hasAnswered(id, instance);
+      await endGrant(id, grant);
+      return { kind: "not-restored" };
+  }
+  if (answer?.refused && needsAPerson(answer.refused)) {
+    await hold(server, volume, answer.refused);
+    return { kind: "held" };
+  }
+  const held = (await noAnswer(server, volume)) === "held";
+  return { kind: held ? "held" : "unknown" };
+}
+
+async function recordStart(
+  { readHead = readCloudVolumeHeadOnHub }: CloudHomeServer,
+  { id }: CloudVolume,
+  grant: RestoreGrant,
+  opts: { stopping?: boolean } = {},
+): Promise<SettledRestore> {
+  const because = await recordCloudVolumeStart(id, grant, readHead, opts);
+  if (because.kind === "recorded") return because;
+  // Unknown: asked again later. Superseded: a stop goes on from here. Anything else won't
+  // change, and the VM never became ready with this server.
+  if (because.kind === "not-recorded" && because.reason !== "superseded") {
+    await endGrant(id, grant);
+  }
+  return { kind: "not-recorded", because };
+}
+
+const inTurn = (command: () => string) => (seconds: number) =>
+  sbCloudRunCommand("home", command(), seconds);
+
+/** What the long half did, if this try had to do it. */
+interface Copied {
+  copy_ms?: number;
+  files_bytes?: number | null;
+}
+
+async function restore(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+  copied: Copied,
+): Promise<RestoreOutcome> {
   const { instance, readHead = readCloudVolumeHeadOnHub } = server;
-  const { id, role, bucket } = volume;
-  const vmId = parseCloudHomeInstance(instance).vm_id;
+  const { id } = volume;
   const failed = (message: string) => ({ kind: "failed", message }) as const;
   /** what to do about any answer but the one that was needed */
   const otherwise = async (
@@ -364,9 +666,13 @@ async function restore(
       case "problem":
         return failed(notAsRecorded(answer.problem));
       case "not-recorded":
-        return answer.reason === "superseded"
-          ? { kind: "superseded" }
-          : failed(notAsRecorded(answer.reason));
+        switch (answer.reason) {
+          case "superseded":
+            return { kind: "superseded" };
+          case "head-mismatch":
+            return failed(OTHER_SAVE);
+        }
+        return failed(notAsRecorded(answer.reason));
       case "init":
       case "decide-again":
         return { kind: "not-yet" };
@@ -381,6 +687,23 @@ async function restore(
     }
     return { kind: "not-yet", retry_at: paused_until };
   };
+  const settled = async (
+    end: SettledRestore,
+  ): Promise<RestoreOutcome | undefined> => {
+    switch (end.kind) {
+      case "recorded":
+        return { kind: "restored" };
+      case "held":
+        return failed(HELD_SERVER_MESSAGE);
+      case "not-recorded":
+        return await otherwise(end.because);
+      case "unknown":
+        return notYet(EARLIER_RUN_WAIT_MS);
+    }
+  };
+  const before = await settled(await settleRestore(server, volume));
+  if (before) return before;
+
   const { install = ensureSbCloudInstalled } = server;
   await install(server.shell);
 
@@ -389,11 +712,16 @@ async function restore(
     const start = await startCloudVolumeInit(id, instance, readHead);
     if (start.kind !== "permitted") return await otherwise(start);
     const created = classifySbCloudResult(
-      await runSbCloud(server, volume, () => sbCloudInitCommand(start.init), {
-        reason: "start",
-        permission: "object-read-write",
-        timeoutMs: INIT_TIMEOUT_MS,
-      }),
+      await runSbCloud(
+        server,
+        volume,
+        inTurn(() => sbCloudInitCommand(start.init)),
+        {
+          reason: "start",
+          permission: "object-read-write",
+          timeoutMs: INIT_TIMEOUT_MS,
+        },
+      ),
     );
     if (created.kind !== "ok") return failed(explain(created));
     const recorded = await recordCloudVolumeInitialized(start.init, readHead);
@@ -405,87 +733,120 @@ async function restore(
   }
 
   const room = await roomForHome(server);
-  // (its disk may already have what an earlier try restored)
-  switch (
-    await startCloudVolumeRestore(id, instance, head?.snapshot ?? null, room)
-  ) {
+  const snapshot = head?.snapshot ?? null;
+  const grant = await beginRestore(id, instance, snapshot, room);
+  switch (grant) {
     case "superseded":
       return { kind: "superseded" };
+    case "open":
+      return { kind: "not-yet" };
     case "other-version":
-      return failed(
-        "/home was saved from somewhere else meanwhile, so this server may have files of an older version. Start the VM again",
-      );
+      return failed(OTHER_SAVE);
   }
+  const began = Date.now();
+  const wrong = await prepare(server, volume, grant, head);
+  if (head) {
+    copied.copy_ms = Date.now() - began;
+    copied.files_bytes = homeBytesOf(volume, head);
+  }
+  if (wrong === HELD_SERVER_MESSAGE) return failed(HELD_SERVER_MESSAGE);
+  if (wrong) return failed(wrong);
+  await hasAnswered(id, instance);
 
-  const finish = async (
-    record: () => Promise<RestoreResult>,
-  ): Promise<RestoreOutcome> => {
-    await onVm(server, HOME_SCRUB_COMMAND, "remove SSH host keys from /home");
-    await onVm(
-      server,
-      markRestoredCommand({ role, name: id, vmId, instance }),
-      "mark /home as restored",
-    );
-    const recorded = await record();
-    return recorded.kind === "recorded"
-      ? { kind: "restored" }
-      : await otherwise(recorded);
-  };
-  if (!head) {
-    return await finish(() =>
-      recordCloudVolumeEmptyStart(id, instance, readHead),
-    );
-  }
-
-  const home_bytes = homeBytesOf(volume, head);
-  if (home_bytes !== null) {
-    if (room === null) {
-      return failed("the free space on the disk could not be read");
-    }
-    const needed = bytesNeeded(home_bytes);
-    if (needed > room) {
-      const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
-      return failed(
-        `the saved files have ${gb(home_bytes)} and need a disk with room for ${gb(needed)}, but this server's has ${gb(room)}. Nothing was restored. Start the VM with a larger disk`,
-      );
-    }
-  }
-  const result = await runSbCloud(
+  if (!(await grantRestore(id, grant))) return { kind: "superseded" };
+  const answer = await askServer(
     server,
-    volume,
-    () =>
-      sbCloudCommand({
-        op: "pull",
-        role,
-        bucket,
-        name: id,
-        vmId,
-        keyFile: volume.key_file,
-        fits: home_bytes !== null,
-      }),
-    {
+    finishRestoreCommand(
+      { ...onServerOf(volume, instance, snapshot), number: grant.number },
+      ANSWER_SECONDS,
+    ),
+  );
+  if (answer?.refused && needsAPerson(answer.refused)) {
+    return await hold(server, volume, answer.refused);
+  }
+  // (what happened there is found out before anything else is done)
+  if (answer?.state !== "finished") return notYet(5_000);
+  return (await settled(await recordStart(server, volume, grant)))!;
+}
+
+/** The long half: all of the save in a folder of its own. Returns why not. */
+async function prepare(
+  server: CloudHomeServer,
+  volume: CloudVolume,
+  { instance, snapshot, number }: RestoreGrant,
+  head: { generation: number; snapshot: string } | undefined,
+): Promise<string | undefined> {
+  const home_bytes = head ? homeBytesOf(volume, head) : null;
+  const needed = home_bytes === null ? null : bytesNeeded(home_bytes);
+  const keys = await server.sshKeys();
+  const command = (seconds: number) =>
+    prepareRestoreCommand(
+      { ...onServerOf(volume, instance, snapshot), number },
+      { keys, needed, seconds },
+    );
+  const pullOf = (result: VmShellResult): VmShellResult | undefined => {
+    const pull = parseRestoreAnswer(result)?.pull;
+    return pull && { ...result, ...pull };
+  };
+  let result: VmShellResult;
+  if (head) {
+    result = await runSbCloud(server, volume, command, {
       reason: "start",
       permission: "object-read-only",
       timeoutMs: RESTORE_TIMEOUT_MS,
-    },
-  );
-  const pulled = confirmSbCloudRestore(result, {
-    volume_id: id,
-    instance,
-    head,
-  });
+      ranAs: pullOf,
+    });
+  } else {
+    const timeoutMs = INIT_TIMEOUT_MS;
+    result = await server.shell.run(command(runSeconds(timeoutMs)), {
+      timeoutMs,
+    });
+    checkEnd(result, timeoutMs);
+  }
+  const answer = parseRestoreAnswer(result);
+  if (!answer) {
+    return `the server gave no result: ${result.stderr.trim().slice(-300)}`;
+  }
+  const { refused, error } = answer;
+  if (error) return error;
+  switch (refused) {
+    case undefined:
+      break;
+    case "newer":
+      // (another worker is at it)
+      throw new Error(EARLIER_RUN);
+    case "no-room": {
+      const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
+      return `the saved files have ${gb(home_bytes!)} and need a disk with room for ${gb(needed!)}, but this server's has ${gb(answer.room ?? 0)}. Nothing was restored. Start the VM with a larger disk`;
+    }
+    case "not-plain":
+      return "/home/user on this server isn't a plain folder";
+    default:
+      if (!needsAPerson(refused)) return refused;
+      await hold(server, volume, refused);
+      return HELD_SERVER_MESSAGE;
+  }
+  if (answer.programs) {
+    logger.info("cloud /home: programs ran before /home was there", {
+      instance,
+      programs: answer.programs,
+    });
+  }
+  const pull = pullOf(result);
+  if (!pull || !head) {
+    // (nothing to restore, or an earlier try had it all)
+    return answer.state === "ready" ? undefined : "nothing was restored";
+  }
+  const pulled = confirmSbCloudRestore(pull, head);
   switch (pulled.kind) {
     case "failed":
-      return failed(explain(pulled.outcome));
+      return explain(pulled.outcome);
     case "other-version":
-      return failed("another version than the last save was restored");
+      return "another version than the last save was restored";
     case "stale-files":
-      return failed("some files were restored from an older save");
+      return "some files were restored from an older save";
   }
-  const { restored } = pulled;
-  return await finish(() =>
-    recordCloudVolumeRestore({ id, instance, restored }, readHead),
-  );
+  if (answer.state !== "ready") return "the restored files aren't complete";
 }
 
 /** What /home takes on the disk. (Files that go away meanwhile don't matter.) */
@@ -660,7 +1021,7 @@ export async function saveCloudHome(
     const result = await runSbCloud(
       server,
       volume,
-      () => sbCloudPushCommand(start),
+      inTurn(() => sbCloudPushCommand(start)),
       {
         reason: trigger === "stop" ? "stop" : "refresh",
         permission: "object-read-write",
@@ -684,20 +1045,32 @@ export async function saveCloudHome(
       await countUnconfirmedPush(id, instance, bytes_added);
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
+    const files_bytes = await sizeOfHome(
+      server,
+      volume,
+      outcome.head,
+      timeLeft(),
+    );
     const saved = await confirmCloudVolumeSave(
       start,
       {
         reported: outcome.head,
         unchanged: outcome.unchanged,
         bytes_added,
-        home_bytes: await sizeOfHome(server, volume, outcome.head, timeLeft()),
+        home_bytes: files_bytes,
         duration_ms,
         by_owner: trigger === "owner",
       },
       readHead,
     );
     if (saved.kind === "saved") {
-      await audit(server, id, "cloud_home_saved", { trigger });
+      await audit(server, id, "cloud_home_saved", {
+        trigger,
+        took_ms: duration_ms,
+        added_bytes: outcome.unchanged ? 0 : bytes_added,
+        files_bytes,
+        drive_region: volume.region,
+      });
       return saved;
     }
     await countUnconfirmedPush(id, instance, bytes_added);

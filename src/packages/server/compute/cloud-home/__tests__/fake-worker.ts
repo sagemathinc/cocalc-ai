@@ -110,8 +110,12 @@ export let cloud: FakeProvider;
 /** what the hub does to let users in, by generation */
 export let letIn: number[] = [];
 let configured = true;
+/** false: the site setting that names the allowed build of sb-cloud is empty */
+let buildAllowed = true;
+export const allowBuild = (value: boolean) => (buildAllowed = value);
 export const setConfigured = (value: boolean) => (configured = value);
 export const alerts: string[] = [];
+export const alertTexts: string[] = [];
 let lostSsh = false;
 export const loseSsh = () => (lostSsh = true);
 /** once, while a start prepares /home */
@@ -203,13 +207,17 @@ jest.mock("../../provider", () => ({
     await mockStep("(deleted)");
     return result;
   },
-  // (only before its delete, which then needs no answer about the end of the run)
+  // (only of a held server, or before its delete, which then needs no answer about the end
+  //  of the run)
   stopProviderComputeVm: async (vm: any) => {
-    if (vm.desired_state !== "deleted") {
+    const held =
+      (await jest.requireActual("../lifecycle").holdOfServer(vm)) === "held";
+    if (vm.desired_state !== "deleted" && !held) {
       await mockNever("a stop that keeps the disk")();
     }
-    if (cloud.stopFails) throw new Error("the stop is refused");
     const machine = cloud.of(vm);
+    if (machine) cloud.calls.push("stop");
+    if (cloud.stopFails) throw new Error("the stop is refused");
     if (machine) machine.status = "stopped";
     return true;
   },
@@ -226,7 +234,9 @@ jest.mock("../../provider", () => ({
   ensureProviderComputePublicAddressAttached: async () => {},
   releaseProviderComputePublicAddress: async () => {},
   getProviderComputePublicEgressBytes: async () => 0,
-  setProviderComputeMachineType: async () => {},
+  setProviderComputeMachineType: async () => {
+    cloud.calls.push("machine type");
+  },
   ensureProviderComputeSshAccess: async (vm: any) => {
     await mockStep("let users in");
     letIn.push(vm.instance_generation);
@@ -281,7 +291,12 @@ jest.mock("../buckets", () => ({
 }));
 jest.mock("../hub-head", () => ({
   ...jest.requireActual("../hub-head"),
-  readCloudVolumeHeadOnHub: async () => await r2.readHead(),
+  readCloudVolumeHeadOnHub: async (volume: any) =>
+    buildAllowed
+      ? await r2.readHead()
+      : await jest
+          .requireActual("../hub-head")
+          .readCloudVolumeHeadOnHub(volume),
 }));
 jest.mock("../credentials", () => ({
   ...jest.requireActual("../credentials"),
@@ -292,7 +307,10 @@ jest.mock("../credentials", () => ({
 }));
 jest.mock("../sb-cloud-binary", () => ({
   ...jest.requireActual("../sb-cloud-binary"),
-  pinnedSbCloudBinary: async () => ({}),
+  pinnedSbCloudBinary: async () =>
+    buildAllowed
+      ? {}
+      : await jest.requireActual("../sb-cloud-binary").pinnedSbCloudBinary(),
   ensureSbCloudInstalled: async () => {},
 }));
 jest.mock("../../vm-ssh-identity", () => ({
@@ -346,8 +364,9 @@ jest.mock("@cocalc/server/cloud/dns", () => ({
 }));
 jest.mock("@cocalc/server/messages/admin-alert", () => ({
   __esModule: true,
-  default: async ({ subject }: any) => {
+  default: async ({ subject, body }: any) => {
     alerts.push(subject);
+    alertTexts.push(body);
   },
 }));
 jest.mock("@cocalc/database/settings/server-settings", () => {
@@ -411,6 +430,7 @@ beforeEach(() => {
   cloud = new FakeProvider();
   letIn = [];
   configured = true;
+  buildAllowed = true;
   lostSsh = false;
   duringPlacement = undefined;
   unanswered.clear();

@@ -57,13 +57,15 @@ import {
   deleteCloudVolumeOfDeletedVm,
   deleteCloudVolumesOfAccount,
 } from "./deletion-request";
+import { beginRestore, grantRestore } from "./restore-grant";
 import {
   cloudHomeInstance,
   ensureCloudVolume,
-  recordCloudVolumeEmptyStart,
   recordCloudVolumeInitialized,
+  recordCloudVolumeStart,
   startCloudVolumeInit,
   startCloudVolumeSave,
+  type RestoreGrant,
 } from "./volumes";
 import { sbCloudInitCommand } from "./vm-commands";
 
@@ -161,9 +163,9 @@ async function makeHome(owner?: string): Promise<Home> {
   expect(await recordCloudVolumeInitialized(start.init, empty)).toEqual(
     recorded,
   );
-  expect(await recordCloudVolumeEmptyStart(id, instance, empty)).toEqual(
-    recorded,
-  );
+  const grant = (await beginRestore(id, instance, null)) as RestoreGrant;
+  expect(await grantRestore(id, grant)).toBe(true);
+  expect(await recordCloudVolumeStart(id, grant, empty)).toEqual(recorded);
   return { ...vm, id };
 }
 const setVm = (vm: string, set: string) =>

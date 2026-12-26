@@ -37,32 +37,28 @@ nobody sees the choice, and the hub's log says why.
 
 It can't be changed later: a VM is created with it or without it.
 
-## Before anything runs sb-cloud
+## The build of sb-cloud
 
-**The pinned build is not yet the one the code needs.** `SB_CLOUD_SHA256` is the
-build of sagebrush-agent `2a7cff2`. It lacks these flags and checks:
+No build is part of CoCalc, and no build is pinned yet; a site names one in its settings.
+An operator
 
-| Missing in the pinned build                            | Until the pin moves                                                |
-| ------------------------------------------------------ | ------------------------------------------------------------------ |
-| `push --fail-on-empty`, `push --fail-on-skip`          | every push is refused (exit 2) and saves nothing                   |
-| `key_problem`                                          | a wrong password is a general error, like any other failure        |
-| `key_file`, `SBCLOUD_KEY_FILE`                         | a volume with many key files can take minutes to open              |
-| the check for a HEAD that names an incomplete snapshot | that HEAD problem isn't reported (other HEAD problems are: exit 5) |
+1. puts the binary on the disk of every hub (`<data>/sb-cloud/sb-cloud`, or the path in
+   `COCALC_SB_CLOUD_BINARY`);
+2. sets `managed_vm_home_sb_cloud_sha256` to its sha256, after comparing that with the
+   release of the tool.
 
-Its checksum can't be verified independently either: nobody can rebuild that exact
-file. The new pin must come from a reproducible build of the tool, with the
-checksum committed in the tool's repository. The same goes for a site that
-overrides the binary (`managed_vm_home_sb_cloud_sha256`).
+A hub installs it on VMs and runs it itself only if the two agree. If they don't, or the
+setting is empty, no VM with a cloud `/home` starts. One that runs goes on being saved with
+the build that it has, but the hub can't confirm those saves. So it isn't stopped, nothing
+on it is deleted, and admins are told once a day for each hub. Once the setting is right
+again, all of that goes on by itself.
 
-Until the pin moves to a build with all of these, nothing that a production or
-staging site can reach may run sb-cloud. The worker's steps run it only for a VM with
-a cloud /home (`cloudHomeEnabled`), and no maintenance task runs it. So nothing may
-create such a VM before. As part of moving the pin:
+The build must know `push --fail-on-empty`, `push --fail-on-skip`, `pull --rev` and
+`pull --record-as`, and report `key_problem` and `key_file`. An older one refuses what it
+doesn't know, and changes nothing.
 
-- record the real `--json` output of that very binary as test fixtures, and test
-  the parser in `sb-cloud.ts` against them: `head`, `summary.data_added`,
-  `skipped_total`, `refused`, `key_problem`;
-- remove the notes about the old build in `sb-cloud.ts` and `sb-cloud-binary.ts`.
+**Never go back to an older build.** Once a server has restored its `/home` with
+`--record-as`, only builds that know this option can save it.
 
 ## Buckets
 
@@ -138,11 +134,11 @@ Pull and push:
 - A volume that was ever saved, or may have been: push only after a pull on this
   server finished and was checked (next point). If a pull failed or was stopped,
   pull again; never push.
-- Mark a folder as restored (`markRestoredCommand`) only if
-  `confirmSbCloudRestore` says so: the pull ended with exit 0, both its `head`
-  and its `restored` are the version that the hub read in R2 before, and no file
-  was restored at an older version (`stale`, `stale_total`, `stale_incomplete`).
-  The restore can't be recorded without its answer (`recordCloudVolumeRestore`).
+- Files are restored into a new folder, never into `/home/user`. It may take the place of
+  `/home/user` only if `confirmSbCloudRestore` says so: the pull ended with exit 0, both
+  its `head` and its `restored` are the version that the hub read in R2 before, and no file
+  was restored at an older version (`stale`, `stale_total`, `stale_incomplete`), and only
+  with a grant ([How a restore ends](#how-a-restore-ends)).
 - A volume that was never saved has nothing to pull: see
   [The first save](#the-first-save).
 - Every push has `--fail-on-empty` and `--fail-on-skip`. Never use `--force`,
@@ -248,13 +244,11 @@ what a VM reports. The volume's row in the database of the VM's owning bay
   that restored the volume may save it, and only its latest push counts. Call it only
   for a push whose outcome is `ok`.
 - Which save a server starts from, or that it starts with an empty folder, is recorded
-  before anything is put on its disk (`startCloudVolumeRestore`). A later try on the
-  same server may only use the same one. If HEAD is another one by then, the restore
-  fails, and the next start is a new server: a pull over the files of an older save
-  could leave those that were deleted since.
-- A server's start is recorded by `recordCloudVolumeRestore`, or by
-  `recordCloudVolumeEmptyStart` if it starts with an empty folder. The hub reads HEAD
-  once more for both: it must still be what was restored, or still not exist.
+  before anything is put on its disk (`beginRestore`). A later try on the same server may
+  only use the same one. If HEAD is another one by then, the restore fails, and the next
+  start is a new server.
+- A server's start is recorded by `recordCloudVolumeStart`. The hub reads HEAD once more
+  before: it must still be what was restored, or still not exist.
 - A HEAD that couldn't be read is `unknown`: not an empty volume, and not a
   failed save. Each of these functions then returns the reason, and has recorded
   nothing. Ask again only as `hubHeadRetryMayHelp` allows, with a stored count
@@ -329,6 +323,91 @@ So a home can be saved well and still be too large for the next start on a disk 
 size. The room on the server's disk is recorded at its start (`disk_room_bytes`), and
 `cloudHomeSaveHealth` says after each save whether that would be so (`needs_larger_disk`).
 The owner must be told while the VM still runs.
+
+### How a restore ends
+
+The files are copied into a new folder, `/home/.cocalc-restore` (`vm-restore.ts`). Only
+when all of them are there, complete and written to the disk, are that folder and
+`/home/user` exchanged, in one step of the file system. So `/home/user` is always one of
+the two, whole. The server then notes which folder it is, outside `/home`; without that note
+nothing is saved from it. What was in `/home/user` before stays beside it, as
+`/home/.cocalc-before-…`, and is deleted with the server. Until then it needs room on the disk.
+So if a try left much of a copy there that the next one can't go on with, that one can end for
+lack of room. A new server has all its room: stop the VM and start it again.
+
+From the exchange on, the server may have the only copy of something. So the hub always has
+to know whether it happened (`restore-grant.ts`):
+
+- every try has a number, on the volume's row and on the server, and a server does nothing
+  for a lower one than it has seen;
+- the exchange needs a grant on the row. It is written only while the VM is meant to run and
+  wasn't stopped since the try began;
+- the grant stays until the server has said how that try ended. While it is there, the server
+  isn't deleted and nothing else is restored;
+- after a lost connection, a restart of the hub, or a stop, the hub takes a new number to
+  the server and asks. From then on no earlier try can change the answer.
+
+If the server doesn't answer, the VM neither starts nor stops. That doesn't go on without end:
+the server is held, as below, once it has given no usable answer for 30 minutes if it has
+`/home`, or for 3 hours if it isn't known whether its restore ended. The time counts from the
+first time on (`no_answer` on the row), through other starts and stops, until the server has
+said whether it has `/home`, or that all of the save is on it, or until its files were saved.
+An earlier copy that doesn't end within the 3 hours is a failed restore: nothing on that server
+is needed. So with a restore under way, the admins' alert comes up to 3 hours after the first
+silence.
+
+Each restore and save is recorded with its time, its size and where the VM and the drive are
+(`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
+saves of a VM at most one every 15 minutes).
+
+### A held server
+
+If what a server says about its `/home` isn't what its volume's row says, or it says nothing for
+too long, the server is **held**: nothing on it is read, saved, restored or deleted before an admin has looked. That is
+so whatever its owner or CoCalc does meanwhile: a stop, a start, an account that is closed or
+can't pay. Only an owner who deletes the VM together with its files ends it. Its owner reads
+that admins have been told. The admins get a list each day.
+
+A held server is **switched off** at the provider, with its disk as it is, and its charge ends
+then, as by any stop. So its programs don't go on for days, for nothing or at its owner's cost.
+Until it is off it is charged like any server, the stop is tried again, and the list says that
+it isn't off yet. (Every provider that a VM with a cloud `/home` can have keeps the disk of a
+server that is switched off. One that doesn't needs another rule here first.)
+
+1. `cocalc vm held-servers` lists them. `why` is the first thing that didn't agree:
+   `mark` (the note that the server has `/home` names another volume, server or save),
+   `note`, `half` or `record` (its notes about the restore), `folder` (`/home/user` isn't the
+   folder that was noted), `unreadable` (the identity of a folder can't be read), `no-answer`.
+2. Look at its disk from another machine, read-only: then nothing on it changes, and none of
+   its owner's programs run. The places: `/home/user`, `/home/.cocalc-restore`,
+   `/home/.cocalc-before-*`, `/var/lib/sb-cloud/restored-home.json`,
+   `/var/lib/sb-cloud/restore/`. If the provider allows that only with a copy of the disk, make
+   one. Don't switch the server on to look: its owner has access to it then, and the hub
+   switches it off again a few minutes later.
+   A start that its owner asks for isn't sent to the provider: it ends at once, with the same
+   message.
+3. Decide with `cocalc vm held-server-decide <vm id>` and these options: `--decision keep` or
+   `--decision give-up`, and `--instance` and `--since` with what the list says there. Add
+   `--decided-keep` if `decided` was `keep` in it: `give-up` then takes that back. If the list
+   isn't right any more (another server is held, the same one is held anew, or another admin
+   has decided), the decision is refused and nothing is done: look at the list again.
+   - `keep`: `/home/user` is right as it is now. (Put it right before.) It is saved from then
+     on: when its owner starts the VM, or by the stop that waits. CoCalc switches the server
+     on for that, also if its owner's account can't pay. It has 30 minutes from the decision
+     on to say that it has marked the folder. If it doesn't, it is held again (`no-answer`),
+     admins are told, and it can be decided again.
+   - `give-up`: nothing on the server is needed. It is deleted, and what wasn't saved is
+     lost. If the VM was in use, its owner is told so. The next start restores the last save.
+
+   Who decided what is recorded in the same step (`cloud_home_server_hold_ended`, with the
+   status `success`). A decision that was refused is recorded as `failure`, with the reason. (A
+   second `keep` isn't recorded: that was decided before.)
+
+The list and the decision are about the bay that is asked. With more than one bay, ask the one
+that the daily alert names.
+
+A volume that is being deleted (its owner's account is closed) can't be saved any more, so
+`keep` is refused then.
 
 **One run at a time, with an end of its own** (`sbCloudRunCommand`). The hub's SSH
 connection can be lost, or end at its time limit, while sb-cloud goes on. So the limit is

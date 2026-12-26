@@ -15,7 +15,8 @@ import {
   type ProviderCreateScope,
 } from "../provider";
 import { cloudHomeEnabled } from "./enabled";
-import { getVmCloudVolume } from "./volumes";
+import { hasHold, isHeld, openGrant } from "./restore-grant";
+import { cloudHomeInstance, getVmCloudVolume } from "./volumes";
 
 /** Where a VM's servers and boot disks are made, recorded before each create: the
  * provider makes the disk first, so a start that fails can leave one without a server
@@ -43,6 +44,19 @@ export async function deleteCloudHomeServer(
     // volume before its first start gets that far.) If a VM that has its /home on the disk
     // is ever given a cloud volume, that disk has the only copy until the first save.
     throw new Error("this VM has no /home in the cloud");
+  }
+  // (whatever the volume's state: its row may be wrong, and the server right)
+  const instance = cloudHomeInstance(vm);
+  if (isHeld(volume, instance)) {
+    throw new Error(`the server '${instance}' is held: an admin has to look`);
+  }
+  if (volume && volume.state !== "deleting" && hasHold(volume, instance)) {
+    throw new Error(`the server '${instance}' has files that aren't saved yet`);
+  }
+  if (volume?.state !== "deleting" && volume && openGrant(volume, instance)) {
+    throw new Error(
+      `it isn't known yet whether the server '${instance}' has /home`,
+    );
   }
   // (a volume that is being deleted can't be saved any more, and nothing lets go of it)
   if (

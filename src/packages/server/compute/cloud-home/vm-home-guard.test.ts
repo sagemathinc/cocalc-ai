@@ -3,10 +3,10 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// Runs the real commands a VM gets (restore, mark, push), with the VM's paths
-// replaced by ones in a temporary directory and a fake sb-cloud that records
-// each run: a push must reach sb-cloud only from the restored folder. (Each push
-// has its record on a real database: none can be built without.)
+// Runs the real commands a VM gets (mark, push), with the VM's paths replaced by ones in
+// a temporary directory and a fake sb-cloud that records each run: a push must reach
+// sb-cloud only from the marked folder. (Each push has its record on a real database:
+// none can be built without. How a restore gets to the mark: restore.postgres.test.ts.)
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -27,12 +27,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, getPool } from "@cocalc/server/test";
 import { classifySbCloudResult } from "./sb-cloud";
-import {
-  markRestoredCommand,
-  sbCloudCommand,
-  sbCloudPushCommand,
-} from "./vm-commands";
-import { markFolderCommand } from "./vm-home-guard";
+import { sbCloudPushCommand } from "./vm-commands";
+import { ifMarkedFolderCommand } from "./vm-home-guard";
+import { adoptHomeCommand } from "./vm-restore";
 import { startCloudVolumeSave } from "./volumes";
 
 beforeAll(async () => {
@@ -62,18 +59,24 @@ beforeEach(() => {
   mkdirSync(join(dir, "state"));
   writeFileSync(join(home, "thesis.tex"), "years of work");
   const bin = join(dir, "sb-cloud");
-  // a pull fails while the file fail-pull exists
   writeFileSync(
     bin,
     `#!/bin/sh
 echo "$1" >> '${dir}/runs'
-[ "$1" = pull ] && [ -e '${dir}/fail-pull' ] && exit 1
 echo '${JSON.stringify({ head: HEAD })}'
 `,
   );
   chmodSync(bin, 0o755);
+  // (a container's file system may have no UUID)
+  mkdirSync(join(dir, "bin"));
+  setFilesystem("uuid-1");
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const setFilesystem = (uuid: string) =>
+  writeFileSync(join(dir, "bin", "findmnt"), `#!/bin/sh\necho ${uuid}\n`, {
+    mode: 0o755,
+  });
 
 function sh(command: string) {
   const r = spawnSync(
@@ -83,9 +86,13 @@ function sh(command: string) {
       command
         .replaceAll("/home/user", home)
         .replaceAll("/var/lib/sb-cloud", join(dir, "state"))
-        .replaceAll("/usr/local/bin/sb-cloud", join(dir, "sb-cloud")),
+        .replaceAll("/usr/local/bin/sb-cloud", join(dir, "sb-cloud"))
+        .replace(/^sudo -n (?=python3 )/, ""),
     ],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` },
+    },
   );
   return {
     exit_code: r.status!,
@@ -95,9 +102,18 @@ function sh(command: string) {
   };
 }
 
-const pull = () => sh(sbCloudCommand({ op: "pull", ...volume }));
 const markRestored = (instance = `${VM}:g1`) =>
-  sh(markRestoredCommand({ ...volume, instance }));
+  sh(
+    adoptHomeCommand(
+      {
+        volume: { ...volume, id: volume.name },
+        instance,
+        snapshot: HEAD.snapshot,
+        number: 1,
+      },
+      10,
+    ),
+  );
 /** the VM's present server and volume, which has restored it */
 async function pushCommand(name = volume.name, generation = 1) {
   const db = getPool();
@@ -137,10 +153,9 @@ async function expectRefused(reason: string, outcome = push()) {
 }
 
 function restore() {
-  expect(pull().exit_code).toBe(0);
   expect(markRestored()).toMatchObject({
     exit_code: 0,
-    stdout: "",
+    stdout: '{"state": "finished"}\n',
     stderr: "",
   });
 }
@@ -157,11 +172,6 @@ test("the restored folder is pushed, again and again, and nothing is added to it
 });
 
 test("nothing is pushed before this server's restore is complete", async () => {
-  await expectRefused("not-marked");
-  restore();
-  // a later restore that fails halfway takes the earlier mark with it
-  writeFileSync(join(dir, "fail-pull"), "");
-  expect(pull().exit_code).toBe(1);
   await expectRefused("not-marked");
 });
 
@@ -208,23 +218,31 @@ test("another folder at the same path is not pushed, not even with a copy of the
 test("filesystem, inode and creation time must each match", async () => {
   restore();
   const good = JSON.parse(readFileSync(mark, "utf8"));
+  const { inode, born } = good.folder;
   const withMark = async (change: object) => {
-    writeFileSync(mark, JSON.stringify({ ...good, ...change }));
+    const folder = { ...good.folder, ...change };
+    writeFileSync(mark, JSON.stringify({ ...good, folder }));
     return await push();
   };
   await expectRefused("other-folder", withMark({ filesystem: "0" }));
-  await expectRefused("other-folder", withMark({ inode: good.inode + 1 }));
-  if (good.born) {
-    // the inode number, reused by a folder made later
-    await expectRefused("other-folder", withMark({ born: good.born - 60 }));
+  await expectRefused("other-folder", withMark({ inode: inode + 1 }));
+  // the inode number, reused by a folder made later
+  await expectRefused("other-folder", withMark({ born: born - 60 }));
+  // none of them is optional
+  for (const part of ["filesystem", "inode", "born"]) {
+    await expectRefused("other-folder", withMark({ [part]: undefined }));
   }
-  // a filesystem that doesn't know creation times
-  expect((await withMark({ born: 0 })).kind).toBe("ok");
+  // nobody knows if it is the same folder
+  setFilesystem("");
+  await expectRefused("unreadable", withMark({}));
+  // (control)
+  setFilesystem("uuid-1");
+  expect((await withMark({})).kind).toBe("ok");
 });
 
 test("a damaged mark, or a check that can't run, refuses", async () => {
   restore();
-  for (const text of ["", "null", "[]", '{"volume": ']) {
+  for (const text of ["", "null", "[]", "7", '{"volume": ']) {
     writeFileSync(mark, text);
     await expectRefused("not-marked");
   }
@@ -243,6 +261,6 @@ test("a damaged mark, or a check that can't run, refuses", async () => {
 test("the mark must be outside the folder", () => {
   const f = { folder: "/home/user", volume: "v", instance: "i" };
   expect(() =>
-    markFolderCommand({ ...f, mark: "/home/user/.restored" }),
+    ifMarkedFolderCommand({ ...f, mark: "/home/user/.restored" }, "true"),
   ).toThrow("outside the folder");
 });
