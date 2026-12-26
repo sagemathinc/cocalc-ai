@@ -438,6 +438,26 @@ export function listRecentTerminalAcpTurnLeases({
     .all(cutoff, Math.max(1, Math.floor(limit))) as AcpTurnLeaseRow[];
 }
 
+/** The latest lease of the turn that wrote this message. */
+export function getAcpTurnLeaseByMessageId({
+  project_id,
+  path,
+  message_id,
+}: {
+  project_id: string;
+  path: string;
+  message_id: string;
+}): AcpTurnLeaseRow | undefined {
+  ensureInit();
+  return getAcpDatabase()
+    .prepare(
+      selectLeaseByWhere(
+        "WHERE project_id = ? AND path = ? AND message_id = ? ORDER BY started_at DESC LIMIT 1",
+      ),
+    )
+    .get(project_id, path, message_id) as AcpTurnLeaseRow | undefined;
+}
+
 export function getAcpTurnLease(
   key: AcpTurnLeaseKey,
 ): AcpTurnLeaseRow | undefined {

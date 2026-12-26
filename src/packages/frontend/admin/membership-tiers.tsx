@@ -434,6 +434,8 @@ export const MODELED_TIER_JSON_KEYS = {
     "sensor_max_active_watchers_per_agent",
     "agent_memory_max_notes",
     "agent_memory_max_mb",
+    "cloud_home_max_volumes",
+    "cloud_home_max_gb",
   ],
 } as const;
 
@@ -614,6 +616,12 @@ export function tierToFormValues(tier: Partial<Tier>) {
     ),
     usage_limit_agent_memory_max_mb: normalizedOptionalNumber(
       tier.usage_limits?.agent_memory_max_mb,
+    ),
+    usage_limit_cloud_home_max_volumes: normalizedOptionalNumber(
+      tier.usage_limits?.cloud_home_max_volumes,
+    ),
+    usage_limit_cloud_home_max_gb: normalizedOptionalNumber(
+      tier.usage_limits?.cloud_home_max_gb,
     ),
     active: !tier.disabled,
   };
@@ -796,6 +804,16 @@ export function buildMembershipTierPayload(values): AdminMembershipTierPayload {
     usage_limits,
     "agent_memory_max_mb",
     values.usage_limit_agent_memory_max_mb,
+  );
+  setOrDeleteUsageLimit(
+    usage_limits,
+    "cloud_home_max_volumes",
+    values.usage_limit_cloud_home_max_volumes,
+  );
+  setOrDeleteUsageLimit(
+    usage_limits,
+    "cloud_home_max_gb",
+    values.usage_limit_cloud_home_max_gb,
   );
 
   return pick(
@@ -2478,6 +2496,32 @@ export function MembershipTiers() {
                       label="Prepaid spend 7d ($)"
                     >
                       <InputNumber min={0} step={1} style={compactInputStyle} />
+                    </Form.Item>
+                  </Col>
+                  <Col {...fieldCol}>
+                    <Form.Item
+                      name="usage_limit_cloud_home_max_volumes"
+                      label="VM cloud drives / account"
+                    >
+                      <InputNumber
+                        min={0}
+                        step={1}
+                        precision={0}
+                        style={compactInputStyle}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col {...fieldCol}>
+                    <Form.Item
+                      name="usage_limit_cloud_home_max_gb"
+                      label="VM cloud drive size (GB)"
+                    >
+                      <InputNumber
+                        min={0}
+                        step={1}
+                        precision={0}
+                        style={compactInputStyle}
+                      />
                     </Form.Item>
                   </Col>
                 </Row>

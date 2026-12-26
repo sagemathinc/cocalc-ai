@@ -43,7 +43,7 @@ function text(notice: CloudHomeNotice): { title: string; body: string } {
     case "save-fails":
       return {
         title: "The files of your VM aren't being saved",
-        body: `The cloud /home of ${vm} isn't being saved.${reason} ${last} What changed since then is only on the VM. ${next} Until it works again, copy what you can't lose to your CoCalc project.`,
+        body: `The cloud /home of ${vm} isn't being saved.${reason} ${last} What changed since then is only on the VM, and is lost if its server fails. ${next} Until it works again, copy what you can't lose to your CoCalc project.`,
       };
     case "stop-waits":
       return unpaid
@@ -64,12 +64,16 @@ function text(notice: CloudHomeNotice): { title: string; body: string } {
     case "changes-lost":
       return {
         title: "Changes on your VM are lost",
-        body: `On ${utc(lost!.at)}, CoCalc stopped ${vm} without a last save of its /home${
-          lost!.tried
-            ? ", which had failed."
-            : lost!.unpaid
-              ? ". Your account couldn't pay for the VM any more, and the extra time that a VM gets each day to save without credit was used up."
-              : "."
+        body: `${
+          lost!.gone
+            ? `On ${utc(lost!.at)}, CoCalc found that the server of ${vm} no longer exists at the cloud provider. CoCalc didn't delete it, and there was no last save of its /home.`
+            : `On ${utc(lost!.at)}, CoCalc stopped ${vm} without a last save of its /home${
+                lost!.tried
+                  ? ", which had failed."
+                  : lost!.unpaid
+                    ? ". Your account couldn't pay for the VM any more, and the extra time that a VM gets each day to save without credit was used up."
+                    : "."
+              }`
         } ${
           last_good_save_at
             ? `Changes after ${utc(last_good_save_at)} are lost. Everything that was saved until then is kept: if you start the VM again, it is there.`

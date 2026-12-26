@@ -5,7 +5,10 @@
 
 import type { ListedConversation } from "@cocalc/util/people";
 import { fdOptions, parseFdOutput, titleFromPath } from "./scan";
-import { SEARCH_MAX_CONVERSATIONS, searchConversations } from "./conversation-search";
+import {
+  SEARCH_MAX_CONVERSATIONS,
+  searchConversations,
+} from "./conversation-search";
 
 jest.mock("@cocalc/frontend/app-framework", () => ({ redux: {} }));
 jest.mock("@cocalc/frontend/app-framework/project-runtime", () => ({}));
@@ -65,19 +68,24 @@ describe("message search", () => {
       (_, i) => conversation(`c${i}`, i),
     );
     const searched: string[] = [];
-    let last: { hits: number; searched: number; failed: number } | undefined;
+    let last:
+      | { hits: number; searched: number; failed: number; stoppedEarly: number }
+      | undefined;
     await searchConversations({
       conversations,
       query: "hello",
       search: async (c) => {
         searched.push(c.conversation_id);
         if (c.conversation_id === "c54")
-          return [{ row_id: 1, segment_id: "head", date_ms: 9 }];
+          return {
+            hits: [{ row_id: 1, segment_id: "head", date_ms: 9 }],
+            truncated: false,
+          };
         if (c.conversation_id === "c53") throw Error("unavailable");
-        return [];
+        return { hits: [], truncated: c.conversation_id === "c52" };
       },
-      onProgress: (hits, searched, failed) => {
-        last = { hits: hits.length, searched, failed };
+      onProgress: (hits, searched, failed, stoppedEarly) => {
+        last = { hits: hits.length, searched, failed, stoppedEarly };
       },
       canceled: () => false,
     });
@@ -87,6 +95,7 @@ describe("message search", () => {
       hits: 1,
       searched: SEARCH_MAX_CONVERSATIONS,
       failed: 1,
+      stoppedEarly: 1,
     });
   });
 
@@ -97,7 +106,7 @@ describe("message search", () => {
       query: "x",
       search: async () => {
         calls += 1;
-        return [];
+        return { hits: [], truncated: false };
       },
       onProgress: () => {},
       canceled: () => calls > 0,
@@ -108,7 +117,10 @@ describe("message search", () => {
 
 describe("ripgrep hits", () => {
   it("parses chat records from ripgrep --json and quotes around the match", () => {
-    const { hitsFromRipgrepJson, globLiteral } = require("./conversation-search");
+    const {
+      hitsFromRipgrepJson,
+      globLiteral,
+    } = require("./conversation-search");
     const record = JSON.stringify({
       event: "chat",
       date: "2026-09-30T05:53:12.000Z",

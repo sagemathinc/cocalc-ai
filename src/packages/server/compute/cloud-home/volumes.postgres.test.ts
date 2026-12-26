@@ -24,6 +24,7 @@ import {
   type HubHeadVolume,
 } from "./hub-head";
 import type { HubSbCloudResult } from "./hub-run";
+import { cloudHomeLimits } from "./limits";
 import { confirmSbCloudRestore, type SbCloudRestored } from "./sb-cloud";
 import { sbCloudInitCommand, sbCloudPushCommand } from "./vm-commands";
 import { getCloudVolumePassword } from "./volume-keys";
@@ -313,6 +314,90 @@ describe("creating a VM's volume", () => {
     );
     await expect(ensure(vm)).rejects.toThrow(/homed on bay-9/);
     expect(await getVmCloudVolume(vm)).toBeUndefined();
+  });
+
+  describe("how many an account may have", () => {
+    const limits = (max_volumes: number) => ({
+      limits: async () => ({ max_volumes, max_bytes: 1e9 }),
+    });
+    const vmOf = async (owner: string) => {
+      const { id } = await makeVm();
+      await setVm(id, `owner_account_id='${owner}'`);
+      return id;
+    };
+
+    test("no more than its membership allows, those of stopped VMs too", async () => {
+      const { id: first, owner } = await makeVm();
+      await ensure(first, limits(2));
+      await setVm(first, "desired_state='stopped'");
+      await ensure(await vmOf(owner), limits(2));
+      // (of another account)
+      await ensure((await makeVm()).id, limits(1));
+      const third = await vmOf(owner);
+      await expect(ensure(third, limits(2))).rejects.toThrow(
+        /allows 2 cloud drives, and they have 2/,
+      );
+      expect(await getVmCloudVolume(third)).toBeUndefined();
+      // one that exists is used, whatever is allowed now
+      await setVm(first, "desired_state='running'");
+      expect((await ensure(first, limits(0))).vm_id).toBe(first);
+      // one that is being deleted doesn't count
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET state='deleting', password_encrypted=NULL, delete_requested_at=NOW(),
+                delete_reason='volume-delete', delete_requested_by=$2
+          WHERE vm_id=$1`,
+        [first, owner],
+      );
+      expect((await ensure(third, limits(2))).vm_id).toBe(third);
+    });
+
+    test("none is created if nobody can tell", async () => {
+      const { id: vm } = await makeVm();
+      await expect(
+        ensure(vm, {
+          limits: async () => {
+            throw new Error("no answer");
+          },
+        }),
+      ).rejects.toThrow("no answer");
+      expect(await getVmCloudVolume(vm)).toBeUndefined();
+    });
+
+    (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test)(
+      "VMs that start at the same time are counted one after the other",
+      async () => {
+        const { id, owner } = await makeVm();
+        const vms = [id, await vmOf(owner), await vmOf(owner)];
+        const made = await Promise.allSettled(
+          vms.map((vm) => ensure(vm, limits(1))),
+        );
+        expect(made.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      },
+    );
+
+    test("the limits are those of the membership, or the defaults", async () => {
+      const { owner } = await makeVm();
+      expect(await cloudHomeLimits(owner)).toEqual({
+        max_volumes: 10,
+        max_bytes: 200e9,
+      });
+      await getPool().query(
+        `INSERT INTO account_entitlement_overrides (account_id, usage_limits, enabled, updated_by, updated_at)
+         VALUES ($1, $2, TRUE, $1, NOW())`,
+        [
+          owner,
+          {
+            cloud_home_max_gb: { mode: "set", value: 900 },
+            cloud_home_max_volumes: { mode: "set", value: 0 },
+          },
+        ],
+      );
+      expect(await cloudHomeLimits(owner)).toEqual({
+        max_volumes: 0,
+        max_bytes: 900e9,
+      });
+    });
   });
 
   // (PGlite has only one session)

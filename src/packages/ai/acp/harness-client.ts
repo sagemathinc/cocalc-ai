@@ -44,6 +44,11 @@ import {
   recordHarnessDiagnostic,
 } from "./harness-diagnostics";
 import {
+  CLAUDE_SDK_MESSAGE_METHOD,
+  harnessRetry,
+  type HarnessRetry,
+} from "./harness-retry";
+import {
   ACP_MAX_IMAGE_BYTES,
   ACP_MAX_TOTAL_IMAGE_BYTES,
   ACP_MAX_IMAGES,
@@ -60,6 +65,7 @@ import type {
   HarnessSessionControls,
   HarnessSessionSettings,
 } from "@cocalc/util/ai/harness-controls";
+import { AGENT_ENDED_GUIDANCE, type SessionOpenTurn } from "./cut-off-turn";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
 import {
   claudeTurnModelUsage,
@@ -75,6 +81,10 @@ function unsupportedCallback(method: string): () => Promise<never> {
     throw RequestError.methodNotFound(method);
   };
 }
+
+/** How long an agent that cancelled a turn by itself has to end: one that was
+ * told to end (SIGTERM) first cancels its turn and cleans up. */
+const AGENT_END_WAIT_MS = 15_000;
 
 export interface HarnessProcess {
   /**
@@ -93,8 +103,10 @@ export interface HarnessProcess {
    * or host restart, say), and the tools it was running were cut off.
    */
   sessionOpenTurns?: {
-    isOpen(sessionId: string): boolean | Promise<boolean>;
-    open(sessionId: string): void | Promise<void>;
+    get(
+      sessionId: string,
+    ): SessionOpenTurn | undefined | Promise<SessionOpenTurn | undefined>;
+    set(sessionId: string, turn: SessionOpenTurn): void | Promise<void>;
     close(sessionId: string): void | Promise<void>;
   };
   stdout: Readable;
@@ -181,7 +193,9 @@ export type HarnessEvent =
       type: "permission";
       toolCallId: string;
       outcome: "allowed" | "cancelled";
-    };
+    }
+  // The agent sends its last model request again (see harness-retry.ts).
+  | ({ type: "retry" } & HarnessRetry);
 
 const REQUEST_ACTIONS = {
   initialize: "start the agent runtime",
@@ -208,6 +222,9 @@ export function claudeAccountApiKeySessionMeta(
       ? { systemPrompt: { append: systemPromptAppend } }
       : {}),
     claudeCode: {
+      // Only its notice that a model request is sent again: otherwise the
+      // agent is silent meanwhile, which can take minutes.
+      emitRawSDKMessages: [{ type: "system", subtype: "api_retry" }],
       options: {
         // The pinned adapter resets Bedrock/Vertex when pinning a provider,
         // but does not yet reset Foundry. Settings env overrides process env.
@@ -242,12 +259,19 @@ ${instructions}
  * Sent with the first turn of a resumed session whose previous process
  * stopped while a turn was running: the agent's tools then still running were
  * cut off, and Claude Code records them as rejected or interrupted by the
- * user. That may or may not have been a person (a person may restart a
- * project to stop an agent), so the note says so and never claims otherwise.
+ * user. The note says what CoCalc knows of it, and no more: unless the agent's
+ * program is known to have ended on its own, that may or may not have been a
+ * person (a person may restart a project to stop an agent).
  */
-export function interruptedTurnPrompt(): string {
+export function interruptedTurnPrompt(turn: SessionOpenTurn = "open"): string {
   return `[CoCalc note]
-Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.
+${
+  turn === "ended"
+    ? `Your previous turn was cut off. ${AGENT_ENDED_GUIDANCE}`
+    : turn === "stopped"
+      ? "Your process ended during your previous turn, and the person pressed Stop for it. Tool calls cut off then may show as rejected or interrupted. Do not resume them on your own: ask, or follow the person's latest message."
+      : "Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message."
+}
 [/CoCalc note]
 
 `;
@@ -274,6 +298,9 @@ export class HarnessError extends Error {
     message: string,
     // The agent's process was killed (SIGKILL), e.g. at a memory limit.
     public readonly killed = false,
+    // The agent's program ended on its own in the middle of a turn, in an
+    // orderly way (e.g. SIGTERM), and nobody had asked it to stop.
+    public readonly ended = false,
   ) {
     super(message);
   }
@@ -393,7 +420,9 @@ export class AcpHarnessClient {
   private instructionsUpdate?: { text: string; version: string };
   /** A resumed session whose previous process stopped mid-turn: its next
    * turn says so (see interruptedTurnPrompt). */
-  private interruptedTurn = false;
+  private interruptedTurn?: SessionOpenTurn;
+  /** The turn that runs has its mark (sessionOpenTurns). */
+  private turnMarked = false;
   private finishAuthWait?: () => void;
 
   private constructor(
@@ -424,6 +453,8 @@ export class AcpHarnessClient {
           if (method === CLAUDE_AUTH_STATUS_METHOD) {
             this.authStatus = params.authStatus;
             if (this.authStatus != null) this.finishAuthWait?.();
+          } else if (method === CLAUDE_SDK_MESSAGE_METHOD) {
+            void this.onSdkMessage(params);
           }
         },
         // The SDK's legacy adapter otherwise reports empty success for absent
@@ -1040,11 +1071,12 @@ export class AcpHarnessClient {
       this.instructionsUpdate = { text: instructions, version };
   }
 
-  private async markOpenTurn(sessionId: string, open: boolean) {
+  private async markOpenTurn(sessionId: string, turn?: SessionOpenTurn) {
     const store = this.process.sessionOpenTurns;
+    this.turnMarked = turn !== undefined;
     if (!store) return;
     try {
-      await (open ? store.open(sessionId) : store.close(sessionId));
+      await (turn ? store.set(sessionId, turn) : store.close(sessionId));
     } catch {
       // Best effort: at worst a later resume says nothing, or says it once
       // more.
@@ -1055,11 +1087,38 @@ export class AcpHarnessClient {
   private async checkOpenTurn(sessionId: string) {
     try {
       this.interruptedTurn =
-        (await this.process.sessionOpenTurns?.isOpen(sessionId)) === true;
+        await this.process.sessionOpenTurns?.get(sessionId);
     } catch {
       // Unknown: say nothing rather than claim an interruption.
-      this.interruptedTurn = false;
+      this.interruptedTurn = undefined;
     }
+  }
+
+  /**
+   * The agent cancelled its turn. Did its program end by itself? One that
+   * gets SIGTERM ends in an orderly way: it cancels its turn, which looks
+   * exactly like a person's Stop, and exits. False if somebody asked for the
+   * cancel, if CoCalc ends this agent, or if the agent is still there.
+   */
+  private async endedByItself(): Promise<boolean> {
+    // (dispose() without a failure is CoCalc's own)
+    const asked = () => this.canceled || (this.disposed && !this.failure);
+    if (asked()) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const gone = await Promise.race([
+      this.process.closed.then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(
+          () => resolve(false),
+          Math.min(this.timeoutMs, AGENT_END_WAIT_MS),
+        );
+      }),
+    ]);
+    clearTimeout(timer);
+    return gone && !asked();
   }
 
   async prompt(
@@ -1081,10 +1140,10 @@ export class AcpHarnessClient {
     const update = this.instructionsUpdate;
     // Not before a native command (e.g. /compact), which must come first.
     const native = /^\s*\/\w+/.test(text);
-    const interrupted = this.interruptedTurn && !native;
+    const interrupted = native ? undefined : this.interruptedTurn;
     const updated = native
       ? text
-      : `${interrupted ? interruptedTurnPrompt() : ""}${
+      : `${interrupted ? interruptedTurnPrompt(interrupted) : ""}${
           update ? instructionsUpdatePrompt(update.text) : ""
         }${text}`;
     const sent =
@@ -1116,15 +1175,33 @@ export class AcpHarnessClient {
         );
       // Until the agent ends this turn: a process that stops before then
       // leaves the mark for the session's next resume (checkOpenTurn).
-      await this.markOpenTurn(params.sessionId, true);
+      await this.markOpenTurn(params.sessionId, "open");
+      const startedAt = Date.now();
       const result = await this.request(
         this.connection.prompt(params),
         "session/prompt",
         true,
       );
+      if (result.stopReason === "cancelled" && (await this.endedByItself())) {
+        // Cut off, not ended: the session's next turn is told so.
+        await this.markOpenTurn(params.sessionId, "ended");
+        await this.output.catch(() => {});
+        const diagnosticId = this.recordFailure(
+          Error("ACP agent ended during a turn"),
+          "session/prompt",
+          startedAt,
+          false,
+        );
+        throw new HarnessError(
+          "outcome_unknown",
+          `${this.agentName()}'s program ended while it was working. [Diagnostic ID: ${diagnosticId}]`,
+          false,
+          true,
+        );
+      }
       // The agent ended the turn (also when it was cancelled on request).
-      await this.markOpenTurn(params.sessionId, false);
-      if (interrupted && sent !== text) this.interruptedTurn = false;
+      await this.markOpenTurn(params.sessionId);
+      if (interrupted && sent !== text) this.interruptedTurn = undefined;
       await this.request(this.output, "session/prompt", true);
       if (update && sent !== text) {
         // The session has them now; a failed turn sends them again.
@@ -1152,6 +1229,7 @@ export class AcpHarnessClient {
       if (this.cancelTimer) clearTimeout(this.cancelTimer);
       this.cancelTimer = undefined;
       this.active = false;
+      this.turnMarked = false;
       this.listener = undefined;
     }
   }
@@ -1360,6 +1438,13 @@ export class AcpHarnessClient {
     return this.emit({ type: "update", update });
   }
 
+  private onSdkMessage(params: Record<string, unknown>): Promise<void> {
+    if (!this.active || params.sessionId !== this.session?.sessionId)
+      return Promise.resolve();
+    const retry = harnessRetry(params.message);
+    return retry ? this.emit({ type: "retry", ...retry }) : Promise.resolve();
+  }
+
   private emit(event: HarnessEvent): Promise<void> {
     const bytes = Buffer.byteLength(JSON.stringify(event));
     if (this.pendingBytes + bytes > 4 * 1024 * 1024) {
@@ -1436,6 +1521,9 @@ export class AcpHarnessClient {
       () => this.fail(Error("ACP cancellation was not confirmed")),
       this.timeoutMs,
     );
+    // Cleared once the agent confirms it.
+    if (this.turnMarked)
+      await this.markOpenTurn(this.session.sessionId, "stopped");
     await this.request(
       this.connection.cancel({ sessionId: this.session.sessionId }),
       "session/cancel",

@@ -86,6 +86,8 @@ jest.mock("@cocalc/conat/hub/call-hub", () => ({
 
 jest.mock("@cocalc/ai/acp", () => ({
   getCodexProjectSpawner: () => ({}),
+  AGENT_ENDED_GUIDANCE:
+    jest.requireActual("@cocalc/ai/acp").AGENT_ENDED_GUIDANCE,
   assertSameTurnPrincipal:
     jest.requireActual("@cocalc/ai/acp").assertSameTurnPrincipal,
   CODEX_ACP_RECOVERY_ERROR_CODE: {
@@ -137,6 +139,7 @@ jest.mock("../../sqlite/acp-turns", () => ({
   heartbeatAcpTurnLease: jest.fn(),
   finalizeAcpTurnLease: jest.fn(),
   getAcpTurnLease: jest.fn(),
+  getAcpTurnLeaseByMessageId: jest.fn(),
   updateAcpTurnLeaseSessionId: jest.fn(),
   listRunningAcpTurnLeases: jest.fn(() => []),
   listRecentTerminalAcpTurnLeases: jest.fn(() => []),
@@ -2456,6 +2459,74 @@ describe("terminal failure recovery", () => {
       await recoverFailure({
         client: {} as ConatClient,
         job: { ...(resumed as any), started_at: Date.now() },
+        recoveryCode: "acp_harness_killed",
+        recoveryDetail: detail,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("resumes agents whose program ended once, spread out, and not after a Stop", async () => {
+    const request = {
+      ...makeRequest(),
+      runtime: { version: 1, kind: "acp", profile: {} },
+    };
+    const detail = JSON.stringify({ agent: "Claude", oom: false, ended: true });
+    const directive = () =>
+      acpTestInternals.failureRecoveryDirective("acp_harness_killed", detail)!;
+    const delays = Array.from({ length: 200 }, () => directive().delayMs);
+    expect(Math.min(...delays)).toBeGreaterThanOrEqual(15_000);
+    expect(Math.max(...delays)).toBeLessThan(60_000);
+    expect(new Set(delays).size).toBeGreaterThan(100);
+
+    const failed = enqueueAcpJob(request as any);
+    setAcpJobState({ op_id: failed.op_id, state: "error", error: "ended" });
+    const rows: any[] = [];
+    (chatServer.acquireChatSyncDB as jest.Mock).mockImplementation(async () =>
+      makeSyncdb(rows),
+    );
+    const recover = (job: any) =>
+      recoverFailure({
+        client: {} as ConatClient,
+        job: { ...job, started_at: Date.now() },
+        recoveryCode: "acp_harness_killed",
+        recoveryDetail: detail,
+      });
+    const resumed = await recover(failed);
+    expect(resumed).toMatchObject({ state: "queued", recovery_count: 1 });
+    expect((decodeAcpJobRequest(resumed as any) as any).prompt).toContain(
+      "had received no Stop for it",
+    );
+    // killed again: not a second time in a row
+    expect(await recover(resumed)).toBeUndefined();
+
+    const stop = async () =>
+      await acpTestInternals.handleInterruptRequest({
+        ...request,
+        threadId: request.chat.thread_id,
+      } as any);
+    // Stop while it waits: it never runs
+    expect(await stop()).toMatchObject({ ok: true, state: "interrupted" });
+    const state = (op_id: string) =>
+      getAcpDatabase()
+        .prepare("SELECT state,recovery_code FROM acp_jobs WHERE op_id = ?")
+        .get(op_id);
+    expect(state(resumed!.op_id)).toMatchObject({ state: "canceled" });
+
+    // Stop before the continuation is queued: none is
+    getAcpDatabase()
+      .prepare("DELETE FROM acp_jobs WHERE op_id = ?")
+      .run(resumed!.op_id);
+    getAcpDatabase()
+      .prepare(
+        "UPDATE acp_jobs SET recovery_code = 'acp_harness_killed' WHERE op_id = ?",
+      )
+      .run(failed.op_id);
+    expect(await stop()).toMatchObject({ ok: true, state: "interrupted" });
+    expect(state(failed.op_id)).toMatchObject({ recovery_code: null });
+    expect(
+      await acpTestInternals.enqueueFailureRecoveryContinuation({
+        client: {} as ConatClient,
+        job: { ...failed, started_at: Date.now() },
         recoveryCode: "acp_harness_killed",
         recoveryDetail: detail,
       }),

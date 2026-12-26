@@ -74,7 +74,7 @@ interface FileEditorSpec {
     path: string,
     redux: any,
     project_id: string,
-    opts?: { strict?: boolean },
+    opts?: { strict?: boolean; autosave?: boolean },
   ) => void | Promise<void>;
 }
 
@@ -372,7 +372,7 @@ export async function save(
   path: string,
   redux,
   project_id: string,
-  opts?: { strict?: boolean },
+  opts?: { strict?: boolean; autosave?: boolean },
 ): Promise<void> {
   if (path == null) {
     console.warn("WARNING: save(undefined path)"); // TODO: remove when all typescript

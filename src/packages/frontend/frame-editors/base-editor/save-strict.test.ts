@@ -26,7 +26,7 @@ function editor(save_to_disk: () => Promise<void>) {
     setState: () => undefined,
     set_error: (err: string) => errors.push(err),
   };
-  const save = (opts?: { strict?: boolean }) =>
+  const save = (opts?: { strict?: boolean; autosave?: boolean }) =>
     (BaseEditorActions.prototype as any).save.call(target, false, opts);
   return { save, errors, target };
 }
@@ -67,4 +67,36 @@ describe("BaseEditorActions.save strict mode", () => {
     expect(save_to_disk).toHaveBeenCalledTimes(1);
     expect(errors).toEqual([]);
   });
+});
+
+describe("BaseEditorActions.save as the autosave", () => {
+  function editorWithAutosave() {
+    const save_to_disk = jest.fn(async () => undefined);
+    const autosave_to_disk = jest.fn(async () => undefined);
+    const x = editor(save_to_disk);
+    x.target._syncstring.autosave_to_disk = autosave_to_disk;
+    return { ...x, save_to_disk, autosave_to_disk };
+  }
+
+  it("lets the document decide, after what was typed is in it", async () => {
+    const x = editorWithAutosave();
+    const flush = jest.fn();
+    x.target.set_syncstring_to_codemirror = flush;
+    await x.save({ autosave: true });
+    expect(x.save_to_disk).not.toHaveBeenCalled();
+    expect(x.autosave_to_disk).toHaveBeenCalledTimes(1);
+    expect(flush.mock.invocationCallOrder[0]).toBeLessThan(
+      x.autosave_to_disk.mock.invocationCallOrder[0],
+    );
+  });
+
+  it.each([undefined, { strict: true }])(
+    "every other save goes to the file as before: %j",
+    async (opts) => {
+      const x = editorWithAutosave();
+      await x.save(opts);
+      expect(x.save_to_disk).toHaveBeenCalledTimes(1);
+      expect(x.autosave_to_disk).not.toHaveBeenCalled();
+    },
+  );
 });
