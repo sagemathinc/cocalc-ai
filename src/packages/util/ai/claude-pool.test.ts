@@ -10,6 +10,10 @@ import {
   parseClaudeUsageHistory,
   claudePoolMemberFromMetadata,
   claudePoolWindows,
+  claudePoolAvailableAt,
+  claudeRefusedMark,
+  claudeRefusedRetryAt,
+  claudeSignInRefused,
   claudeTurnCostEstimate,
   claudePoolReservedAmount,
   parseClaudePoolReservations,
@@ -509,5 +513,78 @@ describe("reservations", () => {
     expect(Object.keys(r)).toEqual(["aa"]);
     expect(claudePoolReservedAmount(r)).toBeCloseTo(0.02);
     expect(parseClaudePoolReservations([1, 2], now)).toEqual({});
+  });
+});
+
+describe("a refused sign-in", () => {
+  const at = new Date(now - HOUR).toISOString();
+  const signedIn = new Date(now - 48 * HOUR).toISOString();
+  const refused = {
+    verified_at: signedIn,
+    claude_pool_refused: { at, sign_in: signedIn },
+  };
+
+  it("lasts until the subscription is reconnected, or works again", () => {
+    expect(claudeSignInRefused(refused)).toBe(true);
+    // Connected before CoCalc noted when.
+    expect(
+      claudeSignInRefused({ claude_pool_refused: { at, sign_in: null } }),
+    ).toBe(true);
+    expect(claudeSignInRefused({ ...refused, verified_at: at })).toBe(false);
+    const reported = (ms: number) => ({
+      ...refused,
+      claude_usage: { observed_at: new Date(ms).toISOString() },
+    });
+    expect(claudeSignInRefused(reported(now - 2 * HOUR))).toBe(true);
+    expect(claudeSignInRefused(reported(now))).toBe(false);
+    for (const metadata of [undefined, null, {}, { claude_pool_refused: null }])
+      expect(claudeSignInRefused(metadata)).toBe(false);
+  });
+
+  it("is never picked nor waited for, even as the current one", () => {
+    const bad = claudePoolMemberFromMetadata("a", refused, now);
+    expect(claudePoolAvailableAt(bad, cost, now)).toBe(Infinity);
+    expect(
+      pickClaudePoolCredential({
+        members: [bad, member("b", { week: 0.9 })],
+        cost,
+        current: "a",
+        now,
+      }),
+    ).toEqual({ credential_id: "b" });
+    // The other one is full: wait for that one.
+    expect(
+      pickClaudePoolCredential({
+        members: [bad, member("b", { five: 1 })],
+        cost,
+        current: "a",
+        now,
+      }),
+    ).toMatchObject({ next_credential_id: "b" });
+    expect(pickClaudePoolCredential({ members: [bad], cost, now })).toEqual({});
+  });
+
+  it("is tried again after a while, later each time, by one conversation", () => {
+    const MINUTE = 60_000;
+    const mark = (extra: object = {}) =>
+      claudeRefusedMark({
+        ...refused,
+        claude_pool_refused: { ...refused.claude_pool_refused, ...extra },
+      })!;
+    const after = (tries?: number) =>
+      (claudeRefusedRetryAt(mark({ tries }), "t", now) - Date.parse(at)) /
+      MINUTE;
+    expect([undefined, 1, 2, 3, 20].map(after)).toEqual([10, 10, 30, 90, 1440]);
+    const until = new Date(now + 5 * MINUTE).toISOString();
+    const trial = mark({ trial: { turn: "t", until } });
+    expect(claudeRefusedRetryAt(trial, "t", now)).toBe(now);
+    expect(claudeRefusedRetryAt(trial, "other", now)).toBe(now + 5 * MINUTE);
+  });
+
+  it("does not count in the forecast", () => {
+    const bad = { ...member("a", { week: 0.1 }), refused: true };
+    expect(claudePoolForecast([bad, member("b", { week: 0.5 })], now)).toEqual(
+      claudePoolForecast([member("b", { week: 0.5 })], now),
+    );
   });
 });

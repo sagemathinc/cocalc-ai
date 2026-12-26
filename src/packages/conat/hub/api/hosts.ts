@@ -391,6 +391,8 @@ export interface HostCloudOrphansResult {
   refreshed_at: string;
   count: number;
   instances: HostCloudOrphanInstance[];
+  // Regions that gave no answer: they may have such instances, too.
+  regions_without_answer?: string[];
 }
 
 export interface ProjectBackupIndexStoreConfig {

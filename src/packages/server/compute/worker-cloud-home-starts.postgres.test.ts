@@ -25,6 +25,11 @@ import {
 } from "./cloud-home/__tests__/fake-worker";
 import { volumeOf } from "./cloud-home/__tests__/fake-vm";
 import { CloudVolumePlacementError } from "./cloud-home/buckets";
+import {
+  beginDelete,
+  deleteCanBeCancelled,
+  unconfirmedDelete,
+} from "./contract";
 import { updateComputeVm } from "./db";
 import { ComputeCapacityError } from "./providers/types";
 import {
@@ -242,6 +247,37 @@ describe("the /home of a VM that still has a server is deleted", () => {
     nothingLeft();
     expect((await read(vm)).deleted_at).toBeTruthy();
     expect(await charges(vm)).toEqual(["running", "stopped"]);
+  });
+
+  it("by its owner, and its provider refuses that at first: it can't be started any more", async () => {
+    const vm = await running("a");
+    await updateComputeVm(vm.id, beginDelete(await read(vm)));
+    await db(async (client) =>
+      decideCloudHomeOfDeletedVm(client, {
+        vm_id: vm.id,
+        delete_home: true,
+        actor_account_id: (await read(vm)).owner_account_id,
+        actor_kind: "human",
+        idempotency_key: randomUUID(),
+      }),
+    );
+    cloud.stopFails = true;
+    for (let n = 0; n < 2; n += 1) {
+      await expect(work(vm, "delete")).rejects.toThrow("the stop is refused");
+      const row = await read(vm);
+      expect(unconfirmedDelete(row)).toBeTruthy();
+      expect(row.metadata).not.toHaveProperty("delete_unsent");
+      expect(deleteCanBeCancelled(row)).toBe(false);
+      // (nor if an earlier version left the mark)
+      const marked = { ...row.metadata, delete_unsent: true };
+      expect(deleteCanBeCancelled({ ...row, metadata: marked })).toBe(false);
+      await expect(ask(vm, "running")).rejects.toThrow("can't be undone");
+      expect((await read(vm)).desired_state).toBe("deleted");
+      expect(await volumeOf(vm)).toMatchObject({ state: "deleting" });
+    }
+    cloud.stopFails = false;
+    await until(vm, "deleted", "delete");
+    nothingLeft();
   });
 
   it("with its owner's account: the VM can be stopped, and deleted", async () => {

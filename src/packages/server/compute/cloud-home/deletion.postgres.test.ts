@@ -42,6 +42,7 @@ import {
   reconcileDedicatedHostPurchaseSessionLocal,
 } from "@cocalc/server/project-host/spend";
 import { after, before, getPool } from "@cocalc/server/test";
+import { chargeCloudHomes } from "./charge";
 import {
   alertStuckCloudVolumeDeletions,
   cleanUpDeletedCloudVolumes,
@@ -234,7 +235,11 @@ const makeDue = (id: string) =>
 /** deleted with its VM, which is gone; its first try is due */
 async function deletedHome(owner?: string): Promise<Home> {
   const home = await makeHome(owner);
+  await setVolume(home.id, "charge_from=NOW()");
   await deleteWithVm(home);
+  // (and all its storage is charged)
+  expect((await row(home.id)).billing_state).toBe("open");
+  await setVolume(home.id, "billing_state='closed'");
   await setVm(home.vm, "deleted_at=NOW()");
   await makeDue(home.id);
   for (const key of objectsOf(home.id)) storage.add(key);
@@ -968,6 +973,7 @@ describe("removing the objects", () => {
   test("the first try waits, for what the hub was still doing", async () => {
     const home = await makeHome();
     await deleteWithVm(home);
+    await setVolume(home.id, "billing_state='closed'");
     await setVm(home.vm, "deleted_at=NOW()");
     const wait = (minutes: number) =>
       setVolume(
@@ -1319,6 +1325,48 @@ describe("the row stays while the volume is being paid for", () => {
       host_id: home.id,
     });
     await purged(home);
+  });
+
+  test("of a closed account: charged up to that moment, then all of it is removed", async () => {
+    const [owner] = await query(
+      `INSERT INTO accounts (account_id, email_address, created)
+       VALUES (gen_random_uuid(), gen_random_uuid() || '@example.com', NOW()) RETURNING account_id`,
+    );
+    const home = await makeHome(owner.account_id);
+    await query(
+      "UPDATE compute_vms SET funding_mode='account-prepaid' WHERE id=$1",
+      [home.vm],
+    );
+    await setVolume(home.id, "charge_from=NOW() - interval '1 day'");
+    await query(
+      `INSERT INTO compute_cloud_volume_storage_days
+         (volume_id, day, owner_account_id, measured_bytes, measured_at, billed_bytes, usd_per_gb_month)
+       SELECT $1, (NOW() AT TIME ZONE 'UTC')::date - i, $2, 1e10, NOW(), 1e10, '0.05'
+         FROM generate_series(0, 1) i`,
+      [home.id, home.owner],
+    );
+    const purchases = () =>
+      query(
+        "SELECT period_end FROM purchases WHERE account_id=$1 ORDER BY period_start",
+        [home.owner],
+      );
+    expect(await chargeCloudHomes()).toEqual([]);
+    expect((await purchases()).at(-1).period_end).toBeNull();
+
+    await markAccountDeleted(home.owner, { initiator: "self" });
+    await setVm(home.vm, "desired_state='deleted', deleted_at=NOW()");
+    // (not before its last hours are charged)
+    storage.add(`vols/${home.id}/HEAD`);
+    await refused(home);
+    expect(await chargeCloudHomes()).toEqual([]);
+    const { delete_requested_at } = await row(home.id);
+    const ends = (await purchases()).map(({ period_end }) => period_end);
+    expect(Math.max(...ends.map(Number))).toBe(Number(delete_requested_at));
+    expect(ends).not.toContain(null);
+    await purged(home);
+    expect(await row(home.id)).toBeUndefined();
+    expect(await chargeCloudHomes()).toEqual([]);
+    expect(await purchases()).toHaveLength(ends.length);
   });
 
   test("a course's hold that isn't settled", async () => {

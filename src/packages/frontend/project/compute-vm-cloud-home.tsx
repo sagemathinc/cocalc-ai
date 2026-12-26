@@ -75,7 +75,7 @@ export function VmCloudHomeSaves({
 }: { vm: ComputeVm; mine: boolean } & Pick<Actions, "onSave">) {
   const home = vm.cloud_home;
   if (!home) return null;
-  const { last_good_save_at, on_server, stop } = home;
+  const { last_good_save_at, on_server, stop, stored_bytes } = home;
   return (
     <Flex vertical align="start" gap={4}>
       <Text type="secondary">
@@ -88,6 +88,20 @@ export function VmCloudHomeSaves({
           "Files not saved yet"
         )}
       </Text>
+      {stored_bytes != null && (
+        <Text type="secondary">
+          {gb(stored_bytes)} stored
+          {home.usd_per_month && `, $${home.usd_per_month} per month`}
+        </Text>
+      )}
+      {home.restore === "running" && (
+        <Text>Copying the files to its new server</Text>
+      )}
+      {home.restore === "failed" && (
+        <Text type="warning">
+          The files could not be copied to its new server. They are still saved.
+        </Text>
+      )}
       {on_server && !stop && home.failing_since && (
         <Text type="warning">The last save failed</Text>
       )}

@@ -27,6 +27,8 @@ export interface VmCreateCliValues {
   ttl_minutes?: number | null;
   stop_after_minutes?: number | null;
   boot_disk_gb: number;
+  /** /home/user is on a cloud drive */
+  cloud_home?: boolean;
   home_volume?: string;
   expected_home_volume_funding_version?: string;
   accept_course_retention?: boolean;
@@ -120,6 +122,7 @@ export function vmCreateCli(opts: {
   if (values.allow_on_demand_fallback) {
     args.push("--allow-standard-fallback");
   }
+  if (values.cloud_home) args.push("--cloud-home");
   if (volumeName) args.push("--home-volume", shellQuote(volumeName));
   if (values.expected_home_volume_funding_version && !values.create_home_volume)
     args.push(

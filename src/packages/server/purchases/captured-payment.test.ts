@@ -268,4 +268,81 @@ describe("captured payment fulfillment", () => {
       expect(Number(await getSpendableBalance(f))).toBe(30);
     },
   );
+
+  // The second one starts when the first has done everything except its commit.
+  concurrentTest.each(["release", "fulfill"] as const)(
+    "either releases or fulfills a payment, also at the same moment (%s first)",
+    async (first) => {
+      const f = await fixture();
+      await recordCapturedPayment(f);
+      const deliver = jest.fn(async (client) => {
+        await client.query(
+          "INSERT INTO purchases (account_id,cost,service,time) VALUES ($1,20,'membership',NOW())",
+          [f.account_id],
+        );
+        return { completed: true };
+      });
+      const release = async () =>
+        await releaseCapturedPayment({ ...f, reason: "not deliverable" });
+      const fulfill = async () => await fulfillCapturedPayment(f, deliver);
+
+      let second: Promise<PromiseSettledResult<unknown>[]> | undefined;
+      const pool = getPool();
+      const connect = pool.connect.bind(pool);
+      const spy = jest
+        .spyOn(pool, "connect")
+        .mockImplementationOnce(async () => {
+          const client = await connect();
+          const query = client.query;
+          client.query = (async (...args) => {
+            if (args[0] !== "COMMIT") return await query.apply(client, args);
+            client.query = query;
+            second = Promise.allSettled([
+              first === "release" ? fulfill() : release(),
+            ]);
+            const deadline = Date.now() + 5000;
+            while (
+              !(
+                await client.query(
+                  "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+                )
+              ).rows.length
+            ) {
+              if (Date.now() > deadline)
+                throw Error("the second one did not wait for the first");
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            return await client.query("COMMIT");
+          }) as any;
+          return client;
+        });
+      try {
+        if (first === "release") {
+          await release();
+          expect(await second).toMatchObject([
+            {
+              status: "rejected",
+              reason: {
+                code: "captured_payment_released",
+                message: "not deliverable",
+              },
+            },
+          ]);
+          expect(deliver).not.toHaveBeenCalled();
+          expect(Number(await getSpendableBalance(f))).toBe(50);
+        } else {
+          expect(await fulfill()).toEqual({ completed: true });
+          expect(await second).toMatchObject([{ status: "fulfilled" }]);
+          // what was delivered stays recorded, and isn't delivered again
+          expect(await fulfill()).toEqual({ completed: true });
+          expect(deliver).toHaveBeenCalledTimes(1);
+          expect(Number(await getSpendableBalance(f))).toBe(30);
+        }
+      } finally {
+        spy.mockRestore();
+        await second;
+      }
+    },
+    20_000,
+  );
 });

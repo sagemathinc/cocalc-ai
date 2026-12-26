@@ -252,7 +252,7 @@ function register(
       path: string,
       redux,
       project_id: string,
-      opts?: { strict?: boolean },
+      opts?: { strict?: boolean; autosave?: boolean },
     ): Promise<void> {
       const name = redux_name(project_id, path);
       const actions = redux.getActions(name);
