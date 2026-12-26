@@ -894,6 +894,21 @@ describe("saving", () => {
     });
   });
 
+  test("a removal begins right before a timed save would: that waits, and nothing is counted", async () => {
+    const { vm, volume, server } = await saved();
+    await setVolume(
+      vm,
+      "retention_removal_began=NOW(), retention_removal_ended=NULL",
+    );
+    const before = await volumeOf(vm);
+    expect(await saveCloudHome(server, "timer")).toEqual({ kind: "waiting" });
+    expect(await volumeOf(vm)).toEqual(before);
+    expect(ops(volume)).toEqual(["init", "push"]);
+    for (const trigger of ["owner", "stop"] as const) {
+      expect(await saveCloudHome(server, trigger)).toEqual(SAVED);
+    }
+  });
+
   /** A push that is refused as the volume has changed since it began. */
   const CHANGED = { push: { exit: 3, stdout: '{"error":"stale"}' } };
 

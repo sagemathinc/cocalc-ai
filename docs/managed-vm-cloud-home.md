@@ -901,14 +901,17 @@ newest version in R2 must be the save that the hub recorded last, and no save ma
 way, else the volume's turn is 3 hours later. A save that was made meanwhile makes the
 clean-up stop.
 
-**What it does to saves.** One that begins during a clean-up can fail once: it is tried again
-after 5 minutes. If that is the last save of a stop that nobody pays for, it gets one more
-whole try, with the time and the money that the failed one took, but no more than a stop may
-use (`giveBackTry`). The hub decides that by what it has recorded itself
-(`retention_removal_began`, `retention_removal_ended`), not by what the server says, and only
-once for each clean-up. What a save that failed had sent stays in the storage, and is charged:
-the next one uses it again if it comes from the same server within 36 hours, and the clean-up
-doesn't remove the rest. (`sb-cloud prune --reclaim` would; the hub doesn't run it yet.)
+**What it does to saves.** While the hub removes something, the next timed save waits, for up
+to 30 minutes, and begins right after that: until then a crash loses what was changed since
+the last save. (While the hub only looks, nothing waits.) The save at a stop and "Save now"
+never wait. One that begins during a removal can fail once: it is tried again after 5 minutes.
+If that is the last save of a stop that nobody pays for, it gets one more whole try, with the
+time and the money that the failed one took, but no more than a stop may use (`giveBackTry`).
+The hub decides that by what it has recorded itself (`retention_removal_began`,
+`retention_removal_ended`), not by what the server says, and only once for each clean-up. What
+a save that failed had sent stays in the storage, and is charged: the next one uses it again
+if it comes from the same server within 36 hours, and the clean-up doesn't remove the rest.
+(`sb-cloud prune --reclaim` would; the hub doesn't run it yet.)
 
 **One run at a time.** A hub claims a volume for 4 hours (`retention_run_id`,
 `retention_next_at`), longer than a run can take, and a run ends with its hub.

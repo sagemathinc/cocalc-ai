@@ -9,6 +9,7 @@
 
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { getClient } from "@cocalc/database/pool";
 import { resetTestMessages, testMessages } from "@cocalc/server/messages/send";
 import { getPool } from "@cocalc/server/test";
 import {
@@ -31,6 +32,7 @@ import {
   type CleanupDeps,
 } from "./retention";
 import { newCloudVolumePassword } from "./volume-keys";
+import { startCloudVolumeSave } from "./volumes";
 
 useCloudHomeDatabase();
 
@@ -569,23 +571,109 @@ describe("before something is removed", () => {
     );
   });
 
-  test("all is asked again, once the credential is there", async () => {
-    const { id } = await saved();
-    expect(
-      await cleanUp({
+  test.each([
+    ["the volume is being deleted", DELETING, "changed-meanwhile"],
+    ["a save has begun", "push_started_at=NOW()", "save-under-way"],
+    ["another save is recorded", "head_generation=8", "other-version"],
+  ])(
+    "all is asked again, once the credential is there: %s",
+    async (_, set, why) => {
+      const { id } = await saved();
+      expect(
+        await cleanUp({
+          mint: (async (opts: any) => {
+            if (opts.permission === "object-read-write") {
+              await setVolume(id, set);
+            }
+            return await deps.mint!(opts);
+          }) as any,
+        }),
+      ).toEqual([{ id, kind: "not-now", why }]);
+      expect(runs).toHaveLength(1);
+      expect(removed).toEqual([]);
+      // (that credential is ended, too)
+      expect(retired).toHaveLength(2);
+      expect((await row(id)).retention_removal_began).toBeNull();
+    },
+  );
+
+  test("while it goes on, no timed save begins; while the hub only looks, one can", async () => {
+    const { id, instance } = await saved();
+    const began: boolean[] = [];
+    says = async ({ apply }) => {
+      began.push(!!(await startCloudVolumeSave(id, instance, true)));
+      // (it ends at once)
+      await setVolume(id, "push_started_at=NULL");
+      if (apply) {
+        // the others don't ask
+        expect(await startCloudVolumeSave(id, instance)).toBeDefined();
+        await setVolume(id, "push_started_at=NULL");
+      }
+    };
+    expect(await cleanUp()).toMatchObject([{ id, kind: "cleaned" }]);
+    expect(began).toEqual([true, false]);
+    expect(await startCloudVolumeSave(id, instance, true)).toBeDefined();
+  });
+
+  // (PGlite has only one session)
+  (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test).each([
+    ["the removal", "the save"],
+    ["the save", "the removal"],
+  ])("%s and %s at the same moment: only the first begins", async (first) => {
+    const { id, instance } = await saved();
+    const waiting = async (n: number) => {
+      for (let i = 0; i < 250; i++) {
+        const { rows } = await other.query(
+          "SELECT 1 FROM pg_locks WHERE NOT granted",
+        );
+        if (rows.length >= n) return;
+        await new Promise((done) => setTimeout(done, 20));
+      }
+      throw new Error("nothing waits");
+    };
+    // (the pool has only two)
+    const other = getClient();
+    await other.connect();
+    let save: Promise<unknown> | undefined;
+    let hold: Promise<void> | undefined;
+    try {
+      // both reach the locked row before either of them goes on, in this order
+      const done = cleanUp({
         mint: (async (opts: any) => {
           if (opts.permission === "object-read-write") {
-            await setVolume(id, DELETING);
+            await other.query("BEGIN");
+            await other.query(
+              "SELECT 1 FROM compute_cloud_volumes WHERE id=$1 FOR UPDATE",
+              [id],
+            );
+            const begin = () => startCloudVolumeSave(id, instance, true);
+            if (first === "the save") {
+              save = begin();
+              await waiting(1);
+            }
+            hold = (async () => {
+              await waiting(first === "the save" ? 2 : 1);
+              if (first === "the removal") {
+                save = begin();
+                await waiting(2);
+              }
+              await other.query("COMMIT");
+            })();
           }
           return await deps.mint!(opts);
         }) as any,
-      }),
-    ).toEqual([{ id, kind: "not-now", why: "changed-meanwhile" }]);
-    expect(runs).toHaveLength(1);
-    expect(removed).toEqual([]);
-    // (that credential is ended, too)
-    expect(retired).toHaveLength(2);
-    expect((await row(id)).retention_removal_began).toBeNull();
+      });
+      const [outcome] = await done;
+      await hold;
+      const saves = !!(await save);
+      expect({ saves, removes: outcome.kind === "cleaned" }).toEqual(
+        first === "the save"
+          ? { saves: true, removes: false }
+          : { saves: false, removes: true },
+      );
+    } finally {
+      await other.end();
+    }
   });
 
   test("the removal of a hub that died has an end", async () => {

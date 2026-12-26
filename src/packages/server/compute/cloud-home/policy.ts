@@ -336,6 +336,15 @@ export function unpaidTryTime(
 /** The longest that a removal can go on, if nobody recorded its end: its hub died. */
 export const REMOVAL_MAX_MS = 2 * 60 * MINUTE;
 
+/** A timed save waits while a removal goes on, as it would be refused. But not longer than
+ * this from when that began, whatever became of it: a crash loses what isn't saved. */
+const REMOVAL_HOLDS_TIMER_MS = 30 * MINUTE;
+
+/** SQL, for a volume's row: whether its timed saves wait now. (Never by retention_run_id:
+ * that stands while the hub only looks, and for hours after a hub died.) */
+export const REMOVAL_HOLDS_TIMER = `COALESCE(retention_removal_ended IS NULL
+  AND retention_removal_began > NOW() - interval '${REMOVAL_HOLDS_TIMER_MS} milliseconds', FALSE)`;
+
 /** Whether the last push, which was refused, overlapped with a removal by the hub's own
  * clean-up, and no try was given back for that removal yet. That the volume had changed is
  * what the server says, and its owner is root there: so what the hub has recorded decides,
