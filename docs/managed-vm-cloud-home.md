@@ -923,12 +923,19 @@ also if it only wasn't the time for it. If it had begun to remove something, the
 `cloud_home_retention_failed` says so (`removed: "in part"`).
 Nothing depends on it: the volume only takes more room. Admins get a list once a day of what
 wasn't cleaned up for 3 days, with the reason of each. One failure isn't tried again:
-`history-orphaned`, more of the history than usual isn't reached from the newest version. A
-person has to find out why, together with the developers of sb-cloud. Only then:
+`history-orphaned`, at least two stored versions aren't reached from the newest one, and they
+are more than its history has. No file is missing because of that. A person has to find out why:
+saves that were refused during a clean-up leave such versions, and are harmless; for anything
+else ask the developers of sb-cloud. Only then:
 
 ```sql
 UPDATE compute_cloud_volumes SET retention_blocked = NULL WHERE id = '<volume id>';
 ```
+
+Time alone doesn't end it, but good saves do: each makes the history longer. Cleared too early, the
+next run is refused again, and nothing is lost by that. It can come back until those versions are
+older than 7 days and a run has removed them. A volume that isn't saved any more, as its VM is
+stopped or deleted, stays as it is.
 
 No option of sb-cloud that shortens the grace or skips one of its checks is ever used.
 
