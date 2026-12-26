@@ -396,29 +396,61 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
     return { requests, close: () => sub.close() };
   }
 
+  // When the consumer sends its requests to this service. (When they arrive
+  // says little: on a busy machine that can be much later.)
+  function requestTimes(service: string) {
+    const subject = projectSubject({
+      project_id,
+      service: `files:read${service}`,
+    });
+    const requestMany = consumer.requestMany;
+    const sent: number[] = [];
+    const spy = jest
+      .spyOn(consumer, "requestMany")
+      .mockImplementation((...args) => {
+        if (args[0] === subject) sent.push(Date.now());
+        return requestMany(...args);
+      });
+    return {
+      // relative to the limit, so that a failure shows all times
+      expectAllBefore: (limit: number) => {
+        const times = sent.map((t) => t - limit);
+        expect(times).not.toHaveLength(0);
+        expect({ times, late: times.filter((t) => t >= 0) }).toEqual({
+          times,
+          late: [],
+        });
+      },
+      restore: () => spy.mockRestore(),
+    };
+  }
+
   it("a waiting read retries a busy reader, but never past its deadline", async () => {
     const busy = await busyReader(":always-busy");
+    const requests = requestTimes(":always-busy");
     try {
       const start = Date.now();
-      await expect(
-        readFile({
-          client: consumer,
-          project_id,
-          name: ":always-busy",
-          path: source,
-          admissionWaitMs: 400,
-        }).next(),
-      ).rejects.toThrow(PRODUCER_BUSY);
+      const waiting = readFile({
+        client: consumer,
+        project_id,
+        name: ":always-busy",
+        path: source,
+        admissionWaitMs: 400,
+      }).next();
+      // the read has set its deadline by now
+      const limit = Date.now() + 400;
+      await expect(waiting).rejects.toThrow(PRODUCER_BUSY);
       const elapsed = Date.now() - start;
       expect(elapsed).toBeGreaterThanOrEqual(390);
       expect(elapsed).toBeLessThan(800);
       expect(busy.requests.length).toBeGreaterThan(1);
       // no request at or after the deadline
-      expect(busy.requests.every((t) => t < start + 400)).toBe(true);
+      requests.expectAllBefore(limit);
       const count = busy.requests.length;
       await sleep(300);
       expect(busy.requests.length).toBe(count);
     } finally {
+      requests.restore();
       busy.close();
     }
   });
@@ -438,6 +470,7 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
       },
     });
     const busy = await busyReader(":busy-later");
+    const requests = requestTimes(":busy-later");
     const controllers = Array.from({ length: 4 }, () => new AbortController());
     // fill this process's 4 slots for the project (any service name)
     const holding = controllers.map((controller) =>
@@ -459,6 +492,7 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
         path: source,
         admissionWaitMs: 800,
       }).next();
+      const limit = Date.now() + 800;
       const failed = expect(waiting).rejects.toThrow(PRODUCER_BUSY);
       await sleep(500);
       expect(busy.requests).toHaveLength(0); // still waiting for a local slot
@@ -466,8 +500,9 @@ describe("bounded reads over real Conat and HTTP sockets", () => {
       await failed;
       // one shared 800 ms budget, not 500 ms + a fresh 800 ms
       expect(Date.now() - start).toBeLessThan(1150);
-      expect(busy.requests.every((t) => t < start + 800)).toBe(true);
+      requests.expectAllBefore(limit);
     } finally {
+      requests.restore();
       controllers.forEach((controller) => controller.abort());
       await Promise.allSettled(holding);
       await until(() => blocked.every((stream) => stream.destroyed));

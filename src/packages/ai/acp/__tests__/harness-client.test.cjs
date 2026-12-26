@@ -16,6 +16,7 @@ const {
   resolveSessionLoadTimeoutMs,
 } = require("../../dist/acp/harness-client.js");
 const { parseAcpHarnessProfile } = require("@cocalc/util/ai/runtime");
+const { turnFailureOf } = require("@cocalc/conat/ai/acp/turn-outcome");
 const { HarnessAgent } = require("../../dist/acp/harness-agent.js");
 const { setAgentTurnUsageRecorder } = require("../../dist/acp/turn-usage.js");
 const {
@@ -757,6 +758,10 @@ test("a Claude subscription in the project without a pinned relay route refuses 
 
 test("an account API-key session is unchanged: no pinned route, no apiKeyHelper override", () => {
   const meta = claudeAccountApiKeySessionMeta("guidance");
+  // Only the notice that a model request is sent again.
+  assert.deepEqual(meta.claudeCode.emitRawSDKMessages, [
+    { type: "system", subtype: "api_retry" },
+  ]);
   assert.deepEqual(meta.claudeCode.options.settings, {
     env: { CLAUDE_CODE_USE_FOUNDRY: "0" },
   });
@@ -1160,19 +1165,27 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
   assert.ok(told.startsWith("[CoCalc note]"), told);
   // (the fixture echoes a prompt's first line; the note is all of this)
   const { interruptedTurnPrompt } = require("../../dist/acp/harness-client");
+  // No Stop is recorded: the agent goes on. Only that is said, not that nobody
+  // wanted one.
+  assert.equal(
+    interruptedTurnPrompt(),
+    "[CoCalc note]\nYour previous turn was cut off because your program or the service it runs on stopped or was restarted. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused the restart, don't run it again the same way.\n[/CoCalc note]\n\n",
+  );
+  // The sender took the message back: not to be gone on with.
   assert.match(
-    interruptedTurnPrompt(),
-    /^\[CoCalc note\]\n[^]*that may or may not have been a person\. Do not resume them on your own: ask, or follow the person's latest message\.\n\[\/CoCalc note\]\n\n$/,
+    interruptedTurnPrompt("withdrawn"),
+    /has withdrawn that message/,
   );
-  // a person's deliberate stop must always win: never claim nobody stopped it
-  assert.doesNotMatch(
-    interruptedTurnPrompt(),
-    /nobody asked|nobody|not a person/,
-  );
-  assert.match(
-    interruptedTurnPrompt(),
-    /Do not resume them on your own: ask, or follow the person.s latest message\./,
-  );
+  assert.match(interruptedTurnPrompt("withdrawn"), /Do not go on/);
+  assert.doesNotMatch(interruptedTurnPrompt("withdrawn"), /go on with your/);
+  // Neither is one of which it isn't known what happened.
+  for (const turn of ["unknown", "anything else"]) {
+    assert.match(
+      interruptedTurnPrompt(turn),
+      /isn't known here why\. Do not go/,
+    );
+    assert.doesNotMatch(interruptedTurnPrompt(turn), /recorded no Stop/);
+  }
   assert.ok(!open.has("fixture-session"));
   assert.equal(await text(resumed), "hello");
   await resumed.dispose();
@@ -1240,6 +1253,7 @@ test("a turn cut off because the agent's program ended is not a person's Stop", 
   const note = interruptedTurnPrompt("ended");
   assert.match(note, /had received no Stop for it/);
   assert.match(note, /go on with your work/);
+  assert.match(note, /ask before you repeat that one\. If a cut-off command/);
   assert.doesNotMatch(note, /Do not resume/);
 
   // The agent cancels a turn itself, and is still there: as before.
@@ -1782,6 +1796,39 @@ test("failed first sign-in never publishes an unresumable native session ID", as
   );
   await reconnected.agent.evaluate(reconnected.request);
   assert.equal(reconnected.events.at(-1).type, "summary");
+});
+
+test("a model request that is sent again is reported, without the agent's own text", async (t) => {
+  const { agent, request, events } = adapter(
+    t,
+    ["--claude-adapter", "--subscription-status"],
+    undefined,
+    false,
+    undefined,
+    true,
+  );
+  await agent.evaluate({ ...request, prompt: "retries" });
+  assert.deepEqual(
+    events
+      .filter(
+        ({ event }) => event?.type === "harness" && event.kind === "retry",
+      )
+      .map(({ event }) => event.data),
+    [
+      {
+        type: "retry",
+        attempt: 2,
+        maxRetries: 10,
+        delayMs: 8000,
+        status: 529,
+        reason: "overloaded",
+      },
+      { type: "retry", attempt: 3, maxRetries: 10, delayMs: 8000 },
+    ],
+  );
+  assert.equal(events.at(-1).type, "summary");
+  assert.equal(events.at(-1).finalResponse, "Answered.");
+  assert.doesNotMatch(JSON.stringify(events), /private detail|secret text/);
 });
 
 test("a Claude limit rejection is the failure of the turn it ended", async (t) => {
@@ -3601,6 +3648,41 @@ for (const kind of ["server_error", "overloaded"])
     );
     assert.ok(JSON.stringify(events).includes("Send the report"));
   });
+for (const [kind, signIn] of [
+  ["revoked", true],
+  // A gateway or firewall: reconnecting would not help.
+  ["forbidden", false],
+]) {
+  test(`a prompt Claude refuses (${kind}) says whether to reconnect`, async (t) => {
+    const client = await start(
+      t,
+      ["--claude-adapter", "--subscription-status"],
+      undefined,
+      [],
+      undefined,
+      undefined,
+      {},
+      true,
+    );
+    await client.open();
+    await assert.rejects(
+      client.prompt(`reject-${kind}`, async () => {}),
+      (error) => {
+        assert.equal(
+          turnFailureOf(error)?.kind,
+          signIn ? "sign-in" : undefined,
+        );
+        if (signIn) {
+          assert.equal(typeof turnFailureOf(error).credential_id, "string");
+          assert.match(error.message, /reconnect your Claude subscription/);
+          assert.match(error.message, /Check the agent activity/);
+        } else assert.doesNotMatch(error.message, /reconnect/i);
+        assert.doesNotMatch(error.message, /secret/);
+        return true;
+      },
+    );
+  });
+}
 test("an agent process killed mid-turn is reported as killed, not as a generic rejection", async (t) => {
   const client = await start(t);
   await client.open();

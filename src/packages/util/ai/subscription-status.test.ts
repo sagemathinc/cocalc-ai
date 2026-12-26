@@ -299,3 +299,41 @@ describe("aiSubscriptionStatus", () => {
     expect(status.codex.subscriptions).toEqual([]);
   });
 });
+
+describe("a subscription whose sign-in Claude refused", () => {
+  const refused = (id: string) =>
+    claude(id, {
+      label: id,
+      verified_at: "2026-11-01T00:00:00.000Z",
+      claude_pool_refused: {
+        at: new Date(now).toISOString(),
+        sign_in: "2026-11-01T00:00:00.000Z",
+      },
+      [CLAUDE_USAGE_METADATA_KEY]: usage(0, 0),
+    });
+
+  it("is not available, and has no time when it will be", () => {
+    const { claude: status } = aiSubscriptionStatus(
+      [refused("a"), claude("b", { label: "b" })],
+      now,
+    );
+    expect(status.subscriptions[0]).toMatchObject({
+      needs_reconnect: true,
+      available_now: false,
+    });
+    expect(status.subscriptions[0].available_at).toBeUndefined();
+    expect(status.subscriptions[1].needs_reconnect).toBeUndefined();
+    expect(status.auto).toMatchObject({
+      members: 2,
+      need_reconnect: 1,
+      available_now: 1,
+      weekly_limits_left: 1,
+    });
+  });
+
+  it("alone leaves Auto with nothing, and no time to wait for", () => {
+    const { auto } = aiSubscriptionStatus([refused("a")], now).claude;
+    expect(auto).toMatchObject({ need_reconnect: 1, available_now: 0 });
+    expect(auto.next_available_at).toBeUndefined();
+  });
+});

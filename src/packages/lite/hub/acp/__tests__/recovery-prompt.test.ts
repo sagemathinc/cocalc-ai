@@ -56,14 +56,31 @@ test("a retry of a retry still carries the message, and the warning", () => {
   expect(second.match(/snapshots in \/tmp/g)?.length).toBeGreaterThanOrEqual(1);
 });
 
-test("the retry is told cut-off tool calls may or may not have been a person's doing", () => {
+const RESTARTED =
+  "Your previous turn was cut off because your program or the service it runs on stopped or was restarted. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused the restart, don't run it again the same way.";
+
+test("after a restart with no Stop recorded, the retry is told to go on", () => {
   const prompt = build("Fix the build.", false);
+  expect(prompt.split("\n")).toContain(RESTARTED);
+  // as before, word for word
   expect(prompt).toContain(
-    "Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.",
+    "Before repeating any expensive, destructive, or externally visible action, inspect what already completed and avoid duplicating side effects.",
   );
-  // a person's deliberate stop must always win: never claim nobody stopped it
-  expect(prompt).not.toMatch(/nobody asked|not a person/);
-  expect(prompt).toContain("Do not resume them on your own");
+  expect(prompt).not.toContain("Do not resume them on your own");
+  // only what is known: that no Stop is recorded, not that nobody wanted one
+  expect(prompt).not.toMatch(/nobody|no person|not a person/);
+});
+
+test("a turn that ended for another reason isn't called a restart", () => {
+  const prompt = buildRecoveryContinuationPrompt({
+    interruptedNotice: "**A usage limit was reached.**",
+    recoveryCount: 1,
+    originalPrompt: "Fix the build.",
+    restarted: false,
+  });
+  expect(prompt).toContain("CoCalc has recorded no Stop for it.");
+  expect(prompt).toContain("go on with your work");
+  expect(prompt).not.toContain("stopped or was restarted");
 });
 
 test("the retry is told that there was no Stop when CoCalc knows it", () => {
@@ -75,5 +92,6 @@ test("the retry is told that there was no Stop when CoCalc knows it", () => {
   });
   expect(prompt).toContain("had received no Stop for it");
   expect(prompt).toContain("go on with your work");
+  expect(prompt).toContain("ask before you repeat that one. If a cut-off");
   expect(prompt).not.toContain("Do not resume them on your own");
 });

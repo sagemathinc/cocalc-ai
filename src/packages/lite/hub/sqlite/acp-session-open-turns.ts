@@ -42,7 +42,18 @@ export function getSessionOpenTurn(
     row.opened_at < Date.now() - MAX_AGE_MS
   )
     return undefined;
-  return row.turn === "ended" || row.turn === "stopped" ? row.turn : "open";
+  switch (row.turn) {
+    case null: // from before there was more to know
+    case "open":
+      return "open";
+    case "ended":
+    case "stopped":
+    case "withdrawn":
+      return row.turn;
+    default:
+      // Never "open", which tells the agent to go on.
+      return "unknown";
+  }
 }
 
 export function setSessionOpenTurn(
@@ -60,8 +71,8 @@ export function setSessionOpenTurn(
     .run(Date.now() - MAX_AGE_MS);
 }
 
-/** A person stopped a turn (or its sender withdrew it) whose agent's program
- * had died: the session's next turn isn't told any more to go on with it. Only
+/** A person stopped a turn (or its sender withdrew it) that its agent didn't end:
+ * the session's next turn isn't told to go on with it. Only
  * the mark of that turn, made while it ran (`from`..`to`), never a later one. */
 export function stopSessionOpenTurn({
   session_id,
@@ -72,7 +83,7 @@ export function stopSessionOpenTurn({
   session_id: string;
   from: number;
   to: number;
-  turn: "stopped" | "open";
+  turn: "stopped" | "withdrawn";
 }): boolean {
   return (
     Number(

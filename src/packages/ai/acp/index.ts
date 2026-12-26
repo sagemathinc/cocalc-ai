@@ -20,7 +20,12 @@ export type {
 
 export { EchoAgent, echoAgent } from "./echo";
 export { agentBaseEnv } from "./agent-env";
-export { AGENT_ENDED_GUIDANCE, type SessionOpenTurn } from "./cut-off-turn";
+export {
+  AGENT_ENDED_GUIDANCE,
+  NO_STOP_RECORDED_GUIDANCE,
+  RESTARTED_GUIDANCE,
+  type SessionOpenTurn,
+} from "./cut-off-turn";
 export { assertSameTurnPrincipal } from "./turn-principal";
 export {
   CODEX_ACP_RECOVERY_ERROR_CODE,

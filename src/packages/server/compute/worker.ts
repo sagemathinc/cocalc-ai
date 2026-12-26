@@ -3195,6 +3195,19 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+/** A shell test: the home disk is what is mounted at /home/user. (Compared without asking
+ * for both first, no disk at all would be the home disk: "readlink -f" has no output for
+ * an empty name, and none for a device whose folder is missing.) */
+export function homeDiskIsMounted(device: string): string {
+  return [
+    `home_device=$(readlink -f ${device})`,
+    'test -n "$home_device"',
+    "mounted=$(findmnt -n -o SOURCE /home/user)",
+    'test -n "$mounted"',
+    'test "$(readlink -f "$mounted")" = "$home_device"',
+  ].join(" && ");
+}
+
 export function managedVmReadinessCommand(
   vm: ComputeVmRow,
   expectedHomeDevice?: string,
@@ -3223,11 +3236,7 @@ export function managedVmReadinessCommand(
     'test "$HOME" = /home/user',
     "! id ubuntu >/dev/null 2>&1",
     bootstrapCheck,
-    ...(expectedHomeDevice
-      ? [
-          `test "$(readlink -f "$(findmnt -n -o SOURCE /home/user)")" = "$(readlink -f ${expectedHomeDevice})"`,
-        ]
-      : []),
+    ...(expectedHomeDevice ? [homeDiskIsMounted(expectedHomeDevice)] : []),
   ].join(" && ");
   return `bash -lc ${shellQuote(checks)}`;
 }

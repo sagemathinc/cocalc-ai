@@ -12,6 +12,7 @@ jest.mock("./runtime-resolution", () => ({
 
 import { STAR_FREE_TIER_TEMPLATE } from "@cocalc/util/membership-tier-templates";
 import { getMembershipRuntimeSchedulingForAccount } from "./project-defaults";
+import { membershipAllowsProjectNetwork } from "./project-network";
 
 describe("project internet access from the membership tier", () => {
   it("passes on an explicit tier setting", async () => {
@@ -39,5 +40,18 @@ describe("project internet access from the membership tier", () => {
     const scheduling =
       await getMembershipRuntimeSchedulingForAccount("account");
     expect(scheduling).not.toHaveProperty("project_network");
+  });
+});
+
+describe("the rule for project internet access", () => {
+  it.each([
+    [{}, false],
+    [{ shared_compute_priority: 0 }, false],
+    [{ shared_compute_priority: "x" }, false],
+    [{ shared_compute_priority: 1 }, true],
+    [{ shared_compute_priority: 0, project_network: true }, true],
+    [{ shared_compute_priority: 4, project_network: false }, false],
+  ])("%j: %s", (membership, allowed) => {
+    expect(membershipAllowsProjectNetwork(membership)).toBe(allowed);
   });
 });

@@ -424,6 +424,7 @@ import {
   heartbeatProjectRuntimeSlotLocal,
   heartbeatProjectRuntimeSlotsBatchLocal,
   listProjectRuntimeSlotsLocal,
+  releaseEndedProjectRuntimeSlotLocal,
   releaseProjectRuntimeSlotLocal,
   reserveProjectRuntimeSlotLocal,
   startProjectRuntimeSlotHeartbeat,
@@ -1588,6 +1589,8 @@ async function startAccountLocalService(): Promise<void> {
       await heartbeatProjectRuntimeSlotsBatchLocal(opts),
     releaseProjectRuntimeSlot: async (opts) =>
       await releaseProjectRuntimeSlotLocal(opts),
+    releaseEndedProjectRuntimeSlot: async (opts) =>
+      await releaseEndedProjectRuntimeSlotLocal(opts),
     listProjectRuntimeSlots: async (opts) =>
       await listProjectRuntimeSlotsLocal(opts),
     upsertMembershipGrant: async (opts) => ({

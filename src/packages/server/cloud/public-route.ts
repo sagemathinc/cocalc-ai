@@ -437,10 +437,14 @@ async function prepareDirectRoute({
 export async function migrateHostPublicRouteInternal({
   id,
   mode,
+  op_id,
   onProgress,
 }: {
   id: string;
   mode: HostPublicRouteMode;
+  // Stored while the route is being changed, so that this operation knows
+  // its own beginning when it is run again.
+  op_id?: string;
   onProgress?: RouteProgress;
 }): Promise<{
   host_id: string;
@@ -472,6 +476,7 @@ export async function migrateHostPublicRouteInternal({
     desired_mode: mode,
     active_mode: previousMode,
     status: "preparing",
+    op_id: op_id ?? null,
     started_at: startedAt,
     error: null,
   });

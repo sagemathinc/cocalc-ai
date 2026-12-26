@@ -3,7 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mockFs = {
@@ -42,6 +42,29 @@ jest.mock("@cocalc/frontend/components", () => ({
   Tooltip: ({ children }) => children,
 }));
 
+// If this is an array, the end of the dialog's opening is held back in it.
+let mockHeld: (() => void)[] | undefined = undefined;
+
+jest.mock("antd", () => {
+  const antd = jest.requireActual("antd");
+  return {
+    ...antd,
+    Modal: (props) => (
+      <antd.Modal
+        {...props}
+        afterOpenChange={(visible) => {
+          const run = () => props.afterOpenChange?.(visible);
+          if (visible && mockHeld != null) {
+            mockHeld.push(run);
+          } else {
+            run();
+          }
+        }}
+      />
+    ),
+  };
+});
+
 import { SaveVersionAs } from "./save-version-as-button";
 
 const TIME = new Date(2026, 11, 18, 13, 42).valueOf();
@@ -73,6 +96,7 @@ afterAll(() => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockHeld = undefined;
   mockFs.exists.mockResolvedValue(false);
   mockWriteTextFile.mockResolvedValue(undefined);
   mockOpenFile.mockResolvedValue(undefined);
@@ -142,6 +166,62 @@ test("saves a text version to the chosen path and opens it", async () => {
   await waitFor(() =>
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
   );
+});
+
+describe("when the opening of the dialog ends late", () => {
+  const NAME = "~/hw1-2026-12-18-1342.py";
+
+  async function openHeld(user) {
+    mockHeld = [];
+    await user.click(
+      screen.getByRole("button", { name: /Save This Version As/ }),
+    );
+    const input = await screen.findByRole<HTMLInputElement>("textbox", {
+      name: "New file path",
+    });
+    await waitFor(() => expect(mockHeld).toHaveLength(1));
+    return input;
+  }
+
+  function endOpening() {
+    act(() => mockHeld?.forEach((run) => run()));
+  }
+
+  test("a name that is being typed is kept", async () => {
+    const user = userEvent.setup();
+    renderButton("v1");
+    const input = await openHeld(user);
+    await user.clear(input);
+    await user.keyboard("pr");
+    endOpening();
+    await user.keyboard("intable.py");
+    expect(input).toHaveValue("printable.py");
+  });
+
+  test("a cursor put into the name stays where it is", async () => {
+    const user = userEvent.setup();
+    renderButton("v1");
+    const input = await openHeld(user);
+    await user.click(input);
+    endOpening();
+    await user.keyboard("x");
+    expect(input).toHaveValue(`${NAME}x`);
+  });
+
+  test("an untouched name is selected, also when opened again", async () => {
+    const user = userEvent.setup();
+    renderButton("v1");
+    await user.type(await openHeld(user), "x{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    const input = await openHeld(user);
+    expect(input).toHaveValue(NAME);
+    endOpening();
+    expect(input).toHaveFocus();
+    await user.keyboard("new.py");
+    expect(input).toHaveValue("new.py");
+  });
 });
 
 test("an existing target shows an inline error and writes nothing", async () => {

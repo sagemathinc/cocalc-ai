@@ -47,7 +47,8 @@ describePostgres("watcher delete vs wake issuance (PostgreSQL)", () => {
     await pool.query(`CREATE TABLE agent_sensor_runs (
       run_id uuid PRIMARY KEY,
       sensor_id uuid REFERENCES agent_sensors(sensor_id) ON DELETE CASCADE,
-      wake_state text, started_at timestamptz NOT NULL DEFAULT now())`);
+      wake_state text, wake_claimed_at timestamptz,
+      started_at timestamptz NOT NULL DEFAULT now())`);
   });
 
   afterAll(async () => {

@@ -435,12 +435,23 @@ export function initAcpDatabase(
   if (filename !== ":memory:") {
     ensureDirectory(filename);
   }
+  const opened = wrapDatabase(new DatabaseSync(filename), filename);
+  try {
+    // First, so every statement below (switching to WAL takes a lock) waits
+    // for another connection's lock instead of failing at once with
+    // "database is locked".
+    opened.exec("PRAGMA busy_timeout=5000");
+    opened.exec("PRAGMA journal_mode=WAL");
+    opened.exec("PRAGMA synchronous=NORMAL");
+  } catch (err) {
+    // Not kept: the next caller opens it again, instead of getting one
+    // without these settings.
+    opened.close();
+    throw err;
+  }
   legacyFilename = resolveLegacyFilename(options, filename);
   dbFilename = filename;
-  db = wrapDatabase(new DatabaseSync(filename), filename);
-  db.exec("PRAGMA journal_mode=WAL");
-  db.exec("PRAGMA synchronous=NORMAL");
-  db.exec("PRAGMA busy_timeout=5000");
+  db = opened;
   // Checkpoints fsync; keep them off the event loop.
   deferWalCheckpoints(db, filename, { label: "acp" });
   return db;

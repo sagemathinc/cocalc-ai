@@ -12,6 +12,7 @@ import {
   closeSessionTurn,
   getSessionOpenTurn,
   setSessionOpenTurn,
+  stopSessionOpenTurn,
 } from "../acp-session-open-turns";
 
 describe("sessions with a turn their agent never ended", () => {
@@ -33,6 +34,28 @@ describe("sessions with a turn their agent never ended", () => {
     expect(getSessionOpenTurn("s1")).toBe("stopped");
     setSessionOpenTurn("s1", "open");
     expect(getSessionOpenTurn("s1")).toBe("open");
+    closeSessionTurn("s1");
+  });
+
+  it("is stopped or withdrawn only while it is that turn's", () => {
+    const at = { session_id: "s1", from: Date.now() - 1000 };
+    setSessionOpenTurn("s1", "open");
+    for (const turn of ["stopped", "withdrawn"] as const) {
+      expect(stopSessionOpenTurn({ ...at, to: Date.now(), turn })).toBe(true);
+      expect(getSessionOpenTurn("s1")).toBe(turn);
+    }
+    setSessionOpenTurn("s1", "open");
+    const to = at.from + 1;
+    expect(stopSessionOpenTurn({ ...at, to, turn: "stopped" })).toBe(false);
+    expect(getSessionOpenTurn("s1")).toBe("open");
+    closeSessionTurn("s1");
+  });
+
+  it("never reads a mark it doesn't know as one to go on with", () => {
+    setSessionOpenTurn("s1", "from a newer version" as any);
+    expect(getSessionOpenTurn("s1")).toBe("unknown");
+    setSessionOpenTurn("s1", "withdrawn");
+    expect(getSessionOpenTurn("s1")).toBe("withdrawn");
     closeSessionTurn("s1");
   });
 
