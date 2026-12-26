@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { cloudHomeEnabled } from "./cloud-home/enabled";
 import type { ComputeVmRow, ComputeVolumeRow } from "./types";
 
 // The v2 rollout intentionally leaves pre-v2 rows and provider resources
@@ -37,26 +38,72 @@ export function owedStop(
 // provider answers meanwhile; `overdue` once admins are told. Also begun by a
 // delete whose stop fails. Removed only when the provider answers that the
 // instance is stopped or gone, by a delete whose stop returned, and by the
-// request for a new start.
+// request for a new start. `home`: the stop, or the delete, waits for the last save of
+// a cloud /home; as long as that goes on, the time begins again (worker.ts).
 export const UNCONFIRMED_STOP = "unconfirmed_stop";
 
 export function unconfirmedStop(
   vm: Pick<ComputeVmRow, "metadata">,
-): { since: string; overdue?: boolean } | undefined {
+): { since: string; overdue?: boolean; home?: boolean } | undefined {
   return vm.metadata?.[UNCONFIRMED_STOP];
 }
 
 // metadata key: the VM is to be deleted, and at the last try its provider refused
 // that (or the stop before it), or didn't confirm it. Its owner is told. `since` is
-// the first time, and stays over all tries. Removed by the request for a new start: a
-// delete after that begins anew.
+// the first time, and stays over all tries; `retry_at` when the worker tries again.
+// Removed by the request for a new start: a delete after that begins anew.
 export const UNCONFIRMED_DELETE = "unconfirmed_delete";
 
 export function unconfirmedDelete(
   vm: Pick<ComputeVmRow, "metadata">,
-): { since: string; error: string } | undefined {
+): { since: string; error: string; retry_at?: string } | undefined {
   return vm.metadata?.[UNCONFIRMED_DELETE];
 }
+
+/** The worker tries a delete that failed again only from then on. (A person's
+ * request to delete the VM doesn't wait for that.) */
+export const DELETE_IS_DUE_SQL = `
+  COALESCE((metadata#>>'{${UNCONFIRMED_DELETE},retry_at}')::timestamptz <= NOW(), TRUE)
+`;
+
+// metadata key: nothing was sent to the provider that can still delete the instance.
+// Written together with the request to delete the VM. Taken away before the provider is
+// asked, and put back only if exactly that was refused. So it is gone for good once a
+// try had no clear answer, or its worker was lost, whatever later tries are answered;
+// and a VM whose delete was begun by an earlier version never has it. Nor has one with a
+// cloud /home: its delete can't be taken back, since /home is deleted with it at once.
+const DELETE_UNSENT = "delete_unsent";
+
+/** What to write to begin a VM's delete. */
+export const beginDelete = (vm: ComputeVmRow): Partial<ComputeVmRow> => ({
+  desired_state: "deleted",
+  state: "deleting",
+  metadata: {
+    ...vm.metadata,
+    // (if it had begun already, nobody knows here what was sent)
+    ...(vm.desired_state !== "deleted" && !cloudHomeEnabled(vm)
+      ? { [DELETE_UNSENT]: true }
+      : {}),
+  },
+});
+
+/** The VM's metadata without that mark, or with it, and whether it had it. */
+export function markDeleteUnsent(
+  vm: Pick<ComputeVmRow, "metadata">,
+  unsent: boolean,
+): { unsent: boolean; metadata: Record<string, any> } {
+  const { [DELETE_UNSENT]: before, ...metadata } = vm.metadata ?? {};
+  return {
+    unsent: before === true,
+    metadata: unsent ? { ...metadata, [DELETE_UNSENT]: true } : metadata,
+  };
+}
+
+/** The last failed try was one of an earlier version, which sends without taking the
+ * mark away (it writes the note without `retry_at`). */
+export const deleteTriedByEarlierVersion = (
+  vm: Pick<ComputeVmRow, "metadata">,
+): boolean => !!unconfirmedDelete(vm) && !unconfirmedDelete(vm)!.retry_at;
 
 // metadata key: when the provider's delete of the instance first returned. The VM's
 // billing ends there. Written before the cleanup after it (its address, DNS, volume),
@@ -75,6 +122,10 @@ export function vmDeletedAt(
 // automatically (it expired, or its funding ended), or nobody knows why.
 export const DELETE_REQUESTED = "delete_requested";
 
+// metadata key: CoCalc ordered the delete of a VM or volume that isn't paid for
+// (funding/unpaid-delete).
+export const UNPAID_DELETE = "unpaid_delete";
+
 /** Whether a VM is deleted at last although its provider doesn't stop it. What it
  * didn't write to its disks is lost then: only if a person asked for the delete,
  * or if no volume is kept. */
@@ -89,12 +140,27 @@ export const deleteWaitsForStop = (vm: ComputeVmRow): boolean =>
   !!unconfirmedStop(vm) &&
   !deletableUnstopped(vm);
 
+/** Whether a VM that is to be deleted can be started instead, which ends its delete:
+ * the last try failed, and nothing is left that can still delete it. Not a course's VM,
+ * whose funding ends with the request to delete it, nor one with a cloud /home, which
+ * is deleted by then, nor an expired one. */
+export const deleteCanBeCancelled = (vm: ComputeVmRow): boolean =>
+  vm.desired_state === "deleted" &&
+  !cloudHomeEnabled(vm) &&
+  !!unconfirmedDelete(vm) &&
+  !deleteTriedByEarlierVersion(vm) &&
+  !vmDeletedAt(vm) &&
+  vm.metadata?.[DELETE_UNSENT] === true &&
+  !vm.metadata?.billing?.course_funding &&
+  !(vm.expires_at && vm.expires_at.valueOf() <= Date.now());
+
 // The metadata of a VM that is started: without the notes of a stop, and of a delete,
 // before, without the count of the stop's tries, and without what was decided and told
 // when it couldn't be paid (it can be now). Written together with the start's intent:
 // the next stop, or a delete, has its own time and its own tries, and its own notices.
 export const STARTED_VM_METADATA_SQL = `
-  (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}')
+  (COALESCE(metadata, '{}'::jsonb) - '${UNCONFIRMED_STOP}' - '${UNCONFIRMED_DELETE}'
+    - '${DELETE_REQUESTED}' - '${DELETE_UNSENT}' - '${UNPAID_DELETE}')
     #- '{provider_observation,incomplete_stop_attempts}' #- '{billing,enforcement}'
 `;
 

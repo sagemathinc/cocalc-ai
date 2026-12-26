@@ -30,6 +30,7 @@ let capabilityOverrides: Record<string, unknown> = {};
 let maxBootDiskGb = 1000;
 let mockMachineGpus = 1;
 let mockOwnedVolume: any;
+let mockRetention = true;
 jest.mock("@cocalc/util/compute-vm-providers", () => {
   const actual = jest.requireActual("@cocalc/util/compute-vm-providers");
   return {
@@ -106,6 +107,9 @@ jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     project_hosts_nebius_surcharge_percent: 10,
     nebius_spot_headroom_percent: 20,
+    compute_vm_course_retention_enabled: mockRetention
+      ? "yes 00000000-0000-4000-8000-000000000001"
+      : "no",
   }),
 }));
 jest.mock("@cocalc/database/pool", () => ({
@@ -194,6 +198,13 @@ import {
 } from "./compute";
 
 const ACCOUNT = "22222222-2222-4222-8222-222222222222";
+
+const COURSE = {
+  kind: "course",
+  pool_id: "33333333-3333-4333-8333-333333333333",
+  grant_id: "44444444-4444-4444-8444-444444444444",
+  payer_account_id: "55555555-5555-4555-8555-555555555555",
+};
 
 const createRequest = (overrides: any = {}) =>
   ({
@@ -293,16 +304,56 @@ describe("compute API Nebius Spot entry points (#684)", () => {
     await expect(
       createVm(
         createRequest({
-          funding_source: {
-            kind: "course",
-            pool_id: "33333333-3333-4333-8333-333333333333",
-            grant_id: "44444444-4444-4444-8444-444444444444",
-            payer_account_id: "55555555-5555-4555-8555-555555555555",
-          },
+          funding_source: COURSE,
+          accept_course_retention: 2,
         }),
       ),
     ).rejects.toThrow(/Course-sponsored compute uses Standard pricing/);
     expect(insertComputeVm).not.toHaveBeenCalled();
+  });
+
+  it("createVm records which terms the owner of a course VM accepted, and refuses older clients", async () => {
+    // as a page or CLI from before these terms sends it: it said that the VM's
+    // disk isn't deleted
+    const old = createRequest({
+      pricing_model: "on_demand",
+      funding_source: COURSE,
+      browser_id: "browser",
+      operating_system: "linux",
+      architecture: "x86_64",
+      allow_on_demand_fallback: false,
+      ttl_minutes: null,
+      stop_after_minutes: 360,
+      boot_disk_gb: 100,
+      configure_project_ssh: false,
+    });
+    for (const accept_course_retention of [undefined, true, 1, "2", 3])
+      await expect(
+        createVm({ ...old, accept_course_retention }),
+      ).rejects.toThrow(/Reload the page, or upgrade the CoCalc CLI/);
+    expect(insertComputeVm).not.toHaveBeenCalled();
+
+    const request = { ...old, accept_course_retention: 2 };
+    await expect(createVm(request)).rejects.toThrow(STOP);
+    const { metadata } = (insertComputeVm.mock.calls[0] as any)[0];
+    expect(metadata.billing.course_funding).toMatchObject({
+      source: COURSE,
+      retention_agreement: { version: 2, accepted_by: ACCOUNT },
+    });
+
+    // the site doesn't limit how long it keeps course disks: no new ones
+    mockRetention = false;
+    try {
+      await expect(createVm(request)).rejects.toThrow(
+        "New course VMs and volumes, and larger course volumes, are turned off",
+      );
+      expect(insertComputeVm).toHaveBeenCalledTimes(1);
+      await expect(
+        createVm({ ...request, funding_source: undefined }),
+      ).rejects.toThrow(STOP);
+    } finally {
+      mockRetention = true;
+    }
   });
 
   it("(control) createVm on Standard needs no quote", async () => {
@@ -334,6 +385,26 @@ describe("compute API Nebius Spot entry points (#684)", () => {
     expect(
       Number(patch.metadata.billing.running_rates.spot.hourly_cost_usd),
     ).toBeCloseTo(2.4 * 1.1, 6);
+  });
+
+  it("a VM with a cloud /home can't be changed to Spot, only back from it", async () => {
+    const vm = stoppedVm();
+    const change = async (pricing_model: "spot" | "on_demand") =>
+      await setVmPricingModel({
+        account_id: ACCOUNT,
+        id_or_name: vm.id,
+        pricing_model,
+        idempotency_key: "pricing-cloud-home",
+      } as any);
+    ownedVm = { ...vm, metadata: { ...vm.metadata, cloud_home: true } };
+    await expect(change("spot")).rejects.toThrow("can't use Spot");
+    expect(updateComputeVm).not.toHaveBeenCalled();
+    expect(quote).not.toHaveBeenCalled();
+    ownedVm = { ...ownedVm, desired_pricing_model: "spot" };
+    await expect(change("on_demand")).rejects.toThrow(STOP);
+    expect((updateComputeVm.mock.calls[0] as any)[1]).toMatchObject({
+      desired_pricing_model: "on_demand",
+    });
   });
 
   it("setVmMachineType on a Spot VM stores a new cap and rate", async () => {

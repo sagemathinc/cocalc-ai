@@ -47,8 +47,10 @@ export class ConfigurationActions {
     );
   }
 
+  // Update the store at once, not only after this turn of the event loop: most
+  // callers configure the student projects next, from what is in the store.
   set = (obj: SyncDBRecord, commit: boolean = true): void => {
-    this.course_actions.set(obj, commit);
+    this.course_actions.set(obj, commit, commit);
   };
 
   set_title = (title: string): void => {
@@ -122,16 +124,7 @@ export class ConfigurationActions {
   set_require_invite_email_match = async (
     require_invite_email_match: boolean,
   ): Promise<void> => {
-    // Publish the local settings change before constructing the reconfigure
-    // request so every managed project receives the new invite policy.
-    this.course_actions.set(
-      {
-        require_invite_email_match,
-        table: "settings",
-      },
-      true,
-      true,
-    );
+    this.set({ require_invite_email_match, table: "settings" });
     await this.course_actions.student_projects.configure_all_projects();
   };
 

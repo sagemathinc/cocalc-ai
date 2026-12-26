@@ -7,7 +7,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { managedComputeProviderIdsWhere } from "@cocalc/util/compute-vm-providers";
-import { COMPUTE_VM_V2_SQL, UNCONFIRMED_STOP } from "./contract";
+import {
+  COMPUTE_VM_V2_SQL,
+  DELETE_IS_DUE_SQL,
+  UNCONFIRMED_STOP,
+} from "./contract";
 import { computeVmDnsLabelPrefix } from "./resource-names";
 import type {
   ComputeVmInstanceTimingRow,
@@ -74,6 +78,8 @@ export async function insertComputeVm(
   limits?: {
     max_active_per_account: number;
     max_active_total: number;
+    /** for a VM with a cloud /home */
+    max_cloud_homes?: number;
   },
 ): Promise<ComputeVmRow> {
   const client = await pool().connect();
@@ -118,6 +124,38 @@ export async function insertComputeVm(
         throw new Error(
           `managed compute VM site limit reached (${totalCount}/${limits.max_active_total})`,
         );
+      }
+      if (limits.max_cloud_homes !== undefined) {
+        // (those that were deleted count, too)
+        const max_new = 2 * limits.max_cloud_homes;
+        const { rows: today } = await client.query<{ count: number }>(
+          `SELECT COUNT(*)::int AS count FROM compute_vms
+            WHERE owner_account_id=$1 AND metadata->'cloud_home' = 'true'
+              AND created_at > NOW() - INTERVAL '1 day'`,
+          [row.owner_account_id],
+        );
+        if (today[0].count >= max_new) {
+          throw new Error(
+            `you have made ${today[0].count} VMs with a cloud drive in the last 24 hours, and your membership allows ${max_new}. Please try again later, or choose a persistent disk`,
+          );
+        }
+        // (also those whose first start hasn't made theirs yet)
+        const { rows: homes } = await client.query<{ count: number }>(
+          `SELECT ((SELECT COUNT(*) FROM compute_cloud_volumes
+                     WHERE owner_account_id=$1 AND state <> 'deleting')
+                 + (SELECT COUNT(*) FROM compute_vms vm
+                     WHERE vm.owner_account_id=$1 AND vm.deleted_at IS NULL
+                       AND vm.desired_state <> 'deleted'
+                       AND vm.metadata->'cloud_home' = 'true'
+                       AND NOT EXISTS (SELECT 1 FROM compute_cloud_volumes v
+                                        WHERE v.vm_id=vm.id)))::int AS count`,
+          [row.owner_account_id],
+        );
+        if (homes[0].count >= limits.max_cloud_homes) {
+          throw new Error(
+            `your membership allows ${limits.max_cloud_homes} cloud drives, and you have ${homes[0].count}. Delete a VM that you don't need any more, or choose a persistent disk`,
+          );
+        }
       }
     }
     const collision = await client.query(
@@ -483,6 +521,7 @@ export async function updateComputeVmProviderObservation(
 const UPDATABLE_COMPUTE_VM_COLUMNS = new Set([
   "state",
   "desired_state",
+  "desired_pricing_model",
   "effective_pricing_model",
   "funding_mode",
   "machine_type",
@@ -1001,6 +1040,7 @@ export async function enqueueExpiredComputeVms(limit = 100) {
        WHERE deleted_at IS NULL AND expires_at IS NOT NULL
          AND expires_at <= NOW()
          AND ${COMPUTE_VM_V2_SQL}
+         AND ${DELETE_IS_DUE_SQL}
        -- (first those that expired just now, then the tried ones in turn: their
        -- delete can fail for long)
        ORDER BY desired_state='deleted', updated_at LIMIT $1
@@ -1165,6 +1205,7 @@ export async function enqueueComputeReconciliation(limit = 100) {
     `SELECT id FROM compute_vms
      WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
        AND ${COMPUTE_VM_V2_SQL}
+       AND ${DELETE_IS_DUE_SQL}
        -- An intentional stop on a provider whose stop does not keep the
        -- instance (e.g. Nebius) deletes it while retaining its disks.
        -- Provider inventory still detects an unexpected live instance.

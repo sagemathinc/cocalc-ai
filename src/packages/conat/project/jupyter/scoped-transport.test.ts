@@ -8,8 +8,10 @@ jest.mock("@cocalc/conat/project/jupyter/live-run", () => ({
   ...jest.requireActual("@cocalc/conat/project/jupyter/live-run"),
   openJupyterLiveRunStore: async () => ({
     set: (key, value) => mockSnapshots.set(key, value),
-    get: (key) => mockSnapshots.get(key),
+    getAll: () => Object.fromEntries(mockSnapshots),
     delete: (key) => mockSnapshots.delete(key),
+    has: (key) => mockSnapshots.has(key),
+    on: () => {},
     close: () => {},
   }),
 }));
@@ -22,6 +24,9 @@ import { isProjectHostApiKeySubjectAllowed } from "../../auth/project-host-api-k
 import type { ProjectHostApiKeyBinding } from "../../auth/project-host-token";
 import { jupyterClient, jupyterServer, type OutputMessage } from "./run-code";
 import { recoverRunOutput } from "./recover-run";
+import { jupyterLiveRuns } from "./live-run";
+
+const mockRuns = () => jupyterLiveRuns(Object.fromEntries(mockSnapshots));
 
 describe("Jupyter application over scoped transport", () => {
   afterEach(async () => {
@@ -350,13 +355,9 @@ describe("Jupyter application over scoped transport", () => {
             ? expected.slice(0, 1)
             : expected,
         );
-        for (
-          let n = 0;
-          n < 100 && ![...mockSnapshots.values()].some((x) => x.done);
-          n++
-        )
+        for (let n = 0; n < 100 && !mockRuns().some((x) => x.done); n++)
           await delay(10);
-        expect([...mockSnapshots.values()]).toEqual([
+        expect(mockRuns()).toEqual([
           expect.objectContaining({ done: true, run_id: "scoped-run" }),
         ]);
         await expect(

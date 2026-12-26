@@ -212,6 +212,43 @@ describe("purchases Stripe fresh-auth routes", () => {
     });
   });
 
+  it("passes the key of a purchase on, to us and to Stripe", async () => {
+    const idempotency_key = "11111111-1111-4111-8111-111111111111";
+    const params = {
+      purpose: "add-credit",
+      description: "Credit",
+      lineItems: [{ description: "Credit", amount: 10 }],
+    };
+    const { default: handler } =
+      await import("./purchases/stripe/create-payment-intent");
+    mockGetParams.mockReturnValue({ ...params, idempotency_key });
+    await handler(
+      ...(Object.values(createMocks({ method: "POST" })) as [any, any]),
+    );
+    expect(mockCreatePaymentIntent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        account_id: "acct-1",
+        idempotency_key,
+        idempotencyKeyPrefix: `interactive-payment:acct-1:${idempotency_key}`,
+      }),
+    );
+
+    // older browsers send none
+    mockGetParams.mockReturnValue(params);
+    await handler(
+      ...(Object.values(createMocks({ method: "POST" })) as [any, any]),
+    );
+    expect(mockCreatePaymentIntent.mock.calls[1][0]).not.toHaveProperty(
+      "idempotencyKeyPrefix",
+    );
+
+    mockGetParams.mockReturnValue({ ...params, idempotency_key: "x" });
+    const { req, res } = createMocks({ method: "POST" });
+    await handler(req, res);
+    expect(res._getJSONData().error).toContain("must be a uuid");
+    expect(mockCreatePaymentIntent).toHaveBeenCalledTimes(2);
+  });
+
   it("requires recent dangerous auth before admin-created payment intent", async () => {
     mockGetParams.mockReturnValue({
       user_account_id: "user-1",

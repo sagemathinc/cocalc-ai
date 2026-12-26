@@ -5,6 +5,7 @@ import type { ComputeVolume } from "@cocalc/conat/hub/api/compute";
 import { moneyToCurrency } from "@cocalc/util/money";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import type { VolumePersonalFundingApi } from "@cocalc/util/compute-volume-personal-funding";
+import CourseRetention from "./compute-course-retention";
 import VolumePersonalFunding from "./compute-volume-personal-funding";
 import {
   volumeCourseSource,
@@ -33,7 +34,7 @@ export function VolumeRetentionNotice() {
       showIcon
       type="warning"
       title="Independent home-volume retention"
-      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. The volume is not deleted at once when course funding ends: it is kept for a limited time, but cannot be used until it has funding again. There is no automatic personal charge or automatic backup."
+      description="This volume remains billable when its VM stops or is deleted. Its course allowance pays for storage, and for up to 72 hours after course funding ends. After that it cannot be used until it has funding again. If the course cannot pay for it anymore, CoCalc keeps it for a limited time (normally 30 days), sends you a notice at the start, 7 days before and 1 day before, and then deletes it. There is no automatic personal charge or automatic backup."
     />
   );
 }
@@ -63,6 +64,7 @@ export function VolumeFundingDetailsButton({
       >
         {label ?? volumeFundingLabel(volume)}
       </Button>
+      <CourseRetention until={volume.funding_status?.retained_until} compact />
       <Modal
         open={open}
         title={`Storage funding: ${volume.name}`}
@@ -107,6 +109,10 @@ export default function VolumeFundingStatus({
       style={{ overflowWrap: "anywhere" }}
     >
       <Typography.Text strong>{volumeFundingLabel(volume)}</Typography.Text>
+      <CourseRetention
+        until={funding?.retained_until}
+        pending={funding?.state === "pending"}
+      />
       {source && volumeFundingUnavailable(volume) && (
         <Alert
           showIcon
@@ -171,18 +177,38 @@ export default function VolumeFundingStatus({
                   label: "Storage funded until",
                   children: date(funding?.authorized_until),
                 },
-                funding?.source.kind === "personal"
-                  ? {
-                      key: "delete",
-                      label: "Volume deletion deadline",
-                      children: date(funding?.storage_delete_at),
-                    }
-                  : {
-                      key: "reserve",
-                      label:
-                        "Storage reserve ends (the volume is kept for a limited time)",
-                      children: date(funding?.storage_funded_until),
-                    },
+                ...(funding?.after_end === "kept"
+                  ? [
+                      {
+                        key: "after",
+                        label: "After that",
+                        children:
+                          "Kept, and charged to its owner until they delete it",
+                      },
+                    ]
+                  : []),
+                // (a volume that its owner goes on paying for has neither)
+                ...(funding?.storage_delete_at
+                  ? [
+                      {
+                        key: "delete",
+                        label: "Volume deletion deadline",
+                        children: date(funding.storage_delete_at),
+                      },
+                    ]
+                  : funding?.source.kind === "personal" &&
+                      !funding.storage_funded_until
+                    ? []
+                    : [
+                        {
+                          key: "reserve",
+                          label:
+                            funding?.source.kind === "personal"
+                              ? "Storage reserve ends (nothing is charged after that, and the volume can be deleted)"
+                              : "Storage reserve ends (the volume is kept for a limited time)",
+                          children: date(funding?.storage_funded_until),
+                        },
+                      ]),
                 {
                   key: "asof",
                   label: "Updated",

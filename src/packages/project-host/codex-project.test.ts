@@ -2589,15 +2589,12 @@ describe("initCodexProjectRunner", () => {
 
   it("rotates and removes the project-scoped CLI token lease", async () => {
     const scratch = await mkTempDir("codex-project-scratch-");
-    hubApi.hosts.issueProjectHostAgentAuthToken
-      .mockResolvedValueOnce({
-        token: "first-project-token",
-        expires_at: Date.now() + 60_000,
-      })
-      .mockResolvedValueOnce({
-        token: "second-project-token",
-        expires_at: Date.now() + 60_000,
-      });
+    // The lease asks again every 10 ms, so the number of answers before the test
+    // looks isn't known: the token changes only when the test says so.
+    let token = "first-project-token";
+    hubApi.hosts.issueProjectHostAgentAuthToken.mockImplementation(
+      async () => ({ token, expires_at: Date.now() + 60_000 }),
+    );
     const { createProjectCliTokenLease } =
       await import("./codex/codex-project");
     const lease = await createProjectCliTokenLease({
@@ -2609,33 +2606,37 @@ describe("initCodexProjectRunner", () => {
       refreshMs: 10,
     });
     expect(lease).toBeDefined();
-    expect(lease!.containerPath).toMatch(/^\/tmp\/\.cocalc-agent-/);
-    expect(await fs.readFile(lease!.hostPath, "utf8")).toBe(
-      "first-project-token\n",
-    );
-
-    for (let i = 0; i < 20; i++) {
-      if (
-        (await fs.readFile(lease!.hostPath, "utf8")) ===
-        "second-project-token\n"
-      ) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(await fs.readFile(lease!.hostPath, "utf8")).toBe(
-      "second-project-token\n",
-    );
-    const sessionIds =
-      hubApi.hosts.issueProjectHostAgentAuthToken.mock.calls.map(
-        ([opts]) => opts.session_id,
+    try {
+      expect(lease!.containerPath).toMatch(/^\/tmp\/\.cocalc-agent-/);
+      expect(await fs.readFile(lease!.hostPath, "utf8")).toBe(
+        "first-project-token\n",
       );
-    expect(new Set(sessionIds).size).toBe(1);
-    expect(sessionIds[0]).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-    );
 
-    await lease!.close();
+      token = "second-project-token";
+      for (let i = 0; i < 200; i++) {
+        if (
+          (await fs.readFile(lease!.hostPath, "utf8")) ===
+          "second-project-token\n"
+        ) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(await fs.readFile(lease!.hostPath, "utf8")).toBe(
+        "second-project-token\n",
+      );
+      const sessionIds =
+        hubApi.hosts.issueProjectHostAgentAuthToken.mock.calls.map(
+          ([opts]) => opts.session_id,
+        );
+      expect(new Set(sessionIds).size).toBe(1);
+      expect(sessionIds[0]).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+    } finally {
+      // Also after a failure: an open lease would go on asking in later tests.
+      await lease!.close();
+    }
     await expect(fs.stat(lease!.hostPath)).rejects.toMatchObject({
       code: "ENOENT",
     });

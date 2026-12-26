@@ -464,6 +464,20 @@ function buildMembershipTierDetailGroups({
       label: "Agent memory size",
       value: `${usageLimits.agent_memory_max_mb} MB`,
     });
+  if (usageLimits.cloud_home_max_volumes != null)
+    add({
+      group: "storage",
+      key: "cloud_home_max_volumes",
+      label: "VM cloud drives",
+      value: formatLimitCount(usageLimits.cloud_home_max_volumes),
+    });
+  if (usageLimits.cloud_home_max_gb != null)
+    add({
+      group: "storage",
+      key: "cloud_home_max_gb",
+      label: "Size of a VM cloud drive",
+      value: `${usageLimits.cloud_home_max_gb} GB`,
+    });
 
   add({
     group: "collaboration",

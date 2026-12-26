@@ -71,15 +71,35 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
 }));
 
 const originalBay = process.env.COCALC_BAY_ID;
+let browserStart: Promise<any> | undefined;
 beforeAll(async () => {
   process.env.COCALC_BAY_ID = "launchpad";
   await before({ noConat: true });
 }, 60000);
+// The start of the browser has its own limit. If it fails, only the test that
+// uses the browser fails, with the reason.
+beforeAll(async () => {
+  const playwright = require(
+    require.resolve("playwright-core", {
+      paths: [resolve(__dirname, "../../../cli/node_modules")],
+    }),
+  );
+  browserStart = playwright.chromium.launch({
+    executablePath: "/usr/bin/chromium",
+    headless: true,
+    args: ["--no-sandbox", "--no-proxy-server"],
+    timeout: 50000,
+  });
+  await browserStart?.catch(() => undefined);
+}, 60000);
 afterAll(async () => {
+  // Also a browser that came too late: left open, it breaks the next file.
+  const browser = await browserStart?.catch(() => undefined);
+  await browser?.close();
   await after();
   if (originalBay === undefined) delete process.env.COCALC_BAY_ID;
   else process.env.COCALC_BAY_ID = originalBay;
-});
+}, 60000);
 
 async function onBay<T>(bay: string, fn: () => Promise<T>): Promise<T> {
   const old = process.env.COCALC_BAY_ID;
@@ -240,7 +260,7 @@ it("connects public proposal, real financial sign-in, re-verification and receip
     Object.keys(environment).map((key) => [key, process.env[key]]),
   );
   Object.assign(process.env, environment);
-  let browser: any;
+  let context: any;
   try {
     await initCourseFundingApprovalService();
     const preview = await previewCreditTransfer({
@@ -269,17 +289,8 @@ it("connects public proposal, real financial sign-in, re-verification and receip
     ).toEqual([]);
     expect(await balance(sender)).toBe(100);
     expect(await balance(recipient)).toBe(0);
-    const playwright = require(
-      require.resolve("playwright-core", {
-        paths: [resolve(__dirname, "../../../cli/node_modules")],
-      }),
-    );
-    browser = await playwright.chromium.launch({
-      executablePath: "/usr/bin/chromium",
-      headless: true,
-      args: ["--no-sandbox", "--no-proxy-server"],
-    });
-    const page = await browser.newPage();
+    context = await (await browserStart).newContext();
+    const page = await context.newPage();
     page.setDefaultTimeout(10000);
     await page.goto(proposal.approval_url);
     await page
@@ -363,7 +374,7 @@ it("connects public proposal, real financial sign-in, re-verification and receip
       status.receipt!.transfer_id,
     );
   } finally {
-    await browser?.close();
+    await context?.close();
     await stopCourseFundingApprovalService();
     for (const [key, value] of Object.entries(original)) {
       if (value == null) delete process.env[key];

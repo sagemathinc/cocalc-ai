@@ -23,6 +23,7 @@ const terms = {
   ends_at: "2099-01-01T00:00:00.000Z",
   activation: "immediate",
   fallback_reasons: [],
+  stopped_vm: "kept",
 };
 const normalized = { ...terms, cap_usd: "12.3400000000" };
 const result = {
@@ -359,6 +360,9 @@ it("rejects unbounded, ambiguous or extra financial terms before any RPC", async
     { approval_token: "token" },
     { stop_after_minutes: null },
     { lane: "free" },
+    { stopped_vm: "deleted" },
+    { stopped_vm: null },
+    { stopped_vm: "" },
   ]) {
     const h = harness({
       readTerms: () => JSON.stringify({ ...terms, ...patch }),
@@ -370,6 +374,12 @@ it("rejects unbounded, ambiguous or extra financial terms before any RPC", async
   }
   for (const text of ["{", "null", "[]", "x".repeat(65537)])
     assert.throws(() => parseVmPersonalFundingTerms(text));
+  // (a file from before there was this term: the page of the approval says what it means)
+  const { stopped_vm: _, ...earlier } = terms;
+  assert.equal(
+    parseVmPersonalFundingTerms(JSON.stringify(earlier)).stopped_vm,
+    "kept",
+  );
 });
 
 it("reads a real terms file through the registered vm caller and rejects oversized input", async () => {

@@ -5,7 +5,14 @@
 
 jest.mock("@cocalc/conat/project/jupyter/live-run", () => ({
   ...jest.requireActual("@cocalc/conat/project/jupyter/live-run"),
-  openJupyterLiveRunStore: async () => ({ set() {}, delete() {}, close() {} }),
+  openJupyterLiveRunStore: async () => ({
+    set() {},
+    delete() {},
+    getAll: () => ({}),
+    has: () => true,
+    on() {},
+    close() {},
+  }),
 }));
 
 import { randomUUID } from "node:crypto";

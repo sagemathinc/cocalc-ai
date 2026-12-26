@@ -37,6 +37,7 @@ import {
 } from "./work-lease";
 import {
   alertUnfinishedComputeGiveUps,
+  deliverQueuedComputeAlerts,
   handleComputeWork,
   PER_START_GIVE_UP_ENV,
   PROVISION_FAILURE_LIMIT,
@@ -58,6 +59,7 @@ let creditLaneUnavailable = false;
 let nextPurchaseFails = false;
 // the next call closing purchases fails
 let nextCloseFails = false;
+let instanceIp: string | undefined; // (none: it never gets ready)
 
 // (the queue is driven by the test, unless this is set: the worker's
 // periodic reconciliation would otherwise queue a reconcile at a moment of
@@ -104,7 +106,11 @@ jest.mock("./provider", () => ({
       ? { status: "missing", instance: undefined }
       : {
           status: instance,
-          instance: { instance_id: "give-up-instance", status: instance },
+          instance: {
+            instance_id: "give-up-instance",
+            status: instance,
+            public_ip: instanceIp,
+          },
         },
   ),
   // (a create is never reached, or never accepted, here)
@@ -198,6 +204,7 @@ beforeEach(async () => {
   creditLaneUnavailable = false;
   nextPurchaseFails = false;
   nextCloseFails = false;
+  instanceIp = undefined;
   periodicReconciliation = false;
   await getPool().query("DELETE FROM compute_resource_work");
   await getPool().query("DELETE FROM compute_resource_events");
@@ -551,7 +558,7 @@ postgresIt(
 );
 
 postgresIt(
-  "(as on main) a switch run after an owner's start, before the provider start, bills by the desired state",
+  "a switch run after an owner's start, before the provider start, bills as stopped until the VM runs",
   async () => {
     const base = Date.now() - 6 * HOUR;
     const [opened, stopConfirmed, startedAt] = [
@@ -590,14 +597,31 @@ postgresIt(
     ).filter((row) => row.resource_id === vm.id);
     expect(claimed.map((row) => row.action)).toEqual(["funding_transition"]);
     await handleComputeWork(claimed[0]);
-    // the switch follows the desired state (running), as main's does: the
-    // postpaid lane is billed as running from the switch, before any
-    // provider start; nothing overlaps
-    const rows = await ledger(vm);
+    // the postpaid lane is billed as stopped from the switch, as the VM
+    // doesn't run yet, whatever is wanted of it; nothing overlaps
+    let rows = await ledger(vm);
     expect(rows).toEqual([
       { state: "running", lane: "prepaid", from: opened, to: stopConfirmed },
       { state: "stopped", lane: "prepaid", from: stopConfirmed, to: startedAt },
-      { state: "running", lane: "credit", from: startedAt, to: null },
+      { state: "stopped", lane: "credit", from: startedAt, to: null },
+    ]);
+    expectNoOverlap(rows);
+
+    // and as running once it runs
+    const runsAt = startedAt + HOUR / 6;
+    jest.setSystemTime(runsAt);
+    instance = "running";
+    instanceIp = "192.0.2.1";
+    await getPool().query("DELETE FROM compute_resource_work");
+    await getPool().query(
+      "UPDATE compute_vms SET state='ready',ready_at=$2,public_ip=$3 WHERE id=$1",
+      [vm.id, new Date(runsAt), instanceIp],
+    );
+    await runQueued(vm, "reconcile");
+    rows = await ledger(vm);
+    expect(rows.slice(2)).toEqual([
+      { state: "stopped", lane: "credit", from: startedAt, to: runsAt },
+      { state: "running", lane: "credit", from: runsAt, to: null },
     ]);
     expectNoOverlap(rows);
   },
@@ -756,6 +780,9 @@ describe.each([
       vm.metadata?.provision_failures,
     );
     expect(stopProviderComputeVm).not.toHaveBeenCalled();
+    // The alert is only queued on the VM, and a maintenance pass sends it: the
+    // worker's own, if it came by already, else this one.
+    await deliverQueuedComputeAlerts();
     expect(
       jest
         .mocked(adminAlert)

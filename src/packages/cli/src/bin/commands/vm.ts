@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { Command } from "commander";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
 import {
+  COURSE_RETENTION_AGREEMENT,
   requireSponsoredHomeVolumes,
   requireVolumeFundingVersion,
 } from "@cocalc/util/compute-volume-funding";
@@ -20,6 +21,7 @@ import { registerVmPersonalFundingCommand } from "./vm-personal-funding";
 export type VmCommandDeps = {
   withContext: any;
   progress?: (message: string) => void;
+  writeJsonLine?: (line: object) => void;
   runSsh?: (args: string[]) => void;
   runRsync?: (args: string[]) => void;
   resolvePublicKey?: (path?: string) => { path?: string; key: string };
@@ -185,6 +187,27 @@ export function courseFundingSource(opts: {
     payer_account_id: opts.fundingPayer!,
     pool_id: opts.fundingPool!,
     grant_id: opts.fundingGrant!,
+  };
+}
+
+/** What a create request says about course funding. `terms` are those that this
+ * version of the CLI shows. */
+function courseFundingRequest(
+  opts: { acceptCourseRetention?: boolean },
+  funding_source: CourseVmFundingSource | undefined,
+  terms: string,
+) {
+  if (!funding_source) {
+    if (opts.acceptCourseRetention)
+      throw Error(
+        "--accept-course-retention requires the course funding payer, pool, and grant",
+      );
+    return {};
+  }
+  if (!opts.acceptCourseRetention) throw Error(terms);
+  return {
+    funding_source,
+    accept_course_retention: COURSE_RETENTION_AGREEMENT,
   };
 }
 
@@ -458,6 +481,99 @@ export function vmLifecycleSummary(row: any) {
   };
 }
 
+/** It has a drive also while its status (`cloud_home`) isn't there: before the first
+ * start prepares it, while it is deleted, or if it can't be read. */
+const hasDrive = (vm: any): boolean => vm.metadata?.cloud_home === true;
+
+/** What a VM's page shows about its cloud drive, for programs. */
+export function vmDriveStatus(vm: any) {
+  return {
+    vm_id: vm.id,
+    name: vm.name,
+    vm_state: vm.state,
+    desired_state: vm.desired_state,
+    vm_error: vm.error ?? null,
+    cloud_drive: hasDrive(vm),
+    status_available: !!vm.cloud_home,
+    ...(vm.cloud_home ?? {}),
+  };
+}
+
+function requireDrive(vm: any) {
+  if (!hasDrive(vm))
+    throw new Error(`compute VM '${vm.name}' has no cloud drive`);
+  return vm;
+}
+
+const DRIVE_EVENTS = ["saved", "ready", "stopped", "deleted"] as const;
+
+/** When the drive was saved last, in ms: -Infinity if it never was. Undefined if that
+ * isn't known, because the VM comes without the drive's status (see hasDrive). */
+function lastSave({ cloud_home }: any): number | undefined {
+  if (!cloud_home) return undefined;
+  const at = cloud_home.last_good_save_at;
+  return at ? new Date(at).valueOf() : -Infinity;
+}
+
+/** One JSON line for the status now and one for each change of it, until `until` (or
+ * for as long as asked). The last line says why it ended. "saved" is a save after the
+ * one that `first` had, or that the first status had if `first` came without one. */
+async function watchDrive({
+  first,
+  getVm,
+  until,
+  timeoutMs,
+  pollMs,
+  write,
+}: {
+  first: any;
+  getVm: () => Promise<any>;
+  until?: string;
+  timeoutMs: number;
+  pollMs: number;
+  write: (line: object) => void;
+}) {
+  const deadline = Date.now() + timeoutMs;
+  const at = () => new Date().toISOString();
+  let saved = lastSave(first);
+  let before: string | undefined;
+  while (true) {
+    let vm: any;
+    try {
+      vm = await getVm();
+    } catch (err) {
+      if (!isTransientVmPollError(err)) throw err;
+    }
+    if (vm) {
+      const status = vmDriveStatus(vm);
+      const now = JSON.stringify(status);
+      if (now !== before) write({ event: "status", at: at(), ...status });
+      before = now;
+      const last = lastSave(vm);
+      saved ??= last;
+      if (
+        until === "saved"
+          ? last !== undefined && last > saved!
+          : vm.state === until
+      ) {
+        write({ event: "done", at: at(), reason: until });
+        return;
+      }
+      if (vm.state === "deleted" || (until && vm.state === "failed")) {
+        write({ event: "done", at: at(), reason: vm.state });
+        if (until) process.exitCode = 1;
+        return;
+      }
+    }
+    if (Date.now() + pollMs > deadline) {
+      write({ event: "done", at: at(), reason: "timeout" });
+      if (until) process.exitCode = 1;
+      return;
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollMs));
+  }
+}
+
 export function volumeListSummary(rows: any[]) {
   return rows.map((row) => ({
     name: row.name,
@@ -475,6 +591,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
   const {
     withContext,
     progress = (message) => process.stderr.write(`${message}\n`),
+    writeJsonLine = (line) => process.stdout.write(`${JSON.stringify(line)}\n`),
     runSsh = defaultRunSsh,
     runRsync = defaultRunRsync,
     resolvePublicKey = readPublicKey,
@@ -519,6 +636,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
         return {
           provider: opts.provider,
           catalog: catalog.provider_catalogs[opts.provider],
+          ...(catalog.cloud_home ? { cloud_home: catalog.cloud_home } : {}),
           defaults: catalog.defaults,
           limits: catalog.limits,
           funding_modes: catalog.funding_modes,
@@ -583,6 +701,83 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     .action(async (idOrName: string, command: Command) => {
       await withContext(command, "vm get", async (ctx) => {
         return await getVmForContext(ctx, idOrName);
+      });
+    });
+
+  const drive = vm
+    .command("drive")
+    .description("the cloud drive that keeps a VM's /home/user");
+
+  drive
+    .command("status [vm]")
+    .description(
+      "last good save, what goes on or fails and why, size and price, of one VM or of all with a cloud drive (--json: for programs; status_available=false: not known at the moment)",
+    )
+    .action(
+      async (
+        idOrName: string | undefined,
+        _opts: unknown,
+        command: Command,
+      ) => {
+        await withContext(command, "vm drive status", async (ctx) => {
+          if (idOrName)
+            return vmDriveStatus(
+              requireDrive(await getVmForContext(ctx, idOrName)),
+            );
+          const vms = projectScopedAuthId(ctx)
+            ? await ctx.hub.compute.listProjectVms({})
+            : await ctx.hub.compute.listVms({});
+          return vms.filter(hasDrive).map(vmDriveStatus);
+        });
+      },
+    );
+
+  drive
+    .command("watch <vm>")
+    .description(
+      "write the status as one JSON line now and at each change (JSONL); the last line has event=done and the reason",
+    )
+    .option(
+      "--until <event>",
+      `end at this: ${DRIVE_EVENTS.join(", ")} (exit code 1 if it doesn't happen). saved: a save later than the one in the first status`,
+    )
+    .option("--timeout <seconds>", "end after this time", "3600")
+    .option("--poll <seconds>", "how often to look", "5")
+    .action(
+      async (
+        idOrName: string,
+        opts: { until?: string; timeout: string; poll: string },
+        command: Command,
+      ) => {
+        await withContext(command, "vm drive watch", async (ctx) => {
+          if (opts.until && !DRIVE_EVENTS.includes(opts.until as any))
+            throw new Error(`--until must be ${DRIVE_EVENTS.join(", ")}`);
+          const [timeout, poll] = [Number(opts.timeout), Number(opts.poll)];
+          if (!(timeout > 0) || !(poll >= 1))
+            throw new Error("--timeout and --poll are seconds, at least 1");
+          const first = requireDrive(await getVmForContext(ctx, idOrName));
+          await watchDrive({
+            first,
+            getVm: async () => await getVmForContext(ctx, first.id),
+            until: opts.until,
+            timeoutMs: timeout * 1000,
+            pollMs: poll * 1000,
+            write: writeJsonLine,
+          });
+          return null;
+        });
+      },
+    );
+
+  drive
+    .command("save <vm>")
+    .description("ask for a save of /home/user now (see: vm drive watch)")
+    .action(async (idOrName: string, _opts: unknown, command: Command) => {
+      await withContext(command, "vm drive save", async (ctx) => {
+        requireAccountAuth(ctx, "vm drive save");
+        return vmDriveStatus(
+          await ctx.hub.compute.saveVmHome({ id_or_name: idOrName }),
+        );
       });
     });
 
@@ -721,7 +916,17 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       "--funding-grant <uuid>",
       "course funding grant (requires payer and pool)",
     )
+    .option(
+      "--accept-course-retention",
+      "accept that this course VM stops when course funding ends and that its disk is deleted normally 30 days after the course cannot pay for it (CoCalc sends you a notice at the start, 7 days before and 1 day before), and no automatic backup or personal fallback",
+      false,
+    )
     .option("--boot-disk-gb <gb>", "persistent root disk size")
+    .option(
+      "--cloud-home",
+      "keep /home/user on a cloud drive, charged for what is stored: everything else on the VM is deleted at each stop, and the drive with the VM",
+      false,
+    )
     .option(
       "--home-volume <name>",
       "existing persistent volume mounted at /home/user",
@@ -752,6 +957,11 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       await withContext(command, "vm create", async (ctx) => {
         requireAccountAuth(ctx, "vm create");
         const fundingSource = courseFundingSource(opts);
+        const courseFunding = courseFundingRequest(
+          opts,
+          fundingSource,
+          "A course-funded VM requires --accept-course-retention. When course funding ends, the VM stops, and once the course cannot pay for its disk, CoCalc keeps it for a limited time (normally 30 days), sends you a notice at the start, 7 days before and 1 day before, and then deletes it with everything on it.",
+        );
         if (opts.homeVolumeFundingVersion && !opts.homeVolume)
           throw Error("--home-volume-funding-version requires --home-volume");
         if (opts.homeVolume) {
@@ -793,7 +1003,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           provider: opts.provider,
           operating_system: opts.os,
           funding_mode: opts.fundingMode,
-          ...(fundingSource ? { funding_source: fundingSource } : {}),
+          ...courseFunding,
           architecture: opts.architecture,
           region: opts.region,
           zone: opts.zone,
@@ -811,6 +1021,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           boot_disk_gb: Number(
             opts.bootDiskGb ?? (opts.os === "windows" ? 80 : 20),
           ),
+          ...(opts.cloudHome ? { cloud_home: true } : {}),
           home_volume: opts.homeVolume,
           expected_home_volume_funding_version: opts.homeVolumeFundingVersion,
           ssh_public_key: key.key,
@@ -1023,7 +1234,8 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
               (vm) => getVmForContext(ctx, vm),
               result.id,
               new Set([action === "start" ? "ready" : "stopped"]),
-              5 * 60_000,
+              // (all files of a cloud drive are copied first)
+              (result.metadata?.cloud_home ? 180 : 5) * 60_000,
             );
             return opts.long ? final : vmLifecycleSummary(final);
           });
@@ -1033,13 +1245,23 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
 
   vm.command("delete <vm>")
     .description("delete a VM lease and its persistent root disk")
+    .option(
+      "--delete-home",
+      "required for a VM with a cloud drive: all files in /home/user are deleted with it, for good",
+      false,
+    )
     .option("--wait", "wait for provider deletion", false)
     .action(
-      async (idOrName: string, opts: { wait?: boolean }, command: Command) => {
+      async (
+        idOrName: string,
+        opts: { wait?: boolean; deleteHome?: boolean },
+        command: Command,
+      ) => {
         await withContext(command, "vm delete", async (ctx) => {
           requireAccountAuth(ctx, "vm delete");
           const result = await ctx.hub.compute.deleteVm({
             id_or_name: idOrName,
+            ...(opts.deleteHome ? { delete_home: true } : {}),
             idempotency_key: randomUUID(),
           });
           if (!opts.wait) return result;
@@ -1233,7 +1455,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
     )
     .option(
       "--accept-course-retention",
-      "accept independent billable storage that is kept for a limited time, but unusable, when course funding ends, and no automatic backup or personal fallback",
+      "accept independent billable storage that is unusable when course funding ends and deleted normally 30 days after the course cannot pay for it (CoCalc sends you a notice at the start, 7 days before and 1 day before), and no automatic backup or personal fallback",
       false,
     )
     .option(
@@ -1246,17 +1468,13 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
       await withContext(command, "vm volume create", async (ctx) => {
         requireAccountAuth(ctx, "vm volume create");
         const fundingSource = courseFundingSource(opts);
-        if (fundingSource) {
-          if (!opts.acceptCourseRetention)
-            throw Error(
-              "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted. When course funding ends, it is kept for a limited time, but cannot be used until it has funding again.",
-            );
+        const courseFunding = courseFundingRequest(
+          opts,
+          fundingSource,
+          "Course-funded storage requires --accept-course-retention. The volume keeps its own payer after its VM stops or is deleted. When course funding ends it cannot be used, and once the course cannot pay for it, CoCalc keeps it for a limited time (normally 30 days), sends you a notice at the start, 7 days before and 1 day before, and then deletes it.",
+        );
+        if (fundingSource)
           requireSponsoredHomeVolumes(await ctx.hub.compute.getCatalog({}));
-        } else if (opts.acceptCourseRetention) {
-          throw Error(
-            "--accept-course-retention requires the course funding payer, pool, and grant",
-          );
-        }
         const created = await ctx.hub.compute.createVolume({
           project_id: opts.project,
           name,
@@ -1265,9 +1483,7 @@ export function registerVmCommand(program: Command, deps: VmCommandDeps) {
           zone: opts.zone,
           size_gb: Number(opts.sizeGb),
           funding_mode: opts.fundingMode,
-          ...(fundingSource
-            ? { funding_source: fundingSource, accept_course_retention: true }
-            : {}),
+          ...courseFunding,
           idempotency_key: idempotencyKey,
         });
         if (!opts.wait) return created;

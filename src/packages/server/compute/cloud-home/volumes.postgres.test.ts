@@ -24,6 +24,7 @@ import {
   type HubHeadVolume,
 } from "./hub-head";
 import type { HubSbCloudResult } from "./hub-run";
+import { cloudHomeLimits } from "./limits";
 import { confirmSbCloudRestore, type SbCloudRestored } from "./sb-cloud";
 import { sbCloudInitCommand, sbCloudPushCommand } from "./vm-commands";
 import { getCloudVolumePassword } from "./volume-keys";
@@ -42,6 +43,7 @@ import {
   releaseCloudVolumeInstance,
   serverMaySaveCloudVolume,
   startCloudVolumeInit,
+  startCloudVolumeRestore,
   startCloudVolumeSave,
   type CloudVolume,
   type CloudVolumeInit,
@@ -172,10 +174,11 @@ const save = (
   reported: { generation?: number; snapshot?: string } | undefined,
   r2: HubHead | (() => Promise<HubHead>),
   bytes_added = 10,
+  more: { unchanged?: boolean; home_bytes?: number } = {},
 ) =>
   confirmCloudVolumeSave(
     start,
-    { reported, bytes_added, duration_ms: 1000.4 },
+    { reported, bytes_added, duration_ms: 1000.4, ...more },
     typeof r2 === "function" ? r2 : hubReads(r2),
   );
 const SAVED = { kind: "saved" };
@@ -311,6 +314,90 @@ describe("creating a VM's volume", () => {
     );
     await expect(ensure(vm)).rejects.toThrow(/homed on bay-9/);
     expect(await getVmCloudVolume(vm)).toBeUndefined();
+  });
+
+  describe("how many an account may have", () => {
+    const limits = (max_volumes: number) => ({
+      limits: async () => ({ max_volumes, max_bytes: 1e9 }),
+    });
+    const vmOf = async (owner: string) => {
+      const { id } = await makeVm();
+      await setVm(id, `owner_account_id='${owner}'`);
+      return id;
+    };
+
+    test("no more than its membership allows, those of stopped VMs too", async () => {
+      const { id: first, owner } = await makeVm();
+      await ensure(first, limits(2));
+      await setVm(first, "desired_state='stopped'");
+      await ensure(await vmOf(owner), limits(2));
+      // (of another account)
+      await ensure((await makeVm()).id, limits(1));
+      const third = await vmOf(owner);
+      await expect(ensure(third, limits(2))).rejects.toThrow(
+        /allows 2 cloud drives, and they have 2/,
+      );
+      expect(await getVmCloudVolume(third)).toBeUndefined();
+      // one that exists is used, whatever is allowed now
+      await setVm(first, "desired_state='running'");
+      expect((await ensure(first, limits(0))).vm_id).toBe(first);
+      // one that is being deleted doesn't count
+      await getPool().query(
+        `UPDATE compute_cloud_volumes
+            SET state='deleting', password_encrypted=NULL, delete_requested_at=NOW(),
+                delete_reason='volume-delete', delete_requested_by=$2
+          WHERE vm_id=$1`,
+        [first, owner],
+      );
+      expect((await ensure(third, limits(2))).vm_id).toBe(third);
+    });
+
+    test("none is created if nobody can tell", async () => {
+      const { id: vm } = await makeVm();
+      await expect(
+        ensure(vm, {
+          limits: async () => {
+            throw new Error("no answer");
+          },
+        }),
+      ).rejects.toThrow("no answer");
+      expect(await getVmCloudVolume(vm)).toBeUndefined();
+    });
+
+    (process.env.COCALC_TEST_USE_PGLITE ? test.skip : test)(
+      "VMs that start at the same time are counted one after the other",
+      async () => {
+        const { id, owner } = await makeVm();
+        const vms = [id, await vmOf(owner), await vmOf(owner)];
+        const made = await Promise.allSettled(
+          vms.map((vm) => ensure(vm, limits(1))),
+        );
+        expect(made.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      },
+    );
+
+    test("the limits are those of the membership, or the defaults", async () => {
+      const { owner } = await makeVm();
+      expect(await cloudHomeLimits(owner)).toEqual({
+        max_volumes: 10,
+        max_bytes: 200e9,
+      });
+      await getPool().query(
+        `INSERT INTO account_entitlement_overrides (account_id, usage_limits, enabled, updated_by, updated_at)
+         VALUES ($1, $2, TRUE, $1, NOW())`,
+        [
+          owner,
+          {
+            cloud_home_max_gb: { mode: "set", value: 900 },
+            cloud_home_max_volumes: { mode: "set", value: 0 },
+          },
+        ],
+      );
+      expect(await cloudHomeLimits(owner)).toEqual({
+        max_volumes: 0,
+        max_bytes: 900e9,
+      });
+    });
   });
 
   // (PGlite has only one session)
@@ -836,13 +923,44 @@ describe("the first save, when the hub dies on the way", () => {
     const { v, vm, i1 } = await restored();
     // the hub is restarted while the first one runs: it made generation 1
     await push(v.id, i1);
-    // the next one saves the same files again, as every push does
+    // the next one saves what changed since
     const next = await push(v.id, i1);
     expect(await save(next, at(2, B), r2At(2, B))).toEqual(SAVED);
     expect(await now(vm)).toMatchObject({
       head_generation: 2,
       head_snapshot: B,
       push_attempt: 2,
+    });
+  });
+});
+
+describe("beginning a restore", () => {
+  test("a server starts from one save only, whatever comes after", async () => {
+    const { v, vm } = await saved();
+    await setVm(vm, "instance_generation=2");
+    const i2 = instance(vm, 2);
+    const begin = (snapshot: string | null, i = i2) =>
+      startCloudVolumeRestore(v.id, i, snapshot);
+    expect(await begin(A)).toBe("started");
+    expect(await begin(A)).toBe("started");
+    expect(await begin(B)).toBe("other-version");
+    expect(await begin(null)).toBe("other-version");
+    expect(await now(vm)).toMatchObject({
+      restore_started_instance: i2,
+      restore_started_snapshot: A,
+    });
+    // a new server has nothing yet
+    await setVm(vm, "instance_generation=3");
+    const i3 = instance(vm, 3);
+    expect(await begin(A)).toBe("superseded");
+    expect(await begin(null, i3)).toBe("started");
+    expect(await begin(null, i3)).toBe("started");
+    expect(await begin(B, i3)).toBe("other-version");
+    await setVm(vm, "desired_state='deleted'");
+    expect(await begin(null, i3)).toBe("superseded");
+    expect(await now(vm)).toMatchObject({
+      restore_started_instance: i3,
+      restore_started_snapshot: null,
     });
   });
 });
@@ -1203,7 +1321,7 @@ describe("confirming a save", () => {
     // backwards, or another one in its place
     expect(await save(start, at(4, C), r2At(4, C))).toEqual(moved);
     expect(await save(start, at(5, C), r2At(5, C))).toEqual(moved);
-    // a "success" that saved nothing: every push makes a new generation
+    // a "success" that names the last save, without saying that nothing changed
     const before = await raw(v.id);
     expect(await save(start, at(5, A), r2At(5, A))).toEqual(moved);
     expect(await raw(v.id)).toEqual(before);
@@ -1223,6 +1341,131 @@ describe("confirming a save", () => {
     expect(await now(vm)).toMatchObject({
       head_generation: 7,
       head_snapshot: C,
+    });
+  });
+
+  test("a push that found nothing new to save confirms the last save", async () => {
+    const { v, vm, i1 } = await saved();
+    await getPool().query(
+      `UPDATE compute_cloud_volumes
+          SET last_push_at=NOW() - interval '1 hour', home_bytes=300 WHERE id=$1`,
+      [v.id],
+    );
+    const before = await now(vm);
+    expect(await recordCloudVolumeSaveFailure(v.id, i1, "no network")).toBe(
+      true,
+    );
+    const unchanged = (start, head, r2) =>
+      save(start, head, r2, 10, { unchanged: true, home_bytes: 0 });
+    // only of exactly that one, in the hub's own reading too
+    const moved = notSaved("head-moved");
+    for (const other of [at(4, A), at(5, B), at(4, B)]) {
+      const start = await push(v.id, i1);
+      expect(
+        await unchanged(start, other, r2At(other.generation, other.snapshot)),
+      ).toEqual(moved);
+    }
+    for (const r2 of [r2At(5, B), r2At(6, A), NONE]) {
+      expect(await unchanged(await push(v.id, i1), at(5, A), r2)).toEqual(
+        notSaved("head-mismatch"),
+      );
+    }
+    expect((await now(vm)).error).toBe("no network");
+    // only the latest push says so
+    const old = await push(v.id, i1);
+    const start = await push(v.id, i1);
+    expect(await unchanged(old, at(5, A), NOBODY_ASKS)).toEqual(
+      notSaved("not-started"),
+    );
+    expect(await unchanged(start, at(5, A), r2At(5, A))).toEqual(SAVED);
+    const after = await now(vm);
+    expect(after).toMatchObject({
+      head_generation: 5,
+      head_snapshot: A,
+      first_saved_at: before.first_saved_at,
+      last_push_bytes: 0,
+      pushed_bytes_since_measured: before.pushed_bytes_since_measured,
+      home_bytes: 300,
+      attempts: 0,
+      save_failing_since: null,
+      error: null,
+    });
+    expect(after.last_push_at!.valueOf()).toBeGreaterThan(
+      before.last_push_at!.valueOf(),
+    );
+    // and the next change is saved on top of it
+    expect(await save(await push(v.id, i1), at(6, B), r2At(6, B))).toEqual(
+      SAVED,
+    );
+  });
+
+  test("one push is recorded once, however often it is confirmed", async () => {
+    const { v, vm, i1 } = await saved();
+    const nothing = async (start: CloudVolumePushStart) =>
+      await save(start, at(5, A), r2At(5, A), 0, { unchanged: true });
+    const start = await push(v.id, i1);
+    expect(await nothing(start)).toEqual(SAVED);
+    // (a failure since then isn't cleared by it, and the time stays)
+    expect(await recordCloudVolumeSaveFailure(v.id, i1, "no network")).toBe(
+      true,
+    );
+    const before = await now(vm);
+    expect(await nothing(start)).toEqual(SAVED);
+    expect(await now(vm)).toEqual(before);
+    // the next one counts
+    expect(await nothing(await push(v.id, i1))).toEqual(SAVED);
+    expect(await now(vm)).toMatchObject({ error: null, attempts: 0 });
+  });
+
+  test("it also confirms a newer save whose push the hub couldn't confirm", async () => {
+    const { v, vm, i1 } = await saved();
+    // (generation 6 was made, and the hub couldn't look)
+    await push(v.id, i1);
+    expect(
+      await save(await push(v.id, i1), at(6, B), r2At(6, B), 10, {
+        unchanged: true,
+        home_bytes: 700,
+      }),
+    ).toEqual(SAVED);
+    expect(await now(vm)).toMatchObject({
+      head_generation: 6,
+      head_snapshot: B,
+      home_bytes: 700,
+      last_push_bytes: 0,
+    });
+  });
+
+  test("the same for the very first save", async () => {
+    const { v, vm, i1 } = await restored();
+    await push(v.id, i1);
+    expect(
+      await save(await push(v.id, i1), at(1, A), r2At(1, A), 0, {
+        unchanged: true,
+      }),
+    ).toEqual(SAVED);
+    expect(await now(vm)).toMatchObject({
+      head_generation: 1,
+      first_saved_at: expect.any(Date),
+    });
+  });
+
+  test("after an empty folder was saved, 'nothing changed' is no good save", async () => {
+    const { v, vm, i1 } = await saved();
+    expect(await recordCloudVolumeEmptied(v.id, i1)).toBe(true);
+    for (const head of [at(5, A), at(6, B)]) {
+      expect(
+        await save(
+          await push(v.id, i1),
+          head,
+          r2At(head.generation, head.snapshot),
+          0,
+          { unchanged: true },
+        ),
+      ).toEqual(notSaved("head-moved"));
+    }
+    expect(await now(vm)).toMatchObject({
+      head_generation: 5,
+      emptied_at: expect.any(Date),
     });
   });
 

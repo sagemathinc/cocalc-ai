@@ -17,7 +17,10 @@ import { Tooltip } from "@cocalc/frontend/components/tip";
 import StaticMarkdown from "@cocalc/frontend/editors/slate/static-markdown";
 import { ChatSourceContent } from "./source-file-context";
 import type { InlineCodeLink } from "@cocalc/chat";
-import type { AcpStreamMessage } from "@cocalc/conat/ai/acp/types";
+import type {
+  AcpStreamMessage,
+  AcpTurnPhase,
+} from "@cocalc/conat/ai/acp/types";
 import { UI_COLORS } from "@cocalc/util/appearance-palette";
 import {
   formatSiteFundedTurnUsageWarning,
@@ -38,7 +41,7 @@ const activityScrollPositions = new Map<string, number>();
 const SCROLL_BOTTOM_SENTINEL = Number.POSITIVE_INFINITY;
 const SCROLL_BOTTOM_EPSILON = 1;
 
-function formatElapsed(ms: number): string {
+export function formatElapsed(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
@@ -101,7 +104,7 @@ function renderSteerStatus(state: AttachedSteerState, text: string) {
   }
   if (agentDirection === "incoming" && state === "sent") {
     return {
-      label: "Agent guidance received",
+      label: "Agent message received during this turn",
       borderColor: UI_COLORS.infoBg,
       background: UI_COLORS.infoBg,
       pillBackground: UI_COLORS.infoBg,
@@ -144,7 +147,7 @@ function renderSteerStatus(state: AttachedSteerState, text: string) {
       };
     default:
       return {
-        label: "Guidance sent",
+        label: "Sent into this turn",
         borderColor: UI_COLORS.infoBg,
         background: UI_COLORS.infoBg,
         pillBackground: UI_COLORS.infoBg,
@@ -302,6 +305,55 @@ export function hasOpenToolWork(
   return [...open.values()].some(Boolean);
 }
 
+// How long the notice of a retry is shown after the retry was sent. A model that
+// answers may think for minutes before it sends anything, and nothing says that
+// the retry worked. A retry that fails brings a notice of its own.
+const RETRY_NOTICE_MS = 30_000;
+
+/**
+ * The agent's notice that it sends its last model request again, while nothing
+ * newer has arrived. Reports of usage and settings are not news from the model.
+ */
+export function pendingRetry(
+  events: readonly AcpStreamMessage[] | null | undefined,
+):
+  | { attempt: number; maxRetries: number; delayMs: number; why?: string }
+  | undefined {
+  for (let i = (events?.length ?? 0) - 1; i >= 0; i--) {
+    const message = events![i];
+    if (message?.type === "usage") continue;
+    if (message?.type !== "event") return;
+    const event = message.event as any;
+    if (event?.type !== "harness") return;
+    if (
+      event.kind === "controls" ||
+      (event.kind === "update" &&
+        [
+          "usage_update",
+          "config_option_update",
+          "session_info_update",
+        ].includes(event.data?.sessionUpdate))
+    )
+      continue;
+    if (event.kind !== "retry") return;
+    const { attempt, maxRetries, delayMs, status, reason } = event.data ?? {};
+    if (typeof attempt !== "number" || typeof maxRetries !== "number") return;
+    return {
+      attempt,
+      maxRetries,
+      delayMs: typeof delayMs === "number" ? delayMs : 0,
+      why:
+        reason === "overloaded"
+          ? "The model is overloaded."
+          : reason === "rate_limit"
+            ? "The model accepts fewer requests at the moment."
+            : typeof status === "number"
+              ? `The model answered with an error (HTTP ${status}).`
+              : "The model did not answer.",
+    };
+  }
+}
+
 function formatTimestampTitle(ms: number): string {
   return new Date(ms).toLocaleString();
 }
@@ -346,16 +398,21 @@ export function describeLastActivity({
   lastActivityAtMs,
   now = Date.now(),
   toolRunning = false,
+  phase,
+  retryDelayMs,
 }: {
   generating: boolean;
   lastActivityAtMs?: number;
   now?: number;
   toolRunning?: boolean;
+  phase?: AcpTurnPhase;
+  /** Set while the agent's last word is that it tries again after this time. */
+  retryDelayMs?: number;
 }): {
   label?: string;
   ageMs?: number;
   stale: boolean;
-  quiet?: "thinking" | "tool";
+  quiet?: "thinking" | "tool" | "compacting" | "retrying";
 } {
   if (!generating) {
     return { label: undefined, ageMs: undefined, stale: false };
@@ -368,11 +425,27 @@ export function describeLastActivity({
   }
   const ageMs = Math.max(0, now - lastActivityAtMs);
   const stale = ageMs >= STALE_ACTIVITY_MS;
+  if (retryDelayMs != null && ageMs < retryDelayMs + RETRY_NOTICE_MS) {
+    return {
+      label: `Trying again · ${formatElapsed(ageMs)}`,
+      ageMs,
+      stale,
+      quiet: "retrying",
+    };
+  }
+  if (phase === "compacting") {
+    return {
+      label: `Summarizing its context · ${formatElapsed(ageMs)}`,
+      ageMs,
+      stale,
+      quiet: "compacting",
+    };
+  }
   if (ageMs >= QUIET_ACTIVITY_MS) {
     // Say what a quiet turn is doing, like Claude Code's "Thinking…".
-    const quiet = toolRunning ? "tool" : "thinking";
+    const quiet = toolRunning || phase === "tool" ? "tool" : "thinking";
     return {
-      label: `${quiet === "tool" ? "Running a command" : "Thinking"} · ${formatElapsed(ageMs)}`,
+      label: `${quiet === "tool" ? "Waiting for a command or tool" : "Thinking"} · ${formatElapsed(ageMs)}`,
       ageMs,
       stale,
       quiet,
@@ -388,6 +461,8 @@ interface AgentMessageStatusProps {
   generating: boolean;
   durationLabel: string;
   lastActivityAtMs?: number;
+  /** What the running turn reports it is doing, if its host says so. */
+  phase?: AcpTurnPhase;
   startedAtMs?: number;
   fontSize?: number;
   project_id?: string;
@@ -435,6 +510,8 @@ interface AgentActivityChipProps {
   liveStatus?: CodexLiveLogStatus;
   activeSubagents?: number;
   toolRunning?: boolean;
+  phase?: AcpTurnPhase;
+  retry?: ReturnType<typeof pendingRetry>;
 }
 
 export function AgentActivityChip({
@@ -449,6 +526,8 @@ export function AgentActivityChip({
   activeSubagents = 0,
   agentLabel = "Codex",
   toolRunning = false,
+  phase,
+  retry,
 }: AgentActivityChipProps) {
   const runStartMs = resolveLiveRunStartMs({ startedAtMs, date });
   const lastActivityInfo = useMemo(
@@ -458,8 +537,17 @@ export function AgentActivityChip({
         lastActivityAtMs,
         now: Date.now(),
         toolRunning,
+        phase,
+        retryDelayMs: retry?.delayMs,
       }),
-    [generating, lastActivityAtMs, durationLabel, toolRunning],
+    [
+      generating,
+      lastActivityAtMs,
+      durationLabel,
+      toolRunning,
+      phase,
+      retry?.delayMs,
+    ],
   );
   const lastActivityColor = lastActivityInfo.stale
     ? UI_COLORS.warning
@@ -584,7 +672,11 @@ export function AgentActivityChip({
                     ? "No new output yet: the agent is thinking. On hard problems this can take several minutes before its next step. "
                     : lastActivityInfo.quiet === "tool"
                       ? "Waiting for a command or tool call to finish. "
-                      : ""}
+                      : lastActivityInfo.quiet === "compacting"
+                        ? "The conversation got long, so the agent is summarizing it before it goes on. This can take a few minutes. "
+                        : lastActivityInfo.quiet === "retrying" && retry
+                          ? `${retry.why} The agent tries again by itself: attempt ${retry.attempt} of ${retry.maxRetries}. `
+                          : ""}
                   Last backend activity{" "}
                   <TimeAgo date={new Date(lastActivityAtMs)} /> at{" "}
                   {formatTimestampTitle(lastActivityAtMs)}
@@ -638,6 +730,7 @@ export function AgentMessageStatus({
   generating,
   durationLabel,
   lastActivityAtMs,
+  phase,
   startedAtMs,
   fontSize,
   project_id,
@@ -907,6 +1000,8 @@ export function AgentMessageStatus({
           liveStatus={activityLiveStatus}
           activeSubagents={activeSubagents}
           toolRunning={hasOpenToolWork(effectiveLogEvents)}
+          phase={phase}
+          retry={generating ? pendingRetry(effectiveLogEvents) : undefined}
         />
         {activityToggle && (
           <Button

@@ -10,7 +10,9 @@ import { before, after } from "@cocalc/server/test";
 import {
   recordCapturedPayment,
   fulfillCapturedPayment,
+  releaseCapturedPayment,
 } from "./captured-payment";
+import { applyMembershipChange } from "./membership-change";
 import createCredit from "./create-credit";
 import getBalance from "./get-balance";
 import getSpendableBalance from "./get-spendable-balance";
@@ -18,7 +20,10 @@ import { createTestMembershipTier } from "./test-data";
 import { purchaseMembershipPackages } from "./membership-package";
 import { resolveMembershipPackageQuote } from "@cocalc/server/membership/packages";
 import { isPurchaseAllowed } from "./is-purchase-allowed";
-import { MEMBERSHIP_PACKAGE_PURCHASE } from "@cocalc/util/db-schema/purchases";
+import {
+  MEMBERSHIP_CHANGE,
+  MEMBERSHIP_PACKAGE_PURCHASE,
+} from "@cocalc/util/db-schema/purchases";
 import {
   withFundingAccountTransaction,
   reserveAccountFundingBacking,
@@ -170,6 +175,58 @@ describe("captured payment fulfillment", () => {
     expect((await recordCapturedPayment(f)).state).toBe("fulfilled");
   });
 
+  it("releases the money of a second payment for the same membership, and never buys it later", async () => {
+    const first = {
+      ...(await fixture()),
+      purpose: MEMBERSHIP_CHANGE,
+      amount: 20,
+    };
+    const { account_id } = first;
+    const second = { ...first, payment_id: `pi_${randomUUID()}` };
+    const buy = (client) =>
+      applyMembershipChange({
+        account_id,
+        targetClass: tier,
+        interval: "month",
+        paymentAmount: 20,
+        client,
+        billingReadiness: {
+          hasBillingDetails: true,
+          hasPaymentMethod: true,
+        } as any,
+      });
+    await recordCapturedPayment(first);
+    await fulfillCapturedPayment(first, buy);
+    await recordCapturedPayment(second);
+    await expect(fulfillCapturedPayment(second, buy)).rejects.toMatchObject({
+      code: "membership_change_refused",
+    });
+    expect(Number(await getSpendableBalance({ account_id }))).toBe(0);
+
+    await releaseCapturedPayment({ ...second, reason: "already subscribed" });
+    expect(Number(await getBalance({ account_id }))).toBe(20);
+    expect(Number(await getSpendableBalance({ account_id }))).toBe(20);
+
+    // the membership ends, and the payment is processed once more
+    await getPool().query(
+      "UPDATE subscriptions SET status='canceled', current_period_end=NOW() - INTERVAL '1 day' WHERE account_id=$1",
+      [account_id],
+    );
+    const again = jest.fn(buy);
+    await expect(fulfillCapturedPayment(second, again)).rejects.toMatchObject({
+      code: "captured_payment_released",
+      message: "already subscribed",
+    });
+    expect(again).not.toHaveBeenCalled();
+    expect(Number(await getSpendableBalance({ account_id }))).toBe(20);
+
+    // one that was delivered can't be released
+    await releaseCapturedPayment({ ...first, reason: "too late" });
+    await expect(fulfillCapturedPayment(first, again)).resolves.toMatchObject({
+      target_class: tier,
+    });
+  });
+
   it("does not reinterpret previously posted legacy credit as a new pending purchase", async () => {
     const f = await fixture();
     await createCredit({
@@ -210,5 +267,82 @@ describe("captured payment fulfillment", () => {
       expect(fulfill).toHaveBeenCalledTimes(1);
       expect(Number(await getSpendableBalance(f))).toBe(30);
     },
+  );
+
+  // The second one starts when the first has done everything except its commit.
+  concurrentTest.each(["release", "fulfill"] as const)(
+    "either releases or fulfills a payment, also at the same moment (%s first)",
+    async (first) => {
+      const f = await fixture();
+      await recordCapturedPayment(f);
+      const deliver = jest.fn(async (client) => {
+        await client.query(
+          "INSERT INTO purchases (account_id,cost,service,time) VALUES ($1,20,'membership',NOW())",
+          [f.account_id],
+        );
+        return { completed: true };
+      });
+      const release = async () =>
+        await releaseCapturedPayment({ ...f, reason: "not deliverable" });
+      const fulfill = async () => await fulfillCapturedPayment(f, deliver);
+
+      let second: Promise<PromiseSettledResult<unknown>[]> | undefined;
+      const pool = getPool();
+      const connect = pool.connect.bind(pool);
+      const spy = jest
+        .spyOn(pool, "connect")
+        .mockImplementationOnce(async () => {
+          const client = await connect();
+          const query = client.query;
+          client.query = (async (...args) => {
+            if (args[0] !== "COMMIT") return await query.apply(client, args);
+            client.query = query;
+            second = Promise.allSettled([
+              first === "release" ? fulfill() : release(),
+            ]);
+            const deadline = Date.now() + 5000;
+            while (
+              !(
+                await client.query(
+                  "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+                )
+              ).rows.length
+            ) {
+              if (Date.now() > deadline)
+                throw Error("the second one did not wait for the first");
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            return await client.query("COMMIT");
+          }) as any;
+          return client;
+        });
+      try {
+        if (first === "release") {
+          await release();
+          expect(await second).toMatchObject([
+            {
+              status: "rejected",
+              reason: {
+                code: "captured_payment_released",
+                message: "not deliverable",
+              },
+            },
+          ]);
+          expect(deliver).not.toHaveBeenCalled();
+          expect(Number(await getSpendableBalance(f))).toBe(50);
+        } else {
+          expect(await fulfill()).toEqual({ completed: true });
+          expect(await second).toMatchObject([{ status: "fulfilled" }]);
+          // what was delivered stays recorded, and isn't delivered again
+          expect(await fulfill()).toEqual({ completed: true });
+          expect(deliver).toHaveBeenCalledTimes(1);
+          expect(Number(await getSpendableBalance(f))).toBe(30);
+        }
+      } finally {
+        spy.mockRestore();
+        await second;
+      }
+    },
+    20_000,
   );
 });
