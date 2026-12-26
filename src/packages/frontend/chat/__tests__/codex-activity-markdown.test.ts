@@ -478,4 +478,25 @@ describe("agent activity normalization", () => {
     ] as any);
     expect(markdown).toContain("- Agent: I'll");
   });
+
+  it("joins the pieces of one message as they came", () => {
+    const update = {
+      type: "harness",
+      source: "acp",
+      kind: "update",
+      data: { sessionUpdate: "usage_update" },
+    };
+    const pieces = ["**It works.", "** It said ", '"', 'busy" before.'];
+    const markdown = codexEventsToMarkdown(
+      pieces.flatMap((text, i) => [
+        {
+          type: "event",
+          seq: 2 * i,
+          event: { type: "message", text, delta: true },
+        },
+        { type: "event", seq: 2 * i + 1, event: update },
+      ]) as any,
+    );
+    expect(markdown).toContain(`- Agent: ${pieces.join("")}`);
+  });
 });

@@ -151,7 +151,7 @@ describe("describeLastActivity", () => {
         now: QUIET_ACTIVITY_MS,
         toolRunning: true,
       }).label,
-    ).toBe("Running a command · 0:10");
+    ).toBe("Waiting for a command or tool · 0:10");
   });
 });
 
@@ -447,9 +447,11 @@ describe("AttachedSteerStatusList", () => {
     );
 
     expect(
-      screen.getByRole("region", { name: "Agent guidance received" }),
+      screen.getByRole("region", {
+        name: "Agent message received during this turn",
+      }),
     ).toBeVisible();
-    expect(screen.queryByText("Guidance sent")).toBeNull();
+    expect(screen.queryByText("Sent into this turn")).toBeNull();
   });
 
   it("keeps quoted guidance distinct from the user's follow-up", () => {
@@ -466,13 +468,13 @@ describe("AttachedSteerStatusList", () => {
       }),
     );
 
-    const card = screen.getByRole("region", { name: "Guidance sent" });
+    const card = screen.getByRole("region", { name: "Sent into this turn" });
     expect(
       screen.getByText("quoted request").closest("blockquote"),
     ).toBeTruthy();
     expect(screen.getByText("follow-up guidance")).toBeTruthy();
     expect(screen.getByText("code")).toBeTruthy();
-    expect(card).toContainElement(screen.getByText("Guidance sent"));
+    expect(card).toContainElement(screen.getByText("Sent into this turn"));
   });
 
   it("constrains pasted images to the guidance card", () => {
@@ -489,7 +491,7 @@ describe("AttachedSteerStatusList", () => {
       }),
     );
 
-    const card = screen.getByRole("region", { name: "Guidance sent" });
+    const card = screen.getByRole("region", { name: "Sent into this turn" });
     expect(card).toHaveClass("cocalc-steer-guidance-card");
     expect(
       card.querySelector(".cocalc-steer-guidance-content img"),

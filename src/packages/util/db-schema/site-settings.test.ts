@@ -1,6 +1,10 @@
 import { SCHEMA } from "./types";
 import "./site-settings";
-import { course_retention_switch, site_settings_conf } from "./site-defaults";
+import {
+  course_retention_switch,
+  site_settings_conf,
+  unfunded_deletion_switch,
+} from "./site-defaults";
 import { EXTRAS } from "./site-settings-extras";
 
 const queryMock = jest.fn();
@@ -84,6 +88,23 @@ describe("how long course disks are kept", () => {
     ]) {
       expect(course_retention_switch(bad)).toBeUndefined();
       expect(enabled.to_val!(bad as string)).toBe("no");
+    }
+  });
+
+  it("deletes unfunded disks unless that is turned off", () => {
+    const { to_val, default: standard } = EXTRAS.compute_vm_unfunded_deletion;
+    for (const [value, on, stored] of [
+      [standard, "", "yes"],
+      ["", "", "yes"],
+      [undefined, "", "yes"],
+      ["true", "", "yes"],
+      [`yes ${ID}`, ID, `yes ${ID}`],
+      ["no", null, "no"],
+      [`no ${ID}`, null, "no"],
+      ["yes 1", null, "no"],
+    ] as [string, string | null, string][]) {
+      expect(unfunded_deletion_switch(value)).toBe(on);
+      expect(to_val!(value)).toBe(stored);
     }
   });
 

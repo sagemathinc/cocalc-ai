@@ -335,20 +335,25 @@ let releaseCursor = FIRST_ID;
  * once it has expired, also if the VM is deleted since. Else the payer's money
  * stays reserved, and a course's budget that holds it can't be closed. Without
  * a reservation nothing is held: the request stays stored, for one that is
- * still committed late, until a new restart replaces it. */
+ * still committed late, until a new restart replaces it. If the VM's owner took
+ * it over since, the request went along. It doesn't keep their agreement from
+ * ending, and is then stored with the past one (personal-stopped.ts). */
 export async function releaseAbandonedCourseRestarts(): Promise<void> {
   const { rows } = await getPool().query<ComputeVmRow>(
     `SELECT * FROM compute_vms WHERE owning_bay_id=$1 AND id>$2
        AND ${COMPUTE_VM_V2_SQL}
-       AND metadata#>'{billing,course_funding,restart,request}' IS NOT NULL
+       AND (metadata#>'{billing,course_funding,restart,request}' IS NOT NULL
+         OR metadata#>'{billing,past_course_funding,restart,request}' IS NOT NULL)
      ORDER BY id LIMIT $3`,
     [getConfiguredBayId(), releaseCursor, RELEASE_BATCH_SIZE],
   );
   releaseCursor =
     rows.length === RELEASE_BATCH_SIZE ? rows[rows.length - 1].id : FIRST_ID;
   for (const vm of rows) {
-    const pending: PendingCourseRestart =
-      vm.metadata.billing.course_funding.restart;
+    const { course_funding, past_course_funding } = vm.metadata.billing;
+    const pending: PendingCourseRestart = (
+      course_funding?.restart?.request ? course_funding : past_course_funding
+    ).restart;
     // (its reservation never ends later than requested_until)
     if (
       restartClock.now() <
@@ -361,10 +366,14 @@ export async function releaseAbandonedCourseRestarts(): Promise<void> {
       if (!binding) continue;
       // (the payer refuses it for one that hasn't expired, or was used)
       await releaseExpiredRestart(api, pending, binding);
-      // (not one that has replaced it meanwhile)
+      // (not one that has replaced it meanwhile. The agreement may have ended
+      //  meanwhile, too: so wherever it is now)
       await getPool().query(
-        `UPDATE compute_vms SET metadata=metadata #- '{billing,course_funding,restart}',updated_at=clock_timestamp()
-         WHERE id=$1 AND metadata#>>'{billing,course_funding,restart,request,funding_epoch}'=$2`,
+        `UPDATE compute_vms SET updated_at=clock_timestamp(),
+           metadata=metadata #- CASE WHEN metadata#>>'{billing,course_funding,restart,request,funding_epoch}'=$2
+             THEN '{billing,course_funding,restart}'::text[] ELSE '{billing,past_course_funding,restart}'::text[] END
+         WHERE id=$1 AND $2 IN (metadata#>>'{billing,course_funding,restart,request,funding_epoch}',
+           metadata#>>'{billing,past_course_funding,restart,request,funding_epoch}')`,
         [vm.id, pending.request.funding_epoch],
       );
       logger.info("released the reservation of an abandoned restart", {
