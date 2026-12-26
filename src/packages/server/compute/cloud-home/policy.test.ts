@@ -293,7 +293,6 @@ describe("a save that was refused because of the hub's own clean-up", () => {
     last_push_error_at: at(20),
     retention_removal_began: at(5),
     retention_removal_ended: at(12),
-    retention_removal_excused: false,
   };
   test.each([
     ["it was under way when the push began", {}, true],
@@ -311,39 +310,70 @@ describe("a save that was refused because of the hub's own clean-up", () => {
       { retention_removal_began: at(-111), retention_removal_ended: null },
       false,
     ],
-    ["a try was given back", { retention_removal_excused: true }, false],
     ["it was another server's push", { push_instance: "vm:g0" }, false],
   ])("%s", (_, more, expected) => {
     expect(refusedByCleanUp({ ...refused, ...more }, "vm:g1")).toBe(expected);
   });
 
-  test("what its try used is given back, and no more than a stop may use", () => {
+  describe("its try", () => {
+    const DAY = "2026-01-01";
     const before = {
-      unpaid_day: "2026-01-01",
+      stop_attempts: 3,
+      unpaid_day: DAY,
       unpaid_ms: 10 * 60_000,
       unpaid_usd: 1,
       unpaid_try_day: null,
     };
-    const after = (minutes: number, usd: number, unpaid_day = "2026-01-01") =>
+    const after = (minutes: number, usd: number, more: object = {}) =>
       giveBackTry(
-        { unpaid_day, unpaid_ms: minutes * 60_000, unpaid_usd: usd },
+        {
+          unpaid_day: DAY,
+          unpaid_ms: minutes * 60_000,
+          unpaid_usd: usd,
+          unpaid_try_day: null,
+          retention_removal_excused: false,
+          ...more,
+        },
         before,
       );
-    expect(after(40, 4)).toEqual({
-      unpaid_ms: 10 * 60_000,
-      unpaid_usd: 1,
-      unpaid_try_day: null,
-      stop_attempt_at: null,
-      retention_removal_excused: true,
+
+    test("gives back what it used, and no more than a stop may use", () => {
+      expect(after(40, 4)).toEqual({
+        stop_attempts: 3,
+        unpaid_ms: 10 * 60_000,
+        unpaid_usd: 1,
+        unpaid_try_day: null,
+        stop_attempt_at: null,
+        retention_removal_excused: true,
+      });
+      expect(after(100, 21)).toMatchObject({
+        unpaid_ms: 40 * 60_000,
+        unpaid_usd: 16,
+      });
+      // (nothing was counted on this day before it)
+      expect(after(30, 3, { unpaid_day: "2026-01-02" })).toMatchObject({
+        unpaid_ms: 0,
+        unpaid_usd: 0,
+      });
+      // or only the day's extra try
+      expect(after(10, 1, { unpaid_try_day: DAY })).toMatchObject({
+        unpaid_ms: 10 * 60_000,
+        unpaid_usd: 1,
+        unpaid_try_day: null,
+        retention_removal_excused: true,
+      });
     });
-    expect(after(100, 21)).toMatchObject({
-      unpaid_ms: 40 * 60_000,
-      unpaid_usd: 16,
-    });
-    // (nothing was counted on this day before it)
-    expect(after(30, 3, "2026-01-02")).toMatchObject({
-      unpaid_ms: 0,
-      unpaid_usd: 0,
+
+    test("is no failed one, but nothing is given back if it used nothing, or a second time", () => {
+      const only = { stop_attempts: 3 };
+      expect(after(10, 1)).toEqual(only);
+      expect(after(40, 4, { retention_removal_excused: true })).toEqual(only);
+      expect(
+        giveBackTry(
+          { ...before, retention_removal_excused: false },
+          { ...before, stop_attempts: 0 },
+        ),
+      ).toEqual({ stop_attempts: 1 });
     });
   });
 });

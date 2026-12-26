@@ -346,9 +346,8 @@ export const REMOVAL_HOLDS_TIMER = `COALESCE(retention_removal_ended IS NULL
   AND retention_removal_began > NOW() - interval '${REMOVAL_HOLDS_TIMER_MS} milliseconds', FALSE)`;
 
 /** Whether the last push, which was refused, overlapped with a removal by the hub's own
- * clean-up, and no try was given back for that removal yet. That the volume had changed is
- * what the server says, and its owner is root there: so what the hub has recorded decides,
- * all of it by the database's clock. */
+ * clean-up. That the volume had changed is what the server says, and its owner is root
+ * there: so what the hub has recorded decides, all of it by the database's clock. */
 export function refusedByCleanUp(
   v: Pick<
     CloudVolume,
@@ -357,7 +356,6 @@ export function refusedByCleanUp(
     | "last_push_error_at"
     | "retention_removal_began"
     | "retention_removal_ended"
-    | "retention_removal_excused"
   >,
   instance: string,
 ): boolean {
@@ -366,33 +364,43 @@ export function refusedByCleanUp(
   const to = v.last_push_error_at?.valueOf();
   if (began == null || from == null || to == null) return false;
   const ended = v.retention_removal_ended?.valueOf() ?? began + REMOVAL_MAX_MS;
-  return (
-    !v.retention_removal_excused &&
-    v.push_instance === instance &&
-    began <= to &&
-    ended >= from
-  );
+  return v.push_instance === instance && began <= to && ended >= from;
 }
 
-/** One try of a stop didn't count: `v` with its time counted, `before` as it was when the
- * try began. The next one is due at once and is like that one, also if it was the day's
- * extra try. No more is given back than one stop may use. */
+type UsedByTries = Pick<
+  CloudVolume,
+  "unpaid_day" | "unpaid_ms" | "unpaid_usd" | "unpaid_try_day"
+>;
+
+/** A try of a stop whose save was refusedByCleanUp: `v` with its time counted, `before` as
+ * it was when the try began.
+ * - It is none of those after which the stop is tried less often. (It stays one at least,
+ *   so the next one throws nobody out before a save has worked.)
+ * - What it used of the time that nobody pays for is given back, once for each removal: the
+ *   next one is due at once and is like that one, also if it was the day's extra try. No
+ *   more is given back than one stop may use. */
 export function giveBackTry(
-  v: Pick<CloudVolume, "unpaid_day" | "unpaid_ms" | "unpaid_usd">,
-  before: Pick<
-    CloudVolume,
-    "unpaid_day" | "unpaid_ms" | "unpaid_usd" | "unpaid_try_day"
-  >,
+  v: UsedByTries & Pick<CloudVolume, "retention_removal_excused">,
+  before: UsedByTries & Pick<CloudVolume, "stop_attempts">,
 ) {
+  const stop_attempts = Math.max(1, before.stop_attempts);
   const sameDay = v.unpaid_day === before.unpaid_day;
   const used_ms = v.unpaid_ms - (sameDay ? before.unpaid_ms : 0);
   const used_usd = v.unpaid_usd - (sameDay ? before.unpaid_usd : 0);
+  const wasExtra = v.unpaid_try_day !== before.unpaid_try_day;
+  if (
+    v.retention_removal_excused ||
+    !(used_ms > 0 || used_usd > 0 || wasExtra)
+  ) {
+    return { stop_attempts };
+  }
   return {
+    stop_attempts,
     unpaid_ms: v.unpaid_ms - Math.min(used_ms, UNPAID_MAX_MS),
     unpaid_usd: v.unpaid_usd - Math.min(used_usd, UNPAID_MAX_USD),
     unpaid_try_day: before.unpaid_try_day,
     stop_attempt_at: null,
-    retention_removal_excused: true,
+    retention_removal_excused: true as const,
   };
 }
 

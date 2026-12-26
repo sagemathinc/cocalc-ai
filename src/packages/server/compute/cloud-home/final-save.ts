@@ -135,7 +135,14 @@ export async function finalSaveCloudHome(
   // (it reads the row also if nothing is counted: a try has changed that)
   const count = async (payment: Payment | undefined, ofThisTry = false) =>
     await update(id, instance, (v) => {
-      if (!payment || v.stop_id !== stop_id) return {};
+      if (v.stop_id !== stop_id) return {};
+      // Nothing is given up because of the hub's own clean-up.
+      const byCleanUp = (counted: Partial<CloudVolume> = {}) =>
+        ofThisTry && tidied && refusedByCleanUp(v, instance)
+          ? giveBackTry({ ...v, ...counted }, tidied)
+          : {};
+      // (its time is counted once it is known who pays)
+      if (!payment) return byCleanUp();
       const { paid, until } = payment;
       const now = Date.now();
       const begins = v.unpaid_instance !== instance || !v.unpaid_counted_at;
@@ -150,10 +157,7 @@ export async function finalSaveCloudHome(
             begins && !ofThisTry
             ? { stop_attempt_at: null }
             : {}),
-        // Nothing is given up because of the hub's own clean-up.
-        ...(ofThisTry && tidied && refusedByCleanUp(v, instance)
-          ? giveBackTry({ ...v, ...counted }, tidied)
-          : {}),
+        ...byCleanUp(counted),
       };
     });
   if (discardAgreed(volume)) {

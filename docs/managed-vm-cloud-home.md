@@ -904,7 +904,8 @@ clean-up stop.
 **What it does to saves.** While the hub removes something, the next timed save waits, for up
 to 30 minutes, and begins right after that: until then a crash loses what was changed since
 the last save. (While the hub only looks, nothing waits.) The save at a stop and "Save now"
-never wait. One that begins during a removal can fail once: it is tried again after 5 minutes.
+never wait. One that begins during a removal can fail once: it is tried again after 5 minutes,
+a stop's after 2, and a stop is never tried less often because of that.
 If that is the last save of a stop that nobody pays for, it gets one more whole try, with the
 time and the money that the failed one took, but no more than a stop may use (`giveBackTry`).
 The hub decides that by what it has recorded itself (`retention_removal_began`,
@@ -920,7 +921,8 @@ by itself: never remove its lock.
 
 **When it fails.** It is tried again after 3 hours; `retention_error` says why, in one word,
 also if it only wasn't the time for it. If it had begun to remove something, the event
-`cloud_home_retention_failed` says so (`removed: "in part"`).
+`cloud_home_retention_failed` says so (`removed: "in part"`). A run that was killed or took too
+long gives no report: then `retention_removal_began` only says that it was allowed to.
 Nothing depends on it: the volume only takes more room. Admins get a list once a day of what
 wasn't cleaned up for 3 days, with the reason of each. One failure isn't tried again:
 `history-orphaned`, at least two stored versions aren't reached from the newest one, and they
@@ -932,7 +934,9 @@ else ask the developers of sb-cloud. Only then:
 UPDATE compute_cloud_volumes SET retention_blocked = NULL WHERE id = '<volume id>';
 ```
 
-Time alone doesn't end it, but good saves do: each makes the history longer. Cleared too early, the
+Time alone doesn't end it, but good saves do: each makes the history longer. (Not if more than half
+of the history that the last clean-up recorded isn't reached any more: that isn't from refused
+saves.) Cleared too early, the
 next run is refused again, and nothing is lost by that. It can come back until those versions are
 older than 7 days and a run has removed them. A volume that isn't saved any more, as its VM is
 stopped or deleted, stays as it is.

@@ -991,7 +991,7 @@ export type SaveOutcome =
    * is known to have saved */
   | { kind: "failed"; message: string; changed_meanwhile?: true }
   /** an operator has to act first (save_waits_for): nothing was tried, which a final save
-   * always is. Or a timed save can't begin now, and stays due. It doesn't mean that there
+   * always is. Or a timed save can't begin now, and stays due (never one of a stop). It doesn't mean that there
    * is nothing to save */
   | { kind: "waiting" }
   /** this server has nothing to save there, or no longer */
@@ -1060,7 +1060,8 @@ export async function saveCloudHome(
         );
       }
     }
-    const timed = trigger === "timer";
+    // (not one that a stop makes before it throws anybody out)
+    const timed = trigger === "timer" && volume.stop_instance !== instance;
     const start = await startCloudVolumeSave(id, instance, timed);
     if (!start) return { kind: timed ? "waiting" : "not-this-server" };
     const result = await runSbCloud(
