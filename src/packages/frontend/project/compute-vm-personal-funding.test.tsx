@@ -193,7 +193,9 @@ it.each(["switch", "preserve", "earlier"] as const)(
         expect(region).not.toHaveTextContent("Latest storage deletion");
       } else {
         expect(region).toHaveTextContent("Latest storage deletion");
-        expect(region).toHaveTextContent("Existing policy; unchanged");
+        expect(region).toHaveTextContent(
+          "None: it is kept, and charged to you until you delete it",
+        );
         expect(region).not.toHaveTextContent(EARLIER_VOLUME_RULE);
       }
     } else {

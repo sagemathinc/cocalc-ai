@@ -160,6 +160,7 @@ import {
   requestComputeVolumeSize,
   resolveOwnedComputeVolume,
   updateComputeVolume,
+  withLockedComputeVolume,
 } from "@cocalc/server/compute/volume-db";
 import {
   COMPUTE_VOLUME_BILLING_OWED_ERROR,
@@ -2095,11 +2096,18 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  const next = await withLockedComputeVolume(volume.id, async (client) => {
+    // (so CoCalc's own order to delete it, if any, isn't taken back)
+    await client.query(
+      `UPDATE compute_volumes SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+      [volume.id, JSON.stringify({ [DELETE_REQUESTED]: true })],
+    );
+    return (await updateComputeVolume(
+      volume.id,
+      { desired_state: "deleted", state: "deleting", error: null },
+      { client },
+    ))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,

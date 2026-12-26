@@ -665,6 +665,10 @@ interface Props {
     commitHash: string;
   }) => void;
   suppressInlineCodexStatusDate?: string;
+  /** Set to a function that scrolls to a turn's latest agent output. */
+  showTurnOutputRef?: MutableRefObject<
+    ((messageId: string) => void) | undefined
+  >;
   attentionRecords?: readonly AcpAttentionRecord[];
   readOnly?: boolean;
 }
@@ -696,6 +700,7 @@ export function ChatLog({
   activityJumpAttentionId,
   onOpenGitBrowser,
   suppressInlineCodexStatusDate,
+  showTurnOutputRef,
   attentionRecords = [],
   readOnly = false,
 }: Props) {
@@ -978,6 +983,7 @@ export function ChatLog({
               anyOverlayOpen,
               onOpenGitBrowser,
               suppressInlineCodexStatusDate,
+              showTurnOutputRef,
               attentionRecords,
               readOnly,
             }}
@@ -1134,6 +1140,7 @@ export function MessageList({
   anyOverlayOpen = false,
   onOpenGitBrowser,
   suppressInlineCodexStatusDate,
+  showTurnOutputRef,
   attentionRecords = [],
   readOnly = false,
   virtualized = true,
@@ -1180,6 +1187,10 @@ export function MessageList({
     commitHash: string;
   }) => void;
   suppressInlineCodexStatusDate?: string;
+  /** Set to a function that scrolls to a turn's latest agent output. */
+  showTurnOutputRef?: MutableRefObject<
+    ((messageId: string) => void) | undefined
+  >;
   attentionRecords?: readonly AcpAttentionRecord[];
   readOnly?: boolean;
   virtualized?: boolean;
@@ -2238,6 +2249,48 @@ export function MessageList({
       align: "start",
       behavior: INSTANT_SCROLL_BEHAVIOR,
     });
+  });
+
+  useEffect(() => {
+    if (!showTurnOutputRef) return;
+    const showTurnOutput = (messageId: string) => {
+      let index = -1;
+      listRows.forEach((row, i) => {
+        if (row.kind === "turn") {
+          if (
+            row.context.messageId === messageId &&
+            row.row.kind !== "guidance"
+          )
+            index = i;
+        } else if (
+          index < 0 &&
+          // No output yet: the turn's own row.
+          field<string>(
+            getMessageAtDate({
+              messages,
+              date: parseFloat(sortedDates[row.messageIndex]),
+            }),
+            "message_id",
+          ) === messageId
+        ) {
+          index = i;
+        }
+      });
+      if (index < 0) return;
+      markManualScrollAway();
+      setAtBottom(false);
+      journalScroll("jump", { reason: "running-answer" });
+      listVirtuosoRef.current?.scrollToIndex({
+        index,
+        align: "start",
+        behavior: INSTANT_SCROLL_BEHAVIOR,
+      });
+    };
+    showTurnOutputRef.current = showTurnOutput;
+    return () => {
+      if (showTurnOutputRef.current === showTurnOutput)
+        showTurnOutputRef.current = undefined;
+    };
   });
 
   // A jump to an attention card is an event: apply each one once. It used to

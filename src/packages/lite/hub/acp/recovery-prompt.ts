@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { AGENT_ENDED_GUIDANCE } from "@cocalc/ai/acp";
 import { AGENT_SNAPSHOTS_PROMPT_HEADING } from "@cocalc/conat/agents/attachment-staging";
 
 /** The prompt of a turn that resumes one that did not complete: the work so
@@ -13,12 +14,15 @@ export function buildRecoveryContinuationPrompt({
   recoveryCount,
   originalPrompt,
   recoveryGuidance,
+  agentEnded = false,
   agentMessage = false,
 }: {
   interruptedNotice: string;
   recoveryCount: number;
   originalPrompt: string;
   recoveryGuidance?: string;
+  /** The agent's program ended on its own (HarnessError.ended). */
+  agentEnded?: boolean;
   /** Delivered by CoCalc (from another agent, a sensor, ...), not typed by
    * a person: its own header says who it is from. */
   agentMessage?: boolean;
@@ -36,8 +40,10 @@ export function buildRecoveryContinuationPrompt({
     "If commands, calculations, or scripts may have been interrupted, determine their state first and then continue safely.",
     // Claude Code records the tool calls cut off by the interruption as
     // rejected by the user. A person may have stopped the agent on purpose,
-    // so this never claims nobody did.
-    "Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.",
+    // so this claims that nobody did only when CoCalc knows it.
+    agentEnded
+      ? AGENT_ENDED_GUIDANCE
+      : "Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.",
     recoveryGuidance,
     snapshots
       ? "The original message came with file snapshots in /tmp. They are temporary and are gone if the project restarted since: check that each listed path still exists before using it. If any is missing, do not guess its contents; tell the sender, so they can send it again."

@@ -26,7 +26,7 @@ jest.mock("@cocalc/frontend/projects/project-title", () => ({
 
 describe("static guidance rendering", () => {
   it.each([
-    ["sent", "Guidance sent", UI_COLORS.infoBg],
+    ["sent", "Sent into this turn", UI_COLORS.infoBg],
     ["sending", "Sending guidance", UI_COLORS.infoBg],
     ["queued", "Guidance queued", UI_COLORS.warningBg],
     ["not-sent", "Guidance not sent", UI_COLORS.dangerBg],
@@ -73,7 +73,7 @@ describe("static guidance rendering", () => {
       expect(mockOpenAgentThread).toHaveBeenCalledWith(identity),
     );
     expect(
-      screen.queryByText("Agent guidance received"),
+      screen.queryByText("Agent message received during this turn"),
     ).not.toBeInTheDocument();
   });
   it("marks rich guidance content as a constrained layout boundary", () => {
@@ -85,7 +85,9 @@ describe("static guidance rendering", () => {
       />,
     );
 
-    const guidance = screen.getByRole("region", { name: "Guidance sent" });
+    const guidance = screen.getByRole("region", {
+      name: "Sent into this turn",
+    });
     expect(guidance).toHaveClass("cocalc-slate-guidance");
     expect(
       guidance.querySelector(".cocalc-slate-guidance-content img"),
@@ -104,7 +106,7 @@ describe("static guidance rendering", () => {
     );
 
     const guidance = screen.getByRole("region", {
-      name: "Agent guidance received",
+      name: "Agent message received during this turn",
     });
     const message = screen.getByRole("region", {
       name: "Agent-message quote",

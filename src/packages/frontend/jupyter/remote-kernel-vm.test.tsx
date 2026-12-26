@@ -1090,6 +1090,10 @@ describe("the run gate", () => {
         expect(actions.set_kernel_error).toHaveBeenLastCalledWith(
           expect.stringContaining("Restart the kernel"),
         );
+        // restarting the project may not change anything about it
+        expect(actions.set_kernel_error).not.toHaveBeenCalledWith(
+          expect.stringMatching(/restart\w* the project/i),
+        );
         await pass(20_000);
       }
       // it is not told to halt whatever runs

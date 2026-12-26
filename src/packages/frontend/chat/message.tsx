@@ -183,6 +183,7 @@ import {
 } from "./turn-activity-timeline";
 import { useReaderFullScreen } from "./reader-full-screen";
 import type { TurnTimelineRow } from "./turn-timeline";
+import { WaitingResume } from "./waiting-resume";
 import {
   EMPTY_TURN_ACTIVITY,
   showArtifactCardsBelowMessage,
@@ -2313,6 +2314,13 @@ export default function Message({
           projectId={project_id}
           failedModel={unavailableModel}
           details={renderedMessageValue}
+          subscriptionTarget={
+            messageThreadId &&
+            actions?.getCodexConfig(messageThreadId)?.paymentSource ===
+              "subscription"
+              ? { accountId: account_id, threadKey: messageThreadId }
+              : undefined
+          }
           onRetry={recoverModel}
         />
       );
@@ -3336,6 +3344,15 @@ export default function Message({
           onOpenActivityLog={openActivityFromGitBrowser}
         />
       ) : null}
+      {!read_only && actions && field<number>(message, "acp_resume_at") ? (
+        <div style={{ width: "100%" }}>
+          <Divider>
+            <WaitingResume
+              onStop={async () => await actions.stopWaitingResume(message)}
+            />
+          </Divider>
+        </div>
+      ) : undefined}
       {acpStateToRender || field<boolean>(message, "post_only") ? (
         <div style={{ width: "100%" }}>
           <Divider>{renderAcpState()}</Divider>
