@@ -64,7 +64,7 @@ it("a Stop of a dead agent's turn leaves its worker no gap to queue the resume i
       thread_id: "thread-1",
       message_id: op_id,
       recovery_reasons: ["ended"],
-      recovery_code: "died",
+      recovery_codes: ["died"],
     });
     spy.mockRestore();
     expect(stopped.withdrawn.map((row) => row.op_id)).toEqual([op_id]);
