@@ -26,7 +26,7 @@ export type SessionOpenTurn =
 // Going on is the rule; asking stays for the one action where it matters. The
 // second sentence is against a loop of restarts.
 const CUT_OFF_CARE =
-  "If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have been the cause, don't run it again the same way.";
+  "If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused this, don't run it again the same way.";
 
 /** For a turn that was cut off, with no Stop recorded (SessionOpenTurn "open").
  * It says only that none is recorded, not that nobody wanted one. */

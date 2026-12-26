@@ -854,6 +854,7 @@ const ACP_SIGNIN_HOLD_MS = envNumber(
   24 * 60 * 60_000,
 );
 const ACP_SIGNIN_HOLD_MAX = 20;
+const LIMIT_HOLD_REASON = "usage limit hold";
 const SIGNIN_HOLD_REASON = "sign-in hold";
 /** Auto went on with another subscription: nothing waits for a sign-in. */
 const SIGNIN_MOVE_REASON = "sign-in refused, moved";
@@ -10129,6 +10130,15 @@ async function markRecoveryMessageCanceled({
   });
 }
 
+/** A person's Stop took this job's intent to go on. (So does the sender who
+ * withdraws the message: that is recorded as its outcome.) */
+function stoppedMeanwhile(op_id: string, intent?: string): boolean {
+  const job = getAcpJobByOpId(op_id);
+  if (!intent || !job || job.recovery_code === intent) return false;
+  const outcome = parseTurnOutcome(job.outcome_json);
+  return !(outcome?.state === "canceled" && outcome.by === "sender");
+}
+
 async function enqueueRecoveryContinuationForJob({
   client,
   job,
@@ -10315,8 +10325,7 @@ async function enqueueRecoveryContinuationForJob({
         path,
         thread_id,
         user_message_id,
-        ...(requireParentFenceIntent === ACP_LOST_WORKER_INTENT &&
-        getAcpJobByOpId(parentOpId)?.recovery_code !== ACP_LOST_WORKER_INTENT
+        ...(stoppedMeanwhile(parentOpId, requireParentFenceIntent)
           ? { content: STOPPED_BEFORE_RESUME_TEXT }
           : {}),
       });
@@ -10504,7 +10513,7 @@ async function enqueueLimitHold({
     client,
     job,
     interruptedNotice: notice,
-    recoveryReason: "usage limit hold",
+    recoveryReason: LIMIT_HOLD_REASON,
     restarted: false,
     delayMs,
     maxRetries: ACP_LIMIT_HOLD_MAX_RETRIES,
@@ -12716,10 +12725,12 @@ function chatThreadOfTurn({
   const found = getAcpJobByOpId(expected_message_id);
   const job =
     found?.project_id === project_id && found.path === path ? found : undefined;
+  const session_id = lease?.session_id || job?.session_id;
   if (
-    lease &&
     expected_session_id &&
-    (lease.session_id || job?.session_id) !== expected_session_id
+    // (without a lease its session may not be known)
+    (lease || session_id) &&
+    session_id !== expected_session_id
   ) {
     return;
   }
@@ -15557,9 +15568,9 @@ function stopDeadAgentSession(
   );
 }
 
-/** A person's Stop, for a turn whose agent had died, whose worker was lost, or
- * that its project's restart cut off: it isn't resumed, its chat
- * says so, and an agent that sent it is told. With `message_id` only that turn
+/** A person's Stop, for a turn whose agent had died, whose worker was lost,
+ * that its project's restart cut off, or that is held (for a usage limit or a
+ * sign-in): it isn't resumed, its chat says so, and an agent that sent it is told. With `message_id` only that turn
  * (stopAcpDeadAgentResumes). "asked": one is
  * still recorded as running (it may be just ending), and its worker does the
  * rest. */
@@ -15577,10 +15588,16 @@ async function stopDeadAgentResumes({
   const dead = stopAcpDeadAgentResumes({
     ...thread,
     message_id,
-    recovery_reasons: Object.values(HARNESS_DEAD_REASONS),
+    recovery_reasons: [
+      ...Object.values(HARNESS_DEAD_REASONS),
+      LIMIT_HOLD_REASON,
+      SIGNIN_HOLD_REASON,
+      SIGNIN_MOVE_REASON,
+    ],
     recovery_codes: [
       CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
       ACP_LOST_WORKER_INTENT,
+      ACP_HOLD_INTENT,
     ],
   });
   const { asked, withdrawn } = dead;
@@ -15616,13 +15633,16 @@ async function stopDeadAgentResumes({
   }
   for (const job of jobs) {
     const waiting = canceled.includes(job);
+    // (a continuation that never ran; its chain's earlier attempts say
+    // whether tools ran)
+    const tool_ran = waiting
+      ? false
+      : toolRanOf(parseTurnOutcome(job.outcome_json));
     const outcome: TurnOutcome = {
       version: 1,
       state: "canceled",
       by: "person",
-      // (a continuation that never ran; its chain's earlier attempts say
-      // whether tools ran)
-      ...(waiting ? { tool_ran: false } : {}),
+      ...(tool_ran !== undefined ? { tool_ran } : {}),
     };
     if (waiting) recordAcpJobOutcome(job.op_id, outcome);
     reportFailedAgentMessageTurn(
@@ -15693,7 +15713,7 @@ async function handleInterruptRequest(
       })
     : threadId;
   // A turn that was cut off (its agent's program died, its worker was lost, its
-  // project restarted) is resumed by itself: not after this.
+  // project restarted) or is held is resumed by itself: not after this.
   // Before "stale": that turn doesn't run any more.
   const deadAgent =
     !!project_id &&

@@ -103,8 +103,8 @@ export interface HarnessProcess {
   /**
    * Which saved sessions have a turn the agent never ended: marked when a
    * turn is sent, cleared once the agent ends it. A mark found when a session
-   * is resumed means its process stopped in the middle of a turn (a project
-   * or host restart, say), and the tools it was running were cut off.
+   * is resumed means that its agent didn't end that turn (a project or host
+   * restart, say, or it answered with an error); tools may have been cut off.
    */
   sessionOpenTurns?: {
     get(

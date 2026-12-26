@@ -1169,7 +1169,7 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
   // wanted one.
   assert.equal(
     interruptedTurnPrompt(),
-    "[CoCalc note]\nYour previous turn was cut off before it ended. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have been the cause, don't run it again the same way.\n[/CoCalc note]\n\n",
+    "[CoCalc note]\nYour previous turn was cut off before it ended. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused this, don't run it again the same way.\n[/CoCalc note]\n\n",
   );
   // The sender took the message back: not to be gone on with.
   assert.match(

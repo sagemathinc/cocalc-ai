@@ -1971,9 +1971,9 @@ export function listAcpJobsWithIntent(
 }
 
 /**
- * A person's Stop of a turn whose agent's program died, or whose worker was
- * lost (ACP_LOST_WORKER_INTENT): it isn't resumed. In
- * one transaction, and so before or after every step of the worker:
+ * A person's Stop of a turn whose agent's program died, whose worker was lost
+ * (ACP_LOST_WORKER_INTENT) or that is held (ACP_HOLD_INTENT): it isn't resumed.
+ * In one transaction, and so before or after every step of the worker:
  * - a turn that is still recorded as running is marked (`stop_asked_at`), so
  *   that its worker, once it records how the turn ended, doesn't resume it
  *   (acpJobStopAsked);
