@@ -860,6 +860,24 @@ async function saveGoesOn(vm: ComputeVmRow) {
   );
 }
 
+/** It can't begin, because the hub can't read the bucket. The hour goes on, so that admins
+ * are told. (Later they have it in a daily list: alertUndecidedStops.) */
+async function noteBucketUnread(vm: ComputeVmRow) {
+  await updateComputeVmIf(
+    vm.id,
+    (row) =>
+      sameRequest(vm, row) &&
+      unconfirmedStop(row)?.home === true &&
+      !unconfirmedStop(row)!.bucket,
+    (row) => ({
+      metadata: {
+        ...row.metadata,
+        [UNCONFIRMED_STOP]: { ...unconfirmedStop(row)!, bucket: true },
+      },
+    }),
+  );
+}
+
 /** Nothing waits for that save any more: what follows is the provider's stop or delete,
  * which can hang as any other. The time goes on. But if admins were told that the save
  * can't be tried, it begins again, so that they are told of this, too. */
@@ -920,9 +938,12 @@ const unconfirmedForAnHour = (vm: ComputeVmRow) =>
   Date.now() - Date.parse(unconfirmedStop(vm)?.since ?? "") >=
   STOP_UNCONFIRMED_ALERT_MS;
 
-const waitsForSaveText = (vm: ComputeVmRow, since: string) => {
+const waitsForSaveText = (
+  vm: ComputeVmRow,
+  { since, bucket }: { since: string; bucket?: true },
+) => {
   const seen = vm.metadata?.provider_observation ?? {};
-  return `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${vm.desired_state === "deleted" ? "is to be deleted" : "was asked to stop"}. Before that, its cloud /home has to be saved for the last time, and that hasn't gone on since at least ${since}: CoCalc couldn't look at its server, start it, or find out who pays for it. The server may still run, and its disk exists. Both cost money, and what isn't saved is only there. It is billed as "${vm.billing_state}". The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. The hub's log has more. CoCalc keeps trying. See "A stop that hangs" in docs/managed-vm-cloud-home.md.`;
+  return `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${vm.desired_state === "deleted" ? "is to be deleted" : "was asked to stop"}. Before that, its cloud /home has to be saved for the last time, and that hasn't gone on since at least ${since}: ${bucket ? "when it was last looked at, its server said that it has /home, but CoCalc couldn't read the bucket to find out which save that came from" : "CoCalc couldn't look at its server, start it, or find out who pays for it"}. The server may still run, and its disk exists. Both cost money, and what isn't saved is only there. It is billed as "${vm.billing_state}". The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. The hub's log has more. CoCalc keeps trying. See "A stop that hangs" in docs/managed-vm-cloud-home.md.`;
 };
 
 /** For the maintenance pass: the VM's metadata with its unconfirmed stop noted;
@@ -956,7 +977,7 @@ function withUnconfirmedStop(vm: ComputeVmRow): ComputeVmRow["metadata"] {
       {
         subject: `Managed compute VM's stop is not confirmed: ${vm.id}`,
         body: noted.home
-          ? waitsForSaveText(vm, noted.since)
+          ? waitsForSaveText(vm, noted)
           : `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) ${asked} and the provider has not confirmed that it did, since at least ${noted.since}. It may still run. ${hasCourseVmFunding(vm) ? `It is ${hasPersonalVmFunding(vm) ? "funded by its owner, who continued a course's VM on their own money" : "course-funded"}: charged only until it was last seen running, but its reservation is held` : `It is billed as "${vm.billing_state}", and that is not ended automatically`}. The provider's last answer: ${seen.provider_state ?? seen.state ?? "none"} (at ${seen.observed_at ?? "an unknown time"}); last error: ${`${seen.error ?? vm.error ?? "none"}`.slice(0, 1000)}. See docs/managed-compute-operations.md.`,
       },
       `not confirmed since at least ${noted.since}`,
@@ -4168,7 +4189,8 @@ async function homeIsSaved(vm: ComputeVmRow): Promise<boolean> {
     await switchOffHeldServer(vm);
     return false;
   }
-  await saveGoesOn(vm);
+  if (outcome === "undecided") await noteBucketUnread(vm);
+  else await saveGoesOn(vm);
   if (outcome === "cancelled") {
     throw retryThroughReconcile("the VM's stop was cancelled", 0);
   }

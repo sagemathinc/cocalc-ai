@@ -356,6 +356,20 @@ An earlier copy that doesn't end within the 3 hours is a failed restore: nothing
 is needed. So with a restore under way, the admins' alert comes up to 3 hours after the first
 silence.
 
+Two cases aren't silence, and have limits of their own:
+
+- **A start whose exchange fails each time.** After each try the server says that the exchange
+  hasn't happened, and that no late one can still do it, so nothing on it is the only copy.
+  After five such answers, and at least 10 minutes after the first of them, the start has
+  failed: the VM is stopped, its server deleted, and admins are told. So a short fault of its
+  disk doesn't end a start. A try without an answer doesn't count, and doesn't begin the count
+  anew; only a new server does (`not_exchanged` on the row).
+- **A stop while the hub can't read the bucket.** The server says that it has `/home`, but the
+  hub can't read which save that came from, so it doesn't know what the final save has to be
+  based on. The stop waits, and asks again every minute. Nothing is given up without a person,
+  also if nobody pays. Admins are told after an hour, and then have it in a daily list
+  (`alertUndecidedStops`).
+
 Each restore and save is recorded with its time, its size and where the VM and the drive are
 (`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
 saves of a VM at most one every 15 minutes).
@@ -664,7 +678,8 @@ stopped VM to Spot.
   begins before anything is done for the final save. It begins again as long as that save
   goes on or gives an answer; if it fails, the notices below tell it. So the alert means that
   the save can't even be tried: the provider doesn't answer, the server that was shut down
-  doesn't start, or it can't be found out who pays. The server may run, and its disk exists.
+  doesn't start, it can't be found out who pays, or the hub can't read the bucket right after a
+  restore. The server may run, and its disk exists.
   If the save works after that alert, and then the server can't be deleted, admins are told
   once more an hour later.
 - **Saves while it runs** (`runCloudHomeSaves`): one hub process looks every 15 seconds which

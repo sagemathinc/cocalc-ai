@@ -32,6 +32,8 @@ import {
 const DECIDED_MESSAGE =
   "CoCalc's admins have looked at this VM's server. You can start the VM again.";
 export const HELD_SERVERS_SUBJECT = "VM servers wait for an admin";
+export const UNDECIDED_STOPS_SUBJECT =
+  "VM stops wait, as it isn't known how a restore ended";
 
 /** Those of this bay, the longest held first. */
 export async function listHeldServers(): Promise<HeldComputeServer[]> {
@@ -190,4 +192,52 @@ export async function alertHeldServers(): Promise<number> {
     required: true,
   });
   return held.length;
+}
+
+/** The stops and deletes that have waited for an hour because the hub can't find out
+ * whether the VM's server has its /home, or which save that came from: mostly because it
+ * can't read the bucket. (A server that gives no answer is held after a while.) Once a day,
+ * like those above. */
+export async function alertUndecidedStops(): Promise<number> {
+  const { rows } = await getPool().query<{
+    vm_id: string;
+    provider: string;
+    region: string;
+    volume_id: string;
+    bucket: string;
+    since: string;
+  }>(
+    `SELECT vm.id AS vm_id, vm.provider, vm.region, home.id AS volume_id, home.bucket,
+            home.restore_grant ->> 'at' AS since
+       FROM compute_cloud_volumes AS home
+       JOIN compute_vms AS vm ON vm.id=home.vm_id
+      WHERE home.owning_bay_id=$1 AND home.server_hold IS NULL
+        AND home.state <> 'deleting' AND vm.deleted_at IS NULL
+        AND vm.desired_state IN ('stopped', 'deleted')
+        AND (home.restore_grant ->> 'at')::TIMESTAMPTZ < NOW() - interval '1 hour'
+      ORDER BY since, vm.id`,
+    [getConfiguredBayId()],
+  );
+  if (!rows.length) {
+    await conditionCleared(UNDECIDED_STOPS_SUBJECT);
+    return 0;
+  }
+  await conditionAlert({
+    subject: UNDECIDED_STOPS_SUBJECT,
+    body: [
+      `${rows.length} VM(s) on ${getConfiguredBayId()} are to be stopped or deleted, but CoCalc can't find out whether the server has the restored /home, or which save that came from. Mostly that is because it can't read the bucket. The servers run on, and nothing on them is given up:`,
+      "",
+      ...rows
+        .slice(0, 50)
+        .map(
+          (s) =>
+            `- VM ${s.vm_id} (${s.provider} ${s.region}), volume ${s.volume_id} in the bucket ${s.bucket}, since ${s.since}`,
+        ),
+      "",
+      `See "A stop that hangs" in docs/managed-vm-cloud-home.md.`,
+    ].join("\n"),
+    reminderMinutes: 24 * 60,
+    required: true,
+  });
+  return rows.length;
 }

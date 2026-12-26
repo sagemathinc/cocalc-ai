@@ -8,6 +8,7 @@
 // __tests__/fake-vm.ts.
 
 import {
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -435,6 +436,164 @@ describe("a server that gives no answer", () => {
     await silentFor(vm, 31);
     expect(await start(next)).toEqual(HELD);
     expect((await volumeOf(vm)).server_hold?.keep).toBeUndefined();
+  });
+
+  /** The last step fails each time. */
+  const FINISHES = '"action":"finish"';
+  const noFinish = (command: string) =>
+    command.includes(FINISHES) ? { exit_code: 1 } : undefined;
+  const NOT_IN_PLACE = {
+    kind: "failed",
+    message: expect.stringContaining("couldn't be put in their place"),
+  };
+  /** Its first failure was so long ago. */
+  const failedFor = (vm: { id: string }, minutes: number) =>
+    setVolume(
+      vm,
+      `not_exchanged=jsonb_set(not_exchanged,'{since}',to_jsonb('${new Date(Date.now() - minutes * MINUTE).toISOString()}'::text))`,
+    );
+  const times = async (vm: { id: string }) =>
+    (await volumeOf(vm)).not_exchanged?.times;
+
+  test("the last step of its restore fails each time: the start fails after 5 times and 10 minutes", async () => {
+    const { vm, volume, next } = await second();
+    let last = "";
+    next.intercept = (command) => {
+      if (command.includes(FINISHES)) last = command;
+      return noFinish(command);
+    };
+    // (the first try finds nothing to ask about)
+    for (let i = 0; i < 7; i++) {
+      expect(await start(next)).toMatchObject(NOT_YET);
+    }
+    expect(await times(vm)).toBe(6);
+    await failedFor(vm, 9);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect(adminAlert).not.toHaveBeenCalled();
+    await failedFor(vm, 11);
+    expect(await start(next)).toMatchObject(NOT_IN_PLACE);
+    expect(adminAlert).toHaveBeenCalledTimes(1);
+    expect(await volumeOf(vm)).toMatchObject({
+      server_hold: null,
+      restore_grant: null,
+    });
+    // a late last step does nothing any more
+    next.intercept = undefined;
+    const late = await next.shell.run(last, { timeoutMs: 60_000 });
+    expect(late.stdout).toContain('"refused": "newer"');
+    expect(next.files).toEqual(["of the image"]);
+    // (also if it would work now: the VM gets a new server)
+    expect(await start(next)).toMatchObject(NOT_IN_PLACE);
+    await stopVm(vm);
+    expect(await lastSave(next)).toMatchObject({ because: "nothing-to-save" });
+    // which begins anew
+    const third = await nextServer(vm, volume);
+    third.intercept = noFinish;
+    await start(third);
+    await start(third);
+    expect(await times(vm)).toBe(1);
+    third.intercept = undefined;
+    expect(await start(third)).toEqual(RESTORED);
+    expect((await volumeOf(vm)).not_exchanged).toBeNull();
+  });
+
+  test("10 minutes, but not 5 times: it goes on", async () => {
+    const { vm, next } = await second();
+    next.intercept = noFinish;
+    await start(next);
+    await start(next);
+    await failedFor(vm, 60);
+    for (let i = 0; i < 3; i++) {
+      expect(await start(next)).toMatchObject(NOT_YET);
+    }
+    expect(await times(vm)).toBe(4);
+    expect(await start(next)).toMatchObject(NOT_IN_PLACE);
+  });
+
+  test("the same if it says nothing at all now and then: that isn't counted", async () => {
+    const { vm, next } = await second();
+    const mute = () => ({ exit_code: 255 });
+    for (let i = 1; i <= 4; i++) {
+      next.intercept = noFinish;
+      expect(await start(next)).toMatchObject(NOT_YET);
+      next.intercept = mute;
+      expect(await start(next)).toMatchObject(NOT_YET);
+      expect(await times(vm)).toBe(i === 1 ? undefined : i - 1);
+    }
+    await failedFor(vm, 11);
+    next.intercept = noFinish;
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect(await start(next)).toMatchObject(NOT_IN_PLACE);
+  });
+
+  test("nor is what a stop hears", async () => {
+    const { vm, next } = await second();
+    next.intercept = noFinish;
+    await start(next);
+    await stopVm(vm);
+    expect(await lastSave(next)).toMatchObject({ because: "nothing-to-save" });
+    expect((await volumeOf(vm)).not_exchanged).toBeNull();
+  });
+
+  test("not if the last step was done at last, and only its answers are lost", async () => {
+    const { vm, next } = await second();
+    next.intercept = noFinish;
+    for (let i = 0; i < 4; i++) await start(next);
+    await failedFor(vm, 60);
+    expect(await times(vm)).toBe(3);
+    next.intercept = undefined;
+    breakAt(next, EXCHANGE, true);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    expect(next.files).toEqual(["notes.txt"]);
+    silent(next);
+    expect(await start(next)).toMatchObject(NOT_YET);
+    await silentFor(vm, 181);
+    expect(await start(next)).toEqual(HELD);
+    expect(next.files).toEqual(["notes.txt"]);
+  });
+
+  test("nor while a last step still runs, whose connection is lost: it is waited for", async () => {
+    const { vm, next } = await second();
+    next.intercept = noFinish;
+    for (let i = 0; i < 4; i++) await start(next);
+    expect(await times(vm)).toBe(3);
+    next.intercept = undefined;
+    const [there, go] = ["there", "go"].map((x) => join(next.homes, x));
+    next.edit = (command) => {
+      if (command.includes(FINISHES)) {
+        next.dropAfterMs = 1500;
+        return command.replace(
+          `${EXCHANGE}\n`,
+          `        open("${there}", "w").close()
+        while not os.path.exists("${go}"): time.sleep(0.05)
+${EXCHANGE}\n`,
+        );
+      }
+      // (what asks about it doesn't wait for long)
+      return command.replace(/"seconds":\d+/, '"seconds":1');
+    };
+    expect(await start(next)).toMatchObject(NOT_YET);
+    next.dropAfterMs = undefined;
+    while (!existsSync(there))
+      await new Promise((done) => setTimeout(done, 50));
+    // one more answer that it wasn't done would end the start
+    expect(await times(vm)).toBe(4);
+    await failedFor(vm, 60);
+    for (let i = 0; i < 2; i++) {
+      expect(await start(next)).toMatchObject(NOT_YET);
+      expect(await times(vm)).toBe(4);
+    }
+    expect((await volumeOf(vm)).restore_grant).not.toBeNull();
+    expect(next.files).toEqual(["of the image"]);
+    writeFileSync(go, "");
+    while (!next.mark) await new Promise((done) => setTimeout(done, 50));
+    expect(await start(next)).toEqual(RESTORED);
+    expect(next.files).toEqual(["notes.txt"]);
+    expect(await volumeOf(vm)).toMatchObject({
+      not_exchanged: null,
+      server_hold: null,
+    });
+    expect(adminAlert).not.toHaveBeenCalled();
   });
 
   /** It was silent for a long time, then this happened: the next silence is a new one. */

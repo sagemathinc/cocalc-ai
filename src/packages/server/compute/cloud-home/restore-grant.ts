@@ -22,6 +22,7 @@ import {
   HAS_HOME,
   updateCloudVolumeIf,
   type CloudVolume,
+  type NotExchanged,
   type RestoreGrant,
 } from "./volumes";
 
@@ -167,6 +168,27 @@ export async function endGrant(id: string, grant: RestoreGrant): Promise<void> {
     (v) => openGrant(v, grant.instance)?.number === grant.number,
     () => ({ restore_grant: null }),
   );
+}
+
+/** The same, for a start: its last step ended without the folder in its place, and no late
+ * one can do that any more (settle in vm-restore.ts). Returns how often this server has said
+ * so, and since when: whatever else happens meanwhile doesn't set that back. */
+export async function countNotExchanged(
+  id: string,
+  grant: RestoreGrant,
+): Promise<NotExchanged | undefined> {
+  const { instance } = grant;
+  const { volume, applied } = await updateCloudVolumeIf(
+    { id, instance },
+    (v) => openGrant(v, instance)?.number === grant.number,
+    ({ not_exchanged: before }) => ({
+      restore_grant: null,
+      not_exchanged: isOf(instance, before)
+        ? { ...before!, times: before!.times + 1 }
+        : { instance, since: new Date().toISOString(), times: 1 },
+    }),
+  );
+  return applied ? volume!.not_exchanged! : undefined;
 }
 
 /** A start or a stop waits for this server, and it gives no usable answer: since when. That
