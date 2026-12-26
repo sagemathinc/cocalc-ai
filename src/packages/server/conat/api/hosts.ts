@@ -11239,7 +11239,8 @@ export async function deleteHostInternal({
   await deleteHostInternalHelper({
     account_id,
     id,
-    loadOwnedHost,
+    // The rule of the order (deleteHost), checked again when it runs.
+    loadHostForDestructiveAction,
     normalizeProviderId,
     setHostDesiredStateInternal: async ({ id, desiredState }) =>
       await setHostDesiredState(id, desiredState),

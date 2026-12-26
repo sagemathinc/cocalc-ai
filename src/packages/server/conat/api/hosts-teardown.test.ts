@@ -159,7 +159,7 @@ describe("hosts teardown helpers", () => {
 
     await deleteHostInternalHelper({
       id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
-      loadOwnedHost: async () => ({
+      loadHostForDestructiveAction: async () => ({
         id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
         status: "running",
         metadata: { machine: {} },
@@ -202,7 +202,7 @@ describe("hosts teardown helpers", () => {
 
     await deleteHostInternalHelper({
       id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
-      loadOwnedHost: async () => ({
+      loadHostForDestructiveAction: async () => ({
         id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
         status: "off",
         metadata: { machine: { cloud: "gcp" } },
@@ -244,7 +244,7 @@ describe("hosts teardown helpers", () => {
     await expect(
       deleteHostInternalHelper({
         id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
-        loadOwnedHost: async () => ({
+        loadHostForDestructiveAction: async () => ({
           id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
           status: "deprovisioned",
           metadata: { machine: { cloud: "gcp" } },
@@ -289,7 +289,7 @@ describe("deleting a Hyperstack project host (turned off in this version)", () =
     await expect(
       deleteHostInternalHelper({
         id: "0b7a0c8e-1d2f-4e3a-8b9c-7d6e5f4a3b2c",
-        loadOwnedHost: async () => ({
+        loadHostForDestructiveAction: async () => ({
           id: "0b7a0c8e-1d2f-4e3a-8b9c-7d6e5f4a3b2c",
           status: extra.status ?? "running",
           metadata: {
