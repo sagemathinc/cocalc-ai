@@ -21,6 +21,7 @@ import {
   type CloudHomeCredentialReason,
   type CloudHomeR2Parent,
 } from "./credentials";
+import { recordServerBuild } from "./build-policy";
 import {
   hubHeadRetryMayHelp,
   readCloudVolumeHeadOnHub,
@@ -746,7 +747,7 @@ async function restore(
   }
 
   const { install = ensureSbCloudInstalled } = server;
-  await install(server.shell);
+  await recordServerBuild(id, instance, await install(server.shell));
 
   let head: { generation: number; snapshot: string } | undefined;
   if (volume.state === "new") {

@@ -4,8 +4,8 @@
  */
 
 // The upkeep of cloud /homes that no VM asks for: checking the buckets, measuring
-// what is stored, deleting the data of deleted ones, and telling admins if any of
-// that doesn't get done.
+// what is stored, removing replaced versions, deleting the data of deleted ones, and
+// telling admins if any of that doesn't get done.
 //
 // Every hub's compute worker does all of it, on every bay. Each task runs on its own,
 // one run at a time: one that hangs or takes hours never holds up another, and above
@@ -26,6 +26,7 @@ import {
 } from "./deletion";
 import { alertHeldServers, alertUndecidedStops } from "./held-servers";
 import { startHubSbCloudRunner } from "./hub-run";
+import { alertCleanup, cleanUpCloudHomes } from "./retention";
 import {
   alertUnmeteredCloudVolumes,
   runCloudStorageMeter,
@@ -89,6 +90,12 @@ export const cloudHomeTasks = (): CloudHomeTask[] => [
     name: "meter-alert",
     every_ms: 30 * MINUTE,
     run: byOneHub("meter-alert", alertUnmeteredCloudVolumes),
+  },
+  { name: "cleanup", every_ms: 10 * MINUTE, run: () => cleanUpCloudHomes() },
+  {
+    name: "cleanup-alert",
+    every_ms: 30 * MINUTE,
+    run: byOneHub("cleanup-alert", () => alertCleanup()),
   },
   { name: "deletion", every_ms: MINUTE, run: cleanUpDeletedCloudVolumes },
   {

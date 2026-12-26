@@ -309,9 +309,10 @@ jest.mock("../sb-cloud-binary", () => ({
   ...jest.requireActual("../sb-cloud-binary"),
   pinnedSbCloudBinary: async () =>
     buildAllowed
-      ? {}
+      ? { sha256: jest.requireActual("./fake-vm").FAKE_BUILD }
       : await jest.requireActual("../sb-cloud-binary").pinnedSbCloudBinary(),
-  ensureSbCloudInstalled: async () => {},
+  ensureSbCloudInstalled: async () =>
+    jest.requireActual("./fake-vm").FAKE_BUILD,
 }));
 jest.mock("../../vm-ssh-identity", () => ({
   ...jest.requireActual("../../vm-ssh-identity"),

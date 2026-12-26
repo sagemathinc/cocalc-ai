@@ -113,6 +113,14 @@ export interface ServerHold {
   keep?: true;
 }
 
+/** The sb-cloud that was installed on it. */
+export interface ServerBuild {
+  instance: string;
+  sha256: string;
+  /** see buildCanCleanUp */
+  cleans_up: boolean;
+}
+
 /** A volume's row, without its password. The columns are described in
  * util/db-schema/compute-cloud-volumes.ts. */
 export interface CloudVolume extends HubHeadVolume {
@@ -181,6 +189,8 @@ export interface CloudVolume extends HubHeadVolume {
   unpaid_counted_at: Date | null;
   /** the day (unpaid_day) whose one try beyond the limit was made */
   unpaid_try_day: string | null;
+  /** what was installed on a server last, see build-policy.ts */
+  sb_cloud_build: ServerBuild | null;
   /** the server that began to start from restore_started_snapshot, or with an
    * empty folder (null): see startCloudVolumeRestore */
   restore_started_instance: string | null;
@@ -220,7 +230,7 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
-  added_day, added_day_bytes, error`;
+  added_day, added_day_bytes, sb_cloud_build, error`;
 
 function fromRow(row: any): CloudVolume {
   // (BIGINT columns arrive as strings)

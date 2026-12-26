@@ -76,6 +76,26 @@ export const HUB_RUN_KINDS = {
     addressSpaceBytes: 4 * 1024 ** 3,
     fileSizeBytes: 64 * 1024 ** 2,
   },
+  /** removing the replaced versions of a volume (retention.ts) */
+  retention: {
+    concurrent: 2,
+    perOwner: 2,
+    maxWaitMs: 5 * 60_000,
+    cpuSeconds: 30 * 60,
+    // Far more than it uses. It reserves more the more cores there are, and breaks or
+    // hangs without that: with 300,000 files 6 GB on 16 cores, of which it used 0.2 GB.
+    addressSpaceBytes: 32 * 1024 ** 3,
+    fileSizeBytes: 1024 ** 3,
+  },
+  /** asking sb-cloud itself, without a volume (build-policy.ts): a start waits for it */
+  policy: {
+    concurrent: 2,
+    perOwner: 2,
+    maxWaitMs: 20_000,
+    cpuSeconds: 20,
+    addressSpaceBytes: 4 * 1024 ** 3,
+    fileSizeBytes: 1024 ** 2,
+  },
 } satisfies Record<string, HubRunLimits>;
 
 export type HubRunKind = keyof typeof HUB_RUN_KINDS;

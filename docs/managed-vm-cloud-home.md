@@ -358,17 +358,18 @@ silence.
 
 Two cases aren't silence, and have limits of their own:
 
-- **A start whose exchange fails each time.** After each try the server says that the exchange
-  hasn't happened, and that no late one can still do it, so nothing on it is the only copy.
-  After five such answers, and at least 10 minutes after the first of them, the start has
-  failed: the VM is stopped, its server deleted, and admins are told. So a short fault of its
-  disk doesn't end a start. A try without an answer doesn't count, and doesn't begin the count
-  anew; only a new server does (`not_exchanged` on the row).
+- **A start whose exchange isn't done, try after try**, because it fails or because the command
+  never got there. After each try the server says that it hasn't happened, and that no late one
+  can still do it, so nothing on it is the only copy. After five such answers, and at least 10
+  minutes after the first of them, the start has failed: the VM is stopped, its server deleted,
+  and admins are told. So a short fault of its disk doesn't end a start. A try without an
+  answer doesn't count, and doesn't begin the count anew; only a new server does
+  (`not_exchanged` on the row).
 - **A stop while the hub can't read the bucket.** The server says that it has `/home`, but the
   hub can't read which save that came from, so it doesn't know what the final save has to be
   based on. The stop waits, and asks again every minute. Nothing is given up without a person,
-  also if nobody pays. Admins are told after an hour, and then have it in a daily list
-  (`alertUndecidedStops`).
+  also if nobody pays. Admins are told after an hour. A daily list has it too, if the
+  restore has been undecided for an hour (`alertUndecidedStops`).
 
 Each restore and save is recorded with its time, its size and where the VM and the drive are
 (`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
@@ -426,7 +427,8 @@ saves is needed too.
 
 A push may be killed at any moment: HEAD moves in one step. Only if that happens in the
 instant between that step and sb-cloud's own note of it does the next push take HEAD for
-someone else's (exit 3), and an operator has to look.
+someone else's (exit 3), and an operator has to look. A push that is refused in the same way
+while the newest save is still the one it is based on is only tried again: see "Cleaning up".
 
 **Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
 asks. The 15 minutes count from the end of the last save, or from the start of a push
@@ -848,6 +850,60 @@ An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, 
 goes to every bay.
 
 Every bay runs the meter every 10 minutes, and the alert as a task of its own.
+
+## Cleaning up
+
+Each save makes a new version of the volume. What only replaced versions need goes on being
+stored, and is part of the size that is charged. The hub removes it once a day
+(`retention.ts`); a VM can't. **The last 3 saves stay.** They make a save that breaks off
+harmless. They aren't a backup: all 3 can be from the last 45 minutes, and a file that was
+deleted before that is gone.
+
+Data that no version needs any more is deleted by a later run, 2 days later or more, because
+a save that goes on may still use it. So what is replaced counts for about 2 to 4 days in the
+size.
+
+The site setting `managed_vm_home_cleanup`:
+
+| Value  | What the hub does                                   |
+| ------ | --------------------------------------------------- |
+| `no`   | nothing (the default)                               |
+| `look` | finds out what it would remove, and records numbers |
+| `yes`  | the same, and then removes it                       |
+
+Turn it on with `look` first. The numbers are in `compute_resource_events`
+(`cloud_home_retention_run`): `forgotten` and `unused_bytes` are what would be removed. A
+later `no` ends it before the next step; a run that has begun to remove goes on to its end.
+
+**Which build.** The pinned sb-cloud is asked what it keeps (`forget --show-policy home`). It
+is used only if it says exactly the last 3 saves, a grace of at least 48 hours and
+`--no-lock-age`. A VM's saves go on during a clean-up, so its server must have such a build
+too: which one it has is recorded at its start (`sb_cloud_build`). A server with another
+build is left alone until the VM's next start.
+
+**Which volumes.** Those of a VM that runs and has restored its `/home`, or of one that is
+stopped or deleted. One whose start, stop or last save isn't clear, or whose server is held,
+is left alone. Right before anything is removed, the newest version in R2 must be the save
+that the hub recorded last, else the volume's turn is 3 hours later. A save that was made
+meanwhile makes the clean-up stop, and a clean-up can make a save fail once: it is tried again
+after 5 minutes.
+
+**One run at a time.** A hub claims a volume for 4 hours (`retention_run_id`,
+`retention_next_at`), longer than a run can take, and a run ends with its hub.
+If a run was killed, sb-cloud can refuse others for up to 6 hours (`lease-held`). That passes
+by itself: never remove its lock.
+
+**When it fails.** It is tried again after 3 hours; `retention_error` says why, in one word.
+Nothing depends on it: the volume only takes more room. Admins get a list once a day of what
+wasn't cleaned up for 3 days, with the reason of each. One failure isn't tried again:
+`history-orphaned`, more of the history than usual isn't reached from the newest version. A
+person has to find out why, together with the developers of sb-cloud. Only then:
+
+```sql
+UPDATE compute_cloud_volumes SET retention_blocked = NULL WHERE id = '<volume id>';
+```
+
+No option of sb-cloud that shortens the grace or skips one of its checks is ever used.
 
 ## Deleting a volume
 

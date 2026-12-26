@@ -119,9 +119,9 @@ export function installSbCloudCommands(sha256: string): {
   };
 }
 
-/** Install the pinned sb-cloud on the VM (if it isn't there already).
+/** Install the pinned sb-cloud on the VM (if it isn't there already), and return its sha256.
  * Refuses, before touching the VM, when the hub's binary isn't pinned. */
-export async function ensureSbCloudInstalled(shell: VmShell): Promise<void> {
+export async function ensureSbCloudInstalled(shell: VmShell): Promise<string> {
   const binary = await pinnedSbCloudBinary();
   const cmds = installSbCloudCommands(binary.sha256);
   if ((await shell.run(cmds.check, { timeoutMs: 30_000 })).exit_code !== 0) {
@@ -141,4 +141,5 @@ export async function ensureSbCloudInstalled(shell: VmShell): Promise<void> {
       `could not prepare sb-cloud's state on the VM: ${dirs.stderr.trim().slice(-300)}`,
     );
   }
+  return binary.sha256;
 }

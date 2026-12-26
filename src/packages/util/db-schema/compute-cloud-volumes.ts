@@ -403,30 +403,31 @@ Table({
       type: "boolean",
       desc: "Whether the save that covered save_done_seq succeeded.",
     },
+    sb_cloud_build: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "The build of sb-cloud that was installed on a server last: {instance, sha256, cleans_up}. cleans_up: the volume can be cleaned up while that server saves it (cloud-home/build-policy.ts).",
+    },
     retention_next_at: {
       type: "timestamp",
-      desc: "When the hub's next retention run (sb-cloud forget --prune) of this volume may start (daily after a success; sooner after a retriable failure).",
-    },
-    retention_running_until: {
-      type: "timestamp",
-      desc: "While set and in the future, a hub retention run holds this volume: the VM's saves wait (a push would lose HEAD to the prune). Cleared after the run; expires if the hub dies.",
+      desc: "When the volume may be cleaned up next (cloud-home/retention.ts). While a run has it, when its hub is taken for dead. Null: at once.",
     },
     retention_run_id: {
       type: "uuid",
-      desc: "The claim of the retention run holding retention_running_until: only that run renews or releases the hold.",
+      desc: "The run that has the volume, or had it when its hub died: only that run can end itself.",
     },
     retention_last_at: {
       type: "timestamp",
-      desc: "When the last retention run succeeded.",
+      desc: "When the last clean-up worked (with the setting 'look': when what it would remove was found out).",
     },
     retention_error: {
       type: "string",
-      desc: "Why the last retention run failed (a fixed class, never sb-cloud's text).",
+      desc: "Why the last one failed (a fixed word, never sb-cloud's text). Null after a good one.",
     },
     retention_blocked: {
       type: "string",
       pg_type: "VARCHAR(32)",
-      desc: "Retention stopped for this volume until an operator clears it: history-orphaned (HEAD no longer reaches most of the history; never overridden automatically).",
+      desc: "history-orphaned: more of the volume's history than usual isn't reached from its newest version. It isn't cleaned up until a person has looked and set this to null.",
     },
     created_at: { type: "timestamp" },
     updated_at: { type: "timestamp" },
