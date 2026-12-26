@@ -7,6 +7,9 @@ import {
 } from "@testing-library/react";
 import { FileArtifact, fileArtifactPreviewSupported } from "./file-artifact";
 import { resetBoardFrames } from "./board-frame-host";
+// The board component is loaded on demand. Loaded here, its first load doesn't
+// count against a test's time to find the board, or not to find one.
+import "./board-artifact";
 
 const readFile = jest.fn();
 const stat = jest.fn();

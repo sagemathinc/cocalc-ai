@@ -292,6 +292,12 @@ export const to_bool = (val): boolean =>
  * saw that. Without an id, e.g. written into the database by hand, it is off. */
 export const course_retention_switch = (value: unknown): string | undefined =>
   /^yes ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(`${value}`)?.[1];
+/** compute_vm_unfunded_deletion is stored like that too, but it is on by default: "yes"
+ * without an id is what nobody has changed. Which time it was turned on ("" for that
+ * default), or null if it is off. */
+export const unfunded_deletion_switch = (value: unknown): string | null =>
+  course_retention_switch(value) ??
+  (value == null || /^(yes|true|)$/.test(`${value}`) ? "" : null);
 export const to_trimmed_str = (val?: string): string => (val ?? "").trim();
 const is_optional_http_url = (val: string): boolean => {
   const trimmed = to_trimmed_str(val);

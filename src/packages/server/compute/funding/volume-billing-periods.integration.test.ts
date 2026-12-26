@@ -1599,6 +1599,10 @@ describe("a volume's whole history, each hour charged once", () => {
       [0.72, 8.64],
       [1.08, null],
     ]);
+    await getPool().query(
+      "UPDATE compute_volumes SET desired_state='deleted' WHERE id=$1",
+      [id],
+    );
     await work(id, "delete_volume");
     rows = await purchases(id);
     expect(rows.map((r) => r.cost)).toEqual([2.16, 8.64, 6.48]);

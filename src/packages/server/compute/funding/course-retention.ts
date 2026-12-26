@@ -28,10 +28,7 @@ import { getLogger } from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
 import type { PoolClient } from "@cocalc/database/pool";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
-import { getConfiguredClusterSeedBayId } from "@cocalc/server/cluster-config";
-import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import type { CourseVmFundingSource } from "@cocalc/util/compute-vm-funding";
-import { course_retention_switch } from "@cocalc/util/db-schema/site-defaults";
 import { moneyToDbString, toDecimal } from "@cocalc/util/money";
 import { getCourseRetentionSettings } from "../config";
 import type { ComputeVmRow, ComputeVolumeRow } from "../types";
@@ -45,6 +42,7 @@ import {
   storageRate,
   surelyExists,
 } from "./retained-course-storage";
+import { deletionSwitch, noteUnpaidDelete, seedAgrees } from "./unpaid-delete";
 import { courseVmBinding, payerApi } from "./vm-funding";
 import { recoverExistingCourseVmFunding } from "./vm-worker-recovery";
 import { courseVolumeBinding } from "./volume-funding";
@@ -390,31 +388,9 @@ const isDue = ({ state, decided_at, notices, delete_at, now }: Retention) =>
       days * DAY_MS,
   );
 
-const SWITCH = "compute_vm_course_retention_enabled";
-/** Which time the feature was turned on; undefined if it is off. Not the cached
- * setting: this bay's own, as it is now, and with `lock` until the transaction ends. */
-async function switchedOn(db: Db, lock = false): Promise<string | undefined> {
-  const { rows } = await db.query(
-    `SELECT value FROM server_settings WHERE name=$1${lock ? " FOR SHARE" : ""}`,
-    [SWITCH],
-  );
-  return course_retention_switch(rows[0]?.value);
-}
-
-/** Is the period still valid at the seed, where admins save the setting? This bay's
- * copy can be old. Throws if the seed doesn't answer: then nothing is deleted. */
-async function seedAgrees({ switched_on }: Retention): Promise<boolean> {
-  const seed = getConfiguredClusterSeedBayId();
-  // (its own setting is checked in the transaction)
-  if (seed === getConfiguredBayId()) return true;
-  const { settings } = await getInterBayBridge()
-    .bayOps(seed, { timeout_ms: MAX_CREDIT_AGE_MS })
-    .getSiteSettings({
-      names: [SWITCH],
-      source_bay_id: getConfiguredBayId(),
-    });
-  return course_retention_switch(settings[0]?.value) === switched_on;
-}
+/** Which time the feature was turned on; null if it is off. */
+const switchedOn = async (db: Db, lock = false) =>
+  await deletionSwitch(db, "course", lock);
 
 /** What an owner's deletion does, all in one transaction. `asked` is what the
  * course couldn't pay for, and `asked_at` when that was asked. If that is too long
@@ -457,6 +433,11 @@ async function deleteIfDue(
       `UPDATE ${TABLES[kind]} SET desired_state='deleted',state='deleting',error=NULL,updated_at=NOW() WHERE id=$1`,
       [id],
     );
+    await noteUnpaidDelete(client, kind, id, {
+      payer: "course",
+      switched_on: retention.switched_on!,
+      was: resource!,
+    });
     const key = `retention-expired:${retention.id}`;
     await client.query(
       `INSERT INTO compute_resource_events (id,resource_kind,resource_id,owner_account_id,project_id,actor_kind,action,idempotency_key,old_state,new_state,status,details,created_at)
@@ -557,7 +538,7 @@ async function sweepResource(
   await sendDueNotice(retention, resource!);
   retention = await readOpen(getPool(), id);
   if (!retention || !isDue(retention)) return;
-  if (!(await seedAgrees(retention))) {
+  if (!(await seedAgrees("course", retention.switched_on))) {
     logger.warn("course disk not deleted: the seed has another setting", {
       kind,
       id,

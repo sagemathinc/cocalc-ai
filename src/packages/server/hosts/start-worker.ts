@@ -20,6 +20,7 @@ import { getEffectiveParallelOpsLimit } from "@cocalc/server/lro/worker-config";
 import { publishStoredLroSummary } from "@cocalc/server/lro/publish-stored";
 import { publishLroEvent } from "@cocalc/server/lro/stream";
 import {
+  assertHostOpStillAllowed,
   deleteHostInternal,
   drainHostInternal,
   forceDeprovisionHostInternal,
@@ -843,6 +844,15 @@ async function runHostRelocation({
     throw new Error("this relocation does not hold the host's lease");
   }
   try {
+    // Until the maintenance window begins nothing has been changed. After
+    // that a host must never be left half moved, whoever ordered the move.
+    if (current.maintenance.state === "preparing") {
+      await assertHostOpStillAllowed({
+        kind: "host-relocate",
+        account_id,
+        id: host_id,
+      });
+    }
     return await relocateHostWithLease();
   } catch (err) {
     // Failed before its window (planning, preflight, backups, warm
@@ -3070,6 +3080,17 @@ async function handleOp(op: LroSummary): Promise<void> {
     }
 
     if (kind === "host-public-route") {
+      // "preparing" is stored before the first change of a route. If this
+      // operation stored it, then an earlier run may have changed something,
+      // which must be finished. One of another operation says nothing.
+      const route = (await loadHostStatus(host_id))?.metadata?.public_route;
+      if (route?.status !== "preparing" || route.op_id !== op_id) {
+        await assertHostOpStillAllowed({
+          kind: "host-public-route",
+          account_id,
+          id: host_id,
+        });
+      }
       await progressStep("waiting", "preparing public route migration", {
         host_id,
         mode: input?.mode,
@@ -3077,6 +3098,7 @@ async function handleOp(op: LroSummary): Promise<void> {
       const result = await migrateHostPublicRouteInternal({
         id: host_id,
         mode: input?.mode,
+        op_id,
         onProgress: async (update) => {
           await progressStep(
             update.phase,

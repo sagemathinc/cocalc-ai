@@ -11,6 +11,7 @@
 
 import { redux } from "@cocalc/frontend/app-framework";
 import { ensureProjectReduxRuntime } from "@cocalc/frontend/app-framework/project-runtime";
+import { listingLines } from "@cocalc/frontend/project/find/utils";
 import { resolveProjectHomeDirectory } from "@cocalc/frontend/project/home-directory";
 import { withTimeout } from "@cocalc/util/async-utils";
 
@@ -76,19 +77,16 @@ export const searchProjectFiles: ProjectFileSearch = async (
     timeout,
     maxSize: 1_000_000,
   });
-  if (output.code && !output.stdout?.length) {
+  // (a search that was cut off has a code, too, and may have found nothing yet)
+  if (output.code && !output.truncated && !output.stdout?.length) {
     throw Error(Buffer.from(output.stderr ?? "").toString() || "search failed");
   }
   const prefix = home.replace(/\/+$/, "") + "/";
-  const paths = Buffer.from(output.stdout)
-    .toString()
-    .split("\n")
-    .filter(Boolean)
-    .map((path) =>
-      path.startsWith(prefix)
-        ? path.slice(prefix.length)
-        : path.replace(/^\.\//, ""),
-    );
+  const paths = listingLines(output).map((path) =>
+    path.startsWith(prefix)
+      ? path.slice(prefix.length)
+      : path.replace(/^\.\//, ""),
+  );
   return {
     paths,
     truncated: !!output.truncated || paths.length >= RESULTS_PER_PROJECT,
