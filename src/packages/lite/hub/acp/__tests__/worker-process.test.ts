@@ -61,6 +61,17 @@ it("doesn't take a running worker for gone after the clock was set forward", () 
   expect(workerProcessState(worker, now + 5000, 201_000)).toBe("same");
 });
 
+it("doesn't take another user's process for gone", () => {
+  const kill = jest.spyOn(process, "kill").mockImplementation(() => {
+    throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+  });
+  try {
+    expect(workerProcessState({ pid, last_sign_at: now })).toBe("unknown");
+  } finally {
+    kill.mockRestore();
+  }
+});
+
 it("takes a process that has ended for gone, before its parent collects it", async () => {
   // (sleep never collects the child that it got from the shell)
   const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 60"]);
