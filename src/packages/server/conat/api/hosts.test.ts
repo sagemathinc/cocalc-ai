@@ -1415,7 +1415,10 @@ beforeEach(() => {
     ran: true,
     next_at: new Date("2026-01-01T00:00:00Z"),
   }));
-  listCloudOrphanInstancesMock = jest.fn(async () => []);
+  listCloudOrphanInstancesMock = jest.fn(async () => ({
+    orphans: [],
+    regions_without_answer: [],
+  }));
   logCloudVmEventMock = jest.fn(async () => undefined);
 });
 
@@ -9673,14 +9676,17 @@ describe("hosts.refreshHostCloudState", () => {
 describe("hosts.listHostCloudOrphans", () => {
   beforeEach(() => {
     isAdminMock = jest.fn(async () => true);
-    listCloudOrphanInstancesMock = jest.fn(async () => [
-      {
-        provider: "gcp",
-        category: "deleted-host",
-        instance_id: "vm-deleted",
-        matched_host_id: HOST_ID,
-      },
-    ]);
+    listCloudOrphanInstancesMock = jest.fn(async () => ({
+      orphans: [
+        {
+          provider: "gcp",
+          category: "deleted-host",
+          instance_id: "vm-deleted",
+          matched_host_id: HOST_ID,
+        },
+      ],
+      regions_without_answer: [],
+    }));
   });
 
   it("lists cloud provider instances without an active host row", async () => {
@@ -9702,6 +9708,20 @@ describe("hosts.listHostCloudOrphans", () => {
       ],
     });
     expect(listCloudOrphanInstancesMock).toHaveBeenCalledWith("gcp");
+  });
+
+  it("names the regions that gave no answer", async () => {
+    listCloudOrphanInstancesMock = jest.fn(async () => ({
+      orphans: [],
+      regions_without_answer: ["eu-west1"],
+    }));
+    const { listHostCloudOrphans } = await import("./hosts");
+    await expect(
+      listHostCloudOrphans({ account_id: ACCOUNT_ID, provider: "nebius" }),
+    ).resolves.toMatchObject({
+      count: 0,
+      regions_without_answer: ["eu-west1"],
+    });
   });
 
   it("rejects non-admin users", async () => {
