@@ -162,6 +162,7 @@ import {
 } from "@cocalc/server/launch/kill-switches";
 import {
   course_retention_switch,
+  unfunded_deletion_switch,
   to_bool,
 } from "@cocalc/util/db-schema/site-defaults";
 import { EXTRAS as SITE_SETTINGS_EXTRAS } from "@cocalc/util/db-schema/site-settings-extras";
@@ -947,11 +948,19 @@ function normalizeSiteSettingUpdate({
   return { name: normalizedName, value: `${value ?? ""}` };
 }
 
-/** Each time that an admin turns this on is a new one, also for a bay that never
- * sees that it was off (course_retention_switch). */
-function newCourseRetentionSwitch(update: SiteSettingUpdate) {
-  return update.name === "compute_vm_course_retention_enabled" &&
-    /^\s*(yes|true)\b/i.test(update.value)
+const SWITCHES_WITH_ID: { [name: string]: (value: unknown) => unknown } = {
+  compute_vm_course_retention_enabled: course_retention_switch,
+  compute_vm_unfunded_deletion: unfunded_deletion_switch,
+};
+
+/** Each time that an admin turns one of these on is a new one, also for a bay that
+ * never sees that it was off (course_retention_switch). */
+function newSwitchId(update: SiteSettingUpdate) {
+  const isOn = SWITCHES_WITH_ID[update.name];
+  if (!isOn) return update;
+  const value = update.value.trim();
+  // (an empty value is on too, if that is the default)
+  return /^(yes|true)\b/i.test(value) || (!value && isOn(value) != null)
     ? { ...update, value: `yes ${randomUUID()}` }
     : update;
 }
@@ -1391,9 +1400,7 @@ export async function setSiteSettingsOnSeed({
       `setSiteSettingsOnSeed must run on seed bay '${seedBayId}', not '${localBayId}'`,
     );
   }
-  const updates = settings
-    .map(normalizeSiteSettingUpdate)
-    .map(newCourseRetentionSwitch);
+  const updates = settings.map(normalizeSiteSettingUpdate).map(newSwitchId);
   // Before anything is applied.
   updates.forEach(({ name }) => assertNotFederatedGate(name));
   await assertSessionLimitSettings(updates);
@@ -1662,10 +1669,13 @@ export async function getSiteSettings({
     ...result,
     settings: result.settings.map((setting) =>
       // (its id is only for the bays)
-      setting.name === "compute_vm_course_retention_enabled"
+      SWITCHES_WITH_ID[setting.name]
         ? {
             ...setting,
-            value: course_retention_switch(setting.value) ? "yes" : "no",
+            value:
+              SWITCHES_WITH_ID[setting.name](setting.value) == null
+                ? "no"
+                : "yes",
           }
         : setting,
     ),

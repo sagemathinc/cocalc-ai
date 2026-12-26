@@ -67,6 +67,10 @@ async function requestDeletion(
               delete_requested_at=NOW(), delete_requested_by=$2,
               delete_reason=$3, cleanup_attempts=0, cleanup_error=NULL,
               cleanup_next_at=NOW() + $4 * interval '1 millisecond',
+              -- (its last hours may not be charged yet: the row stays until a pass
+              --  of charge.ts did that, whether or not a purchase is open)
+              billing_state=CASE WHEN charge_from IS NULL
+                                 THEN billing_state ELSE 'open' END,
               updated_at=NOW()
         WHERE id=$1`,
       [id, request.actor_account_id, request.reason, FIRST_CLEANUP_DELAY_MS],

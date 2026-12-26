@@ -131,6 +131,14 @@ export interface ComputeVmCloudHome {
   } | null;
   /** it was stopped without that save */
   changes_lost: boolean;
+  /** its files are copied to a new server, or that failed: the VM is stopped then, and
+   * the files that were saved are as they were */
+  restore: "running" | "failed" | null;
+  /** what it was charged for last, with all saves that are kept; null: not measured yet */
+  stored_bytes: number | null;
+  stored_bytes_at: string | Date | null;
+  /** for that size, at the present price; null: it isn't measured, or there is no price */
+  usd_per_month: string | null;
   /** the next start would need a larger disk */
   needs_larger_disk: {
     home_bytes: number;
@@ -262,6 +270,9 @@ export interface CreateComputeVmRequest {
   boot_disk_gb?: number;
   home_volume?: string;
   expected_home_volume_funding_version?: string;
+  /** Keep /home/user on a cloud drive, and nothing else: a stop deletes the VM's server
+   * with its disk. Only as the catalog offers it (ComputeCatalog.cloud_home). */
+  cloud_home?: boolean;
   funding_mode?: ManagedComputeFundingMode;
   ssh_public_key?: string;
   configure_project_ssh?: boolean;
@@ -349,7 +360,20 @@ export interface CreateComputeVolumeRequest {
   idempotency_key: string;
 }
 
+/** A cloud drive for the /home of a new VM, as this account may have it. */
+export interface ComputeCloudHomeOffer {
+  providers: ManagedComputeProviderId[];
+  /** of what is stored: compressed, with the older saves that are kept */
+  usd_per_gb_month: string;
+  /** of the files in /home, as they are on the VM's disk (1 GB = 10^9 bytes) */
+  max_gb: number;
+  /** also of stopped VMs */
+  max_volumes: number;
+}
+
 export interface ComputeCatalog {
+  /** undefined: not offered to this account */
+  cloud_home?: ComputeCloudHomeOffer;
   // True only when sponsored volume creation, retention and review fencing work.
   sponsored_home_volumes?: boolean;
   providers: ManagedComputeProviderId[];
@@ -575,11 +599,14 @@ export interface ComputeApi
     stop_generation: number;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
+  /** With `delete_home` for a VM with a cloud drive, as the drive is deleted with it, and
+   * that can't be undone. To keep the files, the VM is stopped instead. */
   deleteVm: (opts: {
     account_id?: string;
     browser_id?: string;
     session_hash?: string;
     id_or_name: string;
+    delete_home?: boolean;
     idempotency_key: string;
   }) => Promise<ComputeVm>;
   setVmTtl: (opts: {

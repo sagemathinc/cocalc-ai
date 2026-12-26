@@ -7,6 +7,10 @@
 // some days after its owner was told. The time begins with the first notice, there is
 // another one 7 days and 1 day before (if they fit), and nothing is deleted before
 // each of them was delivered. A late notice moves the date.
+//
+// An admin can turn that off (compute_vm_unfunded_deletion). Then its owner gets one
+// notice without a date. What began under another value of that setting doesn't count
+// (countsNow): turned on again, all of it begins anew.
 
 import { v5 as uuidv5 } from "uuid";
 import { getLogger } from "@cocalc/backend/logger";
@@ -33,17 +37,27 @@ const RETRY_MS = 60_000;
  * so long: it is kept, at the site's cost. */
 export const UNTOLD_ALERT_MS = 3 * DAY_MS;
 
-const nextNotice = ({ days, notices }: UnfundedDeletion) =>
-  NOTICES.find(
+const nextNotice = ({ days, notices, switched_on }: UnfundedDeletion) =>
+  NOTICES.slice(0, switched_on === null ? 1 : undefined).find(
     (notice) => notice.days < days && !notices[notice.name]?.delivered_at,
   );
 
-/** Each notice was delivered, and the date is there. */
+const countsNow = (
+  deletion: UnfundedDeletion | undefined,
+  switched_on: string | null,
+) =>
+  (deletion?.switched_on === undefined ? "" : deletion.switched_on) ===
+  switched_on;
+
+/** It isn't turned off, each notice was delivered, and the date is there. */
 export function unfundedDeletionIsDue(
   deletion: UnfundedDeletion | undefined,
+  switched_on: string | null,
 ): boolean {
   return (
+    switched_on !== null &&
     !!deletion?.delete_at &&
+    countsNow(deletion, switched_on) &&
     !nextNotice(deletion) &&
     Date.now() >= Date.parse(deletion.delete_at)
   );
@@ -66,14 +80,16 @@ function noticeToSend(deletion: UnfundedDeletion) {
   return notice;
 }
 
-/** Sends the next notice if it is time. Returns the deletion as it is stored then. */
+/** Sends the next notice if it is time. One that doesn't count any more is replaced, with
+ * its date. Returns the deletion as it is stored then. */
 export async function advanceUnfundedDeletion({
   kind,
   resource,
   since,
   days,
+  switched_on,
   reasons,
-  deletion,
+  deletion: found,
   change,
 }: {
   kind: "vm" | "volume";
@@ -85,6 +101,8 @@ export async function advanceUnfundedDeletion({
   since: string;
   /** from the first notice to the deletion */
   days: number;
+  /** ComputeVmConfig.unfunded_deletion */
+  switched_on: string | null;
   reasons: NoFundingReason[];
   deletion: UnfundedDeletion | undefined;
   /** Changes the deletion as it is stored now (on the locked row, so that no hub
@@ -97,15 +115,23 @@ export async function advanceUnfundedDeletion({
   ) => Promise<UnfundedDeletion | undefined>;
 }): Promise<UnfundedDeletion | undefined> {
   const now = Date.now();
-  if (!deletion && now - Date.parse(since) < FIRST_NOTICE_AFTER_MS) return;
-  const none: UnfundedDeletion = { days, notices: {} };
+  const counted = (deletion: UnfundedDeletion | undefined) =>
+    countsNow(deletion, switched_on) ? deletion : undefined;
+  const deletion = counted(found);
+  if (!found && now - Date.parse(since) < FIRST_NOTICE_AFTER_MS) return;
+  const none: UnfundedDeletion = {
+    days,
+    notices: {},
+    ...(switched_on === "" ? {} : { switched_on }),
+  };
   const notice = noticeToSend(deletion ?? none);
   if (!notice) return deletion;
   const { name } = notice;
   const tried_at = new Date(now).toISOString();
   // (stored before it is sent, and only one hub sends it)
-  const stored = await change((current = none) =>
-    noticeToSend(current)?.name === name
+  const stored = await change((row) => {
+    const current = counted(row) ?? none;
+    return noticeToSend(current)?.name === name
       ? {
           ...current,
           notices: {
@@ -116,34 +142,50 @@ export async function advanceUnfundedDeletion({
             },
           },
         }
-      : undefined,
-  );
+      : undefined;
+  });
   if (!stored) return;
   try {
     const receipt = await sendComputeResourceNotice({
-      // the same for each try, so that it is shown once
-      id: uuidv5(`unfunded-deletion:${since}:${name}`, resource.id),
+      // the same for each try, so that it is shown once, and another one each time that
+      // it begins anew
+      id: uuidv5(
+        `unfunded-deletion:${since}:${name}${switched_on === "" ? "" : `:${switched_on}`}`,
+        resource.id,
+      ),
       account_id: resource.owner_account_id,
       resource_id: resource.id,
       resource_kind: kind,
       resource_name: resource.name.slice(0, 200),
       action: "delete",
-      phase: "scheduled",
       no_funding: reasons,
-      keep_days: notice.days || stored.days,
-      ...(stored.delete_at ? { delete_at: stored.delete_at } : {}),
+      ...(switched_on === null
+        ? { phase: "unpaid" }
+        : {
+            phase: "scheduled",
+            keep_days: notice.days || stored.days,
+            ...(stored.delete_at ? { delete_at: stored.delete_at } : {}),
+          }),
       observed_at: tried_at,
     });
     const told = Date.parse(receipt?.delete_at ?? "");
-    if (!receipt?.delivered_at || !Number.isFinite(told))
+    if (
+      !receipt?.delivered_at ||
+      (switched_on !== null && !Number.isFinite(told))
+    )
       throw Error("the owner's home bay didn't say what it told them");
-    return await change(
-      (current) =>
+    return await change((row) => {
+      const current = counted(row);
+      return (
         current && {
           ...current,
-          delete_at: new Date(
-            Math.max(told, Date.parse(current.delete_at ?? "") || 0),
-          ).toISOString(),
+          ...(switched_on === null
+            ? {}
+            : {
+                delete_at: new Date(
+                  Math.max(told, Date.parse(current.delete_at ?? "") || 0),
+                ).toISOString(),
+              }),
           notices: {
             ...current.notices,
             [name]: {
@@ -151,8 +193,9 @@ export async function advanceUnfundedDeletion({
               delivered_at: receipt.delivered_at,
             },
           },
-        },
-    );
+        }
+      );
+    });
   } catch (err) {
     logger.warn("the owner isn't told yet that an unfunded disk is deleted", {
       kind,

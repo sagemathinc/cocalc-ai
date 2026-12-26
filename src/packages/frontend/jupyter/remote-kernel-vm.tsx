@@ -96,7 +96,7 @@ const VM_UNKNOWN_MESSAGE =
 const VM_REPLACED_MESSAGE =
   "This notebook's kernel is on another VM now than when you ran the code (another VM of the same name, or the kernel was set up on another one), so the code did not run. Run it again to use that VM.";
 const OLD_KERNEL_MESSAGE =
-  "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again. (Restarting the project once makes this automatic.)";
+  "This notebook's kernel lost its connection when its VM stopped, so the code did not run. Restart the kernel, then run the code again.";
 
 /** The kernel actions this needs (the notebook's actions). */
 export interface RemoteKernelVmActions {

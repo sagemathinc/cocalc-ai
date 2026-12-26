@@ -9,8 +9,10 @@
 
 import { after, before, getPool } from "@cocalc/server/test";
 import {
+  alertCloudHomeBuckets,
   BUCKET_CHECK_MAX_AGE_MS,
   checkCloudHomeBuckets,
+  checkCloudHomeBucketsWhenDue,
   CloudVolumePlacementError,
   placeCloudVolume,
 } from "./buckets";
@@ -19,6 +21,13 @@ let mockSettings: Record<string, unknown>;
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   ...jest.requireActual("@cocalc/database/settings/server-settings"),
   getServerSettings: async () => mockSettings,
+}));
+
+const mockAlert = jest.fn(async (_: { subject: string; body: string }) => {});
+const mockCleared = jest.fn(async (_: string) => {});
+jest.mock("@cocalc/server/hosts/condition-alert", () => ({
+  conditionAlert: (opts) => mockAlert(opts),
+  conditionCleared: (subject) => mockCleared(subject),
 }));
 
 // (some tests try each of the many unusable answers in each state of a bucket)
@@ -49,7 +58,8 @@ const good = (name: string, location: string): Replies => ({
       {
         id: "Default Multipart Abort Rule",
         enabled: true,
-        conditions: { prefix: "" },
+        // (as R2 really answers; its documentation says that there is a prefix)
+        conditions: {},
         abortMultipartUploadsTransition: {
           condition: { type: "Age", maxAge: 604800 },
         },
@@ -358,7 +368,6 @@ const oddRules = [
   { conditions: 5 },
   { conditions: null },
   { conditions: [] },
-  { conditions: {} },
   { conditions: { prefix: 42 } },
   { conditions: { prefix: null } },
   { conditions: { prefix: [""] } },
@@ -734,4 +743,116 @@ test("without a list, or with a wrong one, nothing is checked or placed", async 
   mockSettings.r2_api_token = "";
   await expect(check()).rejects.toThrow("API token");
   expect(requests).toEqual([]);
+});
+
+/** the stored results are older by this much */
+const makeOlder = async (ms: number, bucket?: string) =>
+  await getPool().query(
+    `UPDATE compute_cloud_volume_buckets
+        SET checked_at = checked_at - $1 * interval '1 millisecond'
+      WHERE $2::text IS NULL OR bucket=$2`,
+    [ms, bucket ?? null],
+  );
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+describe("checking when it is due", () => {
+  const run = async () => {
+    requests = [];
+    await checkCloudHomeBucketsWhenDue({ fetch_impl });
+    return requests.length > 0;
+  };
+
+  it("checks every hour", async () => {
+    expect(await run()).toBe(true);
+    expect(await run()).toBe(false);
+    await makeOlder(59 * MINUTE);
+    expect(await run()).toBe(false);
+    await makeOlder(2 * MINUTE);
+    expect(await run()).toBe(true);
+    expect(await run()).toBe(false);
+  });
+
+  it("checks at once if a bucket was just listed, or the account or location changed", async () => {
+    mockSettings.managed_vm_home_buckets = `weur=${WEUR}`;
+    await run();
+    mockSettings.managed_vm_home_buckets = `weur=${WEUR}, enam=${ENAM}`;
+    expect(await run()).toBe(true);
+    expect(await run()).toBe(false);
+    mockSettings.r2_account_id = "acct2";
+    expect(await run()).toBe(true);
+    mockSettings.managed_vm_home_buckets = `eeur=${WEUR}, enam=${ENAM}`;
+    expect(await run()).toBe(true);
+  });
+
+  it("does nothing on a site without buckets", async () => {
+    mockSettings = {};
+    expect(await run()).toBe(false);
+  });
+});
+
+describe("telling admins", () => {
+  let now: number;
+  let clock: jest.SpyInstance;
+  beforeEach(async () => {
+    now = Date.now();
+    clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    await check();
+    await alertCloudHomeBuckets(); // (forgets what earlier tests left)
+    mockAlert.mockClear();
+    mockCleared.mockClear();
+  });
+  afterEach(() => clock.mockRestore());
+
+  it("says nothing while all is as required, or without buckets", async () => {
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    mockSettings = {};
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    expect(mockAlert).not.toHaveBeenCalled();
+    expect(mockCleared).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells at once of a bucket that isn't as required", async () => {
+    r2[WEUR]["/domains/managed"].enabled = true;
+    await check();
+    const wrong = await alertCloudHomeBuckets();
+    expect(wrong).toHaveLength(1);
+    expect(wrong[0]).toMatch(new RegExp(`^${WEUR}: .`));
+    expect(mockAlert.mock.calls[0][0].body).toContain(wrong[0]);
+    expect(mockCleared).not.toHaveBeenCalled();
+  });
+
+  it("tells of a bucket without a complete check for 3 hours, but not before a check could run", async () => {
+    await makeOlder(3 * HOUR - MINUTE, ENAM);
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    now += 16 * MINUTE;
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    await makeOlder(2 * MINUTE, ENAM);
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    now += 14 * MINUTE;
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    now += MINUTE;
+    const line = `${ENAM}: not checked completely for more than 3 hours`;
+    expect(await alertCloudHomeBuckets()).toEqual([line]);
+    // a check clears it, and the time counts anew
+    await check();
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    await makeOlder(4 * HOUR, ENAM);
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+  });
+
+  it("tells of a bucket that was never checked", async () => {
+    await getPool().query("DELETE FROM compute_cloud_volume_buckets");
+    expect(await alertCloudHomeBuckets()).toEqual([]);
+    now += 15 * MINUTE;
+    expect(await alertCloudHomeBuckets()).toHaveLength(2);
+  });
+
+  it("tells of a list that can't be read", async () => {
+    mockSettings.managed_vm_home_buckets = "nowhere=x";
+    const wrong = await alertCloudHomeBuckets();
+    expect(wrong).toHaveLength(1);
+    expect(wrong[0]).toMatch(/^managed_vm_home_buckets: /);
+    expect(mockAlert).toHaveBeenCalledTimes(1);
+  });
 });
