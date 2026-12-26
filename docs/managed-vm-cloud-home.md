@@ -358,17 +358,18 @@ silence.
 
 Two cases aren't silence, and have limits of their own:
 
-- **A start whose exchange fails each time.** After each try the server says that the exchange
-  hasn't happened, and that no late one can still do it, so nothing on it is the only copy.
-  After five such answers, and at least 10 minutes after the first of them, the start has
-  failed: the VM is stopped, its server deleted, and admins are told. So a short fault of its
-  disk doesn't end a start. A try without an answer doesn't count, and doesn't begin the count
-  anew; only a new server does (`not_exchanged` on the row).
+- **A start whose exchange isn't done, try after try**, because it fails or because the command
+  never got there. After each try the server says that it hasn't happened, and that no late one
+  can still do it, so nothing on it is the only copy. After five such answers, and at least 10
+  minutes after the first of them, the start has failed: the VM is stopped, its server deleted,
+  and admins are told. So a short fault of its disk doesn't end a start. A try without an
+  answer doesn't count, and doesn't begin the count anew; only a new server does
+  (`not_exchanged` on the row).
 - **A stop while the hub can't read the bucket.** The server says that it has `/home`, but the
   hub can't read which save that came from, so it doesn't know what the final save has to be
   based on. The stop waits, and asks again every minute. Nothing is given up without a person,
-  also if nobody pays. Admins are told after an hour, and then have it in a daily list
-  (`alertUndecidedStops`).
+  also if nobody pays. Admins are told after an hour. A daily list has it too, if the
+  restore has been undecided for an hour (`alertUndecidedStops`).
 
 Each restore and save is recorded with its time, its size and where the VM and the drive are
 (`compute_resource_events`, `cloud_home_restored` and `cloud_home_saved`; of the regular
@@ -432,7 +433,8 @@ saves is needed too.
 
 A push may be killed at any moment: HEAD moves in one step. Only if that happens in the
 instant between that step and sb-cloud's own note of it does the next push take HEAD for
-someone else's (exit 3), and an operator has to look.
+someone else's (exit 3), and an operator has to look. A push that is refused in the same way
+while the newest save is still the one it is based on is only tried again: see "Cleaning up".
 
 **Save.** A running VM is saved every 15 minutes (`nextSaveAt`), and when its owner
 asks. The 15 minutes count from the end of the last save, or from the start of a push
@@ -440,13 +442,14 @@ if the hub couldn't confirm it or never learned how it ended. One save may take 
 hour. After a failed save the next one comes after 5 minutes, and after 5 failures in a
 row once an hour.
 They don't end, because each saves what changed since: a storage that was down for two
-hours must not end all saving. But a failure that doesn't pass by itself ends them, and
-the row says who has to act (`save_waits_for`):
+hours must not end all saving. If a failure doesn't pass by itself, the row says who has to
+act (`save_waits_for`). What the owner can repair is tried once an hour: nobody has to tell
+CoCalc that a file was deleted. What only an operator can repair isn't tried:
 
-| `save_waits_for` | Why                                                                                                                                              | What tries again                                     |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| `owner`          | a file is too large, `/home` is larger than the membership allows, is empty or isn't the restored folder                                         | the owner's request, and the final save              |
-| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it |
+| `save_waits_for` | Why                                                                                                                                              | What tries again                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `owner`          | a file is too large, `/home` is larger than the membership allows, is empty or isn't the restored folder                                         | the owner's request, the timer once an hour, and the final save |
+| `operator`       | someone else saved the volume, its HEAD is damaged or isn't what the VM reported, the password opens nothing, the tool or its output is not ours | the final save, once. A person at CoCalc looks at it            |
 
 A confirmed save ends both, and so does a restore on a new server. After looking at a
 volume whose VM still runs, an operator lets it save again in the database of the
@@ -518,11 +521,11 @@ and a container. If one of them writes to `/home` during the last save, those la
 changes may be missing from it. The owner must be told so where stopping a VM is
 explained: end them first.
 
-| What failed          | Someone pays for the server                                                                                                   | Nobody pays for it                                                                                |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                          | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop                   |
-| the owner can fix    | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it | The same: it may be repaired in that time                                                         |
-| only an operator can | The same, and the admins are told at once                                                                                     | The same, and the admins are told at once that they have that time, and again when it has stopped |
+| What failed          | Someone pays for the server                                                                                                                                | Nobody pays for it                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| may pass             | It runs on. Tried again every 2 minutes, after 5 failures every hour, without an end                                                                       | Tried again every 2 minutes, for at most 1 hour or $5 of server time. Then stop                   |
+| the owner can fix    | It runs on until a save works, or the owner agrees to stop it. Tried again every hour, and at once after a save that the owner asked for has worked        | The same: it may be repaired in that time                                                         |
+| only an operator can | It runs on until a save works again (see [Restoring and saving](#restoring-and-saving)), or until the owner agrees to stop it. The admins are told at once | The same, and the admins are told at once that they have that time, and again when it has stopped |
 
 Every stop begins with one real try, also if the volume waited for someone before: the
 cause may be repaired by now. For the same reason there is one real try once nobody pays
@@ -736,8 +739,8 @@ something. Everyone who sees the VM sees that; only its owner has the buttons:
   `nextSaveAt` says that a save is due, until one was tried: the next push clears the time
   when it starts, and so does a save that fails before its push could start. One that is
   under way when the owner asks doesn't, however it ends: it may lack the latest changes.
-  Whoever runs the timer must give `saveCloudHome` the
-  trigger `owner` if `saveRequested` says so: only that also tries what waits for the owner.
+  Whoever runs the timer gives `saveCloudHome` the trigger `owner` if `saveRequested` says
+  so.
   While a stop waits, a save that worked also makes its next try due, and the page says that
   the VM is being stopped. It is refused if only an operator can help; then the page offers a support request.
 - **Stop without saving** (`stopVmWithoutSaving`) is offered while a stop waits because its
@@ -853,6 +856,98 @@ An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, 
 goes to every bay.
 
 Every bay runs the meter every 10 minutes, and the alert as a task of its own.
+
+## Cleaning up
+
+Each save makes a new version of the volume. What only replaced versions need goes on being
+stored, and is part of the size that is charged. The hub removes it once a day
+(`retention.ts`); a VM can't. **The last 3 saves stay.** They make a save that breaks off
+harmless. They aren't a backup: all 3 can be from the last 45 minutes, and a file that was
+deleted before that is gone.
+
+Data that no version needs any more is deleted by a later run, 2 days later or more, because
+a save that goes on may still use it. So what is replaced counts for about 2 to 4 days in the
+size.
+
+The site setting `managed_vm_home_cleanup`:
+
+| Value  | What the hub does                                   |
+| ------ | --------------------------------------------------- |
+| `no`   | nothing (the default)                               |
+| `look` | finds out what it would remove, and records numbers |
+| `yes`  | the same, and then removes it                       |
+
+Turn it on with `look` first. The numbers are in `compute_resource_events`
+(`cloud_home_retention_run`): `forgotten` and `unused_bytes` are what would be removed. A
+later `no` ends it before the next step; a run that has begun to remove goes on to its end.
+
+**Which build.** The pinned sb-cloud is asked what it keeps (`forget --show-policy home`). It
+is used only if it says exactly the last 3 saves, a grace of at least 48 hours and
+`--no-lock-age`. A VM's saves go on during a clean-up, so its server must have such a build
+too: which one it has is recorded at its start (`sb_cloud_build`). A server with another
+build is left alone until the VM's next start.
+
+The answer doesn't say everything: a build from before commit `a2b47a2df0` of sb-cloud must
+never be pinned on a site that cleans up, because a save beside a clean-up isn't safe with it.
+A person has to look at that when a build is pinned.
+
+**Memory.** Each run reads the index of a volume, which a VM can write, and no limit of
+sb-cloud's own holds the memory it uses. So both `look` and `yes` are only for a site whose
+`COCALC_SB_CLOUD_SANDBOX` gives each run a limit of memory in use. Without one the setting
+stays `no`.
+
+**All workers of a site have to be new** before it is set to `yes`: an older one takes a save
+that a clean-up made fail for one by somebody else, and waits for an operator. Before going
+back to an older version, set it to `no`, and wait until no volume has a `retention_run_id`.
+
+**Which volumes.** Those of a VM that runs and has restored its `/home`, or of one that is
+stopped or deleted. One whose start, stop or last save isn't clear, whose saves wait for an
+operator, or whose server is held, is left alone. Right before anything is removed, the
+newest version in R2 must be the save that the hub recorded last, and no save may be under
+way, else the volume's turn is 3 hours later. A save that was made meanwhile makes the
+clean-up stop.
+
+**What it does to saves.** While the hub removes something, the next timed save waits, for up
+to 30 minutes, and begins right after that: until then a crash loses what was changed since
+the last save. (While the hub only looks, nothing waits.) The save at a stop and "Save now"
+never wait. One that begins during a removal can fail once: it is tried again after 5 minutes,
+a stop's after 2, and a stop is never tried less often because of that.
+If that is the last save of a stop that nobody pays for, it gets one more whole try, with the
+time and the money that the failed one took, but no more than a stop may use (`giveBackTry`).
+The hub decides that by what it has recorded itself (`retention_removal_began`,
+`retention_removal_ended`), not by what the server says, and only once for each clean-up. What
+a save that failed had sent stays in the storage, and is charged: the next one uses it again
+if it comes from the same server within 36 hours, and the clean-up doesn't remove the rest.
+(`sb-cloud prune --reclaim` would; the hub doesn't run it yet.)
+
+**One run at a time.** A hub claims a volume for 4 hours (`retention_run_id`,
+`retention_next_at`), longer than a run can take, and a run ends with its hub.
+If a run was killed, sb-cloud can refuse others for up to 6 hours (`lease-held`). That passes
+by itself: never remove its lock.
+
+**When it fails.** It is tried again after 3 hours; `retention_error` says why, in one word,
+also if it only wasn't the time for it. If it had begun to remove something, the event
+`cloud_home_retention_failed` says so (`removed: "in part"`). A run that was killed or took too
+long gives no report: then `retention_removal_began` only says that it was allowed to.
+Nothing depends on it: the volume only takes more room. Admins get a list once a day of what
+wasn't cleaned up for 3 days, with the reason of each. One failure isn't tried again:
+`history-orphaned`, at least two stored versions aren't reached from the newest one, and they
+are more than its history has. No file is missing because of that. A person has to find out why:
+saves that were refused during a clean-up leave such versions, and are harmless; for anything
+else ask the developers of sb-cloud. Only then:
+
+```sql
+UPDATE compute_cloud_volumes SET retention_blocked = NULL WHERE id = '<volume id>';
+```
+
+Time alone doesn't end it, but good saves do: each makes the history longer. (Not if more than half
+of the history that the last clean-up recorded isn't reached any more: that isn't from refused
+saves.) Cleared too early, the
+next run is refused again, and nothing is lost by that. It can come back until those versions are
+older than 7 days and a run has removed them. A volume that isn't saved any more, as its VM is
+stopped or deleted, stays as it is.
+
+No option of sb-cloud that shortens the grace or skips one of its checks is ever used.
 
 ## Deleting a volume
 

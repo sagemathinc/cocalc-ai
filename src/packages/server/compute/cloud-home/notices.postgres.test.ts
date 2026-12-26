@@ -137,7 +137,7 @@ describe("saves that fail", () => {
       "It is still saved when the VM is stopped",
       "The last good save was at",
       "is lost if its server fails",
-      "CoCalc doesn't try again by itself",
+      "CoCalc tries again once an hour",
     ]) {
       expect(text).toContain(said);
     }

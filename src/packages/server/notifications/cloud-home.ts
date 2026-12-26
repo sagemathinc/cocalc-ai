@@ -35,7 +35,7 @@ function text(notice: CloudHomeNotice): { title: string; body: string } {
     : "Nothing was ever saved.";
   const next =
     waits_for === "owner"
-      ? "CoCalc doesn't try again by itself: fix this on the VM, and then save it on the VM's page."
+      ? "Please fix this on the VM. Then save it on the VM's page, or wait: CoCalc tries again once an hour."
       : waits_for === "operator"
         ? "You can't fix this yourself. CoCalc's admins have been told."
         : "CoCalc goes on trying.";

@@ -142,7 +142,7 @@ export interface SbCloudStdout {
 
 /** sb-cloud's --json result: the last line of its stdout. Undefined if that
  * isn't a JSON object, or stdout was cut. */
-function resultJson(r: SbCloudStdout): Record<string, any> | undefined {
+export function resultJson(r: SbCloudStdout): Record<string, any> | undefined {
   if (r.stdout_cut) return undefined;
   try {
     const json = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");

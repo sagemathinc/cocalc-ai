@@ -214,12 +214,12 @@ test("only the VM's owner can have it saved, which is due then until it was trie
   await saveCloudHome(server, "owner");
   expect(await seen(vm)).toMatchObject({ save_requested: false });
   expect(await due()).toBeGreaterThan(Date.now());
-  // what waits for the owner is tried again, and only then
+  // what waits for the owner is tried again then, and not only after an hour
   await setVolume(
     vm,
-    "save_waits_for='owner', save_failing_since=NOW(), error='x'",
+    "save_waits_for='owner', save_failing_since=NOW(), last_push_error_at=NOW(), error='x'",
   );
-  expect(nextSaveAt(await volumeOf(vm))).toBeUndefined();
+  expect(await due()).toBeGreaterThan(Date.now() + 59 * 60_000);
   await save(vm);
   expect(await due()).toBeLessThanOrEqual(Date.now());
   volume.say(FAILS);

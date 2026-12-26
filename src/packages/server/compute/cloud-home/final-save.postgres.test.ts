@@ -27,7 +27,11 @@ import {
   type FinalSaveOptions,
   type FinalSaveResult,
 } from "./final-save";
-import { cloudHomeSaveHealth, lastGoodSaveAt } from "./policy";
+import {
+  cloudHomeSaveHealth,
+  FINAL_SAVE_RETRY_MS,
+  lastGoodSaveAt,
+} from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
 
 jest.mock("@cocalc/server/messages/admin-alert");
@@ -179,6 +183,30 @@ describe("a save that works", () => {
       "cloud_home_saved",
       "cloud_home_saved",
     ]);
+  });
+
+  test("a save that is refused because the storage was tidied up meanwhile: the next one is soon, and nobody is asked", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("late.txt", "new");
+    volume.say({ push: { exit: 3, stdout: '{"error":"stale"}' } });
+    const result: any = await finalSave(server);
+    expect(result).toMatchObject({ action: "keep-running" });
+    const v = await volumeOf(vm);
+    expect(v).toMatchObject({ save_waits_for: null, stop_attempts: 1 });
+    expect(result.try_again_at.valueOf() - v.stop_attempt_at!.valueOf()).toBe(
+      FINAL_SAVE_RETRY_MS,
+    );
+    expect(cloudHomeSaveHealth(v)).toMatchObject({
+      stop_fails: false,
+      lasting: false,
+    });
+    volume.say({});
+    await elapse(vm, 2 * MINUTE);
+    expect(await finalSave(server)).toMatchObject({
+      action: "stop",
+      because: "saved",
+    });
+    expect(volume.files).toEqual(["late.txt", "notes.txt"]);
   });
 
   test("a server that never had /home, or whose /home was deleted, has nothing to save", async () => {
@@ -462,6 +490,24 @@ describe("a save that fails while the server is paid", () => {
     expect(pushes(volume)).toBe(before + 2);
   });
 
+  test("a later try doesn't wait for the hub's clean-up, as timed saves do", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("late.txt");
+    volume.say(FAILS);
+    await finalSave(server);
+    await elapse(vm, FINAL_SAVE_RETRY_MS);
+    volume.say({});
+    await setVolume(
+      vm,
+      "retention_removal_began=NOW(), retention_removal_ended=NULL",
+    );
+    const before = pushes(volume);
+    expect(await finalSave(server)).toMatchObject({ because: "saved" });
+    // (the one that throws nobody out, and the last one)
+    expect(pushes(volume)).toBe(before + 2);
+    expect(volume.files).toContain("late.txt");
+  });
+
   test("called too early, it does nothing", async () => {
     const { volume, server } = await saved();
     volume.say(FAILS);
@@ -499,6 +545,35 @@ describe("a save that fails while the server is paid", () => {
       dedupBySubject: true,
     });
   });
+
+  test("one that the owner has to repair is tried every hour, and throws nobody out before it works", async () => {
+    const { vm, volume, server } = await saved();
+    volume.say({
+      push: {
+        exit: 0,
+        stdout: JSON.stringify({
+          head: { generation: 2, snapshot: "0".repeat(64) },
+          skipped_total: 1,
+        }),
+      },
+    });
+    const before = pushes(volume);
+    const { result } = await stop(vm, server, {}, 5 * 60);
+    expect(result).toMatchObject({
+      action: "keep-running",
+      try_again_at: expect.any(Date),
+    });
+    // (the first one, and then one an hour)
+    expect([5, 6]).toContain(pushes(volume) - before);
+    expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "owner" });
+    expect(server.quiesced).toBe(1);
+    // the owner deletes the file, and does nothing else
+    volume.say({});
+    await elapse(vm, 60 * MINUTE);
+    expect(await finalSave(server)).toMatchObject({ because: "saved" });
+    expect(server.quiesced).toBe(2);
+    expect(alerts()).toEqual([]);
+  }, 60_000);
 
   test("what waits for an operator is tried once by every stop: it may be repaired", async () => {
     for (const paidTimeLeft of [paid, unpaid]) {
@@ -940,6 +1015,249 @@ describe("a save that fails while nobody pays", () => {
     await new Promise((done) => setTimeout(done, Math.max(0, wait) + 20));
     return await finalSave(server, opts);
   };
+
+  describe("refused because the volume had changed", () => {
+    const CHANGED = { push: { exit: 3, stdout: '{"error":"stale"}' } };
+    /** The hub's clean-up began to remove something so many minutes ago. */
+    const removal = (vm: { id: string }, began: number, ended?: number) =>
+      setVolume(
+        vm,
+        `retention_removal_began=NOW() - interval '${began} minutes',
+         retention_removal_ended=${ended == null ? "NULL" : `NOW() - interval '${ended} minutes'`},
+         retention_removal_excused=FALSE`,
+      );
+    /** no time is left today, but the day's extra try */
+    const usedUp = async () => {
+      const s = await saved();
+      s.server.write("late.txt");
+      await setVolume(
+        s.vm,
+        `unpaid_day='${today()}', unpaid_ms=${60 * MINUTE}`,
+      );
+      s.volume.say(CHANGED);
+      return s;
+    };
+    const opts = { paidTimeLeft: unpaid };
+
+    test("while the hub cleaned up: one more whole try, which saves all", async () => {
+      const { vm, volume, server } = await usedUp();
+      await removal(vm, 5);
+      expect(await finalSave(server, opts)).toMatchObject({
+        action: "keep-running",
+      });
+      const v = await volumeOf(vm);
+      expect(v).toMatchObject({
+        stop_attempt_at: null,
+        unpaid_try_day: null,
+        retention_removal_excused: true,
+      });
+      expect(v.unpaid_ms).toBeLessThanOrEqual(60 * MINUTE);
+      volume.say({});
+      expect(await finalSave(server, opts)).toMatchObject({ because: "saved" });
+      expect(volume.files).toContain("late.txt");
+    });
+
+    test("again, for the same removal: it stops", async () => {
+      const { vm, volume, server } = await usedUp();
+      await removal(vm, 5);
+      await finalSave(server, opts);
+      const before = pushes(volume);
+      expect(await finalSave(server, opts)).toMatchObject({
+        because: "no-credit",
+      });
+      expect(pushes(volume)).toBe(before + 1);
+    });
+
+    test.each([
+      ["and the hub removed nothing", null, CHANGED],
+      ["and the removal had ended before", [30, 20], CHANGED],
+      ["or rather, for another reason", [5], FAILS],
+    ] as const)("%s: it stops as always", async (_, times, says) => {
+      const { vm, volume, server } = await usedUp();
+      if (times) await removal(vm, times[0], times[1]);
+      volume.say(says as any);
+      expect(await finalSave(server, opts)).toMatchObject({
+        because: "no-credit",
+      });
+    });
+
+    test("late: the time and the money that it took are given back", async () => {
+      const { vm, volume, server } = await saved();
+      const costs = { ...opts, usd_per_hour: 30 };
+      volume.say(CHANGED);
+      await removal(vm, 1);
+      server.intercept = async (command) => {
+        // (the money of the day would be used up)
+        if (command.includes(" push ")) await elapse(vm, 40 * MINUTE);
+        return undefined;
+      };
+      expect(await finalSave(server, costs)).toMatchObject({
+        action: "keep-running",
+      });
+      const v = await volumeOf(vm);
+      expect(v.unpaid_ms).toBeLessThan(MINUTE);
+      // ($20 of it, and no more than $5 are given back)
+      expect(v.unpaid_usd).toBeCloseTo(15, 0);
+      server.intercept = undefined;
+      volume.say({});
+      expect(await finalSave(server, costs)).toMatchObject({
+        because: "saved",
+      });
+    });
+  });
+
+  describe("a paid try that is refused because the hub cleans up", () => {
+    const refused = { push: { exit: 3, stdout: '{"error":"stale"}' } };
+    const UNDER_WAY = `retention_removal_began=NOW() - interval '1 minute',
+      retention_removal_ended=NULL, retention_removal_excused=FALSE`;
+    /** the server is paid for so many minutes more */
+    const begin = async (minutes: number, unpaid_ms = 0) => {
+      const s = await saved();
+      s.server.write("late.txt");
+      await setVolume(
+        s.vm,
+        `unpaid_day='${today()}', unpaid_ms=${unpaid_ms}, ${UNDER_WAY}`,
+      );
+      s.volume.say(refused);
+      const first = await finalSave(s.server, {
+        paidTimeLeft: async () => minutes * MINUTE,
+      });
+      expect(first).toMatchObject({ action: "keep-running" });
+      return s;
+    };
+
+    test("is an ordinary failure, and the next one saves while that goes on", async () => {
+      const { vm, volume, server } = await begin(300);
+      expect(await volumeOf(vm)).toMatchObject({
+        stop_attempts: 1,
+        stop_attempt_at: expect.any(Date),
+        retention_removal_excused: false,
+      });
+      const before = pushes(volume);
+      volume.say({});
+      // (not at once)
+      await finalSave(server);
+      expect(pushes(volume)).toBe(before);
+      await setVolume(
+        vm,
+        `stop_attempt_at=stop_attempt_at - interval '${FINAL_SAVE_RETRY_MS} milliseconds'`,
+      );
+      expect(await finalSave(server)).toMatchObject({ because: "saved" });
+      expect(volume.files).toContain("late.txt");
+    });
+
+    test("not even five of them make the next one late, and its user is thrown out once", async () => {
+      const { vm, volume, server } = await begin(300);
+      const later = async () =>
+        await setVolume(
+          vm,
+          `stop_attempt_at=stop_attempt_at - interval '${FINAL_SAVE_RETRY_MS} milliseconds'`,
+        );
+      for (let i = 2; i <= 6; i++) {
+        await later();
+        await finalSave(server);
+        expect(volume.runs.filter(({ op }) => op === "push")).toHaveLength(
+          i + 1,
+        );
+      }
+      const v = await volumeOf(vm);
+      expect(v.stop_attempts).toBe(1);
+      expect(cloudHomeSaveHealth(v).stop_fails).toBe(false);
+      expect(server.quiesced).toBe(1);
+      volume.say({});
+      await setVolume(vm, "retention_removal_ended=NOW()");
+      await later();
+      expect(await finalSave(server)).toMatchObject({ because: "saved" });
+      expect(volume.files).toContain("late.txt");
+    });
+
+    test("and once nobody pays, one that is refused by the same removal is given back", async () => {
+      const { vm, volume, server } = await begin(300, 60 * MINUTE);
+      const opts = { paidTimeLeft: unpaid };
+      expect(await finalSave(server, opts)).toMatchObject({
+        action: "keep-running",
+      });
+      expect(await volumeOf(vm)).toMatchObject({
+        unpaid_try_day: null,
+        retention_removal_excused: true,
+      });
+      volume.say({});
+      expect(await finalSave(server, opts)).toMatchObject({ because: "saved" });
+      expect(volume.files).toContain("late.txt");
+    });
+
+    test("without a removal at that time it counts like any other", async () => {
+      const { vm, server } = await begin(300);
+      await setVolume(
+        vm,
+        `retention_removal_began=NOW() - interval '30 minutes',
+         retention_removal_ended=NOW() - interval '20 minutes',
+         stop_attempt_at=stop_attempt_at - interval '${FINAL_SAVE_RETRY_MS} milliseconds'`,
+      );
+      await finalSave(server);
+      expect(await volumeOf(vm)).toMatchObject({
+        stop_attempts: 2,
+        retention_removal_excused: false,
+      });
+    });
+
+    test("nothing is given up if the paid time ends while that goes on, and no time is left today", async () => {
+      const { vm, volume, server } = await saved();
+      server.write("late.txt");
+      await setVolume(vm, `unpaid_day='${today()}', unpaid_ms=${60 * MINUTE}`);
+      volume.say(FAILS);
+      await finalSave(server);
+      await setVolume(
+        vm,
+        `${UNDER_WAY}, stop_attempt_at=stop_attempt_at - interval '${FINAL_SAVE_RETRY_MS} milliseconds'`,
+      );
+      // the next try, with 5 minutes left, and then the credit ends
+      const before = pushes(volume);
+      volume.say(refused);
+      await finalSave(server, { paidTimeLeft: async () => 5 * MINUTE });
+      expect(pushes(volume)).toBe(before + 1);
+      volume.say({});
+      expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
+        because: "saved",
+      });
+      expect(volume.files).toContain("late.txt");
+    });
+
+    test("the day's extra try is given back, if it was that", async () => {
+      const { vm, volume, server } = await begin(5, 60 * MINUTE);
+      expect(await volumeOf(vm)).toMatchObject({
+        stop_attempt_at: null,
+        unpaid_try_day: null,
+        retention_removal_excused: true,
+      });
+      volume.say({});
+      expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
+        because: "saved",
+      });
+      expect(volume.files).toContain("late.txt");
+    });
+  });
+
+  test("a refused try is given back also if nobody can say then who pays", async () => {
+    const { vm, volume, server } = await saved();
+    await setVolume(
+      vm,
+      `unpaid_day='${today()}', unpaid_ms=${60 * MINUTE},
+       retention_removal_began=NOW() - interval '1 minute',
+       retention_removal_excused=FALSE`,
+    );
+    volume.say({ push: { exit: 3, stdout: '{"error":"stale"}' } });
+    const answers = [0, undefined];
+    await finalSave(server, { paidTimeLeft: async () => answers.shift() });
+    expect(await volumeOf(vm)).toMatchObject({
+      unpaid_try_day: null,
+      retention_removal_excused: true,
+    });
+    volume.say({});
+    expect(await finalSave(server, { paidTimeLeft: unpaid })).toMatchObject({
+      because: "saved",
+    });
+  });
 
   test("one that takes long ends with the unpaid time, not after an hour", async () => {
     const { volume, server } = await saved();

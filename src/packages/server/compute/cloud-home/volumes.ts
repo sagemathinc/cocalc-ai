@@ -54,6 +54,7 @@ import {
   countAdded,
   endUnpaidTime,
   lastGoodSaveAt,
+  REMOVAL_HOLDS_TIMER,
   type SaveWaitsFor,
 } from "./policy";
 import { sanitizeSbCloudText } from "./sb-cloud";
@@ -111,6 +112,14 @@ export interface ServerHold {
   why: string;
   /** an admin has looked: its /home/user is right */
   keep?: true;
+}
+
+/** The sb-cloud that was installed on it. */
+export interface ServerBuild {
+  instance: string;
+  sha256: string;
+  /** see buildCanCleanUp */
+  cleans_up: boolean;
 }
 
 /** A volume's row, without its password. The columns are described in
@@ -181,6 +190,14 @@ export interface CloudVolume extends HubHeadVolume {
   unpaid_counted_at: Date | null;
   /** the day (unpaid_day) whose one try beyond the limit was made */
   unpaid_try_day: string | null;
+  /** the last removal of a clean-up (retention.ts) */
+  retention_removal_began: Date | null;
+  retention_removal_ended: Date | null;
+  retention_removal_excused: boolean | null;
+  /** when it was read: see REMOVAL_HOLDS_TIMER (policy.ts) */
+  removal_holds_timer: boolean;
+  /** what was installed on a server last, see build-policy.ts */
+  sb_cloud_build: ServerBuild | null;
   /** the server that began to start from restore_started_snapshot, or with an
    * empty folder (null): see startCloudVolumeRestore */
   restore_started_instance: string | null;
@@ -220,7 +237,9 @@ const COLUMNS = `id, vm_id, owner_account_id, owning_bay_id, role, bucket,
   disk_room_bytes,
   restore_failed_instance, restore_failed_at, restore_failures, last_push_at, last_push_bytes,
   last_push_ms, last_push_error_at, emptied_at, pushed_bytes_since_measured,
-  added_day, added_day_bytes, error`;
+  added_day, added_day_bytes, sb_cloud_build,
+  retention_removal_began, retention_removal_ended, retention_removal_excused,
+  ${REMOVAL_HOLDS_TIMER} AS removal_holds_timer, error`;
 
 function fromRow(row: any): CloudVolume {
   // (BIGINT columns arrive as strings)
@@ -973,15 +992,18 @@ export type SaveResult =
 /** Before every push, also the first and a repeated one: records that one starts,
  * from this server, and gives it a number. The result is the only thing that
  * sbCloudPushCommand builds a push from (one), and confirmCloudVolumeSave confirms
- * it with. Undefined if this server may not save the volume (now).
+ * it with. Undefined if this server may not save the volume (now), or if `timed` and a
+ * clean-up removes something: that is decided on the locked row, as beginRemoval
+ * (retention.ts) decides that no save is under way, so only one of the two begins.
  * It doesn't stop an earlier push that still runs: that is up to the caller. */
 export async function startCloudVolumeSave(
   id: string,
   instance: string,
+  timed = false,
 ): Promise<CloudVolumePushStart | undefined> {
   const { volume, applied } = await updateCloudVolumeIf(
     { id, instance },
-    (v, vm) => mayWrite(v, vm, instance),
+    (v, vm) => mayWrite(v, vm, instance) && !(timed && v.removal_holds_timer),
     ({ push_attempt }) => ({
       push_started_at: NOW,
       push_attempt: push_attempt + 1,
@@ -1136,6 +1158,26 @@ export async function confirmCloudVolumeSave(
   })
     ? { kind: "saved" }
     : notSaved("head-moved");
+}
+
+/** A push was refused because the volume had changed since it began (exit 3). Whether that
+ * was another save. If not, only how the storage is laid out has changed, and the next push
+ * is like any other. */
+export async function otherSaveSince(
+  start: CloudVolumePushStart,
+  volume: CloudVolume,
+  readHead: ReadHead = readCloudVolumeHeadOnHub,
+): Promise<"yes" | "no" | "unknown"> {
+  const push = pushStarts.afterUse(start);
+  const r2 = await readHead(volume);
+  if (!push || r2.kind === "unknown") return "unknown";
+  if (r2.kind === "none") return "yes";
+  return sameHead(r2, {
+    generation: push.head_generation,
+    snapshot: push.head_snapshot,
+  })
+    ? "no"
+    : "yes";
 }
 
 /** One more try on this server that led to nothing. */
