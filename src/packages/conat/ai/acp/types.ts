@@ -410,13 +410,17 @@ export type AcpStreamUsage = {
   model_context_window?: number;
 };
 
+/** What a running turn is doing while it writes no text. */
+export type AcpTurnPhase = "working" | "tool" | "compacting";
+
 export type AcpStreamEvent =
   | CodexGoalEvent
   | {
       // Generic ACP metadata/tool updates; never interpret data as authority.
       type: "harness";
       source: "acp";
-      kind: "update" | "permission" | "stop" | "controls";
+      // "retry": the agent sends its last model request again (HarnessRetry).
+      kind: "update" | "permission" | "stop" | "controls" | "retry";
       data: Record<string, unknown>;
     }
   | {
@@ -458,8 +462,15 @@ export type AcpStreamEvent =
       threshold: 80 | 95;
     }
   | {
+      // The turn is active although it writes no text. Only in the live
+      // preview, whose readers never see tool calls: no names or content.
+      type: "turn_phase";
+      phase: AcpTurnPhase;
+    }
+  | {
       type: "thinking";
       text: string;
+      delta?: boolean;
     }
   | {
       type: "message";

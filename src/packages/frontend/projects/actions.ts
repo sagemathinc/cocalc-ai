@@ -2610,7 +2610,8 @@ export class ProjectsActions extends Actions<ProjectsState> {
     }
   }
 
-  // Save all open files in all projects to disk
+  // Save all open files in all projects to disk. This is the autosave, so files
+  // of documents with nothing new are left alone.
   public save_all_files(): void {
     store.get("open_projects").forEach((project_id) => {
       // ? is fine here since if project just got closed or collaborator
@@ -2621,7 +2622,9 @@ export class ProjectsActions extends Actions<ProjectsState> {
       // In particular, do not initialize the lazy project runtime for a
       // persisted project tab that has not been opened in this page.
       if (!this.redux.hasStore(project_redux_name(project_id))) return;
-      this.redux.getProjectActions(project_id)?.save_all_files();
+      this.redux
+        .getProjectActions(project_id)
+        ?.save_all_files({ autosave: true });
     });
   }
 
