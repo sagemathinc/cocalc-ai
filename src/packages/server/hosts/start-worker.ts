@@ -2250,7 +2250,11 @@ async function runHostAction(
       return undefined;
     case "host-deprovision":
     case "host-delete":
-      await deleteHostInternal({ account_id, id: host_id });
+      await deleteHostInternal({
+        account_id,
+        id: host_id,
+        keep_record: kind === "host-deprovision",
+      });
       return undefined;
     case "host-force-deprovision":
       await forceDeprovisionHostInternal({ account_id, id: host_id });
@@ -2401,11 +2405,9 @@ async function handleOp(op: LroSummary): Promise<void> {
     const actionLabel = opLabel(kind, input);
     const actionLower = actionLabel.toLowerCase();
 
+    const hostAtStart = await loadHostStatus(host_id);
     if (kind !== "host-relocate" && kind !== "host-force-deprovision") {
-      assertHostOpAllowedDuringMaintenance(
-        kind,
-        (await loadHostStatus(host_id))?.maintenance,
-      );
+      assertHostOpAllowedDuringMaintenance(kind, hostAtStart?.maintenance);
     }
 
     if (await shouldCancel()) {
@@ -2413,8 +2415,12 @@ async function handleOp(op: LroSummary): Promise<void> {
     }
 
     const skipBackups = !!input?.skip_backups;
+    // (Nothing can be backed up once the removal has begun: the operation is
+    // run again, or another one removes the host.)
     const needsBackupPhase =
-      kind === "host-stop" || kind === "host-deprovision";
+      kind === "host-stop" ||
+      (kind === "host-deprovision" &&
+        !["deprovisioning", "deprovisioned"].includes(hostAtStart?.status));
     if (needsBackupPhase) {
       await ensureHostBackups({
         host_id,
