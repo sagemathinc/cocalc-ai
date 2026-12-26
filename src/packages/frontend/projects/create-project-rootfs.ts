@@ -1,32 +1,14 @@
+import type { RootfsImageEntry } from "@cocalc/util/rootfs-images";
 import {
-  isManagedRootfsImageName,
-  type RootfsImageEntry,
-} from "@cocalc/util/rootfs-images";
-import { ROOTFS_PROJECT_PRESET_TAGS } from "@cocalc/frontend/rootfs/project-presets";
+  chooseTaggedProjectRootfs,
+  isManagedRootfsEntry,
+  isNewProjectRootfsSelectable,
+} from "@cocalc/util/rootfs-project-default";
 
-export function isNewProjectRootfsSelectable({
-  entry,
-  isGpu,
-  isAdmin,
-}: {
-  entry: RootfsImageEntry;
-  isGpu: boolean;
-  isAdmin?: boolean;
-}): boolean {
-  if (entry.hidden || entry.blocked) return false;
-  if (!isGpu && entry.gpu === true) return false;
-  if (!isAdmin && !isManagedEntry(entry)) return false;
-  return true;
-}
-
-function isManagedEntry(entry: RootfsImageEntry): boolean {
-  return !!entry.release_id || isManagedRootfsImageName(entry.image);
-}
-
-// A catalog image a site admin marks as the default for people with nothing
-// else to go on (new users). Only official images count, and only admins can
-// set onboarding: tags.
-export const ROOTFS_TAG_NEW_PROJECT_DEFAULT = "onboarding:default";
+export {
+  chooseAutomaticProjectRootfs,
+  isNewProjectRootfsSelectable,
+} from "@cocalc/util/rootfs-project-default";
 
 // Why an image was chosen for a new project, shown next to it.
 export type ProjectImageReason =
@@ -41,22 +23,6 @@ export type RecentProjectImage = {
   image_id?: string;
   image?: string;
 };
-
-function hasTag(entry: RootfsImageEntry, tag: string): boolean {
-  return (entry.tags ?? []).some((t) => t.trim().toLowerCase() === tag);
-}
-
-function compareDefaultCandidates(
-  a: RootfsImageEntry,
-  b: RootfsImageEntry,
-): number {
-  return (
-    Number(!!a.deprecated) - Number(!!b.deprecated) ||
-    (b.priority ?? 0) - (a.priority ?? 0) ||
-    (Date.parse(b.created ?? "") || 0) - (Date.parse(a.created ?? "") || 0) ||
-    a.id.localeCompare(b.id)
-  );
-}
 
 // The image a new project starts with, only from real signals, in order:
 // your own default, the image of the project you used most recently, the
@@ -83,7 +49,7 @@ export function chooseDefaultProjectImage({
   const selectable = images.filter((entry) =>
     isNewProjectRootfsSelectable({ entry, isGpu, isAdmin }),
   );
-  const managed = selectable.filter(isManagedEntry);
+  const managed = selectable.filter(isManagedRootfsEntry);
   // A raw OCI image (admins only) never wins over the managed catalog.
   const pool = managed.length > 0 ? managed : selectable;
   const find = (image?: string, id?: string) => {
@@ -120,13 +86,7 @@ export function chooseDefaultProjectImage({
     }
   }
 
-  const site = pool
-    .filter(
-      (entry) =>
-        entry.official === true &&
-        hasTag(entry, ROOTFS_TAG_NEW_PROJECT_DEFAULT),
-    )
-    .sort(compareDefaultCandidates)[0];
+  const site = chooseTaggedProjectRootfs(pool);
   if (site) return { entry: site, reason: { kind: "site" } };
 
   if (pool.length === 1) return { entry: pool[0], reason: { kind: "only" } };
@@ -148,40 +108,4 @@ export function describeProjectImageReason(
     default:
       return undefined;
   }
-}
-
-export function chooseAutomaticProjectRootfs({
-  images,
-  preferredImages = [],
-}: {
-  images: RootfsImageEntry[];
-  preferredImages?: Array<string | undefined>;
-}): RootfsImageEntry | undefined {
-  const selectable = images.filter((entry) =>
-    isNewProjectRootfsSelectable({ entry, isGpu: false, isAdmin: false }),
-  );
-  for (const preferredImage of preferredImages) {
-    const image = preferredImage?.trim();
-    if (!image) continue;
-    const match = selectable.find((entry) => entry.image === image);
-    if (match) return match;
-  }
-  const standardTags = ROOTFS_PROJECT_PRESET_TAGS.standard;
-  return selectable.sort((a, b) => {
-    const rank = (entry: RootfsImageEntry) => {
-      const tags = (entry.tags ?? []).map((tag) => tag.trim().toLowerCase());
-      const index = standardTags.findIndex((tag) => tags.includes(tag));
-      return index < 0 ? standardTags.length : index;
-    };
-    return (
-      Number(!!b.official) - Number(!!a.official) ||
-      Number(!!a.deprecated) - Number(!!b.deprecated) ||
-      rank(a) - rank(b) ||
-      Number((a.slug || a.label).trim().toLowerCase() !== "standard") -
-        Number((b.slug || b.label).trim().toLowerCase() !== "standard") ||
-      (b.priority ?? 0) - (a.priority ?? 0) ||
-      (Date.parse(b.created ?? "") || 0) - (Date.parse(a.created ?? "") || 0) ||
-      a.id.localeCompare(b.id)
-    );
-  })[0];
 }

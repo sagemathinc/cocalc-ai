@@ -40,6 +40,9 @@ const ACP_FENCE_LIVE_RESUME_INTENTS = [
   ACP_FENCE_INTENT_RESUME_READY,
   ACP_FENCE_INTENT_RESUMING,
 ];
+// acpJobStopAsked, in SQL
+const STOP_ASKED =
+  "(stop_asked_at IS NOT NULL AND stop_asked_at >= COALESCE(started_at, 0))";
 const LIVE_RESUME_PLACEHOLDERS = ACP_FENCE_LIVE_RESUME_INTENTS.map(
   () => "?",
 ).join(", ");
@@ -47,6 +50,9 @@ const LIVE_RESUME_PLACEHOLDERS = ACP_FENCE_LIVE_RESUME_INTENTS.map(
 export const ACP_FENCED_JOB_CANCELED_ERROR = "canceled while held by a restart";
 // recovery_detail of a pending resume once its chat shows the interruption.
 export const ACP_FENCE_CHAT_FINALIZED = "chat-finalized";
+// On a turn that ended since its worker was lost, until its continuation is
+// queued. Without it none can be: a person's Stop takes it away.
+export const ACP_LOST_WORKER_INTENT = "acp_worker_lost";
 const THREAD_QUEUE_ORDER = `
 priority DESC,
 CASE WHEN priority > 0 THEN updated_at END DESC,
@@ -86,6 +92,9 @@ export interface AcpJobRow {
   recovery_detail?: string | null;
   /** How the turn ended (conat/ai/acp/turn-outcome.ts), as JSON. */
   outcome_json?: string | null;
+  /** While held for a sign-in: the newest credential update this turn has
+   * seen (the home bay's clock). Only a later one is a new sign-in. */
+  signin_seen_at?: number | null;
   /** When a person last pressed Stop while this job ran. */
   stop_asked_at?: number | null;
   request_json: string;
@@ -229,6 +238,7 @@ function init(): void {
       recovery_code TEXT,
       recovery_detail TEXT,
       outcome_json TEXT,
+      signin_seen_at INTEGER,
       request_json TEXT NOT NULL,
       error TEXT,
       created_at INTEGER NOT NULL,
@@ -281,6 +291,9 @@ function init(): void {
   }
   if (!hasColumn("outcome_json")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN outcome_json TEXT`);
+  }
+  if (!hasColumn("signin_seen_at")) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN signin_seen_at INTEGER`);
   }
   if (!hasColumn("stop_asked_at")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN stop_asked_at INTEGER`);
@@ -917,6 +930,20 @@ export function setQueuedAcpJobRequest(
     )
     .run(JSON.stringify(request), now, op_id);
   return Number(result?.changes ?? 0) === 1;
+}
+
+/**
+ * Keep the newest credential update a held turn has seen. In the database:
+ * a turn's worker holds it, and the host's own process releases it.
+ */
+export function recordAcpJobSignInSeen(op_id: string, seen: number): void {
+  ensureInit();
+  getAcpDatabase()
+    .prepare(
+      `UPDATE ${TABLE} SET signin_seen_at = MAX(COALESCE(signin_seen_at, 0), ?)
+       WHERE op_id = ?`,
+    )
+    .run(seen, op_id);
 }
 
 /** A held turn may run now (it was waiting for available_at). */
@@ -1651,7 +1678,7 @@ export function adoptAcpJobsFencedWithoutIntent({
   return getAcpDatabase()
     .prepare(
       `UPDATE ${TABLE}
-       SET recovery_code = ?,
+       SET recovery_code = CASE WHEN ${STOP_ASKED} THEN ? ELSE ? END,
            recovery_detail = CASE WHEN ? AND state = 'canceled' THEN ? ELSE NULL END,
            updated_at = ?
        WHERE project_id = ?
@@ -1661,6 +1688,7 @@ export function adoptAcpJobsFencedWithoutIntent({
          AND state IN ('canceled', 'interrupted', 'error')`,
     )
     .run(
+      ACP_FENCE_INTENT_STOPPED,
       resume ? ACP_FENCE_INTENT_RESUME_PENDING : ACP_FENCE_INTENT_STOPPED,
       resume ? 1 : 0,
       ACP_FENCE_CHAT_FINALIZED,
@@ -1790,39 +1818,49 @@ export function releaseAcpProjectFenceResumes({
 
 /** An interrupt in this thread: work a restart left to resume stays
  * stopped, and a resumed turn already queued for it is canceled. One
- * transaction, so it serializes with the guarded continuation insert. */
+ * transaction, so it serializes with the guarded continuation insert.
+ * With `message_id` only the turn with that message, or the one that waits to
+ * continue it, and never a newer one. */
 export function stopAcpFenceResumesForThread({
   project_id,
   path,
   thread_id,
+  message_id,
 }: {
   project_id: string;
   path: string;
   thread_id: string;
-}): number {
+  message_id?: string;
+}): { withdrawn: AcpJobRow[]; canceled: AcpJobRow[] } {
   ensureInit();
   const db = getAcpDatabase();
   const now = Date.now();
-  let changes = 0;
+  let withdrawn: AcpJobRow[] = [];
+  let canceled: AcpJobRow[] = [];
+  const own = "assistant_message_id = ? OR user_message_id = ?";
+  const ids = message_id ? [message_id, message_id] : [];
   db.exec("BEGIN IMMEDIATE");
   try {
-    changes += db
+    withdrawn = db
       .prepare(
         `UPDATE ${TABLE}
          SET recovery_code = ?,
              updated_at = ?
          WHERE project_id = ? AND path = ? AND thread_id = ?
-           AND recovery_code IN (${LIVE_RESUME_PLACEHOLDERS})`,
+           AND recovery_code IN (${LIVE_RESUME_PLACEHOLDERS})
+           ${message_id ? `AND (${own})` : ""}
+         RETURNING *`,
       )
-      .run(
+      .all(
         ACP_FENCE_INTENT_STOPPED,
         now,
         project_id,
         path,
         thread_id,
         ...ACP_FENCE_LIVE_RESUME_INTENTS,
-      ).changes;
-    changes += db
+        ...ids,
+      ) as AcpJobRow[];
+    canceled = db
       .prepare(
         `UPDATE ${TABLE}
          SET state = 'canceled',
@@ -1835,9 +1873,18 @@ export function stopAcpFenceResumesForThread({
              SELECT op_id FROM ${TABLE}
              WHERE project_id = ? AND path = ? AND thread_id = ?
                AND error IN (?, ?)
-           )`,
+           )
+           ${
+             message_id
+               ? `AND (${own} OR recovery_parent_op_id IN
+                   (SELECT op_id FROM ${TABLE} WHERE project_id = ?
+                      AND path = ? AND thread_id = ?
+                      AND assistant_message_id = ?))`
+               : ""
+           }
+         RETURNING *`,
       )
-      .run(
+      .all(
         "interrupted before it resumed",
         now,
         now,
@@ -1849,13 +1896,16 @@ export function stopAcpFenceResumesForThread({
         thread_id,
         ACP_PROJECT_RESUME_FENCE_REASON,
         ACP_PROJECT_RUNTIME_LOST_FENCE_REASON,
-      ).changes;
+        ...ids,
+        ...(message_id ? [project_id, path, thread_id, message_id] : []),
+      ) as AcpJobRow[];
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
   }
-  return changes;
+  for (const row of canceled) mirrorAcpJobSession(row);
+  return { withdrawn, canceled };
 }
 
 /** Queue again a message the fence held back from a restarting project. */
@@ -1921,7 +1971,8 @@ export function listAcpJobsWithIntent(
 }
 
 /**
- * A person's Stop of a turn whose agent's program died: it isn't resumed. In
+ * A person's Stop of a turn whose agent's program died, or whose worker was
+ * lost (ACP_LOST_WORKER_INTENT): it isn't resumed. In
  * one transaction, and so before or after every step of the worker:
  * - a turn that is still recorded as running is marked (`stop_asked_at`), so
  *   that its worker, once it records how the turn ended, doesn't resume it
@@ -1929,7 +1980,8 @@ export function listAcpJobsWithIntent(
  * - one that ended, and whose continuation isn't queued yet, loses its intent
  *   (`recovery_code`), and then none can be queued (enqueueAcpJob's
  *   require_parent_fence_intent);
- * - a continuation with one of these reasons that waits to run is canceled.
+ * - a continuation that waits to run is canceled, if it has one of these
+ *   reasons or continues a turn that was cut off (then both have the reason).
  * With `message_id` only the turn with that message is stopped: the one that
  * died, or its waiting continuation, and never a newer one.
  */
@@ -1939,14 +1991,14 @@ export function stopAcpDeadAgentResumes({
   thread_id,
   message_id,
   recovery_reasons,
-  recovery_code,
+  recovery_codes,
 }: {
   project_id: string;
   path: string;
   thread_id: string;
   message_id?: string;
   recovery_reasons: readonly string[];
-  recovery_code: string;
+  recovery_codes: readonly string[];
 }): { asked: AcpJobRow[]; withdrawn: AcpJobRow[]; canceled: AcpJobRow[] } {
   ensureInit();
   const db = getAcpDatabase();
@@ -1973,7 +2025,8 @@ export function stopAcpDeadAgentResumes({
       .prepare(
         `UPDATE ${TABLE}
          SET recovery_code = NULL, recovery_detail = NULL, updated_at = ?
-         WHERE ${inThread} AND recovery_code = ?
+         WHERE ${inThread}
+           AND recovery_code IN (${recovery_codes.map(() => "?").join(",")})
            -- (not if it goes on already, and only its intent is left)
            AND NOT EXISTS (SELECT 1 FROM ${TABLE} AS next
              WHERE next.recovery_parent_op_id = ${TABLE}.op_id
@@ -1981,7 +2034,7 @@ export function stopAcpDeadAgentResumes({
            ${message_id ? "AND assistant_message_id = ?" : ""}
          RETURNING *`,
       )
-      .all(now, ...thread, recovery_code, ...only) as AcpJobRow[];
+      .all(now, ...thread, ...recovery_codes, ...only) as AcpJobRow[];
     rows.canceled = db
       .prepare(
         `UPDATE ${TABLE}
@@ -1989,7 +2042,11 @@ export function stopAcpDeadAgentResumes({
              updated_at = ?, finished_at = ?
          WHERE ${inThread}
            AND state = 'queued' AND recovery_parent_op_id IS NOT NULL
-           AND recovery_reason IN (${recovery_reasons.map(() => "?").join(",")})
+           AND (recovery_reason IN (${recovery_reasons.map(() => "?").join(",")})
+             OR EXISTS (SELECT 1 FROM ${TABLE} AS parent
+               WHERE parent.op_id = ${TABLE}.recovery_parent_op_id
+                 AND parent.state = 'interrupted'
+                 AND parent.error = ${TABLE}.recovery_reason))
            ${
              message_id
                ? `AND (assistant_message_id = ? OR user_message_id = ?
@@ -2017,7 +2074,7 @@ export function stopAcpDeadAgentResumes({
 }
 
 /** A person's Stop came while this turn (not an earlier run of the same job)
- * was still recorded as running. */
+ * was still recorded as running. (In SQL: STOP_ASKED.) */
 export const acpJobStopAsked = (
   job: Pick<AcpJobRow, "stop_asked_at" | "started_at">,
 ): boolean =>
@@ -2113,7 +2170,9 @@ export function requeueRunningAcpJob({
           AND state = 'running'
           AND worker_id IS ?
           AND COALESCE(requeue_count, 0) = ?
-          AND started_at IS ?`;
+          AND started_at IS ?
+          -- (not after a person's Stop: acpJobStopAsked)
+          AND (stop_asked_at IS NULL OR stop_asked_at < started_at)`;
   const claimParams = [op_id, observedWorker, observedCount, observedStartedAt];
   if (observedCount < maxRequeues) {
     const requeued = db
@@ -2584,7 +2643,9 @@ export function resendCanceledAcpJob({
     const request = decodeAcpJobRequest(current);
     if (
       request.config?.model !== modelRecovery.expected_model ||
-      ![undefined, "auto", "subscription"].includes(
+      // Admission stores a turn on a ChatGPT subscription as
+      // "subscription-credential", with the exact credential.
+      ![undefined, "auto", "subscription", "subscription-credential"].includes(
         request.config?.paymentSource,
       )
     )
@@ -2759,13 +2820,22 @@ export function fenceAcpJobsForProject({
                ELSE 'interrupted'
              END,
              error = ?,
-             recovery_code = ?,
+             -- (never resumed after a person's Stop, which may have come too
+             -- late for its agent to confirm it)
+             recovery_code = CASE WHEN ${STOP_ASKED} THEN ? ELSE ? END,
              recovery_detail = NULL,
              updated_at = ?,
              finished_at = ?
          WHERE project_id = ? AND state = 'running'`,
       )
-      .run(reason, intent, now, now, project_id).changes;
+      .run(
+        reason,
+        ACP_FENCE_INTENT_STOPPED,
+        intent,
+        now,
+        now,
+        project_id,
+      ).changes;
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");

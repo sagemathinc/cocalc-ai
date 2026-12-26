@@ -26,6 +26,7 @@ import { takeRateLimit } from "./harness-rate-limit";
 import { ClaudeSubagentTracker } from "./claude-subagents";
 import {
   turnFailureFromRateLimit,
+  turnFailureOf,
   withTurnFailure,
   type TurnFailure,
 } from "@cocalc/conat/ai/acp/turn-outcome";
@@ -417,7 +418,9 @@ export class HarnessAgent implements AcpAgent {
         } catch {
           // best effort: the turn is failing anyway
         }
-      if (this.limitRejection) withTurnFailure(error, this.limitRejection);
+      // What the error itself says counts first (a refused sign-in).
+      if (this.limitRejection && !turnFailureOf(error))
+        withTurnFailure(error, this.limitRejection);
       // Never silently start a fresh native session after an ambiguous failure.
       return await disposeFailedHarness(error, () => this.dispose());
     } finally {

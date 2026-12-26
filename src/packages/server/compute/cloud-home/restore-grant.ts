@@ -17,6 +17,7 @@
 // A server whose records don't agree with the row is held: nobody touches it before a
 // person has looked.
 
+import type { PoolClient } from "@cocalc/database/pool";
 import {
   HAS_HOME,
   updateCloudVolumeIf,
@@ -47,6 +48,37 @@ export const hasHold = (
   v: Pick<CloudVolume, "server_hold">,
   instance: string,
 ): boolean => isOf(instance, v.server_hold);
+
+/** A hold as an admin saw it in the list (listHeldServers). */
+export interface SeenHold {
+  instance: string;
+  since: string;
+  decided: "keep" | null;
+}
+
+/** It is still that one: not another server's, nor a later one of the same server, and
+ * nobody has decided about it since. */
+export const isSeenHold = (
+  { server_hold: hold }: Pick<CloudVolume, "server_hold">,
+  seen: SeenHold,
+): boolean =>
+  !!hold &&
+  hold.instance === seen.instance &&
+  hold.since === seen.since &&
+  !!hold.keep === (seen.decided === "keep");
+
+/** What belongs to a decision about a hold, also in the VM's row: all of it is written, or
+ * nothing. */
+export type WithDecision = (
+  volume: CloudVolume,
+  db: PoolClient,
+) => Promise<unknown>;
+
+export const NO_HOLD = {
+  server_hold: null,
+  restore_grant: null,
+  no_answer: null,
+} as const;
 
 /** Before anything is put on this server's disk: a new try, that starts from this save,
  * or with an empty folder (null). A later try on the same server may only start from the
@@ -213,19 +245,25 @@ export async function holdServer(
  * as it is switched on for it: then it is held again (holdKeptServerAgain). */
 export async function keepHeldServer(
   id: string,
-  instance: string,
-): Promise<boolean> {
-  const { applied } = await updateCloudVolumeIf(
-    { id, instance },
+  seen: SeenHold,
+  also?: WithDecision,
+): ReturnType<typeof updateCloudVolumeIf> {
+  const { instance } = seen;
+  return await updateCloudVolumeIf(
+    { id, instance, writes_vm: true },
     // (a volume that is being deleted can't be saved any more)
-    (v, vm) => vm.current && isHeld(v, instance) && v.state !== "deleting",
+    (v, vm) =>
+      vm.current &&
+      isSeenHold(v, seen) &&
+      isHeld(v, instance) &&
+      v.state !== "deleting",
     (v) => ({
       server_hold: { ...v.server_hold!, keep: true },
       no_answer: { instance, since: new Date().toISOString() },
       restore_number: v.restore_number + 1,
     }),
+    also,
   );
-  return applied;
 }
 
 /** Since when an admin's 'keep' waits for this server to mark its folder. */
@@ -268,12 +306,12 @@ export async function recordKeptServer(
   return applied;
 }
 
-/** An admin has looked, or its owner deletes the VM: nothing on it is needed. */
+/** The server is gone (an admin's decision about one: giveUpHeldServer). */
 export async function endHold(id: string, instance: string): Promise<boolean> {
   const { applied } = await updateCloudVolumeIf(
     { id, instance },
     (v) => isOf(instance, v.server_hold),
-    () => ({ server_hold: null, restore_grant: null, no_answer: null }),
+    () => NO_HOLD,
   );
   return applied;
 }

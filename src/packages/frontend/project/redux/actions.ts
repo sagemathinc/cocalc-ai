@@ -1518,7 +1518,10 @@ export class ProjectActions extends Actions<ProjectStoreState> {
 
   // Save all open files in this project. With strict, throw if saving any
   // of them to disk fails.
-  async save_all_files(opts?: { strict?: boolean }): Promise<void> {
+  async save_all_files(opts?: {
+    strict?: boolean;
+    autosave?: boolean;
+  }): Promise<void> {
     if (this.isViewerProjectUser()) {
       return;
     }

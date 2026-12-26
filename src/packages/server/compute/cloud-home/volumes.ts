@@ -427,7 +427,17 @@ interface VmNow {
  * Like updateComputeVmIf (../db.ts). `instance` is the server the write is
  * about. Returns the volume as written, or as found when it didn't apply. */
 export async function updateCloudVolumeIf(
-  { id, instance }: { id: string; instance: string },
+  {
+    id,
+    instance,
+    writes_vm,
+  }: {
+    id: string;
+    instance: string;
+    /** `also` writes the VM's row too. That is locked for it from the beginning: two that
+     * only share it would wait for each other */
+    writes_vm?: true;
+  },
   applies: (volume: CloudVolume, vm: VmNow) => boolean,
   updates: (volume: CloudVolume) => Updates,
   /** what else belongs to this change: both are written, or neither */
@@ -444,7 +454,7 @@ export async function updateCloudVolumeIf(
     // the VM before the volume, as everywhere (ensureCloudVolume)
     const { rows: vms } = await client.query(
       `SELECT instance_generation, desired_state, deleted_at, stop_generation
-         FROM compute_vms WHERE id=$1 FOR SHARE`,
+         FROM compute_vms WHERE id=$1 ${writes_vm ? "FOR NO KEY UPDATE" : "FOR SHARE"}`,
       [vm_id],
     );
     const current =
@@ -1225,6 +1235,19 @@ function lostChanges(
   return { lost_changes: JSON.stringify([...(v.lost_changes ?? []), lost]) };
 }
 
+/** What is written once this server's copy is done with. */
+export const release = (
+  v: CloudVolume,
+  instance: string,
+  because: ReleasedBecause | null,
+): Updates => ({
+  restored_instance: null,
+  released_instance: instance,
+  released_because: because,
+  ...lostChanges(v, instance, because),
+  ...endUnpaidTime(v, instance, Date.now()),
+});
+
 /** This server's copy is done with: saved by the final push, or lost with the
  * server. No server may save until the next one has restored. Only its own
  * hold is released, never a successor's. Returns whether it had one. */
@@ -1241,13 +1264,7 @@ export async function releaseCloudVolumeInstance(
   const { applied } = await updateCloudVolumeIf(
     { id: volume.id, instance },
     (v) => v.restored_instance === instance && applies(v),
-    (v) => ({
-      restored_instance: null,
-      released_instance: instance,
-      released_because: because,
-      ...lostChanges(v, instance, because),
-      ...endUnpaidTime(v, instance, Date.now()),
-    }),
+    (v) => release(v, instance, because),
     also,
   );
   return applied;
