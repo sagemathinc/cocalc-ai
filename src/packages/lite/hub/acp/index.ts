@@ -275,6 +275,7 @@ import {
   requeueRunningAcpJob,
   endedAtRequeueCap,
   resendCanceledAcpJob,
+  ACP_HOLD_INTENT,
   ACP_LOST_WORKER_INTENT,
   acpJobStopAsked,
   stopAcpDeadAgentResumes,
@@ -834,10 +835,6 @@ const ACP_LIMIT_HOLD_UNKNOWN_RESET_MS = envNumber(
   60 * 60_000,
 );
 const ACP_LIMIT_HOLD_MARGIN_MS = 60_000;
-// The durable intent a held turn's failed job carries until its continuation
-// is queued (or the hold declined), so a worker that dies in between leaves
-// the hold for recoverPendingFailureRecoveryIntents to finish.
-const ACP_HOLD_INTENT = "cocalc-hold";
 /** A withdrawn message whose chat still shows it queued. */
 const ACP_WITHDRAWN_PROJECTION_INTENT = "cocalc-withdrawn-projection";
 /** A held agent message resumes at least this long before its report
@@ -854,6 +851,7 @@ const ACP_SIGNIN_HOLD_MS = envNumber(
   24 * 60 * 60_000,
 );
 const ACP_SIGNIN_HOLD_MAX = 20;
+const LIMIT_HOLD_REASON = "usage limit hold";
 const SIGNIN_HOLD_REASON = "sign-in hold";
 /** Auto went on with another subscription: nothing waits for a sign-in. */
 const SIGNIN_MOVE_REASON = "sign-in refused, moved";
@@ -10129,6 +10127,15 @@ async function markRecoveryMessageCanceled({
   });
 }
 
+/** A person's Stop took this job's intent to go on. (So does the sender who
+ * withdraws the message: that is recorded as its outcome.) */
+function stoppedMeanwhile(op_id: string, intent?: string): boolean {
+  const job = getAcpJobByOpId(op_id);
+  if (!intent || !job || job.recovery_code === intent) return false;
+  const outcome = parseTurnOutcome(job.outcome_json);
+  return !(outcome?.state === "canceled" && outcome.by === "sender");
+}
+
 async function enqueueRecoveryContinuationForJob({
   client,
   job,
@@ -10308,6 +10315,10 @@ async function enqueueRecoveryContinuationForJob({
       : {}),
   });
   if (!queued) {
+    // Queued by another caller at the same time (the worker and the recovery
+    // poll, say): then this is its line in the chat, unless it was canceled.
+    const next = continuationOf(sourceJob);
+    if (next && next.state !== "canceled") return undefined;
     try {
       await markRecoveryMessageCanceled({
         client,
@@ -10315,8 +10326,7 @@ async function enqueueRecoveryContinuationForJob({
         path,
         thread_id,
         user_message_id,
-        ...(requireParentFenceIntent === ACP_LOST_WORKER_INTENT &&
-        getAcpJobByOpId(parentOpId)?.recovery_code !== ACP_LOST_WORKER_INTENT
+        ...(stoppedMeanwhile(parentOpId, requireParentFenceIntent)
           ? { content: STOPPED_BEFORE_RESUME_TEXT }
           : {}),
       });
@@ -10504,7 +10514,7 @@ async function enqueueLimitHold({
     client,
     job,
     interruptedNotice: notice,
-    recoveryReason: "usage limit hold",
+    recoveryReason: LIMIT_HOLD_REASON,
     restarted: false,
     delayMs,
     maxRetries: ACP_LIMIT_HOLD_MAX_RETRIES,
@@ -11295,6 +11305,13 @@ function claimHoldIntentAfterReport(job: AcpJobRow): boolean {
   return false;
 }
 
+/** This continuation waits for its time, as it is now: since it was queued it
+ * may have been canceled or sent at once, and that is reported by itself. */
+function waitsToResume(next: AcpJobRow | undefined): next is AcpJobRow {
+  const now = next && getAcpJobByOpId(next.op_id);
+  return now?.available_at != null && now.state !== "canceled";
+}
+
 /** The continuation queued for this job, if one was. */
 function continuationOf(job: AcpJobRow): AcpJobRow | undefined {
   return listAcpJobsByRecoveryParent({
@@ -11329,13 +11346,13 @@ async function recoverPendingFailureRecoveryIntents({
           void publishLimitNoticeAfterHold(request.chat?.message_id, false);
           continue;
         }
-        if (held?.available_at != null && held.available_at > Date.now())
+        if (waitsToResume(held) && held.available_at! > Date.now())
           reportFailedAgentMessageTurn(
             job,
             request,
             job.error ?? undefined,
             outcome,
-            { resume_at: held.available_at },
+            { resume_at: held.available_at! },
           );
         // Resuming now (the reset passed while the host was down): the
         // continuation reports how it ends.
@@ -11345,7 +11362,7 @@ async function recoverPendingFailureRecoveryIntents({
         // failed, recovered here).
         void publishLimitNoticeAfterHold(
           request.chat?.message_id,
-          held?.available_at != null,
+          waitsToResume(held),
         );
         // Last, once its report is durable (a failed write throws, and the
         // next poll tries again; the outbox keeps it to one report). A
@@ -12265,13 +12282,13 @@ async function runQueuedAcpJob(job: AcpJobRow): Promise<void> {
         else {
           // The agent that sent the message hears it is paused, and until
           // when.
-          if (resumed?.available_at)
+          if (waitsToResume(resumed))
             reportFailedAgentMessageTurn(
               job,
               refreshedRequest,
               result.error,
               result.outcome,
-              { resume_at: resumed.available_at },
+              { resume_at: resumed.available_at! },
             );
           // Queued (or declined), and its held report durable: the intent
           // has done its job (cleared last, so a crash before here is
@@ -12282,7 +12299,7 @@ async function runQueuedAcpJob(job: AcpJobRow): Promise<void> {
         // if it was not withdrawn meanwhile.
         void publishLimitNoticeAfterHold(
           refreshedRequest.chat?.message_id,
-          !withdrawn && resumed?.available_at != null,
+          !withdrawn && waitsToResume(resumed),
         );
       } catch (err) {
         // The persisted intent stays: the recovery poll holds it later.
@@ -12716,12 +12733,15 @@ function chatThreadOfTurn({
   const found = getAcpJobByOpId(expected_message_id);
   const job =
     found?.project_id === project_id && found.path === path ? found : undefined;
-  if (
-    lease &&
-    expected_session_id &&
-    (lease.session_id || job?.session_id) !== expected_session_id
-  ) {
-    return;
+  if (expected_session_id) {
+    const session_id = lease?.session_id || job?.session_id;
+    // Without a lease its session may not be known: a harness job takes the
+    // thread's current one when it starts, not the one it was sent with. The
+    // message names the turn, so in doubt the Stop counts.
+    const known =
+      !!lease ||
+      (!!job && !!session_id && decodeAcpJobRequest(job).runtime === undefined);
+    if (known && session_id !== expected_session_id) return;
   }
   const chatThread = lease?.thread_id || job?.thread_id;
   return chatThread &&
@@ -15557,9 +15577,9 @@ function stopDeadAgentSession(
   );
 }
 
-/** A person's Stop, for a turn whose agent had died, whose worker was lost, or
- * that its project's restart cut off: it isn't resumed, its chat
- * says so, and an agent that sent it is told. With `message_id` only that turn
+/** A person's Stop, for a turn whose agent had died, whose worker was lost,
+ * that its project's restart cut off, or that is held (for a usage limit or a
+ * sign-in): it isn't resumed, its chat says so, and an agent that sent it is told. With `message_id` only that turn
  * (stopAcpDeadAgentResumes). "asked": one is
  * still recorded as running (it may be just ending), and its worker does the
  * rest. */
@@ -15577,10 +15597,16 @@ async function stopDeadAgentResumes({
   const dead = stopAcpDeadAgentResumes({
     ...thread,
     message_id,
-    recovery_reasons: Object.values(HARNESS_DEAD_REASONS),
+    recovery_reasons: [
+      ...Object.values(HARNESS_DEAD_REASONS),
+      LIMIT_HOLD_REASON,
+      SIGNIN_HOLD_REASON,
+      SIGNIN_MOVE_REASON,
+    ],
     recovery_codes: [
       CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
       ACP_LOST_WORKER_INTENT,
+      ACP_HOLD_INTENT,
     ],
   });
   const { asked, withdrawn } = dead;
@@ -15616,13 +15642,16 @@ async function stopDeadAgentResumes({
   }
   for (const job of jobs) {
     const waiting = canceled.includes(job);
+    // (a continuation that never ran; its chain's earlier attempts say
+    // whether tools ran)
+    const tool_ran = waiting
+      ? false
+      : toolRanOf(parseTurnOutcome(job.outcome_json));
     const outcome: TurnOutcome = {
       version: 1,
       state: "canceled",
       by: "person",
-      // (a continuation that never ran; its chain's earlier attempts say
-      // whether tools ran)
-      ...(waiting ? { tool_ran: false } : {}),
+      ...(tool_ran !== undefined ? { tool_ran } : {}),
     };
     if (waiting) recordAcpJobOutcome(job.op_id, outcome);
     reportFailedAgentMessageTurn(
@@ -15693,7 +15722,7 @@ async function handleInterruptRequest(
       })
     : threadId;
   // A turn that was cut off (its agent's program died, its worker was lost, its
-  // project restarted) is resumed by itself: not after this.
+  // project restarted) or is held is resumed by itself: not after this.
   // Before "stale": that turn doesn't run any more.
   const deadAgent =
     !!project_id &&

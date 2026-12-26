@@ -53,6 +53,10 @@ export const ACP_FENCE_CHAT_FINALIZED = "chat-finalized";
 // On a turn that ended since its worker was lost, until its continuation is
 // queued. Without it none can be: a person's Stop takes it away.
 export const ACP_LOST_WORKER_INTENT = "acp_worker_lost";
+// The durable intent a held turn's failed job carries until its continuation
+// is queued (or the hold declined), so a worker that dies in between leaves
+// the hold for recoverPendingFailureRecoveryIntents to finish.
+export const ACP_HOLD_INTENT = "cocalc-hold";
 const THREAD_QUEUE_ORDER = `
 priority DESC,
 CASE WHEN priority > 0 THEN updated_at END DESC,
@@ -1971,9 +1975,9 @@ export function listAcpJobsWithIntent(
 }
 
 /**
- * A person's Stop of a turn whose agent's program died, or whose worker was
- * lost (ACP_LOST_WORKER_INTENT): it isn't resumed. In
- * one transaction, and so before or after every step of the worker:
+ * A person's Stop of a turn whose agent's program died, whose worker was lost
+ * (ACP_LOST_WORKER_INTENT) or that is held (ACP_HOLD_INTENT): it isn't resumed.
+ * In one transaction, and so before or after every step of the worker:
  * - a turn that is still recorded as running is marked (`stop_asked_at`), so
  *   that its worker, once it records how the turn ended, doesn't resume it
  *   (acpJobStopAsked);
@@ -2031,10 +2035,24 @@ export function stopAcpDeadAgentResumes({
            AND NOT EXISTS (SELECT 1 FROM ${TABLE} AS next
              WHERE next.recovery_parent_op_id = ${TABLE}.op_id
                AND next.state != 'queued')
-           ${message_id ? "AND assistant_message_id = ?" : ""}
+           ${
+             message_id
+               ? `AND (assistant_message_id = ?
+                    -- (or its continuation is named, which waits)
+                    OR EXISTS (SELECT 1 FROM ${TABLE} AS next
+                      WHERE next.recovery_parent_op_id = ${TABLE}.op_id
+                        AND (next.assistant_message_id = ?
+                          OR next.user_message_id = ?)))`
+               : ""
+           }
          RETURNING *`,
       )
-      .all(now, ...thread, ...recovery_codes, ...only) as AcpJobRow[];
+      .all(
+        now,
+        ...thread,
+        ...recovery_codes,
+        ...(message_id ? [message_id, message_id, message_id] : []),
+      ) as AcpJobRow[];
     rows.canceled = db
       .prepare(
         `UPDATE ${TABLE}
@@ -2390,6 +2408,16 @@ export function cancelQueuedAcpJobReportingChange({
       account_id,
       thread_id,
     });
+    if (taken)
+      clearHoldsOfCanceledContinuations(db, now, [
+        getOwnedAcpJob({
+          project_id,
+          path,
+          user_message_id,
+          account_id,
+          thread_id,
+        }),
+      ]);
     canceled = Number(released.changes) > 0 || taken;
     db.exec("COMMIT");
   } catch (err) {
@@ -2405,6 +2433,24 @@ export function cancelQueuedAcpJobReportingChange({
   });
   mirrorAcpJobSession(job);
   return { job, canceled };
+}
+
+/** These continuations were just canceled for good, in this transaction: the
+ * turns they continue aren't held anymore, and nobody reports them as held
+ * after the cancel is reported. (Not for "send now", which puts its job back.) */
+function clearHoldsOfCanceledContinuations(
+  db: ReturnType<typeof getAcpDatabase>,
+  now: number,
+  canceled: (AcpJobRow | undefined)[],
+): void {
+  const clear = db.prepare(
+    `UPDATE ${TABLE}
+     SET recovery_code = NULL, recovery_detail = NULL, updated_at = ?
+     WHERE op_id = ? AND recovery_code = ?`,
+  );
+  for (const job of canceled)
+    if (job?.recovery_parent_op_id)
+      clear.run(now, job.recovery_parent_op_id, ACP_HOLD_INTENT);
 }
 
 function takeQueuedAcpJob(
@@ -2497,6 +2543,7 @@ function cancelQueuedRecoveryJobsForThreadInDatabase({
          AND state = 'queued'
          AND recovery_parent_op_id IS NOT NULL`,
     ).run(now, now, project_id, path, thread_id);
+    clearHoldsOfCanceledContinuations(db, now, rows);
   }
   return rows.map((row) => ({
     ...row,

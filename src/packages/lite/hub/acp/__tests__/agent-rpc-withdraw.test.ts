@@ -186,7 +186,8 @@ describe("the sender takes back its message", () => {
     const mine = job(attempt);
     set(mine.op_id, {
       state: "error",
-      started_at: mine.created_at + 1,
+      // (not later than the mark below)
+      started_at: mine.created_at,
       finished_at: mine.created_at + 2,
       recovery_code: "cocalc-hold",
       outcome_json: {
