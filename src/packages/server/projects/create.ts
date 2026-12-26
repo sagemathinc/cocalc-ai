@@ -93,6 +93,7 @@ import {
   lockProjectCreation,
   projectCreationRequestHash,
 } from "./create-request";
+import { getDefaultRootfsWithoutNetwork } from "./default-rootfs";
 
 const log = getLogger("server:projects:create");
 
@@ -718,6 +719,9 @@ async function createProjectImpl(
     preferredBackupRepoId = rows[0]?.backup_repo_id ?? null;
   }
 
+  // Nobody asked for this image, so it must never be a reason to refuse the
+  // project.
+  let rootfsFilledIn = false;
   if (
     !opts.rootfs_image &&
     !rootfs_image &&
@@ -725,10 +729,16 @@ async function createProjectImpl(
     !rootfs_image_id &&
     !src_project_id
   ) {
-    const starDefaultRootfs = await getStarDefaultRootfsImage();
-    if (starDefaultRootfs != null) {
-      opts.rootfs_image = starDefaultRootfs.image;
-      opts.rootfs_image_id = starDefaultRootfs.image_id;
+    let defaultRootfs = await getStarDefaultRootfsImage();
+    if (defaultRootfs == null && account_id && !isWorkspaceProjectRuntime()) {
+      defaultRootfs = await getDefaultRootfsWithoutNetwork(
+        initialCourseConfiguration,
+      );
+      rootfsFilledIn = defaultRootfs != null;
+    }
+    if (defaultRootfs != null) {
+      opts.rootfs_image = defaultRootfs.image;
+      opts.rootfs_image_id = defaultRootfs.image_id;
     }
   }
 
@@ -739,16 +749,29 @@ async function createProjectImpl(
     );
   }
 
-  const projectRootfsImage = assertValidRootfsImageName(
+  let projectRootfsImage = assertValidRootfsImageName(
     opts.rootfs_image ?? rootfs_image,
   );
-  const projectRootfsImageId = requestedRootfsImageId ?? null;
+  let projectRootfsImageId = requestedRootfsImageId ?? null;
   if (account_id && projectRootfsImage) {
-    await assertCanSelectProjectRootfsImage({
-      account_id,
-      image: projectRootfsImage,
-      image_id: projectRootfsImageId ?? undefined,
-    });
+    try {
+      await assertCanSelectProjectRootfsImage({
+        account_id,
+        image: projectRootfsImage,
+        image_id: projectRootfsImageId ?? undefined,
+      });
+    } catch (err) {
+      if (!rootfsFilledIn) throw err;
+      log.warn("creating a project without the default image", {
+        project_id,
+        image: projectRootfsImage,
+        err: `${err}`,
+      });
+      delete opts.rootfs_image;
+      delete opts.rootfs_image_id;
+      projectRootfsImage = "";
+      projectRootfsImageId = null;
+    }
   }
 
   const requestedRegion = parseR2Region(requested_region_raw);
@@ -788,6 +811,12 @@ async function createProjectImpl(
       throw Error(
         "selected host is not in the project's owning bay; rehome the project first",
       );
+    }
+    if (rootfsFilledIn) {
+      // The other bay checks an image against its own catalog, which can lack
+      // this one, so it chooses for itself.
+      delete opts.rootfs_image;
+      delete opts.rootfs_image_id;
     }
     const destination = getInterBayBridge().projectControl(assignedHostBayId, {
       timeout_ms: PROJECT_CREATE_HOST_CONTROL_TIMEOUT_MS,
