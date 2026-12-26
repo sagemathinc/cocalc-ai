@@ -2,7 +2,7 @@
  * This file is part of CoCalc: Copyright 2026 Sagemath, Inc.
  * License: MS-RSL - see LICENSE.md for details
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import getPool from "@cocalc/database/pool";
 import { syncSchema } from "@cocalc/database/postgres/schema";
@@ -41,6 +41,11 @@ import {
   ensureFinancialRehomeSchema,
 } from "@cocalc/server/accounts/financial-rehome";
 import { withFundingAccountTransaction } from "@cocalc/server/compute/funding/backing";
+import {
+  changeCourseFundingPoolInTransaction,
+  changeCourseFundingPoolWithinEnvelopeInTransaction,
+  previewCourseFundingPoolChangeInTransaction,
+} from "@cocalc/server/compute/funding/pool-changes";
 import { createCourseFundingPoolInTransaction } from "@cocalc/server/compute/funding/pools";
 import {
   reserveComputeVmFundingLocal,
@@ -59,6 +64,15 @@ import { claimDueSubscriptionRenewalAttempts } from "../subscription-renewal-att
 const mockPools = new Map<string, Pool>();
 const mockHomes = new Map<string, string>();
 const mockPayments = new Map<string, any>();
+const mockWarn = jest.fn();
+jest.mock("@cocalc/backend/logger", () => {
+  const actual = jest.requireActual("@cocalc/backend/logger");
+  const getLogger = (name: string) =>
+    name === "server:accounts:financial-rehome"
+      ? { warn: (...args) => mockWarn(...args) }
+      : actual.getLogger(name);
+  return { ...actual, __esModule: true, default: getLogger, getLogger };
+});
 jest.mock("@cocalc/server/project-host/admission", () =>
   require("@cocalc/server/compute/funding/__tests__/policy-source").mockPolicySource(),
 );
@@ -208,6 +222,10 @@ describePg(
     const names: string[] = [];
     const handlers: ReturnType<typeof createServiceHandler>[] = [];
     let admin: Pool;
+    // The next step of an account move that fails, once.
+    let refuseAccept = false;
+    let loseCopy = false;
+    let loseActivation = false;
     beforeAll(async () => {
       process.env.COCALC_DB_SKIP_ENSURE_EXISTS = "1";
       await before();
@@ -244,6 +262,54 @@ describePg(
           },
         });
         handlers.push(service);
+        for (const [method, impl] of Object.entries({
+          "accept-rehome": {
+            acceptRehome: (opts) =>
+              onBay(bay, async () => {
+                if (refuseAccept) {
+                  refuseAccept = false;
+                  throw Error("financial acceptance refused");
+                }
+                return await acceptAccountRehome(opts);
+              }),
+          },
+          "copy-rehome-state": {
+            copyRehomeState: (opts) =>
+              onBay(bay, async () => {
+                await copyAccountRehomeState(opts);
+                if (loseCopy) {
+                  loseCopy = false;
+                  throw Error("lost financial copy acknowledgment");
+                }
+              }),
+          },
+          "get-rehome-operation": {
+            getRehomeOperation: (opts) =>
+              onBay(bay, () => getAccountRehomeOperation(opts.op_id)),
+          },
+          "finalize-rehome": {
+            finalizeRehome: (opts) =>
+              onBay(bay, () => finalizeAccountRehome(opts)),
+          },
+          "activate-financial-rehome": {
+            activateFinancialRehome: (opts) =>
+              onBay(bay, async () => {
+                await activateAccountFinancialState(opts);
+                if (loseActivation) {
+                  loseActivation = false;
+                  throw Error("lost financial activation acknowledgment");
+                }
+              }),
+          },
+        }))
+          handlers.push(
+            createServiceHandler({
+              client: fabric,
+              service: "inter-bay-account-local",
+              subject: `bay.${bay}.rpc.account-local.${method}`,
+              impl,
+            }),
+          );
       }
     }, 60000);
     afterAll(async () => {
@@ -730,51 +796,8 @@ describePg(
     it("runs the actual account coordinator with frozen copy, lost copy/activation acknowledgments and pending transfers", async () => {
       const oldFlag = process.env.COCALC_ENABLE_FINANCIAL_REHOME;
       process.env.COCALC_ENABLE_FINANCIAL_REHOME = "yes";
-      let loseCopy = true;
-      let loseActivation = true;
-      for (const bay of ["transfer-a", "transfer-b", "transfer-c"]) {
-        for (const [method, impl] of Object.entries({
-          "accept-rehome": {
-            acceptRehome: (opts) => onBay(bay, () => acceptAccountRehome(opts)),
-          },
-          "copy-rehome-state": {
-            copyRehomeState: (opts) =>
-              onBay(bay, async () => {
-                await copyAccountRehomeState(opts);
-                if (loseCopy) {
-                  loseCopy = false;
-                  throw Error("lost financial copy acknowledgment");
-                }
-              }),
-          },
-          "get-rehome-operation": {
-            getRehomeOperation: (opts) =>
-              onBay(bay, () => getAccountRehomeOperation(opts.op_id)),
-          },
-          "finalize-rehome": {
-            finalizeRehome: (opts) =>
-              onBay(bay, () => finalizeAccountRehome(opts)),
-          },
-          "activate-financial-rehome": {
-            activateFinancialRehome: (opts) =>
-              onBay(bay, async () => {
-                await activateAccountFinancialState(opts);
-                if (loseActivation) {
-                  loseActivation = false;
-                  throw Error("lost financial activation acknowledgment");
-                }
-              }),
-          },
-        }))
-          handlers.push(
-            createServiceHandler({
-              client: fabric,
-              service: "inter-bay-account-local",
-              subject: `bay.${bay}.rpc.account-local.${method}`,
-              impl,
-            }),
-          );
-      }
+      loseCopy = true;
+      loseActivation = true;
       try {
         const payer = await account("transfer-a");
         const recipient = await account("transfer-b");
@@ -1202,5 +1225,235 @@ describePg(
         else process.env.COCALC_ENABLE_FINANCIAL_REHOME = oldFlag;
       }
     }, 60000);
+
+    describe("the approvals of course funding, when the payer's account moves", () => {
+      const APPROVALS = "compute_funding_pool_approvals";
+      const DAY = 86400_000;
+      const oldFlag = process.env.COCALC_ENABLE_FINANCIAL_REHOME;
+      beforeAll(() => {
+        process.env.COCALC_ENABLE_FINANCIAL_REHOME = "yes";
+      });
+      afterAll(() => {
+        if (oldFlag == null) delete process.env.COCALC_ENABLE_FINANCIAL_REHOME;
+        else process.env.COCALC_ENABLE_FINANCIAL_REHOME = oldFlag;
+      });
+      beforeEach(() => mockWarn.mockClear());
+
+      const move = async (account_id: string, to: string) => {
+        await onBay(mockHomes.get(account_id)!, () =>
+          rehomeAccountOnHomeBay({
+            account_id,
+            target_account_id: account_id,
+            dest_bay_id: to,
+          }),
+        );
+        expect(mockHomes.get(account_id)).toBe(to);
+      };
+      const rowsAt = async (bay: string, table: string, payer: string) =>
+        (
+          await mockPools
+            .get(bay)!
+            .query(
+              `SELECT to_jsonb(t) AS row FROM ${table} t WHERE payer_account_id=$1 ORDER BY id`,
+              [payer],
+            )
+        ).rows.map(({ row }) => row);
+      const approvalsAt = (bay: string, payer: string) =>
+        rowsAt(bay, APPROVALS, payer);
+
+      /** A pool on bay a that was approved twice: 20 for a day, then 10 for two. */
+      async function funded() {
+        const payer = await account("transfer-a");
+        const recipient = await account("transfer-b");
+        await paidCredit(payer);
+        await onBay("transfer-a", ensureFinancialRehomeSchema);
+        const start = Date.now() - 1000;
+        const until = (days: number) =>
+          new Date(start + days * DAY).toISOString();
+        const course = {
+          course_project_id: randomUUID(),
+          course_instance_id: randomUUID(),
+        };
+        const { pool } = await onBay("transfer-a", () =>
+          withFundingAccountTransaction(payer, (db) =>
+            createCourseFundingPoolInTransaction(db, {
+              payer_account_id: payer,
+              operation_id: randomUUID(),
+              terms: {
+                ...course,
+                currency: "USD",
+                lane: "prepaid",
+                amount_usd: "20",
+                allow_overcommit: true,
+                starts_at: new Date(start).toISOString(),
+                ends_at: until(1),
+                recipients: [
+                  { beneficiary_account_id: recipient, amount_usd: "5" },
+                ],
+              },
+            }),
+          ),
+        );
+        const change = async (
+          amount_usd: string,
+          days: number,
+          how: "approve" | "preview" | "within",
+        ) => {
+          const bay = mockHomes.get(payer)!;
+          const [{ version }] = await rowsAt(
+            bay,
+            "compute_funding_pools",
+            payer,
+          );
+          const opts = {
+            payer_account_id: payer,
+            operation_id: randomUUID(),
+            terms: {
+              ...course,
+              pool_id: pool.id,
+              expected_version: version,
+              action: "revise" as const,
+              amount_usd,
+              ends_at: until(days),
+            },
+            home_bay_by_account_id: {
+              [payer]: bay,
+              [recipient]: "transfer-b",
+            },
+          };
+          return await onBay(bay, () =>
+            withFundingAccountTransaction<any>(payer, (db) =>
+              how === "approve"
+                ? changeCourseFundingPoolInTransaction(db, opts)
+                : how === "within"
+                  ? changeCourseFundingPoolWithinEnvelopeInTransaction(db, opts)
+                  : previewCourseFundingPoolChangeInTransaction(db, opts),
+            ),
+          );
+        };
+        const needsApproval = async (amount_usd: string, days: number) =>
+          (await change(amount_usd, days, "preview"))
+            .requires_financial_approval;
+        await change("10", 2, "approve");
+        expect(await approvalsAt("transfer-a", payer)).toHaveLength(2);
+        expect(await needsApproval("20", 1)).toBe(false);
+        expect(await needsApproval("20", 2)).toBe(true);
+        return { payer, change, needsApproval };
+      }
+
+      /** The account's next move fails at the other bay, and the frozen text
+       * loses a table, as if a version without it had written the text. */
+      async function freezeWithout(
+        payer: string,
+        to: string,
+        table: string,
+      ): Promise<string> {
+        const from = mockHomes.get(payer)!;
+        refuseAccept = true;
+        await expect(move(payer, to)).rejects.toThrow("acceptance refused");
+        const pool = mockPools.get(from)!;
+        const {
+          rows: [{ op_id, snapshot }],
+        } = await pool.query(
+          "SELECT op_id,snapshot FROM account_financial_handoffs WHERE account_id=$1 AND source_bay_id=$2 AND state='frozen'",
+          [payer, from],
+        );
+        const state = JSON.parse(snapshot);
+        expect(state.rows[table]).toBeDefined();
+        delete state.rows[table];
+        const text = JSON.stringify(state);
+        await pool.query(
+          "UPDATE account_financial_handoffs SET snapshot=$2,snapshot_hash=$3 WHERE op_id=$1",
+          [op_id, text, createHash("sha256").update(text).digest("hex")],
+        );
+        return op_id;
+      }
+
+      it("go with it, there and back, each of them once", async () => {
+        const { payer, change, needsApproval } = await funded();
+        const first = await approvalsAt("transfer-a", payer);
+        await move(payer, "transfer-c");
+        expect(await approvalsAt("transfer-c", payer)).toEqual(first);
+        expect(await needsApproval("20", 1)).toBe(false);
+        expect(await needsApproval("20", 2)).toBe(true);
+
+        // (the bay that was left keeps its retired copy, closed for writes)
+        await expect(
+          mockPools
+            .get("transfer-a")!
+            .query(`DELETE FROM ${APPROVALS} WHERE payer_account_id=$1`, [
+              payer,
+            ]),
+        ).rejects.toThrow("frozen or retired");
+
+        await change("5", 3, "approve");
+        const all = await approvalsAt("transfer-c", payer);
+        expect(all).toHaveLength(3);
+        await move(payer, "transfer-a");
+        expect(await approvalsAt("transfer-a", payer)).toEqual(all);
+        expect(await needsApproval("20", 1)).toBe(false);
+        expect(await needsApproval("10", 2)).toBe(false);
+        expect(await needsApproval("10", 3)).toBe(true);
+        expect(mockWarn).not.toHaveBeenCalled();
+      }, 60000);
+
+      it.each(["failed with a text without them", "was not tried yet"])(
+        "stayed behind in an older version's move, and the move back %s: the account comes back without them",
+        async (how) => {
+          const { payer, change, needsApproval } = await funded();
+          await move(payer, "transfer-c");
+          await mockPools
+            .get("transfer-c")!
+            .query(`DELETE FROM ${APPROVALS} WHERE payer_account_id=$1`, [
+              payer,
+            ]);
+          const text = how.startsWith("failed");
+          if (text) {
+            const op_id = await freezeWithout(payer, "transfer-a", APPROVALS);
+            await onBay("transfer-c", () => runAccountRehomeOperation(op_id));
+            expect(mockHomes.get(payer)).toBe("transfer-a");
+          } else await move(payer, "transfer-a");
+
+          expect(
+            await rowsAt("transfer-a", "compute_funding_pools", payer),
+          ).toHaveLength(1);
+          expect(await approvalsAt("transfer-a", payer)).toEqual([]);
+          // what was approved last still holds, by the pool's own columns
+          expect(await needsApproval("20", 1)).toBe(true);
+          expect(await needsApproval("10", 2)).toBe(false);
+          await change("9", 2, "within");
+          expect(mockWarn.mock.calls).toEqual([
+            [
+              expect.stringContaining("the payer has to approve again"),
+              { op_id: expect.any(String), approvals: 2 },
+            ],
+            ...(text
+              ? [
+                  [
+                    expect.stringContaining("taken as none"),
+                    { op_id: mockWarn.mock.calls[0][1].op_id },
+                  ],
+                ]
+              : []),
+          ]);
+        },
+        60000,
+      );
+
+      it("are the only table that a text may lack", async () => {
+        const payer = await account("transfer-a");
+        const op_id = await freezeWithout(
+          payer,
+          "transfer-c",
+          "compute_funding_grants",
+        );
+        await expect(
+          onBay("transfer-a", () => runAccountRehomeOperation(op_id)),
+        ).rejects.toThrow(
+          "Missing financial participant compute_funding_grants",
+        );
+        expect(mockHomes.get(payer)).toBe("transfer-a");
+      }, 60000);
+    });
   },
 );

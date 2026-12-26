@@ -432,6 +432,7 @@ export async function deleteFiles({
   }
 }
 
+// Throws if the listing was cut off, after deleting the matches it did find.
 export async function deleteMatchingFiles({
   path,
   filter,
@@ -449,7 +450,7 @@ export async function deleteMatchingFiles({
   if (!recursive) {
     options.push("-d", "1");
   }
-  const { stdout } = await fs().fd(path, { options });
+  const { stdout, truncated } = await fs().fd(path, { options });
   const paths = Buffer.from(stdout)
     .toString()
     .split("\n")
@@ -458,6 +459,12 @@ export async function deleteMatchingFiles({
     .filter(filter);
   if (paths.length > 0) {
     await deleteFiles({ paths });
+  }
+  if (truncated) {
+    // A partial list doesn't show which other files match.
+    throw Error(
+      "The search for files to remove was stopped early, so some may still be there.",
+    );
   }
   return paths;
 }

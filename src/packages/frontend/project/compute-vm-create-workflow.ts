@@ -241,6 +241,7 @@ export async function createVmWithHomeVolume({
     stop_after_minutes:
       values.stop_after_minutes === undefined ? 360 : values.stop_after_minutes,
     boot_disk_gb: values.boot_disk_gb,
+    ...(values.cloud_home ? { cloud_home: true } : {}),
     home_volume,
     expected_home_volume_funding_version,
     ssh_public_key: values.ssh_public_key,

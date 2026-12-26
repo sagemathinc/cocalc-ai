@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { appearancePalette } from "@cocalc/util/appearance-palette";
 import { ClaudeCredentialList } from "../claude-credential-list";
 
 const setClaudeSubscriptionInPool = jest.fn(async () => ({ updated: true }));
@@ -366,4 +367,103 @@ test("the pace line compares the most that lasts with the recent rate", () => {
   // Without a rate to compare with, there is nothing to pace against.
   expect(paceLine({ ...base, maxPerDay: 0.5 })).toBeUndefined();
   expect(paceLine(base)).toBeUndefined();
+});
+
+describe("a flagged subscription (Claude refused its sign-in)", () => {
+  const minute = 60_000;
+  const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const renderFlagged = (metadata: object) =>
+    render(
+      <ClaudeCredentialList
+        credentials={
+          credentials.map((row) =>
+            row.id === office
+              ? { ...row, metadata: { ...row.metadata, ...metadata } }
+              : row,
+          ) as any
+        }
+        value="subscription-pool"
+        loaded
+        onChange={() => {}}
+      />,
+    );
+  const mark = (extra: object = {}) => ({
+    claude_pool_refused: {
+      at: iso(minute),
+      since: iso(-60 * minute),
+      sign_in: null,
+      tries: 1,
+      ...extra,
+    },
+  });
+
+  it("says so in words, and Auto says how many it leaves out", () => {
+    renderFlagged(mark());
+    // Part of each option's accessible name: heard on moving through the list.
+    const row = screen.getByRole("radio", {
+      name: /office.*Flagged: Claude refused its sign-in.*Since at .*Auto leaves it out, and tries it again at .*Reconnecting it clears this/s,
+    });
+    expect(row).toBeTruthy();
+    expect(
+      screen.getByRole("radio", {
+        name: /Auto.*1 subscription is flagged and left out.*office/s,
+      }),
+    ).toBeTruthy();
+    // Its last known usage stays, after the flag.
+    const text = `${row.closest("label")!.textContent}`;
+    expect(text.indexOf("Flagged")).toBeGreaterThan(-1);
+    expect(text.indexOf("13%")).toBeGreaterThan(text.indexOf("Flagged"));
+    expect(screen.getByText(/1 of 1 subscription with room now/)).toBeTruthy();
+    expect(
+      screen.getByRole("radio", { name: /claude1/ }).closest("label")!
+        .textContent,
+    ).not.toMatch(/Flagged/);
+  });
+
+  it("says when it is being tried, is due, or is not in Auto", () => {
+    const text = (metadata: object) => {
+      const { container, unmount } = renderFlagged(metadata);
+      const result = `${container.textContent}`;
+      unmount();
+      return result;
+    };
+    expect(
+      text(mark({ trial: { turn: "t", until: iso(5 * minute) } })),
+    ).toContain("one conversation is trying it again now");
+    // Refused before any reading was reported: due, waiting for a turn.
+    expect(
+      text({ ...mark({ at: iso(-60 * minute) }), claude_usage: null }),
+    ).toContain("tries it again with one of the next turns");
+    const excluded = text({ ...mark(), claude_pool_excluded: true });
+    expect(excluded).toContain("Auto does not use it.");
+    expect(excluded).not.toContain("left out");
+  });
+
+  it("goes away after a reconnect, or when a try works", () => {
+    for (const metadata of [
+      { ...mark(), verified_at: iso(2 * minute) },
+      mark({ at: iso(-30 * minute) }), // its reading is newer
+    ]) {
+      const { container, unmount } = renderFlagged(metadata);
+      expect(container.textContent).not.toMatch(/Flagged|flagged/);
+      expect(container.textContent).toContain("13%");
+      unmount();
+    }
+  });
+
+  it.each(["light", "dark"] as const)(
+    "has readable text on its background (%s): at least 4.5 to 1",
+    (mode) => {
+      const luminance = (hex: string) =>
+        [1, 3, 5]
+          .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+          .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+          .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+      const { warning, warningBg } = appearancePalette(mode);
+      const [low, high] = [luminance(warning), luminance(warningBg)].sort(
+        (a, b) => a - b,
+      );
+      expect((high + 0.05) / (low + 0.05)).toBeGreaterThanOrEqual(4.5);
+    },
+  );
 });

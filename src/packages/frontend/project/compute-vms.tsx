@@ -180,6 +180,15 @@ function volumeSizeRules(provider: ManagedComputeProviderId) {
 import VmStopAfter from "./compute-vm-stop-after";
 import ComputeFundingSelect from "./compute-funding-select";
 import VmFundingStatus from "./compute-vm-funding-status";
+import {
+  CLOUD_DRIVE_STOPPED_NOTE,
+  cloudDriveOffer,
+  cloudDriveSummary,
+  DeleteWithCloudDrive,
+  hasCloudDrive,
+  HomeChoice,
+  withCloudDrive,
+} from "./compute-vm-cloud-drive";
 import { VmCloudHomeProblems, VmCloudHomeSaves } from "./compute-vm-cloud-home";
 import UnfundedDeletionDate, {
   UNFUNDED_DELETION_RULE,
@@ -292,7 +301,9 @@ function vmStoredRunningPriceEstimate(
             "The Windows Server license is charged only while this VM is running. It does not accrue while the VM is stopped.",
           ]
         : []),
-      "The persistent boot disk continues to cost money while the VM is stopped.",
+      hasCloudDrive(vm)
+        ? CLOUD_DRIVE_STOPPED_NOTE
+        : "The persistent boot disk continues to cost money while the VM is stopped.",
     ],
   );
 }
@@ -307,7 +318,9 @@ function vmStoredStoppedPriceEstimate(
   vm: ComputeVm,
 ): ProviderPriceEstimate | undefined {
   return storedPriceEstimate(vm.metadata?.billing?.stopped_rate, [
-    "Stopped VMs retain their persistent boot disk. Compute and Windows Server licensing do not accrue while stopped.",
+    hasCloudDrive(vm)
+      ? CLOUD_DRIVE_STOPPED_NOTE
+      : "Stopped VMs retain their persistent boot disk. Compute and Windows Server licensing do not accrue while stopped.",
   ]);
 }
 
@@ -489,6 +502,14 @@ export function VmCreateModal({
     : requestedProvider;
   const providerUi = getComputeVmProviderUi(provider);
   const hostCatalog = providerCatalog(catalog, provider);
+  const cloudOffer = recommendationMode
+    ? undefined
+    : cloudDriveOffer(catalog, {
+        provider,
+        operating_system: operatingSystem,
+        funding_source: draft.funding_source,
+      });
+  const cloudDrive = !!cloudOffer && !!draft.cloud_home;
   const knownProviders = catalog.providers.filter(
     (value) => findComputeVmProviderUi(value) != null,
   );
@@ -528,7 +549,7 @@ export function VmCreateModal({
     machine_type: draft.machine_type,
     provider_platform: draft.provider_platform,
     gpu_type: draft.gpu_type,
-    pricing_model: draft.pricing_model,
+    pricing_model: cloudDrive ? "on_demand" : draft.pricing_model,
     storage_mode: "persistent",
     disk_type: providerUi.capabilities.defaultVolumeDiskType,
     disk_gb: draft.boot_disk_gb,
@@ -562,7 +583,9 @@ export function VmCreateModal({
     pricingSettings,
   );
   const standardFallbackPrice =
-    draft.pricing_model === "spot" && draft.allow_on_demand_fallback
+    !cloudDrive &&
+    draft.pricing_model === "spot" &&
+    draft.allow_on_demand_fallback
       ? getProviderPriceEstimate(
           provider,
           hostCatalog,
@@ -590,7 +613,7 @@ export function VmCreateModal({
     (item) => item.key === "disk",
   );
   const maximumSpend =
-    draft.ttl_minutes && (standardFallbackPrice ?? price)
+    !cloudDrive && draft.ttl_minutes && (standardFallbackPrice ?? price)
       ? ((standardFallbackPrice ?? price)!.usd_per_hour * draft.ttl_minutes) /
         60
       : undefined;
@@ -615,6 +638,17 @@ export function VmCreateModal({
     form.setFieldsValue(patch);
     setDraft((current) => ({ ...current, ...patch }));
   };
+
+  // Where it is offered it is the choice, until another one is made, and nowhere else.
+  const cloudOffered = !!cloudOffer;
+  useEffect(() => {
+    if (!open) return;
+    const cloud_home =
+      cloudOffered && !initial.create_home_volume && !initial.home_volume;
+    form.setFieldValue("cloud_home", cloud_home);
+    setDraft((current) => ({ ...current, cloud_home }));
+    if (cloud_home) setUsePersistentHomeVolume(false);
+  }, [cloudOffered, form, initial, open]);
 
   useEffect(() => {
     if (
@@ -653,7 +687,7 @@ export function VmCreateModal({
     });
 
   const withResolvedSshKey = (values: VmDraft): VmDraft => ({
-    ...values,
+    ...withCloudDrive({ ...values, cloud_home: cloudDrive }),
     expected_home_volume_funding_version:
       selectedVolume?.funding_status?.funding_version,
     ssh_public_key:
@@ -767,7 +801,9 @@ export function VmCreateModal({
                           ? `new ${confirmedDraft.new_home_volume_size_gb} GB persistent volume`
                           : confirmedDraft.home_volume
                             ? `persistent volume ${confirmedDraft.home_volume}`
-                            : "boot disk"}
+                            : confirmedDraft.cloud_home && cloudOffer
+                              ? cloudDriveSummary(cloudOffer)
+                              : "boot disk"}
                       </Text>
                       <Text type="secondary">
                         The boot disk size cannot currently be changed after
@@ -1430,7 +1466,35 @@ export function VmCreateModal({
             <Form.Item name="home_volume" hidden>
               <Input />
             </Form.Item>
+            <Form.Item name="cloud_home" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
+            {cloudOffer && (
+              <HomeChoice
+                offer={cloudOffer}
+                value={
+                  cloudDrive
+                    ? "cloud"
+                    : usePersistentHomeVolume
+                      ? "volume"
+                      : "disk"
+                }
+                onChange={(kind) => {
+                  setUsePersistentHomeVolume(kind === "volume");
+                  patchDraft({
+                    cloud_home: kind === "cloud",
+                    home_volume: undefined,
+                    create_home_volume: kind === "volume",
+                    new_home_volume_size_gb: normalizedVolumeSizeGb(
+                      provider,
+                      draft.new_home_volume_size_gb,
+                    ),
+                  });
+                }}
+              />
+            )}
             <Form.Item
+              hidden={!!cloudOffer}
               style={{ marginBottom: usePersistentHomeVolume ? 8 : 16 }}
             >
               <Checkbox
@@ -1635,9 +1699,10 @@ export function VmCreateModal({
                 </Text>
               )}
               <Text type="secondary">
-                The persistent boot disk continues to cost money while the VM is
-                stopped. Public Internet egress costs{" "}
-                {egressPriceLabel(provider)}
+                {cloudDrive
+                  ? CLOUD_DRIVE_STOPPED_NOTE
+                  : "The persistent boot disk continues to cost money while the VM is stopped."}{" "}
+                Public Internet egress costs {egressPriceLabel(provider)}
                 {!providerUi.capabilities.egressBilled
                   ? "."
                   : draft.funding_mode === "site-funded"
@@ -1683,6 +1748,7 @@ export function VmCreateModal({
                   <Flex gap={12} wrap>
                     {/* a capacity picker chooses the pricing model itself */}
                     {providerUi.placementPicker === "fields" &&
+                      !cloudDrive &&
                       providerUi.capabilities.supportsSpot && (
                         <Form.Item
                           name="pricing_model"
@@ -1710,7 +1776,7 @@ export function VmCreateModal({
                           </Radio.Group>
                         </Form.Item>
                       )}
-                    {!recommendationMode && (
+                    {!recommendationMode && !cloudDrive && (
                       <Form.Item
                         name="ttl_minutes"
                         label="Optional deletion deadline"
@@ -1734,18 +1800,26 @@ export function VmCreateModal({
                       </Form.Item>
                     )}
                   </Flex>
-                  {!recommendationMode && draft.pricing_model === "spot" && (
-                    <Form.Item
-                      name="allow_on_demand_fallback"
-                      valuePropName="checked"
-                    >
-                      <Checkbox>
-                        Automatically restart interrupted Spot VMs. If Spot
-                        remains unavailable, use Standard capacity for up to 24
-                        hours and keep retrying Spot.
-                      </Checkbox>
-                    </Form.Item>
+                  {cloudDrive && (
+                    <Text type="secondary">
+                      A VM with a cloud drive uses Standard pricing and has no
+                      deletion deadline. Let it stop by itself instead.
+                    </Text>
                   )}
+                  {!recommendationMode &&
+                    !cloudDrive &&
+                    draft.pricing_model === "spot" && (
+                      <Form.Item
+                        name="allow_on_demand_fallback"
+                        valuePropName="checked"
+                      >
+                        <Checkbox>
+                          Automatically restart interrupted Spot VMs. If Spot
+                          remains unavailable, use Standard capacity for up to
+                          24 hours and keep retrying Spot.
+                        </Checkbox>
+                      </Form.Item>
+                    )}
                   {!recommendationMode && (
                     <>
                       <Divider />
@@ -2340,7 +2414,8 @@ function VmTtlModal({
           type="error"
           title={
             <>
-              Your account can't pay for this VM. It and its boot disk will be
+              Your account can't pay for this VM. It and its{" "}
+              {vm && hasCloudDrive(vm) ? "cloud drive" : "boot disk"} will be
               deleted <TimeAgo date={unfundedAt} click_to_toggle={false} />,
               whatever deadline you set.
             </>
@@ -2476,7 +2551,11 @@ function VmMachineTypeModal({
         showIcon
         type="info"
         title={`This VM remains in ${vm.zone ?? vm.region}`}
-        description="The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
+        description={
+          hasCloudDrive(vm)
+            ? "Its files come from its cloud drive at the next start."
+            : "The persistent boot disk contains the VM's data and is tied to this location. Changing location requires a separate disk-migration workflow."
+        }
         style={{ marginBottom: 16 }}
       />
       <Flex align="center" justify="space-between" gap={12}>
@@ -2684,7 +2763,10 @@ export function VmDetailsModal({
               ? "Windows Server 2022"
               : vm.operating_system_version || "Linux"}
             {" · "}
-            {vm.boot_disk_gb} GB boot disk
+            {vm.boot_disk_gb} GB{" "}
+            {hasCloudDrive(vm)
+              ? "disk while it runs, and a cloud drive for /home/user"
+              : "boot disk"}
           </div>
           <div>
             <Text strong>{hourlyPrice(vm)}</Text>
@@ -3556,12 +3638,15 @@ export function ProjectComputeVms({
     }
   };
 
+  const [deleteDriveVm, setDeleteDriveVm] = useState<ComputeVm>();
   const deleteVm = async (vm: ComputeVm) => {
     setError(undefined);
     try {
       const completed = await runFreshAuthAction(async () => {
         await webapp_client.conat_client.hub.compute.deleteVm({
           id_or_name: vm.id,
+          // (its dialog said so)
+          ...(hasCloudDrive(vm) ? { delete_home: true } : {}),
           idempotency_key: uuid(),
           browser_id: webapp_client.browser_id,
         });
@@ -4209,8 +4294,9 @@ export function ProjectComputeVms({
                       : ""}
                   </Text>
                   <Text type="secondary">
-                    The boot disk remains billable while stopped and cannot
-                    currently be enlarged after creation.
+                    {hasCloudDrive(vm)
+                      ? CLOUD_DRIVE_STOPPED_NOTE
+                      : "The boot disk remains billable while stopped and cannot currently be enlarged after creation."}
                   </Text>
                 </Space>
               }
@@ -4494,7 +4580,11 @@ export function ProjectComputeVms({
                     },
                     {
                       key: "pricing-model",
-                      disabled: vm.state !== "stopped",
+                      // (a cloud drive rules out Spot, and a deletion deadline)
+                      disabled:
+                        vm.state !== "stopped" ||
+                        (hasCloudDrive(vm) &&
+                          vm.desired_pricing_model !== "spot"),
                       label:
                         vm.state === "stopped"
                           ? vm.desired_pricing_model === "spot"
@@ -4504,6 +4594,7 @@ export function ProjectComputeVms({
                     },
                     {
                       key: "deadline",
+                      disabled: hasCloudDrive(vm) && !vm.expires_at,
                       label: vm.expires_at
                         ? "Change deletion deadline"
                         : "Set deletion deadline",
@@ -4551,6 +4642,8 @@ export function ProjectComputeVms({
                       openSimilar(vm);
                     } else if (key === "funding") {
                       changeVmFunding(vm);
+                    } else if (key === "delete" && hasCloudDrive(vm)) {
+                      setDeleteDriveVm(vm);
                     } else if (key === "delete") {
                       Modal.confirm({
                         title: `Delete ${vm.name}?`,
@@ -4861,6 +4954,13 @@ export function ProjectComputeVms({
         accountId={accountId}
         accountMode={accountMode}
       />
+      {deleteDriveVm && (
+        <DeleteWithCloudDrive
+          vm={deleteDriveVm}
+          onDelete={deleteVm}
+          onClose={() => setDeleteDriveVm(undefined)}
+        />
+      )}
       <VmCloudHomeProblems
         vms={rows}
         accountId={accountId}
