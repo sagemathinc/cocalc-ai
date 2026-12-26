@@ -905,6 +905,7 @@ describe("saving", () => {
       expect(await saveCloudHome(server, trigger)).toEqual({
         kind: "failed",
         message: expect.stringMatching(/tidied up.*saved again soon/),
+        changed_meanwhile: true,
       });
     }
     const v = await volumeOf(vm);

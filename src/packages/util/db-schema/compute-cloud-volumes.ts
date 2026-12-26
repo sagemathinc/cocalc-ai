@@ -422,7 +422,19 @@ Table({
     },
     retention_error: {
       type: "string",
-      desc: "Why the last one failed (a fixed word, never sb-cloud's text). Null after a good one.",
+      desc: "Why the last one failed, or removed nothing (a fixed word, never sb-cloud's text). Null after a good one.",
+    },
+    retention_removal_began: {
+      type: "timestamp",
+      desc: "When a clean-up was last allowed to remove something. A save that goes on at that moment can be refused because of it.",
+    },
+    retention_removal_ended: {
+      type: "timestamp",
+      desc: "When that removal ended. Null while it goes on, or if its hub died.",
+    },
+    retention_removal_excused: {
+      type: "boolean",
+      desc: "A stop's try to save that was refused because of that removal was given back: there is one such try for each removal.",
     },
     retention_blocked: {
       type: "string",

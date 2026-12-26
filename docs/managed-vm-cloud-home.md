@@ -881,19 +881,43 @@ is used only if it says exactly the last 3 saves, a grace of at least 48 hours a
 too: which one it has is recorded at its start (`sb_cloud_build`). A server with another
 build is left alone until the VM's next start.
 
+The answer doesn't say everything: a build from before commit `a2b47a2df0` of sb-cloud must
+never be pinned on a site that cleans up, because a save beside a clean-up isn't safe with it.
+A person has to look at that when a build is pinned.
+
+**Memory.** Each run reads the index of a volume, which a VM can write, and no limit of
+sb-cloud's own holds the memory it uses. So both `look` and `yes` are only for a site whose
+`COCALC_SB_CLOUD_SANDBOX` gives each run a limit of memory in use. Without one the setting
+stays `no`.
+
+**All workers of a site have to be new** before it is set to `yes`: an older one takes a save
+that a clean-up made fail for one by somebody else, and waits for an operator. Before going
+back to an older version, set it to `no`, and wait until no volume has a `retention_run_id`.
+
 **Which volumes.** Those of a VM that runs and has restored its `/home`, or of one that is
-stopped or deleted. One whose start, stop or last save isn't clear, or whose server is held,
-is left alone. Right before anything is removed, the newest version in R2 must be the save
-that the hub recorded last, else the volume's turn is 3 hours later. A save that was made
-meanwhile makes the clean-up stop, and a clean-up can make a save fail once: it is tried again
-after 5 minutes.
+stopped or deleted. One whose start, stop or last save isn't clear, whose saves wait for an
+operator, or whose server is held, is left alone. Right before anything is removed, the
+newest version in R2 must be the save that the hub recorded last, and no save may be under
+way, else the volume's turn is 3 hours later. A save that was made meanwhile makes the
+clean-up stop.
+
+**What it does to saves.** One that begins during a clean-up can fail once: it is tried again
+after 5 minutes. If that is the last save of a stop that nobody pays for, it gets one more
+whole try, with the time and the money that the failed one took, but no more than a stop may
+use (`giveBackTry`). The hub decides that by what it has recorded itself
+(`retention_removal_began`, `retention_removal_ended`), not by what the server says, and only
+once for each clean-up. What a save that failed had sent stays in the storage, and is charged:
+the next one uses it again if it comes from the same server within 36 hours, and the clean-up
+doesn't remove the rest. (`sb-cloud prune --reclaim` would; the hub doesn't run it yet.)
 
 **One run at a time.** A hub claims a volume for 4 hours (`retention_run_id`,
 `retention_next_at`), longer than a run can take, and a run ends with its hub.
 If a run was killed, sb-cloud can refuse others for up to 6 hours (`lease-held`). That passes
 by itself: never remove its lock.
 
-**When it fails.** It is tried again after 3 hours; `retention_error` says why, in one word.
+**When it fails.** It is tried again after 3 hours; `retention_error` says why, in one word,
+also if it only wasn't the time for it. If it had begun to remove something, the event
+`cloud_home_retention_failed` says so (`removed: "in part"`).
 Nothing depends on it: the volume only takes more room. Admins get a list once a day of what
 wasn't cleaned up for 3 days, with the reason of each. One failure isn't tried again:
 `history-orphaned`, more of the history than usual isn't reached from the newest version. A

@@ -466,6 +466,8 @@ export const elapse = (vm: { id: string }, ms: number) => {
     "last_push_at",
     "last_restore_at",
     "unpaid_counted_at",
+    "retention_removal_began",
+    "retention_removal_ended",
   ];
   const set = columns.map((c) => `${c} = ${c} - interval '${ms} milliseconds'`);
   return setVolume(vm, set.join(", "));

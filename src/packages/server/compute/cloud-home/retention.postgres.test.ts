@@ -347,6 +347,12 @@ describe("which volumes", () => {
     ["it is being deleted", DELETING],
     ["its owner began with an empty folder", "emptied_at=NOW()"],
     ["a person has to look first", "retention_blocked='history-orphaned'"],
+    ["an operator has to look at its saves", "save_waits_for='operator'"],
+    ["a save is under way", "push_started_at=NOW()"],
+    [
+      "nobody knows how the last save ended",
+      "push_started_at=NOW() - interval '65 minutes', last_push_at=NOW() - interval '80 minutes'",
+    ],
     ["its server is held", `server_hold='{"instance": "x"}'`],
     ["its server may be restoring", `restore_grant='{"instance": "x"}'`],
     ["its server didn't answer", `no_answer='{"instance": "x"}'`],
@@ -415,6 +421,16 @@ describe("which volumes", () => {
   test.each([
     ["its VM runs", "state='ready'", "state='ready'"],
     [
+      "its last save ended, and its owner has to repair something",
+      "push_started_at=NOW() - interval '2 minutes', last_push_error_at=NOW() - interval '1 minute', save_waits_for='owner'",
+      "state='ready'",
+    ],
+    [
+      "the last save can't go on any more",
+      "push_started_at=NOW() - interval '71 minutes'",
+      "state='ready'",
+    ],
+    [
       "its server has an earlier build that also may",
       `sb_cloud_build=sb_cloud_build || '{"sha256": "${OTHER_BUILD}"}'`,
       "state='ready'",
@@ -466,11 +482,12 @@ describe("a save", () => {
     ]) {
       says = () => exited(0, report(false, head));
       await due(id);
-      expect(await cleanUp()).toEqual([{ id, kind: "not-now" }]);
+      const why = "other-version";
+      expect(await cleanUp()).toEqual([{ id, kind: "not-now", why }]);
       expect(await hours(id)).toBe(3);
+      expect((await row(id)).retention_error).toBe(why);
     }
     expect(removed).toEqual([]);
-    expect((await row(id)).retention_error).toBeNull();
     expect(await auditActions(id)).toEqual([]);
   });
 
@@ -479,17 +496,108 @@ describe("a save", () => {
     says = async () => {
       await setVolume(id, "head_generation=8");
     };
-    expect(await cleanUp()).toEqual([{ id, kind: "not-now" }]);
+    expect(await cleanUp()).toEqual([
+      { id, kind: "not-now", why: "other-version" },
+    ]);
     expect(removed).toEqual([]);
+  });
+
+  test("that begins while the hub looks: it isn't disturbed", async () => {
+    const { id } = await saved();
+    says = async () => {
+      await setVolume(id, "push_started_at=NOW()");
+    };
+    expect(await cleanUp()).toEqual([
+      { id, kind: "not-now", why: "save-under-way" },
+    ]);
+    expect(removed).toEqual([]);
+    expect((await row(id)).retention_removal_began).toBeNull();
   });
 
   test("that comes before the removal: sb-cloud refuses, and it is no failure", async () => {
     const { id } = await saved();
     says = ({ apply }) =>
       apply ? exited(3, { error: "stale", head: HEAD }) : undefined;
-    expect(await cleanUp()).toEqual([{ id, kind: "not-now" }]);
-    expect((await row(id)).retention_error).toBeNull();
+    expect(await cleanUp()).toEqual([
+      { id, kind: "not-now", why: "save-came-first" },
+    ]);
+    expect(await auditActions(id)).toEqual([]);
     expect(await hours(id)).toBe(3);
+  });
+
+  test("that comes in the middle of it: what was removed is recorded", async () => {
+    const { id, vm } = await saved();
+    says = ({ apply }) =>
+      apply ? exited(3, { ...report(true), error: "stale" }) : undefined;
+    const why = "save-came-first";
+    const numbers = { kept: 3, forgotten: 6, unused_bytes: 40 };
+    expect(await cleanUp()).toMatchObject([
+      { id, kind: "failed", why, numbers },
+    ]);
+    expect(await events(id, "cloud_home_retention_failed")).toEqual([
+      expect.objectContaining({
+        vm_id: vm,
+        why,
+        removed: "in part",
+        ...numbers,
+      }),
+    ]);
+    expect((await row(id)).retention_last_at).toBeNull();
+  });
+});
+
+describe("before something is removed", () => {
+  test("the hub records that it begins, and then that it has ended", async () => {
+    const { id } = await saved("retention_removal_excused=TRUE");
+    const seen: any[] = [];
+    says = async () => {
+      seen.push(await row(id));
+    };
+    await cleanUp();
+    expect(seen.map((v) => v.retention_removal_began != null)).toEqual([
+      false,
+      true,
+    ]);
+    expect(seen[1]).toMatchObject({
+      retention_removal_ended: null,
+      retention_removal_excused: false,
+    });
+    const v = await row(id);
+    expect(v.retention_removal_began).toEqual(seen[1].retention_removal_began);
+    expect(v.retention_removal_ended.valueOf()).toBeGreaterThanOrEqual(
+      v.retention_removal_began.valueOf(),
+    );
+  });
+
+  test("all is asked again, once the credential is there", async () => {
+    const { id } = await saved();
+    expect(
+      await cleanUp({
+        mint: (async (opts: any) => {
+          if (opts.permission === "object-read-write") {
+            await setVolume(id, DELETING);
+          }
+          return await deps.mint!(opts);
+        }) as any,
+      }),
+    ).toEqual([{ id, kind: "not-now", why: "changed-meanwhile" }]);
+    expect(runs).toHaveLength(1);
+    expect(removed).toEqual([]);
+    // (that credential is ended, too)
+    expect(retired).toHaveLength(2);
+    expect((await row(id)).retention_removal_began).toBeNull();
+  });
+
+  test("the removal of a hub that died has an end", async () => {
+    const { id } = await saved(
+      "retention_removal_began=NOW() - interval '5 hours'",
+    );
+    mode = "look";
+    await cleanUp();
+    const v = await row(id);
+    expect(
+      v.retention_removal_ended.valueOf() - v.retention_removal_began.valueOf(),
+    ).toBe(2 * 3600_000);
   });
 });
 
@@ -606,7 +714,9 @@ describe("one run at a time", () => {
     const after = await row(id);
     // the first one was only slow: it removes nothing, and changes nothing of the row
     finish();
-    expect(await first).toEqual([{ id, kind: "not-now" }]);
+    expect(await first).toEqual([
+      { id, kind: "not-now", why: "changed-meanwhile" },
+    ]);
     expect(removed).toEqual([id]);
     expect(await row(id)).toEqual(after);
   });
@@ -638,13 +748,15 @@ describe("the daily message to admins", () => {
       await saved("retention_blocked='history-orphaned'"),
     ];
     const starts = await saved(OLD);
+    const other = await saved(`${OLD}, retention_error='other-version'`);
+    const early = await saved(`${OLD}, retention_error='save-came-first'`);
     await setVm(starts.vm, "state='starting'");
     // these are fine, or not this bay's
     await saved();
     await saved(`${OLD}, retention_last_at=NOW() - interval '71 hours'`);
     await saved(`${OLD}, owning_bay_id='bay-1'`);
     await saved(`${OLD}, ${DELETING}`);
-    expect(await alert()).toBe(7);
+    expect(await alert()).toBe(9);
     const [{ body }] = messages();
     const lines = body.split("\n").filter((line) => line.startsWith("- "));
     expect(lines[0]).toBe(
@@ -658,6 +770,8 @@ describe("the daily message to admins", () => {
         `- ${build.id}: its server has another build of sb-cloud: it changes at the next start`,
         `- ${waits.id}: its turn has not come`,
         `- ${starts.id}: its VM is starting or stopping`,
+        `- ${other.id}: when it was tried last, its newest version isn't the last save that is recorded`,
+        `- ${early.id}: when it was tried last, a save came first`,
       ].sort(),
     );
     // once a day, though the list changes

@@ -9,6 +9,11 @@
 // it has such a build too, so the build is recorded when it is installed.
 
 import getLogger from "@cocalc/backend/logger";
+import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import {
+  cloudHomeCleanup,
+  type CloudHomeCleanup,
+} from "@cocalc/util/consts/cloud-home-cleanup";
 import { hubSbCloudSandbox, spawnHubSbCloud } from "./hub-run";
 import { pinnedSbCloudBinary, sbCloudBinaryPath } from "./sb-cloud-binary";
 import { updateCloudVolumeIf, type ServerBuild } from "./volumes";
@@ -50,6 +55,12 @@ export function keepsLastSaves(stdout: string): boolean {
     Array.isArray(cli_flags) &&
     cli_flags.includes(FLAG)
   );
+}
+
+/** The site setting managed_vm_home_cleanup. */
+export async function cleanupSetting(): Promise<CloudHomeCleanup> {
+  const settings = (await getServerSettings()) as Record<string, unknown>;
+  return cloudHomeCleanup(settings.managed_vm_home_cleanup);
 }
 
 // by sha256
@@ -109,7 +120,10 @@ export async function recordServerBuild(
     const build: ServerBuild = {
       instance,
       sha256,
-      cleans_up: await buildCanCleanUp(sha256),
+      // (Not asked for while nothing is cleaned up: a start would have to wait for it.
+      //  Once that is turned on, this server is left alone if the hub has another build.)
+      cleans_up:
+        (await cleanupSetting()) !== "no" && (await buildCanCleanUp(sha256)),
     };
     await updateCloudVolumeIf(
       { id, instance },

@@ -13,6 +13,7 @@ jest.mock("./sb-cloud-binary", () => ({
   sbCloudBinaryPath: () => "/opt/sb-cloud",
 }));
 
+import * as serverSettings from "@cocalc/database/settings/server-settings";
 import {
   FAKE_BUILD,
   firstServer,
@@ -50,10 +51,15 @@ const exited = (stdout: string, exit_code = 0): HubSbCloudResult => ({
   stdout,
   stdout_cut: false,
 });
+const site = (managed_vm_home_cleanup: string) =>
+  jest
+    .spyOn(serverSettings, "getServerSettings")
+    .mockResolvedValue({ managed_vm_home_cleanup } as any);
 beforeEach(() => {
   mockPinned = FAKE_BUILD;
   process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED = "1";
   forgetBuildAnswers();
+  site("look");
 });
 afterEach(() => {
   delete process.env.COCALC_SB_CLOUD_ALLOW_UNSANDBOXED;
@@ -160,6 +166,11 @@ describe("a server's build", () => {
       cleans_up: true,
     };
     expect((await volumeOf(vm)).sb_cloud_build).toEqual(first);
+    // (it isn't asked for by a start if the site doesn't clean up)
+    site("no");
+    await recordServerBuild(id, server.instance, FAKE_BUILD);
+    expect((await volumeOf(vm)).sb_cloud_build?.cleans_up).toBe(false);
+    site("yes");
     // the next server has one that can't
     const next = await nextServer(vm, volume);
     mockPinned = "e".repeat(64);

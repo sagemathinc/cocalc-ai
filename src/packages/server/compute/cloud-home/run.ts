@@ -987,7 +987,9 @@ export type SaveOutcome =
   /** The push worked, but the hub couldn't check it. Not a save, not a failure. The
    * next save, at the usual time, confirms this one too. */
   | { kind: "unconfirmed" }
-  | { kind: "failed"; message: string }
+  /** `changed_meanwhile`: it was refused because the volume had changed, though nobody else
+   * is known to have saved */
+  | { kind: "failed"; message: string; changed_meanwhile?: true }
   /** an operator has to act first (save_waits_for): nothing was tried, which a final save
    * always is. It doesn't mean that there is nothing to save */
   | { kind: "waiting" }
@@ -1088,7 +1090,10 @@ export async function saveCloudHome(
         const other = await otherSaveSince(start, volume, readHead);
         if (other !== "yes") {
           // (tried again like any failure that may pass: nothing was saved over)
-          return await fail(CHANGED_MEANWHILE[other], null);
+          const failed = await fail(CHANGED_MEANWHILE[other], null);
+          return failed.kind === "failed"
+            ? { ...failed, changed_meanwhile: true }
+            : failed;
         }
       }
       return await fail(explain(outcome), saveWaitsFor(outcome));

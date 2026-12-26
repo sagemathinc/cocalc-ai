@@ -333,6 +333,60 @@ export function unpaidTryTime(
   return { ms: left, extra: false };
 }
 
+/** The longest that a removal can go on, if nobody recorded its end: its hub died. */
+export const REMOVAL_MAX_MS = 2 * 60 * MINUTE;
+
+/** Whether the last push, which was refused, overlapped with a removal by the hub's own
+ * clean-up, and no try was given back for that removal yet. That the volume had changed is
+ * what the server says, and its owner is root there: so what the hub has recorded decides,
+ * all of it by the database's clock. */
+export function refusedByCleanUp(
+  v: Pick<
+    CloudVolume,
+    | "push_instance"
+    | "push_started_at"
+    | "last_push_error_at"
+    | "retention_removal_began"
+    | "retention_removal_ended"
+    | "retention_removal_excused"
+  >,
+  instance: string,
+): boolean {
+  const began = v.retention_removal_began?.valueOf();
+  const from = v.push_started_at?.valueOf();
+  const to = v.last_push_error_at?.valueOf();
+  if (began == null || from == null || to == null) return false;
+  const ended = v.retention_removal_ended?.valueOf() ?? began + REMOVAL_MAX_MS;
+  return (
+    !v.retention_removal_excused &&
+    v.push_instance === instance &&
+    began <= to &&
+    ended >= from
+  );
+}
+
+/** One try of a stop didn't count: `v` with its time counted, `before` as it was when the
+ * try began. The next one is due at once and is like that one, also if it was the day's
+ * extra try. No more is given back than one stop may use. */
+export function giveBackTry(
+  v: Pick<CloudVolume, "unpaid_day" | "unpaid_ms" | "unpaid_usd">,
+  before: Pick<
+    CloudVolume,
+    "unpaid_day" | "unpaid_ms" | "unpaid_usd" | "unpaid_try_day"
+  >,
+) {
+  const sameDay = v.unpaid_day === before.unpaid_day;
+  const used_ms = v.unpaid_ms - (sameDay ? before.unpaid_ms : 0);
+  const used_usd = v.unpaid_usd - (sameDay ? before.unpaid_usd : 0);
+  return {
+    unpaid_ms: v.unpaid_ms - Math.min(used_ms, UNPAID_MAX_MS),
+    unpaid_usd: v.unpaid_usd - Math.min(used_usd, UNPAID_MAX_USD),
+    unpaid_try_day: before.unpaid_try_day,
+    stop_attempt_at: null,
+    retention_removal_excused: true,
+  };
+}
+
 /** What to do about a server that is to be deleted and whose /home isn't saved yet:
  * try to save it, stop, or wait (without a time: until an operator has repaired it, or the
  * owner has agreed). It stops only if nobody pays for it, and then what isn't saved is given up. */

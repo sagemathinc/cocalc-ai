@@ -11,8 +11,10 @@ import {
   countUnpaidTime,
   endUnpaidTime,
   finalSaveStep,
+  giveBackTry,
   lastGoodSaveAt,
   nextSaveAt,
+  refusedByCleanUp,
   saveRequested,
   SAVE_OVERDUE_MS,
   saveWaitsFor,
@@ -281,6 +283,68 @@ describe("what the owner is told", () => {
     expect(
       lastGoodSaveAt({ last_push_at, last_restore_at, head_generation: 4 }),
     ).toEqual(at(3));
+  });
+});
+
+describe("a save that was refused because of the hub's own clean-up", () => {
+  const refused = {
+    push_instance: "vm:g1",
+    push_started_at: at(10),
+    last_push_error_at: at(20),
+    retention_removal_began: at(5),
+    retention_removal_ended: at(12),
+    retention_removal_excused: false,
+  };
+  test.each([
+    ["it was under way when the push began", {}, true],
+    ["it began during the push", { retention_removal_began: at(15) }, true],
+    ["it goes on", { retention_removal_ended: null }, true],
+    ["there was none", { retention_removal_began: null }, false],
+    ["it had ended before", { retention_removal_ended: at(9) }, false],
+    [
+      "it began after it",
+      { retention_removal_began: at(21), retention_removal_ended: null },
+      false,
+    ],
+    [
+      "its hub died long ago",
+      { retention_removal_began: at(-111), retention_removal_ended: null },
+      false,
+    ],
+    ["a try was given back", { retention_removal_excused: true }, false],
+    ["it was another server's push", { push_instance: "vm:g0" }, false],
+  ])("%s", (_, more, expected) => {
+    expect(refusedByCleanUp({ ...refused, ...more }, "vm:g1")).toBe(expected);
+  });
+
+  test("what its try used is given back, and no more than a stop may use", () => {
+    const before = {
+      unpaid_day: "2026-01-01",
+      unpaid_ms: 10 * 60_000,
+      unpaid_usd: 1,
+      unpaid_try_day: null,
+    };
+    const after = (minutes: number, usd: number, unpaid_day = "2026-01-01") =>
+      giveBackTry(
+        { unpaid_day, unpaid_ms: minutes * 60_000, unpaid_usd: usd },
+        before,
+      );
+    expect(after(40, 4)).toEqual({
+      unpaid_ms: 10 * 60_000,
+      unpaid_usd: 1,
+      unpaid_try_day: null,
+      stop_attempt_at: null,
+      retention_removal_excused: true,
+    });
+    expect(after(100, 21)).toMatchObject({
+      unpaid_ms: 40 * 60_000,
+      unpaid_usd: 16,
+    });
+    // (nothing was counted on this day before it)
+    expect(after(30, 3, "2026-01-02")).toMatchObject({
+      unpaid_ms: 0,
+      unpaid_usd: 0,
+    });
   });
 });
 
