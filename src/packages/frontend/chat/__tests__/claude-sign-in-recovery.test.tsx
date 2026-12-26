@@ -1,8 +1,10 @@
 /** @jest-environment jsdom */
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { clearClaudeCredentialsForTests } from "../claude-payment-status";
 import {
   ClaudeSignInRecovery,
+  claudeTurnResumesItself,
   isClaudeSignInExpired,
 } from "../claude-sign-in-recovery";
 
@@ -16,6 +18,19 @@ jest.mock("../claude-subscription-connect", () => ({
     </div>
   ),
 }));
+
+let rows: any[] = [];
+jest.mock("@cocalc/frontend/webapp-client", () => ({
+  webapp_client: {
+    conat_client: {
+      hub: { system: { listExternalCredentials: async () => rows } },
+    },
+  },
+}));
+beforeEach(() => {
+  rows = [];
+  clearClaudeCredentialsForTests();
+});
 
 const failure =
   "Failed to authenticate: OAuth session expired and could not be refreshed\n\nACP harness failed: Claude could not process this message. Check the agent activity before trying again. (ACP session/prompt, code -32603)";
@@ -80,4 +95,55 @@ test("without a retryable request it asks to send again", async () => {
     "Send your request again",
   );
   expect(screen.queryByRole("button", { name: "Retry request" })).toBeNull();
+});
+
+test("a turn that resumes by itself is not offered for sending again", async () => {
+  const thread = [
+    { message_id: "user-1", history: [{ content: "do it" }] },
+    {
+      message_id: "recovery-1",
+      parent_message_id: "assistant-1",
+      history: [{ content: "System recovery: Conversation paused ..." }],
+    },
+  ];
+  expect(claudeTurnResumesItself(thread, "assistant-1")).toBe(true);
+  expect(claudeTurnResumesItself(thread, "assistant-0")).toBe(false);
+  expect(claudeTurnResumesItself(undefined, "assistant-1")).toBe(false);
+  render(
+    <ClaudeSignInRecovery
+      projectId="00000000-0000-4000-8000-000000000001"
+      threadKey="thread-1"
+      credentialId="credential-1"
+      details={failure}
+      onRetry={async () => {}}
+      resumesItself={() => claudeTurnResumesItself(thread, "assistant-1")}
+    />,
+  );
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Reconnect Claude" }));
+  expect(screen.getByRole("status").textContent).toContain(
+    "resumes on its own",
+  );
+  expect(screen.queryByRole("button", { name: "Retry request" })).toBeNull();
+});
+
+test("names the subscription to reconnect", async () => {
+  rows = [
+    { id: "credential-0", metadata: { label: "other" } },
+    { id: "credential-1", metadata: { label: "claude1@example.com" } },
+  ];
+  render(
+    <ClaudeSignInRecovery
+      projectId="00000000-0000-4000-8000-000000000001"
+      threadKey="thread-1"
+      credentialId="credential-1"
+      details={failure}
+    />,
+  );
+  expect(
+    await screen.findByText(
+      "Claude refused the sign-in of claude1@example.com.",
+    ),
+  ).toBeTruthy();
 });

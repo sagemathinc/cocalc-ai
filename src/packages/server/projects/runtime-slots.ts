@@ -459,6 +459,7 @@ export async function heartbeatProjectRuntimeSlotLocal({
   host_id,
   ttl_ms,
   metadata,
+  runtime_generation,
   client,
 }: {
   sponsor_account_id: string;
@@ -467,6 +468,9 @@ export async function heartbeatProjectRuntimeSlotLocal({
   host_id?: string | null;
   ttl_ms?: number;
   metadata?: Record<string, unknown>;
+  // Which run of the project the slot is for.  Without it the slot belongs to
+  // no particular run, and only a stop or its expiry ends it.
+  runtime_generation?: number;
   client?: PoolClient;
 }): Promise<boolean> {
   const pool = client ?? getPool();
@@ -477,7 +481,8 @@ export async function heartbeatProjectRuntimeSlotLocal({
              host_id=COALESCE($4, host_id),
              heartbeat_at=NOW(),
              expires_at=$5,
-             metadata=COALESCE($6, metadata, '{}'::jsonb)
+             metadata=(COALESCE($6::jsonb, metadata, '{}'::jsonb) - 'runtime_generation')
+               || jsonb_strip_nulls(jsonb_build_object('runtime_generation', $8::bigint))
        WHERE sponsor_account_id=$1
          AND project_id=$2
          AND state = ANY($7)
@@ -496,6 +501,7 @@ export async function heartbeatProjectRuntimeSlotLocal({
       expirationDate(ttl_ms),
       metadata ?? null,
       ACTIVE_SLOT_STATES,
+      state === "running" ? (runtime_generation ?? null) : null,
     ],
   );
   const released = (rowCount ?? 0) > 0;
@@ -559,7 +565,17 @@ export async function heartbeatProjectRuntimeSlotsBatchLocal({
         state=EXCLUDED.state,
         heartbeat_at=NOW(),
         expires_at=EXCLUDED.expires_at,
-        metadata=EXCLUDED.metadata
+        -- A slot that keeps running keeps the run it is for.  This never sets
+        -- the run: what was read about the project can be older than the slot.
+        metadata=(EXCLUDED.metadata - 'runtime_generation')
+          || CASE
+            WHEN project_runtime_slots.state='running' AND EXCLUDED.state='running'
+              THEN jsonb_strip_nulls(jsonb_build_object(
+                'runtime_generation',
+                project_runtime_slots.metadata->'runtime_generation'
+              ))
+            ELSE '{}'::jsonb
+          END
     `,
     [JSON.stringify(payload), expirationDate(ttl_ms)],
   );
@@ -589,6 +605,36 @@ export async function releaseProjectRuntimeSlotLocal({
          AND state = ANY($4)
     `,
     [sponsor_account_id, project_id, state, ACTIVE_SLOT_STATES],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+// Release the slot of one run of the project, which ended by itself.  A slot
+// that a later start has taken, or whose run isn't known, is left alone.
+export async function releaseEndedProjectRuntimeSlotLocal({
+  sponsor_account_id,
+  project_id,
+  runtime_generation,
+  client,
+}: {
+  sponsor_account_id: string;
+  project_id: string;
+  runtime_generation: number;
+  client?: PoolClient;
+}): Promise<boolean> {
+  const pool = client ?? getPool();
+  const { rowCount } = await pool.query(
+    `
+      UPDATE project_runtime_slots
+         SET state='released',
+             heartbeat_at=NOW(),
+             expires_at=NOW()
+       WHERE sponsor_account_id=$1
+         AND project_id=$2
+         AND state='running'
+         AND metadata->>'runtime_generation' = $3::text
+    `,
+    [sponsor_account_id, project_id, `${runtime_generation}`],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -767,6 +813,16 @@ export async function releaseProjectRuntimeSlot(
     return await releaseProjectRuntimeSlotLocal(opts);
   }
   return await accountLocalClient(homeBay).releaseProjectRuntimeSlot(opts);
+}
+
+export async function releaseEndedProjectRuntimeSlot(
+  opts: Parameters<typeof releaseEndedProjectRuntimeSlotLocal>[0],
+): Promise<boolean> {
+  const homeBay = await runtimeSponsorHomeBay(opts.sponsor_account_id);
+  if (homeBay === getConfiguredBayId()) {
+    return await releaseEndedProjectRuntimeSlotLocal(opts);
+  }
+  return await accountLocalClient(homeBay).releaseEndedProjectRuntimeSlot(opts);
 }
 
 export async function listProjectRuntimeSlots(

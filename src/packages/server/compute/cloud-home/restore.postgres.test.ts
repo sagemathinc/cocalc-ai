@@ -54,6 +54,13 @@ const RESTORED = { kind: "restored" };
 const SAVED = { kind: "saved" };
 const NOT_YET = { kind: "not-yet" };
 const HELD = { kind: "failed", message: HELD_SERVER_MESSAGE };
+
+/** An admin looks at the server that is held now, and keeps it. */
+const keep = async (vm: { id: string }) => {
+  const { id, server_hold } = await volumeOf(vm);
+  const { instance, since } = server_hold!;
+  return (await keepHeldServer(id, { instance, since, decided: null })).applied;
+};
 const start = (server: FakeServer) => restoreCloudHome(server, placement);
 const pulls = (volume: FakeR2) =>
   volume.runs.filter(({ op }) => op === "pull").length;
@@ -389,8 +396,7 @@ describe("a server that gives no answer", () => {
     expect(await start(next)).toMatchObject(NOT_YET);
     await silentFor(vm, 31);
     expect(await start(next)).toEqual(HELD);
-    const { id } = await volumeOf(vm);
-    expect(await keepHeldServer(id, next.instance)).toBe(true);
+    expect(await keep(vm)).toBe(true);
     expect(await start(next)).toMatchObject(NOT_YET);
     await silentFor(vm, 29);
     expect(await start(next)).toMatchObject(NOT_YET);
@@ -425,8 +431,7 @@ describe("a server that gives no answer", () => {
     await start(next);
     await silentFor(vm, 181);
     expect(await start(next)).toEqual(HELD);
-    const { id } = await volumeOf(vm);
-    expect(await keepHeldServer(id, next.instance)).toBe(true);
+    expect(await keep(vm)).toBe(true);
     expect(await start(next)).toMatchObject(NOT_YET);
     await silentFor(vm, 31);
     expect(await start(next)).toEqual(HELD);
@@ -789,9 +794,7 @@ describe("a server whose records don't agree with the hub's", () => {
     next.write("newer.txt");
     rmSync(join(next.dir, "state", "restored-home.json"));
     expect(await start(next)).toEqual(HELD);
-    expect(await keepHeldServer((await volumeOf(vm)).id, next.instance)).toBe(
-      true,
-    );
+    expect(await keep(vm)).toBe(true);
     expect(await start(next)).toEqual(RESTORED);
     expect(await volumeOf(vm)).toMatchObject({
       server_hold: null,

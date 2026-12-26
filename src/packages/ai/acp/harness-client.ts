@@ -34,6 +34,8 @@ import type {
   AcpHarnessCredential,
   AcpHarnessProfile,
 } from "@cocalc/util/ai/runtime";
+import { withTurnFailure } from "@cocalc/conat/ai/acp/turn-outcome";
+import { claudeSignInRefusal } from "@cocalc/util/ai/claude-sign-in";
 import { harnessTransport } from "./harness-transport";
 import getLogger from "@cocalc/backend/logger";
 import {
@@ -41,6 +43,11 @@ import {
   HarnessStderrDiagnostics,
   recordHarnessDiagnostic,
 } from "./harness-diagnostics";
+import {
+  CLAUDE_SDK_MESSAGE_METHOD,
+  harnessRetry,
+  type HarnessRetry,
+} from "./harness-retry";
 import {
   ACP_MAX_IMAGE_BYTES,
   ACP_MAX_TOTAL_IMAGE_BYTES,
@@ -58,7 +65,11 @@ import type {
   HarnessSessionControls,
   HarnessSessionSettings,
 } from "@cocalc/util/ai/harness-controls";
-import { AGENT_ENDED_GUIDANCE, type SessionOpenTurn } from "./cut-off-turn";
+import {
+  AGENT_ENDED_GUIDANCE,
+  RESTARTED_GUIDANCE,
+  type SessionOpenTurn,
+} from "./cut-off-turn";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
 import {
   claudeTurnModelUsage,
@@ -186,7 +197,9 @@ export type HarnessEvent =
       type: "permission";
       toolCallId: string;
       outcome: "allowed" | "cancelled";
-    };
+    }
+  // The agent sends its last model request again (see harness-retry.ts).
+  | ({ type: "retry" } & HarnessRetry);
 
 const REQUEST_ACTIONS = {
   initialize: "start the agent runtime",
@@ -213,6 +226,9 @@ export function claudeAccountApiKeySessionMeta(
       ? { systemPrompt: { append: systemPromptAppend } }
       : {}),
     claudeCode: {
+      // Only its notice that a model request is sent again: otherwise the
+      // agent is silent meanwhile, which can take minutes.
+      emitRawSDKMessages: [{ type: "system", subtype: "api_retry" }],
       options: {
         // The pinned adapter resets Bedrock/Vertex when pinning a provider,
         // but does not yet reset Foundry. Settings env overrides process env.
@@ -247,9 +263,8 @@ ${instructions}
  * Sent with the first turn of a resumed session whose previous process
  * stopped while a turn was running: the agent's tools then still running were
  * cut off, and Claude Code records them as rejected or interrupted by the
- * user. The note says what CoCalc knows of it, and no more: unless the agent's
- * program is known to have ended on its own, that may or may not have been a
- * person (a person may restart a project to stop an agent).
+ * user. The note says what CoCalc knows of it, and no more. The agent goes on,
+ * only if it is known that no Stop is recorded and the message wasn't withdrawn.
  */
 export function interruptedTurnPrompt(turn: SessionOpenTurn = "open"): string {
   return `[CoCalc note]
@@ -258,7 +273,11 @@ ${
     ? `Your previous turn was cut off. ${AGENT_ENDED_GUIDANCE}`
     : turn === "stopped"
       ? "Your process ended during your previous turn, and the person pressed Stop for it. Tool calls cut off then may show as rejected or interrupted. Do not resume them on your own: ask, or follow the person's latest message."
-      : "Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message."
+      : turn === "withdrawn"
+        ? "Your previous turn was cut off, and the sender of its message has withdrawn that message. Do not go on with that work on your own: ask, or follow the latest message."
+        : turn === "open"
+          ? RESTARTED_GUIDANCE
+          : "Your previous turn was cut off, and it isn't known here why. Do not go on with that work on your own: ask, or follow the person's latest message."
 }
 [/CoCalc note]
 
@@ -441,6 +460,8 @@ export class AcpHarnessClient {
           if (method === CLAUDE_AUTH_STATUS_METHOD) {
             this.authStatus = params.authStatus;
             if (this.authStatus != null) this.finishAuthWait?.();
+          } else if (method === CLAUDE_SDK_MESSAGE_METHOD) {
+            void this.onSdkMessage(params);
           }
         },
         // The SDK's legacy adapter otherwise reports empty success for absent
@@ -843,7 +864,7 @@ export class AcpHarnessClient {
           `${this.agentName()}'s process was killed (SIGKILL) while it was working. [Diagnostic ID: ${diagnosticId}]`,
           true,
         );
-      throw new HarnessError(
+      const rejected = new HarnessError(
         protocolRejection
           ? "rejected"
           : prompt || mutation
@@ -858,6 +879,18 @@ export class AcpHarnessClient {
               : "ACP runtime unavailable or setup timed out") +
           ` [Diagnostic ID: ${diagnosticId}]`,
       );
+      // Said as data, so the host need not guess it from the text above.
+      const { credential } = this.binding;
+      if (
+        protocolRejection &&
+        credential.mode === "account-subscription" &&
+        claudeSignInRefusal(error)
+      )
+        withTurnFailure(rejected, {
+          kind: "sign-in",
+          credential_id: credential.credentialId,
+        });
+      throw rejected;
     } finally {
       this.pendingRequests--;
       if (timer) clearTimeout(timer);
@@ -885,6 +918,11 @@ export class AcpHarnessClient {
       recovery = subscription
         ? "Sign-in is required. Open agent settings and reconnect your Claude subscription."
         : "Authentication is required. Open agent settings and check the selected connection.";
+    } else if (subscription && claudeSignInRefusal(error)) {
+      // The turn may have run tools before that request: say so, and do not
+      // ask for the whole message to be sent again.
+      recovery =
+        "Claude refused the subscription's sign-in. Check the agent activity to see what finished. Then open agent settings and reconnect your Claude subscription.";
     } else if (
       (method === "session/load" || method === "session/resume") &&
       code === -32002
@@ -1405,6 +1443,13 @@ export class AcpHarnessClient {
       });
     }
     return this.emit({ type: "update", update });
+  }
+
+  private onSdkMessage(params: Record<string, unknown>): Promise<void> {
+    if (!this.active || params.sessionId !== this.session?.sessionId)
+      return Promise.resolve();
+    const retry = harnessRetry(params.message);
+    return retry ? this.emit({ type: "retry", ...retry }) : Promise.resolve();
   }
 
   private emit(event: HarnessEvent): Promise<void> {

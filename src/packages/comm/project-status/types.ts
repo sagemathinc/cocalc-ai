@@ -30,12 +30,22 @@ export interface Component {
   names: ComponentName[];
 }
 
+// packages that every project should have, but that the image lacks and that
+// couldn't be installed when the project started
+export interface RuntimePackagesAlert {
+  type: "runtime-packages";
+  packages: RuntimePackage[];
+}
+
+export type RuntimePackage = "sudo" | "ca-certificates" | "libatomic";
+
 export type Alert =
   | DiskAlert
   | MemoryAlert
   | CPUProcAlert
   | CPUCGAlert
-  | Component;
+  | Component
+  | RuntimePackagesAlert;
 
 export type AlertType = Alert["type"];
 
@@ -66,6 +76,8 @@ export function getAlertName(type: string): string {
       return "CPU";
     case "component":
       return "Component";
+    case "runtime-packages":
+      return "Image";
   }
   return "Unknown";
 }

@@ -14,6 +14,10 @@ jest.mock("../claude-sign-in-recovery", () => ({
   ...jest.requireActual("../claude-sign-in-recovery"),
   useClaudeSubscriptionCredentialId: () => "credential-1",
 }));
+jest.mock("../claude-payment-status", () => ({
+  ...jest.requireActual("../claude-payment-status"),
+  useClaudeCredential: () => undefined,
+}));
 jest.mock("../claude-subscription-connect", () => ({
   ClaudeSubscriptionConnect: ({ onConnected }) => (
     <button onClick={() => onConnected("credential-2")}>

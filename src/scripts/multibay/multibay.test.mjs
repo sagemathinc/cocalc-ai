@@ -7852,3 +7852,77 @@ describe("legacy account erasure routes to the seed", () => {
     );
   });
 });
+
+describe("a sponsor's runtime slot on another bay", () => {
+  // The project runs on the attached bay; its owner, whose slot it uses, is
+  // homed on the seed.
+  const project_id = randomUUID();
+  let owner;
+
+  const slot = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         "SELECT state, metadata->>'runtime_generation' AS run FROM project_runtime_slots WHERE sponsor_account_id=$1 AND project_id=$2",
+         [${JSON.stringify(owner.account_id)}, ${JSON.stringify(project_id)}]);
+       return rows[0] ?? null;`,
+    );
+
+  const start = async (runtime_generation) =>
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const slots = server("projects/runtime-slots.js");
+       const run = server("projects/runtime-slot-run.js");
+       const slot = {
+         sponsor_account_id: ${JSON.stringify(owner.account_id)},
+         project_id: ${JSON.stringify(project_id)},
+       };
+       await slots.reserveProjectRuntimeSlot({
+         ...slot, owning_bay_id: ${JSON.stringify(ATTACHED)}, reason: "multibay test" });
+       await getPool().query("UPDATE projects SET state=$2 WHERE project_id=$1",
+         [slot.project_id, { state: "running", runtime_generation: ${runtime_generation} }]);
+       return await run.markProjectRuntimeSlotRunning({ ...slot, ttl_ms: 600000 });`,
+    );
+
+  const ended = async (runtime_generation) =>
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `await server("projects/runtime-slot-run.js").releaseRuntimeSlotOfEndedRun({
+         project_id: ${JSON.stringify(project_id)},
+         runtime_generation: ${runtime_generation} });`,
+    );
+
+  before(async () => {
+    owner = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "sponsor",
+    });
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "INSERT INTO projects (project_id, title, owning_bay_id, users) VALUES ($1, 'slot', $2, $3)",
+         [${JSON.stringify(project_id)}, ${JSON.stringify(ATTACHED)},
+          { [${JSON.stringify(owner.account_id)}]: { group: "owner" } }]);`,
+    );
+  });
+
+  it("says on the sponsor's bay which run it is for", async () => {
+    assert.equal(await start(1), true);
+    assert.deepEqual(await slot(), { state: "running", run: "1" });
+  });
+
+  it("is given back when that run ends, not when an earlier one did", async () => {
+    await start(2);
+    await ended(1);
+    assert.deepEqual(await slot(), { state: "running", run: "2" });
+    await ended(2);
+    assert.equal((await slot()).state, "released");
+  });
+});

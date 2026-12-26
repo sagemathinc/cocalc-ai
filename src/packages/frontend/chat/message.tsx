@@ -141,8 +141,10 @@ import {
   codexModelRecoveryConfig,
 } from "@cocalc/util/ai/codex-model-recovery";
 import { CodexModelRecovery } from "./codex-model-recovery";
+import { useNamedClaudeSubscriptions } from "./claude-subscription-ref";
 import {
   ClaudeSignInRecovery,
+  claudeTurnResumesItself,
   isClaudeSignInExpired,
   useClaudeSubscriptionCredentialId,
 } from "./claude-sign-in-recovery";
@@ -998,18 +1000,17 @@ export default function Message({
       cancelCodex();
     };
   }, [isCodexThread, renderedMessageValue, responseParentMessageId, acpState]);
+  // A Claude subscription is named to its owner only.
+  const namedMessageValue = useNamedClaudeSubscriptions(renderedMessageValue);
   const renderedMessageMarkdown = useMemo(() => {
     const formattedValue = is_viewers_message
       ? renderedMessageValue
-      : formatCodexErrorMarkdown(
-          renderedMessageValue,
-          lite,
-          acpState === "error",
-        );
+      : formatCodexErrorMarkdown(namedMessageValue, lite, acpState === "error");
     return presentedMessageMarkdown(message, formattedValue, rpcAttribution);
   }, [
     is_viewers_message,
     renderedMessageValue,
+    namedMessageValue,
     acpState,
     rpcAttribution,
     message,
@@ -2299,6 +2300,14 @@ export default function Message({
           credentialId={claudeSubscriptionCredentialId}
           details={renderedMessageValue}
           onRetry={canRetry ? resubmitToAgent : undefined}
+          resumesItself={() =>
+            claudeTurnResumesItself(
+              threadLookup.threadId
+                ? actions?.getMessagesInThread(threadLookup.threadId)
+                : undefined,
+              field<string>(message, "message_id"),
+            )
+          }
         />
       );
     }
@@ -2314,6 +2323,13 @@ export default function Message({
           projectId={project_id}
           failedModel={unavailableModel}
           details={renderedMessageValue}
+          subscriptionTarget={
+            messageThreadId &&
+            actions?.getCodexConfig(messageThreadId)?.paymentSource ===
+              "subscription"
+              ? { accountId: account_id, threadKey: messageThreadId }
+              : undefined
+          }
           onRetry={recoverModel}
         />
       );

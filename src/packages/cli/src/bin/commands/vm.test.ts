@@ -1088,13 +1088,26 @@ describe("a cloud drive", () => {
   it("whose server is held: an admin lists it and decides", async () => {
     const list = await run("held-servers");
     assert.deepEqual(list.callbackResults, [[{ vm_id: "held-1" }]]);
-    const { decideCalls } = await run(
-      "held-server-decide",
-      "held-1",
-      "--decision",
-      "keep",
-    );
-    assert.deepEqual(decideCalls, [{ vm_id: "held-1", decision: "keep" }]);
+    // (it names what the list said, so a decision that comes late meets nothing else)
+    const instance = "held-1:g2";
+    const since = "2026-12-26T01:02:03.456Z";
+    const seen = ["--instance", instance, "--since", since];
+    for (const [args, decided, decision] of [
+      [[], null, "keep"],
+      [["--decided-keep"], "keep", "give-up"],
+    ] as const) {
+      const { decideCalls } = await run(
+        "held-server-decide",
+        "held-1",
+        "--decision",
+        decision,
+        ...seen,
+        ...args,
+      );
+      assert.deepEqual(decideCalls, [
+        { vm_id: "held-1", instance, since, decided, decision },
+      ]);
+    }
   });
 
   it("is saved when asked", async () => {
