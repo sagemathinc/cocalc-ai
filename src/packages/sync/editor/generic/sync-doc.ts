@@ -288,6 +288,43 @@ type SnapshotHistoryEntry = {
   size?: number;
 };
 
+// The patches of a loaded history that every other one is an ancestor or a
+// descendant of: what patchflow's isCut says, but for all of them in one pass.
+// isCut walks the whole history for a single patch, and looking for a cut can
+// take hundreds of them, which stopped a program for long once a document that
+// stays open had many versions. `history` is in time order. Undefined if a
+// patch is before one of its parents in it (then only isCut can tell).
+export function cleanCuts(
+  history: { time: PatchId; parents?: PatchId[] }[],
+): Set<PatchId> | undefined {
+  const index = new globalThis.Map(history.map(({ time }, i) => [time, i]));
+  const children: number[][] = history.map(() => []);
+  // Patches that nothing up to here builds on. If there is only one, every
+  // patch before it is its ancestor.
+  const heads = new Set<number>();
+  const coversOlder: boolean[] = [];
+  for (let i = 0; i < history.length; i++) {
+    for (const parent of history[i].parents ?? []) {
+      const j = index.get(parent);
+      if (j == null) continue; // not loaded
+      if (j >= i) return;
+      children[j].push(i);
+      heads.delete(j);
+    }
+    heads.add(i);
+    coversOlder.push(heads.size === 1);
+  }
+  // The same from the other end: patches that build on nothing from here on.
+  const cuts = new Set<PatchId>();
+  const roots = new Set<number>();
+  for (let i = history.length - 1; i >= 0; i--) {
+    for (const child of children[i]) roots.delete(child);
+    roots.add(i);
+    if (coversOlder[i] && roots.size === 1) cuts.add(history[i].time);
+  }
+  return cuts;
+}
+
 // Where to make the next snapshot, if anywhere: about every `interval`
 // patches after the last snapshot (or once the patches since it exceed
 // maxSize), never at the newest patch.
@@ -5564,13 +5601,19 @@ export class SyncDoc extends EventEmitter {
   ): PatchId | undefined => {
     if (!this.patchflowReady() || this.patchflowSession == null) return;
     const session = this.patchflowSession as any;
+    const history = this.patchflowSession.history({ includeSnapshots: true });
+    // Only if a cut is looked for, which most checks don't.
+    let cuts: Set<PatchId> | undefined | null = null;
     return snapshotCandidateFromHistory({
-      history: this.patchflowSession.history({ includeSnapshots: true }),
+      history,
       interval,
       maxSize: max_size,
       isCut:
         typeof session?.isCut === "function"
-          ? (time: PatchId) => session.isCut(time)
+          ? (time: PatchId) => {
+              if (cuts === null) cuts = cleanCuts(history);
+              return cuts?.has(time) ?? session.isCut(time);
+            }
           : undefined,
     });
   };
