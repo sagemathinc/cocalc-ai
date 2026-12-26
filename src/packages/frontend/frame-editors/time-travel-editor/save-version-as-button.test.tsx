@@ -3,7 +3,13 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mockFs = {
@@ -102,6 +108,23 @@ test("opens a dialog with the default name; Escape returns focus to the button",
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
   );
   expect(button).toHaveFocus();
+});
+
+test("somebody already typing keeps the cursor when the dialog has opened", async () => {
+  renderButton("v1");
+  fireEvent.click(screen.getByRole("button", { name: /Save This Version As/ }));
+  const input = screen.getByRole<HTMLInputElement>("textbox", {
+    name: "New file path",
+  });
+  // before the opening animation ends
+  act(() => input.focus());
+  fireEvent.change(input, { target: { value: "p" } });
+  input.setSelectionRange(1, 1);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  });
+  expect(input).toHaveFocus();
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1]);
 });
 
 test("closing with the Cancel button also returns focus", async () => {

@@ -144,8 +144,12 @@ export function SaveVersionAs({
         onCancel={close}
         destroyOnHidden
         afterOpenChange={(visible) => {
-          if (visible) {
-            inputRef.current?.focus({ cursor: "all" });
+          // This runs when the opening animation ends. Somebody who is in the
+          // field already keeps the cursor: selecting everything then would
+          // make the next letter replace what they have typed.
+          const input = inputRef.current;
+          if (visible && input?.input !== document.activeElement) {
+            input?.focus({ cursor: "all" });
           }
         }}
         modalRender={(node) => <KeyboardBoundary>{node}</KeyboardBoundary>}
