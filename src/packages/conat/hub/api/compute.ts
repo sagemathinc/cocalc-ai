@@ -750,12 +750,16 @@ export interface ComputeApi
     account_id?: string;
   }) => Promise<HeldComputeServer[]>;
   /** (admins) keep: its files are right, and are saved from now on. give-up: nothing on it
-   * is needed, and it is deleted */
+   * is needed, and it is deleted. instance, since and decided are those in the list that the
+   * admin saw: if they aren't the present ones any more, nothing is done */
   decideHeldServer: (opts: {
     account_id?: string;
     browser_id?: string;
     session_hash?: string;
     vm_id: string;
+    instance: string;
+    since: string;
+    decided: "keep" | null;
     decision: "keep" | "give-up";
   }) => Promise<void>;
 }

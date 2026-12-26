@@ -15,11 +15,19 @@ import {
   conditionAlert,
   conditionCleared,
 } from "@cocalc/server/hosts/condition-alert";
-import { recordCloudVolumeEvent } from "./audit";
-import { recordLostServer } from "./final-save";
-import { endHold, isHeld, keepHeldServer } from "./restore-grant";
+import {
+  recordCloudVolumeEvent,
+  recordCloudVolumeEventBestEffort,
+  type CloudVolumeAuditEvent,
+} from "./audit";
+import { giveUpHeldServer } from "./final-save";
+import { isSeenHold, keepHeldServer, type SeenHold } from "./restore-grant";
 import { HELD_SERVER_MESSAGE } from "./run";
-import { getVmCloudVolume, type ServerHold } from "./volumes";
+import {
+  getVmCloudVolume,
+  parseCloudHomeInstance,
+  type ServerHold,
+} from "./volumes";
 
 const DECIDED_MESSAGE =
   "CoCalc's admins have looked at this VM's server. You can start the VM again.";
@@ -62,57 +70,96 @@ export async function listHeldServers(): Promise<HeldComputeServer[]> {
   }));
 }
 
-/** An admin has looked at the server.
+const LOOK_AGAIN = 'look at the list again ("cocalc vm held-servers")';
+/** (which of them it was is recorded) */
+const REFUSED = {
+  changed: `it isn't held any more as it was in your list: ${LOOK_AGAIN}`,
+  decided: "an admin has already decided that its files are saved",
+  deleting: "its /home is being deleted, so it can't be saved any more",
+  "other-server": "the VM has another server now",
+} as const;
+
+/** (An older command line doesn't name it: nothing is guessed for it.) */
+function requireSeen(vm_id: string, { instance, since, decided }: SeenHold) {
+  const at = new Date(since);
+  if (
+    !/^[0-9a-f-]{36}:g\d{1,15}$/.test(instance) ||
+    parseCloudHomeInstance(instance).vm_id !== vm_id ||
+    isNaN(at.valueOf()) ||
+    at.toISOString() !== since ||
+    (decided !== null && decided !== "keep")
+  ) {
+    throw new Error(
+      `name the held server as it is in the list (instance, since and decided): ${LOOK_AGAIN}`,
+    );
+  }
+}
+
+/** An admin has looked at the server. `seen` is its hold as it was in the list then. If
+ * there is another one now, or somebody has decided since, nothing is done: the admin
+ * hasn't seen that.
  * - keep: its /home/user is right. It is marked and saved from now on: when the VM starts
  *   again, or by the stop that waits for it
  * - give-up: nothing on it is needed. It is deleted by the stop that waits for it, and
  *   what it hadn't saved is lost: its owner is told, as for a server that vanished */
 export async function decideHeldServer({
   vm_id,
+  seen,
   decision,
   account_id,
 }: {
   vm_id: string;
+  seen: SeenHold;
   decision: "keep" | "give-up";
   account_id: string;
 }): Promise<void> {
-  const volume = await getVmCloudVolume(vm_id);
-  const hold = volume?.server_hold;
-  if (!volume || !hold) throw new Error("this VM has no held server");
-  const { instance } = hold;
-  // (first: also if it fails halfway, it is known who decided what)
-  await recordCloudVolumeEvent({
-    volume_id: volume.id,
+  requireSeen(vm_id, seen);
+  const found = await getVmCloudVolume(vm_id);
+  if (!found) throw new Error("this VM has no held server");
+  const event = (
+    status: CloudVolumeAuditEvent["status"],
+    details: CloudVolumeAuditEvent["details"],
+  ): CloudVolumeAuditEvent => ({
+    volume_id: found.id,
     action: "cloud_home_server_hold_ended",
-    status: "success",
+    status,
     actor_kind: "account",
     actor_account_id: account_id,
-    details: { instance, decision, why: hold.why, since: hold.since },
+    details: { ...seen, decision, ...details },
   });
-  if (decision === "keep") {
-    if (!isHeld(volume, instance)) return;
-    if (!(await keepHeldServer(volume.id, instance))) {
-      throw new Error(
-        volume.state === "deleting"
-          ? "its /home is being deleted, so it can't be saved any more"
-          : "the VM has another server now",
-      );
-    }
-  } else {
-    await recordLostServer(instance);
-    await endHold(volume.id, instance);
-  }
-  // (a start that was given up for it has it as its reason, which is shown once it is
-  //  stopped)
-  await getPool().query(
-    `UPDATE compute_vms
-        SET error=NULLIF(error, $2),
-            metadata=CASE WHEN metadata #>> '{provision_failures,error}'=$2
-              THEN jsonb_set(metadata, '{provision_failures,error}', to_jsonb($3::TEXT))
-              ELSE metadata END
-      WHERE id=$1`,
-    [vm_id, HELD_SERVER_MESSAGE, DECIDED_MESSAGE],
-  );
+  const decide = decision === "keep" ? keepHeldServer : giveUpHeldServer;
+  const { volume, applied } = await decide(found.id, seen, async (_v, db) => {
+    await recordCloudVolumeEvent(
+      event("success", { why: found.server_hold?.why }),
+      db,
+    );
+    // (a start that was given up for it has it as its reason, which is shown once it is
+    //  stopped)
+    await db.query(
+      `UPDATE compute_vms
+          SET error=NULLIF(error, $2),
+              metadata=CASE WHEN metadata #>> '{provision_failures,error}'=$2
+                THEN jsonb_set(metadata, '{provision_failures,error}', to_jsonb($3::TEXT))
+                ELSE metadata END
+        WHERE id=$1`,
+      [vm_id, HELD_SERVER_MESSAGE, DECIDED_MESSAGE],
+    );
+  });
+  if (applied) return;
+  const already =
+    decision === "keep" &&
+    !!volume &&
+    isSeenHold(volume, { ...seen, decided: "keep" });
+  // (what was decided is recorded already)
+  if (already) throw new Error(REFUSED.decided);
+  const refused =
+    !volume || !isSeenHold(volume, seen)
+      ? "changed"
+      : volume.state === "deleting"
+        ? "deleting"
+        : "other-server";
+  await recordCloudVolumeEventBestEffort(event("failure", { refused }));
+  throw new Error(REFUSED[refused]);
 }
 
 /** Once a day, as long as there is one, and at once if something changes. (Only what stays

@@ -34,13 +34,22 @@ import {
   settleRestore,
   type CloudHomeServer,
 } from "./run";
-import { hasHold, isHeld, openGrant } from "./restore-grant";
+import {
+  hasHold,
+  isHeld,
+  isSeenHold,
+  NO_HOLD,
+  openGrant,
+  type SeenHold,
+  type WithDecision,
+} from "./restore-grant";
 import { quiesceUserCommand } from "./sb-cloud";
 import {
   getVmCloudVolume,
   NOW,
   parseCloudHomeInstance,
   recordCloudVolumeSaveFailure,
+  release,
   releaseCloudVolumeInstance,
   updateCloudVolumeIf,
   type CloudVolume,
@@ -593,6 +602,35 @@ export async function recordLostServer(instance: string): Promise<void> {
     "server-lost",
     () => true,
     (v, db) => recordCloudVolumeEvent(givenUp(v, instance, "server-lost"), db),
+  );
+}
+
+/** An admin has looked at a held server, and nothing on it is needed. If it had /home, what
+ * it hadn't saved is lost, and its owner is told. All of it in one step, and only while the
+ * hold is the one that the admin saw. */
+export async function giveUpHeldServer(
+  id: string,
+  seen: SeenHold,
+  also: WithDecision,
+): ReturnType<typeof updateCloudVolumeIf> {
+  const { instance } = seen;
+  let lost = false;
+  return await updateCloudVolumeIf(
+    { id, instance, writes_vm: true },
+    (v) => isSeenHold(v, seen),
+    (v) => {
+      lost = v.restored_instance === instance;
+      return {
+        ...NO_HOLD,
+        ...(lost ? release(v, instance, "server-lost") : {}),
+      };
+    },
+    async (v, db) => {
+      if (lost) {
+        await recordCloudVolumeEvent(givenUp(v, instance, "server-lost"), db);
+      }
+      await also(v, db);
+    },
   );
 }
 

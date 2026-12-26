@@ -386,7 +386,11 @@ server that is switched off. One that doesn't needs another rule here first.)
    switches it off again a few minutes later.
    A start that its owner asks for isn't sent to the provider: it ends at once, with the same
    message.
-3. Decide with `cocalc vm held-server-decide <vm id> --decision keep` or `give-up`:
+3. Decide with `cocalc vm held-server-decide <vm id>` and these options: `--decision keep` or
+   `--decision give-up`, and `--instance` and `--since` with what the list says there. Add
+   `--decided-keep` if `decided` was `keep` in it: `give-up` then takes that back. If the list
+   isn't right any more (another server is held, the same one is held anew, or another admin
+   has decided), the decision is refused and nothing is done: look at the list again.
    - `keep`: `/home/user` is right as it is now. (Put it right before.) It is saved from then
      on: when its owner starts the VM, or by the stop that waits. CoCalc switches the server
      on for that, also if its owner's account can't pay. It has 30 minutes from the decision
@@ -395,7 +399,9 @@ server that is switched off. One that doesn't needs another rule here first.)
    - `give-up`: nothing on the server is needed. It is deleted, and what wasn't saved is
      lost. If the VM was in use, its owner is told so. The next start restores the last save.
 
-   Who decided what is recorded (`cloud_home_server_hold_ended`).
+   Who decided what is recorded in the same step (`cloud_home_server_hold_ended`, with the
+   status `success`). A decision that was refused is recorded as `failure`, with the reason. (A
+   second `keep` isn't recorded: that was decided before.)
 
 The list and the decision are about the bay that is asked. With more than one bay, ask the one
 that the daily alert names.
