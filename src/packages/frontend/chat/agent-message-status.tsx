@@ -305,6 +305,55 @@ export function hasOpenToolWork(
   return [...open.values()].some(Boolean);
 }
 
+// How long the notice of a retry is shown after the retry was sent. A model that
+// answers may think for minutes before it sends anything, and nothing says that
+// the retry worked. A retry that fails brings a notice of its own.
+const RETRY_NOTICE_MS = 30_000;
+
+/**
+ * The agent's notice that it sends its last model request again, while nothing
+ * newer has arrived. Reports of usage and settings are not news from the model.
+ */
+export function pendingRetry(
+  events: readonly AcpStreamMessage[] | null | undefined,
+):
+  | { attempt: number; maxRetries: number; delayMs: number; why?: string }
+  | undefined {
+  for (let i = (events?.length ?? 0) - 1; i >= 0; i--) {
+    const message = events![i];
+    if (message?.type === "usage") continue;
+    if (message?.type !== "event") return;
+    const event = message.event as any;
+    if (event?.type !== "harness") return;
+    if (
+      event.kind === "controls" ||
+      (event.kind === "update" &&
+        [
+          "usage_update",
+          "config_option_update",
+          "session_info_update",
+        ].includes(event.data?.sessionUpdate))
+    )
+      continue;
+    if (event.kind !== "retry") return;
+    const { attempt, maxRetries, delayMs, status, reason } = event.data ?? {};
+    if (typeof attempt !== "number" || typeof maxRetries !== "number") return;
+    return {
+      attempt,
+      maxRetries,
+      delayMs: typeof delayMs === "number" ? delayMs : 0,
+      why:
+        reason === "overloaded"
+          ? "The model is overloaded."
+          : reason === "rate_limit"
+            ? "The model accepts fewer requests at the moment."
+            : typeof status === "number"
+              ? `The model answered with an error (HTTP ${status}).`
+              : "The model did not answer.",
+    };
+  }
+}
+
 function formatTimestampTitle(ms: number): string {
   return new Date(ms).toLocaleString();
 }
@@ -350,17 +399,20 @@ export function describeLastActivity({
   now = Date.now(),
   toolRunning = false,
   phase,
+  retryDelayMs,
 }: {
   generating: boolean;
   lastActivityAtMs?: number;
   now?: number;
   toolRunning?: boolean;
   phase?: AcpTurnPhase;
+  /** Set while the agent's last word is that it tries again after this time. */
+  retryDelayMs?: number;
 }): {
   label?: string;
   ageMs?: number;
   stale: boolean;
-  quiet?: "thinking" | "tool" | "compacting";
+  quiet?: "thinking" | "tool" | "compacting" | "retrying";
 } {
   if (!generating) {
     return { label: undefined, ageMs: undefined, stale: false };
@@ -373,6 +425,14 @@ export function describeLastActivity({
   }
   const ageMs = Math.max(0, now - lastActivityAtMs);
   const stale = ageMs >= STALE_ACTIVITY_MS;
+  if (retryDelayMs != null && ageMs < retryDelayMs + RETRY_NOTICE_MS) {
+    return {
+      label: `Trying again · ${formatElapsed(ageMs)}`,
+      ageMs,
+      stale,
+      quiet: "retrying",
+    };
+  }
   if (phase === "compacting") {
     return {
       label: `Summarizing its context · ${formatElapsed(ageMs)}`,
@@ -451,6 +511,7 @@ interface AgentActivityChipProps {
   activeSubagents?: number;
   toolRunning?: boolean;
   phase?: AcpTurnPhase;
+  retry?: ReturnType<typeof pendingRetry>;
 }
 
 export function AgentActivityChip({
@@ -466,6 +527,7 @@ export function AgentActivityChip({
   agentLabel = "Codex",
   toolRunning = false,
   phase,
+  retry,
 }: AgentActivityChipProps) {
   const runStartMs = resolveLiveRunStartMs({ startedAtMs, date });
   const lastActivityInfo = useMemo(
@@ -476,8 +538,16 @@ export function AgentActivityChip({
         now: Date.now(),
         toolRunning,
         phase,
+        retryDelayMs: retry?.delayMs,
       }),
-    [generating, lastActivityAtMs, durationLabel, toolRunning, phase],
+    [
+      generating,
+      lastActivityAtMs,
+      durationLabel,
+      toolRunning,
+      phase,
+      retry?.delayMs,
+    ],
   );
   const lastActivityColor = lastActivityInfo.stale
     ? UI_COLORS.warning
@@ -604,7 +674,9 @@ export function AgentActivityChip({
                       ? "Waiting for a command or tool call to finish. "
                       : lastActivityInfo.quiet === "compacting"
                         ? "The conversation got long, so the agent is summarizing it before it goes on. This can take a few minutes. "
-                        : ""}
+                        : lastActivityInfo.quiet === "retrying" && retry
+                          ? `${retry.why} The agent tries again by itself: attempt ${retry.attempt} of ${retry.maxRetries}. `
+                          : ""}
                   Last backend activity{" "}
                   <TimeAgo date={new Date(lastActivityAtMs)} /> at{" "}
                   {formatTimestampTitle(lastActivityAtMs)}
@@ -929,6 +1001,7 @@ export function AgentMessageStatus({
           activeSubagents={activeSubagents}
           toolRunning={hasOpenToolWork(effectiveLogEvents)}
           phase={phase}
+          retry={generating ? pendingRetry(effectiveLogEvents) : undefined}
         />
         {activityToggle && (
           <Button

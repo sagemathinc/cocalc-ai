@@ -98,6 +98,7 @@ jest.mock("../../sqlite/acp-turns", () => ({
   heartbeatAcpTurnLease: jest.fn(),
   finalizeAcpTurnLease: jest.fn(),
   updateAcpTurnLeaseSessionId: jest.fn(),
+  getAcpTurnLease: jest.fn(),
   listRunningAcpTurnLeases: jest.fn(() => []),
   listRecentTerminalAcpTurnLeases: jest.fn(() => []),
 }));

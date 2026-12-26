@@ -51,7 +51,7 @@ import {
   redactChatForLog,
 } from "./agent-delivery-authorization";
 import { buildRecoveryContinuationPrompt } from "./recovery-prompt";
-import { promises as fs, readFileSync } from "node:fs";
+import { promises as fs } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import getLogger from "@cocalc/backend/logger";
@@ -274,6 +274,7 @@ import {
   requeueRunningAcpJob,
   endedAtRequeueCap,
   resendCanceledAcpJob,
+  ACP_LOST_WORKER_INTENT,
   acpJobStopAsked,
   stopAcpDeadAgentResumes,
   stopAcpFenceResumesForThread,
@@ -367,8 +368,10 @@ import {
   stopAcpWorker,
   upsertAcpWorker,
 } from "../sqlite/acp-workers";
-import type { AcpWorkerState } from "../sqlite/acp-workers";
+import type { AcpWorkerRow, AcpWorkerState } from "../sqlite/acp-workers";
+import { RunBeside } from "./run-beside";
 import { beginAcpWorkerDrain } from "./worker-drain";
+import { processStartTimeTicks, workerProcessState } from "./worker-process";
 import type { AcpTurnLeaseRow } from "../sqlite/acp-turns";
 import { throttle } from "lodash";
 import { akv, type AKV } from "@cocalc/conat/sync/akv";
@@ -464,20 +467,6 @@ function acpAdmissionContextFromRequest(request: AcpJobRequest) {
     path: request.chat?.path,
     thread_id: request.chat?.thread_id,
   };
-}
-
-function currentProcessStartTimeTicks(): string | undefined {
-  try {
-    const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
-    const commandEnd = stat.lastIndexOf(")");
-    if (commandEnd < 0) return;
-    return stat
-      .slice(commandEnd + 2)
-      .trim()
-      .split(/\s+/)[19];
-  } catch {
-    return;
-  }
 }
 
 const logger = getLogger("lite:hub:acp");
@@ -795,6 +784,9 @@ const ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS = envNumber(
   "COCALC_ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS",
   ACP_ORPHAN_TURN_RECOVERY_GRACE_MS,
 );
+const ACP_QUIET_WORKER_REPORT_MS = 10 * 60_000;
+// What is left after this is for the next poll.
+const ACP_ORPHAN_RECOVERY_MAX_MS = 60_000;
 // Detached workers establish acp_jobs state slightly before ChatStreamWriter
 // creates the matching acp_turns lease. If a worker dies in that narrow
 // pre-lease window, the job is left stuck as `running` forever. Only reclaim
@@ -1286,7 +1278,17 @@ function liveWorkerOwnerIds(host_id: string): Set<string> {
     listLiveAcpWorkers({
       host_id,
       stale_after_ms: ACP_WORKER_STALE_MS,
-    }).map((row) => row.worker_id),
+    })
+      // (a worker can be lost right after a sign of life)
+      .filter(
+        (row) =>
+          row.pid == null ||
+          workerProcessState({
+            ...row,
+            last_sign_at: row.last_heartbeat_at,
+          }) !== "gone",
+      )
+      .map((row) => row.worker_id),
   );
   for (const row of listAcpWorkers({
     host_id,
@@ -1297,6 +1299,7 @@ function liveWorkerOwnerIds(host_id: string): Set<string> {
       workerRowStillLikelyOwnsTurns({
         worker_id: row.worker_id,
         pid: row.pid ?? undefined,
+        pid_start_time_ticks: row.pid_start_time_ticks,
         heartbeat_at: row.last_heartbeat_at,
       })
     ) {
@@ -1304,16 +1307,6 @@ function liveWorkerOwnerIds(host_id: string): Set<string> {
     }
   }
   return live;
-}
-
-function isPidAlive(pid?: number | null): boolean {
-  if (!Number.isInteger(pid) || (pid ?? 0) <= 0) return false;
-  try {
-    process.kill(pid as number, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function recoveryReferenceAt({
@@ -1337,10 +1330,12 @@ function recoveryReferenceAt({
 function workerRowStillLikelyOwnsTurns({
   worker_id,
   pid,
+  pid_start_time_ticks,
   heartbeat_at,
 }: {
   worker_id: string;
   pid?: number | null;
+  pid_start_time_ticks?: string | null;
   heartbeat_at?: number | null;
 }): boolean {
   const now = Date.now();
@@ -1348,9 +1343,13 @@ function workerRowStillLikelyOwnsTurns({
     heartbeat_at,
   });
   if (
-    isPidAlive(pid) &&
     referenceAt > 0 &&
-    now - referenceAt < ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS
+    now - referenceAt < ACP_ORPHAN_TURN_PID_ALIVE_GRACE_MS &&
+    workerProcessState({
+      pid,
+      pid_start_time_ticks,
+      last_sign_at: referenceAt,
+    }) !== "gone"
   ) {
     logStaleWorkerTreatedAsLive(logger, {
       worker_id,
@@ -1385,6 +1384,7 @@ function preferredWorkerForRetainedSession(
       workerRowStillLikelyOwnsTurns({
         worker_id: worker.worker_id,
         pid: worker.pid,
+        pid_start_time_ticks: worker.pid_start_time_ticks,
         heartbeat_at: worker.last_heartbeat_at,
       }));
   if (live) return owner.worker_id;
@@ -1407,6 +1407,7 @@ function releaseStaleQueuedJobAffinity(job: AcpJobRow): AcpJobRow {
       workerRowStillLikelyOwnsTurns({
         worker_id: worker.worker_id,
         pid: worker.pid,
+        pid_start_time_ticks: worker.pid_start_time_ticks,
         heartbeat_at: worker.last_heartbeat_at,
       }));
   if (live) return job;
@@ -1436,6 +1437,49 @@ function nextQueuedAcpJobForThread({
   return listed ? releaseStaleQueuedJobAffinity(listed) : undefined;
 }
 
+function lastSignOfTurn(
+  turn: Pick<AcpTurnLeaseRow, "heartbeat_at" | "started_at">,
+  worker?: AcpWorkerRow,
+): number {
+  return Math.max(
+    Number(worker?.last_heartbeat_at ?? 0),
+    Number(turn.heartbeat_at ?? 0),
+    Number(turn.started_at ?? 0),
+  );
+}
+
+// Turns that were reported by turnMayStillBeRunning, so that each is only once.
+const reportedQuietTurns = new Set<string>();
+
+/** Whether a turn mustn't be ended, since its worker may still be running it.
+ * If the worker's own process is certainly there, that is so however long ago
+ * its last sign of life was: it can be frozen, e.g. by its disk, and go on. */
+function turnMayStillBeRunning(turn: AcpTurnLeaseRow): boolean {
+  const worker = getAcpWorker(`${turn.owner_instance_id ?? ""}`.trim());
+  const last_sign_at = lastSignOfTurn(turn, worker);
+  if (
+    worker == null ||
+    worker.state === "stopped" ||
+    workerProcessState({ ...worker, last_sign_at }) !== "same"
+  ) {
+    return turnStillLikelyOwnedByLiveWorker(turn);
+  }
+  const quiet_ms = Date.now() - last_sign_at;
+  const key = `${worker.worker_id}\0${acpTurnLeaseKey(turn)}`;
+  if (quiet_ms > ACP_QUIET_WORKER_REPORT_MS && !reportedQuietTurns.has(key)) {
+    reportedQuietTurns.add(key);
+    logger.warn("ACP turn left running: its worker is quiet, but there", {
+      project_id: turn.project_id,
+      path: turn.path,
+      message_id: turn.message_id,
+      worker_id: worker.worker_id,
+      pid: worker.pid,
+      quiet_ms,
+    });
+  }
+  return true;
+}
+
 function turnStillLikelyOwnedByLiveWorker(
   turn: Pick<
     AcpTurnLeaseRow,
@@ -1448,11 +1492,8 @@ function turnStillLikelyOwnedByLiveWorker(
     workerRowStillLikelyOwnsTurns({
       worker_id: workerId || "unknown-worker",
       pid: worker?.pid ?? turn.pid,
-      heartbeat_at: Math.max(
-        Number(worker?.last_heartbeat_at ?? 0),
-        Number(turn.heartbeat_at ?? 0),
-        Number(turn.started_at ?? 0),
-      ),
+      pid_start_time_ticks: worker?.pid_start_time_ticks,
+      heartbeat_at: lastSignOfTurn(turn, worker),
     })
   ) {
     return true;
@@ -1496,6 +1537,7 @@ function jobStillLikelyOwnedByLiveWorker({
   return workerRowStillLikelyOwnsTurns({
     worker_id: workerId,
     pid: worker.pid,
+    pid_start_time_ticks: worker.pid_start_time_ticks,
     heartbeat_at: Math.max(
       Number(worker.last_heartbeat_at ?? 0),
       Number(started_at ?? 0),
@@ -5992,6 +6034,93 @@ export function finalizeInterruptedAcpBackendState({
   return finalized;
 }
 
+/** A turn whose worker is gone, as it was found: to be ended by one worker,
+ * while others may be ending it too. Its thread can meanwhile be running
+ * something else, e.g. its continuation. */
+type OrphanedAcpTurn = {
+  lease: AcpTurnLeaseRow;
+  /** The turn's own job, if that was still running. */
+  job?: AcpJobRow;
+  /** This process ended it; only its chat may still have to show that. */
+  ended?: boolean;
+  /** This process also ended its job, so it is the one to continue it. */
+  endedJob?: boolean;
+  /** Its job is to be continued, unless a person stops it before that. */
+  toContinue?: boolean;
+};
+
+function runningJobOfTurn(turn: AcpTurnLeaseRow): AcpJobRow | undefined {
+  return listRunningAcpJobs().find(
+    (job) =>
+      job.project_id === turn.project_id &&
+      job.path === turn.path &&
+      (turn.message_id
+        ? job.assistant_message_id === turn.message_id
+        : job.assistant_message_date === turn.message_date),
+  );
+}
+
+/** Whether nobody else has ended the turn, or taken it, since it was found. */
+function isStillOrphaned({ lease, job, ended }: OrphanedAcpTurn): boolean {
+  if (ended) return true;
+  const turn = getAcpTurnLease(lease);
+  if (
+    turn != null &&
+    (turn.state !== "running" ||
+      turn.owner_instance_id !== lease.owner_instance_id ||
+      turn.started_at !== lease.started_at)
+  ) {
+    return false;
+  }
+  if (!job) return true;
+  const current = getAcpJobByOpId(job.op_id);
+  return current?.state === "running" && current.worker_id === job.worker_id;
+}
+
+/** Ends the turn and its own job, nothing else of its thread. False if
+ * somebody else was first, e.g. a person who stopped it. */
+function endOrphanedAcpTurn(
+  orphan: OrphanedAcpTurn,
+  { reason, outcomeUnknown }: { reason: string; outcomeUnknown: boolean },
+): boolean {
+  if (orphan.ended) return true;
+  if (!isStillOrphaned(orphan)) return false;
+  const { lease, job } = orphan;
+  if (job) {
+    orphan.endedJob = setAcpJobState({
+      op_id: job.op_id,
+      state: outcomeUnknown ? "error" : "interrupted",
+      error: reason,
+      recovery_code: orphan.toContinue ? ACP_LOST_WORKER_INTENT : undefined,
+      worker_id: job.worker_id ?? lease.owner_instance_id,
+      onlyIfRunning: true,
+    });
+    if (!orphan.endedJob) return false;
+  }
+  orphan.ended = true;
+  try {
+    finalizeAcpTurnLease({
+      key: lease,
+      state: outcomeUnknown ? "error" : "aborted",
+      reason,
+      owner_instance_id: lease.owner_instance_id,
+    });
+  } catch (err) {
+    // (still listed as running, so the next poll ends it)
+    logger.warn("failed to finalize orphaned acp lease", { lease, err });
+  }
+  logger.warn("ended orphaned ACP turn", {
+    project_id: lease.project_id,
+    path: lease.path,
+    message_id: lease.message_id,
+    thread_id: lease.thread_id,
+    owner_instance_id: lease.owner_instance_id,
+    op_id: job?.op_id,
+    reason,
+  });
+  return true;
+}
+
 type QueuedAcpPayloadPersistence = {
   payloads: AcpStreamMessage[];
   durable: boolean;
@@ -6428,6 +6557,8 @@ type RepairInterruptedAcpTurnOptions = {
   interruptedReasonId?: string;
   recoveryReason?: string;
   exactMessageId?: boolean;
+  /** Ends just this turn, if nobody else has. */
+  orphan?: OrphanedAcpTurn;
   outcomeUnknown?: boolean;
 };
 
@@ -6443,6 +6574,7 @@ async function repairInterruptedAcpTurnOnce({
   interruptedReasonId = "interrupt",
   recoveryReason = INTERRUPT_STATUS_TEXT,
   exactMessageId = false,
+  orphan,
   outcomeUnknown = false,
 }: RepairInterruptedAcpTurnOptions): Promise<InterruptedAcpRepairResult> {
   const project_id = `${turn.project_id ?? ""}`.trim();
@@ -6466,8 +6598,12 @@ async function repairInterruptedAcpTurnOnce({
   });
   const queuedPayloads = queuedPersistence.payloads;
 
+  // (with an orphan's message known, the thread's latest one may be another's)
+  const onlyThisMessage = exactMessageId || (orphan != null && !!message_id);
+
   let repairedChat = false;
   let chatDurable = false;
+  let endedElsewhere = false;
   try {
     await withChatSyncDB({
       client,
@@ -6475,13 +6611,18 @@ async function repairInterruptedAcpTurnOnce({
       path,
       readyTimeoutMs: ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS,
       fn: async (syncdb) => {
+        // The chat can take a while to open.
+        if (orphan && !isStillOrphaned(orphan)) {
+          endedElsewhere = true;
+          return;
+        }
         const current =
           findRecoverableChatRow(syncdb as any, {
             message_date,
             sender_id,
             message_id: message_id || undefined,
           }) ??
-          (!exactMessageId && thread_id
+          (!onlyThisMessage && thread_id
             ? findLatestGeneratingChatRow(syncdb, thread_id)
             : undefined);
         const currentThreadId =
@@ -6630,7 +6771,9 @@ async function repairInterruptedAcpTurnOnce({
           : undefined;
         if (
           currentThreadId &&
-          (!exactMessageId || stateActiveMessageId === message_id)
+          (!onlyThisMessage ||
+            stateActiveMessageId === message_id ||
+            (orphan != null && !stateActiveMessageId))
         ) {
           replaceThreadScopedRow(
             syncdb,
@@ -6649,7 +6792,12 @@ async function repairInterruptedAcpTurnOnce({
 
         if (touched) {
           syncdb.commit();
-          await syncdb.save();
+          await withSaveDeadline(
+            syncdb.save(),
+            // (others wait for this one)
+            orphan ? ACP_RECOVERY_SYNCDB_READY_TIMEOUT_MS : undefined,
+            { project_id, path },
+          );
           await saveChatFileToDiskBestEffort({
             syncdb,
             reason: "repair-interrupted",
@@ -6673,20 +6821,24 @@ async function repairInterruptedAcpTurnOnce({
     });
   }
 
-  const repairedBackend = finalizeInterruptedAcpBackendState({
-    turn: {
-      ...turn,
-      project_id,
-      path,
-      message_date,
-      sender_id,
-      message_id,
-      thread_id,
-    },
-    recoveryReason,
-    exactMessageId,
-    outcomeUnknown,
-  });
+  if (endedElsewhere) return { repaired: false, durable: true };
+
+  const repairedBackend = orphan
+    ? endOrphanedAcpTurn(orphan, { reason: recoveryReason, outcomeUnknown })
+    : finalizeInterruptedAcpBackendState({
+        turn: {
+          ...turn,
+          project_id,
+          path,
+          message_date,
+          sender_id,
+          message_id,
+          thread_id,
+        },
+        recoveryReason,
+        exactMessageId,
+        outcomeUnknown,
+      });
 
   const durable = queuedPersistence.durable && chatDurable;
   if (durable && message_date) {
@@ -6874,6 +7026,10 @@ export async function recoverOrphanedAcpTurns(
     interruptedNotice?: string;
     recoveryReason?: string;
     autoResume?: boolean;
+    /** Once it is true, the turns that are left are for a later call. */
+    isOver?: () => boolean;
+    /** Turns that earlier calls are still busy with, e.g. since a chat hangs. */
+    inProgress?: Set<string>;
   } = {},
 ): Promise<number> {
   let running;
@@ -6883,15 +7039,13 @@ export async function recoverOrphanedAcpTurns(
     logger.warn("failed to list running acp turn leases", err);
     return 0;
   }
-  const liveOwnerIds = opts.liveOwnerIds;
-  if (liveOwnerIds?.size) {
-    running = running.filter((row) => !liveOwnerIds.has(row.owner_instance_id));
-  } else {
-    running = running.filter(
-      (row) => row.owner_instance_id !== ACP_INSTANCE_ID,
-    );
-  }
-  running = running.filter((row) => !turnStillLikelyOwnedByLiveWorker(row));
+  running = running.filter(
+    (row) =>
+      // (this worker's own turns: recoverCurrentWorkerStuckAcpTurns)
+      row.owner_instance_id !== ACP_INSTANCE_ID &&
+      !opts.liveOwnerIds?.has(row.owner_instance_id) &&
+      !turnMayStillBeRunning(row),
+  );
   if (!running.length) return 0;
   const interruptedNotice =
     opts.interruptedNotice ?? RESTART_INTERRUPTED_NOTICE;
@@ -6907,37 +7061,86 @@ export async function recoverOrphanedAcpTurns(
     reason: recoveryReason,
   });
   let recovered = 0;
-  for (const turn of running) {
-    const recoverySourceJob = listRunningAcpJobs().find((row) =>
-      runningTurnMatchesTarget(row, {
-        project_id: turn.project_id,
-        path: turn.path,
-        message_date: turn.message_date,
-        message_id: turn.message_id ?? undefined,
-        thread_id: turn.thread_id ?? undefined,
-      }),
-    );
+  const continueTurn = async ({
+    job,
+    endedJob,
+    toContinue,
+  }: OrphanedAcpTurn) => {
+    if (!job || !endedJob || !toContinue) return;
+    try {
+      if (acpJobStopAsked(getAcpJobByOpId(job.op_id) ?? job)) {
+        // A person's Stop came while it was still recorded as running.
+        await stopDeadAgentResumes({
+          project_id: job.project_id,
+          path: job.path,
+          thread_id: job.thread_id,
+          message_id: job.assistant_message_id,
+        });
+        return;
+      }
+      const resumed = await enqueueRecoveryContinuationForJob({
+        client,
+        job,
+        interruptedNotice,
+        recoveryReason,
+        requireParentFenceIntent: ACP_LOST_WORKER_INTENT,
+      });
+      if (resumed) {
+        logger.warn("queued ACP recovery continuation", {
+          interrupted_op_id: job.op_id,
+          resumed_op_id: resumed.op_id,
+          recovery_count: resumed.recovery_count,
+          thread_id: resumed.thread_id,
+        });
+      }
+    } catch (err) {
+      logger.warn("failed to enqueue ACP recovery continuation", {
+        op_id: job.op_id,
+        err,
+      });
+    } finally {
+      clearAcpJobRecoveryIntentIf(job.op_id, ACP_LOST_WORKER_INTENT);
+    }
+  };
+  const recoverOne = async (found: AcpTurnLeaseRow): Promise<boolean> => {
+    // (the turns before it may have taken a while)
+    const turn = getAcpTurnLease(found) ?? found;
+    const recoverySourceJob = runningJobOfTurn(turn);
+    const orphan: OrphanedAcpTurn = { lease: found, job: recoverySourceJob };
+    if (
+      !isStillOrphaned(orphan) ||
+      turnMayStillBeRunning(turn) ||
+      // (another worker has just taken the job, and has yet to begin its turn)
+      (recoverySourceJob && jobStillLikelyOwnedByLiveWorker(recoverySourceJob))
+    ) {
+      return false;
+    }
     const request = recoverySourceJob
       ? decodeAcpJobRequest(recoverySourceJob)
       : undefined;
+    const stopped = !!recoverySourceJob && acpJobStopAsked(recoverySourceJob);
     const autoResumeDecision =
-      autoResume && recoverySourceJob
+      autoResume && recoverySourceJob && !stopped
         ? shouldAutoResumeRecoveredTurn({
             turn,
             job: recoverySourceJob,
           })
         : { ok: false as const };
     const shouldAutoResume = autoResumeDecision.ok;
+    orphan.toContinue = shouldAutoResume || stopped;
     // A harness turn (Claude) that is resumed continues in its session with
     // a prompt to check what already completed, as for Codex. Only one that
     // is not resumed is left with an unknown outcome for the user to decide.
     const outcomeUnknown =
-      !shouldAutoResume && request?.runtime?.kind === "acp";
+      !shouldAutoResume && !stopped && request?.runtime?.kind === "acp";
     const turnNotice = outcomeUnknown
       ? "ACP harness completion is unknown after worker loss; inspect the workspace before explicitly continuing. This turn was not automatically resent."
-      : interruptedNotice;
-    const turnReason = outcomeUnknown ? turnNotice : recoveryReason;
-    if (autoResume && recoverySourceJob && !shouldAutoResume) {
+      : stopped
+        ? INTERRUPT_STATUS_TEXT
+        : interruptedNotice;
+    const turnReason = outcomeUnknown || stopped ? turnNotice : recoveryReason;
+    const turnReasonId = stopped ? "interrupt" : interruptedReasonId;
+    if (autoResume && recoverySourceJob && !shouldAutoResume && !stopped) {
       logger.warn("skipping ACP recovery continuation", {
         interrupted_op_id: recoverySourceJob.op_id,
         reason: autoResumeDecision.reason,
@@ -6956,37 +7159,14 @@ export async function recoverOrphanedAcpTurns(
               recoverySourceJob?.account_id ?? (turn as any).account_id,
           },
           interruptedNotice: turnNotice,
-          interruptedReasonId,
+          interruptedReasonId: turnReasonId,
           recoveryReason: turnReason,
+          orphan,
           outcomeUnknown,
         })
       ) {
-        if (shouldAutoResume && recoverySourceJob) {
-          try {
-            const resumed = await enqueueRecoveryContinuationForJob({
-              client,
-              job: recoverySourceJob,
-              interruptedNotice,
-              recoveryReason,
-            });
-            if (resumed) {
-              logger.warn("queued ACP recovery continuation", {
-                interrupted_op_id: recoverySourceJob.op_id,
-                resumed_op_id: resumed.op_id,
-                recovery_count: resumed.recovery_count,
-                thread_id: resumed.thread_id,
-              });
-            }
-          } catch (err) {
-            logger.warn("failed to enqueue ACP recovery continuation", {
-              turn,
-              op_id: recoverySourceJob.op_id,
-              err,
-            });
-          }
-        }
-        recovered += 1;
-        continue;
+        await continueTurn(orphan);
+        return true;
       }
     } catch (err) {
       logger.warn("failed to repair orphaned acp turn via shared path", {
@@ -6994,6 +7174,7 @@ export async function recoverOrphanedAcpTurns(
         err,
       });
     }
+    if (!isStillOrphaned(orphan)) return false;
     try {
       const syncdb = await acquireChatSyncDB({
         client,
@@ -7012,7 +7193,7 @@ export async function recoverOrphanedAcpTurns(
           message_id: turn.message_id ?? undefined,
         });
         const generating = syncdbField<boolean>(current, "generating");
-        if (current != null && generating === true) {
+        if (current != null && generating === true && isStillOrphaned(orphan)) {
           const history = appendRestartNotice(syncdbField(current, "history"));
           const patchedHistory =
             turnNotice === RESTART_INTERRUPTED_NOTICE
@@ -7057,7 +7238,7 @@ export async function recoverOrphanedAcpTurns(
             sender_id: rowSender,
             generating: false,
             acp_interrupted: !outcomeUnknown,
-            acp_interrupted_reason: interruptedReasonId,
+            acp_interrupted_reason: turnReasonId,
             acp_interrupted_text: turnNotice,
           };
           if (turn.message_id) {
@@ -7079,7 +7260,16 @@ export async function recoverOrphanedAcpTurns(
           syncdb.set(update);
           const threadId =
             syncdbField<string>(current, "thread_id") ?? turn.thread_id;
-          if (threadId) {
+          const activeMessageId = threadId
+            ? syncdbField<string>(
+                preferredThreadStateRow(syncdb, threadId),
+                "active_message_id",
+              )
+            : undefined;
+          if (
+            threadId &&
+            (!activeMessageId || activeMessageId === turn.message_id)
+          ) {
             replaceThreadScopedRow(
               syncdb,
               THREAD_STATE_EVENT,
@@ -7112,54 +7302,27 @@ export async function recoverOrphanedAcpTurns(
       });
     }
     try {
-      if (turn.message_id) {
-        setAcpJobState({
-          op_id: recoverySourceJob?.op_id ?? turn.message_id,
-          state: outcomeUnknown ? "error" : "interrupted",
-          error: turnReason,
-          worker_id: turn.owner_instance_id,
-        });
-      }
-      if (shouldAutoResume && recoverySourceJob) {
-        try {
-          const resumed = await enqueueRecoveryContinuationForJob({
-            client,
-            job: recoverySourceJob,
-            interruptedNotice,
-            recoveryReason,
-          });
-          if (resumed) {
-            logger.warn("queued ACP recovery continuation", {
-              interrupted_op_id: recoverySourceJob.op_id,
-              resumed_op_id: resumed.op_id,
-              recovery_count: resumed.recovery_count,
-              thread_id: resumed.thread_id,
-            });
-          }
-        } catch (err) {
-          logger.warn("failed to enqueue ACP recovery continuation", {
-            turn,
-            op_id: recoverySourceJob.op_id,
-            err,
-          });
-        }
-      }
-      finalizeAcpTurnLease({
-        key: {
-          project_id: turn.project_id,
-          path: turn.path,
-          message_date: turn.message_date,
-        },
-        state: outcomeUnknown ? "error" : "aborted",
-        reason: turnReason,
-        owner_instance_id: turn.owner_instance_id,
-      });
-      recovered += 1;
+      const reason = turnReason;
+      if (!endOrphanedAcpTurn(orphan, { reason, outcomeUnknown })) return false;
+      await continueTurn(orphan);
+      return true;
     } catch (err) {
       logger.warn("failed to finalize orphaned acp lease", {
         turn,
         err,
       });
+    }
+    return false;
+  };
+  for (const found of running) {
+    if (opts.isOver?.()) break;
+    const key = acpTurnLeaseKey(found);
+    if (opts.inProgress?.has(key)) continue;
+    opts.inProgress?.add(key);
+    try {
+      if (await recoverOne(found)) recovered += 1;
+    } finally {
+      opts.inProgress?.delete(key);
     }
   }
   logger.warn("finished orphaned acp turn recovery", {
@@ -7200,6 +7363,8 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
     client?: ConatClient;
     recoveryReason?: string;
     graceMs?: number;
+    /** Once it is true, the jobs that are left are for a later call. */
+    isOver?: () => boolean;
   } = {},
 ): Promise<number> {
   const recoveryReason =
@@ -7219,6 +7384,7 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
   let terminalized = 0;
   let requeued = 0;
   for (const job of listRunningAcpJobs()) {
+    if (opts.isOver?.()) break;
     const messageDate = `${job.assistant_message_date ?? ""}`.trim();
     if (!messageDate) continue;
     const terminalTurn = getAcpTurnLease({
@@ -7264,6 +7430,31 @@ export async function recoverOrphanedRunningAcpJobsWithoutLease(
       continue;
     }
     const orphanedRequest = decodeAcpJobRequest(job);
+    // (the jobs before it may have taken a while)
+    if (acpJobStopAsked(getAcpJobByOpId(job.op_id) ?? job)) {
+      // A person's Stop: it isn't run again.
+      if (
+        !setAcpJobState({
+          op_id: job.op_id,
+          state: "interrupted",
+          error: INTERRUPT_STATUS_TEXT,
+          worker_id: job.worker_id ?? undefined,
+          outcome: { version: 1, state: "canceled", by: "person" },
+          onlyIfRunning: true,
+        })
+      ) {
+        continue;
+      }
+      noteDetachedWorkerQueueProgress();
+      await settleTerminalizedOrphanedJob({
+        client: opts.client,
+        job,
+        request: orphanedRequest,
+      });
+      recovered += 1;
+      terminalized += 1;
+      continue;
+    }
     if (orphanedRequest.runtime !== undefined) {
       setAcpJobState({
         op_id: job.op_id,
@@ -8122,7 +8313,7 @@ export async function runDetachedAcpQueueWorker(
         bundle_version: workerContext.bundle_version,
         bundle_path: workerContext.bundle_path,
         pid: process.pid,
-        pid_start_time_ticks: currentProcessStartTimeTicks(),
+        pid_start_time_ticks: processStartTimeTicks(process.pid),
         state: workerContext.state,
         started_at: workerContext.started_at ?? Date.now(),
         last_heartbeat_at: workerContext.last_heartbeat_at ?? Date.now(),
@@ -8208,6 +8399,33 @@ export async function runDetachedAcpQueueWorker(
       idle_exit_ms: idleExitMs,
     });
     startRetiredAutomationJobSweep();
+    const inProgress = new Set<string>();
+    const lostWorkers = new RunBeside({
+      maxMs: ACP_ORPHAN_RECOVERY_MAX_MS,
+      run: async (isOver) => {
+        if (workerContext) {
+          await recoverOrphanedAcpTurns(client, {
+            liveOwnerIds: liveWorkerOwnerIds(workerContext.host_id),
+            interruptedNotice: WORKER_INTERRUPTED_NOTICE,
+            recoveryReason: "ACP worker stopped unexpectedly",
+            autoResume: true,
+            isOver,
+            inProgress,
+          });
+        }
+        await recoverOrphanedRunningAcpJobsWithoutLease({
+          client,
+          recoveryReason:
+            workerContext != null
+              ? "ACP worker stopped unexpectedly"
+              : "ACP worker stopped before turn startup",
+          isOver,
+        });
+      },
+      onError: (err) => {
+        logger.warn("failed to clean up after lost ACP workers", err);
+      },
+    });
     let idleSince = 0;
     let lastRecoveryAt = Date.now();
     while (true) {
@@ -8221,26 +8439,9 @@ export async function runDetachedAcpQueueWorker(
         await recoverCurrentWorkerStuckAcpTurns(client, {
           recoveryReason: "backend lost live Codex turn",
         });
-        const currentWorkerRunningJobs = workerContext
-          ? countRunningAcpJobsForWorker(workerContext.worker_id)
-          : 0;
-        if (currentWorkerRunningJobs === 0) {
-          if (workerContext) {
-            await recoverOrphanedAcpTurns(client, {
-              liveOwnerIds: liveWorkerOwnerIds(workerContext.host_id),
-              interruptedNotice: WORKER_INTERRUPTED_NOTICE,
-              recoveryReason: "ACP worker stopped unexpectedly",
-              autoResume: true,
-            });
-          }
-        }
-        await recoverOrphanedRunningAcpJobsWithoutLease({
-          client,
-          recoveryReason:
-            workerContext != null
-              ? "ACP worker stopped unexpectedly"
-              : "ACP worker stopped before turn startup",
-        });
+        // Also while this worker is busy, which can be for hours. The loop
+        // doesn't wait: a chat that can't be opened takes 10 s per turn.
+        lostWorkers.start();
         await recoverPendingFailureRecoveryIntents({ client });
         reconcileOrphanedAcpSyncAttention(client);
       }
@@ -8257,6 +8458,8 @@ export async function runDetachedAcpQueueWorker(
       }
       throwIfWorkerFatalError();
       if (workerStopReason) {
+        // (a turn that it has ended is still to be continued)
+        await lostWorkers.finish();
         logger.warn("stopping ACP queue worker after drain", {
           instance: ACP_INSTANCE_ID,
           pid: process.pid,
@@ -8264,6 +8467,7 @@ export async function runDetachedAcpQueueWorker(
         });
         return;
       } else if (
+        !lostWorkers.isRunning() &&
         shouldStopDetachedWorkerForIdle({
           hasWork,
           idleSince,
@@ -9843,6 +10047,9 @@ async function prepareQueuedUserMessageForExecution({
   };
 }
 
+const STOPPED_BEFORE_RESUME_TEXT =
+  "System recovery canceled: this conversation was stopped before it resumed.";
+
 async function markRecoveryMessageCanceled({
   client,
   project_id,
@@ -10071,6 +10278,10 @@ async function enqueueRecoveryContinuationForJob({
         path,
         thread_id,
         user_message_id,
+        ...(requireParentFenceIntent === ACP_LOST_WORKER_INTENT &&
+        getAcpJobByOpId(parentOpId)?.recovery_code !== ACP_LOST_WORKER_INTENT
+          ? { content: STOPPED_BEFORE_RESUME_TEXT }
+          : {}),
       });
     } catch (err) {
       logger.warn("failed marking raced ACP recovery as superseded", {
@@ -12216,13 +12427,24 @@ function expectedInterruptCandidateIds({
   expected_message_id: string;
   expected_session_id?: string;
 }): string[] {
+  const chatThread = chatThreadOfTurn({
+    project_id,
+    path,
+    thread_id,
+    expected_message_id,
+    expected_session_id,
+  });
+  if (!chatThread) return [];
   const matching = listRunningAcpTurnLeases().filter(
     (row) =>
       row.project_id === project_id &&
       row.path === path &&
       row.message_id === expected_message_id &&
-      (row.thread_id === thread_id || row.session_id === thread_id) &&
-      (!expected_session_id || row.session_id === expected_session_id),
+      (row.thread_id === chatThread || row.session_id === thread_id) &&
+      // (a turn that is just starting has none yet)
+      (!expected_session_id ||
+        !row.session_id ||
+        row.session_id === expected_session_id),
   );
   return [
     ...new Set(
@@ -12235,7 +12457,9 @@ function expectedInterruptCandidateIds({
 
 /** The chat thread of the turn that a Stop names. The page's Interrupt gives the
  * agent's session id as its thread, but jobs are kept by chat thread. The turn
- * may have ended; if its lease doesn't match, the id stays as given. */
+ * may have ended, or not have its session yet: then it is the one that its job
+ * was sent with. If neither matches, the id stays as given. Undefined: the Stop
+ * is for another session, so it mustn't do anything. */
 function chatThreadOfTurn({
   project_id,
   path,
@@ -12248,16 +12472,26 @@ function chatThreadOfTurn({
   thread_id: string;
   expected_message_id: string;
   expected_session_id?: string;
-}): string {
+}): string | undefined {
   const lease = getAcpTurnLeaseByMessageId({
     project_id,
     path,
     message_id: expected_message_id,
   });
-  return lease?.thread_id &&
-    lease.session_id === thread_id &&
-    (!expected_session_id || lease.session_id === expected_session_id)
-    ? lease.thread_id
+  const found = getAcpJobByOpId(expected_message_id);
+  const job =
+    found?.project_id === project_id && found.path === path ? found : undefined;
+  if (
+    lease &&
+    expected_session_id &&
+    (lease.session_id || job?.session_id) !== expected_session_id
+  ) {
+    return;
+  }
+  const chatThread = lease?.thread_id || job?.thread_id;
+  return chatThread &&
+    (lease?.session_id === thread_id || job?.session_id === thread_id)
+    ? chatThread
     : thread_id;
 }
 
@@ -15086,7 +15320,8 @@ function stopDeadAgentSession(
   );
 }
 
-/** A person's Stop, for a turn whose agent had died: it isn't resumed, its chat
+/** A person's Stop, for a turn whose agent had died, whose worker was lost, or
+ * that its project's restart cut off: it isn't resumed, its chat
  * says so, and an agent that sent it is told. With `message_id` only that turn
  * (stopAcpDeadAgentResumes). "asked": one is
  * still recorded as running (it may be just ending), and its worker does the
@@ -15100,12 +15335,19 @@ async function stopDeadAgentResumes({
   thread_id: string;
   message_id?: string;
 }): Promise<false | "asked" | "stopped"> {
-  const { asked, canceled, withdrawn } = stopAcpDeadAgentResumes({
+  // (what it withdraws is shown and reported by processAcpFenceIntent)
+  const fenced = stopAcpFenceResumesForThread({ ...thread, message_id });
+  const dead = stopAcpDeadAgentResumes({
     ...thread,
     message_id,
     recovery_reasons: Object.values(HARNESS_DEAD_REASONS),
-    recovery_code: CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
+    recovery_codes: [
+      CODEX_ACP_RECOVERY_ERROR_CODE.harnessKilled,
+      ACP_LOST_WORKER_INTENT,
+    ],
   });
+  const { asked, withdrawn } = dead;
+  const canceled = [...fenced.canceled, ...dead.canceled];
   for (const job of [
     ...withdrawn,
     ...canceled.map((row) => getAcpJobByOpId(row.recovery_parent_op_id ?? "")),
@@ -15121,6 +15363,7 @@ async function stopDeadAgentResumes({
   ];
   if (!jobs.length) {
     if (asked.length) return "asked";
+    if (fenced.withdrawn) return "stopped";
     // Nothing waits to go on (it was resumed once already, say), but its session
     // may still be told to.
     const job = message_id ? getAcpJobByOpId(message_id) : undefined;
@@ -15155,8 +15398,7 @@ async function stopDeadAgentResumes({
         client: conatClient,
         ...thread,
         user_message_id,
-        content:
-          "System recovery canceled: this conversation was stopped before it resumed.",
+        content: STOPPED_BEFORE_RESUME_TEXT,
       }).catch((err) => {
         logger.warn("failed marking a stopped ACP resume in its chat", {
           ...thread,
@@ -15201,24 +15443,26 @@ async function handleInterruptRequest(
   ) {
     return { ok: false, state: "stale", threadId };
   }
-  // A turn whose agent's program died is resumed by itself: not after this.
+  const chatThread = expectedMessageId
+    ? chatThreadOfTurn({
+        project_id,
+        path,
+        thread_id: threadId,
+        expected_message_id: expectedMessageId,
+        expected_session_id: request.expected_session_id,
+      })
+    : threadId;
+  // A turn that was cut off (its agent's program died, its worker was lost, its
+  // project restarted) is resumed by itself: not after this.
   // Before "stale": that turn doesn't run any more.
   const deadAgent =
     !!project_id &&
     !!path &&
-    !!threadId &&
+    !!chatThread &&
     (await stopDeadAgentResumes({
       project_id,
       path,
-      thread_id: expectedMessageId
-        ? chatThreadOfTurn({
-            project_id,
-            path,
-            thread_id: threadId,
-            expected_message_id: expectedMessageId,
-            expected_session_id: request.expected_session_id,
-          })
-        : threadId,
+      thread_id: chatThread,
       message_id: expectedMessageId || undefined,
     }));
   if (expectedMessageId && !candidateIds.length) {
@@ -15237,11 +15481,6 @@ async function handleInterruptRequest(
       return { ok: true, state: "queued", threadId };
     return { ok: false, state: "stale", threadId };
   }
-  // Interrupting also cancels a resume that a project restart left pending.
-  if (project_id && path && threadId) {
-    stopAcpFenceResumesForThread({ project_id, path, thread_id: threadId });
-  }
-
   const interruption = await tryInterruptCandidateIds({
     projectId: project_id,
     threadId,
@@ -15559,6 +15798,7 @@ export function getAcpAgentRuntimeStatus(): {
 }
 
 export const acpTestInternals = {
+  instanceId: ACP_INSTANCE_ID,
   publishLimitNoticeAfterHold,
   signInRenewable,
   releaseRenewedSignInHolds,

@@ -2314,6 +2314,13 @@ export default function Message({
           projectId={project_id}
           failedModel={unavailableModel}
           details={renderedMessageValue}
+          subscriptionTarget={
+            messageThreadId &&
+            actions?.getCodexConfig(messageThreadId)?.paymentSource ===
+              "subscription"
+              ? { accountId: account_id, threadKey: messageThreadId }
+              : undefined
+          }
           onRetry={recoverModel}
         />
       );
