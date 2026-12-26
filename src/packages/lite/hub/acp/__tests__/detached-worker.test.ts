@@ -88,6 +88,9 @@ jest.mock("@cocalc/ai/acp", () => ({
   getCodexProjectSpawner: () => ({}),
   AGENT_ENDED_GUIDANCE:
     jest.requireActual("@cocalc/ai/acp").AGENT_ENDED_GUIDANCE,
+  NO_STOP_RECORDED_GUIDANCE:
+    jest.requireActual("@cocalc/ai/acp").NO_STOP_RECORDED_GUIDANCE,
+  RESTARTED_GUIDANCE: jest.requireActual("@cocalc/ai/acp").RESTARTED_GUIDANCE,
   assertSameTurnPrincipal:
     jest.requireActual("@cocalc/ai/acp").assertSameTurnPrincipal,
   CODEX_ACP_RECOVERY_ERROR_CODE: {
@@ -1261,6 +1264,20 @@ describe("Auto (the Claude subscription pool)", () => {
     expect(held[0].recovery_reason).toBe("sign-in hold");
     expect(Math.abs(Number(held[0].available_at) - retry)).toBeLessThan(10_000);
   });
+
+  it.each([
+    ["held", [{ credential_id: A }, { empty: true, reconnect: [A] }]],
+    ["continued on another", [{ credential_id: A }, { credential_id: B }]],
+  ])(
+    "doesn't tell the agent that it was restarted after a refused sign-in: %s",
+    async (_, picks) => {
+      const { held } = await runPoolTurn({ picks, failWith: refused });
+      expect(held).toHaveLength(1);
+      const { prompt } = decodeAcpJobRequest(held[0]);
+      expect(prompt).toContain("CoCalc has recorded no Stop for it.");
+      expect(prompt).not.toContain("stopped or was restarted");
+    },
+  );
 
   it("does not walk through every subscription when each is refused", async () => {
     // This turn already moved on twice for that reason.

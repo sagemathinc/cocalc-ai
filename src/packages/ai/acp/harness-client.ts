@@ -65,7 +65,11 @@ import type {
   HarnessSessionControls,
   HarnessSessionSettings,
 } from "@cocalc/util/ai/harness-controls";
-import { AGENT_ENDED_GUIDANCE, type SessionOpenTurn } from "./cut-off-turn";
+import {
+  AGENT_ENDED_GUIDANCE,
+  RESTARTED_GUIDANCE,
+  type SessionOpenTurn,
+} from "./cut-off-turn";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
 import {
   claudeTurnModelUsage,
@@ -259,9 +263,8 @@ ${instructions}
  * Sent with the first turn of a resumed session whose previous process
  * stopped while a turn was running: the agent's tools then still running were
  * cut off, and Claude Code records them as rejected or interrupted by the
- * user. The note says what CoCalc knows of it, and no more: unless the agent's
- * program is known to have ended on its own, that may or may not have been a
- * person (a person may restart a project to stop an agent).
+ * user. The note says what CoCalc knows of it, and no more. The agent goes on,
+ * only if it is known that no Stop is recorded and the message wasn't withdrawn.
  */
 export function interruptedTurnPrompt(turn: SessionOpenTurn = "open"): string {
   return `[CoCalc note]
@@ -270,7 +273,11 @@ ${
     ? `Your previous turn was cut off. ${AGENT_ENDED_GUIDANCE}`
     : turn === "stopped"
       ? "Your process ended during your previous turn, and the person pressed Stop for it. Tool calls cut off then may show as rejected or interrupted. Do not resume them on your own: ask, or follow the person's latest message."
-      : "Your previous turn ended because the process stopped (for example a restart). Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message."
+      : turn === "withdrawn"
+        ? "Your previous turn was cut off, and the sender of its message has withdrawn that message. Do not go on with that work on your own: ask, or follow the latest message."
+        : turn === "open"
+          ? RESTARTED_GUIDANCE
+          : "Your previous turn was cut off, and it isn't known here why. Do not go on with that work on your own: ask, or follow the person's latest message."
 }
 [/CoCalc note]
 

@@ -3,7 +3,11 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-import { AGENT_ENDED_GUIDANCE } from "@cocalc/ai/acp";
+import {
+  AGENT_ENDED_GUIDANCE,
+  NO_STOP_RECORDED_GUIDANCE,
+  RESTARTED_GUIDANCE,
+} from "@cocalc/ai/acp";
 import { AGENT_SNAPSHOTS_PROMPT_HEADING } from "@cocalc/conat/agents/attachment-staging";
 
 /** The prompt of a turn that resumes one that did not complete: the work so
@@ -15,6 +19,7 @@ export function buildRecoveryContinuationPrompt({
   originalPrompt,
   recoveryGuidance,
   agentEnded = false,
+  restarted = true,
   agentMessage = false,
 }: {
   interruptedNotice: string;
@@ -23,6 +28,9 @@ export function buildRecoveryContinuationPrompt({
   recoveryGuidance?: string;
   /** The agent's program ended on its own (HarnessError.ended). */
   agentEnded?: boolean;
+  /** False if the turn ended for a reason that is no restart of its program or
+   * service (a usage limit, say): the summary tells which. */
+  restarted?: boolean;
   /** Delivered by CoCalc (from another agent, a sensor, ...), not typed by
    * a person: its own header says who it is from. */
   agentMessage?: boolean;
@@ -39,11 +47,13 @@ export function buildRecoveryContinuationPrompt({
     "Before repeating any expensive, destructive, or externally visible action, inspect what already completed and avoid duplicating side effects.",
     "If commands, calculations, or scripts may have been interrupted, determine their state first and then continue safely.",
     // Claude Code records the tool calls cut off by the interruption as
-    // rejected by the user. A person may have stopped the agent on purpose,
-    // so this claims that nobody did only when CoCalc knows it.
+    // rejected by the user. A turn with a recorded Stop is never resumed, so
+    // the agent is told to go on.
     agentEnded
       ? AGENT_ENDED_GUIDANCE
-      : "Tool calls cut off then may show as rejected or interrupted; that may or may not have been a person. Do not resume them on your own: ask, or follow the person's latest message.",
+      : restarted
+        ? RESTARTED_GUIDANCE
+        : `Your previous turn was cut off for the reason above. ${NO_STOP_RECORDED_GUIDANCE}`,
     recoveryGuidance,
     snapshots
       ? "The original message came with file snapshots in /tmp. They are temporary and are gone if the project restarted since: check that each listed path still exists before using it. If any is missing, do not guess its contents; tell the sender, so they can send it again."
