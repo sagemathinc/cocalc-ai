@@ -1169,7 +1169,7 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
   // wanted one.
   assert.equal(
     interruptedTurnPrompt(),
-    "[CoCalc note]\nYour previous turn was cut off because your program or the service it runs on stopped or was restarted. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused the restart, don't run it again the same way.\n[/CoCalc note]\n\n",
+    "[CoCalc note]\nYour previous turn was cut off before it ended. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have been the cause, don't run it again the same way.\n[/CoCalc note]\n\n",
   );
   // The sender took the message back: not to be gone on with.
   assert.match(
@@ -1209,6 +1209,43 @@ test("a session whose process stopped mid-turn is told so with its next resumed 
   const fresh = await client(undefined);
   assert.equal(await text(fresh), "hello");
   await fresh.dispose();
+});
+
+test("after a turn that Claude answered with an error, the next one isn't told of a restart", async (t) => {
+  let mark;
+  const sessionOpenTurns = {
+    get: () => mark,
+    set: (_id, turn) => (mark = turn),
+    close: () => (mark = undefined),
+  };
+  const client = async (...flags) =>
+    await inProjectProofClient(
+      t,
+      ["--subscription-status", ...flags],
+      { hostSubscriptionIdentity: hostProof(), sessionOpenTurns },
+      "fixture-session",
+    );
+  const refused = await client();
+  await assert.rejects(
+    refused.prompt("reject-revoked", async () => {}),
+    (error) => turnFailureOf(error)?.kind === "sign-in",
+  );
+  await refused.dispose();
+  assert.equal(mark, "open");
+
+  // What is sent next in that session: the note, then the message.
+  const resumed = await client("--echo-prompt");
+  let sent = "";
+  await resumed.prompt("hello", async (event) => {
+    sent += event.text ?? "";
+  });
+  assert.match(
+    sent,
+    /^\[CoCalc note\]\nYour previous turn was cut off before it ended\. CoCalc has recorded no Stop for it\./,
+  );
+  assert.match(sent, /go on with your work[^]*\[\/CoCalc note\]\n\nhello$/);
+  assert.doesNotMatch(sent, /restart/);
+  assert.equal(mark, undefined);
 });
 
 test("a turn cut off because the agent's program ended is not a person's Stop", async (t) => {

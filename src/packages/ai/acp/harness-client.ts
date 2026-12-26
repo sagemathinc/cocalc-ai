@@ -67,7 +67,7 @@ import type {
 } from "@cocalc/util/ai/harness-controls";
 import {
   AGENT_ENDED_GUIDANCE,
-  RESTARTED_GUIDANCE,
+  NO_STOP_RECORDED_GUIDANCE,
   type SessionOpenTurn,
 } from "./cut-off-turn";
 import { CLAUDE_CODE_QUALIFICATION } from "@cocalc/util/ai/qualified-harnesses";
@@ -260,9 +260,9 @@ ${instructions}
 }
 
 /**
- * Sent with the first turn of a resumed session whose previous process
- * stopped while a turn was running: the agent's tools then still running were
- * cut off, and Claude Code records them as rejected or interrupted by the
+ * Sent with the first turn of a resumed session whose previous turn didn't end
+ * (its process stopped, or it answered with an error such as a refused
+ * sign-in): the agent's tools then still running were cut off, and Claude Code records them as rejected or interrupted by the
  * user. The note says what CoCalc knows of it, and no more. The agent goes on,
  * only if it is known that no Stop is recorded and the message wasn't withdrawn.
  */
@@ -276,7 +276,7 @@ ${
       : turn === "withdrawn"
         ? "Your previous turn was cut off, and the sender of its message has withdrawn that message. Do not go on with that work on your own: ask, or follow the latest message."
         : turn === "open"
-          ? RESTARTED_GUIDANCE
+          ? `Your previous turn was cut off before it ended. ${NO_STOP_RECORDED_GUIDANCE}`
           : "Your previous turn was cut off, and it isn't known here why. Do not go on with that work on your own: ask, or follow the person's latest message."
 }
 [/CoCalc note]
