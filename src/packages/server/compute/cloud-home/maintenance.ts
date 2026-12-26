@@ -26,6 +26,7 @@ import {
 } from "./deletion";
 import { alertHeldServers, alertUndecidedStops } from "./held-servers";
 import { startHubSbCloudRunner } from "./hub-run";
+import { alertUnchargedCloudDrives } from "./uncharged";
 import {
   alertUnmeteredCloudVolumes,
   runCloudStorageMeter,
@@ -84,6 +85,11 @@ export const cloudHomeTasks = (): CloudHomeTask[] => [
     name: "charge",
     every_ms: 5 * MINUTE,
     run: byOneHub("charge", () => chargeCloudHomes()),
+  },
+  {
+    name: "uncharged",
+    every_ms: 30 * MINUTE,
+    run: byOneHub("uncharged", alertUnchargedCloudDrives),
   },
   {
     name: "meter-alert",

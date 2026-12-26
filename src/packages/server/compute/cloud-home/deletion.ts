@@ -225,7 +225,10 @@ async function purgeRow(volume: DeletedVolume, removed: number): Promise<void> {
   try {
     await client.query("BEGIN");
     const { rows } = await client.query(
-      `SELECT ${BILLING_OPEN} AS billing_open FROM compute_cloud_volumes v
+      `SELECT ${BILLING_OPEN} AS billing_open,
+              COALESCE(v.stored_bytes, 0) + COALESCE(v.pushed_bytes_since_measured, 0)
+                AS stored_bytes
+         FROM compute_cloud_volumes v
         WHERE v.id=$1 AND v.cleanup_claim=$2 AND ${REQUESTED} AND ${NO_WRITER}
           FOR UPDATE OF v`,
       [volume.id, volume.claim],
@@ -242,7 +245,13 @@ async function purgeRow(volume: DeletedVolume, removed: number): Promise<void> {
         actor_kind: "worker",
         old_state: "deleting",
         new_state: "deleted",
-        details: { vm_id: volume.vm_id, role: volume.role, removed },
+        details: {
+          vm_id: volume.vm_id,
+          role: volume.role,
+          removed,
+          // (until now: for the list in uncharged.ts)
+          stored_bytes: Number(rows[0].stored_bytes),
+        },
       },
       client,
     );

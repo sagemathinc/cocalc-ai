@@ -368,7 +368,8 @@ order is taken back, and the VM or volume is kept. A course's volume may have be
 from its VM by then: a person has to attach it again. A VM isn't looked at again after its
 work has begun, so one that is just being stopped to be deleted can still be deleted. A
 deletion that a person asked for goes on, and so does one at the date that the
-owner of a VM set for it.
+owner of a VM set for it. So does that of a VM with a cloud drive: its drive is deleted with
+the same order, which can't be taken back.
 
 A hub of a version without this setting doesn't know that it is off. So don't run one any
 more once it is turned off; going back to such a version deletes unpaid disks again. What

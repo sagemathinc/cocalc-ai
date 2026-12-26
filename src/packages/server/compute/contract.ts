@@ -73,7 +73,8 @@ export const DELETE_IS_DUE_SQL = `
 // asked, and put back only if exactly that was refused. So it is gone for good once a
 // try had no clear answer, or its worker was lost, whatever later tries are answered;
 // and a VM whose delete was begun by an earlier version never has it. Nor has one with a
-// cloud /home: its delete can't be taken back, since /home is deleted with it at once.
+// cloud /home: its delete can't be taken back, since /home is deleted with it at once,
+// whoever orders it.
 const DELETE_UNSENT = "delete_unsent";
 
 /** What to write to begin a VM's delete. */

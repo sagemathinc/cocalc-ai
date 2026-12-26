@@ -65,6 +65,10 @@ import {
   ensureAgentIdentityRecoverySchema,
 } from "./agent-identity-recovery";
 import {
+  cloudVolumeDeletionSchemaNeedsSync,
+  ensureCloudVolumeDeletionSchema,
+} from "./cloud-volume-deletion";
+import {
   ensureProjectRuntimeAuthorityRevisionSchema,
   projectRuntimeAuthorityRevisionSchemaNeedsSync,
 } from "./project-runtime-authority-revision";
@@ -517,6 +521,9 @@ export async function syncSchema(
     // supports cross-table references without coupling correctness to import
     // order and keeps application request paths free of schema mutations.
     await syncSchemaConstraints(db, dbSchema);
+    if (dbSchema.compute_cloud_volumes != null) {
+      await ensureCloudVolumeDeletionSchema(db);
+    }
     if (dbSchema.account_notification_index != null) {
       await ensureAccountNotificationRevisionSchema(db);
     }
@@ -648,6 +655,13 @@ export async function schemaNeedsSync(
       (await agentIdentityRecoverySchemaNeedsSync(db))
     ) {
       dbg("detected legacy agent identity thread constraint");
+      return true;
+    }
+    if (
+      dbSchema.compute_cloud_volumes != null &&
+      (await cloudVolumeDeletionSchemaNeedsSync(db))
+    ) {
+      dbg("detected the earlier check of a cloud drive's deletion");
       return true;
     }
     if (

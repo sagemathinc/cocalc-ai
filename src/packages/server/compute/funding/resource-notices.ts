@@ -5,6 +5,10 @@ import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { resolveAccountHomeBay } from "@cocalc/server/bay-directory";
 import { createInterBayAccountLocalClient } from "@cocalc/conat/inter-bay/api";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
+import {
+  cloudDriveCost,
+  cloudDriveOfDeletedVm,
+} from "@cocalc/server/compute/cloud-home/unpaid";
 import { receiveComputeResourceNotice } from "@cocalc/server/notifications/compute-resource";
 import type {
   ComputeResourceNotice,
@@ -59,11 +63,15 @@ export async function deliverComputeResourceNotices(): Promise<void> {
     updated_at: Date;
     completed_at: Date | null;
     confirmed: boolean;
+    cloud_home: boolean;
+    course_funded: boolean;
   }>(
     `SELECT * FROM (SELECT w.id,w.payload,w.resource_id,w.resource_kind,w.action,w.state,w.idempotency_key,
     (w.payload->>'no_funding' IS NOT DISTINCT FROM 'true') AS no_funding,w.created_at,w.updated_at,
     COALESCE(v.owner_account_id,d.owner_account_id) AS account_id,
     COALESCE(v.name,d.name,'') AS resource_name,
+    COALESCE(v.metadata->'cloud_home'='true',FALSE) AS cloud_home,
+    v.metadata#>'{billing,course_funding}' IS NOT NULL AS course_funded,
     c.completed_at,
     (w.state='done' OR w.payload->>'no_funding' IS NOT DISTINCT FROM 'true')
       AND c.completed_at IS NOT NULL AND c.completed_at>=w.created_at
@@ -107,6 +115,10 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         phase === "completed"
           ? row.completed_at!.toISOString()
           : row.idempotency_key;
+      const cloud_drive =
+        row.cloud_home && row.action === "stop" && !row.course_funded
+          ? await cloudDriveCost(row.resource_id)
+          : undefined;
       const notice: ComputeResourceNotice = {
         id: uuidv5(
           `compute-resource:${getConfiguredBayId()}:${row.resource_id}:${row.action}:${edge}:${phase}`,
@@ -118,6 +130,10 @@ export async function deliverComputeResourceNotices(): Promise<void> {
         resource_name: row.resource_name.slice(0, 200),
         action: row.action === "stop" ? "stop" : "delete",
         phase,
+        ...(cloud_drive ? { cloud_drive } : {}),
+        ...(row.cloud_home && row.action === "delete"
+          ? { cloud_drive_is: await cloudDriveOfDeletedVm(row.resource_id) }
+          : {}),
         ...(row.action === "stop" &&
         row.idempotency_key.startsWith("spot-price-stop:")
           ? { reason: "spot_price_above_max" as const }

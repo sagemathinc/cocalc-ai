@@ -42,6 +42,11 @@ import {
   reconcileDedicatedHostPurchaseSessionLocal,
 } from "@cocalc/server/project-host/spend";
 import { after, before, getPool } from "@cocalc/server/test";
+import { SCHEMA } from "@cocalc/util/schema";
+import {
+  schemaNeedsSync,
+  syncSchema,
+} from "@cocalc/database/postgres/schema/sync";
 import { chargeCloudHomes } from "./charge";
 import {
   alertStuckCloudVolumeDeletions,
@@ -341,6 +346,41 @@ describe("the request", () => {
     await mark("vm-delete", owner);
   });
 
+  test("the table's check of an earlier version, which knows fewer reasons, is replaced", async () => {
+    const old = "compute_cloud_volumes_deletion_request";
+    const { compute_cloud_volumes } = SCHEMA;
+    const tables = { compute_cloud_volumes };
+    expect(await schemaNeedsSync(tables)).toBe(false);
+    const checks = async () =>
+      (
+        await query(
+          `SELECT conname FROM pg_constraint
+            WHERE conrelid='compute_cloud_volumes'::regclass AND conname LIKE $1`,
+          [`${old}%`],
+        )
+      ).map(({ conname }) => conname);
+    expect(await checks()).toEqual([`${old}ed`]);
+    // as that version left it
+    await query(
+      `ALTER TABLE compute_cloud_volumes DROP CONSTRAINT ${old}ed,
+         ADD CONSTRAINT ${old} CHECK (state <> 'deleting' OR
+           delete_reason IN ('vm-delete', 'volume-delete', 'account-delete'))`,
+    );
+    const { id } = await makeHome();
+    const mark = () =>
+      setVolume(
+        id,
+        `state='deleting', password_encrypted=NULL, delete_reason='no-funding',
+         delete_requested_at=NOW()`,
+      );
+    await expect(mark()).rejects.toThrow(old);
+    expect(await schemaNeedsSync(tables)).toBe(true);
+    await syncSchema(tables);
+    expect(await checks()).toEqual([`${old}ed`]);
+    expect(await schemaNeedsSync(tables)).toBe(false);
+    await mark();
+  });
+
   test("the /home a deleted VM left: only its owner, and only once the VM is confirmed to be gone", async () => {
     const home = await makeHome();
     expect(await deleteLater(home)).toBe("in-use");
@@ -605,7 +645,10 @@ describe("removing the objects", () => {
     expect(await row(home.id)).toBeUndefined();
     expect((await row(neighbour.id)).state).toBe("ready");
     expect(await events(home.id, "cloud_home_volume_purged")).toMatchObject([
-      { owner_account_id: home.owner, details: { removed: 4 } },
+      {
+        owner_account_id: home.owner,
+        details: { removed: 4, stored_bytes: 0 },
+      },
     ]);
     expect(await cleanUp()).toEqual([]);
   });

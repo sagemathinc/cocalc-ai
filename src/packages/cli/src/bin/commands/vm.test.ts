@@ -1023,13 +1023,15 @@ describe("a cloud drive", () => {
   };
 
   it("has a status with all that the site says about it, of one or of all", async () => {
-    const vm = box("ready", home);
+    const deletes_at = "2027-01-24T10:00:00.000Z";
+    const vm = { ...box("ready", home), deletes_at };
     const status = {
       vm_id: "box-id",
       name: "box",
       vm_state: "ready",
       desired_state: "running",
       vm_error: null,
+      deletes_at,
       cloud_drive: true,
       status_available: true,
       ...home,
@@ -1059,6 +1061,7 @@ describe("a cloud drive", () => {
         vm_state: "starting",
         desired_state: "running",
         vm_error: null,
+        deletes_at: null,
         cloud_drive: true,
         status_available: false,
       },

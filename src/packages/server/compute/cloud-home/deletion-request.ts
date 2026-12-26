@@ -10,12 +10,13 @@
 //
 // A volume is treated like a persistent disk. It is deleted only because
 // - its owner deletes the VM together with its /home,
-// - its owner deletes the /home of a VM that is already deleted, or
-// - the owner's account is deleted.
-// Not because funding ended or is missing, a course's included, and not because the
-// system deletes the VM. There is no reason for that, here or in the table
-// (compute_cloud_volumes_deletion_request): a rule that ends the storage of a disk
-// after its notices would need one of its own for a volume, in both places.
+// - its owner deletes the /home of a VM that is already deleted,
+// - the owner's account is deleted, or
+// - the owner's account can't pay for it, and CoCalc deletes the VM together with its
+//   /home after all notices (deleteCloudHomeOfUnfundedVm).
+// Not for any other reason that the system has to delete a VM, and never because of what
+// a course, a sponsor or the site pays or doesn't. The table knows these reasons too
+// (compute_cloud_volumes_deletion_requested).
 //
 // The bay that owns the VM is authoritative: call these only there.
 //
@@ -26,11 +27,16 @@
 
 import getPool, { type PoolClient } from "@cocalc/database/pool";
 import { assertAccountNotRehoming } from "@cocalc/server/accounts/rehome-fence";
+import { UNPAID_DELETE } from "../contract";
 import { recordCloudVolumeEvent } from "./audit";
 
 type Queryable = Pick<PoolClient, "query">;
 
-type CloudVolumeDeleteReason = "vm-delete" | "volume-delete" | "account-delete";
+type CloudVolumeDeleteReason =
+  | "vm-delete"
+  | "volume-delete"
+  | "account-delete"
+  | "no-funding";
 
 /** Until the first try to remove the objects: what the hub was doing with the
  * volume when it was requested is over by then. */
@@ -56,11 +62,18 @@ async function requestDeletion(
   request: Request,
 ): Promise<string[]> {
   const { rows } = await db.query(
-    `SELECT id, vm_id, role, state FROM compute_cloud_volumes
+    `SELECT id, vm_id, role, state,
+            server_hold IS NOT NULL OR restore_grant IS NOT NULL AS unclear
+       FROM compute_cloud_volumes
       WHERE ${where}=$1::uuid AND state <> 'deleting' ORDER BY id FOR UPDATE`,
     [value],
   );
-  for (const { id, vm_id, role, state } of rows) {
+  for (const { id, vm_id, role, state, unclear } of rows) {
+    // (seen before too, but this is the look that counts: its row is locked. Whoever asks
+    //  for this deletes the VM in the same transaction, so that must not happen either)
+    if (request.reason === "no-funding" && unclear) {
+      throw new Error("a server of this /home may have the only copy of files");
+    }
     await db.query(
       `UPDATE compute_cloud_volumes
           SET state='deleting', password_encrypted=NULL,
@@ -123,8 +136,8 @@ export async function decideCloudHomeOfDeletedVm(
     vm_id: string;
     /** true: /home is deleted with the VM. Only the VM's owner can decide that.
      * false: it stays, like a disk of its own, until its owner deletes it
-     * (deleteCloudVolumeOfDeletedVm). Always false if the system deletes the VM:
-     * it expired, or has no funding. */
+     * (deleteCloudVolumeOfDeletedVm). Always false if the system deletes the VM
+     * (but see deleteCloudHomeOfUnfundedVm). */
     delete_home: boolean;
     actor_account_id: string | null;
     actor_kind: "human" | "agent" | "system";
@@ -150,6 +163,35 @@ export async function decideCloudHomeOfDeletedVm(
     idempotency_key: opts.idempotency_key,
   });
   return ids.length > 0;
+}
+
+/** CoCalc deletes a VM that its owner's account can't pay for, after all notices: its
+ * /home is deleted with it. In the transaction (`db`) that gives that order, after it did,
+ * like decideCloudHomeOfDeletedVm. So from then on the order can't be taken back, also if
+ * an admin turns the setting off (noteUnpaidDelete). Only a VM that its owner's account
+ * pays for: whoever else pays, or no longer does, /home stays. */
+export async function deleteCloudHomeOfUnfundedVm(
+  db: Queryable,
+  { vm_id, idempotency_key }: { vm_id: string; idempotency_key: string },
+): Promise<void> {
+  const { rows } = await db.query(
+    `SELECT 1 FROM compute_vms
+      WHERE id=$1 AND desired_state='deleted' AND deleted_at IS NULL
+        AND funding_mode IN ('account-prepaid', 'account-postpaid')
+        AND metadata#>'{billing,course_funding}' IS NULL
+        AND metadata#>>'{${UNPAID_DELETE},payer}'='account'
+        FOR SHARE`,
+    [vm_id],
+  );
+  if (!rows[0]) {
+    throw new Error("this VM isn't being deleted because its owner can't pay");
+  }
+  await requestDeletion(db, "vm_id", vm_id, {
+    reason: "no-funding",
+    actor_account_id: null,
+    actor_kind: "system",
+    idempotency_key,
+  });
 }
 
 /** The owner deletes the /home that a deleted VM left. Only once the provider
