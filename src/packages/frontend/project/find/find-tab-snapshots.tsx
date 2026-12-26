@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type VirtuosoGridHandle } from "react-virtuoso";
 import { useActions, useTypedRedux } from "@cocalc/frontend/app-framework";
 import { Loading, SearchInput } from "@cocalc/frontend/components";
+import { StoppedEarlyAlert } from "@cocalc/frontend/components/stopped-early-alert";
 import { getSnapshotFileText } from "@cocalc/frontend/project/archive-info";
 import { useProjectContext } from "@cocalc/frontend/project/context";
 import { ProjectRecoveryStatus } from "@cocalc/frontend/project/recovery-status";
@@ -23,6 +24,7 @@ import {
   type SnapshotSearchMode,
 } from "./types";
 import {
+  listingLines,
   normalizeGlobQuery,
   parseSnapshotContentResults,
   parseSnapshotPaths,
@@ -120,6 +122,7 @@ export function SnapshotsTab({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<SnapshotResult[]>([]);
+  const [stoppedEarly, setStoppedEarly] = useState(false);
   const [statsMap, setStatsMap] = useState<
     Record<string, { mtime: number; size: number; isDir: boolean }>
   >({});
@@ -202,6 +205,7 @@ export function SnapshotsTab({
     async (override?: string, nextMode?: SnapshotSearchMode) => {
       const q = (override ?? state.query).trim();
       const activeMode = nextMode ?? state.mode;
+      setStoppedEarly(false);
       if (!q) {
         setResults([]);
         setError(null);
@@ -222,7 +226,7 @@ export function SnapshotsTab({
           const normalized = normalizeGlobQuery(q);
           const currentDirectoryDepth =
             2 + (archiveScopePath?.split("/").filter(Boolean).length ?? 0);
-          const { stdout, stderr } = await fs.fd(SNAPSHOTS, {
+          const { stdout, stderr, truncated } = await fs.fd(SNAPSHOTS, {
             pattern: normalized,
             options: [
               "-g",
@@ -231,12 +235,14 @@ export function SnapshotsTab({
               ...(state.caseSensitive ? ["-s"] : ["-i"]),
             ],
           });
-          const raw = Buffer.from(stdout).toString();
-          const entries = raw.split("\n").filter(Boolean).map(stripDotSlash);
+          const entries = listingLines({ stdout, truncated }).map(
+            stripDotSlash,
+          );
           const parsed = sortSnapshotResults(
             parseSnapshotPaths(entries, archiveScopePath ?? "", snapshotName),
           );
           setResults(parsed);
+          setStoppedEarly(!!truncated);
           if (stderr?.length) {
             setError(Buffer.from(stderr).toString());
           }
@@ -270,6 +276,7 @@ export function SnapshotsTab({
                 ),
               );
               contentResults.splice(0, contentResults.length, ...parsed);
+              setStoppedEarly(!!next.too_many_results);
               if (next.search_error) {
                 setError(next.search_error);
               }
@@ -598,6 +605,7 @@ export function SnapshotsTab({
         on_clear={() => {
           setState({ query: "", filter: "" });
           setResults([]);
+          setStoppedEarly(false);
           setError(null);
         }}
         on_down={() => moveSelection(1)}
@@ -700,7 +708,11 @@ export function SnapshotsTab({
         <Alert style={{ marginTop: "10px" }} type="error" title={error} />
       ) : null}
       {loading ? <Loading /> : null}
-      {!loading && state.query.trim() && filteredResults.length === 0 ? (
+      {!loading && stoppedEarly ? <StoppedEarlyAlert /> : null}
+      {!loading &&
+      !stoppedEarly &&
+      state.query.trim() &&
+      filteredResults.length === 0 ? (
         <Alert
           style={{ marginTop: "10px" }}
           type="warning"
