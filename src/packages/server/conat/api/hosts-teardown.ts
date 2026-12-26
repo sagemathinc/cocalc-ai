@@ -249,6 +249,7 @@ export async function removeSelfHostConnectorInternalHelper({
 export async function deleteHostInternalHelper({
   account_id,
   id,
+  keep_record,
   loadHostForDestructiveAction,
   normalizeProviderId,
   setHostDesiredStateInternal,
@@ -263,6 +264,9 @@ export async function deleteHostInternalHelper({
 }: {
   account_id?: string;
   id: string;
+  // Deprovision only: never delete the host's record, which has its
+  // configuration, also if there is no VM (anymore).
+  keep_record?: boolean;
   loadHostForDestructiveAction: (
     id: string,
     account_id?: string,
@@ -286,6 +290,10 @@ export async function deleteHostInternalHelper({
   clearHostRuntimeDeployments: (opts: { host_id: string }) => Promise<void>;
 }): Promise<void> {
   const row = await loadHostForDestructiveAction(id, account_id);
+  if (keep_record && row.status === "deprovisioned") {
+    // Done already, by this operation before it was run again or by another.
+    return;
+  }
   // (before anything is changed)
   assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
   const machineCloud = normalizeProviderId(row.metadata?.machine?.cloud);
@@ -303,6 +311,12 @@ export async function deleteHostInternalHelper({
     // Never hide the host row from billing maintenance while its metered
     // purchase can still be open.
     await closeHostBillingSession(row);
+    if (keep_record) {
+      await clearHostRuntimeDeployments({ host_id: id });
+      logStatusUpdate(id, "deprovisioned", "api");
+      await markHostStoppedDeprovisioned(id);
+      return;
+    }
     await markHostDeleted(id);
     return;
   }
