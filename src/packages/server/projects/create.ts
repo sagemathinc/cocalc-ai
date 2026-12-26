@@ -93,6 +93,7 @@ import {
   lockProjectCreation,
   projectCreationRequestHash,
 } from "./create-request";
+import { getDefaultRootfsWithoutNetwork } from "./default-rootfs";
 
 const log = getLogger("server:projects:create");
 
@@ -725,10 +726,15 @@ async function createProjectImpl(
     !rootfs_image_id &&
     !src_project_id
   ) {
-    const starDefaultRootfs = await getStarDefaultRootfsImage();
-    if (starDefaultRootfs != null) {
-      opts.rootfs_image = starDefaultRootfs.image;
-      opts.rootfs_image_id = starDefaultRootfs.image_id;
+    let defaultRootfs = await getStarDefaultRootfsImage();
+    if (defaultRootfs == null && account_id && !isWorkspaceProjectRuntime()) {
+      defaultRootfs = await getDefaultRootfsWithoutNetwork(
+        initialCourseConfiguration,
+      );
+    }
+    if (defaultRootfs != null) {
+      opts.rootfs_image = defaultRootfs.image;
+      opts.rootfs_image_id = defaultRootfs.image_id;
     }
   }
 
