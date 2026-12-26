@@ -42,7 +42,7 @@ describe("harness killed mid-turn", () => {
       readMemory: async () => ({ oomKills: 4, limitBytes: 16e9 }),
     });
     expect(failure?.message).toBe(
-      `Claude was stopped because this project ran out of memory (its limit is 16 GB), most likely from a memory-heavy command it was running. It is being resumed automatically. ${diagnostic}`,
+      `Claude was stopped because this project ran out of memory (its limit is 16 GB), most likely from a memory-heavy command it was running. CoCalc will try to resume it automatically. ${diagnostic}`,
     );
     const directive = failureRecoveryDirective(
       "acp_harness_killed",
@@ -72,6 +72,39 @@ describe("harness killed mid-turn", () => {
       failureRecoveryDirective("acp_harness_killed", failure?.detail)
         ?.interruptedNotice,
     ).toBe("**Claude's process was killed unexpectedly.**");
+  });
+
+  it("says that CoCalc had received no Stop when the agent's program ended", async () => {
+    const err = Object.assign(new Error(`ended ${diagnostic}`), {
+      ended: true,
+    });
+    const options = { err, projectId, memoryBefore: {}, agent: "Claude" };
+    const failure = await harnessKilledFailure({
+      ...options,
+      resumable: true,
+      readMemory: async () => ({}),
+    });
+    expect(failure?.message).toBe(
+      `Claude was cut off: its program ended while it was working. CoCalc had received no Stop. CoCalc will try to resume it automatically. ${diagnostic}`,
+    );
+    expect(
+      failureRecoveryDirective("acp_harness_killed", failure?.detail),
+    ).toMatchObject({
+      interruptedNotice:
+        "**Claude was cut off: its program ended. CoCalc had received no Stop.**",
+      agentEnded: true,
+      maxRetries: 1,
+    });
+    // Out of memory explains more, and isn't resumed at once.
+    const oom = await harnessKilledFailure({
+      ...options,
+      resumable: true,
+      memoryBefore: { oomKills: 0 },
+      readMemory: async () => ({ oomKills: 1 }),
+    });
+    expect(
+      failureRecoveryDirective("acp_harness_killed", oom?.detail)?.agentEnded,
+    ).toBeUndefined();
   });
 
   it("leaves other failures alone", async () => {

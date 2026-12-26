@@ -452,7 +452,7 @@ export default function VmPersonalFunding({
                               (volume.charged_until ??
                                 volume.storage_delete_at)!,
                             ).toLocaleString()
-                          : "Existing policy; unchanged"}
+                          : "None: it is kept, and charged to you until you delete it"}
                       </Descriptions.Item>
                     )}
                   </Descriptions>

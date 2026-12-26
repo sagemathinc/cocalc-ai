@@ -99,6 +99,9 @@ export interface ChatMessage {
   // Project-visible working directory of this turn, not the current thread preference.
   acp_working_directory?: string;
   acp_guidance_delivered_at_ms?: number;
+  /** This automatic message resumes, at this time (ms), a turn whose agent's
+   * program died. Null once it runs or was stopped. */
+  acp_resume_at?: number | null;
   acp_usage?: any;
   acp_config?: CodexThreadConfig;
   acp_account_id?: string;

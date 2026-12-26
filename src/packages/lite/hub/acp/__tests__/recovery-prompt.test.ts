@@ -65,3 +65,15 @@ test("the retry is told cut-off tool calls may or may not have been a person's d
   expect(prompt).not.toMatch(/nobody asked|not a person/);
   expect(prompt).toContain("Do not resume them on your own");
 });
+
+test("the retry is told that there was no Stop when CoCalc knows it", () => {
+  const prompt = buildRecoveryContinuationPrompt({
+    interruptedNotice: "**Claude was cut off: its program ended.**",
+    recoveryCount: 1,
+    originalPrompt: "Fix the build.",
+    agentEnded: true,
+  });
+  expect(prompt).toContain("had received no Stop for it");
+  expect(prompt).toContain("go on with your work");
+  expect(prompt).not.toContain("Do not resume them on your own");
+});
