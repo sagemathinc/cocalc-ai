@@ -354,12 +354,13 @@ export class SyncFsWatchStore {
     // case the pragma itself races with another opener.
     const bootstrap = () => {
       this.db.exec(`
+        -- First, so that switching to WAL already waits for another lock.
+        PRAGMA busy_timeout=5000;
         PRAGMA journal_mode=WAL;
         -- NORMAL: commits do not fsync (the default FULL fsynced every
         -- commit on the event loop). An OS crash or power loss can roll
         -- back the last commits; the snapshots are re-derived from disk.
         PRAGMA synchronous=NORMAL;
-        PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS files (
           path TEXT PRIMARY KEY,
           -- updatedAt and bytes come before content so that pruning reads

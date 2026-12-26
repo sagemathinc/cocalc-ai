@@ -4,6 +4,9 @@
  */
 
 import {
+  addedOnDay,
+  countAdded,
+  nextUtcDay,
   cloudHomeSaveHealth,
   countUnpaidTime,
   endUnpaidTime,
@@ -31,6 +34,7 @@ const running = {
   push_started_at: at(9),
   last_push_error_at: null,
   save_requested_at: null,
+  save_waits_until: null,
 } as const;
 
 test("a save that the owner asked for is due until one was tried", () => {
@@ -83,6 +87,27 @@ test("a failed save is tried again after 5 minutes, and after 5 of them every ho
   }
   expect(nextSaveAt({ ...failed, attempts: 5 })).toEqual(at(80));
   expect(nextSaveAt({ ...failed, attempts: 50 })).toEqual(at(80));
+  // (the drive took all that it may on this day)
+  const waits = { ...failed, attempts: 1, save_waits_until: at(300) };
+  expect(nextSaveAt(waits)).toEqual(at(300));
+  expect(nextSaveAt({ ...waits, push_started_at: at(400) })).toEqual(at(405));
+  expect(nextSaveAt({ ...waits, save_requested_at: at(30) })).toEqual(at(30));
+});
+
+test("what a drive took is counted for each UTC day", () => {
+  const noon = Date.parse("2026-12-30T12:00Z");
+  const none = { added_day: null, added_day_bytes: 0 };
+  expect(addedOnDay(none, noon)).toBe(0);
+  const one = countAdded(none, 5, noon);
+  const two = countAdded(one, 7, Date.parse("2026-12-30T23:59:59.999Z"));
+  expect(two).toEqual({ added_day: "2026-12-30", added_day_bytes: 12 });
+  const midnight = nextUtcDay(noon);
+  expect(midnight).toEqual(new Date("2026-12-31T00:00Z"));
+  expect(addedOnDay(two, Number(midnight))).toBe(0);
+  expect(countAdded(two, 3, Number(midnight))).toEqual({
+    added_day: "2026-12-31",
+    added_day_bytes: 3,
+  });
 });
 
 test("nothing is saved by itself while someone has to act", () => {
@@ -186,6 +211,13 @@ describe("what the owner is told", () => {
     });
     expect(health({ ...failing, attempts: 4 }).lasting).toBe(false);
     expect(health({ ...failing, attempts: 5 }).lasting).toBe(true);
+    // (until the next day)
+    expect(
+      health({ ...failing, attempts: 1, save_waits_until: at(9e6) }).lasting,
+    ).toBe(true);
+    expect(
+      health({ ...failing, attempts: 1, save_waits_until: at(1) }).lasting,
+    ).toBe(false);
     expect(
       health({ ...failing, attempts: 1, save_waits_for: "owner" }),
     ).toMatchObject({ lasting: true, waits_for: "owner" });

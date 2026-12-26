@@ -3,6 +3,16 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   computeWorkFailureState,
   computeVmNeedsProviderObservation,
@@ -11,6 +21,7 @@ import {
   computeRuntimeMetadata,
   computePostStopTransition,
   isSpotCapacityError,
+  homeDiskIsMounted,
   managedVmReadinessCommand,
   managedVmProjectSshConfigNeedsSync,
   managedVmProjectAccessNeedsSync,
@@ -67,6 +78,47 @@ describe("managed VM readiness command", () => {
     expect(command).toContain("bootstrap-ready");
     expect(command).toMatch(/'$/);
   });
+
+  // (GNU's readlink has no output for an empty name, others answer differently; it can be
+  // installed by either name)
+  it.each(["/usr/bin/gnureadlink", "/usr/bin/readlink"].filter(existsSync))(
+    "needs the home disk itself at /home/user, not just nothing in both places, with %s",
+    (readlink) => {
+      const dir = mkdtempSync(join(tmpdir(), "vm-ready-"));
+      try {
+        for (const name of ["disk", "other"]) {
+          writeFileSync(join(dir, name), "");
+        }
+        symlinkSync(join(dir, "disk"), join(dir, "by-id"));
+        const run = (findmnt: string, device: string) => {
+          const command = managedVmReadinessCommand(
+            { bootstrap_revision: 2 } as any,
+            join(dir, device),
+          );
+          // only the part about the disk: the VM's user and files aren't here
+          const test = homeDiskIsMounted(join(dir, device));
+          expect(command.endsWith(` && ${test}'`)).toBe(true);
+          return spawnSync("bash", [
+            "-c",
+            `readlink() { ${readlink} "$@"; }; findmnt() { ${findmnt}; }; ${test}`,
+          ]).status;
+        };
+        expect(run(`echo ${join(dir, "disk")}`, "by-id")).toBe(0);
+        for (const device of ["by-id", "no-link", "no-folder/home"]) {
+          for (const findmnt of [
+            "return 1", // nothing is mounted
+            "return 0",
+            `echo ${join(dir, "other")}`,
+            `echo ${join(dir, "no-other-folder", "export")}`,
+          ]) {
+            expect(run(findmnt, device)).toBe(1);
+          }
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("accepts a previously verified persistent boot disk after reboot", () => {
     const command = managedVmReadinessCommand({

@@ -5,18 +5,64 @@ import {
   discoverAccountCodexModels,
   preferredAvailableCodexModel,
 } from "./codex-model-discovery";
+import {
+  CODEX_SUBSCRIPTION_SELECTION_EVENT,
+  readCodexSubscriptionSelection,
+} from "./codex-subscription-selection";
+import { fetchCodexPaymentSourceForSubmit } from "./use-codex-payment-source";
+
+/** The ChatGPT subscription chosen for this chat; undefined = the default. */
+function useChosenSubscription(target?: {
+  accountId?: string;
+  projectId: string;
+  threadKey: string;
+}): string | undefined {
+  const { accountId, projectId, threadKey } = target ?? {};
+  const read = () =>
+    threadKey
+      ? readCodexSubscriptionSelection({ accountId, projectId, threadKey })
+      : undefined;
+  const [chosen, setChosen] = useState(read);
+  useEffect(() => {
+    const update = () => setChosen(read());
+    update();
+    window.addEventListener(CODEX_SUBSCRIPTION_SELECTION_EVENT, update);
+    return () =>
+      window.removeEventListener(CODEX_SUBSCRIPTION_SELECTION_EVENT, update);
+  }, [accountId, projectId, threadKey]);
+  return chosen;
+}
+
+// The models of the subscription this chat uses: another one, for example the
+// account's default, may offer others, or be gone.
+async function discoverModels(projectId: string, credentialId?: string) {
+  const paymentSource = credentialId
+    ? await fetchCodexPaymentSourceForSubmit({
+        projectId,
+        preference: "subscription",
+        credentialId,
+      })
+    : undefined;
+  return await discoverAccountCodexModels(projectId, paymentSource, true);
+}
 
 export function CodexModelRecovery({
   projectId,
   failedModel,
   details,
+  subscriptionTarget,
   onRetry,
 }: {
   projectId: string;
   failedModel: string;
   details: string;
+  /** Set if this chat is paid by a ChatGPT subscription chosen for it. */
+  subscriptionTarget?: { accountId?: string; threadKey: string };
   onRetry: (model: string) => Promise<void>;
 }) {
+  const credentialId = useChosenSubscription(
+    subscriptionTarget && { ...subscriptionTarget, projectId },
+  );
   const [models, setModels] = useState<CodexModelCapabilityInfo[]>();
   const [selected, setSelected] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -30,7 +76,7 @@ export function CodexModelRecovery({
     setModels(undefined);
     setSelected(undefined);
     setError("");
-    void discoverAccountCodexModels(projectId, undefined, true)
+    void discoverModels(projectId, credentialId)
       .then((catalog) => {
         if (cancelled) return;
         setModels(catalog?.filter(({ model }) => model !== failedModel));
@@ -50,7 +96,7 @@ export function CodexModelRecovery({
     return () => {
       cancelled = true;
     };
-  }, [projectId, failedModel, refresh]);
+  }, [projectId, credentialId, failedModel, refresh]);
   const chosen = models?.find(({ model }) => model === selected);
   async function retry() {
     if (!chosen || busyRef.current) return;

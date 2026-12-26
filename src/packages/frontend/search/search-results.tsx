@@ -16,6 +16,7 @@ import type { NamedAgent } from "@cocalc/conat/agents/personal";
 import { redux, useTypedRedux } from "@cocalc/frontend/app-framework";
 import { ensureProjectReduxRuntime } from "@cocalc/frontend/app-framework/project-runtime";
 import { Icon, TimeAgo } from "@cocalc/frontend/components";
+import { StoppedEarlyAlert } from "@cocalc/frontend/components/stopped-early-alert";
 import { SearchHitTime } from "@cocalc/frontend/chat/search-hit-time";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import {
@@ -782,6 +783,20 @@ function countLabel(
   return `${progress.hits.length}${progress.truncated ? "+" : ""}${busy ? "…" : ""}`;
 }
 
+// Nothing found counts as an answer only when no search was cut off.
+function NothingFound({
+  progress,
+  busy,
+  text,
+}: {
+  progress: { hits: unknown[]; truncated?: boolean } | undefined;
+  busy: boolean;
+  text: string;
+}) {
+  if (!progress || busy || progress.hits.length) return null;
+  return progress.truncated ? <StoppedEarlyAlert /> : <Empty>{text}</Empty>;
+}
+
 function groupByProject<T extends { project_id: string }>(hits: T[]) {
   const groups = new Map<string, T[]>();
   for (const hit of hits)
@@ -826,9 +841,11 @@ function FilesSection({
         onMore={more}
       />
       {error && <Alert role="alert" type="error" title={error} />}
-      {progress && !busy && !progress.hits.length && (
-        <Empty>No file names match in the projects searched.</Empty>
-      )}
+      <NothingFound
+        progress={progress}
+        busy={busy}
+        text="No file names match in the projects searched."
+      />
       {groupByProject(progress?.hits ?? []).map(([project_id, hits]) => (
         <section key={project_id} aria-label={projectTitle(project_id)}>
           <Typography.Text strong style={{ display: "block", marginTop: 8 }}>
@@ -878,9 +895,11 @@ function ContentsSection({
         onMore={more}
       />
       {error && <Alert role="alert" type="error" title={error} />}
-      {progress && !busy && !progress.hits.length && (
-        <Empty>No file contents match in the projects searched.</Empty>
-      )}
+      <NothingFound
+        progress={progress}
+        busy={busy}
+        text="No file contents match in the projects searched."
+      />
       {groupByProject(progress?.hits ?? []).map(([project_id, hits]) => (
         <section key={project_id} aria-label={projectTitle(project_id)}>
           <Typography.Text strong style={{ display: "block", marginTop: 8 }}>
@@ -1026,9 +1045,11 @@ function SnapshotsSection({
         onMore={more}
       />
       {error && <Alert role="alert" type="error" title={error} />}
-      {progress && !busy && !progress.hits.length && (
-        <Empty>Nothing matches in the snapshots searched.</Empty>
-      )}
+      <NothingFound
+        progress={progress}
+        busy={busy}
+        text="Nothing matches in the snapshots searched."
+      />
       {groupByProject(progress?.hits ?? []).map(([project_id, hits]) => (
         <section key={project_id} aria-label={projectTitle(project_id)}>
           <Typography.Text strong style={{ display: "block", marginTop: 8 }}>
@@ -1082,6 +1103,7 @@ function ConversationMessagesSection({
   const [hits, setHits] = useState<ConversationHit[]>();
   const [searched, setSearched] = useState(0);
   const [failed, setFailed] = useState(0);
+  const [stoppedEarly, setStoppedEarly] = useState(false);
   const [busy, setBusy] = useState(true);
   const [started, setStarted] = useState(false);
   const [canceled] = useState(() => ({ value: false }));
@@ -1100,10 +1122,11 @@ function ConversationMessagesSection({
       query,
       concurrency: 4,
       canceled: () => canceled.value,
-      onProgress: (next, searchedCount, failedCount) => {
+      onProgress: (next, searchedCount, failedCount, stoppedEarlyCount) => {
         setHits(next);
         setSearched(searchedCount);
         setFailed(failedCount);
+        setStoppedEarly(stoppedEarlyCount > 0);
       },
     }).finally(() => {
       if (!canceled.value) setBusy(false);
@@ -1112,7 +1135,7 @@ function ConversationMessagesSection({
   const total = Math.min(state.conversations.length, SEARCH_MAX_CONVERSATIONS);
   useReportCount(
     onCount,
-    hits == null ? "…" : `${hits.length}${busy ? "…" : ""}`,
+    countLabel(hits && { hits, truncated: stoppedEarly }, busy),
   );
   return (
     <>
@@ -1123,7 +1146,8 @@ function ConversationMessagesSection({
         pending={busy ? 0 : Math.max(0, total - searched - failed)}
         unit={`of the ${total} most recent conversations`}
       />
-      {!busy && hits != null && !hits.length && (
+      {!busy && stoppedEarly && <StoppedEarlyAlert />}
+      {!busy && !stoppedEarly && hits != null && !hits.length && (
         <Empty>No messages match in the conversations searched.</Empty>
       )}
       {hits?.map(({ conversation: c, hit }) => (

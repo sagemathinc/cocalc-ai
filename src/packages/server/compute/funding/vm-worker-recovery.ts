@@ -8,6 +8,11 @@ import { getLogger } from "@cocalc/backend/logger";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import type { ComputeVmRow } from "../types";
 import { COMPUTE_VM_V2_SQL } from "../contract";
+import {
+  endPersonalVmFunding,
+  ownersAgreement,
+  VM_LAST_STRETCH_SQL,
+} from "./personal-stopped";
 import { meterCourseVm, payerApi } from "./vm-funding";
 
 const logger = getLogger("compute:funding:worker-recovery");
@@ -90,7 +95,8 @@ export async function recoverTerminalCourseVmFunding(): Promise<void> {
        AND metadata#>'{billing,course_funding}' IS NOT NULL
        AND ((deleted_at IS NOT NULL AND
          (billing_state IS DISTINCT FROM 'closed' OR metadata#>'{billing,course_funding,binding}' IS NULL
-          OR metadata#>>'{billing,course_funding,committed_usd}' IS DISTINCT FROM '0.0000000000'))
+          OR metadata#>>'{billing,course_funding,committed_usd}' IS DISTINCT FROM '0.0000000000'
+          OR ${VM_LAST_STRETCH_SQL}))
          OR (desired_state IN ('stopped','deleted') AND metadata#>'{billing,course_funding,binding}' IS NULL))
      ORDER BY id LIMIT $3`,
     [getConfiguredBayId(), cursor, BATCH_SIZE],
@@ -102,7 +108,9 @@ export async function recoverTerminalCourseVmFunding(): Promise<void> {
   for (const row of rows) {
     try {
       const vm = await recoverExistingCourseVmFunding(row);
-      if (vm?.deleted_at) await meterCourseVm(vm, true);
+      if (!vm?.deleted_at) continue;
+      if (ownersAgreement(vm) && (await endPersonalVmFunding(vm.id))) continue;
+      await meterCourseVm(vm, true);
     } catch (err) {
       logger.warn("terminal VM funding remains pending", {
         vm_id: row.id,
