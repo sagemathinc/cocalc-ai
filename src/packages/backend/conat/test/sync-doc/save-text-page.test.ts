@@ -290,6 +290,51 @@ describe("saving a text document", () => {
       expect(alerts).toHaveBeenCalledTimes(1);
     });
 
+    // Holds what the watcher reports until release(). Then reported(text)
+    // resolves once the watcher was through with that text in the file.
+    const holdWatcher = () => {
+      const { takeIn } = SyncFsService.prototype;
+      const seen = new Set<string | undefined>();
+      let release = () => {};
+      const released = new Promise<void>((resolve) => (release = resolve));
+      jest
+        .spyOn(SyncFsService.prototype, "takeIn")
+        .mockImplementation(async function (this: any, file, meta, opts) {
+          const byWatcher = file.endsWith(path) && !opts?.forPage;
+          if (byWatcher) await released;
+          const result = await takeIn.call(this, file, meta, opts);
+          if (byWatcher && "sha256" in result) seen.add(result.sha256);
+          return result;
+        });
+      return {
+        release,
+        reported: async (text: string) =>
+          await wait({ until: () => seen.has(sha256(text)) }),
+      };
+    };
+
+    it("the person's text stays, also if the file changes twice", async () => {
+      const doc = await openUnknown();
+      const watcher = holdWatcher();
+      await writeFile(disk, SMALL + OUTSIDE);
+      type(doc, "typed\n" + SMALL);
+      // e.g. a formatter that runs after git; the page answers so late that
+      // the watcher is first
+      const stop = beforeSaving(doc, async (i) => {
+        if (i !== 1) return;
+        await writeFile(disk, SMALL + "formatted\n");
+        watcher.release();
+        await watcher.reported(SMALL + "formatted\n");
+      });
+      await doc.save_to_disk();
+      stop();
+      expect(doc.to_str()).toBe("typed\n" + SMALL);
+      expect(await onDisk()).toBe("typed\n" + SMALL);
+      expect(versions(doc)).toContain(SMALL + OUTSIDE);
+      expect(versions(doc)).toContain(SMALL + "formatted\n");
+      expect(alerts).toHaveBeenCalledTimes(1);
+    });
+
     // The file changes twice, e.g. by git and then by a formatter: once before
     // the save, and again when the page has both texts and tries again. What
     // comes out depends on what the watcher sees between the two, so its
@@ -409,6 +454,55 @@ describe("saving a text document", () => {
         expect(doc.to_str()).toBe(merged);
         expect(await onDisk()).toBe(merged);
       });
+    });
+
+    it("the person's text stays, also if the watcher is before the save", async () => {
+      const doc = await openUnknown();
+      const watcher = holdWatcher();
+      type(doc, "typed\n" + SMALL);
+      await doc.save();
+      await writeFile(disk, SMALL + OUTSIDE);
+      watcher.release();
+      await watcher.reported(SMALL + OUTSIDE);
+      expect(doc.to_str()).toBe("typed\n" + SMALL);
+      await doc.save_to_disk();
+      expect(doc.to_str()).toBe("typed\n" + SMALL);
+      expect(await onDisk()).toBe("typed\n" + SMALL);
+      expect(versions(doc)).toContain("typed\n" + SMALL);
+      expect(versions(doc)).toContain(SMALL + OUTSIDE);
+      expect(alerts).toHaveBeenCalledTimes(1);
+      expect(alerts.mock.calls[0][0].message).toContain(
+        "the other text is in TimeTravel",
+      );
+    });
+
+    it("the person's text stays if the document is opened after the change", async () => {
+      const typist = await openUnknown();
+      const watcher = holdWatcher();
+      type(typist, "typed\n" + SMALL);
+      await typist.save();
+      await writeFile(disk, SMALL + OUTSIDE);
+      watcher.release();
+      await watcher.reported(SMALL + OUTSIDE);
+      await typist.close();
+      const doc = await open();
+      await doc.sendBackendFsWatch(true);
+      expect(doc.to_str()).toBe("typed\n" + SMALL);
+      type(doc, "more\ntyped\n" + SMALL);
+      await doc.save_to_disk();
+      expect(await onDisk()).toBe("more\ntyped\n" + SMALL);
+      expect(doc.to_str()).toBe("more\ntyped\n" + SMALL);
+      expect(versions(doc)).toContain("typed\n" + SMALL);
+      expect(versions(doc)).toContain(SMALL + OUTSIDE);
+      expect(alerts).toHaveBeenCalledTimes(1);
+    });
+
+    it("takes in a change at once if nothing was typed since the save", async () => {
+      const doc = await openUnknown();
+      await writeFile(disk, SMALL + OUTSIDE);
+      await wait({ until: () => doc.to_str() === SMALL + OUTSIDE });
+      expect(versions(doc)).toContain(SMALL);
+      expect(alerts).not.toHaveBeenCalled();
     });
 
     it("doesn't write if the person's text can't be added", async () => {
