@@ -61,12 +61,18 @@ export function hitsFromRipgrepJson(
   return hits;
 }
 
+export interface ConversationFileResult {
+  hits: ChatStoreSearchHit[];
+  // The search ended at its time or size limit, so messages may be missing.
+  truncated: boolean;
+}
+
 // Current messages: ripgrep the .chat file through the project-host
 // filesystem (no compute start). Archived messages: the chat store.
 export async function searchConversationFile(
   c: ListedConversation,
   query: string,
-): Promise<ChatStoreSearchHit[]> {
+): Promise<ConversationFileResult> {
   await ensureProjectReduxRuntime();
   const fs = redux.getProjectActions(c.project_id)?.fs();
   if (fs == null) throw Error("project is not available");
@@ -104,7 +110,7 @@ export async function searchConversationFile(
   } catch {
     // no archive for this chat
   }
-  return hits;
+  return { hits, truncated: !!output.truncated };
 }
 
 export interface ConversationHit {
@@ -126,8 +132,14 @@ export async function searchConversations({
   search?: (
     c: ListedConversation,
     query: string,
-  ) => Promise<ChatStoreSearchHit[]>;
-  onProgress: (hits: Hit[], searched: number, failed: number) => void;
+  ) => Promise<ConversationFileResult>;
+  // stoppedEarly: in how many conversations the search was cut off.
+  onProgress: (
+    hits: Hit[],
+    searched: number,
+    failed: number,
+    stoppedEarly: number,
+  ) => void;
   canceled: () => boolean;
   // How many conversations to search at once.
   concurrency?: number;
@@ -138,21 +150,24 @@ export async function searchConversations({
   const hits: Hit[] = [];
   let searched = 0;
   let failed = 0;
+  let stoppedEarly = 0;
   async function worker() {
     while (targets.length > 0) {
       if (canceled()) return;
       const conversation = targets.shift()!;
       try {
-        for (const hit of await search(conversation, query)) {
+        const result = await search(conversation, query);
+        for (const hit of result.hits) {
           hits.push({ conversation, hit });
         }
+        if (result.truncated) stoppedEarly += 1;
       } catch {
         failed += 1;
       }
       if (canceled()) return;
       searched += 1;
       hits.sort((a, b) => (b.hit.date_ms ?? 0) - (a.hit.date_ms ?? 0));
-      onProgress([...hits], searched, failed);
+      onProgress([...hits], searched, failed, stoppedEarly);
     }
   }
   await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));

@@ -66,6 +66,7 @@ import {
   withoutComputeWorkLease,
 } from "./work-lease";
 import { getComputeVmConfig } from "./config";
+import { payerChanged } from "./cloud-home/charge";
 import {
   deleteCloudHomeServer,
   SERVER_SCOPE,
@@ -1584,7 +1585,8 @@ async function transitionVmFunding(
       ? "running"
       : "stopped";
   if (vm.funding_mode !== target) {
-    if (vm.funding_mode === "site-funded") {
+    const before = vm.funding_mode;
+    if (before === "site-funded") {
       await reconcileVmBilling(vm, billingState);
     } else {
       // (first, so that it is found if this is interrupted once closed; with
@@ -1597,15 +1599,22 @@ async function transitionVmFunding(
         )) ?? vm;
       await closeVmBilling(vm);
     }
+    const changed = new Date();
     vm = (await updateVmPatchingBilling(
       vm.id,
       {
         funding_mode: target,
         billing_state: "transitioning",
-        billing_updated_at: new Date(),
+        billing_updated_at: changed,
       },
       // (and what was told and decided about the funding before is over)
-      () => ({
+      (billing) => ({
+        ...(cloudHomeEnabled(vm)
+          ? payerChanged(billing, {
+              until: changed.toISOString(),
+              funding_mode: before,
+            })
+          : {}),
         funding_mode: target,
         pending_funding_mode: null,
         enforcement: undefined,
@@ -2145,6 +2154,8 @@ async function enforceAccountVmFunding(
       });
     return;
   }
+  // (it has no disk that costs anything, and its files stay: nothing is deleted)
+  if (cloudHomeEnabled(blocked!)) return;
   // Only now, at the lower rate of a stopped VM, is it known that its disk
   // can't be paid: what is left of a balance can last for weeks.
   const { unfunded_deletion: switched_on } = await getComputeVmConfig();
@@ -3182,6 +3193,19 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+/** A shell test: the home disk is what is mounted at /home/user. (Compared without asking
+ * for both first, no disk at all would be the home disk: "readlink -f" has no output for
+ * an empty name, and none for a device whose folder is missing.) */
+export function homeDiskIsMounted(device: string): string {
+  return [
+    `home_device=$(readlink -f ${device})`,
+    'test -n "$home_device"',
+    "mounted=$(findmnt -n -o SOURCE /home/user)",
+    'test -n "$mounted"',
+    'test "$(readlink -f "$mounted")" = "$home_device"',
+  ].join(" && ");
+}
+
 export function managedVmReadinessCommand(
   vm: ComputeVmRow,
   expectedHomeDevice?: string,
@@ -3210,11 +3234,7 @@ export function managedVmReadinessCommand(
     'test "$HOME" = /home/user',
     "! id ubuntu >/dev/null 2>&1",
     bootstrapCheck,
-    ...(expectedHomeDevice
-      ? [
-          `test "$(readlink -f "$(findmnt -n -o SOURCE /home/user)")" = "$(readlink -f ${expectedHomeDevice})"`,
-        ]
-      : []),
+    ...(expectedHomeDevice ? [homeDiskIsMounted(expectedHomeDevice)] : []),
   ].join(" && ");
   return `bash -lc ${shellQuote(checks)}`;
 }

@@ -38,8 +38,8 @@ import { appendProjectLogRowBestEffort } from "@cocalc/server/projects/project-l
 import { startProjectOnHost } from "@cocalc/server/project-host/control";
 import { getProject } from "@cocalc/server/projects/control";
 import { loadProjectRuntimeSponsor } from "@cocalc/server/projects/runtime-sponsor-db";
+import { markProjectRuntimeSlotRunning } from "@cocalc/server/projects/runtime-slot-run";
 import {
-  heartbeatProjectRuntimeSlot,
   releaseProjectRuntimeSlot,
   reserveProjectRuntimeSlot,
 } from "@cocalc/server/projects/runtime-slots";
@@ -921,11 +921,10 @@ async function recoverProjectAfterHostRestart({
       ignore_recent_state_snapshot: true,
       host_session_id,
     });
-    await heartbeatProjectRuntimeSlot({
+    await markProjectRuntimeSlotRunning({
       sponsor_account_id: sponsor.sponsor_account_id,
       project_id: project.project_id,
       host_id,
-      state: "running",
       ttl_ms: HOST_RESTART_RECOVERY_SLOT_TTL_MS,
       metadata: {
         host_id,

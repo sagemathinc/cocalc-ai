@@ -92,6 +92,9 @@ export interface AcpJobRow {
   recovery_detail?: string | null;
   /** How the turn ended (conat/ai/acp/turn-outcome.ts), as JSON. */
   outcome_json?: string | null;
+  /** While held for a sign-in: the newest credential update this turn has
+   * seen (the home bay's clock). Only a later one is a new sign-in. */
+  signin_seen_at?: number | null;
   /** When a person last pressed Stop while this job ran. */
   stop_asked_at?: number | null;
   request_json: string;
@@ -235,6 +238,7 @@ function init(): void {
       recovery_code TEXT,
       recovery_detail TEXT,
       outcome_json TEXT,
+      signin_seen_at INTEGER,
       request_json TEXT NOT NULL,
       error TEXT,
       created_at INTEGER NOT NULL,
@@ -287,6 +291,9 @@ function init(): void {
   }
   if (!hasColumn("outcome_json")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN outcome_json TEXT`);
+  }
+  if (!hasColumn("signin_seen_at")) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN signin_seen_at INTEGER`);
   }
   if (!hasColumn("stop_asked_at")) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN stop_asked_at INTEGER`);
@@ -923,6 +930,20 @@ export function setQueuedAcpJobRequest(
     )
     .run(JSON.stringify(request), now, op_id);
   return Number(result?.changes ?? 0) === 1;
+}
+
+/**
+ * Keep the newest credential update a held turn has seen. In the database:
+ * a turn's worker holds it, and the host's own process releases it.
+ */
+export function recordAcpJobSignInSeen(op_id: string, seen: number): void {
+  ensureInit();
+  getAcpDatabase()
+    .prepare(
+      `UPDATE ${TABLE} SET signin_seen_at = MAX(COALESCE(signin_seen_at, 0), ?)
+       WHERE op_id = ?`,
+    )
+    .run(seen, op_id);
 }
 
 /** A held turn may run now (it was waiting for available_at). */

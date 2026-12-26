@@ -1,8 +1,8 @@
 # Cloud /home for managed VMs
 
-**In development.** The code is in `src/packages/server/compute/cloud-home/`.
-The compute worker calls it for a VM that has one ([In the life of a VM](#in-the-life-of-a-vm)),
-but nothing makes such a VM yet: nothing offers or accepts a cloud /home.
+The code is in `src/packages/server/compute/cloud-home/`. The compute worker calls it
+for a VM that has one ([In the life of a VM](#in-the-life-of-a-vm)). People see it as the
+VM's **cloud drive**. It is off until an admin offers it ([Offering it](#offering-it)).
 
 A managed VM with a cloud /home keeps `/home/user` in Cloudflare R2, as one
 encrypted `sb-cloud` volume. The VM's own disk is a working copy: restored when
@@ -13,6 +13,29 @@ A volume holds the whole home and nothing else. There are no separate volumes
 for folders inside it: they would be saved twice. The `role` column of
 `compute_cloud_volumes` is always `home`; any other value is refused. It stays
 because the encryption of the volume's password binds it.
+
+## Offering it
+
+The site setting `managed_vm_home_offered` (Backups & Storage, Cloudflare R2, with "Show
+hidden") says who may create such a VM: `no` (the default), `admins` or `yes`. It changes
+nothing for VMs that exist: they start, are saved and are charged as before.
+
+`cloudHomeOffer` (`offer.ts`) offers it only if a price, the storage, a bucket and the hub's
+sb-cloud binary are in order, and the account's limit isn't 0. If one of them is missing,
+nobody sees the choice, and the hub's log says why.
+
+`requireCloudHomeOffer` checks the VM itself. It is refused:
+
+- with a provider that can't confirm that a stopped VM's server is gone for good, and for Windows;
+- for Spot, also as a fallback: such a server can be taken away before its last save;
+- together with a persistent home volume, or with a time at which the VM is deleted;
+- if a course pays for the VM;
+- if an agent asks for it, as each VM that an agent creates has a time at which it is
+  deleted. The VM's owner has to create it;
+- above the account's limit of drives, or twice that many new ones within 24 hours, also
+  if they were deleted.
+
+It can't be changed later: a VM is created with it or without it.
 
 ## Before anything runs sb-cloud
 
@@ -358,6 +381,19 @@ notice that couldn't be sent can be sent later. The notices (`notices.ts`) and t
 page show it. They matter: one file that is too large ends all timed saves, and without a
 notice the owner would learn of it only at the stop.
 
+### The most that is added in a day
+
+The limit of the membership is for the files. What a program writes again and again adds
+to the history with each save, and is measured only once a day. So a site setting,
+`managed_vm_home_max_added_gb_per_day` (1000 if unset, `0`: no limit), is for what the saves
+of one volume add on one UTC day (`added_day_bytes`, for a good save raised in the
+transaction that confirms it). Once it is reached, the next saves wait until the day is over
+(`save_waits_until`): the page and `cocalc vm drive status` say so, and the owner and the
+admins get the notice about saves that fail. One save can go beyond the limit, as nobody
+knows its size before. **The save at a stop is always made**, and so is any other while the
+VM is being stopped. An upload that stored something counts also if it isn't a save, e.g.
+because files were left out. Only if it ended without a result, nobody knows how much.
+
 ### Limits of the membership
 
 `limits.ts` has two limits, both of the membership of the VM's owner, also if a course
@@ -372,8 +408,8 @@ pays for the VM. An admin sets them per tier, or for one account. A rule for an 
   is still made**, whatever the size. If the limit or the size can't be found out, `/home`
   is saved. So one whose size can't be counted within a minute is saved whatever its size.
 - `cloud_home_max_volumes` (10 if unset): how many volumes the account may have, those of
-  stopped VMs too. `ensureCloudVolume` refuses one more, so the VM's first start fails.
-  Creating the VM must say so earlier: nothing does yet. Lowering a limit deletes nothing,
+  stopped VMs too. One more is refused when the VM is created, and again by `ensureCloudVolume` at
+  its first start. Lowering a limit deletes nothing,
   and an existing volume can always be used.
 
 ## The final save
@@ -618,7 +654,22 @@ something. Everyone who sees the VM sees that; only its owner has the buttons:
   but not if one is queued already or runs. So a stop that waits looks at the row at every
   reconcile, whatever `try_again_at` says.
 
-As long as nothing makes a VM with a cloud `/home`, nothing of this is shown.
+It also shows what is stored and what that costs for a month, and that files are being
+copied while a start restores them.
+
+**For programs** the CLI has the same:
+
+| Command                                    |                                                                                                                                                                                                           |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cocalc vm drive status [vm] --json`       | one VM, or all with a cloud drive: last good save, what goes on or fails, why and who has to act, size and price. `status_available` is false while nothing of that is known, e.g. before the first start |
+| `cocalc vm drive watch <vm> --until saved` | JSONL: one line now and one for each change. The last line has `event: "done"` and the reason. Also `ready`, `stopped` and `deleted`. The exit code is 1 if it didn't happen                              |
+| `cocalc vm drive save <vm>`                | asks for a save, like **Save now**                                                                                                                                                                        |
+| `cocalc vm catalog --json`                 | `cloud_home`: whether it is offered, its price and limits                                                                                                                                                 |
+| `cocalc vm create --cloud-home`            | creates a VM with one                                                                                                                                                                                     |
+| `cocalc vm delete --delete-home`           | required for such a VM: its files go with it                                                                                                                                                              |
+
+`--until saved` waits for a save later than the one in the first status that there is. If the
+watch begins without a status, a save made before the status is there doesn't count.
 
 ## What the check before a push covers
 
@@ -666,7 +717,12 @@ The credential for the hub's own reading of HEAD (`verify`) is always read-only.
 
 `runCloudStorageMeter` (`storage-meter.ts`) measures each saved volume once a day and
 records what the next day costs, one row per volume and UTC day in
-`compute_cloud_volume_storage_days`. It buys nothing yet.
+`compute_cloud_volume_storage_days`. `chargeCloudHomes` (`charge.ts`) charges it, every
+5 minutes, like a persistent disk: one open purchase for each volume, closed and replaced
+when its size, its price or who pays changes. One that is billed monthly is also divided
+at the start of each month (UTC), so that each month is on its own statement. Whether the
+owner has credit makes no difference to that. What couldn't be charged is made up for later, and admins are told after
+a day.
 
 - **The size** is the sum of the volume's objects in R2 (1 GB is 10^9 bytes):
   compressed and encrypted, with its history. It is read with a credential that can
@@ -683,14 +739,18 @@ records what the next day costs, one row per volume and UTC day in
 - **Nothing is retroactive.** A day's row is written before the day begins and never
   changed. It keeps its size and price. A new price counts from the first day that
   has no row yet.
+- **The first day** is the only one whose row is written while it runs: at the first
+  measurement, a few minutes after the first save. The volume is billed from that time on
+  (`charge_from`). It is measured again in the last two hours of that day, for the second
+  one, as its first files may be only a part of what comes.
 - **A day without a row isn't billed**, now or later. If a volume can't be measured,
   its last size and the time of it stay, `measure_error` says why, and it is tried
   again after an hour. `alertUnmeteredCloudVolumes` alerts once the last size is 36
   hours old.
 
 `getCloudVolumeStorageBilling` is the one place that says what a volume costs in an
-interval. It leaves out the time before the volume's `charge_from`, which nothing sets
-yet, after its deletion was requested, and after its VM was deleted: nothing can attach
+interval. It leaves out the time before the volume's `charge_from`,
+after its deletion was requested, and after its VM was deleted: nothing can attach
 a /home that stayed. Whether the VM runs makes no difference, as for a disk.
 
 An admin sets the price in the site settings (Backups & Storage, Cloudflare R2, with
@@ -712,13 +772,16 @@ storage after a time and notices, a volume needs the same rule and a reason of i
 own.
 
 Whether /home goes with the VM is one argument of `decideCloudHomeOfDeletedVm`
-(`delete_home`). If it stays, nothing changes for the volume: it remains its
-owner's. The owner can delete it later (`deleteCloudVolumeOfDeletedVm`), once the
-provider has confirmed the VM's deletion.
+(`delete_home`). A person can only delete both together: `deleteVm` refuses without
+`delete_home`, and says that stopping the VM keeps the files. If the system deletes the VM,
+/home stays and remains its owner's. It isn't charged from then on, as nothing can attach
+it. The owner can delete it later (`deleteCloudVolumeOfDeletedVm`), once the provider has
+confirmed the VM's deletion.
 
 1. **The request** (`deletion-request.ts`), in one transaction with the deletion of
    the VM or the account. It erases the hub's copy of the password, so the hub can't
-   open the volume from then on. This can't be undone. No new save or restore can
+   open the volume from then on. This can't be undone. So the VM's deletion can't be
+   either, also if its provider refuses it at first (`deleteCanBeCancelled`). No new save or restore can
    start. Older backups of the database still have the encrypted password until they
    expire.
 2. **The objects in R2** (`deletion.ts`), only once the provider's deletion of the VM
@@ -727,7 +790,9 @@ provider has confirmed the VM's deletion.
    `ended_by` in its event). Both lists are read and checked before the first object
    is deleted: each must be whole (`volume-list.ts`), and each object under
    `vols/<id>/` or `lock/vols/<id>/`. The credential is limited to these as well.
-3. **The row**, only once no object is left and its billing is closed.
+3. **The row**, only once no object is left and its billing is closed. Deleting a volume
+   opens its billing until `charge.ts` has charged its last hours. For an account that was
+   deleted, it only ends what was already bought, at the time of the deletion.
 
 Neither of the first two is enough alone: someone who had a shell on the VM may
 still have the password, and until the objects are gone they exist, only encrypted.
@@ -748,15 +813,16 @@ used up, or that aren't finished after 3 days, whatever the reason. It fails if 
 admin can be told.
 
 Every bay runs both, as two separate maintenance tasks: a cleanup that hangs
-doesn't hold up the alert. More is missing before a volume can exist:
+doesn't hold up the alert. Before it is offered:
 
 - `volume-list.ts` accepts only the form of S3's documentation, and it was never run
   against R2. First, an operator runs `check-volume-list.ts` on staging, for a prefix
   with more than one page. It only reads, and prints the form of the answers without
   names, keys or tokens. That form becomes a fixture of the tests.
 - An account's deletion marks its volumes only on the account's home bay. A volume is
-  created only there, but an account can move to another bay later. With several bays,
-  the others need a sweep.
+  created only there, but an account can move to another bay later. So before a drive is
+  offered on a site with two or more bays, closing an account must also end its drives on the
+  other bays, and the account's home bay must be able to end the purchase of a closed account.
 - It doesn't delete the account's VMs, and the objects of a volume stay until its VM
   is gone.
 - Whatever gives a VM a credential that can write must do so under the same fence, and

@@ -9,6 +9,7 @@
 
 import { redux } from "@cocalc/frontend/app-framework";
 import { ensureProjectReduxRuntime } from "@cocalc/frontend/app-framework/project-runtime";
+import { listingLines } from "@cocalc/frontend/project/find/utils";
 import { resolveProjectHomeDirectory } from "@cocalc/frontend/project/home-directory";
 
 export const MATCHES_PER_FILE = 3;
@@ -85,7 +86,13 @@ export async function searchProjectContents(
     maxSize: 1_000_000,
   });
   // ripgrep exits 1 when nothing matched; that is not an error.
-  if (output.code && output.code !== 1 && !output.stdout?.length) {
+  // Neither is a search that was cut off, which may have found nothing yet.
+  if (
+    output.code &&
+    output.code !== 1 &&
+    !output.truncated &&
+    !output.stdout?.length
+  ) {
     throw Error(Buffer.from(output.stderr ?? "").toString() || "search failed");
   }
   const result = parseRipgrepJson(
@@ -203,10 +210,7 @@ export async function searchProjectSnapshots(
           ? path.slice(root.length + 1)
           : path.replace(/^\.\//, "")
         ).replace(/\/+$/, "")}`;
-      for (const path of Buffer.from(names.stdout ?? "")
-        .toString()
-        .split("\n")
-        .filter(Boolean))
+      for (const path of listingLines(names))
         hits.push({ path: inSnapshot(path) });
       for (const { path, line, text } of parseRipgrepJson(
         project_id,

@@ -34,6 +34,8 @@ import type {
   AcpHarnessCredential,
   AcpHarnessProfile,
 } from "@cocalc/util/ai/runtime";
+import { withTurnFailure } from "@cocalc/conat/ai/acp/turn-outcome";
+import { claudeSignInRefusal } from "@cocalc/util/ai/claude-sign-in";
 import { harnessTransport } from "./harness-transport";
 import getLogger from "@cocalc/backend/logger";
 import {
@@ -41,6 +43,11 @@ import {
   HarnessStderrDiagnostics,
   recordHarnessDiagnostic,
 } from "./harness-diagnostics";
+import {
+  CLAUDE_SDK_MESSAGE_METHOD,
+  harnessRetry,
+  type HarnessRetry,
+} from "./harness-retry";
 import {
   ACP_MAX_IMAGE_BYTES,
   ACP_MAX_TOTAL_IMAGE_BYTES,
@@ -190,7 +197,9 @@ export type HarnessEvent =
       type: "permission";
       toolCallId: string;
       outcome: "allowed" | "cancelled";
-    };
+    }
+  // The agent sends its last model request again (see harness-retry.ts).
+  | ({ type: "retry" } & HarnessRetry);
 
 const REQUEST_ACTIONS = {
   initialize: "start the agent runtime",
@@ -217,6 +226,9 @@ export function claudeAccountApiKeySessionMeta(
       ? { systemPrompt: { append: systemPromptAppend } }
       : {}),
     claudeCode: {
+      // Only its notice that a model request is sent again: otherwise the
+      // agent is silent meanwhile, which can take minutes.
+      emitRawSDKMessages: [{ type: "system", subtype: "api_retry" }],
       options: {
         // The pinned adapter resets Bedrock/Vertex when pinning a provider,
         // but does not yet reset Foundry. Settings env overrides process env.
@@ -448,6 +460,8 @@ export class AcpHarnessClient {
           if (method === CLAUDE_AUTH_STATUS_METHOD) {
             this.authStatus = params.authStatus;
             if (this.authStatus != null) this.finishAuthWait?.();
+          } else if (method === CLAUDE_SDK_MESSAGE_METHOD) {
+            void this.onSdkMessage(params);
           }
         },
         // The SDK's legacy adapter otherwise reports empty success for absent
@@ -850,7 +864,7 @@ export class AcpHarnessClient {
           `${this.agentName()}'s process was killed (SIGKILL) while it was working. [Diagnostic ID: ${diagnosticId}]`,
           true,
         );
-      throw new HarnessError(
+      const rejected = new HarnessError(
         protocolRejection
           ? "rejected"
           : prompt || mutation
@@ -865,6 +879,18 @@ export class AcpHarnessClient {
               : "ACP runtime unavailable or setup timed out") +
           ` [Diagnostic ID: ${diagnosticId}]`,
       );
+      // Said as data, so the host need not guess it from the text above.
+      const { credential } = this.binding;
+      if (
+        protocolRejection &&
+        credential.mode === "account-subscription" &&
+        claudeSignInRefusal(error)
+      )
+        withTurnFailure(rejected, {
+          kind: "sign-in",
+          credential_id: credential.credentialId,
+        });
+      throw rejected;
     } finally {
       this.pendingRequests--;
       if (timer) clearTimeout(timer);
@@ -892,6 +918,11 @@ export class AcpHarnessClient {
       recovery = subscription
         ? "Sign-in is required. Open agent settings and reconnect your Claude subscription."
         : "Authentication is required. Open agent settings and check the selected connection.";
+    } else if (subscription && claudeSignInRefusal(error)) {
+      // The turn may have run tools before that request: say so, and do not
+      // ask for the whole message to be sent again.
+      recovery =
+        "Claude refused the subscription's sign-in. Check the agent activity to see what finished. Then open agent settings and reconnect your Claude subscription.";
     } else if (
       (method === "session/load" || method === "session/resume") &&
       code === -32002
@@ -1412,6 +1443,13 @@ export class AcpHarnessClient {
       });
     }
     return this.emit({ type: "update", update });
+  }
+
+  private onSdkMessage(params: Record<string, unknown>): Promise<void> {
+    if (!this.active || params.sessionId !== this.session?.sessionId)
+      return Promise.resolve();
+    const retry = harnessRetry(params.message);
+    return retry ? this.emit({ type: "retry", ...retry }) : Promise.resolve();
   }
 
   private emit(event: HarnessEvent): Promise<void> {

@@ -8,8 +8,7 @@ import { Table } from "./types";
 // Server-only: a managed VM's cloud /home volumes (sb-cloud repositories in
 // R2). Never exposed through user queries; the password is encrypted with the
 // site keyring and bound to its row (AAD
-// sb-cloud-volume:v1:<id>:<role>:<owning_bay_id>). In development: nothing
-// creates a volume yet.
+// sb-cloud-volume:v1:<id>:<role>:<owning_bay_id>).
 Table({
   name: "compute_cloud_volumes",
   rules: {
@@ -116,7 +115,7 @@ Table({
     billing_state: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "null (never billed), open or closed. Set to open before the first purchase or hold for this volume is made, on whatever bay, and to closed only once all of them are: the row isn't removed while it is open. Nothing bills a volume yet.",
+      desc: "null (never billed), open or closed. Set to open before the first purchase or hold for this volume is made, on whatever bay, and to closed only once all of them are: the row isn't removed while it is open (cloud-home/charge.ts).",
     },
     head_snapshot: {
       type: "string",
@@ -311,6 +310,10 @@ Table({
       type: "timestamp",
       desc: "When the owner asked for a save that wasn't tried since. The next push clears it when it starts, or a save that fails before that, unless it was asked for after that one began.",
     },
+    save_waits_until: {
+      type: "timestamp",
+      desc: "Saves on a timer aren't tried before this: the drive has reached what may be added to it on one day (added_day_bytes). Only while saves fail.",
+    },
     attempts: {
       type: "integer",
       desc: "Tries in a row that led to nothing on attempts_instance: saves that failed or couldn't be confirmed, or reads of HEAD at its start.",
@@ -340,7 +343,21 @@ Table({
     },
     charge_from: {
       type: "timestamp",
-      desc: "The storage isn't billed for any time before this; null: at all. Set it only once, to the time at which it is set or later. Nothing sets it yet.",
+      desc: "The storage isn't billed for any time before this; null: at all. Set once, by its first measurement (cloud-home/storage-meter.ts).",
+    },
+    charged_through: {
+      type: "timestamp",
+      desc: "Up to when its storage is carried over into purchases: the beginning of the open one, or the end of the last (cloud-home/charge.ts). Null: none was made.",
+    },
+    added_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The UTC day that added_day_bytes is about (YYYY-MM-DD).",
+    },
+    added_day_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "Bytes that saves added on added_day.",
     },
     pushed_bytes_since_measured: {
       type: "integer",

@@ -58,6 +58,12 @@ import {
   requestScheduledVmState,
   startStopSchedule,
 } from "@cocalc/server/compute/scheduled-stop";
+import { decideCloudHomeOfDeletedVm } from "@cocalc/server/compute/cloud-home/deletion-request";
+import {
+  cloudHomeOffer,
+  NO_EXPIRY_MESSAGE,
+  requireCloudHomeOffer,
+} from "@cocalc/server/compute/cloud-home/offer";
 import {
   cloudHomeStatuses,
   requestCloudHomeSave,
@@ -115,6 +121,8 @@ import {
   resolveOwnedComputeVm,
   updateComputeVm,
   updateComputeVmIf,
+  updateComputeVmWith,
+  withLockedComputeVm,
 } from "@cocalc/server/compute/db";
 import type {
   ComputeVmInstanceTimingRow,
@@ -1005,8 +1013,10 @@ export async function getCatalog(opts: {
   } catch {
     /* Existing personal compute remains available during funding rollout. */
   }
+  const cloudHome = await cloudHomeOffer(accountId);
   return {
     sponsored_home_volumes: sponsoredHomeVolumes,
+    ...(cloudHome ? { cloud_home: cloudHome } : {}),
     providers,
     provider_catalogs: providerCatalogs,
     funding_modes: fundingModes,
@@ -1062,8 +1072,11 @@ export async function getCatalog(opts: {
 // separately, as a volume, so it is never counted here.
 async function estimateStoppedVmRate(
   input: Parameters<typeof estimateDedicatedHostRate>[0],
+  { cloud_home }: { cloud_home: boolean },
 ) {
   if (
+    // (its drive is charged by what is stored: cloud-home/charge.ts)
+    cloud_home ||
     !getManagedComputeProviderCapabilities(
       input.provider as ManagedComputeProviderId,
     ).stoppedVmKeepsBootDisk
@@ -1165,7 +1178,23 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
-  if (!homeVolume && capabilities.homeVolume === "required") {
+  const cloudHome =
+    opts.cloud_home === true
+      ? await requireCloudHomeOffer({
+          account_id: accountId,
+          by_agent: actorKind === "agent",
+          provider,
+          region,
+          spot:
+            opts.pricing_model === "spot" ||
+            opts.allow_on_demand_fallback === true,
+          expires: opts.ttl_minutes != null,
+          home_volume: !!opts.home_volume,
+          course_funded: !!fundingSource,
+          windows: operatingSystem === "windows",
+        })
+      : undefined;
+  if (!homeVolume && !cloudHome && capabilities.homeVolume === "required") {
     throw new Error(
       `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`,
     );
@@ -1301,11 +1330,14 @@ export async function createVm(
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateStoppedVmRate({
-        ...rateInput,
-        pricing_model: pricingModel,
-        billing_state: "stopped",
-      }),
+      estimateStoppedVmRate(
+        {
+          ...rateInput,
+          pricing_model: pricingModel,
+          billing_state: "stopped",
+        },
+        { cloud_home: !!cloudHome },
+      ),
     ]);
   if (
     (spotSupported && !customerSpotRate) ||
@@ -1496,6 +1528,7 @@ export async function createVm(
         project_ssh_public_keys:
           configureProjectSsh && projectKey ? [projectKey] : [],
         configure_project_ssh: configureProjectSsh,
+        ...(cloudHome ? { cloud_home: true } : {}),
         provider_context: config.staging_legacy_provider
           ? "project-host-provider-context"
           : "dedicated-compute-provider-context",
@@ -1525,6 +1558,7 @@ export async function createVm(
     {
       max_active_per_account: config.max_active_per_account,
       max_active_total: config.max_active_total,
+      max_cloud_homes: cloudHome?.max_volumes,
     },
   );
   if (fundingSource || hasCourseVmFunding(vm)) {
@@ -3081,6 +3115,9 @@ async function setVmTtlLocal(opts: {
   if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
     throw new Error("cannot change the TTL of an expired VM");
   }
+  if (cloudHomeEnabled(vm) && opts.ttl_minutes != null) {
+    throw new Error(NO_EXPIRY_MESSAGE);
+  }
   const hasTtl = Object.prototype.hasOwnProperty.call(opts, "ttl_minutes");
   const hasExtension = opts.extend_minutes != null;
   if (hasTtl === hasExtension) {
@@ -3423,11 +3460,14 @@ async function setVmMachineTypeLocal(opts: {
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateStoppedVmRate({
-        ...rateInput,
-        pricing_model: vm.desired_pricing_model,
-        billing_state: "stopped",
-      }),
+      estimateStoppedVmRate(
+        {
+          ...rateInput,
+          pricing_model: vm.desired_pricing_model,
+          billing_state: "stopped",
+        },
+        { cloud_home: cloudHomeEnabled(vm) },
+      ),
     ]);
   if (
     (spotSupported && !customerSpotRate) ||
@@ -3724,12 +3764,19 @@ async function deleteVmLocal(opts: {
   browser_id?: string;
   session_hash?: string;
   id_or_name: string;
+  delete_home?: boolean;
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
+  const cloudHome = cloudHomeEnabled(vm);
+  if (cloudHome && opts.delete_home !== true) {
+    throw new Error(
+      "deleting this VM also deletes its cloud drive, with all files in /home, and that can't be undone. To keep the files, stop the VM instead: then only the drive is charged. To delete both, say so (delete_home, or --delete-home with the command line)",
+    );
+  }
   await authorizeComputeMutation({
     actor: opts,
     action: "destructive",
@@ -3742,18 +3789,24 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const { vm: deleting } = await updateComputeVmIf(
-    vm.id,
-    () => true,
-    (row) => {
-      const updates = beginDelete(row);
-      return {
-        ...updates,
-        metadata: { ...updates.metadata, [DELETE_REQUESTED]: true },
-      };
-    },
-  );
-  const next = deleting!;
+  const next = await withLockedComputeVm(vm.id, async (client, row) => {
+    if (!row) throw new Error("compute VM not found or access denied");
+    const updates = beginDelete(row);
+    const deleting = await updateComputeVmWith(client, vm.id, {
+      ...updates,
+      metadata: { ...updates.metadata, [DELETE_REQUESTED]: true },
+    });
+    if (cloudHome) {
+      await decideCloudHomeOfDeletedVm(client, {
+        vm_id: vm.id,
+        delete_home: true,
+        actor_account_id: accountId,
+        actor_kind: actorKind,
+        idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+      });
+    }
+    return deleting!;
+  });
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,

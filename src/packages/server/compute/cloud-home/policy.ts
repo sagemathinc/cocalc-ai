@@ -66,6 +66,7 @@ type SaveState = Pick<
   | "last_push_error_at"
   | "push_started_at"
   | "save_requested_at"
+  | "save_waits_until"
 >;
 
 const after = (time: Date | null, ms: number) =>
@@ -97,11 +98,27 @@ export function nextSaveAt(v: SaveState): Date | undefined {
       SAVE_INTERVAL_MS,
     );
   }
-  return after(
+  const again = after(
     latest(v.last_push_error_at, v.push_started_at, v.last_restore_at),
     v.attempts < RETRY_MAX_ATTEMPTS ? SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS,
   );
+  return latest(again, v.save_waits_until)!;
 }
+
+type Added = Pick<CloudVolume, "added_day" | "added_day_bytes">;
+
+/** What saves have added to the drive on the UTC day of `now`. (Not
+ * pushed_bytes_since_measured: each measurement sets that back.) */
+export const addedOnDay = (v: Added, now: number): number =>
+  v.added_day === utcDay(now) ? v.added_day_bytes : 0;
+
+export const countAdded = (v: Added, bytes: number, now: number): Added => ({
+  added_day: utcDay(now),
+  added_day_bytes: addedOnDay(v, now) + bytes,
+});
+
+export const nextUtcDay = (now: number) =>
+  new Date(Date.parse(utcDay(now)) + 24 * 60 * MINUTE);
 
 /** Room that must be left on the disk after a restore. */
 export function spareBytes(home_bytes: number): number {
@@ -189,7 +206,10 @@ export function cloudHomeSaveHealth(
     lasting:
       overdue ||
       stop_fails ||
-      (failing && (!!v.save_waits_for || v.attempts >= RETRY_MAX_ATTEMPTS)),
+      (failing &&
+        (!!v.save_waits_for ||
+          v.attempts >= RETRY_MAX_ATTEMPTS ||
+          (v.save_waits_until?.valueOf() ?? 0) > now)),
     waits_for: v.save_waits_for,
     needs_larger_disk: needsLargerDisk(v),
   };

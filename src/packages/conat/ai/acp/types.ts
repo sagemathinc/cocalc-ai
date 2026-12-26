@@ -419,7 +419,8 @@ export type AcpStreamEvent =
       // Generic ACP metadata/tool updates; never interpret data as authority.
       type: "harness";
       source: "acp";
-      kind: "update" | "permission" | "stop" | "controls";
+      // "retry": the agent sends its last model request again (HarnessRetry).
+      kind: "update" | "permission" | "stop" | "controls" | "retry";
       data: Record<string, unknown>;
     }
   | {

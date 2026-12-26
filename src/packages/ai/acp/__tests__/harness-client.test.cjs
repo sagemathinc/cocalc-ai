@@ -16,6 +16,7 @@ const {
   resolveSessionLoadTimeoutMs,
 } = require("../../dist/acp/harness-client.js");
 const { parseAcpHarnessProfile } = require("@cocalc/util/ai/runtime");
+const { turnFailureOf } = require("@cocalc/conat/ai/acp/turn-outcome");
 const { HarnessAgent } = require("../../dist/acp/harness-agent.js");
 const { setAgentTurnUsageRecorder } = require("../../dist/acp/turn-usage.js");
 const {
@@ -757,6 +758,10 @@ test("a Claude subscription in the project without a pinned relay route refuses 
 
 test("an account API-key session is unchanged: no pinned route, no apiKeyHelper override", () => {
   const meta = claudeAccountApiKeySessionMeta("guidance");
+  // Only the notice that a model request is sent again.
+  assert.deepEqual(meta.claudeCode.emitRawSDKMessages, [
+    { type: "system", subtype: "api_retry" },
+  ]);
   assert.deepEqual(meta.claudeCode.options.settings, {
     env: { CLAUDE_CODE_USE_FOUNDRY: "0" },
   });
@@ -1791,6 +1796,39 @@ test("failed first sign-in never publishes an unresumable native session ID", as
   );
   await reconnected.agent.evaluate(reconnected.request);
   assert.equal(reconnected.events.at(-1).type, "summary");
+});
+
+test("a model request that is sent again is reported, without the agent's own text", async (t) => {
+  const { agent, request, events } = adapter(
+    t,
+    ["--claude-adapter", "--subscription-status"],
+    undefined,
+    false,
+    undefined,
+    true,
+  );
+  await agent.evaluate({ ...request, prompt: "retries" });
+  assert.deepEqual(
+    events
+      .filter(
+        ({ event }) => event?.type === "harness" && event.kind === "retry",
+      )
+      .map(({ event }) => event.data),
+    [
+      {
+        type: "retry",
+        attempt: 2,
+        maxRetries: 10,
+        delayMs: 8000,
+        status: 529,
+        reason: "overloaded",
+      },
+      { type: "retry", attempt: 3, maxRetries: 10, delayMs: 8000 },
+    ],
+  );
+  assert.equal(events.at(-1).type, "summary");
+  assert.equal(events.at(-1).finalResponse, "Answered.");
+  assert.doesNotMatch(JSON.stringify(events), /private detail|secret text/);
 });
 
 test("a Claude limit rejection is the failure of the turn it ended", async (t) => {
@@ -3610,6 +3648,41 @@ for (const kind of ["server_error", "overloaded"])
     );
     assert.ok(JSON.stringify(events).includes("Send the report"));
   });
+for (const [kind, signIn] of [
+  ["revoked", true],
+  // A gateway or firewall: reconnecting would not help.
+  ["forbidden", false],
+]) {
+  test(`a prompt Claude refuses (${kind}) says whether to reconnect`, async (t) => {
+    const client = await start(
+      t,
+      ["--claude-adapter", "--subscription-status"],
+      undefined,
+      [],
+      undefined,
+      undefined,
+      {},
+      true,
+    );
+    await client.open();
+    await assert.rejects(
+      client.prompt(`reject-${kind}`, async () => {}),
+      (error) => {
+        assert.equal(
+          turnFailureOf(error)?.kind,
+          signIn ? "sign-in" : undefined,
+        );
+        if (signIn) {
+          assert.equal(typeof turnFailureOf(error).credential_id, "string");
+          assert.match(error.message, /reconnect your Claude subscription/);
+          assert.match(error.message, /Check the agent activity/);
+        } else assert.doesNotMatch(error.message, /reconnect/i);
+        assert.doesNotMatch(error.message, /secret/);
+        return true;
+      },
+    );
+  });
+}
 test("an agent process killed mid-turn is reported as killed, not as a generic rejection", async (t) => {
   const client = await start(t);
   await client.open();
