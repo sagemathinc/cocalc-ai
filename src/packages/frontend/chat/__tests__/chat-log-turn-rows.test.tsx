@@ -220,3 +220,54 @@ test("the streaming tail row shows new text in place", async () => {
   expect(screen.queryByText("Running the")).toBeNull();
   expect(latestVirtuosoProps.data.map(({ key }) => key)).toEqual(keys);
 });
+
+test("the running answer is found above the messages that arrived after it", async () => {
+  liveLog(["Reading the code.", "Running the tests."]);
+  const showTurnOutputRef: any = { current: undefined };
+  const all = messages({ generating: true });
+  for (const date of [5000, 6000]) {
+    all.set(`${date}`, {
+      date,
+      message_id: `later-${date}`,
+      thread_id: "thread-1",
+      parent_message_id: "assistant-1",
+      sender_id: "acct-1",
+      acp_send_mode: "immediate",
+      acp_state: "sent",
+      acp_guidance_delivered_at_ms: date + 1,
+      history: [{ content: `Also this ${date}` }],
+    });
+  }
+  const { unmount } = render(
+    <ChatLog
+      project_id="project-1"
+      path="thread.chat"
+      mode="standalone"
+      actions={{ clearScrollRequest: jest.fn() } as any}
+      selectedThread="thread-1"
+      messages={all}
+      showTurnOutputRef={showTurnOutputRef}
+    />,
+  );
+  await act(async () => {});
+  const keys = latestVirtuosoProps.data.map(({ key }) => key);
+  // The newest rows are the two messages, not agent output.
+  expect(keys.slice(0, 3)).toEqual([
+    "1000",
+    "2000#agent:0:0",
+    "2000#agent:1:0",
+  ]);
+  expect(keys.slice(3, 5).every((key) => key.includes("#guidance:"))).toBe(
+    true,
+  );
+  scrollToIndex.mockClear();
+  act(() => showTurnOutputRef.current("assistant-1"));
+  expect(scrollToIndex).toHaveBeenLastCalledWith(
+    expect.objectContaining({ index: 2, align: "start" }),
+  );
+  scrollToIndex.mockClear();
+  act(() => showTurnOutputRef.current("unknown"));
+  expect(scrollToIndex).not.toHaveBeenCalled();
+  unmount();
+  expect(showTurnOutputRef.current).toBeUndefined();
+});

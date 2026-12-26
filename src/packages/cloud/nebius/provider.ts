@@ -5,7 +5,11 @@ import type {
   HostSpec,
   RemoteInstance,
 } from "../types";
-import { hasNotFoundCode } from "../provider-errors";
+import {
+  hasNotFoundCode,
+  noteRequestIsOver,
+  sendOnce,
+} from "../provider-errors";
 import {
   assertNebiusSpotOffered,
   NEBIUS_SPOT_OFFERED,
@@ -1793,10 +1797,22 @@ export class NebiusProvider implements CloudProvider {
     if (hasProvisionalInstanceId(runtime)) return;
     await using client = new NebiusClient(creds);
     try {
-      const op = await client.instances.delete(
-        DeleteInstanceRequest.create({ id: runtime.instance_id }),
+      const op = await sendOnce(
+        async () =>
+          await client.instances.delete(
+            DeleteInstanceRequest.create({ id: runtime.instance_id }),
+            undefined as any,
+            // (not repeated by the SDK: the answer to a second request doesn't tell
+            // what became of a first one without an answer)
+            { RetryCount: 0 },
+          ),
       );
-      await op.wait();
+      try {
+        await op.wait();
+      } catch (err) {
+        if (op.done()) noteRequestIsOver(err);
+        throw err;
+      }
     } catch (err) {
       if (!isNotFoundError(err)) throw err;
     }

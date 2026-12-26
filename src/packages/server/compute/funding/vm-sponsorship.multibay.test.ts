@@ -3,6 +3,7 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { getLogger } from "@cocalc/backend/logger";
 import { client as fabric } from "@cocalc/server/test";
 import { createServiceHandler } from "@cocalc/conat/service/typed";
@@ -12,6 +13,8 @@ import {
   createInterBayAccountLocalClient,
   createInterBayProjectReferenceHandler,
 } from "@cocalc/conat/inter-bay/api";
+import { createInterBayAccountFactsHandler } from "@cocalc/conat/inter-bay/account-facts";
+import { accountFactsHome } from "@cocalc/server/accounts/account-facts-service";
 import { resolveProjectBayDirect } from "@cocalc/server/inter-bay/directory";
 import { handleProjectReferenceGet } from "@cocalc/server/inter-bay/project-control";
 import {
@@ -53,9 +56,20 @@ import type { VmPersonalFundingTerms } from "@cocalc/util/compute-vm-funding";
 import { getComputeVmById, updateComputeInstance } from "../db";
 import { getComputeVolumeById } from "../volume-db";
 import {
+  enforceComputeVmFunding,
+  enforceComputeVolumeFunding,
+  handleComputeWork,
+} from "../worker";
+import {
+  closeDedicatedHostPurchaseSessionLocal,
+  reconcileDedicatedHostPurchaseSessionLocal,
+} from "@cocalc/server/project-host/spend";
+import type { ComputeVmRow } from "../types";
+import {
   reserveCourseVolume,
   requireCourseVolumeService,
   courseVolumeBinding,
+  enforceCourseVolumeFunding,
   meterCourseVolume,
 } from "./volume-funding";
 import {
@@ -81,6 +95,10 @@ import {
   reserveCourseVmLaunch,
   requireCourseVmService,
 } from "./vm-funding";
+import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "./personal-stopped";
 import { recoverExistingCourseVmFunding } from "./vm-worker-recovery";
 import {
   prepareCourseVmRestart,
@@ -107,6 +125,12 @@ jest.mock("@cocalc/server/inter-bay/accounts", () => ({
     mockHomes.has(account_id)
       ? { account_id, home_bay_id: mockHomes.get(account_id) }
       : undefined,
+  // The real query on the current bay's own database, loaded when first used:
+  // it finds the account's row only on its home bay.
+  localAccountRowIfHomedHere: (...args) =>
+    jest
+      .requireActual("@cocalc/server/inter-bay/accounts")
+      .localAccountRowIfHomedHere(...args),
   updateClusterAccountHomeBay: async ({ account_id, home_bay_id }) => {
     mockHomes.set(account_id, home_bay_id);
   },
@@ -150,6 +174,8 @@ jest.mock("@cocalc/server/project-host/admission", () => {
 jest.mock("@cocalc/database/settings/server-settings", () => ({
   getServerSettings: async () => ({
     compute_vm_course_funding_enabled: true,
+    compute_vm_course_retention_enabled:
+      "yes 00000000-0000-4000-8000-000000000001",
     compute_vm_mode: mockComputeMode,
     dns: "funding.test",
   }),
@@ -205,7 +231,8 @@ describePg(
     const handlers: ReturnType<typeof createServiceHandler>[] = [];
     const calls: { bay: string; method: string }[] = [];
     let loseReserve = false;
-    let loseSettlement = false;
+    let loseSettlement: boolean | string = false; // (or only by this bay)
+    let unreachablePayerBay: string | undefined;
     let losePersonalVolumeReceipt = false;
     let changeVolumeBeforeCommit: string | undefined;
     let dropPersonalVolumeCommand = false;
@@ -250,6 +277,17 @@ describePg(
                     .mockPolicySource()
                     .getDedicatedHostAdmissionSnapshotForAccount(account_id);
                 }),
+            },
+          }),
+        );
+        handlers.push(
+          createInterBayAccountFactsHandler({
+            client: fabric,
+            bay_id: bay,
+            impl: {
+              ...accountFactsHome,
+              isAdmin: (opts) =>
+                onBay(bay, () => accountFactsHome.isAdmin(opts)),
             },
           }),
         );
@@ -422,8 +460,10 @@ describePg(
               settleComputeVmFunding: (opts) =>
                 onBay(bay, async () => {
                   calls.push({ bay, method: "settle" });
+                  if (bay === unreachablePayerBay)
+                    throw Error("injected unreachable payer bay");
                   const result = await settleComputeVmFundingLocal(opts);
-                  if (loseSettlement) {
+                  if (loseSettlement === true || loseSettlement === bay) {
                     loseSettlement = false;
                     throw Error("injected lost committed settlement reply");
                   }
@@ -433,6 +473,16 @@ describePg(
           }),
         );
         for (const [method, impl] of Object.entries({
+          "reconcile-dedicated-host-purchase-session": {
+            reconcileDedicatedHostPurchaseSession: (opts) =>
+              onBay(bay, () =>
+                reconcileDedicatedHostPurchaseSessionLocal(opts),
+              ),
+          },
+          "close-dedicated-host-purchase-session": {
+            closeDedicatedHostPurchaseSession: (opts) =>
+              onBay(bay, () => closeDedicatedHostPurchaseSessionLocal(opts)),
+          },
           "accept-rehome": {
             acceptRehome: (opts) => onBay(bay, () => acceptAccountRehome(opts)),
           },
@@ -475,6 +525,7 @@ describePg(
       calls.length = 0;
       loseReserve = false;
       loseSettlement = false;
+      unreachablePayerBay = undefined;
       losePersonalVolumeReceipt = false;
       changeVolumeBeforeCommit = undefined;
       dropPersonalVolumeCommand = false;
@@ -657,6 +708,7 @@ describePg(
           ends_at: new Date(Date.now() + 3600_000).toISOString(),
           activation,
           fallback_reasons: activation === "fallback" ? ["course_expired"] : [],
+          stopped_vm: "kept",
         };
         const review = await reviewPersonalVmFundingOnBay(f.student, terms);
         expect(() => canonicalFundingTerms(review)).not.toThrow();
@@ -801,6 +853,7 @@ describePg(
           ssh_public_key: "ssh-ed25519 AAAAREHOMETEST rehome-test",
           project_id: f.project,
           funding_source: f.request.source,
+          accept_course_retention: 2,
         };
         await onBay(courseBay, async () =>
           (
@@ -1189,8 +1242,8 @@ describePg(
           issued_at_s: Math.floor(Date.now() / 1000) - 5,
           expires_at_s: Math.floor(Date.now() / 1000) + 600,
         };
+        // An agent's call carries its credential instead of an account.
         const agentStop = {
-          account_id: f.student,
           agent_auth,
           id_or_name: f.vm.id,
           idempotency_key: randomUUID(),
@@ -1383,6 +1436,126 @@ describePg(
       ).toEqual({ state: "settled" });
     });
 
+    /** What the student took over is an ordinary VM (and home volume) of theirs once it
+     * has stopped. Its agreement ends at one time, however often their bay doesn't answer:
+     * that bay settles it up to then, and has the usual charge from then on. */
+    async function becomesOrdinaryOnceStopped(
+      vm: ComputeVmRow,
+      volumeId?: string,
+    ) {
+      const student = vm.owner_account_id;
+      const studentBay = mockHomes.get(student)!;
+      expect(studentBay).not.toBe(resourceBay);
+      const agreement = async (id: string) =>
+        await row(
+          studentBay,
+          `SELECT r.state,r.pricing_snapshot->'meter' AS meter,
+              COALESCE((SELECT SUM(remaining_usd) FROM account_funding_holds h WHERE h.source_id=r.id),0)::float8 AS held
+            FROM compute_funding_reservations r WHERE r.resource_id=$1`,
+          [id],
+        );
+      const usualCharges = async (id: string) =>
+        await Promise.all(
+          [studentBay, resourceBay, payerBay].map(
+            async (bay) =>
+              (
+                await pools.get(bay)!.query(
+                  `SELECT period_start,period_end,cost_per_hour::float8 AS hourly FROM purchases
+                    WHERE service='dedicated-host' AND description->>'host_id'=$1`,
+                  [id],
+                )
+              ).rows,
+          ),
+        );
+
+      const stopped = new Date();
+      await updateComputeInstance((await getComputeVmById(vm.id))!, {
+        stopped,
+      });
+      await pools.get(resourceBay)!.query(
+        `UPDATE compute_vms SET state='stopped',desired_state='stopped',stopped_at=$2,
+            funding_mode='account-prepaid',public_hostname=id::text,bootstrap_revision=1,
+            metadata=jsonb_set(jsonb_set(metadata,'{billing,stopped_rate}',$3),
+              '{boot_storage_generation}',to_jsonb(instance_generation))
+          WHERE id=$1`,
+        [
+          vm.id,
+          stopped,
+          {
+            hourly_cost_usd: "0.02",
+            pricing_snapshot: { provider: "nebius" },
+          },
+        ],
+      );
+      for (const { id, hourly, get, end, pass } of [
+        {
+          id: vm.id,
+          hourly: 0.02,
+          get: getComputeVmById,
+          end: endPersonalVmFunding,
+          pass: enforceComputeVmFunding,
+        },
+        ...(volumeId
+          ? [
+              {
+                id: volumeId,
+                hourly: 0.01,
+                get: getComputeVolumeById,
+                end: endPersonalVolumeFunding,
+                pass: enforceComputeVolumeFunding,
+              },
+            ]
+          : []),
+      ]) {
+        const billing = async () => (await get(id))!.metadata.billing;
+        // Their bay doesn't answer.
+        unreachablePayerBay = studentBay;
+        await pass();
+        const { ended_at } = (await billing()).course_funding;
+        expect(new Date(ended_at).valueOf()).toBeGreaterThanOrEqual(
+          stopped.valueOf(),
+        );
+        const open = await agreement(id);
+        expect(open.state).not.toBe("settled");
+        expect(open.held).toBeGreaterThan(0);
+        // It settles the agreement, but its answer is lost.
+        unreachablePayerBay = undefined;
+        loseSettlement = studentBay;
+        await delay(20);
+        await expect(end(id)).rejects.toThrow(
+          /lost committed settlement reply/,
+        );
+        const { state, held, meter } = await agreement(id);
+        expect({ state, held }).toEqual({ state: "settled", held: 0 });
+        expect(meter.stopped_until ?? meter.running_until).toBe(
+          new Date(ended_at).toISOString(),
+        );
+        expect((await billing()).course_funding.ended_at).toBe(ended_at);
+        expect(await usualCharges(id)).toEqual([[], [], []]);
+        // The next pass finishes it.
+        await delay(20);
+        await pass();
+        const { course_funding, past_course_funding } = await billing();
+        expect(course_funding).toBeUndefined();
+        expect(past_course_funding.ended_at).toBe(ended_at);
+        if (id === volumeId) {
+          await pass();
+          const work = await row(
+            resourceBay,
+            "SELECT * FROM compute_resource_work WHERE resource_id=$1 AND state='queued'",
+            [id],
+          );
+          expect(work.action).toBe("funding_transition");
+          await handleComputeWork(work);
+        }
+        expect(await usualCharges(id)).toEqual([
+          [{ period_start: new Date(ended_at), period_end: null, hourly }],
+          [],
+          [],
+        ]);
+      }
+    }
+
     it.each([
       [false, false],
       [true, false],
@@ -1465,6 +1638,7 @@ describePg(
             ends_at: new Date(Date.now() + 3600000).toISOString(),
             activation: "immediate" as const,
             fallback_reasons: [],
+            stopped_vm: "kept",
           };
           expect(() => canonicalFundingTerms(terms)).not.toThrow();
           const signedReview = await reviewPersonalVmFundingOnBay(
@@ -1612,6 +1786,7 @@ describePg(
                 [vm.id],
               ),
             ).toEqual({ n: 0 });
+            await becomesOrdinaryOnceStopped(vm, volumeId);
             return;
           }
           await ensureCourseCreditNoticeSchema();
@@ -1798,6 +1973,7 @@ describePg(
           lane: "prepaid" as const,
           cap_usd: "2.0000000000",
           ends_at: new Date(Date.now() + 3600_000).toISOString(),
+          after_end: "kept" as const,
         };
         await onBay(courseBay, async () => {
           const review = await reviewPersonalVolumeFunding(f.student, terms);
@@ -1964,6 +2140,35 @@ describePg(
               [consentId],
             ),
           ).toEqual({ state: "expired", ...before });
+          // its owner keeps it, and pays for it: it is an ordinary volume then, and
+          // the payer's bay holds nothing for it any more
+          const personal = await onBay(resourceBay, async () => {
+            await enforceCourseVolumeFunding(
+              (await getComputeVolumeById(volumeId))!,
+            );
+            const ending = (await getComputeVolumeById(volumeId))!;
+            expect(
+              ending.metadata.billing.course_funding.service_ended_at,
+            ).toBeDefined();
+            expect(await endPersonalVolumeFunding(volumeId)).toBe(true);
+            return (await getComputeVolumeById(volumeId))!;
+          });
+          expect(personal).toMatchObject({
+            desired_state: "ready",
+            funding_mode: "account-prepaid",
+          });
+          expect(personal.metadata.billing.course_funding).toBeUndefined();
+          expect(personal.metadata.billing.past_course_funding).toMatchObject({
+            alone: "kept",
+            source: { consent_id: consentId },
+          });
+          expect(
+            await row(
+              payerBay,
+              "SELECT committed_usd::numeric=0 AS free FROM compute_vm_personal_consents WHERE id=$1",
+              [consentId],
+            ),
+          ).toEqual({ free: true });
         }
       },
     );

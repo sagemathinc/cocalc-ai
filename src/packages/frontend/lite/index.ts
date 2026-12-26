@@ -1,4 +1,5 @@
 import { type CustomizeState } from "@cocalc/frontend/customize";
+import { alert_message } from "@cocalc/frontend/alerts";
 import { ACCOUNT_ID_COOKIE } from "@cocalc/frontend/client/client";
 import target from "@cocalc/frontend/client/handle-target";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
@@ -41,6 +42,15 @@ export function init(redux, configuration: CustomizeState) {
   lite = true;
   ({ account_id = FALLBACK_ACCOUNT_UUID, project_id = FALLBACK_PROJECT_UUID } =
     configuration);
+  if (configuration.lite_persist_problem) {
+    // it stays until it is closed
+    alert_message({
+      type: "warning",
+      title: "Changes can't be saved",
+      message: configuration.lite_persist_problem,
+      block: true,
+    });
+  }
   const initialProjectState = getLiteInitialProjectState(target, project_id);
   const previousAccountId = webapp_client.account_id;
   Cookies.remove(ACCOUNT_ID_COOKIE);

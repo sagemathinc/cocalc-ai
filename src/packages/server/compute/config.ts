@@ -3,7 +3,13 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import { v5 as uuidv5 } from "uuid";
 import { getServerSettings } from "@cocalc/database/settings/server-settings";
+import {
+  course_retention_switch,
+  unfunded_deletion_switch,
+  plain_number,
+} from "@cocalc/util/db-schema/site-defaults";
 
 export type ComputeVmMode =
   | "disabled"
@@ -29,6 +35,8 @@ export interface ComputeVmConfig {
   max_boot_disk_gb: number;
   max_volumes_per_account: number;
   max_volume_gb: number;
+  /** see unfunded_deletion_switch: null is off */
+  unfunded_deletion: string | null;
   unfunded_volume_delete_days: number;
   unfunded_volume_max_exposure_usd: number;
 }
@@ -157,6 +165,9 @@ export function resolveComputeVmConfig(settings: Settings): ComputeVmConfig {
       10,
     ),
     max_volume_gb: positiveInteger(settings.compute_vm_max_volume_gb, 10_000),
+    unfunded_deletion: unfunded_deletion_switch(
+      settings.compute_vm_unfunded_deletion,
+    ),
     unfunded_volume_delete_days: positiveNumber(
       settings.compute_vm_unfunded_volume_delete_days,
       30,
@@ -165,6 +176,37 @@ export function resolveComputeVmConfig(settings: Settings): ComputeVmConfig {
       settings.compute_vm_unfunded_volume_max_exposure_usd,
       100,
     ),
+  };
+}
+
+/** Which time the deletion of the disks that their course can't pay for was turned on:
+ * with its own setting, and with the one for all unpaid disks. Undefined if either is
+ * off, and another one each time that either is turned on. */
+export function courseDeletionSwitch(settings: Settings): string | undefined {
+  const course = course_retention_switch(
+    settings.compute_vm_course_retention_enabled,
+  );
+  const all = unfunded_deletion_switch(settings.compute_vm_unfunded_deletion);
+  if (course == null || all == null) return;
+  // (all is "" if nobody has changed that one)
+  return all ? uuidv5(all, course) : course;
+}
+
+/** Does the site limit how long it keeps a course's disk that the course can't
+ * pay for (course-retention), for how long, and the cost after which admins are
+ * told about one? Nothing that is set means "delete now": what isn't valid is the
+ * default. The settings are cached for some seconds. */
+export async function getCourseRetentionSettings() {
+  const settings: Settings = await getServerSettings();
+  const days = plain_number(settings.compute_vm_course_retention_days);
+  const usd = plain_number(settings.compute_vm_course_retention_alert_usd);
+  const switched_on = courseDeletionSwitch(settings);
+  return {
+    enabled: switched_on != null,
+    /** which time it was turned on */
+    switched_on,
+    days: Number.isInteger(days) && days >= 7 && days <= 365 ? days : 30,
+    alert_usd: usd > 0 ? usd : 25,
   };
 }
 

@@ -8,8 +8,7 @@ import { Table } from "./types";
 // Server-only: a managed VM's cloud /home volumes (sb-cloud repositories in
 // R2). Never exposed through user queries; the password is encrypted with the
 // site keyring and bound to its row (AAD
-// sb-cloud-volume:v1:<id>:<role>:<owning_bay_id>). In development: nothing
-// creates a volume yet.
+// sb-cloud-volume:v1:<id>:<role>:<owning_bay_id>).
 Table({
   name: "compute_cloud_volumes",
   rules: {
@@ -116,7 +115,7 @@ Table({
     billing_state: {
       type: "string",
       pg_type: "VARCHAR(16)",
-      desc: "null (never billed), open or closed. Set to open before the first purchase or hold for this volume is made, on whatever bay, and to closed only once all of them are: the row isn't removed while it is open. Nothing bills a volume yet.",
+      desc: "null (never billed), open or closed. Set to open before the first purchase or hold for this volume is made, on whatever bay, and to closed only once all of them are: the row isn't removed while it is open (cloud-home/charge.ts).",
     },
     head_snapshot: {
       type: "string",
@@ -141,7 +140,12 @@ Table({
     },
     released_instance: {
       type: "string",
-      desc: "The VM instance whose copy was released at stop: saved by its final push.",
+      desc: "The VM instance whose copy was released last: it saves no more, and its /home is given up.",
+    },
+    released_because: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Why released_instance was released: 'saved' by its final push, or its unsaved changes were given up: 'discarded' (the owner agreed), 'no-credit' (nobody paid), 'server-lost' (the provider doesn't have it any more). Null: not by a final save.",
     },
     restore_failed_instance: {
       type: "string",
@@ -156,13 +160,77 @@ Table({
       type: "string",
       desc: "The VM instance whose final save (before stop) the stop_* fields describe.",
     },
+    stop_id: {
+      type: "uuid",
+      desc: "Names that stop. The same instance can have several, one after a cancelled one: the owner agrees to lose changes for only one of them.",
+    },
     stop_requested_at: {
       type: "timestamp",
       desc: "When the final save for stop_instance was first attempted; its time budget counts from here.",
     },
     stop_attempt_at: {
       type: "timestamp",
-      desc: "When the final save was last attempted.",
+      desc: "When the final save was last attempted. Null: not yet, not since nobody pays, or not since the owner had it saved meanwhile: the next try is due.",
+    },
+    stop_attempts: {
+      type: "integer",
+      desc: "How often it was attempted for stop_instance. Unlike `attempts`, the saves that are made while a stop waits don't reset it.",
+    },
+    stop_paid_until: {
+      type: "timestamp",
+      desc: "Until when somebody pays for stop_instance, as it was known at the last look. Null: without an end, or not known. If the next look comes later, its unpaid time began here.",
+    },
+    discard_agreed_at: {
+      type: "timestamp",
+      desc: "When the owner agreed that stop_instance is stopped although its final save failed. Void once the stop is cancelled.",
+    },
+    discard_agreed_by: { type: "uuid", desc: "The account that agreed." },
+    discard_shown_save_at: {
+      type: "timestamp",
+      desc: "The time of the last good save that the owner was shown when agreeing; null: that there is none.",
+    },
+    owner_told: {
+      type: "map",
+      pg_type: "JSONB",
+      desc: "What its owner was told last, for each kind of notice, and the admins (kind:admins): {kind: {episode, at}} (cloud-home/notices.ts).",
+    },
+    lost_changes: {
+      type: "array",
+      pg_type: "JSONB",
+      desc: "Stops without a final save that the owner didn't agree to and hasn't been told yet: [{instance, because, tried, last_good_save_at, at, admins_told}]. Written with released_because, and unlike that kept when the VM starts again.",
+    },
+    unpaid_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The UTC day (YYYY-MM-DD) that unpaid_ms and unpaid_usd count for. Time that goes on over midnight counts for the day it began.",
+    },
+    unpaid_ms: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "How long the VM's servers ran on that day for a final save while nobody paid for them (limit: cloud-home/policy.ts).",
+    },
+    unpaid_usd: {
+      type: "number",
+      pg_type: "DOUBLE PRECISION",
+      desc: "The price of that time in USD.",
+    },
+    unpaid_usd_per_hour: {
+      type: "number",
+      pg_type: "DOUBLE PRECISION",
+      desc: "What unpaid_instance costs, as it was counted last (0: not known). Its time is counted up to its end with this.",
+    },
+    unpaid_instance: {
+      type: "string",
+      desc: "The VM instance whose unpaid time was counted last.",
+    },
+    unpaid_counted_at: {
+      type: "timestamp",
+      desc: "Its time is counted up to here, and goes on being counted. Null: somebody pays.",
+    },
+    unpaid_try_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The unpaid_day on which a try got more time than was left of the limit. There is one such try a day.",
     },
     last_restore_at: { type: "timestamp" },
     push_started_at: {
@@ -191,6 +259,11 @@ Table({
       type: "string",
       desc: "The VM instance on which the push push_attempt was started.",
     },
+    push_confirmed_attempt: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The push_attempt that was last confirmed as a save: each is recorded once, however often it is confirmed.",
+    },
     last_push_at: { type: "timestamp" },
     last_push_bytes: {
       type: "integer",
@@ -206,6 +279,46 @@ Table({
       type: "timestamp",
       desc: "When a push last failed (error holds its sanitized message until a later push or restore succeeds).",
     },
+    restore_started_instance: {
+      type: "string",
+      desc: "The server that began to start from a save, or with an empty folder, before anything was put on its disk. It may only ever start from that one: another save would be mixed with its files.",
+    },
+    restore_started_snapshot: {
+      type: "string",
+      desc: "The save that restore_started_instance starts from. Null: an empty folder.",
+    },
+    disk_room_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "The room for /home on the disk of restore_started_instance before anything was restored. Null: not known.",
+    },
+    home_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "What the files in the save of head_generation need on a disk, measured on the server right after its push (a file with several hard links counts once, a sparse one without its holes): a new server's disk must have room for it. Null: not known, for example because the hub learned of that save only at a restore.",
+    },
+    save_failing_since: {
+      type: "timestamp",
+      desc: "When the first of the failed saves since the last good one failed. Null: the last one worked.",
+    },
+    save_waits_for: {
+      type: "string",
+      pg_type: "VARCHAR(16)",
+      desc: "Who must act before a failed save is tried again: owner (tried again when the owner asks), operator (not at all). Null: it is tried again by itself.",
+    },
+    save_requested_at: {
+      type: "timestamp",
+      desc: "When the owner asked for a save that wasn't tried since. The next push clears it when it starts, or a save that fails before that, unless it was asked for after that one began.",
+    },
+    save_waits_until: {
+      type: "timestamp",
+      desc: "Saves on a timer aren't tried before this: the drive has reached what may be added to it on one day (added_day_bytes). Only while saves fail.",
+    },
+    attempts: {
+      type: "integer",
+      desc: "Tries in a row that led to nothing on attempts_instance: saves that failed or couldn't be confirmed, or reads of HEAD at its start.",
+    },
+    attempts_instance: { type: "string", desc: "See attempts." },
     emptied_at: {
       type: "timestamp",
       desc: "When a push saved an empty folder over the last confirmed save (HEAD in R2 then moved to a version without files). Until the next confirmed save, a restore doesn't accept a HEAD newer than head_generation.",
@@ -230,7 +343,21 @@ Table({
     },
     charge_from: {
       type: "timestamp",
-      desc: "The storage isn't billed for any time before this; null: at all. Set it only once, to the time at which it is set or later. Nothing sets it yet.",
+      desc: "The storage isn't billed for any time before this; null: at all. Set once, by its first measurement (cloud-home/storage-meter.ts).",
+    },
+    charged_through: {
+      type: "timestamp",
+      desc: "Up to when its storage is carried over into purchases: the beginning of the open one, or the end of the last (cloud-home/charge.ts). Null: none was made.",
+    },
+    added_day: {
+      type: "string",
+      pg_type: "VARCHAR(10)",
+      desc: "The UTC day that added_day_bytes is about (YYYY-MM-DD).",
+    },
+    added_day_bytes: {
+      type: "integer",
+      pg_type: "BIGINT",
+      desc: "Bytes that saves added on added_day.",
     },
     pushed_bytes_since_measured: {
       type: "integer",

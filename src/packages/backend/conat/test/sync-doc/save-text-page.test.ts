@@ -335,6 +335,127 @@ describe("saving a text document", () => {
       expect(alerts).toHaveBeenCalledTimes(1);
     });
 
+    // The file changes twice, e.g. by git and then by a formatter: once before
+    // the save, and again when the page has both texts and tries again. What
+    // comes out depends on what the watcher sees between the two, so its
+    // events are held back here until letEventIn.
+    describe("and the file changes twice", () => {
+      const FIRST = SMALL + OUTSIDE;
+      const SECOND = SMALL + "formatted\n";
+      const proto = SyncFsService.prototype as any;
+
+      const holdEvents = () => {
+        const takeIn = jest.spyOn(proto, "takeIn");
+        const onFsEvent = proto.onFsEvent;
+        const held: { service: any; args: any[] }[] = [];
+        jest.spyOn(proto, "onFsEvent").mockImplementation(function (
+          this: any,
+          ...args: any[]
+        ) {
+          if (args[1].endsWith(`/${path}`)) {
+            held.push({ service: this, args });
+          } else {
+            onFsEvent.apply(this, args);
+          }
+        });
+        // The watcher looks at the file now; returns what came of it. If its
+        // event was let in before, this is the same one again, but late.
+        return async () => {
+          await wait({ until: () => held.length > 0 });
+          const { service, args } = held[held.length - 1];
+          const before = takeIn.mock.calls.length;
+          onFsEvent.apply(service, args);
+          // only the watcher says if the file was deleted, a page doesn't
+          const mine = () =>
+            takeIn.mock.calls.findIndex(
+              ([name, , opts]: any[], i) =>
+                i >= before &&
+                takeIn.mock.contexts[i] === service &&
+                name === args[1] &&
+                opts?.deleted != null,
+            );
+          await wait({ until: () => mine() !== -1 });
+          return await takeIn.mock.results[mine()].value;
+        };
+      };
+
+      // the entries by which this text of the file came into the history
+      const entriesOf = (doc, text: string) =>
+        doc
+          .dstream()
+          .getAll()
+          .filter((x) => x.meta?.disk?.sha256 === sha256(text));
+
+      it("the person's text stays if the watcher only sees the second", async () => {
+        const doc = await openUnknown();
+        await delay(800); // the watcher knows the file
+        const letEventIn = holdEvents();
+        await writeFile(disk, FIRST);
+        type(doc, "typed\n" + SMALL);
+        const stop = beforeSaving(doc, async (i) => {
+          if (i !== 1) return;
+          await writeFile(disk, SECOND);
+          // the watcher is before the page, and leaves this text to it
+          expect(await letEventIn()).toEqual({
+            status: "unproven",
+            sha256: sha256(SECOND),
+          });
+        });
+        await doc.save_to_disk();
+        stop();
+        expect(doc.to_str()).toBe("typed\n" + SMALL);
+        expect(await onDisk()).toBe("typed\n" + SMALL);
+        expect(versions(doc)).toContain(FIRST);
+        expect(versions(doc)).toContain(SECOND);
+        const entries = entriesOf(doc, SECOND);
+        expect(entries).toHaveLength(1);
+        expect(entries[0].meta.disk.base).toBeUndefined();
+        expect(alerts).toHaveBeenCalledTimes(1);
+      });
+
+      it("the second change is merged if the host knows the first", async () => {
+        const doc = await openUnknown();
+        await delay(800); // the watcher knows the file
+        const letEventIn = holdEvents();
+        const record = jest.spyOn(SyncFsService.prototype, "setSavedFile");
+        await writeFile(disk, FIRST);
+        type(doc, "typed\n" + SMALL);
+        const stop = beforeSaving(doc, async (i) => {
+          if (i !== 1) return;
+          // The page has added the first text to the history, so the host now
+          // knows which version is in the file.
+          await letEventIn();
+          await wait({
+            until: () =>
+              record.mock.calls.some(
+                ([name, saved]) =>
+                  name.endsWith(`/${path}`) &&
+                  saved.sha256 === sha256(FIRST) &&
+                  saved.version != null,
+              ),
+          });
+          await writeFile(disk, SECOND);
+        });
+        await doc.save_to_disk();
+        stop();
+        // as with every outside change of a known version
+        const merged = "typed\n" + SECOND;
+        expect(doc.to_str()).toBe(merged);
+        expect(await onDisk()).toBe(merged);
+        expect(versions(doc)).toContain(FIRST);
+        expect(versions(doc)).toContain(SECOND);
+        const entries = entriesOf(doc, SECOND);
+        expect(entries).toHaveLength(1);
+        expect(entries[0].meta.disk.base).toBe(sha256(FIRST));
+        expect(alerts).toHaveBeenCalledTimes(1);
+
+        // a late event for the same file doesn't take anything in again
+        expect(await letEventIn()).toEqual({ status: "known" });
+        expect(doc.to_str()).toBe(merged);
+        expect(await onDisk()).toBe(merged);
+      });
+    });
+
     it("the person's text stays, also if the watcher is before the save", async () => {
       const doc = await openUnknown();
       const watcher = holdWatcher();

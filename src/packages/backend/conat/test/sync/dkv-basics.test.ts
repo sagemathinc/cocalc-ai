@@ -4,8 +4,14 @@ DEVELOPMENT:
 pnpm test ./dkv-basics.test.ts
 
 */
+import { KEY_GC_THRESH } from "@cocalc/conat/sync/core-stream";
 import { DKV } from "@cocalc/conat/sync/dkv";
-import { connect, before, after } from "@cocalc/backend/conat/test/setup";
+import {
+  connect,
+  before,
+  after,
+  delay,
+} from "@cocalc/backend/conat/test/setup";
 import { wait } from "@cocalc/backend/conat/test/util";
 
 beforeAll(before);
@@ -52,6 +58,44 @@ describe("create a general kv and do basic operations", () => {
     await wait({ until: () => kv.length == 0 });
     expect(kv.length).toBe(0);
     await wait({ until: () => kv2.length == 0 });
+  });
+
+  it("goes on after rewriting so much that old values are freed, also if a key was deleted before", async () => {
+    const other = new DKV({ name, client, noCache: true });
+    await other.init();
+    kv2.set("deleted", 1);
+    await kv2.save();
+    kv2.delete("deleted");
+    kv2.set("large", "x".repeat(KEY_GC_THRESH));
+    await kv2.save();
+    await wait({ until: () => other.has("large") && !other.has("deleted") });
+    const changes: string[] = [];
+    other.on("change", ({ value }) => changes.push(value));
+    // the large value is freed now
+    kv2.set("large", "a");
+    await kv2.save();
+    kv2.set("large", "b");
+    await kv2.save();
+    await wait({ until: () => other.get("large") == "b" });
+    expect(changes).toEqual(["a", "b"]);
+    other.close();
+    kv2.delete("large");
+    await wait({ until: () => kv.length == 0 && kv2.length == 0 });
+  }, 15_000);
+
+  it("a key with a ttl is deleted, for everybody, when something is written after that time", async () => {
+    kv.set("short", 1);
+    await kv.save();
+    kv.set("short", 2, { ttl: 200 });
+    await kv.save();
+    expect(kv.get("short")).toBe(2);
+    await wait({ until: () => kv2.get("short") == 2 });
+    await delay(300);
+    kv.set("other", 1);
+    await wait({ until: () => !kv.has("short") && !kv2.has("short") });
+    expect(kv.getAll()).toEqual({ other: 1 });
+    kv.delete("other");
+    await wait({ until: () => kv.length == 0 && kv2.length == 0 });
   });
 
   it("checks that time works", async () => {

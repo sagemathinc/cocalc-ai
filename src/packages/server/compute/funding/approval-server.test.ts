@@ -3,6 +3,11 @@
  * License: MS-RSL - see LICENSE.md for details
  */
 
+import { PERSONAL_VOLUME_KEPT_RULE } from "@cocalc/util/compute-volume-personal-funding";
+import {
+  EARLIER_VOLUME_RULE,
+  PERSONAL_VM_STOPPED_RULE,
+} from "@cocalc/util/compute-vm-funding";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import type { Server } from "node:http";
@@ -356,7 +361,7 @@ describe("isolated financial browser approval", () => {
     );
     expect(await page.locator("body").innerText()).toContain("USD 20.00");
     expect(await page.locator("body").innerText()).toContain(
-      "for up to 72 more hours. After that, the disks are kept for a limited time",
+      "for up to 72 more hours. After that neither you nor the student is charged for them. Once the course cannot pay for a disk anymore, CoCalc keeps it for a limited time (normally 30 days)",
     );
     expect(await page.locator("body").innerText()).toContain(
       "payer accepts the actual finalized GCP egress charge",
@@ -597,7 +602,7 @@ describe("isolated financial browser approval", () => {
     ).toBe(0);
     expect(apply).not.toHaveBeenCalled();
   });
-  it.each(["none", "switch", "preserve"] as const)(
+  it.each(["none", "switch", "preserve", "earlier"] as const)(
     "renders personal fallback with %s home funding",
     async (action) => {
       const vm_id = randomUUID();
@@ -614,6 +619,7 @@ describe("isolated financial browser approval", () => {
           ends_at: "2099-10-01T12:00:00Z",
           activation: "fallback",
           fallback_reasons: ["course_exhausted", "course_expired"],
+          stopped_vm: "kept",
         },
         review: {
           ...intent.review,
@@ -626,9 +632,11 @@ describe("isolated financial browser approval", () => {
             resource_generation: 7,
             funding_epoch: "epoch-9",
             hourly_usd: "0.125",
+            stopped_hourly_usd: "0.0137",
             protected_storage_usd: "0.75",
             egress_cap_usd: "0.50",
             storage_delete_at: "2099-10-04T12:00:00Z",
+            ...(action === "none" ? { expires_at: "2099-11-05" } : {}),
             home_volumes:
               action === "none"
                 ? []
@@ -636,9 +644,10 @@ describe("isolated financial browser approval", () => {
                     {
                       id: volume_id,
                       name: "Personal home <b>data</b>",
-                      funding_action: action,
+                      funding_action:
+                        action === "switch" ? "switch" : "preserve",
                       funding_mode:
-                        action === "preserve" ? "account-prepaid" : undefined,
+                        action === "switch" ? undefined : "account-prepaid",
                       funding_epoch: randomUUID(),
                       resource_generation: 1,
                       attachment_generation: 1,
@@ -647,6 +656,10 @@ describe("isolated financial browser approval", () => {
                       storage_delete_at:
                         action === "switch"
                           ? "2099-10-04T12:00:00Z"
+                          : undefined,
+                      charged_until:
+                        action === "earlier"
+                          ? "2099-08-01T12:00:00Z"
                           : undefined,
                     },
                   ],
@@ -665,15 +678,28 @@ describe("isolated financial browser approval", () => {
         "version-9",
         "epoch-9",
         "2099-10-01",
-        "2099-10-04",
         "Revocation",
+        PERSONAL_VM_STOPPED_RULE,
+        "USD 0.0137",
+        action === "none" ? "2099-11-05" : "None is set",
       ])
         expect(body).toContain(text);
+      // (the end of what is reserved: nothing is deleted then)
+      expect(body).not.toContain("2099-10-04");
       if (action === "none") expect(body).toContain("No separate home volume");
       else {
         expect(body).toContain(volume_id);
         expect(body).toContain("Personal home <b>data</b>");
-        if (action === "preserve") {
+        if (action === "earlier") {
+          expect(body).toContain(EARLIER_VOLUME_RULE);
+          expect(body).toMatch(
+            /Charged to you, at the latest until \(UTC\)\s+2099-08-01/,
+          );
+          expect(body).not.toContain("Latest deletion");
+        } else expect(body).not.toContain(EARLIER_VOLUME_RULE);
+        if (action === "preserve")
+          expect(body).toContain("Latest deletion (UTC)");
+        if (action !== "switch") {
           expect(body).toContain("outside this VM cap");
           expect(body).toContain("does not extend or cancel");
         }
@@ -715,6 +741,7 @@ describe("isolated financial browser approval", () => {
         lane: "prepaid",
         cap_usd: "2.00",
         ends_at: "2099-10-01T12:00:00Z",
+        after_end: "kept",
       },
       review: {
         ...intent.review,
@@ -741,11 +768,14 @@ describe("isolated financial browser approval", () => {
       "USD 2.00",
       "0.003",
       "payer@example.test",
-      "2099-10-04",
+      "2099-10-01",
       "not a VM or GPU",
       "no automatic backup",
+      PERSONAL_VOLUME_KEPT_RULE,
     ])
       expect(body).toContain(text);
+    // (the end of the reserved storage: nothing deletes the disk then)
+    expect(body).not.toContain("2099-10-04");
     expect(await page.locator("script").count()).toBe(0);
     await page.setViewportSize({ width: 320, height: 900 });
     expect(

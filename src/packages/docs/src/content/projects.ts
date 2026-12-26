@@ -489,7 +489,8 @@ tab, which adds the other controls below. Use:
 - **Manage > Create similar** to start a new form from that VM's configuration;
 - **Manage > Change funding** to move between eligible funding lanes; and
 - **Manage > Delete VM** to delete the VM, boot disk, public address, and DNS
-  record.
+  record. If the cloud provider refuses that, the VM's page says so, and CoCalc
+  keeps trying. **Start** ends that and keeps the VM, where it is still possible.
 
 Deletion does not normally delete an attached home volume. Verify important
 results elsewhere and delete unused detached volumes explicitly so they do not

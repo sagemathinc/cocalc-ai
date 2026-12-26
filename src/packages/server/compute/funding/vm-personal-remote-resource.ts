@@ -294,6 +294,7 @@ export async function processPersonalVmHandoffOnBay(
         db,
         vm,
         binding,
+        terms,
         operation_id,
         cutover,
         volume && homeBinding ? { volume, binding: homeBinding } : undefined,

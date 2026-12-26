@@ -107,6 +107,8 @@ export type MergeFunction = (opts: {
 
 interface SetOptions {
   headers?: Headers;
+  // milliseconds after which the key is deleted
+  ttl?: number;
 }
 
 export interface DKVOptions {

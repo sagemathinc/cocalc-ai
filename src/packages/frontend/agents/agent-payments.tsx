@@ -550,6 +550,10 @@ export function SetPaymentModal({
           embedded
           defaultProjectId={groups.codex[0]?.project_id}
           onPaymentSourceChanged={() => payments.reload()}
+          onSubscriptionConnected={(credentialId) => {
+            payments.reload();
+            setCodex(credentialId);
+          }}
         />
       </Modal>
     </Modal>

@@ -59,6 +59,7 @@ import {
   loadNavigatorSelectedThreadKey,
   saveNavigatorSelectedThreadKey,
 } from "./navigator-state";
+import { chooseCodexSubscription } from "@cocalc/frontend/chat/codex-subscription-heal";
 import { getDefaultCodexNewChatDefaults } from "@cocalc/frontend/chat/codex-defaults";
 import {
   getCodexUpgradeInstructions,
@@ -1440,6 +1441,15 @@ export function NavigatorShell({
           embedded
           hidePanelChrome
           defaultProjectId={project_id}
+          onSubscriptionConnected={(credentialId) =>
+            chooseCodexSubscription({
+              actions: actions ?? undefined,
+              accountId: account_id,
+              projectId: project_id,
+              threadKey: selectedThreadKey ?? undefined,
+              credentialId,
+            })
+          }
         />
       </Modal>
       <div

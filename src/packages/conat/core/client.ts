@@ -276,6 +276,7 @@ import {
 import TTL from "@isaacs/ttlcache";
 import { abortable } from "./abort";
 import { emitWithDeadline } from "./deadline-socket";
+import { unsentCounts, type UnsentCounts } from "./unsent";
 import {
   ConatSocketServer,
   ConatSocketClient,
@@ -1015,6 +1016,16 @@ export class Client extends EventEmitter {
   };
 
   isConnected = () => this.state == "connected";
+
+  getUnsentCounts = (): UnsentCounts => {
+    const engine = this.conn.io?.engine;
+    const { packets, bytes } = unsentCounts(
+      engine?.writeBuffer,
+      (engine?.transport as any)?.ws,
+    );
+    // sendBuffer: kept until connected again
+    return { packets: packets + this.conn.sendBuffer.length, bytes };
+  };
 
   isSignedIn = () => !!(this.info?.user && !this.info?.user?.error);
 

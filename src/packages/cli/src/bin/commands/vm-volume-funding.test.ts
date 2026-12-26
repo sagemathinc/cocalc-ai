@@ -98,7 +98,8 @@ it("volume create sends explicit course payer and retention with a stable retry 
   );
   assert.equal(h.calls.length, 2);
   assert.deepEqual(h.calls[0].args.funding_source, source);
-  assert.equal(h.calls[0].args.accept_course_retention, true);
+  // the version of the terms that this CLI shows
+  assert.equal(h.calls[0].args.accept_course_retention, 2);
   assert.equal(
     h.calls[0].args.idempotency_key,
     h.calls[1].args.idempotency_key,

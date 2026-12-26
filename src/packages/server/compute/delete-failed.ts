@@ -9,6 +9,7 @@
 
 import { vmHasBootStorage } from "./boot-storage";
 import {
+  deleteCanBeCancelled,
   deleteWaitsForStop,
   owedStop,
   unconfirmedDelete,
@@ -98,6 +99,11 @@ const askSupport = (vm: ComputeVmRow, charge: Charge | undefined) =>
     ? `If it is your VM, please make a support request, so that a person can look into it${charge?.refund ? " and refund it" : ""}.`
     : undefined;
 
+const canStart = (vm: ComputeVmRow) =>
+  deleteCanBeCancelled(vm)
+    ? "To keep the VM, its owner can start it."
+    : undefined;
+
 /** As long as the provider refuses to delete the VM, or doesn't confirm that it did.
  * Undefined if that isn't so. */
 export function deleteFailedText(
@@ -115,6 +121,7 @@ export function deleteFailedText(
   return [
     "The cloud provider has not deleted this VM yet. CoCalc keeps trying.",
     charge?.text,
+    canStart(vm),
     askSupport(vm, charge),
   ]
     .filter(Boolean)
@@ -132,6 +139,7 @@ export function deleteWaitsText(
     "This VM is to be deleted automatically, but the cloud provider has not confirmed that it stopped.",
     charge?.text,
     "If its owner deletes it, that is not waited for much longer, and what it has not written to its home volume yet can be lost.",
+    canStart(vm),
     askSupport(vm, charge),
   ]
     .filter(Boolean)

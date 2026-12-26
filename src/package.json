@@ -112,7 +112,7 @@
     "check-html-sinks": "node --test ./scripts/check-html-sinks.test.mjs",
     "check-dormant-hyperstack": "node --test ./scripts/check-dormant-hyperstack.test.mjs",
     "test:sync-tools": "node --test ./scripts/dev/sync-replay.test.mjs",
-    "test:dev-scripts": "node --test ./scripts/dev/hub-daemon-env.test.js ./scripts/dev/hub-daemon-billing.test.js ./scripts/dev/hub-daemon-tools.test.js",
+    "test:dev-scripts": "node --test ./scripts/dev/hub-daemon-env.test.js ./scripts/dev/hub-daemon-billing.test.js ./scripts/dev/hub-daemon-tools.test.js ./scripts/dev/hub-start-env.test.js",
     "check-tsconfig": "node --test ./scripts/check-tsconfig.test.mjs ./scripts/check-local-tsc.test.mjs",
     "test:e2e": "pnpm --dir packages/lite jupyter:test:e2e && pnpm --dir packages/frontend test:e2e && pnpm --dir packages/frontend test:e2e:chat",
     "depcheck": "cd packages && pnpm run -r --workspace-concurrency=8 depcheck",

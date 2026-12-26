@@ -76,7 +76,7 @@ function guidanceAppearance(
   }
   if (agentDirection === "incoming" && state === "sent") {
     return {
-      label: "Agent guidance received",
+      label: "Agent message received during this turn",
       borderColor: UI_COLORS.infoBg,
       background: UI_COLORS.infoBg,
       pillBackground: UI_COLORS.infoBg,
@@ -119,7 +119,7 @@ function guidanceAppearance(
       };
     default:
       return {
-        label: "Guidance sent",
+        label: "Sent into this turn",
         borderColor: UI_COLORS.infoBg,
         background: UI_COLORS.infoBg,
         pillBackground: UI_COLORS.infoBg,

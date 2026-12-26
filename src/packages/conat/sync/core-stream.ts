@@ -1956,7 +1956,8 @@ export class CoreStream<T = any> extends EventEmitter {
     this.kvChangeBytes = 0;
     for (let i = 0; i < this.raw.length; i++) {
       const key = this.raw[i].key;
-      if (key !== undefined) {
+      // (a key that was deleted has a tombstone here, but isn't in kv)
+      if (key !== undefined && this.kv[key] !== undefined) {
         if (this.raw[i].raw.length > 0 && this.raw[i] !== this.kv[key].raw) {
           this.raw[i] = {
             ...this.raw[i],

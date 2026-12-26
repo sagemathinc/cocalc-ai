@@ -23,6 +23,8 @@ import {
   DELETE_REQUESTED,
   owedStop,
   unconfirmedStop,
+  beginDelete,
+  deleteCanBeCancelled,
 } from "@cocalc/server/compute/contract";
 import { routeVmToHomeVolume } from "@cocalc/server/compute/volume-placement";
 import {
@@ -39,20 +41,44 @@ import {
 import { mapParallelLimit } from "@cocalc/util/async-utils";
 import {
   normalizeVmFundingSource,
-  requireSponsoredVmAdmission,
   hasCourseVmFunding,
+  keptWhenStopped,
   denyCourseVmMutation,
   reserveCourseVmLaunch,
   requireCourseVmService,
   publicVmFundingStatus,
 } from "@cocalc/server/compute/funding/vm-funding";
 import {
+  endPersonalVmFunding,
+  endPersonalVolumeFunding,
+} from "@cocalc/server/compute/funding/personal-stopped";
+import {
   createStopSchedule,
   extendScheduledVmStop,
   requestScheduledVmState,
   startStopSchedule,
 } from "@cocalc/server/compute/scheduled-stop";
+import { decideCloudHomeOfDeletedVm } from "@cocalc/server/compute/cloud-home/deletion-request";
+import {
+  cloudHomeOffer,
+  NO_EXPIRY_MESSAGE,
+  requireCloudHomeOffer,
+} from "@cocalc/server/compute/cloud-home/offer";
+import {
+  cloudHomeStatuses,
+  requestCloudHomeSave,
+  stopCloudHomeWithoutSave,
+} from "@cocalc/server/compute/cloud-home/status";
+import {
+  cloudHomeEnabled,
+  NO_SPOT_MESSAGE,
+} from "@cocalc/server/compute/cloud-home/enabled";
 import { prepareCourseVmRestart } from "@cocalc/server/compute/funding/vm-restart";
+import {
+  acceptCourseRetention,
+  requireCourseDiskAdmission,
+} from "@cocalc/server/compute/funding/course-disk";
+import { addRetentionDates } from "@cocalc/server/compute/funding/course-retention";
 import {
   hasCourseVolumeFunding,
   publicVolumeFundingStatus,
@@ -64,6 +90,7 @@ import type {
   ComputeCatalog,
   ComputeVolume,
   ComputeVm,
+  ComputeVmCloudHome,
   ComputeVmSshKey,
   CreateComputeVolumeRequest,
   CreateComputeVmRequest,
@@ -94,6 +121,8 @@ import {
   resolveOwnedComputeVm,
   updateComputeVm,
   updateComputeVmIf,
+  updateComputeVmWith,
+  withLockedComputeVm,
 } from "@cocalc/server/compute/db";
 import type {
   ComputeVmInstanceTimingRow,
@@ -139,6 +168,7 @@ import {
   requestComputeVolumeSize,
   resolveOwnedComputeVolume,
   updateComputeVolume,
+  withLockedComputeVolume,
 } from "@cocalc/server/compute/volume-db";
 import {
   COMPUTE_VOLUME_BILLING_OWED_ERROR,
@@ -490,6 +520,7 @@ function publicVmProjectAccess(access: ComputeVmProjectAccessRow) {
 async function publicVmWithTiming(
   vm: ComputeVmRow,
   currentInstanceTiming?: ComputeVmInstanceTimingRow,
+  cloudHome?: ComputeVmCloudHome,
 ): Promise<ComputeVm> {
   const {
     ssh_public_key: _sshPublicKey,
@@ -527,7 +558,9 @@ async function publicVmWithTiming(
     ...(deleteFailed ? { delete_failed: true, error: deleteFailed } : {}),
     ...(deleteWaits ? { delete_waits_for_stop: true, error: deleteWaits } : {}),
     ...(deleteNeedsSupport(vm) ? { delete_needs_support: true } : {}),
+    ...(deleteCanBeCancelled(vm) ? { delete_cancelable: true } : {}),
     deletes_at: publicDeletesAt(vm),
+    ...(cloudHome ? { cloud_home: cloudHome } : {}),
     funding_status: publicVmFundingStatus(vm),
     operating_system: vm.operating_system ?? "linux",
     operating_system_version: vm.operating_system_version ?? "ubuntu-24.04",
@@ -553,31 +586,46 @@ async function publicVmWithTiming(
 }
 
 async function publicVms(vms: ComputeVmRow[]): Promise<ComputeVm[]> {
-  const timings = await listCurrentComputeInstanceTimings(
-    vms.map(({ id }) => id),
-  );
+  const [timings, cloudHomes] = await Promise.all([
+    listCurrentComputeInstanceTimings(vms.map(({ id }) => id)),
+    cloudHomeStatuses(vms),
+  ]);
   const timingsByVmId = new Map(
     timings.map((timing) => [timing.vm_id, timing]),
   );
-  return await Promise.all(
-    vms.map((vm) => publicVmWithTiming(vm, timingsByVmId.get(vm.id))),
+  const result = await Promise.all(
+    vms.map((vm) =>
+      publicVmWithTiming(vm, timingsByVmId.get(vm.id), cloudHomes.get(vm.id)),
+    ),
   );
+  await addRetentionDates(result);
+  return result;
 }
 
 async function publicVm(vm: ComputeVmRow): Promise<ComputeVm> {
   return (await publicVms([vm]))[0]!;
 }
 
-function publicVolume(volume: ComputeVolumeRow): ComputeVolume {
-  const { idempotency_key: _key, ...result } = volume;
-  const status = publicVolumeFundingStatus(volume);
-  return {
-    ...result,
-    metadata: publicComputeVmMetadata(volume.metadata),
-    deletes_at: publicDeletesAt(volume),
-    funding_source: status?.source,
-    funding_status: status,
-  };
+async function publicVolumes(
+  volumes: ComputeVolumeRow[],
+): Promise<ComputeVolume[]> {
+  const result = volumes.map((volume) => {
+    const { idempotency_key: _key, ...rest } = volume;
+    const status = publicVolumeFundingStatus(volume);
+    return {
+      ...rest,
+      metadata: publicComputeVmMetadata(volume.metadata),
+      deletes_at: publicDeletesAt(volume),
+      funding_source: status?.source,
+      funding_status: status,
+    };
+  });
+  await addRetentionDates(result);
+  return result;
+}
+
+async function publicVolume(volume: ComputeVolumeRow): Promise<ComputeVolume> {
+  return (await publicVolumes([volume]))[0]!;
 }
 
 async function resolveOwned(
@@ -960,13 +1008,15 @@ export async function getCatalog(opts: {
   );
   let sponsoredHomeVolumes = false;
   try {
-    await requireSponsoredVmAdmission();
+    await requireCourseDiskAdmission();
     sponsoredHomeVolumes = true;
   } catch {
     /* Existing personal compute remains available during funding rollout. */
   }
+  const cloudHome = await cloudHomeOffer(accountId);
   return {
     sponsored_home_volumes: sponsoredHomeVolumes,
+    ...(cloudHome ? { cloud_home: cloudHome } : {}),
     providers,
     provider_catalogs: providerCatalogs,
     funding_modes: fundingModes,
@@ -1022,8 +1072,11 @@ export async function getCatalog(opts: {
 // separately, as a volume, so it is never counted here.
 async function estimateStoppedVmRate(
   input: Parameters<typeof estimateDedicatedHostRate>[0],
+  { cloud_home }: { cloud_home: boolean },
 ) {
   if (
+    // (its drive is charged by what is stored: cloud-home/charge.ts)
+    cloud_home ||
     !getManagedComputeProviderCapabilities(
       input.provider as ManagedComputeProviderId,
     ).stoppedVmKeepsBootDisk
@@ -1041,7 +1094,7 @@ export async function createVm(
   if (placed !== undefined) return placed;
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
-    await requireSponsoredVmAdmission();
+    await requireCourseDiskAdmission();
     if (opts.funding_mode === "site-funded")
       throw new Error("Course-funded VMs require an account funding lane");
     if (opts.allow_on_demand_fallback)
@@ -1049,6 +1102,9 @@ export async function createVm(
         "Course funding does not allow unreserved Standard price fallback",
       );
   }
+  const agreement =
+    fundingSource &&
+    acceptCourseRetention(opts.accept_course_retention, accountId);
   const stopSchedule = createStopSchedule(
     opts.stop_after_minutes,
     actorKind === "agent",
@@ -1122,7 +1178,23 @@ export async function createVm(
     throw new Error(
       "Home volume funding version changed; review its independent storage policy",
     );
-  if (!homeVolume && capabilities.homeVolume === "required") {
+  const cloudHome =
+    opts.cloud_home === true
+      ? await requireCloudHomeOffer({
+          account_id: accountId,
+          by_agent: actorKind === "agent",
+          provider,
+          region,
+          spot:
+            opts.pricing_model === "spot" ||
+            opts.allow_on_demand_fallback === true,
+          expires: opts.ttl_minutes != null,
+          home_volume: !!opts.home_volume,
+          course_funded: !!fundingSource,
+          windows: operatingSystem === "windows",
+        })
+      : undefined;
+  if (!homeVolume && !cloudHome && capabilities.homeVolume === "required") {
     throw new Error(
       `${capabilities.label} VMs need a /home volume: stopping deletes the instance and its boot disk, so /home is what persists`,
     );
@@ -1258,11 +1330,14 @@ export async function createVm(
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateStoppedVmRate({
-        ...rateInput,
-        pricing_model: pricingModel,
-        billing_state: "stopped",
-      }),
+      estimateStoppedVmRate(
+        {
+          ...rateInput,
+          pricing_model: pricingModel,
+          billing_state: "stopped",
+        },
+        { cloud_home: !!cloudHome },
+      ),
     ]);
   if (
     (spotSupported && !customerSpotRate) ||
@@ -1453,6 +1528,7 @@ export async function createVm(
         project_ssh_public_keys:
           configureProjectSsh && projectKey ? [projectKey] : [],
         configure_project_ssh: configureProjectSsh,
+        ...(cloudHome ? { cloud_home: true } : {}),
         provider_context: config.staging_legacy_provider
           ? "project-host-provider-context"
           : "dedicated-compute-provider-context",
@@ -1465,6 +1541,7 @@ export async function createVm(
                 course_funding: {
                   source: fundingSource,
                   funding_epoch: randomUUID(),
+                  retention_agreement: agreement,
                 },
               }
             : {}),
@@ -1481,6 +1558,7 @@ export async function createVm(
     {
       max_active_per_account: config.max_active_per_account,
       max_active_total: config.max_active_total,
+      max_cloud_homes: cloudHome?.max_volumes,
     },
   );
   if (fundingSource || hasCourseVmFunding(vm)) {
@@ -1534,15 +1612,14 @@ export async function createVolume(
 ) {
   const fundingSource = normalizeVmFundingSource(opts.funding_source);
   if (fundingSource) {
-    await requireSponsoredVmAdmission();
+    await requireCourseDiskAdmission();
     if (opts.funding_mode === "site-funded")
       throw new Error("Course volumes require an account funding lane");
-    if (opts.accept_course_retention !== true)
-      throw new Error(
-        "Course volumes require acceptance of their independent course-funded storage policy",
-      );
   }
   const { accountId, actorKind } = resolveComputeActor(opts, opts.project_id);
+  const agreement =
+    fundingSource &&
+    acceptCourseRetention(opts.accept_course_retention, accountId);
   const config = await getComputeVmConfig();
   requireComputeVmCreateAllowed(config, accountId);
   if (opts.project_id) {
@@ -1681,9 +1758,7 @@ export async function createVolume(
                   source: fundingSource,
                   funding_epoch: randomUUID(),
                   retention_agreement: {
-                    version: 1,
-                    accepted_by: accountId,
-                    accepted_at: new Date().toISOString(),
+                    ...agreement,
                     max_grace_hours: 72,
                     independent_of_vm: true,
                   },
@@ -1740,13 +1815,13 @@ export async function listVolumes(opts: {
       account_id: accountId,
       kind: "volume",
     });
-  return (
+  return await publicVolumes(
     await listOwnedComputeVolumes({
       owner_account_id: accountId,
       project_id: opts.project_id,
       include_deleted: opts.include_deleted,
-    })
-  ).map(publicVolume);
+    }),
+  );
 }
 
 export async function getVolume(opts: {
@@ -2055,11 +2130,18 @@ async function deleteVolumeLocal(opts: {
   if (volume.attached_vm_id || volume.attachment_state !== "detached") {
     throw new Error("cannot delete an attached or uncertain compute volume");
   }
-  const next = (await updateComputeVolume(volume.id, {
-    desired_state: "deleted",
-    state: "deleting",
-    error: null,
-  }))!;
+  const next = await withLockedComputeVolume(volume.id, async (client) => {
+    // (so CoCalc's own order to delete it, if any, isn't taken back)
+    await client.query(
+      `UPDATE compute_volumes SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+      [volume.id, JSON.stringify({ [DELETE_REQUESTED]: true })],
+    );
+    return (await updateComputeVolume(
+      volume.id,
+      { desired_state: "deleted", state: "deleting", error: null },
+      { client },
+    ))!;
+  });
   await appendComputeVolumeEvent({
     volume: next,
     actor_account_id: accountId,
@@ -2340,12 +2422,12 @@ export async function listProjectVolumes(opts: {
       kind: "volume",
       include_deleted: opts.include_deleted,
     });
-  return (
+  return await publicVolumes(
     await listProjectComputeVolumes({
       project_id: projectId,
       include_deleted: opts.include_deleted,
-    })
-  ).map(publicVolume);
+    }),
+  );
 }
 
 export async function getProjectVolume(opts: {
@@ -2787,9 +2869,20 @@ async function requestState(opts: {
   if (opts.desired_state === "running") {
     requireComputeVmStartAllowed(await getComputeVmConfig(), accountId);
   }
-  const vm = await resolveOwned(accountId, opts.id_or_name);
+  let vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
   if (opts.desired_state === "running") {
+    if (keptWhenStopped(vm) && vm.state === "stopped") {
+      // Its limit was for the run that ended: it starts as any other VM of its
+      // owner's. Usually that is done already, by the worker.
+      const ordinary = await endPersonalVmFunding(vm.id);
+      if (!ordinary)
+        throw new Error(
+          "This VM's last run is still being settled. That can take several minutes after a stop: try again soon.",
+        );
+      vm = ordinary;
+      if (vm.home_volume_id) await endPersonalVolumeFunding(vm.home_volume_id);
+    }
     // a VM created earlier may still be Nebius Spot
     assertNebiusSpotOffered(vm.provider, vm.desired_pricing_model);
     if (hasCourseVmFunding(vm)) {
@@ -2903,6 +2996,67 @@ async function stopVmLocal(opts: {
   return await requestState({ ...opts, desired_state: "stopped" });
 }
 
+async function saveVmHomeLocal(opts: {
+  account_id?: string;
+  id_or_name: string;
+}) {
+  const vm = await resolveOwned(
+    requireAccount(opts.account_id),
+    opts.id_or_name,
+  );
+  await requestCloudHomeSave(vm);
+  return await publicVm(vm);
+}
+
+async function stopVmWithoutSavingLocal(opts: {
+  account_id?: string;
+  browser_id?: string;
+  session_hash?: string;
+  id_or_name: string;
+  stop_id: string;
+  last_good_save_at: string | Date | null;
+  idempotency_key: string;
+}) {
+  const accountId = requireAccount(opts.account_id);
+  const shown =
+    opts.last_good_save_at == null ? null : new Date(opts.last_good_save_at);
+  if (shown && Number.isNaN(shown.valueOf())) {
+    throw new Error("last_good_save_at must be a time, or null");
+  }
+  const idempotency_key = normalizeIdempotencyKey(opts.idempotency_key);
+  const vm = await resolveOwned(accountId, opts.id_or_name);
+  // (like deleting the VM: files are lost)
+  await requireComputeOwnerFreshAuth({
+    account_id: accountId,
+    browser_id: opts.browser_id,
+    session_hash: opts.session_hash,
+  });
+  await stopCloudHomeWithoutSave(vm, {
+    account_id: accountId,
+    stop_id: opts.stop_id,
+    last_good_save_at: shown,
+  });
+  await appendComputeEvent({
+    vm,
+    actor_account_id: accountId,
+    actor_kind: "human",
+    action: "stop_without_saving",
+    idempotency_key,
+    old_state: vm.state,
+    new_state: vm.state,
+    status: "requested",
+    details: { last_good_save_at: shown },
+  });
+  // (sooner than the stop looks by itself, if nothing is queued yet. Not "stop": the VM
+  // may have been started, or be meant to be deleted)
+  await enqueueComputeWork({
+    resource_id: vm.id,
+    action: "reconcile",
+    idempotency_key,
+  });
+  return await publicVm(vm);
+}
+
 async function extendVmAutoStopLocal(opts: {
   account_id?: string;
   browser_id?: string;
@@ -2960,6 +3114,9 @@ async function setVmTtlLocal(opts: {
   }
   if (vm.expires_at && vm.expires_at.valueOf() <= Date.now()) {
     throw new Error("cannot change the TTL of an expired VM");
+  }
+  if (cloudHomeEnabled(vm) && opts.ttl_minutes != null) {
+    throw new Error(NO_EXPIRY_MESSAGE);
   }
   const hasTtl = Object.prototype.hasOwnProperty.call(opts, "ttl_minutes");
   const hasExtension = opts.extend_minutes != null;
@@ -3303,11 +3460,14 @@ async function setVmMachineTypeLocal(opts: {
         pricing_model: "on_demand",
         billing_state: "running",
       }),
-      estimateStoppedVmRate({
-        ...rateInput,
-        pricing_model: vm.desired_pricing_model,
-        billing_state: "stopped",
-      }),
+      estimateStoppedVmRate(
+        {
+          ...rateInput,
+          pricing_model: vm.desired_pricing_model,
+          billing_state: "stopped",
+        },
+        { cloud_home: cloudHomeEnabled(vm) },
+      ),
     ]);
   if (
     (spotSupported && !customerSpotRate) ||
@@ -3462,10 +3622,19 @@ async function setVmPricingModelLocal(opts: {
   if (opts.pricing_model !== "spot" && opts.pricing_model !== "on_demand") {
     throw new Error("pricing_model must be spot or on_demand");
   }
-  if (vm.desired_pricing_model === opts.pricing_model) {
+  // (one that is to be Spot and is Standard now only fell back. The other way round,
+  // it has to be made Standard)
+  if (
+    vm.desired_pricing_model === opts.pricing_model &&
+    (opts.pricing_model === "spot" ||
+      vm.effective_pricing_model === "on_demand")
+  ) {
     return await publicVm(vm);
   }
   assertStoppedVmChangeSupported(vm.provider, "pricing model");
+  if (opts.pricing_model === "spot" && cloudHomeEnabled(vm)) {
+    throw new Error(NO_SPOT_MESSAGE);
+  }
   if (
     opts.pricing_model === "spot" &&
     !getManagedComputeProviderCapabilities(vm.provider).supportsSpot
@@ -3595,12 +3764,19 @@ async function deleteVmLocal(opts: {
   browser_id?: string;
   session_hash?: string;
   id_or_name: string;
+  delete_home?: boolean;
   idempotency_key: string;
   agent_auth?: ComputeAgentAuth;
 }) {
   const accountId = requireAccount(computeCallerAccountId(opts));
   const vm = await resolveOwned(accountId, opts.id_or_name);
   const { actorKind, projectId } = await resolveVmMutationActor(opts, vm);
+  const cloudHome = cloudHomeEnabled(vm);
+  if (cloudHome && opts.delete_home !== true) {
+    throw new Error(
+      "deleting this VM also deletes its cloud drive, with all files in /home, and that can't be undone. To keep the files, stop the VM instead: then only the drive is charged. To delete both, say so (delete_home, or --delete-home with the command line)",
+    );
+  }
   await authorizeComputeMutation({
     actor: opts,
     action: "destructive",
@@ -3613,16 +3789,24 @@ async function deleteVmLocal(opts: {
     },
     require_fresh_auth: true,
   });
-  const { vm: deleting } = await updateComputeVmIf(
-    vm.id,
-    () => true,
-    ({ metadata }) => ({
-      desired_state: "deleted",
-      state: "deleting",
-      metadata: { ...metadata, [DELETE_REQUESTED]: true },
-    }),
-  );
-  const next = deleting!;
+  const next = await withLockedComputeVm(vm.id, async (client, row) => {
+    if (!row) throw new Error("compute VM not found or access denied");
+    const updates = beginDelete(row);
+    const deleting = await updateComputeVmWith(client, vm.id, {
+      ...updates,
+      metadata: { ...updates.metadata, [DELETE_REQUESTED]: true },
+    });
+    if (cloudHome) {
+      await decideCloudHomeOfDeletedVm(client, {
+        vm_id: vm.id,
+        delete_home: true,
+        actor_account_id: accountId,
+        actor_kind: actorKind,
+        idempotency_key: normalizeIdempotencyKey(opts.idempotency_key),
+      });
+    }
+    return deleting!;
+  });
   await appendComputeEvent({
     vm: next,
     actor_account_id: accountId,
@@ -3648,6 +3832,28 @@ export async function startVm(opts: Parameters<typeof startVmLocal>[0]) {
 }
 export async function stopVm(opts: Parameters<typeof stopVmLocal>[0]) {
   return (await routeComputeOwnerMutation("stopVm", opts)) ?? stopVmLocal(opts);
+}
+export async function saveVmHome(opts: Parameters<typeof saveVmHomeLocal>[0]) {
+  return (
+    (await routeComputeOwnerMutation("saveVmHome", opts)) ??
+    saveVmHomeLocal(opts)
+  );
+}
+export async function stopVmWithoutSaving(
+  opts: Parameters<typeof stopVmWithoutSavingLocal>[0] & {
+    agent_auth?: ComputeAgentAuth;
+  },
+) {
+  if (opts.agent_auth) {
+    throw Object.assign(
+      new Error("an agent cannot give up the unsaved files of a managed VM"),
+      { code: 403 },
+    );
+  }
+  return (
+    (await routeComputeOwnerMutation("stopVmWithoutSaving", opts)) ??
+    stopVmWithoutSavingLocal(opts)
+  );
 }
 export async function extendVmAutoStop(
   opts: Parameters<typeof extendVmAutoStopLocal>[0],

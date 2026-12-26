@@ -12,7 +12,7 @@ import getPool, {
   type PoolClient,
   withSessionAdvisoryLock,
 } from "@cocalc/database/pool";
-import type { ProviderId } from "@cocalc/cloud";
+import type { ProviderEntry, ProviderId } from "@cocalc/cloud";
 import { getProviderContext, getProviderPrefix } from "./provider-context";
 import { DisksClient } from "@google-cloud/compute";
 import { NebiusClient } from "@cocalc/cloud/nebius/client";
@@ -33,6 +33,7 @@ import { recordHostAvailabilityFromSnapshot } from "@cocalc/server/hosts/availab
 import { hostOfflineFenced } from "@cocalc/server/hosts/maintenance";
 import { recoverHostToRunning } from "@cocalc/server/hosts/desired-state";
 import { releaseHostContentDns } from "./host-content-dns";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 
 // The provider took a host's address away without a call from us (spot
 // preemption, termination): remove its content-origin DNS now rather than at
@@ -101,6 +102,20 @@ type RemoteInstance = {
   status?: string;
   zone?: string;
   public_ip?: string;
+};
+
+// Nebius is asked region by region.
+type RegionAnswers = {
+  // the regions in the site's settings
+  configured: string[];
+  // those of them that gave a list
+  answered: string[];
+};
+
+type ProviderInstances = {
+  instances: RemoteInstance[];
+  // undefined if the provider was asked once, for everything
+  regions?: RegionAnswers;
 };
 
 const RECONCILE_MISSING_CONFIRMATIONS = 2;
@@ -334,31 +349,40 @@ async function withReconcileLock<T>(
   return await withSessionAdvisoryLock({ lockKey, fn });
 }
 
+// An answer that can't be the whole list is an error, not "there are no VMs".
+async function listInstances(
+  { entry, creds }: Awaited<ReturnType<typeof getProviderContext>>,
+  prefix: string | undefined,
+): Promise<RemoteInstance[]> {
+  const instances = await entry.provider.listInstances!(creds, {
+    strict: true,
+    ...(prefix ? { namePrefix: prefix } : {}),
+  });
+  // (strict also lists rows without an id, which can't be matched with a host)
+  return instances.filter(({ instance_id }) => !!instance_id);
+}
+
 async function listProviderInstances(
   provider: Provider,
   prefix: string | undefined,
-): Promise<RemoteInstance[] | undefined> {
+): Promise<ProviderInstances | undefined> {
   if (provider === "nebius") {
     const settings = await getServerSettings();
-    const regions = getNebiusRegionKeys(settings);
-    if (regions.length) {
+    const configured = getNebiusRegionKeys(settings);
+    if (configured.length) {
       const entries: RemoteInstance[] = [];
-      for (const region of regions) {
+      const answered: string[] = [];
+      for (const region of configured) {
         try {
-          const { entry, creds } = await getProviderContext(provider, {
-            region,
-          });
-          if (!entry.provider.listInstances) {
+          const context = await getProviderContext(provider, { region });
+          if (!context.entry.provider.listInstances) {
             logger.warn("cloud reconcile: listInstances not implemented", {
               provider,
             });
             return undefined;
           }
-          const instances = await entry.provider.listInstances(
-            creds,
-            prefix ? { namePrefix: prefix } : undefined,
-          );
-          entries.push(...instances);
+          entries.push(...(await listInstances(context, prefix)));
+          answered.push(region);
         } catch (err) {
           logger.warn("cloud reconcile: nebius listInstances failed", {
             provider,
@@ -367,18 +391,54 @@ async function listProviderInstances(
           });
         }
       }
-      return entries;
+      return { instances: entries, regions: { configured, answered } };
     }
   }
-  const { entry, creds } = await getProviderContext(provider);
-  if (!entry.provider.listInstances) {
+  const context = await getProviderContext(provider);
+  if (!context.entry.provider.listInstances) {
     logger.warn("cloud reconcile: listInstances not implemented", { provider });
     return undefined;
   }
-  return await entry.provider.listInstances(
-    creds,
-    prefix ? { namePrefix: prefix } : undefined,
-  );
+  return { instances: await listInstances(context, prefix) };
+}
+
+function hostRegion(row: HostRow): string | undefined {
+  return row.metadata?.runtime?.region ?? row.region ?? undefined;
+}
+
+// Whether a host's VM would be in the list if it existed. Not if its region gave
+// no answer: then nothing is known about the VM.
+function vmWouldBeListed(row: HostRow, regions?: RegionAnswers): boolean {
+  if (!regions) return true;
+  const { configured, answered } = regions;
+  const region =
+    hostRegion(row) ?? (configured.length === 1 ? configured[0] : undefined);
+  return !!region && answered.includes(region);
+}
+
+// Such a region is never asked, so this doesn't pass by itself.
+function tellAdminsOfRegionsWithoutSettings(
+  provider: Provider,
+  hosts: HostRow[],
+  { configured }: RegionAnswers,
+): void {
+  const lost = hosts.filter((row) => {
+    const region = hostRegion(row);
+    return region ? !configured.includes(region) : configured.length > 1;
+  });
+  if (!lost.length) return;
+  void adminAlert({
+    subject: `Project hosts in a ${provider} region that isn't in the site settings`,
+    body: [
+      "The state of these hosts can't be looked up at the provider, so it is left as it was last seen:",
+      lost
+        .map((row) => `- ${row.id}: region ${hostRegion(row) ?? "not known"}`)
+        .join("\n"),
+      `Regions in the settings: ${configured.join(", ")}.`,
+    ].join("\n\n"),
+    dedupBySubject: true,
+    dedupMinutes: 24 * 60,
+  });
 }
 
 function parseLastActionAt(row: HostRow): Date | undefined {
@@ -457,14 +517,22 @@ export function classifyCloudOrphanInstances({
   return orphans;
 }
 
-export async function listCloudOrphanInstances(
-  provider: Provider,
-): Promise<CloudOrphanInstance[]> {
+export async function listCloudOrphanInstances(provider: Provider): Promise<{
+  orphans: CloudOrphanInstance[];
+  // nothing is known about these
+  regions_without_answer: string[];
+}> {
   const prefix = await getProviderPrefix(provider);
-  const instances = await listProviderInstances(provider, prefix);
-  if (!instances) return [];
+  const listed = await listProviderInstances(provider, prefix);
+  if (!listed) return { orphans: [], regions_without_answer: [] };
+  const { instances, regions } = listed;
   const hosts = await loadKnownCloudHosts(provider);
-  return classifyCloudOrphanInstances({ provider, instances, hosts });
+  return {
+    orphans: classifyCloudOrphanInstances({ provider, instances, hosts }),
+    regions_without_answer: (regions?.configured ?? []).filter(
+      (region) => !regions?.answered.includes(region),
+    ),
+  };
 }
 
 export async function hasPendingRestoreBlockingWork(
@@ -813,152 +881,189 @@ async function reconcileProvider(provider: Provider) {
     throw new Error(`unsupported cloud provider ${provider}`);
   }
   const hosts = await loadHosts(provider);
-  const instances = await listProviderInstances(provider, prefix);
-  if (!instances) return;
+  const listed = await listProviderInstances(provider, prefix);
+  if (!listed) return;
+  const { instances, regions } = listed;
 
   const remoteById = new Map<string, RemoteInstance>();
   for (const inst of instances) {
     remoteById.set(inst.instance_id, inst);
   }
 
+  const notKnown: HostRow[] = [];
   for (const row of hosts) {
-    const runtime = row.metadata?.runtime ?? {};
-    const instance_id = runtime.instance_id;
+    const instance_id = row.metadata?.runtime?.instance_id;
     if (!instance_id) continue;
     // A relocation owns the host for its maintenance window: its VM and disks
     // come and go on purpose, and this row snapshot would be stale.
     if (hostOfflineFenced(row.maintenance)) continue;
-    const now = new Date();
     const remote = remoteById.get(instance_id);
-    const lastActionAt = parseLastActionAt(row);
-    const inGrace =
-      lastActionAt &&
-      now.getTime() - lastActionAt.getTime() < RECONCILE_GRACE_MS;
-    const pendingBlockingWork = await hasPendingRestoreBlockingWork(row.id);
-    let missingCount = getMissingCount(runtime);
-    let nextRuntime = {
-      ...runtime,
-      provider_status: remote?.status ?? "missing",
-      observed_at: now.toISOString(),
-      public_ip: remote?.public_ip ?? (remote ? runtime.public_ip : undefined),
-      zone: remote?.zone ?? runtime.zone,
-    };
-    if (!remote) {
-      missingCount += 1;
-      nextRuntime = setMissingCount(nextRuntime, missingCount, now);
-    } else if (missingCount !== 0) {
-      nextRuntime = setMissingCount(nextRuntime, 0, now);
-    }
-
-    if (inGrace) {
-      await updateHost(row, { runtime: nextRuntime });
+    if (!remote && !vmWouldBeListed(row, regions)) {
+      // left as it is, also how often it was missing before
+      notKnown.push(row);
       continue;
     }
-    if (pendingBlockingWork) {
-      await updateHost(row, { runtime: nextRuntime });
-      continue;
-    }
-
-    if (!remote) {
-      if (missingCount < RECONCILE_MISSING_CONFIRMATIONS) {
-        await updateHost(row, { runtime: nextRuntime });
-        continue;
-      }
-      const { creds } = await getProviderContext(provider, {
-        region: row.metadata?.runtime?.region ?? row.region,
+    try {
+      await reconcileHost({ provider, entry, row, remote });
+    } catch (err) {
+      // must not keep the others from being looked at
+      logger.warn("cloud reconcile: a host failed", {
+        provider,
+        host_id: row.id,
+        err,
       });
-      const diskState = await dataDiskStatus(provider, row, creds);
-      if (diskState === "unknown") {
-        await updateHost(row, { runtime: nextRuntime });
-        continue;
-      }
-      // The instance is gone, and its address with it.
-      await releaseLostAddressContentDns(row);
-      if (diskState === "present") {
-        if (
-          await enqueueSpotRestore(
-            provider,
-            row,
-            {
-              ...nextRuntime,
-              public_ip: undefined,
-            },
-            "missing-instance",
-          )
-        ) {
-          continue;
-        }
-        await updateHost(row, {
-          status: "off",
-          runtime: {
+    }
+  }
+  if (regions && notKnown.length) {
+    logger.warn("cloud reconcile: no answer about some hosts", {
+      provider,
+      host_ids: notKnown.map(({ id }) => id),
+      ...regions,
+    });
+    tellAdminsOfRegionsWithoutSettings(provider, notKnown, regions);
+  }
+}
+
+async function reconcileHost({
+  provider,
+  entry,
+  row,
+  remote,
+}: {
+  provider: Provider;
+  entry: ProviderEntry;
+  row: HostRow;
+  // undefined: the provider doesn't have the host's VM
+  remote: RemoteInstance | undefined;
+}): Promise<void> {
+  const runtime = row.metadata?.runtime ?? {};
+  const now = new Date();
+  const lastActionAt = parseLastActionAt(row);
+  const inGrace =
+    lastActionAt && now.getTime() - lastActionAt.getTime() < RECONCILE_GRACE_MS;
+  const pendingBlockingWork = await hasPendingRestoreBlockingWork(row.id);
+  let missingCount = getMissingCount(runtime);
+  let nextRuntime = {
+    ...runtime,
+    provider_status: remote?.status ?? "missing",
+    observed_at: now.toISOString(),
+    public_ip: remote?.public_ip ?? (remote ? runtime.public_ip : undefined),
+    zone: remote?.zone ?? runtime.zone,
+  };
+  if (!remote) {
+    missingCount += 1;
+    nextRuntime = setMissingCount(nextRuntime, missingCount, now);
+  } else if (missingCount !== 0) {
+    nextRuntime = setMissingCount(nextRuntime, 0, now);
+  }
+
+  if (inGrace) {
+    await updateHost(row, { runtime: nextRuntime });
+    return;
+  }
+  if (pendingBlockingWork) {
+    await updateHost(row, { runtime: nextRuntime });
+    return;
+  }
+
+  if (!remote) {
+    if (missingCount < RECONCILE_MISSING_CONFIRMATIONS) {
+      await updateHost(row, { runtime: nextRuntime });
+      return;
+    }
+    const { creds } = await getProviderContext(provider, {
+      region: hostRegion(row),
+    });
+    const diskState = await dataDiskStatus(provider, row, creds);
+    if (diskState === "unknown") {
+      await updateHost(row, { runtime: nextRuntime });
+      return;
+    }
+    // The instance is gone, and its address with it.
+    await releaseLostAddressContentDns(row);
+    if (diskState === "present") {
+      if (
+        await enqueueSpotRestore(
+          provider,
+          row,
+          {
             ...nextRuntime,
             public_ip: undefined,
           },
-        });
-        continue;
+          "missing-instance",
+        )
+      ) {
+        return;
       }
       await updateHost(row, {
-        status: "deprovisioned",
-        runtime: null,
-        public_url: null,
-        internal_url: null,
-      });
-      continue;
-    }
-
-    const desiredStatus =
-      entry.provider.mapStatus?.(remote.status) ?? row.status;
-    const closedRecoveryState = closeStaleObservedSpotRecovery({
-      row,
-      provider_status: desiredStatus,
-      now,
-    });
-    if (closedRecoveryState) {
-      logger.warn("cloud reconcile: closed stale observed spot recovery", {
-        provider,
-        host_id: row.id,
-        previous_phase: row.metadata?.spot_recovery_state?.phase,
-        outage_started_at: row.metadata?.spot_recovery_state?.outage_started_at,
-      });
-    } else {
-      await ensureHostReadyVerificationWork({
-        provider,
-        row,
-        provider_status: desiredStatus,
-      });
-    }
-    const bootstrapDone =
-      row.metadata?.bootstrap?.status === "done" ||
-      row.metadata?.bootstrap_lifecycle?.summary_status === "in_sync";
-    const nextStatus =
-      desiredStatus === "starting" && bootstrapDone ? "running" : desiredStatus;
-    if (nextStatus === "off") {
-      // Stopped by the provider (e.g. a spot preemption): no address.
-      await releaseLostAddressContentDns(row);
-    }
-    if (
-      nextStatus === "off" &&
-      (await enqueueSpotRestore(
-        provider,
-        row,
-        {
+        status: "off",
+        runtime: {
           ...nextRuntime,
           public_ip: undefined,
         },
-        remote.status ? `provider-status:${remote.status}` : "provider-offline",
-      ))
-    ) {
-      continue;
+      });
+      return;
     }
     await updateHost(row, {
-      status: nextStatus,
-      runtime: nextRuntime,
-      ...(closedRecoveryState
-        ? { spot_recovery_state: closedRecoveryState }
-        : {}),
+      status: "deprovisioned",
+      runtime: null,
+      public_url: null,
+      internal_url: null,
     });
-    // cloud-init handles bootstrap; no queue-based bootstrap scheduling.
+    return;
   }
+
+  const desiredStatus = entry.provider.mapStatus?.(remote.status) ?? row.status;
+  const closedRecoveryState = closeStaleObservedSpotRecovery({
+    row,
+    provider_status: desiredStatus,
+    now,
+  });
+  if (closedRecoveryState) {
+    logger.warn("cloud reconcile: closed stale observed spot recovery", {
+      provider,
+      host_id: row.id,
+      previous_phase: row.metadata?.spot_recovery_state?.phase,
+      outage_started_at: row.metadata?.spot_recovery_state?.outage_started_at,
+    });
+  } else {
+    await ensureHostReadyVerificationWork({
+      provider,
+      row,
+      provider_status: desiredStatus,
+    });
+  }
+  const bootstrapDone =
+    row.metadata?.bootstrap?.status === "done" ||
+    row.metadata?.bootstrap_lifecycle?.summary_status === "in_sync";
+  const nextStatus =
+    desiredStatus === "starting" && bootstrapDone ? "running" : desiredStatus;
+  if (nextStatus === "off") {
+    // Stopped by the provider (e.g. a spot preemption): no address.
+    await releaseLostAddressContentDns(row);
+  }
+  if (
+    nextStatus === "off" &&
+    (await enqueueSpotRestore(
+      provider,
+      row,
+      {
+        ...nextRuntime,
+        public_ip: undefined,
+      },
+      remote.status ? `provider-status:${remote.status}` : "provider-offline",
+    ))
+  ) {
+    return;
+  }
+  await updateHost(row, {
+    status: nextStatus,
+    runtime: nextRuntime,
+    ...(closedRecoveryState
+      ? { spot_recovery_state: closedRecoveryState }
+      : {}),
+  });
+  // cloud-init handles bootstrap; no queue-based bootstrap scheduling.
 }
 
 export type ReconcileRunResult = {

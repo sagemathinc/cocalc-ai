@@ -23,6 +23,7 @@ import {
 } from "./approvals";
 import {
   normalizePersonalVolumeApprovalTerms,
+  requireKeptVolumeTerms,
   validatePersonalVolumeApprovalReview,
 } from "./approval-volume-personal";
 import type { PersonalVolumeApprovalReview } from "./approval-volume-personal";
@@ -227,6 +228,7 @@ export async function approvePersonalVolumeFunding(opts: {
   review: PersonalVolumeApprovalReview;
 }): Promise<{ consent_id: string }> {
   const { db, payer_account_id: payer, terms } = opts;
+  requireKeptVolumeTerms(terms);
   validatePersonalVolumeApprovalReview(payer, terms, opts.review);
   // Saving a remote consent does not dispatch or reserve service. The owning
   // bay must compare this approved generation/quote again before a handoff.
@@ -257,6 +259,7 @@ export async function previewVolumePersonalFunding(
 ) {
   const payer = fundingId(opts.account_id, "Account");
   const terms = normalize(opts.terms);
+  requireKeptVolumeTerms(terms);
   const review = await reviewPersonalVolumeFunding(payer, terms);
   const policy = await withFundingAccountTransaction(payer, (db) =>
     getComputeFundingPolicyInTransaction(db, {
@@ -381,7 +384,13 @@ export async function switchVolumePersonalFunding(
           budget,
           cutover,
         );
-        await applyPersonalVolumeBinding(db, volume, binding, cutover);
+        await applyPersonalVolumeBinding(
+          db,
+          volume,
+          binding,
+          cutover,
+          keptAlone(consent.terms),
+        );
         const {
           rows: [updated],
         } = await db.query<ConsentRow>(
@@ -396,12 +405,21 @@ export async function switchVolumePersonalFunding(
   return result;
 }
 
-/** Called only under the owning volume's row and metering locks. */
+/** The mark of a volume that its owner keeps without a VM ("Retain with my credit"). */
+export const keptAlone = ({
+  after_end,
+}: VolumePersonalFundingTerms): { alone?: "kept" } =>
+  after_end === "kept" ? { alone: "kept" } : {};
+
+/** Called only under the owning volume's row and metering locks. `what`: it came with
+ * that VM, under the same approval, or its owner keeps it alone. Without a mark, its
+ * owner didn't approve that it is charged after the end (volume-funding.ts). */
 export async function applyPersonalVolumeBinding(
   db: PoolClient,
   volume: ComputeVolumeRow,
   binding: ComputeVmFundingBinding,
   cutover: Date,
+  what: { with_vm?: string; alone?: "kept" },
 ): Promise<void> {
   const previous = volumeFunding(volume);
   const history = volumeFundingBindings(volume).map((old) => {
@@ -430,6 +448,7 @@ export async function applyPersonalVolumeBinding(
         funding_epoch: binding.funding_epoch,
         binding,
         started_at: cutover.toISOString(),
+        ...what,
         history: [...(previous.history ?? []), ...history],
       },
     ],
@@ -498,7 +517,8 @@ export async function closeEndedVolumePersonalConsents(): Promise<void> {
           volume.desired_state === "deleted" ||
           volume.deleted_at != null ||
           (row.state === "active" &&
-            volumeFunding(volume).source.consent_id !== row.id);
+            // (none if the agreement ended, and it is an ordinary volume now)
+            volumeFunding(volume)?.source.consent_id !== row.id);
         await db.query(
           `UPDATE compute_vm_personal_consents SET state=CASE WHEN $3 THEN 'cancelled' ELSE 'expired' END,
         version=version+1,updated_at=clock_timestamp() WHERE id=$1 AND version=$2
