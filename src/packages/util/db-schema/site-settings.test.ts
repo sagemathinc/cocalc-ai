@@ -1,6 +1,10 @@
 import { SCHEMA } from "./types";
 import "./site-settings";
-import { course_retention_switch, site_settings_conf } from "./site-defaults";
+import {
+  course_retention_switch,
+  site_settings_conf,
+  unfunded_deletion_switch,
+} from "./site-defaults";
 import { EXTRAS } from "./site-settings-extras";
 
 const queryMock = jest.fn();
@@ -87,6 +91,23 @@ describe("how long course disks are kept", () => {
     }
   });
 
+  it("deletes unfunded disks unless that is turned off", () => {
+    const { to_val, default: standard } = EXTRAS.compute_vm_unfunded_deletion;
+    for (const [value, on, stored] of [
+      [standard, "", "yes"],
+      ["", "", "yes"],
+      [undefined, "", "yes"],
+      ["true", "", "yes"],
+      [`yes ${ID}`, ID, `yes ${ID}`],
+      ["no", null, "no"],
+      [`no ${ID}`, null, "no"],
+      ["yes 1", null, "no"],
+    ] as [string, string | null, string][]) {
+      expect(unfunded_deletion_switch(value)).toBe(on);
+      expect(to_val!(value)).toBe(stored);
+    }
+  });
+
   it("takes only plain decimal numbers", () => {
     for (const good of ["7", "30", " 365 ", 30]) {
       expect(valid(days, good)).toBe(true);
@@ -114,6 +135,25 @@ describe("how long course disks are kept", () => {
     for (const { to_val } of [days, usd])
       for (const bad of ["0x7", [7], "7 days", "1e1"])
         expect(to_val!(bad as string)).toBeNaN();
+  });
+});
+
+describe("the most that a cloud /home adds in a day", () => {
+  it("is a whole decimal number: what only begins with one isn't 0, no limit", () => {
+    const { managed_vm_home_max_added_gb_per_day: gb } = EXTRAS;
+    const valid = gb.valid as (value) => boolean;
+    expect(gb.to_val!(gb.default)).toBe(1000);
+    for (const good of ["0", "5", " 2.5 ", 1000]) {
+      expect(valid(good)).toBe(true);
+      expect(gb.to_val!(good as string)).toBe(Number(good));
+    }
+    for (const bad of [
+      ...["0oops", "0 GB", "5xyz", "0x10", "1e3", "0,5", "1000 GB"],
+      ...["", "-5", ".5", "x", null, undefined, [0], NaN, Infinity],
+    ]) {
+      expect(valid(bad)).toBe(false);
+      expect(gb.to_val!(bad as string)).toBeNaN();
+    }
   });
 });
 

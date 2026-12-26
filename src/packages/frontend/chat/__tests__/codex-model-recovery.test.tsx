@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { CodexModelRecovery } from "../codex-model-recovery";
 import { discoverAccountCodexModels } from "../codex-model-discovery";
@@ -9,6 +9,17 @@ jest.mock("../codex-model-discovery", () => ({
   preferredAvailableCodexModel: (models, _preferred, rejected) =>
     models?.find((m) => m.default && m.model !== rejected) ??
     models?.find((m) => m.model !== rejected),
+}));
+let chosen: string | undefined;
+jest.mock("../codex-subscription-selection", () => ({
+  CODEX_SUBSCRIPTION_SELECTION_EVENT: "test-selection",
+  readCodexSubscriptionSelection: jest.fn(() => chosen),
+}));
+jest.mock("../use-codex-payment-source", () => ({
+  fetchCodexPaymentSourceForSubmit: jest.fn(async ({ credentialId }) => ({
+    source: "subscription",
+    credentialId,
+  })),
 }));
 const discover = discoverAccountCodexModels as jest.Mock;
 const models = [
@@ -23,6 +34,7 @@ const props = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  chosen = undefined;
 });
 
 it("announces discovery, then supports choosing and retrying by keyboard", async () => {
@@ -102,4 +114,41 @@ it("keeps a failed retry actionable without auto-retrying", async () => {
     expect(screen.getByRole("status").textContent).toContain("couldn't retry"),
   );
   expect(retry).toHaveBeenCalledTimes(1);
+});
+
+it("offers the models of the subscription chosen for the chat", async () => {
+  chosen = "work";
+  discover.mockResolvedValue(models);
+  render(
+    <CodexModelRecovery
+      {...props}
+      subscriptionTarget={{ accountId: "account", threadKey: "thread" }}
+      onRetry={jest.fn()}
+    />,
+  );
+  await screen.findByRole("button", { name: "Use GPT-5.6 Terra and retry" });
+  expect(discover).toHaveBeenCalledTimes(1);
+  expect(discover).toHaveBeenCalledWith(
+    "project",
+    { source: "subscription", credentialId: "work" },
+    true,
+  );
+  // Chosen again, also on another device: ask that one.
+  chosen = "home";
+  act(() => void window.dispatchEvent(new Event("test-selection")));
+  await waitFor(() =>
+    expect(discover).toHaveBeenLastCalledWith(
+      "project",
+      { source: "subscription", credentialId: "home" },
+      true,
+    ),
+  );
+});
+
+it("uses the default subscription if none was chosen for the chat", async () => {
+  chosen = "of-another-payment";
+  discover.mockResolvedValue(models);
+  render(<CodexModelRecovery {...props} onRetry={jest.fn()} />);
+  await screen.findByRole("button", { name: "Use GPT-5.6 Terra and retry" });
+  expect(discover).toHaveBeenCalledWith("project", undefined, true);
 });

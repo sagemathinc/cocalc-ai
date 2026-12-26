@@ -292,8 +292,9 @@ function injectResizeBridge(srcDoc: string, resizeId: string): string {
   // the frame does, so each report would grow the frame again, forever.  A
   // height that grew by exactly the frame's growth since the previous
   // measurement (every resize of the frame is measured) is that loop: such
-  // content has no height of its own, so it gets ${FOLLOW_HEIGHT}px (once),
-  // and from then on heights that still follow the frame are not reported.
+  // content has no height of its own, so a frame lower than ${FOLLOW_HEIGHT}px
+  // gets that height (once), whatever stands above such content, and from then
+  // on heights that still follow the frame are not reported.
   // Any other change is reported again.
   var lastHeight = null;
   var lastViewport = null;
@@ -305,7 +306,7 @@ function injectResizeBridge(srcDoc: string, resizeId: string): string {
     lastHeight = h;
     lastViewport = viewport;
     if (grewWithFrame) {
-      if (followOffset === null && h < ${FOLLOW_HEIGHT}) {
+      if (followOffset === null && viewport < ${FOLLOW_HEIGHT}) {
         parent.postMessage({ type: ${JSON.stringify(RESIZE_MESSAGE_TYPE)}, id: id, height: ${FOLLOW_HEIGHT} }, "*");
       }
       followOffset = h - viewport;

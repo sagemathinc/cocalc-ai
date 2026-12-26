@@ -191,7 +191,11 @@ describe("a patch whose parent is not in the stream", () => {
         .length;
 
     it("after the bound: loads the whole history once, snapshots, records the gap once, and writes nothing else", async () => {
-      const { project_id, path, s1, missing } = await setup(lostParent);
+      const { project_id, path, s1, s2, missing } = await setup(lostParent);
+      // s2 could still make a snapshot, which would be counted below, but its
+      // gap isn't recorded on s3 (s1 checked when it committed, so not again
+      // within a minute)
+      await s2.close();
       setSnapshotsBlockedLimits({ boundMs: 0 });
       const s3 = await open(project_id, path);
       const gaps: any[] = [];
@@ -281,7 +285,9 @@ describe("a patch whose parent is not in the stream", () => {
     }, 60_000);
 
     it("records exactly one gap per snapshot that is made", async () => {
-      const { project_id, path } = await setup(lostParent);
+      const { project_id, path, s1, s2 } = await setup(lostParent);
+      // only s3 is left to make snapshots, which are counted for all documents
+      await Promise.all([s1.close(), s2.close()]);
       setSnapshotsBlockedLimits({ boundMs: 0 });
       const s3 = await open(project_id, path);
       const gaps: any[] = [];

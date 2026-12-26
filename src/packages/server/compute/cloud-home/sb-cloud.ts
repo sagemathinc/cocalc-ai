@@ -98,8 +98,6 @@ export type SbCloudOutcome =
       head?: { generation?: number; snapshot?: string };
       /** a push found nothing new to save: `head` is an earlier save */
       unchanged?: true;
-      /** a push's new data, from its --json summary (data_added) */
-      added?: number;
     }
   | { kind: "stale"; found?: { generation?: number; snapshot?: string } }
   | { kind: "head-problem" }
@@ -216,6 +214,15 @@ export function sbCloudKeyFile(result: SbCloudStdout): string | undefined {
   return typeof id === "string" && KEY_FILE_RE.test(id) ? id : undefined;
 }
 
+/** The new data that a push stored, from the summary in its result, also if it isn't a
+ * save: then too it is there. 0 if it doesn't say. (Its total_bytes_processed isn't what
+ * the files need on a disk: a file with two hard links counts twice, and a sparse one
+ * with its holes.) */
+export function sbCloudBytesAdded(result: SbCloudStdout): number {
+  const added = resultJson(result)?.summary?.data_added;
+  return Number.isSafeInteger(added) && added >= 0 ? added : 0;
+}
+
 /** What an sb-cloud run's exit code and --json stdout mean for the worker. */
 export function classifySbCloudResult(
   result: SbCloudStdout & { exit_code: number; stderr: string },
@@ -254,12 +261,6 @@ export function classifySbCloudResult(
     json.head.generation >= 0
       ? { generation: json.head.generation, snapshot: json.head.snapshot }
       : undefined;
-  // a push's summary: only the one number, and only if well-formed. (Its
-  // total_bytes_processed isn't what the files need on a disk: a file with two hard
-  // links counts twice, and a sparse one with its holes.)
-  const dataAdded = json.summary?.data_added;
-  const added =
-    Number.isSafeInteger(dataAdded) && dataAdded >= 0 ? dataAdded : undefined;
   // These two exit codes win over whatever is printed: a person must look, so
   // nothing may turn them into something that is tried again.
   switch (result.exit_code) {
@@ -294,7 +295,6 @@ export function classifySbCloudResult(
       kind: "ok",
       head,
       ...(json.unchanged === true ? { unchanged: true as const } : {}),
-      ...(added == null ? {} : { added }),
     };
   }
   // Only stderr, sanitized as a whole BEFORE anything else looks at it;

@@ -203,7 +203,7 @@ describe("ProjectsActions project metadata updates", () => {
     expect(redux.getProjectActions).not.toHaveBeenCalledWith(
       "persisted-project",
     );
-    expect(save_all_files).toHaveBeenCalledTimes(1);
+    expect(save_all_files.mock.calls).toEqual([[{ autosave: true }]]);
   });
 
   it("contains project logging failures after a project disappears", async () => {
