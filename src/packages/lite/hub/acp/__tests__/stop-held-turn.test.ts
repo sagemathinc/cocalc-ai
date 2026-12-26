@@ -17,11 +17,15 @@ import {
   initAcpDatabase,
 } from "../../sqlite/acp-database";
 import {
+  cancelQueuedAcpJobForControl,
   claimNextQueuedAcpJobForThread,
+  decodeAcpJobRequest,
   enqueueAcpJob,
+  enqueueAcpJobCancelingQueuedRecoveries,
   getAcpJobByOpId,
   listAcpJobsByRecoveryParent,
   listQueuedAcpJobs,
+  resendCanceledAcpJob,
   setAcpJobState,
 } from "../../sqlite/acp-jobs";
 import {
@@ -202,6 +206,40 @@ const continuations = (op_id: string) =>
   listAcpJobsByRecoveryParent({ recovery_parent_op_id: op_id });
 const reports = () =>
   listDueAgentRpcReports(Date.now() + 3_600_000).map(({ report }) => report);
+/** Its owner, for a control on a waiting message. */
+const owned = ({ user_message_id }: { user_message_id: string }) => ({
+  project_id: PROJECT,
+  account_id: ACCOUNT,
+  path: PATH,
+  thread_id: THREAD,
+  user_message_id,
+});
+/** As the page's Cancel. */
+const cancel = async (waiting: { user_message_id: string }) =>
+  await acpTestInternals.handleAcpControlRequest({
+    ...owned(waiting),
+    action: "cancel",
+  } as any);
+/** A person's next message, which replaces what waits to resume. */
+const newerMessage = () => {
+  const { canceled } = enqueueAcpJobCancelingQueuedRecoveries({
+    project_id: PROJECT,
+    account_id: ACCOUNT,
+    session_id: SESSION,
+    prompt: "something else",
+    chat: {
+      project_id: PROJECT,
+      path: PATH,
+      thread_id: THREAD,
+      parent_message_id: randomUUID(),
+      message_id: randomUUID(),
+      message_date: new Date().toISOString(),
+      sender_id: "agent",
+    },
+  } as any);
+  for (const job of canceled) acpTestInternals.reportSupersededRecovery(job);
+  return canceled;
+};
 /** As the page's Interrupt: the agent's session as the thread. */
 const stop = async (
   message_id: string,
@@ -341,18 +379,136 @@ describe.each(Object.keys(KINDS) as Kind[])("a Stop: %s", (kind) => {
 
   it("a canceled waiting message isn't reported as held after that", async () => {
     const { op_id, waiting } = await almostDone();
-    expect(
-      await acpTestInternals.handleAcpControlRequest({
-        project_id: PROJECT,
-        account_id: ACCOUNT,
-        path: PATH,
-        thread_id: THREAD,
-        user_message_id: waiting.user_message_id,
-        action: "cancel",
-      } as any),
-    ).toMatchObject({ ok: true, state: "canceled" });
+    expect(await cancel(waiting)).toMatchObject({
+      ok: true,
+      state: "canceled",
+    });
+    // (before anyone looks at it again)
+    expect(getAcpJobByOpId(op_id)?.recovery_code ?? null).toBeNull();
     await expectStopped(op_id, { kind: "canceled" });
   });
+
+  /** Its continuation is in the queue, but the caller that queued it still
+   * writes that into the chat, and hasn't reported the hold: then `act`. */
+  const justQueued = async (
+    act: (waiting: any) => unknown,
+  ): Promise<{ op_id: string; waiting: any; intent: unknown }> => {
+    const op_id = runs(kind);
+    ends(op_id, kind);
+    let waiting: any;
+    let intent: unknown;
+    // (the poll would catch it)
+    let failed: unknown;
+    acquire.mockImplementation(async () => {
+      const [next] = continuations(op_id);
+      if (next && !waiting) {
+        waiting = next;
+        try {
+          expect(getAcpJobByOpId(op_id)?.recovery_code).toBe(HOLD);
+          await act(next);
+          intent = getAcpJobByOpId(op_id)?.recovery_code;
+        } catch (err) {
+          failed = err;
+        }
+      }
+      return chat();
+    });
+    await poll();
+    if (failed) throw failed;
+    expect(waiting).toMatchObject({ state: "queued", recovery_reason: kind });
+    return { op_id, waiting, intent };
+  };
+  /** One report, and it is the last one: also after another poll. */
+  const expectOneReport = async (report: object) => {
+    for (let polls = 0; polls < 2; polls++) {
+      expect(reports()).toHaveLength(1);
+      expect(reports()[0]).toMatchObject({ attempt_id, ...report });
+      expect(reports()[0].phase).toBeUndefined();
+      await poll();
+    }
+  };
+
+  it("canceled just after it was queued: reported once", async () => {
+    const { op_id, intent } = await justQueued(async (waiting) => {
+      expect(await cancel(waiting)).toMatchObject({ state: "canceled" });
+    });
+    await expectOneReport({ kind: "canceled" });
+    expect(intent).toBeNull();
+    await expectStopped(op_id, { kind: "canceled" });
+  });
+
+  it("replaced by a newer message just after it was queued: reported once", async () => {
+    const { waiting, intent } = await justQueued((waiting) => {
+      expect(newerMessage().map(({ op_id }) => op_id)).toEqual([waiting.op_id]);
+    });
+    await expectOneReport({ kind: "superseded" });
+    expect(intent).toBeNull();
+    expect(getAcpJobByOpId(waiting.op_id)?.state).toBe("canceled");
+    expect(listQueuedAcpJobs()).toHaveLength(1);
+  });
+
+  it("canceled just after it was queued, by a program that leaves the intent", async () => {
+    // (an earlier version, while a host changes to this one)
+    const { waiting } = await justQueued(({ op_id }) =>
+      setAcpJobState({ op_id, state: "canceled" }),
+    );
+    expect(getAcpJobByOpId(waiting.op_id)?.state).toBe("canceled");
+    expect(reports()).toEqual([]);
+  });
+
+  it("sent now just after it was queued: it runs, and is reported once", async () => {
+    const { waiting, intent } = await justQueued((waiting) => {
+      expect(cancelQueuedAcpJobForControl(owned(waiting)).canceled).toBe(true);
+      expect(
+        resendCanceledAcpJob({
+          ...owned(waiting),
+          onlyCanceledOpId: waiting.op_id,
+        })?.state,
+      ).toBe("queued");
+    });
+    expect(reports()).toEqual([]);
+    // (it was only taken out for a moment)
+    expect(intent).toBe(HOLD);
+    const next = claimNextQueuedAcpJobForThread({
+      project_id: PROJECT,
+      path: PATH,
+      thread_id: THREAD,
+      worker_id: "worker",
+      worker_bundle_version: "v",
+    })!;
+    expect(next.op_id).toBe(waiting.op_id);
+    const outcome = { version: 1, state: "canceled", by: "person" } as any;
+    setAcpJobState({ op_id: next.op_id, state: "canceled", outcome });
+    acpTestInternals.reportFailedAgentMessageTurn(
+      getAcpJobByOpId(next.op_id)!,
+      decodeAcpJobRequest(next),
+      undefined,
+      outcome,
+    );
+    await expectOneReport({ kind: "stopped" });
+  });
+
+  it.each(["still waits", "runs already"])(
+    "a cancel that takes nothing leaves the hold: it %s",
+    async (which) => {
+      const { op_id, waiting } = await almostDone();
+      const before = reports().length;
+      if (which === "still waits")
+        expect(await cancel({ user_message_id: randomUUID() })).toMatchObject({
+          ok: false,
+          state: "missing",
+        });
+      else {
+        setAcpJobState({ op_id: waiting.op_id, state: "running" });
+        expect(await cancel(waiting)).toMatchObject({
+          ok: false,
+          state: "running",
+        });
+      }
+      expect(getAcpJobByOpId(op_id)?.recovery_code).toBe(HOLD);
+      expect(reports()).toHaveLength(before);
+    },
+  );
 
   it("nobody stops it, and two queue it at the same time: it waits", async () => {
     const op_id = runs(kind);

@@ -275,6 +275,7 @@ import {
   requeueRunningAcpJob,
   endedAtRequeueCap,
   resendCanceledAcpJob,
+  ACP_HOLD_INTENT,
   ACP_LOST_WORKER_INTENT,
   acpJobStopAsked,
   stopAcpDeadAgentResumes,
@@ -834,10 +835,6 @@ const ACP_LIMIT_HOLD_UNKNOWN_RESET_MS = envNumber(
   60 * 60_000,
 );
 const ACP_LIMIT_HOLD_MARGIN_MS = 60_000;
-// The durable intent a held turn's failed job carries until its continuation
-// is queued (or the hold declined), so a worker that dies in between leaves
-// the hold for recoverPendingFailureRecoveryIntents to finish.
-const ACP_HOLD_INTENT = "cocalc-hold";
 /** A withdrawn message whose chat still shows it queued. */
 const ACP_WITHDRAWN_PROJECTION_INTENT = "cocalc-withdrawn-projection";
 /** A held agent message resumes at least this long before its report
@@ -11308,10 +11305,11 @@ function claimHoldIntentAfterReport(job: AcpJobRow): boolean {
   return false;
 }
 
-/** This continuation waits for its time. (Not if it was canceled before the
- * hold was reported: that is reported by itself.) */
+/** This continuation waits for its time, as it is now: since it was queued it
+ * may have been canceled or sent at once, and that is reported by itself. */
 function waitsToResume(next: AcpJobRow | undefined): next is AcpJobRow {
-  return next?.available_at != null && next.state !== "canceled";
+  const now = next && getAcpJobByOpId(next.op_id);
+  return now?.available_at != null && now.state !== "canceled";
 }
 
 /** The continuation queued for this job, if one was. */
