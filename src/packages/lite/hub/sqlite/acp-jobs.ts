@@ -40,6 +40,9 @@ const ACP_FENCE_LIVE_RESUME_INTENTS = [
   ACP_FENCE_INTENT_RESUME_READY,
   ACP_FENCE_INTENT_RESUMING,
 ];
+// acpJobStopAsked, in SQL
+const STOP_ASKED =
+  "(stop_asked_at IS NOT NULL AND stop_asked_at >= COALESCE(started_at, 0))";
 const LIVE_RESUME_PLACEHOLDERS = ACP_FENCE_LIVE_RESUME_INTENTS.map(
   () => "?",
 ).join(", ");
@@ -1654,7 +1657,7 @@ export function adoptAcpJobsFencedWithoutIntent({
   return getAcpDatabase()
     .prepare(
       `UPDATE ${TABLE}
-       SET recovery_code = ?,
+       SET recovery_code = CASE WHEN ${STOP_ASKED} THEN ? ELSE ? END,
            recovery_detail = CASE WHEN ? AND state = 'canceled' THEN ? ELSE NULL END,
            updated_at = ?
        WHERE project_id = ?
@@ -1664,6 +1667,7 @@ export function adoptAcpJobsFencedWithoutIntent({
          AND state IN ('canceled', 'interrupted', 'error')`,
     )
     .run(
+      ACP_FENCE_INTENT_STOPPED,
       resume ? ACP_FENCE_INTENT_RESUME_PENDING : ACP_FENCE_INTENT_STOPPED,
       resume ? 1 : 0,
       ACP_FENCE_CHAT_FINALIZED,
@@ -1806,11 +1810,11 @@ export function stopAcpFenceResumesForThread({
   path: string;
   thread_id: string;
   message_id?: string;
-}): { withdrawn: number; canceled: AcpJobRow[] } {
+}): { withdrawn: AcpJobRow[]; canceled: AcpJobRow[] } {
   ensureInit();
   const db = getAcpDatabase();
   const now = Date.now();
-  let withdrawn = 0;
+  let withdrawn: AcpJobRow[] = [];
   let canceled: AcpJobRow[] = [];
   const own = "assistant_message_id = ? OR user_message_id = ?";
   const ids = message_id ? [message_id, message_id] : [];
@@ -1823,9 +1827,10 @@ export function stopAcpFenceResumesForThread({
              updated_at = ?
          WHERE project_id = ? AND path = ? AND thread_id = ?
            AND recovery_code IN (${LIVE_RESUME_PLACEHOLDERS})
-           ${message_id ? `AND (${own})` : ""}`,
+           ${message_id ? `AND (${own})` : ""}
+         RETURNING *`,
       )
-      .run(
+      .all(
         ACP_FENCE_INTENT_STOPPED,
         now,
         project_id,
@@ -1833,7 +1838,7 @@ export function stopAcpFenceResumesForThread({
         thread_id,
         ...ACP_FENCE_LIVE_RESUME_INTENTS,
         ...ids,
-      ).changes;
+      ) as AcpJobRow[];
     canceled = db
       .prepare(
         `UPDATE ${TABLE}
@@ -2048,7 +2053,7 @@ export function stopAcpDeadAgentResumes({
 }
 
 /** A person's Stop came while this turn (not an earlier run of the same job)
- * was still recorded as running. */
+ * was still recorded as running. (In SQL: STOP_ASKED.) */
 export const acpJobStopAsked = (
   job: Pick<AcpJobRow, "stop_asked_at" | "started_at">,
 ): boolean =>
@@ -2794,13 +2799,22 @@ export function fenceAcpJobsForProject({
                ELSE 'interrupted'
              END,
              error = ?,
-             recovery_code = ?,
+             -- (never resumed after a person's Stop, which may have come too
+             -- late for its agent to confirm it)
+             recovery_code = CASE WHEN ${STOP_ASKED} THEN ? ELSE ? END,
              recovery_detail = NULL,
              updated_at = ?,
              finished_at = ?
          WHERE project_id = ? AND state = 'running'`,
       )
-      .run(reason, intent, now, now, project_id).changes;
+      .run(
+        reason,
+        ACP_FENCE_INTENT_STOPPED,
+        intent,
+        now,
+        now,
+        project_id,
+      ).changes;
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");

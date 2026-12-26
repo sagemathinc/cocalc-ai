@@ -916,6 +916,8 @@ type AcpFailureRecoveryDirective = {
   maxRetries: number;
   recoveryGuidance?: string;
   agentEnded?: boolean;
+  /** See buildRecoveryContinuationPrompt. */
+  restarted?: boolean;
 };
 
 function failureRecoveryDirective(
@@ -947,6 +949,7 @@ function failureRecoveryDirective(
       return {
         code,
         interruptedNotice: COMMAND_BLOCKED_NOTICE,
+        restarted: false,
         recoveryReason: "Codex command blocked by CoCalc safety policy",
         delayMs: 0,
         maxRetries: Math.min(1, ACP_AUTO_RECOVERY_MAX_RETRIES),
@@ -962,6 +965,7 @@ function failureRecoveryDirective(
       return {
         code,
         interruptedNotice: MODEL_CAPACITY_NOTICE,
+        restarted: false,
         recoveryReason: "Codex model capacity retry",
         delayMs: Math.max(1_000, ACP_MODEL_CAPACITY_RECOVERY_DELAY_MS),
         maxRetries: ACP_AUTO_RECOVERY_MAX_RETRIES,
@@ -10107,6 +10111,7 @@ async function enqueueRecoveryContinuationForJob({
   maxRetries = ACP_AUTO_RECOVERY_MAX_RETRIES,
   recoveryGuidance,
   agentEnded,
+  restarted,
   requireParentFenceIntent,
 }: {
   client: ConatClient;
@@ -10117,6 +10122,7 @@ async function enqueueRecoveryContinuationForJob({
   maxRetries?: number;
   recoveryGuidance?: string;
   agentEnded?: boolean;
+  restarted?: boolean;
   /** Enqueue only while the parent still holds this fence intent. */
   requireParentFenceIntent?: string;
 }): Promise<AcpJobRow | undefined> {
@@ -10132,6 +10138,9 @@ async function enqueueRecoveryContinuationForJob({
   const current = getAcpJobByOpId(parentOpId);
   const sourceJob = current ?? job;
   if (sourceJob.error === ACP_PROJECT_RESTART_FENCE_REASON) return undefined;
+  // Its agent is told to go on: never against a person's Stop, which may have
+  // come too late for the agent to confirm it.
+  if (acpJobStopAsked(sourceJob)) return undefined;
   const request = decodeAcpJobRequest(sourceJob);
   // A harness job (Claude) takes the thread's current session and settings
   // when it starts, so it resumes the interrupted session even when this
@@ -10229,6 +10238,7 @@ async function enqueueRecoveryContinuationForJob({
       originalPrompt: request.prompt,
       recoveryGuidance,
       agentEnded,
+      restarted,
       agentMessage: request.chat?.agent_message === true,
     }),
     // Never "" for a harness: that is the explicit session-reset marker.
@@ -10368,6 +10378,7 @@ async function enqueueFailureRecoveryContinuation({
     maxRetries: directive.maxRetries,
     recoveryGuidance: directive.recoveryGuidance,
     agentEnded: directive.agentEnded,
+    restarted: directive.restarted,
     // Not after the sender withdrew it (that clears the intent).
     requireParentFenceIntent: directive.code,
   });
@@ -10468,6 +10479,7 @@ async function enqueueLimitHold({
     job,
     interruptedNotice: notice,
     recoveryReason: "usage limit hold",
+    restarted: false,
     delayMs,
     maxRetries: ACP_LIMIT_HOLD_MAX_RETRIES,
     // Not after the sender withdrew it (that clears the intent).
@@ -10556,6 +10568,7 @@ async function enqueueSignInHold({
     job,
     interruptedNotice: SIGNIN_HOLD_NOTICE,
     recoveryReason: SIGNIN_HOLD_REASON,
+    restarted: false,
     delayMs,
     maxRetries: ACP_SIGNIN_HOLD_MAX,
     // Not after the sender withdrew it (that clears the intent).
@@ -10879,7 +10892,7 @@ export async function withdrawAgentMessageTurn(
         };
       return await withdrawAgentMessageTurn(source, attempt, accountId, true);
     }
-    stopDeadAgentSession(getAcpJobByOpId(job.op_id), "open");
+    stopDeadAgentSession(getAcpJobByOpId(job.op_id), "withdrawn");
     // Queued just before the intent was cleared: withdrawn with it, unless
     // it already started (then it runs, and reports how it ends).
     const next = continuationOf(job);
@@ -10957,7 +10970,10 @@ export async function withdrawAgentMessageTurn(
     };
   }
   if (job.recovery_parent_op_id)
-    stopDeadAgentSession(getAcpJobByOpId(job.recovery_parent_op_id), "open");
+    stopDeadAgentSession(
+      getAcpJobByOpId(job.recovery_parent_op_id),
+      "withdrawn",
+    );
   // A continuation that never ran still belongs to a turn that may have.
   const tool_ran = chainToolRan(
     jobs.map((row) =>
@@ -11659,14 +11675,17 @@ async function processAcpFenceIntent(
       return;
     }
     case ACP_FENCE_INTENT_STOPPED: {
+      // Stopped by a person, and cut off before its agent confirmed that.
+      const byPerson =
+        ran && acpJobStopAsked(getAcpJobByOpId(job.op_id) ?? job);
       let durable = true;
       try {
         if (ran) {
           durable = await finalizeFencedTurnChat({
             client,
             job,
-            notice: PROJECT_STOPPED_NOTICE,
-            reasonId: "project_stopped",
+            notice: byPerson ? INTERRUPT_STATUS_TEXT : PROJECT_STOPPED_NOTICE,
+            reasonId: byPerson ? "interrupt" : "project_stopped",
           });
         } else {
           await persistQueuedUserMessageProjection({
@@ -11699,16 +11718,24 @@ async function processAcpFenceIntent(
       ) {
         reportFencedAgentMessage(
           job,
-          ran
-            ? "The recipient's project was stopped while it worked on your message; that turn did not finish."
-            : "The recipient's project was stopped before your message ran; it was not run.",
-          ran
-            ? {
-                version: 1,
-                state: "failed",
-                failure: { kind: "project-stopped" },
-              }
-            : { version: 1, state: "never-started", reason: "project-stopped" },
+          byPerson
+            ? "A person stopped the recipient's turn on your message; it did not finish."
+            : ran
+              ? "The recipient's project was stopped while it worked on your message; that turn did not finish."
+              : "The recipient's project was stopped before your message ran; it was not run.",
+          byPerson
+            ? { version: 1, state: "canceled", by: "person" }
+            : ran
+              ? {
+                  version: 1,
+                  state: "failed",
+                  failure: { kind: "project-stopped" },
+                }
+              : {
+                  version: 1,
+                  state: "never-started",
+                  reason: "project-stopped",
+                },
         );
       }
       return;
@@ -15296,13 +15323,15 @@ async function uploadGeneratedImageBlob(opts: {
   return { uuid, filename, url };
 }
 
-/** The turn isn't to go on, whose agent's program died: neither is that session's
- * next turn told to (see SessionOpenTurn). */
+/** The turn isn't to go on, that its agent didn't end: neither is that session's
+ * next turn told to (see SessionOpenTurn). One that still runs has its mark too:
+ * it is removed once the agent ends the turn, and stays if it can't. */
 function stopDeadAgentSession(
   job: AcpJobRow | undefined,
-  turn: "stopped" | "open",
+  turn: "stopped" | "withdrawn",
 ): boolean {
-  if (!job?.started_at || !job.finished_at) return false;
+  if (!job?.started_at || (!job.finished_at && job.state !== "running"))
+    return false;
   const session_id =
     getAcpTurnLeaseByMessageId({
       project_id: job.project_id,
@@ -15314,7 +15343,7 @@ function stopDeadAgentSession(
     stopSessionOpenTurn({
       session_id,
       from: job.started_at,
-      to: job.finished_at,
+      to: job.finished_at ?? Date.now(),
       turn,
     })
   );
@@ -15349,6 +15378,9 @@ async function stopDeadAgentResumes({
   const { asked, withdrawn } = dead;
   const canceled = [...fenced.canceled, ...dead.canceled];
   for (const job of [
+    // (its worker may be lost before the agent hears of the Stop)
+    ...asked,
+    ...fenced.withdrawn,
     ...withdrawn,
     ...canceled.map((row) => getAcpJobByOpId(row.recovery_parent_op_id ?? "")),
   ])
@@ -15363,7 +15395,7 @@ async function stopDeadAgentResumes({
   ];
   if (!jobs.length) {
     if (asked.length) return "asked";
-    if (fenced.withdrawn) return "stopped";
+    if (fenced.withdrawn.length) return "stopped";
     // Nothing waits to go on (it was resumed once already, say), but its session
     // may still be told to.
     const job = message_id ? getAcpJobByOpId(message_id) : undefined;

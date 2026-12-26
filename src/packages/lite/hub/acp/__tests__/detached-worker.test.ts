@@ -87,6 +87,9 @@ jest.mock("@cocalc/ai/acp", () => ({
   getCodexProjectSpawner: () => ({}),
   AGENT_ENDED_GUIDANCE:
     jest.requireActual("@cocalc/ai/acp").AGENT_ENDED_GUIDANCE,
+  NO_STOP_RECORDED_GUIDANCE:
+    jest.requireActual("@cocalc/ai/acp").NO_STOP_RECORDED_GUIDANCE,
+  RESTARTED_GUIDANCE: jest.requireActual("@cocalc/ai/acp").RESTARTED_GUIDANCE,
   assertSameTurnPrincipal:
     jest.requireActual("@cocalc/ai/acp").assertSameTurnPrincipal,
   CODEX_ACP_RECOVERY_ERROR_CODE: {
