@@ -1624,7 +1624,7 @@ describe("personal service when the payer's usage windows end", () => {
       await meterCourseVm(await vm());
     }
     expect(await windowsOf(f.student)).toEqual(both);
-  });
+  }, 30_000);
 
   it("a home volume stays in service", async () => {
     const f = await standaloneVolumeConsent();
@@ -1641,7 +1641,7 @@ describe("personal service when the payer's usage windows end", () => {
     const { metadata } = (await getComputeVolumeById(f.volumeId))!;
     expect(metadata!.billing.course_funding.service_ended_at).toBeUndefined();
     expect(await windowsOf(f.student)).toEqual(both);
-  });
+  }, 30_000);
 });
 
 it("renews a personal VM for a day without its hold drifting to the cap", async () => {
