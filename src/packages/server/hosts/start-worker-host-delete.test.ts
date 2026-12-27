@@ -105,32 +105,51 @@ beforeEach(() => {
   jest.mocked(getPool).mockReturnValue({ query } as any);
 });
 
-test.each<[string, string, string, object]>([
-  ["an administrator", "host-deprovision", "admin-account", {}],
-  ["an administrator", "host-delete", "admin-account", {}],
+test.each<[string, string, string, object, boolean]>([
+  ["an administrator", "host-deprovision", "admin-account", {}, false],
+  ["an administrator", "host-delete", "admin-account", {}, false],
   [
     "the billing of an unpaid host",
     "host-deprovision",
     "owner-account",
     { skip_backups: true, billing_enforcement: true },
+    true,
   ],
-])("an order of %s (%s) runs as %s", async (_who, kind, account_id, input) => {
-  setup(kind, account_id, input);
-  await run();
-  expect(jest.mocked(hosts.deleteHostInternal).mock.calls).toEqual([
-    [
-      {
-        account_id,
-        id: "test-host",
-        // only host-delete may delete the host's record
-        keep_record: kind === "host-deprovision",
-        // only the billing may remove a host with deletion protection
-        ignore_deletion_protection: "billing_enforcement" in input,
-      },
-    ],
-  ]);
-  expect(summary).toMatchObject({ status: "succeeded", error: null });
-});
+  [
+    "someone, not the billing",
+    "host-deprovision",
+    "owner-account",
+    { billing_enforcement: false },
+    false,
+  ],
+  // The billing only deprovisions; it never deletes the host's record.
+  [
+    "the billing",
+    "host-delete",
+    "owner-account",
+    { billing_enforcement: true },
+    false,
+  ],
+])(
+  "an order of %s (%s) runs as %s",
+  async (_who, kind, account_id, input, ignore_deletion_protection) => {
+    setup(kind, account_id, input);
+    await run();
+    expect(jest.mocked(hosts.deleteHostInternal).mock.calls).toEqual([
+      [
+        {
+          account_id,
+          id: "test-host",
+          // only host-delete may delete the host's record
+          keep_record: kind === "host-deprovision",
+          // only the billing may deprovision a host with deletion protection
+          ignore_deletion_protection,
+        },
+      ],
+    ]);
+    expect(summary).toMatchObject({ status: "succeeded", error: null });
+  },
+);
 
 test("an order that is refused when it runs fails with the reason", async () => {
   setup("host-deprovision", "former-admin-account");
