@@ -352,12 +352,13 @@ export async function deleteHostInternalHelper({
     await markHostDeprovisioning(id);
     return;
   }
-  logStatusUpdate(id, "deprovisioned", "api");
   await removeHostSshKnownHostAlias({
     host_id: id,
     reason: "delete",
   });
-  await markHostStoppedDeprovisioned(id);
   await markHostProjectsUnprovisioned(id);
   await clearHostRuntimeDeployments({ host_id: id });
+  // Last: a deprovision that finds this status has nothing left to do.
+  logStatusUpdate(id, "deprovisioned", "api");
+  await markHostStoppedDeprovisioned(id);
 }
