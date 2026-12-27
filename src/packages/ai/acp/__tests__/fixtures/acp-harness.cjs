@@ -522,6 +522,11 @@ lineReader.on("line", (line) => {
         );
         return result(message.id, { stopReason: "end_turn" });
       }
+      if (process.argv.includes("--echo-prompt")) {
+        // The whole prompt, as sent.
+        update(rawText);
+        return result(message.id, { stopReason: "end_turn" });
+      }
       if (process.argv.includes("--echo-prompt-start")) {
         // What the prompt starts with, as sent (before any stripping).
         update(rawText.split("\n")[0]);
