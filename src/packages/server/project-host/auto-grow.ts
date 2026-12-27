@@ -95,6 +95,7 @@ const ENABLED_PROVIDERS = new Set(
     .map((value) => value.trim().toLowerCase())
     .filter(Boolean),
 );
+const GREW_RECENTLY = "minimum grow interval has not elapsed";
 const autoGrowInFlight = new Map<string, Promise<AutoGrowResult>>();
 
 type HostRow = {
@@ -124,6 +125,8 @@ export type AutoGrowResult = {
   grown: boolean;
   next_disk_gb?: number;
   reason?: string;
+  // The host's disk can't grow until somebody does something about it.
+  stuck?: { host_name?: string; disk_gb?: number; max_disk_gb: number };
 };
 
 // What a resize will do, or why there is none.
@@ -641,7 +644,7 @@ function canAutoGrowNow(
     lastGrowMs != null &&
     Date.now() - lastGrowMs < config.min_grow_interval_minutes * 60 * 1000
   ) {
-    return "minimum grow interval has not elapsed";
+    return GREW_RECENTLY;
   }
   return undefined;
 }
@@ -677,7 +680,7 @@ function canAutoGrowSharedScratchNow(
     lastGrowMs != null &&
     Date.now() - lastGrowMs < config.min_grow_interval_minutes * 60 * 1000
   ) {
-    return "minimum grow interval has not elapsed";
+    return GREW_RECENTLY;
   }
   return undefined;
 }
@@ -756,7 +759,21 @@ async function performAutoGrow(
   },
 ): Promise<AutoGrowResult> {
   const plan = await planDiskGrow(row, config);
-  if ("refused" in plan) return { grown: false, reason: plan.refused };
+  if ("refused" in plan) {
+    return {
+      grown: false,
+      reason: plan.refused,
+      ...(plan.refused === GREW_RECENTLY
+        ? {}
+        : {
+            stuck: {
+              host_name: row.name,
+              disk_gb: currentDiskGb(row),
+              max_disk_gb: config.max_disk_gb,
+            },
+          }),
+    };
+  }
   return await withTrackedHostWork({
     host_id: row.id,
     kind: "host-auto-grow-disk",

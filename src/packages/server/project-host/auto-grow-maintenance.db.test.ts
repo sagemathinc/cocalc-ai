@@ -63,6 +63,7 @@ beforeEach(async () => {
   mockResizeScratch.mockClear();
   await getPool().query("DELETE FROM project_hosts");
   await getPool().query("DELETE FROM long_running_operations");
+  await getPool().query("DELETE FROM messages");
 });
 
 async function newHost({
@@ -234,5 +235,85 @@ describe("a host that changes before the work is registered", () => {
     await runBackgroundAutoGrowPass();
     expect(mockResizeDisk.mock.calls.map(([, size]) => size)).toEqual([220]);
     expect((await machineOf(host_id)).disk_gb).toBe(220);
+  });
+});
+
+describe("the notice to the admins", () => {
+  const admin = randomUUID();
+  const customer = randomUUID();
+
+  beforeAll(async () => {
+    await getPool().query(
+      `INSERT INTO accounts (account_id, groups)
+       VALUES ($1, ARRAY['admin']), ($2, NULL)`,
+      [admin, customer],
+    );
+  });
+
+  afterAll(async () => {
+    await getPool().query("DELETE FROM accounts WHERE account_id=ANY($1)", [
+      [admin, customer],
+    ]);
+  });
+
+  async function notices(): Promise<
+    { to_ids: string[]; subject: string; body: string }[]
+  > {
+    const { rows } = await getPool().query(
+      "SELECT to_ids, subject, body FROM messages ORDER BY id",
+    );
+    return rows;
+  }
+
+  it("is sent once a day for a host at its largest size", async () => {
+    const host_id = await newHost({ disk_gb: 500 });
+    await runBackgroundAutoGrowPass();
+    await runBackgroundAutoGrowPass();
+    const [notice, ...more] = await notices();
+    expect(more).toEqual([]);
+    expect(notice.to_ids).toEqual([admin]);
+    expect(notice.subject).toContain(host_id);
+    expect(notice.body).toContain("test host");
+    expect(notice.body).toContain("already at the configured auto-grow max");
+    expect(notice.body).toContain("500 GB");
+
+    // another text on the same day isn't another notice
+    await setAutoGrow(host_id, { max_disk_gb: 400 });
+    await runBackgroundAutoGrowPass();
+    expect(await notices()).toHaveLength(1);
+
+    await getPool().query(
+      "UPDATE messages SET sent = sent - interval '25 hours'",
+    );
+    await runBackgroundAutoGrowPass();
+    await runBackgroundAutoGrowPass();
+    expect(await notices()).toHaveLength(2);
+  });
+
+  it("is one for each host", async () => {
+    const hosts = [
+      await newHost({ disk_gb: 500 }),
+      await newHost({ disk_gb: 500 }),
+    ];
+    await runBackgroundAutoGrowPass();
+    const subjects = (await notices()).map(({ subject }) => subject);
+    expect(subjects).toHaveLength(2);
+    for (const host_id of hosts) {
+      expect(subjects.filter((s) => s.includes(host_id))).toHaveLength(1);
+    }
+  });
+
+  it.each<[string, Parameters<typeof newHost>[0]]>([
+    ["has room", { disk_gb: 500, used: 0.1 }],
+    ["grows", { disk_gb: 200 }],
+    [
+      "has grown a moment ago",
+      { disk_gb: 200, auto_grow: { last_grow_at: new Date().toISOString() } },
+    ],
+    ["doesn't grow by itself", { disk_gb: 500, auto_grow: { enabled: false } }],
+  ])("isn't sent for a host that %s", async (_which, opts) => {
+    await newHost(opts);
+    await runBackgroundAutoGrowPass();
+    expect(await notices()).toEqual([]);
   });
 });

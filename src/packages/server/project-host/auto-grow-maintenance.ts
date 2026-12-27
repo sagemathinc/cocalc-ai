@@ -5,7 +5,9 @@
 
 import getLogger from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import {
+  type AutoGrowResult,
   loadBackgroundAutoGrowHistory,
   maybeAutoGrowHostDiskForBackgroundPressure,
   maybeAutoGrowSharedScratchForBackgroundPressure,
@@ -19,6 +21,7 @@ const CHECK_INTERVAL_MS = Math.max(
   ),
 );
 const HOST_ONLINE_WINDOW_MS = 2 * 60 * 1000;
+const STUCK_NOTICE_MINUTES = 24 * 60;
 const LOCK_KEY = "project_host_auto_grow_background_maintenance";
 
 let started = false;
@@ -48,6 +51,32 @@ async function listCandidateHostIds(): Promise<string[]> {
   return rows.map(({ id }) => id).filter(Boolean);
 }
 
+// The disk is short of room (else its growth isn't asked for) and can't grow.
+// Told at most once a day for each host, also if the shortage comes and goes in
+// between, and whatever the text says; so not a condition alert, which tells
+// about each recurrence at once.
+async function tellAdminsHostIsStuck(
+  host_id: string,
+  { reason, stuck }: AutoGrowResult,
+): Promise<void> {
+  if (!stuck) return;
+  await adminAlert({
+    subject: `The disk of project host ${host_id} is short of room and can't grow`,
+    body: [
+      "The disk with the projects of this host is short of room, and it can't be grown automatically. Once it is full, projects on the host can fail to start or to save files.",
+      "",
+      `- host: ${stuck.host_name ?? "(no name)"} (${host_id})`,
+      `- reason: ${reason}`,
+      `- size of the disk: ${stuck.disk_gb == null ? "not known" : `${stuck.disk_gb} GB`}`,
+      `- largest size for automatic growth: ${stuck.max_disk_gb} GB`,
+      "",
+      "Raise the largest size for automatic growth, grow the disk by hand, or move projects to another host.",
+    ].join("\n"),
+    dedupMinutes: STUCK_NOTICE_MINUTES,
+    dedupBySubject: true,
+  });
+}
+
 export async function runBackgroundAutoGrowPass(): Promise<void> {
   const host_ids = await listCandidateHostIds();
   if (!host_ids.length) return;
@@ -63,6 +92,7 @@ export async function runBackgroundAutoGrowPass(): Promise<void> {
         next_disk_gb: diskResult.next_disk_gb,
       });
     }
+    await tellAdminsHostIsStuck(host_id, diskResult);
     const scratchResult = await maybeAutoGrowSharedScratchForBackgroundPressure(
       {
         host_id,
