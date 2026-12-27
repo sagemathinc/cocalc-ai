@@ -126,6 +126,22 @@ export type AutoGrowResult = {
   reason?: string;
 };
 
+// What a resize will do, or why there is none.
+type DiskGrowPlan = {
+  currentDisk: number | undefined;
+  nextDisk: number;
+  runtime: any;
+  providerId: "gcp";
+};
+type SharedScratchGrowPlan = {
+  currentDisk: number | undefined;
+  nextDisk: number;
+  runtime: any;
+  providerId: NonNullable<ReturnType<typeof normalizeProviderId>>;
+  billableSession: BillableAutoGrowSession | undefined;
+};
+type GrowRefusal = { refused: string };
+
 type BackgroundAutoGrowDecision = {
   recommended: boolean;
   reason?: string;
@@ -707,8 +723,30 @@ async function ensureRuntimeForResize(
   return { runtime, providerId };
 }
 
+// Changes nothing.
+async function planDiskGrow(
+  row: HostRow,
+  config: AutoGrowConfig,
+): Promise<DiskGrowPlan | GrowRefusal> {
+  const currentDisk = currentDiskGb(row);
+  const nextDisk = nextDiskSizeGb(currentDisk, config);
+  if (nextDisk == null) {
+    return {
+      refused:
+        currentDisk != null && currentDisk >= config.max_disk_gb
+          ? "host is already at the configured auto-grow max disk size"
+          : "host does not have a known current disk size",
+    };
+  }
+  const blockedReason = canAutoGrowNow(row, config);
+  if (blockedReason) return { refused: blockedReason };
+  return { currentDisk, nextDisk, ...(await ensureRuntimeForResize(row)) };
+}
+
 // Disk resizes run as tracked host work: a relocation waits for one already
-// running and refuses new ones.
+// running and refuses new ones. A host that can't grow is asked about again and
+// again, so nothing is registered for it. The host can change before the work
+// is registered, so it is read and asked again then.
 async function performAutoGrow(
   row: HostRow,
   config: AutoGrowConfig,
@@ -717,42 +755,40 @@ async function performAutoGrow(
     reason?: string;
   },
 ): Promise<AutoGrowResult> {
+  const plan = await planDiskGrow(row, config);
+  if ("refused" in plan) return { grown: false, reason: plan.refused };
   return await withTrackedHostWork({
     host_id: row.id,
     kind: "host-auto-grow-disk",
     input: { trigger: opts?.trigger },
     refused: () => ({ grown: false, reason: "host is being relocated" }),
-    run: async () => await performAutoGrowNow(row, config, opts),
+    run: async () => {
+      const row1 = await loadHostRow(row.id);
+      if (!row1) return { grown: false, reason: "host not found" };
+      const config1 = resolveAutoGrowConfig(row1);
+      if (!config1) {
+        return {
+          grown: false,
+          reason: "guarded auto-grow is not enabled for this host",
+        };
+      }
+      const plan1 = await planDiskGrow(row1, config1);
+      if ("refused" in plan1) return { grown: false, reason: plan1.refused };
+      return await performAutoGrowNow(row1, config1, plan1, opts);
+    },
   });
 }
 
 async function performAutoGrowNow(
   row: HostRow,
   config: AutoGrowConfig,
+  { currentDisk, nextDisk, runtime, providerId }: DiskGrowPlan,
   opts?: {
     trigger?: "reservation_failure" | "background_low_headroom";
     reason?: string;
   },
 ): Promise<AutoGrowResult> {
   const machine: HostMachine = row.metadata?.machine ?? {};
-  const currentDisk = currentDiskGb(row);
-  const nextDisk = nextDiskSizeGb(currentDisk, config);
-  if (nextDisk == null) {
-    return {
-      grown: false,
-      reason:
-        currentDisk != null && currentDisk >= config.max_disk_gb
-          ? "host is already at the configured auto-grow max disk size"
-          : "host does not have a known current disk size",
-    };
-  }
-
-  const blockedReason = canAutoGrowNow(row, config);
-  if (blockedReason) {
-    return { grown: false, reason: blockedReason };
-  }
-
-  const { runtime, providerId } = await ensureRuntimeForResize(row);
   const { entry, creds } = await getProviderContext(providerId, {
     region: row.region,
   });
@@ -835,31 +871,11 @@ async function performAutoGrowNow(
     : { grown: true, next_disk_gb: effectiveDisk };
 }
 
-async function performSharedScratchAutoGrow(
+// Changes nothing. Throws if the growth can't be paid for.
+async function planSharedScratchGrow(
   row: HostRow,
   config: AutoGrowConfig,
-  opts?: {
-    trigger?: "background_low_headroom";
-    reason?: string;
-  },
-): Promise<AutoGrowResult> {
-  return await withTrackedHostWork({
-    host_id: row.id,
-    kind: "host-auto-grow-scratch",
-    input: { trigger: opts?.trigger },
-    refused: () => ({ grown: false, reason: "host is being relocated" }),
-    run: async () => await performSharedScratchAutoGrowNow(row, config, opts),
-  });
-}
-
-async function performSharedScratchAutoGrowNow(
-  row: HostRow,
-  config: AutoGrowConfig,
-  opts?: {
-    trigger?: "background_low_headroom";
-    reason?: string;
-  },
-): Promise<AutoGrowResult> {
+): Promise<SharedScratchGrowPlan | GrowRefusal> {
   const machine: HostMachine = row.metadata?.machine ?? {};
   const providerId = normalizeProviderId(machine.cloud);
   const currentDisk = currentSharedScratchDiskGb(row);
@@ -870,8 +886,7 @@ async function performSharedScratchAutoGrowNow(
       : normalizeSharedScratchDiskSizeGb(providerId, rawNextDisk);
   if (nextDisk == null) {
     return {
-      grown: false,
-      reason:
+      refused:
         currentDisk != null && currentDisk >= config.max_disk_gb
           ? "shared scratch disk is already at the configured auto-grow max disk size"
           : "host does not have a known shared scratch disk size",
@@ -879,31 +894,73 @@ async function performSharedScratchAutoGrowNow(
   }
   if (nextDisk > config.max_disk_gb) {
     return {
-      grown: false,
-      reason:
+      refused:
         "next shared scratch disk size would exceed the configured auto-grow max disk size",
     };
   }
-
   const blockedReason = canAutoGrowSharedScratchNow(row, config);
-  if (blockedReason) {
-    return { grown: false, reason: blockedReason };
-  }
-  if (!providerId) {
-    return { grown: false, reason: "host provider is unknown" };
+  if (blockedReason) return { refused: blockedReason };
+  if (!providerId) return { refused: "host provider is unknown" };
+  const runtime = row.metadata?.runtime ?? {};
+  if (!runtime.instance_id) {
+    return { refused: "host runtime does not include instance id" };
   }
   const billableSession = await resolveBillableSharedScratchAutoGrowSession({
     row,
     nextDisk,
   });
+  return { currentDisk, nextDisk, runtime, providerId, billableSession };
+}
 
-  const runtime = row.metadata?.runtime ?? {};
-  if (!runtime.instance_id) {
-    return {
-      grown: false,
-      reason: "host runtime does not include instance id",
-    };
-  }
+// Asked before and after the work is registered: see performAutoGrow.
+async function performSharedScratchAutoGrow(
+  row: HostRow,
+  config: AutoGrowConfig,
+  opts?: {
+    trigger?: "background_low_headroom";
+    reason?: string;
+  },
+): Promise<AutoGrowResult> {
+  const plan = await planSharedScratchGrow(row, config);
+  if ("refused" in plan) return { grown: false, reason: plan.refused };
+  return await withTrackedHostWork({
+    host_id: row.id,
+    kind: "host-auto-grow-scratch",
+    input: { trigger: opts?.trigger },
+    refused: () => ({ grown: false, reason: "host is being relocated" }),
+    run: async () => {
+      const row1 = await loadHostRow(row.id);
+      if (!row1) return { grown: false, reason: "host not found" };
+      const config1 = resolveSharedScratchAutoGrowConfig(row1);
+      if (!config1) {
+        return {
+          grown: false,
+          reason: "shared scratch auto-grow is not enabled for this host",
+        };
+      }
+      const plan1 = await planSharedScratchGrow(row1, config1);
+      if ("refused" in plan1) return { grown: false, reason: plan1.refused };
+      return await performSharedScratchAutoGrowNow(row1, config1, plan1, opts);
+    },
+  });
+}
+
+async function performSharedScratchAutoGrowNow(
+  row: HostRow,
+  config: AutoGrowConfig,
+  {
+    currentDisk,
+    nextDisk,
+    runtime,
+    providerId,
+    billableSession,
+  }: SharedScratchGrowPlan,
+  opts?: {
+    trigger?: "background_low_headroom";
+    reason?: string;
+  },
+): Promise<AutoGrowResult> {
+  const machine: HostMachine = row.metadata?.machine ?? {};
   const { entry, creds } = await getProviderContext(providerId, {
     region: row.region,
   });

@@ -48,7 +48,7 @@ async function listCandidateHostIds(): Promise<string[]> {
   return rows.map(({ id }) => id).filter(Boolean);
 }
 
-async function runBackgroundAutoGrowPass(): Promise<void> {
+export async function runBackgroundAutoGrowPass(): Promise<void> {
   const host_ids = await listCandidateHostIds();
   if (!host_ids.length) return;
   const historyByHost = await loadBackgroundAutoGrowHistory(host_ids);
