@@ -428,6 +428,7 @@ import {
   upgradeHostSoftwareInternalHelper,
 } from "./hosts-software-execution";
 import {
+  assertHostNotDeletionProtected,
   deleteHostInternalHelper,
   forceDeprovisionHostInternalHelper,
   markHostDeprovisionedInternal as markHostDeprovisionedInternalHelper,
@@ -11177,14 +11178,7 @@ export async function deleteHost({
   await assertHostOwnedHere(id);
   const row = await loadHostForDestructiveAction(id, account_id);
   assertHostNotUnderMaintenance(row);
-  if (row.deletion_protection === true) {
-    throw Object.assign(
-      new Error(
-        "deletion protection is enabled for this host; disable it in host settings before deleting or deprovisioning",
-      ),
-      { code: "host_deletion_protection_enabled" },
-    );
-  }
+  assertHostNotDeletionProtected(row);
   // Deprovisioning destroys the provider VM and its persistent disk, retaining
   // only the host configuration. Close the exam run and erase its temporary
   // projects while the disk is mounted and the control endpoint is available.
@@ -11251,15 +11245,18 @@ export async function deleteHostInternal({
   account_id,
   id,
   keep_record,
+  ignore_deletion_protection,
 }: {
   account_id?: string;
   id: string;
   keep_record?: boolean;
+  ignore_deletion_protection?: boolean;
 }): Promise<void> {
   await deleteHostInternalHelper({
     account_id,
     id,
     keep_record,
+    ignore_deletion_protection,
     // The rule of the order (deleteHost), checked again when it runs.
     loadHostForDestructiveAction,
     normalizeProviderId,

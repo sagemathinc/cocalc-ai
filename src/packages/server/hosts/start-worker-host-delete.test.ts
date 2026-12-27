@@ -10,6 +10,7 @@ import getPool from "@cocalc/database/pool";
 import * as hosts from "../conat/api/hosts";
 import * as lroDb from "../lro/lro-db";
 import * as stream from "../lro/stream";
+import * as wait from "../lro/wait";
 import { startHostLroWorker } from "./start-worker";
 
 jest.mock("../lro/lro-db", () => ({
@@ -18,6 +19,9 @@ jest.mock("../lro/lro-db", () => ({
   getLro: jest.fn(),
   touchLro: jest.fn(),
   updateLro: jest.fn(),
+}));
+jest.mock("../lro/wait", () => ({
+  waitForDurableLroCompletion: jest.fn(),
 }));
 jest.mock("../conat/api/hosts", () => ({
   deleteHostInternal: jest.fn(),
@@ -120,6 +124,8 @@ test.each<[string, string, string, object]>([
         id: "test-host",
         // only host-delete may delete the host's record
         keep_record: kind === "host-deprovision",
+        // only the billing may remove a host with deletion protection
+        ignore_deletion_protection: "billing_enforcement" in input,
       },
     ],
   ]);
@@ -158,3 +164,44 @@ test.each(["deprovisioning", "deprovisioned"])(
     expect(summary).toMatchObject({ status: "succeeded", error: null });
   },
 );
+
+test("the host is asked for its deletion protection after the backups", async () => {
+  setup("host-deprovision", "owner-account");
+  projects = [
+    {
+      project_id: "test-project",
+      provisioned: true,
+      state: { state: "opened" },
+      last_edited: new Date(),
+      last_backup: null,
+    },
+  ];
+  const backup: any = {
+    op_id: "backup-op",
+    kind: "project-backup",
+    scope_type: "project",
+    scope_id: "test-project",
+    status: "queued",
+  };
+  jest.mocked(lroDb.createLro).mockResolvedValue(backup);
+  jest.mocked(wait.waitForDurableLroCompletion).mockImplementation(async () => {
+    host.deletion_protection = true;
+    return { ...backup, status: "succeeded" };
+  });
+  // as deleteHostInternal, which reads the host itself
+  jest
+    .mocked(hosts.deleteHostInternal)
+    .mockImplementation(async ({ ignore_deletion_protection }) => {
+      if (host.deletion_protection && !ignore_deletion_protection) {
+        throw new Error("deletion protection is enabled for this host");
+      }
+      host.status = "deprovisioned";
+    });
+  await run();
+  expect(wait.waitForDurableLroCompletion).toHaveBeenCalledTimes(1);
+  expect(summary).toMatchObject({
+    status: "failed",
+    error: "Error: deletion protection is enabled for this host",
+  });
+  expect(host.status).toBe("running");
+});
