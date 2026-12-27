@@ -38,6 +38,7 @@ jest.mock("@cocalc/server/self-host/ssh-target", () => ({
 
 let summary: any;
 let host: any;
+let projects: any[];
 
 function setup(kind: string, created_by: string, input: object = {}) {
   summary = {
@@ -78,6 +79,7 @@ async function run() {
 beforeEach(() => {
   jest.clearAllMocks();
   host = { id: "test-host", status: "running", metadata: {} };
+  projects = [];
   jest.mocked(lroDb.getLro).mockImplementation(async () => summary);
   jest.mocked(lroDb.touchLro).mockResolvedValue(undefined as any);
   jest.mocked(lroDb.updateLro).mockImplementation(async (update) => {
@@ -90,7 +92,11 @@ beforeEach(() => {
     host.status = "deprovisioned";
   });
   const query = jest.fn(async (sql: string) => ({
-    rows: sql.includes("FROM project_hosts") ? [host] : [],
+    rows: sql.includes("FROM project_hosts")
+      ? [host]
+      : sql.includes("last_backup")
+        ? projects
+        : [],
   }));
   jest.mocked(getPool).mockReturnValue({ query } as any);
 });
@@ -108,7 +114,14 @@ test.each<[string, string, string, object]>([
   setup(kind, account_id, input);
   await run();
   expect(jest.mocked(hosts.deleteHostInternal).mock.calls).toEqual([
-    [{ account_id, id: "test-host" }],
+    [
+      {
+        account_id,
+        id: "test-host",
+        // only host-delete may delete the host's record
+        keep_record: kind === "host-deprovision",
+      },
+    ],
   ]);
   expect(summary).toMatchObject({ status: "succeeded", error: null });
 });
@@ -125,3 +138,23 @@ test("an order that is refused when it runs fails with the reason", async () => 
   });
   expect(host.status).toBe("running");
 });
+
+test.each(["deprovisioning", "deprovisioned"])(
+  "a deprovision succeeds without backups when the host is %s already",
+  async (status) => {
+    setup("host-deprovision", "owner-account");
+    host.status = status;
+    projects = [
+      {
+        project_id: "test-project",
+        provisioned: true,
+        state: { state: "opened" },
+        last_edited: new Date(),
+        last_backup: null,
+      },
+    ];
+    await run();
+    expect(lroDb.createLro).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ status: "succeeded", error: null });
+  },
+);

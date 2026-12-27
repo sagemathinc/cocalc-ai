@@ -11250,13 +11250,16 @@ export async function setHostDeletionProtection({
 export async function deleteHostInternal({
   account_id,
   id,
+  keep_record,
 }: {
   account_id?: string;
   id: string;
+  keep_record?: boolean;
 }): Promise<void> {
   await deleteHostInternalHelper({
     account_id,
     id,
+    keep_record,
     // The rule of the order (deleteHost), checked again when it runs.
     loadHostForDestructiveAction,
     normalizeProviderId,

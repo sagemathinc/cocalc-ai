@@ -64,6 +64,7 @@ let routedHostControlClientMock: jest.Mock;
 let listProjectHostRuntimeDeploymentsMock: jest.Mock;
 let loadEffectiveProjectHostRuntimeDeploymentsMock: jest.Mock;
 let setProjectHostRuntimeDeploymentsMock: jest.Mock;
+const clearProjectHostRuntimeDeploymentsMock = jest.fn(async () => undefined);
 let updateProjectUsersMock: jest.Mock;
 let createLroMock: jest.Mock;
 let listLroMock: jest.Mock;
@@ -321,6 +322,8 @@ jest.mock("@cocalc/database/postgres/project-host-runtime-deployments", () => ({
     loadEffectiveProjectHostRuntimeDeploymentsMock(...args),
   setProjectHostRuntimeDeployments: (...args: any[]) =>
     setProjectHostRuntimeDeploymentsMock(...args),
+  clearProjectHostRuntimeDeployments: () =>
+    clearProjectHostRuntimeDeploymentsMock(),
 }));
 
 jest.mock("@cocalc/backend/data", () => {
@@ -9823,9 +9826,20 @@ describe("hosts.deleteHost and the deletion that runs later", () => {
     return { kind, account_id: created_by, id: scope_id };
   }
 
-  async function run(opts: { account_id: string; id: string }) {
+  async function run(opts: { account_id: string; id: string; kind?: string }) {
     const { deleteHostInternal } = await import("./hosts");
-    await deleteHostInternal({ account_id: opts.account_id, id: opts.id });
+    await deleteHostInternal({
+      account_id: opts.account_id,
+      id: opts.id,
+      keep_record: opts.kind === "host-deprovision",
+    });
+  }
+
+  // What the cloud worker leaves when the VM is gone.
+  function vmIsGone() {
+    host.status = "deprovisioned";
+    host.metadata = { ...host.metadata };
+    delete host.metadata.runtime;
   }
 
   const wrote = (text: string) => writes.some((sql) => sql.includes(text));
@@ -9864,8 +9878,54 @@ describe("hosts.deleteHost and the deletion that runs later", () => {
   it("still removes an unpaid host, also one with deletion protection", async () => {
     host.status = "off";
     host.deletion_protection = true;
-    await run({ account_id: OWNER, id: HOST_ID });
+    await run({ account_id: OWNER, id: HOST_ID, kind: "host-deprovision" });
     expect(wrote("INSERT INTO cloud_vm_work")).toBe(true);
+  });
+
+  it("keeps the record when a deprovision is run again after its end", async () => {
+    const op = await order(OWNER);
+    await run(op);
+    vmIsGone();
+    writes = [];
+    await run(op);
+    expect(writes).toEqual([]);
+  });
+
+  it("keeps the record when the billing and a person order the same", async () => {
+    const op = await order(ADMIN);
+    await run({ account_id: OWNER, id: HOST_ID, kind: "host-deprovision" });
+    vmIsGone();
+    writes = [];
+    await run(op);
+    expect(writes).toEqual([]);
+  });
+
+  it("deprovisions a host without a VM, keeps its record and closes the billing", async () => {
+    host.status = "off";
+    delete host.metadata.runtime;
+    await run({ account_id: OWNER, id: HOST_ID, kind: "host-deprovision" });
+    expect(wrote("SET deleted=NOW()")).toBe(false);
+    expect(wrote("INSERT INTO cloud_vm_work")).toBe(false);
+    const marked = queryMock.mock.calls.filter(
+      ([sql, params]) =>
+        sql.includes("SET status=$2") && params[1] === "deprovisioned",
+    );
+    expect(marked).toHaveLength(1);
+    expect(closeDedicatedHostPurchaseSessionForAccountMock.mock.calls).toEqual([
+      [{ account_id: OWNER, host_id: HOST_ID }],
+    ]);
+  });
+
+  it("tries again when the billing of a host without a VM can't be closed", async () => {
+    host.status = "off";
+    delete host.metadata.runtime;
+    closeDedicatedHostPurchaseSessionForAccountMock.mockRejectedValue(
+      new Error("billing unavailable"),
+    );
+    await expect(
+      run({ account_id: OWNER, id: HOST_ID, kind: "host-deprovision" }),
+    ).rejects.toThrow("billing unavailable");
+    expect(wrote("SET status=$2")).toBe(false);
   });
 
   it.each(["running", "deprovisioned"])(
