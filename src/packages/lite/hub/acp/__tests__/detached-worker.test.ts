@@ -5516,7 +5516,11 @@ describe("the agent that sent a message is told how its turn ended", () => {
     }
   });
 
-  it("held, not over, when the turn hits a usage limit", async () => {
+  it.each([
+    "held, not over, when the turn hits a usage limit",
+    "not as held if a person cancels it just after it was queued",
+  ])("%s", async (what) => {
+    const cancels = what.startsWith("not as held");
     const previousEnabled = process.env.COCALC_ACP_HARNESSES;
     process.env.COCALC_ACP_HARNESSES = "1";
     setHarnessLauncher(async () => {
@@ -5550,16 +5554,33 @@ describe("the agent that sent a message is told how its turn ended", () => {
       },
     });
     const job = enqueueAcpJob(request);
-    jest.mocked(chatServer.acquireChatSyncDB).mockResolvedValue(
-      makeSyncdb([
-        {
-          event: "chat-thread-config",
-          thread_id: request.chat!.thread_id,
-          agent_kind: "acp",
-          agent_runtime: request.runtime,
-        },
-      ]) as any,
-    );
+    const syncdb = makeSyncdb([
+      {
+        event: "chat-thread-config",
+        thread_id: request.chat!.thread_id,
+        agent_kind: "acp",
+        agent_runtime: request.runtime,
+      },
+    ]) as any;
+    let canceled: any;
+    jest.mocked(chatServer.acquireChatSyncDB).mockImplementation(async () => {
+      const [next] = listAcpJobsByRecoveryParent({
+        recovery_parent_op_id: job.op_id,
+      });
+      // The worker queued it, and still writes that into the chat.
+      if (cancels && next && !canceled) {
+        canceled = next;
+        canceled = await acpTestInternals.handleAcpControlRequest({
+          project_id: next.project_id,
+          account_id: next.account_id,
+          path: next.path,
+          thread_id: next.thread_id,
+          user_message_id: next.user_message_id,
+          action: "cancel",
+        } as any);
+      }
+      return syncdb;
+    });
     acpTestInternals.initializeAcpRuntime({
       sync: { akv: () => ({}) },
     } as unknown as ConatClient);
@@ -5592,6 +5613,17 @@ describe("the agent that sent a message is told how its turn ended", () => {
       });
       expect(held).toHaveLength(1);
       const due = reports();
+      if (cancels) {
+        expect(canceled).toMatchObject({ ok: true, state: "canceled" });
+        expect(held[0].state).toBe("canceled");
+        expect(due).toHaveLength(1);
+        expect(due[0].report).toMatchObject({
+          attempt_id: execution.attempt_id,
+          kind: "canceled",
+        });
+        expect(due[0].report.phase).toBeUndefined();
+        return;
+      }
       // Only the held report: the turn is not over.
       expect(due).toHaveLength(1);
       // The time it is scheduled to resume, not the raw reset.

@@ -234,6 +234,8 @@ describe("a Stop with the message id that the page sends, after the agent's prog
         state: "interrupted",
       });
       expect(getAcpJobByOpId(waiting.op_id)?.state).toBe("canceled");
+      // (its worker had not cleared this yet)
+      expect(getAcpJobByOpId(op_id)?.recovery_code).toBeNull();
       expect(shown().acp_resume_at).toBeNull();
       expect(told()).toBe("stopped");
       // pressed again: nothing more to stop

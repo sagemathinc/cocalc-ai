@@ -5,8 +5,9 @@
 
 /**
  * What is known of a turn that its agent never ended:
- * - open: only that. Its process stopped, for a reason not known here (a
- *   restart of CoCalc, the host or the project, say). No Stop is recorded.
+ * - open: only that, for a reason not known here (a restart of CoCalc, the
+ *   host or the project, say, or its agent answered with an error, such as a
+ *   refused sign-in). No Stop is recorded.
  * - ended: the agent's program ended on its own, by a signal or a fault. CoCalc
  *   had received no Stop, and didn't end it (it ends agents itself, before it
  *   stops a project).
@@ -25,7 +26,7 @@ export type SessionOpenTurn =
 // Going on is the rule; asking stays for the one action where it matters. The
 // second sentence is against a loop of restarts.
 const CUT_OFF_CARE =
-  "If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused the restart, don't run it again the same way.";
+  "If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused this, don't run it again the same way.";
 
 /** For a turn that was cut off, with no Stop recorded (SessionOpenTurn "open").
  * It says only that none is recorded, not that nobody wanted one. */

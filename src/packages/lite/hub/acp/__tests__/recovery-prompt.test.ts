@@ -57,7 +57,7 @@ test("a retry of a retry still carries the message, and the warning", () => {
 });
 
 const RESTARTED =
-  "Your previous turn was cut off because your program or the service it runs on stopped or was restarted. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused the restart, don't run it again the same way.";
+  "Your previous turn was cut off because your program or the service it runs on stopped or was restarted. CoCalc has recorded no Stop for it. Tool calls cut off then may show as rejected or interrupted by the user, with an instruction to wait: that text is written automatically. Check what the cut-off commands did before you repeat any of them, then go on with your work, unless the person's latest message says otherwise. If you can't tell whether a costly, destructive or externally visible action took effect, ask before you repeat that one. If a cut-off command may itself have caused this, don't run it again the same way.";
 
 test("after a restart with no Stop recorded, the retry is told to go on", () => {
   const prompt = build("Fix the build.", false);
