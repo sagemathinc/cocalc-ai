@@ -126,7 +126,7 @@ export type AutoGrowResult = {
   next_disk_gb?: number;
   reason?: string;
   // The host's disk can't grow until somebody does something about it.
-  stuck?: { host_name?: string; disk_gb?: number; max_disk_gb: number };
+  stuck?: { disk_gb?: number; max_disk_gb: number; last_grow_at?: string };
 };
 
 // What a resize will do, or why there is none.
@@ -767,9 +767,10 @@ async function performAutoGrow(
         ? {}
         : {
             stuck: {
-              host_name: row.name,
               disk_gb: currentDiskGb(row),
               max_disk_gb: config.max_disk_gb,
+              last_grow_at:
+                row.metadata?.machine?.metadata?.auto_grow?.last_grow_at,
             },
           }),
     };

@@ -273,7 +273,11 @@ describe("the notice to the admins", () => {
     expect(more).toEqual([]);
     expect(notice.to_ids).toEqual([admin]);
     expect(notice.subject).toContain(host_id);
-    expect(notice.body).toContain("test host");
+    expect(notice.body).toContain(host_id);
+    // (the owner chooses the name, so it isn't put into the notice)
+    expect(notice.subject + notice.body).not.toContain("test host");
+    expect(notice.body).toMatch(/shortage: Disk (headroom|usage) is/);
+    expect(notice.body).toContain("in use: 97%");
     expect(notice.body).toContain("already at the configured auto-grow max");
     expect(notice.body).toContain("500 GB");
 
@@ -282,12 +286,34 @@ describe("the notice to the admins", () => {
     await runBackgroundAutoGrowPass();
     expect(await notices()).toHaveLength(1);
 
-    await getPool().query(
-      "UPDATE messages SET sent = sent - interval '25 hours'",
-    );
+    const later = async (hours: number) =>
+      await getPool().query(
+        "UPDATE messages SET sent = sent - $1::int * interval '1 hour'",
+        [hours],
+      );
+    await later(23);
+    await runBackgroundAutoGrowPass();
+    expect(await notices()).toHaveLength(1);
+
+    await later(2);
     await runBackgroundAutoGrowPass();
     await runBackgroundAutoGrowPass();
     expect(await notices()).toHaveLength(2);
+  });
+
+  it.each([
+    ["isn't sent on a measurement from before the last growth", 2, 0],
+    ["is sent on a measurement from after the last growth", 0, 1],
+  ])("%s", async (_which, measuredMinutesAgo, expected) => {
+    const minutesAgo = (n: number) =>
+      new Date(Date.now() - n * 60_000).toISOString();
+    await newHost({
+      disk_gb: 500,
+      auto_grow: { last_grow_at: minutesAgo(1) },
+      metrics: { collected_at: minutesAgo(measuredMinutesAgo) },
+    });
+    await runBackgroundAutoGrowPass();
+    expect(await notices()).toHaveLength(expected);
   });
 
   it("is one for each host", async () => {
