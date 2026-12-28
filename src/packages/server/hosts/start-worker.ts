@@ -2254,6 +2254,9 @@ async function runHostAction(
         account_id,
         id: host_id,
         keep_record: kind === "host-deprovision",
+        // A person's order respects it; an unpaid host is deprovisioned anyway.
+        ignore_deletion_protection:
+          kind === "host-deprovision" && input?.billing_enforcement === true,
       });
       return undefined;
     case "host-force-deprovision":

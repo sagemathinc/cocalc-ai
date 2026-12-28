@@ -188,6 +188,44 @@ describe("hosts teardown helpers", () => {
     });
   });
 
+  it.each(["nothing", "projects", "deployments"])(
+    "marks a host without a cloud deprovisioned last (%s fails)",
+    async (failing) => {
+      const done: string[] = [];
+      const step = (name: string) => async () => {
+        if (name === failing) throw new Error(`${name} unavailable`);
+        done.push(name);
+      };
+      const run = deleteHostInternalHelper({
+        id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
+        keep_record: true,
+        loadHostForDestructiveAction: async () => ({
+          id: "f55ca72e-2d0a-4a93-a1a7-080ebcc7abcb",
+          status: "running",
+          metadata: { machine: {} },
+        }),
+        normalizeProviderId: () => undefined,
+        setHostDesiredStateInternal: jest.fn(async () => undefined),
+        enqueueCloudVmWork: jest.fn(async () => undefined),
+        logStatusUpdate: jest.fn(),
+        closeHostBillingSession: jest.fn(async () => undefined),
+        markHostDeleted: step("deleted"),
+        markHostDeprovisioning: step("deprovisioning"),
+        markHostStoppedDeprovisioned: step("deprovisioned"),
+        markHostProjectsUnprovisioned: step("projects"),
+        clearHostRuntimeDeployments: step("deployments"),
+      });
+      if (failing === "nothing") {
+        await run;
+        expect(done).toEqual(["projects", "deployments", "deprovisioned"]);
+      } else {
+        // so that a further run does all of it again
+        await expect(run).rejects.toThrow(`${failing} unavailable`);
+        expect(done).not.toContain("deprovisioned");
+      }
+    },
+  );
+
   it("deletes not-provisioned cloud hosts without enqueueing cloud teardown", async () => {
     const markHostDeleted = jest.fn(async () => undefined);
     const enqueueCloudVmWork = jest.fn(async () => undefined);
