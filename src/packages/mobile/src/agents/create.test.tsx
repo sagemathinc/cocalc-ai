@@ -97,6 +97,10 @@ it("uses the project filesystem client to restore directory checks after RPC", a
     mkdir: fixture.files.mkdir,
     exists: fixture.files.exists,
     writeFile: fixture.files.writeFile,
+    // fsClient binds these when it is made
+    reserveWrite: jest.fn(),
+    writeReceiptStatus: jest.fn(),
+    writeFileWithReceipt: jest.fn(),
   };
   const files = fsClient({
     client: { call: () => raw } as any,
