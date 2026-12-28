@@ -707,8 +707,13 @@ function compactProgressiveProjectionEvents(
       last.type === "event" && last.event.type === "message"
         ? last.event.text
         : "";
-    const relation = compareNormalizedProgressiveText(firstText, lastText);
-    if (relation === "previous-prefix" || relation === "equal") {
+    // The plain prefix check is much faster and nearly always decides it.
+    const isPrefix =
+      (firstText.trim() !== "" && hasPrefix(lastText, firstText)) ||
+      ["previous-prefix", "equal"].includes(
+        compareNormalizedProgressiveText(firstText, lastText),
+      );
+    if (isPrefix) {
       compacted.push(last);
     } else {
       compacted.push(...run);
@@ -1232,17 +1237,30 @@ export function trimFinalResponseFromActivity<
   return blocks;
 }
 
+// text.startsWith(prefix), but V8 compares a slice as one block of memory and
+// startsWith one character at a time. The texts here are a whole turn so far,
+// compared for each of its snapshots.
+function hasPrefix(text: string, prefix: string): boolean {
+  return (
+    text.length >= prefix.length && text.slice(0, prefix.length) === prefix
+  );
+}
+
 function getInterleavedAgentSegmentText(
   baseText: string | undefined,
   fullText: string,
 ): string {
   if (!baseText) return fullText;
   if (fullText === baseText) return "";
-  if (!fullText.startsWith(baseText)) return fullText;
+  if (!hasPrefix(fullText, baseText)) return fullText;
   const suffix = fullText.slice(baseText.length);
   if (!suffix) return "";
-  if (/^\s+/.test(suffix) && /\S$/.test(baseText)) {
-    return suffix.replace(/^\s+/, "");
+  // Look at the one character: /\S$/ would scan all of baseText.
+  if (
+    isRegExpWhitespace(suffix[0]) &&
+    !isRegExpWhitespace(baseText[baseText.length - 1])
+  ) {
+    return suffix.trimStart();
   }
   return suffix;
 }
@@ -1323,7 +1341,11 @@ function mergeProgressiveEventText({
 }
 
 type NormalizedTextRelation =
-  "equal" | "previous-prefix" | "next-prefix" | "different" | "empty";
+  | "equal"
+  | "previous-prefix"
+  | "next-prefix"
+  | "different"
+  | "empty";
 
 interface NormalizedTextCursor {
   text: string;

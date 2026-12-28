@@ -246,7 +246,9 @@ export function useTurnActivity({
   ]);
 
   const completedBlocksFromEvents = useMemo(() => {
-    if (!enabled) return undefined;
+    // Not while the turn runs: nothing shows it then, and the log changes many
+    // times a second.
+    if (!enabled || inlineMode !== "completed") return undefined;
     if (!hasEvents && steerItems.length === 0) return undefined;
     const blocks = (
       getMountedIntermediateResponseBlocks(
@@ -257,7 +259,7 @@ export function useTurnActivity({
       (block) => typeof block.text === "string" && block.text.trim().length > 0,
     );
     return blocks.length > 0 ? blocks : undefined;
-  }, [enabled, hasEvents, log.events, steerItems]);
+  }, [enabled, inlineMode, hasEvents, log.events, steerItems]);
   const completedBlocks = useMemo(() => {
     if (!enabled || inlineMode !== "completed") return undefined;
     const trimmedCachedBlocks = trimCompletedCachedCodexActivityBlocks(
