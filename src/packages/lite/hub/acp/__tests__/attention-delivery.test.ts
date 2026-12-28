@@ -1,5 +1,6 @@
 import type { Client } from "@cocalc/conat/core/client";
 import type { AcpRequest, AcpSteerRequest } from "@cocalc/conat/ai/acp/types";
+import { deleteRow } from "../../sqlite/database";
 import { SENSOR_WAKE_CLAIM_LEASE_MS } from "@cocalc/conat/agents/sensors";
 import { acquireChatSyncDB } from "@cocalc/chat/server";
 import {
@@ -2105,6 +2106,38 @@ describe("a sensor wake joining a running turn", () => {
       expect(mockSteer).not.toHaveBeenCalled();
       // Not injected, so not left claimed: its own turn can still run it.
       expect(phases.map(({ phase }) => phase)).toEqual(["claim", "release"]);
+    });
+
+    it("tells the running turn the time, and stores the message unchanged", async () => {
+      const request = wakeRequest();
+      request.chat.user_locale = { time_zone: "America/Los_Angeles" };
+      const { prompt } = request;
+      mockLiveRuntime(config).running.clear();
+      const harnessSteer = jest.fn(async (_id: string, _request: any) => ({
+        state: "steered",
+      }));
+      const unregister = acpTestInternals.registerInterruptAgentForTests(
+        "time-harness",
+        projectId,
+        { steer: harnessSteer } as any,
+        true,
+      );
+      recordPhases(request);
+      try {
+        await expect(
+          acpTestInternals.handleAcpSteerRequest(request),
+        ).resolves.toMatchObject({ state: "steered" });
+      } finally {
+        unregister();
+        // Remembered for the account, so it would reach the other tests.
+        deleteRow("acp-user-locale", accountId);
+      }
+      const delivered = harnessSteer.mock.calls[0][1].prompt;
+      expect(delivered).toMatch(
+        /^\[The user's local time is .+ \(America\/Los_Angeles\)\.\]\n\n/,
+      );
+      expect(delivered.endsWith(`\n\n${prompt}`)).toBe(true);
+      expect(request.prompt).toBe(prompt);
     });
 
     it("never steers once the lease ends while an image is materialized", async () => {

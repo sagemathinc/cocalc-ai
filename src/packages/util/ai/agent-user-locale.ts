@@ -70,14 +70,7 @@ export function normalizeAgentUserLocale(
   return Object.keys(locale).length > 0 ? locale : undefined;
 }
 
-/** One line for the agent's turn context, or undefined without a time zone. */
-export function formatAgentUserTimeContext(
-  locale: AgentUserLocale | undefined,
-  now: Date = new Date(),
-): string | undefined {
-  const normalized = normalizeAgentUserLocale(locale);
-  const time_zone = normalized?.time_zone;
-  if (!time_zone) return undefined;
+function formatLocalTime(time_zone: string, now: Date): string {
   const when = new Intl.DateTimeFormat("en-US", {
     timeZone: time_zone,
     weekday: "long",
@@ -88,11 +81,32 @@ export function formatAgentUserTimeContext(
     minute: "2-digit",
     timeZoneName: "short",
   }).format(now);
+  return `The user's local time is ${when} (${time_zone}).`;
+}
+
+/** Only the time, for a message that joins a turn which is already running:
+ * the turn's own context has the rest. Undefined without a time zone. */
+export function formatAgentUserTime(
+  locale: AgentUserLocale | undefined,
+  now: Date = new Date(),
+): string | undefined {
+  const time_zone = normalizeAgentUserLocale(locale)?.time_zone;
+  return time_zone ? formatLocalTime(time_zone, now) : undefined;
+}
+
+/** One line for the agent's turn context, or undefined without a time zone. */
+export function formatAgentUserTimeContext(
+  locale: AgentUserLocale | undefined,
+  now: Date = new Date(),
+): string | undefined {
+  const normalized = normalizeAgentUserLocale(locale);
+  const time_zone = normalized?.time_zone;
+  if (!time_zone) return undefined;
   const place = [normalized.city, normalized.region, normalized.country_code]
     .filter(Boolean)
     .join(", ");
   return [
-    `The user's local time is ${when} (${time_zone}).`,
+    formatLocalTime(time_zone, now),
     place ? `The user is near ${place}.` : "",
     "Read dates and times the user mentions (today, tonight, 6am) in this time zone, and give times with their zone.",
   ]

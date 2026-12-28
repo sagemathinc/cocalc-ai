@@ -6,7 +6,11 @@ jest.mock("../../sqlite/database", () => ({
     rows.set(`${table}:${pk}`, row),
 }));
 
-import { agentUserTimeContext, rememberAgentUserLocale } from "../user-locale";
+import {
+  agentUserTimeContext,
+  rememberAgentUserLocale,
+  withAgentUserTime,
+} from "../user-locale";
 
 const account = "22222222-2222-4222-8222-222222222222";
 const other = "33333333-3333-4333-8333-333333333333";
@@ -49,6 +53,32 @@ describe("agent user locale on the host", () => {
     ).toEqual({ time_zone: "Europe/Paris" });
     expect(rememberAgentUserLocale("not-an-account", undefined)).toBe(
       undefined,
+    );
+  });
+
+  it("heads a message that joins a running turn with the time now", () => {
+    // Without a known zone the message is unchanged.
+    expect(withAgentUserTime("hello", account, undefined, now)).toBe("hello");
+    // The person's own message carries the locale, and it is remembered.
+    const headed =
+      "[The user's local time is Saturday, October 17, 2026 at 12:45 PM PDT (America/Los_Angeles).]\n\nhello";
+    expect(
+      withAgentUserTime(
+        "hello",
+        account,
+        { time_zone: "America/Los_Angeles", city: "Seattle" },
+        now,
+      ),
+    ).toBe(headed);
+    // Another agent's message or a sensor wake carries none.
+    expect(withAgentUserTime("hello", account, undefined, now)).toBe(headed);
+    expect(withAgentUserTime("hello", other, undefined, now)).toBe("hello");
+  });
+
+  it("leaves a slash command as it is", () => {
+    rememberAgentUserLocale(account, { time_zone: "Europe/Paris" });
+    expect(withAgentUserTime("/compact", account, undefined, now)).toBe(
+      "/compact",
     );
   });
 });

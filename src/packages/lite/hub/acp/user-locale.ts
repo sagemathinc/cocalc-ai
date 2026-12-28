@@ -4,6 +4,7 @@
  */
 
 import {
+  formatAgentUserTime,
   formatAgentUserTimeContext,
   normalizeAgentUserLocale,
   type AgentUserLocale,
@@ -45,4 +46,23 @@ export function agentUserTimeContext(
     rememberAgentUserLocale(account_id, sent),
     now,
   );
+}
+
+/**
+ * A message that joins a running turn, headed by the time now. The turn's own
+ * context has only the time the turn began, which can be hours ago. Slash
+ * commands stay as they are, as at the start of a turn.
+ */
+export function withAgentUserTime(
+  prompt: string,
+  account_id: string | undefined,
+  sent: unknown,
+  now?: Date,
+): string {
+  const time = formatAgentUserTime(
+    rememberAgentUserLocale(account_id, sent),
+    now,
+  );
+  if (!time || /^\s*\/\w+/.test(prompt)) return prompt;
+  return `[${time}]\n\n${prompt}`;
 }

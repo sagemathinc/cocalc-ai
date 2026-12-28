@@ -301,7 +301,7 @@ import {
   type AcpSessionRow,
   type AcpSessionState,
 } from "../sqlite/acp-sessions";
-import { agentUserTimeContext } from "./user-locale";
+import { agentUserTimeContext, withAgentUserTime } from "./user-locale";
 import { assertSameTurnPrincipal } from "@cocalc/ai/acp";
 import {
   humanTurnComputerNote,
@@ -12906,6 +12906,15 @@ async function trySteerCandidateIds({
             const { prompt, image_attachments } = await harnessRequest;
             deliveredRequest = { ...steerRequest, prompt, image_attachments };
           }
+          // Only on delivery: a queued fallback becomes a turn of its own,
+          // with its own context.
+          const timedPrompt = withAgentUserTime(
+            deliveredRequest.prompt,
+            request.account_id,
+            request.chat.user_locale,
+          );
+          if (timedPrompt !== deliveredRequest.prompt)
+            deliveredRequest = { ...deliveredRequest, prompt: timedPrompt };
           if (!sameContext()) return { state: "not_steerable" };
           // After the last await: a claim (or its lease) can end during any.
           if (claimGuard && !claimGuard())
