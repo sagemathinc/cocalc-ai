@@ -3,9 +3,12 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import type { HostMetricsHistory } from "@cocalc/conat/hub/api/hosts";
 import getLogger from "@cocalc/backend/logger";
 import getPool, { withSessionAdvisoryLock } from "@cocalc/database/pool";
+import adminAlert from "@cocalc/server/messages/admin-alert";
 import {
+  type AutoGrowResult,
   loadBackgroundAutoGrowHistory,
   maybeAutoGrowHostDiskForBackgroundPressure,
   maybeAutoGrowSharedScratchForBackgroundPressure,
@@ -19,6 +22,7 @@ const CHECK_INTERVAL_MS = Math.max(
   ),
 );
 const HOST_ONLINE_WINDOW_MS = 2 * 60 * 1000;
+const STUCK_NOTICE_MINUTES = 24 * 60;
 const LOCK_KEY = "project_host_auto_grow_background_maintenance";
 
 let started = false;
@@ -48,7 +52,44 @@ async function listCandidateHostIds(): Promise<string[]> {
   return rows.map(({ id }) => id).filter(Boolean);
 }
 
-async function runBackgroundAutoGrowPass(): Promise<void> {
+// The disk is short of room (else its growth isn't asked for) and can't grow.
+// Told at most once a day for each host, also if the shortage comes and goes in
+// between, and whatever the text says; so not a condition alert, which tells
+// about each recurrence at once.
+async function tellAdminsHostIsStuck(
+  host_id: string,
+  { reason, stuck }: AutoGrowResult,
+  history?: HostMetricsHistory,
+): Promise<void> {
+  if (!stuck) return;
+  // A disk that has just grown to its largest size can look short of room only
+  // because it was last measured before that. The next measurement tells.
+  const current = history?.points.at(-1);
+  const measured = Date.parse(current?.collected_at ?? "");
+  if (measured <= Date.parse(stuck.last_grow_at ?? "")) return;
+  // This can also be a forecast from the present pace, with room left now.
+  const shortage = history?.derived?.disk.reason;
+  const used = current?.disk_used_percent;
+  await adminAlert({
+    subject: `The disk of project host ${host_id} is short of room and can't grow automatically`,
+    body: [
+      "The disk with the projects of this host is short of room or will be soon, and it can't be grown automatically. Once it is full, projects on the host can fail to start or to save files.",
+      "",
+      `- host: ${host_id}`,
+      `- shortage: ${shortage ?? "not known"}`,
+      `- in use: ${used == null ? "not known" : `${Math.round(used)}%`}`,
+      `- why it can't grow: ${reason}`,
+      `- size of the disk: ${stuck.disk_gb == null ? "not known" : `${stuck.disk_gb} GB`}`,
+      `- largest size for automatic growth: ${stuck.max_disk_gb} GB`,
+      "",
+      "Check the free space of the host now. If the largest size for automatic growth is the reason, see whether it can be raised. Otherwise check the kind of storage, or move projects to another host.",
+    ].join("\n"),
+    dedupMinutes: STUCK_NOTICE_MINUTES,
+    dedupBySubject: true,
+  });
+}
+
+export async function runBackgroundAutoGrowPass(): Promise<void> {
   const host_ids = await listCandidateHostIds();
   if (!host_ids.length) return;
   const historyByHost = await loadBackgroundAutoGrowHistory(host_ids);
@@ -63,6 +104,11 @@ async function runBackgroundAutoGrowPass(): Promise<void> {
         next_disk_gb: diskResult.next_disk_gb,
       });
     }
+    await tellAdminsHostIsStuck(
+      host_id,
+      diskResult,
+      historyByHost.get(host_id),
+    );
     const scratchResult = await maybeAutoGrowSharedScratchForBackgroundPressure(
       {
         host_id,
