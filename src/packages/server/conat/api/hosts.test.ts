@@ -9826,12 +9826,18 @@ describe("hosts.deleteHost and the deletion that runs later", () => {
     return { kind, account_id: created_by, id: scope_id };
   }
 
-  async function run(opts: { account_id: string; id: string; kind?: string }) {
+  async function run(opts: {
+    account_id: string;
+    id: string;
+    kind?: string;
+    ignore_deletion_protection?: boolean;
+  }) {
     const { deleteHostInternal } = await import("./hosts");
     await deleteHostInternal({
       account_id: opts.account_id,
       id: opts.id,
       keep_record: opts.kind === "host-deprovision",
+      ignore_deletion_protection: opts.ignore_deletion_protection,
     });
   }
 
@@ -9878,8 +9884,41 @@ describe("hosts.deleteHost and the deletion that runs later", () => {
   it("still removes an unpaid host, also one with deletion protection", async () => {
     host.status = "off";
     host.deletion_protection = true;
-    await run({ account_id: OWNER, id: HOST_ID, kind: "host-deprovision" });
+    await run({
+      account_id: OWNER,
+      id: HOST_ID,
+      kind: "host-deprovision",
+      ignore_deletion_protection: true,
+    });
     expect(wrote("INSERT INTO cloud_vm_work")).toBe(true);
+  });
+
+  it.each(["running", "deprovisioned"])(
+    "refuses a host protected after the order, untouched (%s host)",
+    async (status) => {
+      host.status = status;
+      const op = await order(OWNER);
+      host.deletion_protection = true;
+      await expect(run(op)).rejects.toMatchObject({
+        code: "host_deletion_protection_enabled",
+      });
+      expect(writes).toEqual([]);
+      expect(
+        closeDedicatedHostPurchaseSessionForAccountMock,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it("isn't stopped by a protection that comes after the removal began", async () => {
+    const op = await order(OWNER);
+    host.status = "deprovisioning";
+    host.deletion_protection = true;
+    await run(op);
+    expect(wrote("INSERT INTO cloud_vm_work")).toBe(true);
+    vmIsGone();
+    writes = [];
+    await run(op);
+    expect(writes).toEqual([]);
   });
 
   it("keeps the record when a deprovision is run again after its end", async () => {

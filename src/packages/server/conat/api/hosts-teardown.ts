@@ -246,10 +246,23 @@ export async function removeSelfHostConnectorInternalHelper({
   }
 }
 
+export function assertHostNotDeletionProtected(row: {
+  deletion_protection?: boolean | null;
+}): void {
+  if (row.deletion_protection !== true) return;
+  throw Object.assign(
+    new Error(
+      "deletion protection is enabled for this host; disable it in host settings before deleting or deprovisioning",
+    ),
+    { code: "host_deletion_protection_enabled" },
+  );
+}
+
 export async function deleteHostInternalHelper({
   account_id,
   id,
   keep_record,
+  ignore_deletion_protection,
   loadHostForDestructiveAction,
   normalizeProviderId,
   setHostDesiredStateInternal,
@@ -267,6 +280,8 @@ export async function deleteHostInternalHelper({
   // Deprovision only: never delete the host's record, which has its
   // configuration, also if there is no VM (anymore).
   keep_record?: boolean;
+  // Only for the removal of an unpaid host by billing maintenance.
+  ignore_deletion_protection?: boolean;
   loadHostForDestructiveAction: (
     id: string,
     account_id?: string,
@@ -293,6 +308,12 @@ export async function deleteHostInternalHelper({
   if (keep_record && row.status === "deprovisioned") {
     // Done already, by this operation before it was run again or by another.
     return;
+  }
+  // The protection may have been enabled since the order, for example during
+  // the backups. (An operation that is run again after the removal has begun
+  // can't be refused anymore.)
+  if (!ignore_deletion_protection && row.status !== "deprovisioning") {
+    assertHostNotDeletionProtected(row);
   }
   // (before anything is changed)
   assertHostProviderNotTurnedOff(row.metadata?.machine?.cloud);
@@ -331,12 +352,13 @@ export async function deleteHostInternalHelper({
     await markHostDeprovisioning(id);
     return;
   }
-  logStatusUpdate(id, "deprovisioned", "api");
   await removeHostSshKnownHostAlias({
     host_id: id,
     reason: "delete",
   });
-  await markHostStoppedDeprovisioned(id);
   await markHostProjectsUnprovisioned(id);
   await clearHostRuntimeDeployments({ host_id: id });
+  // Last: a deprovision that finds this status has nothing left to do.
+  logStatusUpdate(id, "deprovisioned", "api");
+  await markHostStoppedDeprovisioned(id);
 }
