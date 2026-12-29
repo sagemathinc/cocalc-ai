@@ -4669,6 +4669,14 @@ describe("a deleted VM whose billing was not closed", () => {
       let gone: number;
       let vm: ComputeVmRow;
       beforeEach(async () => {
+        // The disk is there for days, and the postpaid lane begins a new charge with
+        // each month (UTC): all of it is in one month.
+        const month = (at: number) => new Date(at).getUTCMonth();
+        while (month(opened) !== month(opened + 4 * DAY)) {
+          opened -= DAY;
+          stoppedAt -= DAY;
+          deletedAt -= DAY;
+        }
         gone = deletedAt + 10 * MINUTE;
         vm = await runningVm("gcp", {
           funding_mode,
