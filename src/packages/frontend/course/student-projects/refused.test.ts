@@ -401,7 +401,7 @@ describe("removing students whose projects belong to another course", () => {
         type: "info",
         block: true,
         message:
-          "This student's project belongs to another course. The student was removed from this course's list only, and can still use that project. The shared project belongs to another course. Nobody was removed from it.",
+          "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project. The shared project belongs to another course. Nobody was removed from it.",
       },
     ]);
   });
@@ -412,10 +412,30 @@ describe("removing students whose projects belong to another course", () => {
     await course.students.delete_student("s1");
     expect(changed()).toEqual(["shared"]);
     expect(course.removedFromRoster()).toEqual(["s1"]);
-    expect(notices()).toHaveLength(1);
-    expect(notices()[0].message).toContain(
-      "from this course's list and shared project only",
-    );
+    expect(notices().map(({ message }) => message)).toEqual([
+      "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project. Students with access to this course's shared project were removed from it.",
+    ]);
+  });
+
+  it("gives one true notice for a student with an account and one with only an email address", async () => {
+    reasons = { p1: "other-course", p2: "other-course" };
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: {
+        project_id: "p2",
+        account_id: undefined,
+        email_address: "s2@example.com",
+      },
+    });
+    course.projects.configure_all_projects = jest.fn(async () => undefined);
+    await course.students.deleteAllStudents();
+    expect(changed()).toEqual(["shared"]);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(course.removedFromRoster().sort()).toEqual(["s1", "s2"]);
+    expect(course.errors()).toEqual([]);
+    expect(notices().map(({ message }) => message)).toEqual([
+      "The projects of 2 students belong to another course. They were removed from this course's list. Nothing was changed in those projects. Students with access to this course's shared project were removed from it.",
+    ]);
   });
 
   it("still removes them from their own project if only the shared one is another course's", async () => {
@@ -464,9 +484,8 @@ describe("removing students whose projects belong to another course", () => {
       {
         type: "info",
         block: true,
-        message: expect.stringContaining(
-          "The projects of 2 students belong to another course. They were removed from this course's list only, and can still use those projects.",
-        ),
+        message:
+          "The projects of 2 students belong to another course. They were removed from this course's list. Nothing was changed in those projects. The shared project belongs to another course. Nobody was removed from it.",
       },
     ]);
   });

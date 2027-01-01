@@ -39,14 +39,16 @@ function otherCourseNotice(removals: StudentRemoval[]): string | undefined {
   const shared = removals.some(({ shared }) => shared === "other-course");
   const notice: string[] = [];
   if (own.length > 0) {
-    const from = own.some(({ shared }) => shared === "removed")
-      ? "this course's list and shared project only"
-      : "this course's list only";
     notice.push(
       own.length === 1
-        ? `This student's project belongs to another course. The student was removed from ${from}, and can still use that project.`
-        : `The projects of ${own.length} students belong to another course. They were removed from ${from}, and can still use those projects.`,
+        ? "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project."
+        : `The projects of ${own.length} students belong to another course. They were removed from this course's list. Nothing was changed in those projects.`,
     );
+    if (removals.some(({ shared }) => shared === "removed")) {
+      notice.push(
+        "Students with access to this course's shared project were removed from it.",
+      );
+    }
   }
   if (shared) {
     notice.push(
