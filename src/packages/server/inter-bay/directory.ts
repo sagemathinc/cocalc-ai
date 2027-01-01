@@ -3,6 +3,7 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
+import getLogger from "@cocalc/backend/logger";
 import getPool from "@cocalc/database/pool";
 import {
   createInterBayDirectoryClient,
@@ -13,6 +14,11 @@ import { getConfiguredClusterBayIdsForStaticEnumerationOnly } from "@cocalc/serv
 import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import { getInterBayFabricClient } from "@cocalc/server/inter-bay/fabric";
 import { mapParallelLimit } from "@cocalc/util/async-utils";
+
+const logger = getLogger("server:inter-bay:directory");
+
+/** What to say about a project when a bay that may have it didn't answer. */
+export const PROJECT_NOT_CHECKED = "project couldn't be checked; try again";
 
 const LOCAL_EPOCH = 0;
 const DIRECTORY_FALLBACK_TIMEOUT_MS = 2_000;
@@ -28,6 +34,23 @@ export async function resolveProjectBay(
   return await createInterBayDirectoryClient({
     client: getInterBayFabricClient(),
   }).resolveProjectBay({ project_id });
+}
+
+/**
+ * As resolveProjectBay, but null means that every bay answered and none has
+ * the project. Throws if it wasn't found and some bay didn't answer: then it
+ * may well exist, so don't replace it or treat it as gone.
+ */
+export async function resolveProjectBayStrict(
+  project_id: string,
+): Promise<BayOwnership | null> {
+  const local = await resolveProjectBayDirect(project_id);
+  if (local != null) {
+    return local;
+  }
+  return await createInterBayDirectoryClient({
+    client: getInterBayFabricClient(),
+  }).resolveProjectBayStrict({ project_id });
 }
 
 export async function resolveProjectBayDirect(
@@ -56,10 +79,13 @@ export async function resolveProjectBayDirect(
  * directory lookups for projects not found here get only the time left and
  * none start after it; a project not resolved in time is left out of the
  * result, so the caller can tell "unresolved" from "unknown".
+ *
+ * With strict, a project that wasn't found while some bay didn't answer is
+ * left out in the same way; null means that no bay has it.
  */
 export async function resolveProjectBays(
   project_ids: string[],
-  { deadline }: { deadline?: number } = {},
+  { deadline, strict }: { deadline?: number; strict?: boolean } = {},
 ): Promise<Map<string, BayOwnership | null>> {
   const uniqueProjectIds = Array.from(new Set(project_ids));
   if (uniqueProjectIds.length === 0) {
@@ -91,6 +117,20 @@ export async function resolveProjectBays(
   // As resolveProjectBay: only ask the directory about projects not found
   // here, so a bay with no fabric credential can still resolve its own.
   if (missing.length === 0) {
+    return result;
+  }
+  if (strict) {
+    await mapParallelLimit(
+      missing,
+      async (project_id) => {
+        try {
+          result.set(project_id, await resolveProjectBayStrict(project_id));
+        } catch {
+          // Not certain: left out.
+        }
+      },
+      DIRECTORY_BATCH_FALLBACK_CONCURRENCY,
+    );
     return result;
   }
   if (deadline == null) {
@@ -141,9 +181,33 @@ export async function resolveProjectBays(
 export async function resolveProjectBayAcrossCluster(
   project_id: string,
 ): Promise<BayOwnership | null> {
+  // Best effort: unreachable bays should not break lookups for projects owned
+  // elsewhere in the cluster.
+  return (await askEveryBayForProject(project_id)).ownership;
+}
+
+/** As resolveProjectBayAcrossCluster, but throws instead of guessing null. */
+export async function resolveProjectBayAcrossClusterStrict(
+  project_id: string,
+): Promise<BayOwnership | null> {
+  const { ownership, silentBays } = await askEveryBayForProject(project_id);
+  if (ownership == null && silentBays.length > 0) {
+    logger.warn("project not found, but some bays did not answer", {
+      project_id,
+      silentBays,
+    });
+    throw new Error(PROJECT_NOT_CHECKED);
+  }
+  return ownership;
+}
+
+async function askEveryBayForProject(
+  project_id: string,
+): Promise<{ ownership: BayOwnership | null; silentBays: string[] }> {
+  const silentBays: string[] = [];
   const local = await resolveProjectBayDirect(project_id);
   if (local != null) {
-    return local;
+    return { ownership: local, silentBays };
   }
   // This is a miss-path fallback, not the intended steady-state cluster
   // directory design. It keeps attached-bay-owned projects resolvable now,
@@ -161,14 +225,13 @@ export async function resolveProjectBayAcrossCluster(
         })
         .resolveProjectBay({ project_id });
       if (remote != null) {
-        return remote;
+        return { ownership: remote, silentBays };
       }
     } catch {
-      // Best effort fallback only. Unreachable bays should not break lookups
-      // for projects owned elsewhere in the cluster.
+      silentBays.push(bay_id);
     }
   }
-  return null;
+  return { ownership: null, silentBays };
 }
 
 export async function resolveHostBay(

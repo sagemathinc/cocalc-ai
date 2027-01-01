@@ -3058,6 +3058,12 @@ interface ResolveProjectBayApi {
   ) => Promise<BayOwnership | null>;
 }
 
+interface ResolveProjectBayGlobalApi extends ResolveProjectBayApi {
+  resolveProjectBayStrict: (
+    opts: ResolveProjectBayRequest,
+  ) => Promise<BayOwnership | null>;
+}
+
 interface ResolveHostBayApi {
   resolveHostBay: (opts: ResolveHostBayRequest) => Promise<BayOwnership | null>;
 }
@@ -3087,7 +3093,13 @@ interface UpsertAccountImpersonationGrantDirectoryApi {
 }
 
 export interface InterBayDirectoryApi {
+  // null if no bay that answered knows the project
   resolveProjectBay: (
+    opts: ResolveProjectBayRequest,
+  ) => Promise<BayOwnership | null>;
+  // null only if every bay answered and none knows the project; throws if it
+  // wasn't found and some bay didn't answer (global directory only)
+  resolveProjectBayStrict: (
     opts: ResolveProjectBayRequest,
   ) => Promise<BayOwnership | null>;
   resolveHostBay: (opts: ResolveHostBayRequest) => Promise<BayOwnership | null>;
@@ -5239,10 +5251,11 @@ export function createInterBayDirectoryClient({
   client: Client;
   timeout?: number;
 }): InterBayDirectoryApi {
-  const resolveProjectBayClient = createServiceClient<ResolveProjectBayApi>({
-    ...serviceClientOptions({ client, timeout }),
-    subject: directorySubject({ method: "resolve-project-bay" }),
-  });
+  const resolveProjectBayClient =
+    createServiceClient<ResolveProjectBayGlobalApi>({
+      ...serviceClientOptions({ client, timeout }),
+      subject: directorySubject({ method: "resolve-project-bay" }),
+    });
   const resolveHostBayClient = createServiceClient<ResolveHostBayApi>({
     ...serviceClientOptions({ client, timeout }),
     subject: directorySubject({ method: "resolve-host-bay" }),
@@ -5274,6 +5287,8 @@ export function createInterBayDirectoryClient({
   return {
     resolveProjectBay: async (opts) =>
       await resolveProjectBayClient.resolveProjectBay(opts),
+    resolveProjectBayStrict: async (opts) =>
+      await resolveProjectBayClient.resolveProjectBayStrict(opts),
     resolveHostBay: async (opts) =>
       await resolveHostBayClient.resolveHostBay(opts),
     resolveProjectCollabInvite: async (opts) =>
@@ -5298,12 +5313,14 @@ export function createInterBayDirectoryHandlers({
   ...options
 }: ServiceHandlerOptions & { impl: InterBayDirectoryApi }): ConatService[] {
   return [
-    createServiceHandler<ResolveProjectBayApi>({
+    createServiceHandler<ResolveProjectBayGlobalApi>({
       ...options,
       service: "inter-bay-directory",
       subject: directorySubject({ method: "resolve-project-bay" }),
       impl: {
         resolveProjectBay: async (opts) => await impl.resolveProjectBay(opts),
+        resolveProjectBayStrict: async (opts) =>
+          await impl.resolveProjectBayStrict(opts),
       },
     }),
     createServiceHandler<ResolveHostBayApi>({
@@ -5383,6 +5400,9 @@ export function createInterBayBayDirectoryClient({
   return {
     resolveProjectBay: async (opts) =>
       await resolveProjectBayClient.resolveProjectBay(opts),
+    resolveProjectBayStrict: async () => {
+      throw new Error("strict project directory is global-only");
+    },
     resolveHostBay: async (opts) =>
       await resolveHostBayClient.resolveHostBay(opts),
     resolveProjectCollabInvite: async () => {

@@ -29,6 +29,7 @@ interface EnsureCourseManagerAccessLocalOptions {
 
 interface ProjectRow {
   project_id: string;
+  deleted: boolean;
   users: Record<string, { group?: string }> | null;
   course: {
     project_id?: string;
@@ -180,7 +181,7 @@ export async function ensureCourseManagerAccessLocal({
   }
 
   const { rows } = await getPool().query<ProjectRow>(
-    `SELECT project_id::text, users, course
+    `SELECT project_id::text, users, course, COALESCE(deleted, FALSE) AS deleted
        FROM projects
       WHERE project_id = ANY($1::uuid[])`,
     [projectIds],
@@ -195,6 +196,16 @@ export async function ensureCourseManagerAccessLocal({
         project_id,
         added_account_ids: [],
         error: "project not found",
+        reason: "not-found",
+      });
+      continue;
+    }
+    if (row.deleted) {
+      results.push({
+        project_id,
+        added_account_ids: [],
+        error: "project is deleted",
+        reason: "deleted",
       });
       continue;
     }

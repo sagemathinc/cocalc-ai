@@ -87,6 +87,7 @@ jest.mock("@cocalc/database", () => ({
 
 jest.mock("@cocalc/server/inter-bay/directory", () => ({
   __esModule: true,
+  PROJECT_NOT_CHECKED: "couldn't be checked",
   resolveProjectBay: (...args: any[]) => resolveProjectBayMock(...args),
   resolveProjectBays: (...args: any[]) => resolveProjectBaysMock(...args),
 }));
@@ -798,6 +799,38 @@ describe("projects.copyPathBetweenProjects", () => {
       project_id: COURSE_PROJECT_ID,
     });
     expect(ensureCourseManagerAccessLocalMock).not.toHaveBeenCalled();
+  });
+
+  it("tells a project no bay has from one that couldn't be checked", async () => {
+    const UNCHECKED = "99999999-9999-4999-8999-999999999999";
+    resolveProjectBaysMock = jest.fn(
+      async () => new Map([[STUDENT_PROJECT_ID, null]]),
+    );
+    const { ensureCourseManagerAccess } = await import("./projects");
+    await expect(
+      ensureCourseManagerAccess({
+        account_id: "acct-1",
+        course_project_id: COURSE_PROJECT_ID,
+        project_ids: [STUDENT_PROJECT_ID, UNCHECKED],
+      }),
+    ).resolves.toEqual([
+      {
+        project_id: STUDENT_PROJECT_ID,
+        added_account_ids: [],
+        error: "project not found",
+        reason: "not-found",
+      },
+      {
+        project_id: UNCHECKED,
+        added_account_ids: [],
+        error: "couldn't be checked",
+        reason: "unchecked",
+      },
+    ]);
+    expect(resolveProjectBaysMock).toHaveBeenCalledWith(
+      [STUDENT_PROJECT_ID, UNCHECKED],
+      { strict: true },
+    );
   });
 
   it("vouches for the course's managers to a student project's bay as itself", async () => {
