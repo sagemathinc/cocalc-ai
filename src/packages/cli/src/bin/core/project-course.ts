@@ -585,7 +585,13 @@ async function applyCourseReconfigureResult({
     : [];
   let changed = false;
   for (const item of items) {
-    if (item.type !== "student" || item.status !== "done" || !item.student_id) {
+    // A created project is the student's also if configuring it failed:
+    // without its id in the course, the next run would create another one.
+    if (
+      item.type !== "student" ||
+      !(item.status === "done" || item.created) ||
+      !item.student_id
+    ) {
       continue;
     }
     const current = syncdb.get_one({

@@ -1228,9 +1228,11 @@ export class StudentProjectsActions {
       ? (summary.result.items as CourseReconfigureItemResult[])
       : [];
     for (const item of items) {
+      // A created project is the student's also if configuring it failed:
+      // without its id in the course, the next run would create another one.
       if (
         item.type !== "student" ||
-        item.status !== "done" ||
+        !(item.status === "done" || item.created) ||
         !item.student_id
       ) {
         continue;
@@ -1336,7 +1338,14 @@ export class StudentProjectsActions {
           const itemErrors = (summary.result?.items ?? [])
             .filter((item) => item?.error)
             .slice(0, 3)
-            .map((item) => `${item.project_id}: ${item.error}`)
+            .map(
+              (item) =>
+                `${
+                  item.type === "student" && item.student_id
+                    ? this.get_store().get_student_name(item.student_id)
+                    : item.project_id
+                }: ${item.error}`,
+            )
             .join("; ");
           throw new Error(
             itemErrors || summary.error || `operation ${summary.status}`,
