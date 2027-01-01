@@ -78,7 +78,10 @@ const pendingInvite = {
 };
 
 // Reasons by project id, as the hub gives them.
-let reasons: Record<string, "not-found" | "deleted" | "unchecked">;
+let reasons: Record<
+  string,
+  "not-found" | "deleted" | "unchecked" | "other-course"
+>;
 let refused: Set<string>;
 let currentCourse: any;
 
@@ -251,9 +254,16 @@ describe("removing a student from a course", () => {
     it.each<[string, () => any, string]>([
       ["it's unchecked", error("x", "unchecked"), "couldn't be checked"],
       [
-        "it belongs to another course",
+        "an old hub says that it belongs to another course",
         error("project belongs to a different course project"),
         "belongs to a different course project",
+      ],
+      [
+        "it has no course link",
+        error(
+          "project is not marked as belonging to a course. Run 'Reconfigure all Projects', then try again.",
+        ),
+        "Run 'Reconfigure all Projects', then try again. The student is still",
       ],
       [
         "an old hub didn't find it",
@@ -363,6 +373,102 @@ describe("removing a student from a course", () => {
     expect(remove.mock.calls.map(([opts]) => opts.project_id)).toEqual(["p1"]);
     expect(course.removedFromRoster()).toEqual(["s1"]);
     expect(course.errors()).toEqual([]);
+  });
+});
+
+describe("removing students whose projects belong to another course", () => {
+  // the project ids that any call which changes something was made for
+  const changed = () =>
+    [respondInvite, remove, setCourseInfo, setRootfs]
+      .flatMap((mock) => mock.mock.calls)
+      .map((args) => args.at(-1).project_id);
+  const notices = () => alertMessage.mock.calls.map(([opts]) => opts);
+
+  beforeEach(() => {
+    listInvites.mockResolvedValue([pendingInvite]);
+  });
+
+  it("changes nothing in them, takes the student off the list and says so", async () => {
+    reasons = { p1: "other-course", shared: "other-course" };
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(changed()).toEqual([]);
+    expect(listInvites).not.toHaveBeenCalled();
+    expect(course.removedFromRoster()).toEqual(["s1"]);
+    expect(course.errors()).toEqual([]);
+    expect(notices()).toEqual([
+      {
+        type: "info",
+        block: true,
+        message:
+          "This student's project belongs to another course. The student was removed from this course's list only, and can still use that project. The shared project belongs to another course. Nobody was removed from it.",
+      },
+    ]);
+  });
+
+  it("still removes them from this course's shared project", async () => {
+    reasons.p1 = "other-course";
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(changed()).toEqual(["shared"]);
+    expect(course.removedFromRoster()).toEqual(["s1"]);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0].message).toContain(
+      "from this course's list and shared project only",
+    );
+  });
+
+  it("still removes them from their own project if only the shared one is another course's", async () => {
+    reasons.shared = "other-course";
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(new Set(changed())).toEqual(new Set(["p1"]));
+    expect(course.removedFromRoster()).toEqual(["s1"]);
+    expect(notices().map(({ message }) => message)).toEqual([
+      "The shared project belongs to another course. Nobody was removed from it.",
+    ]);
+  });
+
+  it("removes nobody from the list if the other project has no clear answer", async () => {
+    reasons = { p1: "other-course", shared: "unchecked" };
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(changed()).toEqual([]);
+    expect(course.removedFromRoster()).toEqual([]);
+    expect(notices()).toEqual([]);
+  });
+
+  it("gives one notice for all students, which stays when the configure run has ended", async () => {
+    reasons = {
+      p1: "other-course",
+      p2: "other-course",
+      p3: "other-course",
+      shared: "other-course",
+    };
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+      s3: { project_id: "p3", deleted: true }, // already off the list
+    });
+    const configured = jest.fn(async () => {
+      // the notice is there before the run, and nothing closes it
+      expect(notices()).toHaveLength(1);
+    });
+    course.projects.configure_all_projects = configured;
+    await course.students.deleteAllStudents();
+    expect(configured).toHaveBeenCalledTimes(1);
+    expect(changed()).toEqual([]);
+    expect(course.removedFromRoster().sort()).toEqual(["s1", "s2", "s3"]);
+    expect(course.errors()).toEqual([]);
+    expect(notices()).toEqual([
+      {
+        type: "info",
+        block: true,
+        message: expect.stringContaining(
+          "The projects of 2 students belong to another course. They were removed from this course's list only, and can still use those projects.",
+        ),
+      },
+    ]);
   });
 });
 

@@ -49,9 +49,18 @@ export const MAX_PARALLEL_TASKS = 5;
 
 const MAX_LISTED_FAILURES = 20;
 
-// Without the "Error: " in front, for use inside a sentence.
+// Without the "Error: " in front or a period at the end, for use in a sentence.
 function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : `${err}`;
+  return (err instanceof Error ? err.message : `${err}`).replace(/\.$/, "");
+}
+
+// What removing a student from the course did about a project: removed them
+// from it, or nothing, because nobody can use it or it's another course's.
+type RemovalOutcome = "removed" | "gone" | "other-course";
+
+export interface StudentRemoval {
+  own?: RemovalOutcome;
+  shared?: RemovalOutcome;
 }
 
 export const RESEND_INVITE_BEFORE = days_ago(RESEND_INVITE_INTERVAL_DAYS);
@@ -137,15 +146,16 @@ export class StudentProjectsActions {
     }
   };
 
-  // Which of these projects the hub is certain that nobody can use, because
-  // they don't exist or are deleted.  Throws, saying which project it is about,
-  // unless there is a clear answer for every one of them: an error without such
-  // a reason says nothing about who can use the project.
-  private find_gone_projects = async (
+  // Which of these projects this course must leave alone: those that the hub is
+  // certain nobody can use, because they don't exist or are deleted, and those
+  // of another course.  Throws, saying which project it is about, unless there
+  // is a clear answer for every one of them: an error without such a reason
+  // says nothing about who can use the project.
+  private find_projects_to_skip = async (
     projects: { project_id: string; label: string }[],
-  ): Promise<Set<string>> => {
-    const gone = new Set<string>();
-    if (projects.length === 0) return gone;
+  ): Promise<Map<string, "gone" | "other-course">> => {
+    const skip = new Map<string, "gone" | "other-course">();
+    if (projects.length === 0) return skip;
     const store = this.get_store();
     let results: CourseManagerAccessResult[];
     try {
@@ -167,14 +177,16 @@ export class StudentProjectsActions {
         throw Error(`${label} couldn't be checked; try again`);
       }
       if (result.reason === "not-found" || result.reason === "deleted") {
-        gone.add(project_id);
+        skip.set(project_id, "gone");
+      } else if (result.reason === "other-course") {
+        skip.set(project_id, "other-course");
       } else if (result.error || result.reason) {
         throw Error(
           `${label} can't be used by this course: ${result.error ?? result.reason}`,
         );
       }
     }
-    return gone;
+    return skip;
   };
 
   get_student_project_rootfs = async (): Promise<
@@ -1528,11 +1540,15 @@ export class StudentProjectsActions {
     }
   };
 
-  removeFromAllStudentProjects = async (student: StudentRecord) => {
+  removeFromAllStudentProjects = async (
+    student: StudentRecord,
+  ): Promise<StudentRemoval> => {
     /*
     - Remove student from their project
     - Remove student from shared project
     - Revoke any outstanding course invite
+
+    A project of another course is left alone; the caller must tell the user.
     */
     const shared_id = this.get_store()?.get_shared_project_id();
     const account_id = student.get("account_id");
@@ -1547,12 +1563,13 @@ export class StudentProjectsActions {
         : undefined;
     // A course copied from another site can list projects that don't exist
     // here.  Nobody can use those, or deleted ones, so there is nothing to
-    // remove.  Anything else that goes wrong throws, and then the student must
+    // remove.  One copied on this site lists the original course's projects,
+    // which aren't ours to change.  Anything else that goes wrong throws, and then the student must
     // stay in the course, since they may still be in a project.  Check both
     // projects before changing anything in either.
-    let gone: Set<string>;
+    let skip: Map<string, "gone" | "other-course">;
     try {
-      gone = await this.find_gone_projects(
+      skip = await this.find_projects_to_skip(
         [own, shared].filter((project) => project != null),
       );
     } catch (err) {
@@ -1569,7 +1586,7 @@ export class StudentProjectsActions {
         );
       }
     };
-    if (own != null && !gone.has(own.project_id)) {
+    if (own != null && !skip.has(own.project_id)) {
       await change(own.label, async () => {
         const invites = await this.get_course_invites({
           student_id: student.get("student_id"),
@@ -1591,12 +1608,16 @@ export class StudentProjectsActions {
         }
       });
     }
-    if (shared != null && account_id && !gone.has(shared.project_id)) {
+    if (shared != null && account_id && !skip.has(shared.project_id)) {
       await change(shared.label, async () => {
         await projects.remove_collaborator(shared.project_id, account_id, {
           throw_error: true,
         });
       });
     }
+    return {
+      own: own && (skip.get(own.project_id) ?? "removed"),
+      shared: shared && (skip.get(shared.project_id) ?? "removed"),
+    };
   };
 }
