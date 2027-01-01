@@ -637,6 +637,20 @@ describe("removing students who own their projects", () => {
     expect(message).toContain(" and 3 more. They were removed");
   });
 
+  it("finds them in the list of projects by an id in capital letters too", async () => {
+    setup({ s1: { project_id: "p1" } });
+    const actions: any = redux.getActions("projects");
+    for (const target_account_id of ["s1-account", "S1-ACCOUNT"]) {
+      expect(
+        await actions.projectedProjectUserMatches({
+          project_id: "p1",
+          target_account_id,
+          expected: null, // gone from the list
+        }),
+      ).toBe(false);
+    }
+  });
+
   it("shows a clear error at once to the other callers", async () => {
     owned.add("p1");
     setup({ s1: { project_id: "p1" } });

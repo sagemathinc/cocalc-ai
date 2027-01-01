@@ -1653,7 +1653,7 @@ export class ProjectsActions extends Actions<ProjectsState> {
     }
     const projectedUser =
       resp?.query?.account_project_index?.[0]?.users_summary?.[
-        target_account_id
+        target_account_id.toLowerCase() // as in the database
       ];
     if (expected == null) {
       return projectedUser == null;

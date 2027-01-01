@@ -960,6 +960,8 @@ export async function removeCollaborator({
     project_id;
   };
 }): Promise<RemoveCollaboratorResult | undefined> {
+  // one spelling, as in the database
+  opts = { ...opts, account_id: `${opts.account_id}`.toLowerCase() };
   if (opts.account_id === account_id) {
     if (
       (await getLocalProjectAccessStatus({
@@ -982,8 +984,8 @@ export async function removeCollaborator({
   }
   const database = db();
   // The membership audit records the removal (project_collaborator_removed).
-  const removed = await callback2(
-    database.remove_collaborator_from_project.bind(database),
+  const outcome = await callback2(
+    database.remove_collaborator_with_outcome.bind(database),
     {
       ...opts,
       audit: {
@@ -992,8 +994,6 @@ export async function removeCollaborator({
       },
     },
   );
-  // An owner is never removed, and the caller must be able to say so.
-  const isOwner = !removed && (await isProjectOwner(opts));
   await cancelPendingInvitesFromRemovedCollaborator({
     inviter_account_id: opts.account_id,
     project_id: opts.project_id,
@@ -1008,22 +1008,8 @@ export async function removeCollaborator({
   await publishProjectAccountFeedEventsBestEffort({
     project_id: opts.project_id,
   });
-  return isOwner ? { not_removed: "owner" } : undefined;
-}
-
-async function isProjectOwner({
-  account_id,
-  project_id,
-}: {
-  account_id: string;
-  project_id: string;
-}): Promise<boolean> {
-  const { rows } = await getPool().query(
-    `SELECT 1 FROM projects
-      WHERE project_id=$1 AND users #>> ARRAY[$2::TEXT, 'group'] = 'owner'`,
-    [project_id, account_id],
-  );
-  return rows.length > 0;
+  // The caller must be able to say that an owner wasn't removed.
+  return outcome === "owner" ? { not_removed: "owner" } : undefined;
 }
 
 export async function setProjectUserRole({
