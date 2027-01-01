@@ -3322,6 +3322,23 @@ describe("course reconfiguration with students on the other bay", () => {
     assert.equal(items.remote.created, true);
     remote.project = items.remote.project_id;
     assert.equal(await owningBay(remote.project), ATTACHED);
+    // The student is invited, not added. They find the invitation on their own
+    // bay, and see the project once they accept it.
+    const inbound = await eventually(
+      async () =>
+        (
+          await remote.client.call("projects.listCollabInvites", {
+            direction: "inbound",
+            status: "pending",
+          })
+        ).find((row) => row.project_id === remote.project),
+      { what: "the course invitation in the student's inbox" },
+    );
+    await remote.client.call("projects.respondCollabInvite", {
+      invite_id: inbound.invite_id,
+      project_id: remote.project,
+      action: "accept",
+    });
     await eventually(async () => await listed(remote.client, remote.project), {
       what: "the student to see their new project",
     });
