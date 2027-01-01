@@ -127,6 +127,16 @@ describe("course manager access to projects that can't be used", () => {
     expect(await usersOf(project_id)).toEqual([owner, manager].sort());
   });
 
+  it("also takes the course link's id in capital letters", async () => {
+    const project_id = await project({
+      course: course_project_id.toUpperCase(),
+    });
+    expect(await ensure(project_id)).toEqual({
+      project_id,
+      added_account_ids: [manager],
+    });
+  });
+
   it("says that a project that isn't here couldn't be checked, not that it doesn't exist", async () => {
     const project_id = uuid();
     expect(await ensure(project_id)).toEqual({

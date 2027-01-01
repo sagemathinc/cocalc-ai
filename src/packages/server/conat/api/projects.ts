@@ -937,7 +937,8 @@ function normalizeOptionalCourseReconfigureUuid(
   if (!isValidUUID(normalized)) {
     throw new Error(`invalid ${name}`);
   }
-  return normalized;
+  // in small letters as in the database, so that ids can be compared
+  return normalized.toLowerCase();
 }
 
 async function latestCourseReconfigureInput({
@@ -975,6 +976,7 @@ async function reconfigureCourseProjectsLocal({
   if (!isValidUUID(course_project_id)) {
     throw new Error("invalid course_project_id");
   }
+  course_project_id = course_project_id.toLowerCase();
   await assertCollabAllowRemoteProjectAccess({
     account_id,
     project_id: course_project_id,
@@ -1282,7 +1284,7 @@ function assertCourseReconfigureOperation(
   if (
     op.kind !== COURSE_RECONFIGURE_LRO_KIND ||
     op.scope_type !== "project" ||
-    op.scope_id !== course_project_id
+    op.scope_id !== course_project_id.toLowerCase()
   ) {
     throw new Error("operation does not belong to this course project");
   }

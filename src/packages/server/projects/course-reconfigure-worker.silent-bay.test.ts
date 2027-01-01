@@ -7,8 +7,8 @@
 // reconfiguration must not take it for missing and create another.
 
 const MANAGER = "11111111-1111-4111-8111-111111111111";
-const COURSE = "22222222-2222-4222-8222-222222222222";
-const PROJECT = "33333333-3333-4333-8333-333333333333";
+const COURSE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const PROJECT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const ACCOUNT = "44444444-4444-4444-8444-444444444444";
 
 let op: any;
@@ -168,6 +168,32 @@ describe("course reconfiguration when a bay doesn't answer", () => {
     expect(items[1]).toMatchObject({ ...unchecked, project_id: SHARED });
     expect(createProject).not.toHaveBeenCalled();
   });
+
+  // An operation stored before ids were put in small letters still has them
+  // as they were given.
+  it.each([
+    ["the student's project", "capital", PROJECT, (id) => id.toUpperCase()],
+    [
+      "the student's project",
+      "mixed",
+      PROJECT,
+      (id) => id.slice(0, 18).toUpperCase() + id.slice(18),
+    ],
+    ["the course's project", "capital", COURSE, (id) => id.toUpperCase()],
+  ] as [string, string, string, (id: string) => string][])(
+    "reconciles once when nbgrader uses %s, with its id in %s letters",
+    async (_, _letters, id, write) => {
+      existingProjects.add(id);
+      existingProjects.add(PROJECT);
+      const { items } = await run(
+        { account_id: ACCOUNT },
+        { nbgrader_project_id: write(id) },
+      );
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({ status: "done", project_id: PROJECT });
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("still creates the project of a new student", async () => {
     const { items } = await run({ account_id: ACCOUNT, create: true });

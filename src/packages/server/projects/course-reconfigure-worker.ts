@@ -570,10 +570,13 @@ function buildInitialResults(
     ["nbgrader", input.settings.nbgrader_project_id],
   ] as const;
   const studentProjectIds = new Set(
-    input.students.map((student) => student.project_id),
+    input.students.map((student) => student.project_id.toLowerCase()),
   );
-  for (const [type, project_id] of extras) {
-    if (!project_id || project_id === input.course_project_id) continue;
+  for (const [type, extra_project_id] of extras) {
+    const project_id = extra_project_id?.toLowerCase();
+    if (!project_id || project_id === input.course_project_id.toLowerCase()) {
+      continue;
+    }
     if (studentProjectIds.has(project_id)) continue;
     const key = `${type}:${project_id}`;
     results.push(
