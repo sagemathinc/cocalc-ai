@@ -23,6 +23,7 @@ import { SERVICE as PERSIST_SERVICE } from "@cocalc/conat/persist/util";
 import { mapParallelLimit } from "@cocalc/util/async-utils";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
+import { getClusterAccountById } from "@cocalc/server/inter-bay/accounts";
 import { resolveProjectBay } from "@cocalc/server/inter-bay/directory";
 import {
   claimLroOps,
@@ -281,6 +282,17 @@ async function ensureStudentProject({
   ) {
     return { created: false, bay_id: knownBayId };
   }
+  // The roster can name an account that doesn't exist here (a course copied
+  // from another site). The student could never be added to the project, so
+  // don't create one.
+  if (
+    student.account_id &&
+    !(await getClusterAccountById(student.account_id))?.account_id
+  ) {
+    throw new Error(
+      `the student's account ${student.account_id} does not exist on this site; remove the student from the course, then add them again by email address`,
+    );
+  }
   const course = studentCourseInfo({ input, student });
   await createProjectWithInternalProjectId({
     project_id: student.project_id,
@@ -448,12 +460,21 @@ async function reconcileOne({
   if (result.type === "student") {
     const student = studentsById.get(result.student_id ?? "");
     if (!student) throw new Error(`student ${result.student_id} not found`);
+    if (student.deleted && !knownBayId) {
+      // No project to remove the deleted student from; never create one.
+      return { ...result, status: "done", error: undefined };
+    }
     const ensured = await ensureStudentProject({
       input,
       student,
       creatorAccountId,
       knownBayId,
     });
+    if (ensured.created) {
+      // Recorded now, so the course also learns the project's id when a later
+      // step fails. Otherwise the next run would create another project.
+      result.created = true;
+    }
     const response = await reconcileOnOwningBay(request, ensured.bay_id);
     return {
       ...result,
@@ -491,9 +512,12 @@ async function reconcileOneWithTransientRetry(
       await delay(TRANSIENT_ITEM_RETRY_BASE_MS * 2 ** (attempt - 1));
       // Project creation can commit before a later step deadlocks. Refreshing
       // ownership makes the retry reconcile that project instead of recreating it.
-      knownBayId = (
-        await resolveProjectBay(opts.request.project_id).catch(() => undefined)
-      )?.bay_id;
+      knownBayId =
+        (
+          await resolveProjectBay(opts.request.project_id).catch(
+            () => undefined,
+          )
+        )?.bay_id ?? knownBayId;
     }
   }
   throw new Error("unreachable course project retry state");

@@ -3214,6 +3214,226 @@ describe("course reconfiguration across bays", () => {
   });
 });
 
+describe("course reconfiguration with students on the other bay", () => {
+  // The teacher and the course are on the attached bay. One student's account
+  // is on the seed, another's account and project are both on the seed, and a
+  // third is listed with an account that exists on no bay.
+  const course_path = "multibay-students.course";
+  const noAccount = randomUUID();
+  let teacher;
+  let remote; // account on the seed, no project yet
+  let settled; // account and project on the seed
+  let students;
+  let items;
+
+  const courseProjects = async (bay_id) =>
+    await runInBay(
+      cluster,
+      bay_id,
+      `const getPool = require("@cocalc/database/pool").default;
+       const { rows } = await getPool().query(
+         "SELECT project_id FROM projects WHERE course->>'project_id'=$1 AND COALESCE(owning_bay_id, $2)=$2 ORDER BY project_id",
+         [${JSON.stringify(teacher.project)}, ${JSON.stringify(bay_id)}]);
+       return rows.map((row) => row.project_id);`,
+    );
+
+  // Everything a run could change: the course's projects on both bays and the
+  // invitations to them.
+  const courseState = async () => {
+    const state = {};
+    for (const bay_id of [SEED, ATTACHED]) {
+      state[bay_id] = await runInBay(
+        cluster,
+        bay_id,
+        `const getPool = require("@cocalc/database/pool").default;
+         const projects = await getPool().query(
+           "SELECT project_id, title, description, users, course, deleted FROM projects WHERE course->>'project_id'=$1 AND COALESCE(owning_bay_id, $2)=$2 ORDER BY project_id",
+           [${JSON.stringify(teacher.project)}, ${JSON.stringify(bay_id)}]);
+         const invites = await getPool().query(
+           "SELECT invite_id, project_id, invitee_account_id, status FROM project_collab_invites WHERE project_id=ANY($1::uuid[]) ORDER BY invite_id",
+           [projects.rows.map((row) => row.project_id)]);
+         return { projects: projects.rows, invites: invites.rows };`,
+      );
+    }
+    return state;
+  };
+
+  // The open invitations to the new project, as the student sees them.
+  const inbox = async () =>
+    (
+      await remote.client.call("projects.listCollabInvites", {
+        direction: "inbound",
+        status: "pending",
+      })
+    ).filter((row) => row.project_id === remote.project);
+
+  const reconfigure = async () => {
+    const { op_id } = await teacher.client.call(
+      "projects.reconfigureCourseProjects",
+      {
+        course_project_id: teacher.project,
+        course_path,
+        settings: {
+          title: "Students elsewhere",
+          description: "",
+          allow_collabs: false,
+          datastore: true,
+          invite: {
+            subject: "Course invitation",
+            message: "Please join",
+            email_html: "<p>Please join</p>",
+          },
+        },
+        students,
+      },
+    );
+    const op = await eventually(
+      async () => {
+        const seen = await teacher.client.call(
+          "projects.getCourseReconfigureOperation",
+          { course_project_id: teacher.project, op_id },
+        );
+        return ["succeeded", "failed"].includes(seen?.status) && seen;
+      },
+      { timeoutMs: 60_000, what: "the reconfiguration to finish" },
+    );
+    return {
+      op,
+      items: Object.fromEntries(
+        op.result.items.map((item) => [item.student_id, item]),
+      ),
+    };
+  };
+
+  it("sets up the course and its students", async () => {
+    teacher = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "course-teacher",
+    });
+    teacher.client = await client(teacher);
+    teacher.project = await createProject(teacher.client, "course");
+    remote = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "course-remote",
+    });
+    remote.client = await client(remote);
+    settled = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "course-settled",
+    });
+    settled.client = await client(settled);
+    settled.project = await createProject(settled.client, "settled");
+    // Link it to the course, as the course tooling does.
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE projects SET course=$2::jsonb WHERE project_id=$1",
+         [${JSON.stringify(settled.project)}, JSON.stringify({ project_id: ${JSON.stringify(teacher.project)}, path: ${JSON.stringify(course_path)}, type: "student" })]);`,
+    );
+    assert.equal(await owningBay(teacher.project), ATTACHED);
+    assert.equal(await owningBay(settled.project), SEED);
+    students = [
+      { student_id: "remote", name: "Remote", account_id: remote.account_id },
+      {
+        student_id: "settled",
+        name: "Settled",
+        account_id: settled.account_id,
+        project_id: settled.project,
+      },
+      { student_id: "missing", name: "Missing", account_id: noAccount },
+    ];
+  });
+
+  it("creates a project for the student whose account is on the other bay", async () => {
+    ({ items } = await reconfigure());
+    assert.equal(items.remote.status, "done", JSON.stringify(items.remote));
+    assert.equal(items.remote.created, true);
+    remote.project = items.remote.project_id;
+    assert.equal(await owningBay(remote.project), ATTACHED);
+    // The course saves the new project's id. The missing student has none.
+    students[0].project_id = remote.project;
+  });
+
+  it("keeps the student project that is on the other bay", async () => {
+    assert.equal(items.settled.status, "done", JSON.stringify(items.settled));
+    assert.equal(items.settled.project_id, settled.project);
+    assert.notEqual(items.settled.created, true);
+    assert.deepEqual(await courseProjects(SEED), [settled.project]);
+  });
+
+  it("creates nothing for an account that exists on no bay", async () => {
+    assert.equal(items.missing.status, "failed");
+    assert.match(items.missing.error, /does not exist on this site/);
+    assert.deepEqual(await courseProjects(ATTACHED), [remote.project]);
+  });
+
+  // No run creates a project, and the missing student is the only failure.
+  const assertNothingCreated = async ({ op, items }) => {
+    assert.equal(op.status, "failed");
+    assert.equal(items.missing.status, "failed");
+    assert.match(items.missing.error, /does not exist on this site/);
+    for (const [id, project_id] of [
+      ["remote", remote.project],
+      ["settled", settled.project],
+    ]) {
+      assert.equal(items[id].status, "done", JSON.stringify(items[id]));
+      assert.equal(items[id].project_id, project_id);
+      assert.notEqual(items[id].created, true);
+    }
+    assert.deepEqual(await courseProjects(ATTACHED), [remote.project]);
+    assert.deepEqual(await courseProjects(SEED), [settled.project]);
+  };
+
+  it("leaves one invitation after a second run, which the student accepts", async () => {
+    // The student is invited, not added. They find the invitation on their own
+    // bay, and see the project once they accept it.
+    const [invited] = await eventually(
+      async () => {
+        const rows = await inbox();
+        return rows.length > 0 && rows;
+      },
+      { what: "the course invitation in the student's inbox" },
+    );
+    await assertNothingCreated(await reconfigure());
+    assert.deepEqual(
+      (await inbox()).map((row) => row.invite_id),
+      [invited.invite_id],
+    );
+    assert.deepEqual(
+      (await courseState())[ATTACHED].invites.map((row) => [
+        row.invite_id,
+        row.status,
+      ]),
+      [[invited.invite_id, "pending"]],
+    );
+
+    await remote.client.call("projects.respondCollabInvite", {
+      invite_id: invited.invite_id,
+      project_id: remote.project,
+      action: "accept",
+    });
+    await eventually(async () => await listed(remote.client, remote.project), {
+      what: "the student to see their new project",
+    });
+    await eventually(async () => (await inbox()).length === 0, {
+      what: "the accepted invitation to leave the student's inbox",
+    });
+  });
+
+  it("changes nothing in a third run, after the student accepted", async () => {
+    const before = await courseState();
+    const project = before[ATTACHED].projects.find(
+      (row) => row.project_id === remote.project,
+    );
+    assert.equal(project.users[remote.account_id]?.group, "collaborator");
+    await assertNothingCreated(await reconfigure());
+    assert.deepEqual(await courseState(), before);
+    assert.deepEqual(await inbox(), []);
+  });
+});
+
 describe("course manager access across bays", () => {
   // bob's project, on the attached bay, is the course; alice, a collaborator
   // homed on the seed, asks for the course's managers to be added to a
