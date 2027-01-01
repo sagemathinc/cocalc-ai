@@ -258,6 +258,19 @@ describe("course reconfiguration LRO admission", () => {
     expect(student.project_id).not.toBe(STUDENT_PROJECT_ID);
   });
 
+  it("starts nothing when a student's project couldn't be checked", async () => {
+    // left out of the result: some bay didn't answer
+    resolveProjectBaysMock.mockResolvedValue(new Map());
+    const { reconfigureCourseProjects } = await import("./projects");
+    await expect(
+      reconfigureCourseProjects(request(STUDENT_PROJECT_ID)),
+    ).rejects.toThrow("1 student project couldn't be checked");
+    expect(resolveProjectBaysMock).toHaveBeenCalledWith([STUDENT_PROJECT_ID], {
+      strict: true,
+    });
+    expect(createLroDetailedMock).not.toHaveBeenCalled();
+  });
+
   it("uses semantic snapshot identity across map and student ordering", async () => {
     const first: any = request(STUDENT_PROJECT_ID);
     first.settings.inherited_env = { ZED: "2", ALPHA: "1" };

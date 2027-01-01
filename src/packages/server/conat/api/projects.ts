@@ -61,6 +61,7 @@ import { supersedeOlderProjectStartLros } from "@cocalc/server/projects/start-lr
 import { getExplicitProjectRoutedClient } from "@cocalc/server/conat/route-client";
 import { getProjectFileServerClient } from "@cocalc/server/conat/file-server-client";
 import {
+  PROJECT_NOT_CHECKED,
   resolveProjectBay,
   resolveProjectBays,
 } from "@cocalc/server/inter-bay/directory";
@@ -1075,7 +1076,18 @@ async function reconfigureCourseProjectsLocal({
   );
   const existingProjectBays = await resolveProjectBays(
     existingActiveProjects.map((student) => student.project_id),
+    { strict: true },
   );
+  // A project that couldn't be checked may exist. Stop before anything is
+  // created or any student gets another project id.
+  const unchecked = existingActiveProjects.filter(
+    (student) => !existingProjectBays.has(student.project_id),
+  ).length;
+  if (unchecked > 0) {
+    throw new Error(
+      `${unchecked} student ${unchecked === 1 ? "project" : "projects"} couldn't be checked, so nothing was changed; try again`,
+    );
+  }
   for (const student of existingActiveProjects) {
     if (existingProjectBays.get(student.project_id) != null) continue;
     seenStudentProjectIds.delete(student.project_id);
@@ -4212,14 +4224,18 @@ export async function ensureCourseManagerAccess({
   const localProjectIds: string[] = [];
   const remoteProjectIdsByBay = new Map<string, string[]>();
   const resultsByProjectId = new Map<string, CourseManagerAccessResult>();
-  const projectOwnership = await resolveProjectBays(projectIds);
+  const projectOwnership = await resolveProjectBays(projectIds, {
+    strict: true,
+  });
   for (const project_id of projectIds) {
     const ownership = projectOwnership.get(project_id);
     if (ownership == null) {
       resultsByProjectId.set(project_id, {
         project_id,
         added_account_ids: [],
-        error: "project not found",
+        ...(projectOwnership.has(project_id)
+          ? { error: "project not found", reason: "not-found" }
+          : { error: PROJECT_NOT_CHECKED, reason: "unchecked" }),
       });
       continue;
     }

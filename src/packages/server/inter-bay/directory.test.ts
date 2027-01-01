@@ -223,6 +223,57 @@ describe("inter-bay directory", () => {
     });
   });
 
+  it("when a bay doesn't answer, says null for an unknown project unless asked strictly", async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    directoryResolveProjectBayMock
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(null);
+    const {
+      resolveProjectBayAcrossCluster,
+      resolveProjectBayAcrossClusterStrict,
+    } = await import("./directory");
+    await expect(resolveProjectBayAcrossCluster("proj-1")).resolves.toBeNull();
+    await expect(
+      resolveProjectBayAcrossClusterStrict("proj-1"),
+    ).rejects.toThrow("couldn't be checked");
+  });
+
+  it("asked strictly, finds a project although another bay doesn't answer", async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    directoryResolveProjectBayMock
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce({ bay_id: "bay-2", epoch: 0 });
+    const { resolveProjectBayAcrossClusterStrict } =
+      await import("./directory");
+    await expect(
+      resolveProjectBayAcrossClusterStrict("proj-1"),
+    ).resolves.toEqual({ bay_id: "bay-2", epoch: 0 });
+  });
+
+  it("asked strictly, says null when every bay answered", async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    directoryResolveProjectBayMock.mockResolvedValue(null);
+    const { resolveProjectBayAcrossClusterStrict } =
+      await import("./directory");
+    await expect(
+      resolveProjectBayAcrossClusterStrict("proj-1"),
+    ).resolves.toBeNull();
+    expect(directoryResolveProjectBayMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("with strict, leaves out a project that couldn't be checked", async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    requestMock
+      .mockResolvedValueOnce({ data: { error: "couldn't be checked" } })
+      .mockResolvedValueOnce({ data: null });
+    const { resolveProjectBays } = await import("./directory");
+    await expect(
+      resolveProjectBays(["proj-1", "proj-2"], { strict: true }),
+    ).resolves.toEqual(new Map([["proj-2", null]]));
+  });
+
   it("falls back across configured bays for host resolution", async () => {
     queryMock.mockResolvedValue({ rows: [] });
     directoryResolveHostBayMock.mockResolvedValueOnce({
