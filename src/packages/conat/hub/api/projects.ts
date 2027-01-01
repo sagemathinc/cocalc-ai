@@ -298,6 +298,7 @@ export interface CourseReconfigureItemResult {
   student_id?: string;
   project_id: string;
   status: "queued" | "running" | "done" | "failed" | "canceled";
+  // this operation created the project, also if a later step failed
   created?: boolean;
   email_invited_at?: string;
   error?: string;

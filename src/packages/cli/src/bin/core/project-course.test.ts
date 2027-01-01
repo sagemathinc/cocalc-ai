@@ -763,3 +763,66 @@ test("reconfigureCourseProjects waits and persists created student projects", as
   });
   assert.equal(readCourseRows(course.syncdb)[1].project_id, "student-project");
 });
+
+test("reconfigureCourseProjects persists a created project also when configuring it failed", async () => {
+  const course = fakeCourse([
+    { table: "settings", title: "Math", allow_collabs: true },
+    { table: "students", student_id: "student-1", project_id: "old-1" },
+    { table: "students", student_id: "student-2", project_id: "old-2" },
+  ]);
+  const failed = {
+    type: "student",
+    status: "failed",
+    error: "some later failure",
+  };
+  await assert.rejects(
+    reconfigureCourseProjects({
+      hub: {
+        projects: {
+          getProjectEnv: async () => undefined,
+          reconfigureCourseProjects: async () => ({
+            op_id: "operation-1",
+            scope_type: "project",
+            scope_id: "course-project",
+            service: "course-reconfigure",
+            stream_name: "stream",
+            requested_snapshot_hash: "snapshot",
+            operation_snapshot_hash: "snapshot",
+          }),
+          getCourseReconfigureOperation: async () => ({
+            op_id: "operation-1",
+            status: "failed",
+            result: {
+              items: [
+                {
+                  ...failed,
+                  key: "student:student-1",
+                  student_id: "student-1",
+                  project_id: "new-1",
+                  created: true,
+                },
+                {
+                  ...failed,
+                  key: "student:student-2",
+                  student_id: "student-2",
+                  project_id: "never-created",
+                },
+              ],
+            },
+            progress_summary: { total: 2, failed: 2 },
+            error: "some later failure",
+          }),
+        },
+      } as any,
+      syncdb: course.syncdb,
+      project_id: "course-project",
+      path: "math.course",
+      account_id: "operator",
+      timeout_ms: 10_000,
+      poll_ms: 1,
+    }),
+    /some later failure/,
+  );
+  assert.equal(course.rows[1].project_id, "new-1");
+  assert.equal(course.rows[2].project_id, "old-2");
+});
