@@ -73,6 +73,7 @@ export const DOCS_ENTRY_IDS = [
   "files.whiteboard",
   "projects.project-list",
   "projects.virtual-machines",
+  "projects.cloud-drive",
   "projects.publish-files",
   "projects.tasks",
   "jupyter.create-notebook",
