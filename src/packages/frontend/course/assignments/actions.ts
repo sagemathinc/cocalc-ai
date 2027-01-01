@@ -3282,13 +3282,10 @@ ${details}
       target_path: this.assignment_path(assignment, "target_path"),
       students: store.get("students"),
       get_name: store.get_student_name.bind(store),
-      ensureAccess: async (project_id) => {
-        await this.course_actions.student_projects.ensure_course_manager_access(
-          {
-            project_ids: [project_id],
-          },
-        );
-      },
+      ensureAccess: (project_id) =>
+        this.course_actions.student_projects.ensure_course_manager_access({
+          project_ids: [project_id],
+        }),
       write: (filename, content) =>
         webapp_client.project_client.write_text_file({
           project_id: course_project_id,

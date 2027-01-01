@@ -3712,9 +3712,12 @@ export class ProjectsActions extends Actions<ProjectsState> {
   /*
    * Collaborators
    */
+  // An error is shown in a popup, unless throw_error is set: then it is thrown
+  // instead, for callers that must not go on as if the user were removed.
   public async remove_collaborator(
     project_id: string,
     account_id: string,
+    { throw_error = false }: { throw_error?: boolean } = {},
   ): Promise<void> {
     await ensureProjectReduxRuntime();
     const removed_name = redux.getStore("users").get_name(account_id);
@@ -3750,6 +3753,7 @@ export class ProjectsActions extends Actions<ProjectsState> {
           }),
       });
     } catch (err) {
+      if (throw_error) throw err;
       const message = `Error removing ${removed_name} from project ${project_id} -- ${err}`;
       alert_message({ type: "error", message });
     }

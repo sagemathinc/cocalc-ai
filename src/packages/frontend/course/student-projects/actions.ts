@@ -46,10 +46,6 @@ import {
 // Keep course-wide start/stop fanout conservative for single-host Star installs.
 export const MAX_PARALLEL_TASKS = 5;
 
-// The hub's answer about a project that doesn't exist or was deleted, in the
-// results of ensureCourseManagerAccess.
-const COURSE_PROJECT_NOT_FOUND = "project not found";
-
 const MAX_LISTED_FAILURES = 20;
 
 export const RESEND_INVITE_BEFORE = days_ago(RESEND_INVITE_INTERVAL_DAYS);
@@ -98,24 +94,17 @@ export class StudentProjectsActions {
     return [...projectIds];
   };
 
-  // Returns the ids of those projects that don't exist or were deleted.  Unlike
-  // "user must be a collaborator on project", which a missing project also
-  // gives elsewhere, this can't be mistaken for a project we have no access to.
   ensure_course_manager_access = async ({
     project_ids,
     quiet = true,
-    ignore_missing = false,
   }: {
     project_ids?: string[];
     quiet?: boolean;
-    // don't show an error about projects that don't exist
-    ignore_missing?: boolean;
-  } = {}): Promise<Set<string>> => {
-    const missing = new Set<string>();
+  } = {}): Promise<void> => {
     const store = this.get_store();
     const managedProjectIds = project_ids ?? this.get_managed_project_ids();
     if (managedProjectIds.length === 0) {
-      return missing;
+      return;
     }
     try {
       const results =
@@ -124,13 +113,7 @@ export class StudentProjectsActions {
           course_path: store.get("course_filename"),
           project_ids: managedProjectIds,
         });
-      for (const { project_id, error } of results) {
-        if (error === COURSE_PROJECT_NOT_FOUND) missing.add(project_id);
-      }
-      const errors = results.filter(
-        ({ project_id, error }) =>
-          error && !(ignore_missing && missing.has(project_id)),
-      );
+      const errors = results.filter((result) => result.error);
       if (!quiet && errors.length > 0) {
         this.course_actions.set_error(
           `Error configuring course manager access - ${errors
@@ -146,7 +129,25 @@ export class StudentProjectsActions {
         );
       }
     }
-    return missing;
+  };
+
+  // True if the hub is certain that nobody can use this project, because it
+  // doesn't exist or is deleted.  Throws if the hub couldn't be asked or
+  // couldn't check.  False says nothing about our own access to the project.
+  private course_project_is_gone = async (
+    project_id: string,
+  ): Promise<boolean> => {
+    const store = this.get_store();
+    const [result] =
+      await webapp_client.project_collaborators.ensure_course_manager_access({
+        course_project_id: store.get("course_project_id"),
+        course_path: store.get("course_filename"),
+        project_ids: [project_id],
+      });
+    if (result == null || result.reason === "unchecked") {
+      throw Error(result?.error ?? "project was not checked");
+    }
+    return result.reason === "not-found" || result.reason === "deleted";
   };
 
   get_student_project_rootfs = async (): Promise<
@@ -735,15 +736,29 @@ export class StudentProjectsActions {
     }
   };
 
-  set_all_student_project_course_info = async ({
-    skip_project_ids,
+  set_all_student_project_course_info = async (): Promise<void> => {
+    if (this.get_store() == null) return;
+    const failures = await this.update_course_info({
+      courseRootfs: await this.get_student_project_rootfs(),
+    });
+    if (failures.size > 0) {
+      throw Error(this.describe_failures(failures));
+    }
+  };
+
+  // Update the course info of the students' projects, or of those among them
+  // in project_ids.  One that fails doesn't keep the others from being updated;
+  // returns what went wrong, by project id.
+  private update_course_info = async ({
+    courseRootfs,
+    project_ids,
   }: {
-    skip_project_ids?: Set<string>;
-  } = {}): Promise<void> => {
+    courseRootfs?: { image: string; image_id?: string };
+    project_ids?: Set<string>;
+  }): Promise<Map<string, unknown>> => {
     const store = this.get_store();
-    if (store == null) return;
-    const courseRootfs = await this.get_student_project_rootfs();
     const courseHostId = store.get_student_project_host_id();
+    const failures = new Map<string, unknown>();
     const id = this.course_actions.set_activity({
       desc: "Updating project course info...",
     });
@@ -751,17 +766,35 @@ export class StudentProjectsActions {
       for (const student of store.get_students().valueSeq().toArray()) {
         const student_project_id = student.get("project_id");
         if (student_project_id == null) continue;
-        if (skip_project_ids?.has(student_project_id)) continue;
-        await this.set_student_project_course_info({
-          student_id: student.get("student_id"),
-          student_project_id,
-          courseRootfs,
-          courseHostId,
-        });
+        if (project_ids != null && !project_ids.has(student_project_id)) {
+          continue;
+        }
+        try {
+          await this.set_student_project_course_info({
+            student_id: student.get("student_id"),
+            student_project_id,
+            courseRootfs,
+            courseHostId,
+          });
+        } catch (err) {
+          failures.set(student_project_id, err);
+        }
       }
     } finally {
       this.course_actions.set_activity({ id });
     }
+    return failures;
+  };
+
+  private describe_failures = (failures: Map<string, unknown>): string => {
+    const listed = [...failures]
+      .slice(0, MAX_LISTED_FAILURES)
+      .map(
+        ([project_id, err]) =>
+          `${this.course_project_label(project_id)}: ${err}`,
+      );
+    const more = failures.size - listed.length;
+    return listed.join("; ") + (more > 0 ? `; and ${more} more` : "");
   };
 
   private configure_project = async (props: {
@@ -847,6 +880,7 @@ export class StudentProjectsActions {
     // One project that can't be changed (e.g., it doesn't exist) must not keep
     // the others from being changed.
     const failures = new Map<string, unknown>();
+    const changed = new Set<string>();
     try {
       let i = 0;
       for (const project_id of project_ids) {
@@ -864,6 +898,7 @@ export class StudentProjectsActions {
           if (redux.getStore("projects").get_state(project_id) === "running") {
             await projectsActions.restart_project(project_id);
           }
+          changed.add(project_id);
         } catch (err) {
           failures.set(project_id, err);
         } finally {
@@ -871,24 +906,16 @@ export class StudentProjectsActions {
         }
         await delay(0);
       }
-      await this.set_all_student_project_course_info({
-        skip_project_ids: new Set(failures.keys()),
+      const courseInfoFailures = await this.update_course_info({
+        courseRootfs,
+        project_ids: changed,
       });
+      for (const [project_id, err] of courseInfoFailures) {
+        failures.set(project_id, err);
+      }
       if (failures.size > 0) {
         throw Error(
-          `${failures.size} of ${project_ids.length} projects failed: ${[
-            ...failures,
-          ]
-            .slice(0, MAX_LISTED_FAILURES)
-            .map(
-              ([project_id, err]) =>
-                `${this.course_project_label(project_id)}: ${err}`,
-            )
-            .join("; ")}${
-            failures.size > MAX_LISTED_FAILURES
-              ? `; and ${failures.size - MAX_LISTED_FAILURES} more`
-              : ""
-          }`,
+          `${failures.size} of ${project_ids.length} projects failed: ${this.describe_failures(failures)}`,
         );
       }
     } catch (err) {
@@ -1474,19 +1501,12 @@ export class StudentProjectsActions {
     const shared_id = this.get_store()?.get_shared_project_id();
     const account_id = student.get("account_id");
     const project_id = student.get("project_id");
+    const projects = redux.getActions("projects");
     // A course copied from another site can list projects that don't exist
-    // here.  Nobody can use those, so there is nothing to remove; any other
-    // error still stops the removal.
-    let projectIsMissing = false;
-    if (project_id) {
-      const missing = await this.ensure_course_manager_access({
-        project_ids: [project_id],
-        quiet: false,
-        ignore_missing: true,
-      });
-      projectIsMissing = missing.has(project_id);
-    }
-    if (project_id && !projectIsMissing) {
+    // here.  Nobody can use those, or deleted ones, so there is nothing to
+    // remove.  Anything else that goes wrong throws, and then the student must
+    // stay in the course, since they may still be in the project.
+    if (project_id && !(await this.course_project_is_gone(project_id))) {
       const invites = await this.get_course_invites({
         student_id: student.get("student_id"),
         student_project_id: project_id,
@@ -1500,27 +1520,24 @@ export class StudentProjectsActions {
           action: "revoke",
         });
       });
-    }
-    if (account_id) {
-      if (project_id && !projectIsMissing) {
+      if (account_id) {
         // remove them from their project
-        await redux
-          .getActions("projects")
-          .remove_collaborator(project_id, account_id);
+        await projects.remove_collaborator(project_id, account_id, {
+          throw_error: true,
+        });
       }
-
-      if (shared_id) {
-        // remove them from shared project
-        try {
-          await redux
-            .getActions("projects")
-            .remove_collaborator(shared_id, account_id);
-        } catch (err) {
-          const missing = await this.ensure_course_manager_access({
-            project_ids: [shared_id],
-          });
-          if (!missing.has(shared_id)) throw err;
-        }
+    }
+    if (account_id && shared_id) {
+      // remove them from shared project
+      try {
+        await projects.remove_collaborator(shared_id, account_id, {
+          throw_error: true,
+        });
+      } catch (err) {
+        const gone = await this.course_project_is_gone(shared_id).catch(
+          () => false,
+        );
+        if (!gone) throw err;
       }
     }
   };
