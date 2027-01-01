@@ -271,6 +271,32 @@ describe("course reconfiguration LRO admission", () => {
     expect(createLroDetailedMock).not.toHaveBeenCalled();
   });
 
+  it("also starts nothing when only an earlier run knows the student's project, and it couldn't be checked", async () => {
+    previousInput = {
+      students: [{ student_id: "student-1", project_id: STUDENT_PROJECT_ID }],
+    };
+    resolveProjectBaysMock.mockResolvedValue(new Map());
+    const { reconfigureCourseProjects } = await import("./projects");
+    // the course itself has no project id for the student
+    await expect(reconfigureCourseProjects(request())).rejects.toThrow(
+      "1 student project couldn't be checked",
+    );
+    expect(resolveProjectBaysMock).toHaveBeenCalledWith([STUDENT_PROJECT_ID], {
+      strict: true,
+    });
+    expect(createLroDetailedMock).not.toHaveBeenCalled();
+  });
+
+  it("gives a student without any project id a new project although a bay is silent", async () => {
+    resolveProjectBaysMock.mockResolvedValue(new Map());
+    const { reconfigureCourseProjects } = await import("./projects");
+    await reconfigureCourseProjects(request());
+    expect(resolveProjectBaysMock).toHaveBeenCalledWith([], { strict: true });
+    expect(
+      createLroDetailedMock.mock.calls[0][0].input.students[0],
+    ).toMatchObject({ student_id: "student-1", create: true });
+  });
+
   it("uses semantic snapshot identity across map and student ordering", async () => {
     const first: any = request(STUDENT_PROJECT_ID);
     first.settings.inherited_env = { ZED: "2", ALPHA: "1" };
