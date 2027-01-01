@@ -10,8 +10,10 @@ import { assertProjectNotRehoming } from "@cocalc/database/postgres/project-reho
 import type { CourseManagerAccessResult } from "@cocalc/conat/hub/api/projects";
 import { assertLocalProjectCollaborator } from "@cocalc/server/conat/project-local-access";
 import { publishProjectAccountFeedEventsBestEffort } from "@cocalc/server/account/project-feed";
+import { PROJECT_NOT_CHECKED } from "@cocalc/server/inter-bay/directory";
 import { syncProjectUsersOnHost } from "@cocalc/server/project-host/control";
 import { isValidUUID } from "@cocalc/util/misc";
+import { belongsToOtherCourse, linkedCourseProjectId } from "./course-link";
 import { setProjectMembershipAuditContext } from "@cocalc/database/postgres/schema/project-membership-audit";
 
 const logger = getLogger("projects:course:ensure-manager-access");
@@ -29,6 +31,7 @@ interface EnsureCourseManagerAccessLocalOptions {
 
 interface ProjectRow {
   project_id: string;
+  deleted: boolean;
   users: Record<string, { group?: string }> | null;
   course: {
     project_id?: string;
@@ -37,11 +40,12 @@ interface ProjectRow {
   } | null;
 }
 
+// As the database writes them, in lower case, so that they can be compared.
 function uniqueValidUuids(ids: string[], name: string): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const id of ids) {
-    const value = `${id ?? ""}`.trim();
+    const value = `${id ?? ""}`.trim().toLowerCase();
     if (!value) {
       continue;
     }
@@ -81,19 +85,26 @@ function validateCourseLink({
 }: {
   course: ProjectRow["course"];
   course_project_id: string;
-}): string | undefined {
-  if (course == null || typeof course !== "object") {
-    return "project is not marked as belonging to a course";
+}): Pick<CourseManagerAccessResult, "error" | "reason"> | undefined {
+  if (linkedCourseProjectId(course) == null) {
+    return {
+      error:
+        "project is not marked as belonging to a course. Run 'Reconfigure all Projects', then try again.",
+    };
   }
-  if (course.project_id !== course_project_id) {
-    return "project belongs to a different course project";
+  if (belongsToOtherCourse(course, course_project_id)) {
+    return {
+      error: "project belongs to a different course project",
+      reason: "other-course",
+    };
   }
-  if (course.type != null && !COURSE_PROJECT_TYPES.has(`${course.type}`)) {
-    return "project is not a managed course project";
+  if (course?.type != null && !COURSE_PROJECT_TYPES.has(`${course.type}`)) {
+    return { error: "project is not a managed course project" };
   }
   return;
 }
 
+// False if nothing was changed, because the project is gone or deleted by now.
 async function addManagersToProject({
   client,
   project_id,
@@ -102,7 +113,7 @@ async function addManagersToProject({
   client: PoolClient;
   project_id: string;
   manager_account_ids: string[];
-}): Promise<void> {
+}): Promise<boolean> {
   const additions = Object.fromEntries(
     manager_account_ids.map((account_id) => [
       account_id,
@@ -114,17 +125,22 @@ async function addManagersToProject({
     project_id,
     action: "add course managers to project",
   });
-  await client.query(
+  const { rowCount } = await client.query(
     `UPDATE projects
         SET users = COALESCE(users, '{}'::jsonb) || $2::jsonb
-      WHERE project_id=$1`,
+      WHERE project_id=$1
+        AND NOT COALESCE(deleted, FALSE)`,
     [project_id, JSON.stringify(additions)],
   );
+  if (!rowCount) {
+    return false;
+  }
   await appendProjectOutboxEventForProject({
     db: client,
     event_type: "project.membership_changed",
     project_id,
   });
+  return true;
 }
 
 async function syncProjectUsersBestEffort(project_id: string): Promise<void> {
@@ -138,6 +154,10 @@ async function syncProjectUsersBestEffort(project_id: string): Promise<void> {
   }
 }
 
+// For projects that the directory says are on this bay. The results are in the
+// order of project_ids, with the ids as they were given. A project that isn't
+// here after all may have moved, so it's "unchecked": only the directory can
+// say "not-found".
 export async function ensureCourseManagerAccessLocal({
   account_id,
   course_project_id,
@@ -160,7 +180,19 @@ export async function ensureCourseManagerAccessLocal({
     });
   }
 
-  const projectIds = uniqueValidUuids(project_ids, "project_id");
+  const givenIds = [
+    ...new Set(project_ids.map((id) => `${id ?? ""}`.trim()).filter(Boolean)),
+  ];
+  const forGivenIds = (
+    results: CourseManagerAccessResult[],
+  ): CourseManagerAccessResult[] => {
+    const byId = new Map(results.map((result) => [result.project_id, result]));
+    return givenIds.map((project_id) => ({
+      ...byId.get(project_id.toLowerCase())!,
+      project_id,
+    }));
+  };
+  const projectIds = uniqueValidUuids(givenIds, "project_id");
   if (projectIds.length > MAX_PROJECTS) {
     throw new Error(`too many projects; maximum is ${MAX_PROJECTS}`);
   }
@@ -173,14 +205,13 @@ export async function ensureCourseManagerAccessLocal({
     "manager_account_id",
   );
   if (managerAccountIds.length === 0) {
-    return projectIds.map((project_id) => ({
-      project_id,
-      added_account_ids: [],
-    }));
+    return forGivenIds(
+      projectIds.map((project_id) => ({ project_id, added_account_ids: [] })),
+    );
   }
 
   const { rows } = await getPool().query<ProjectRow>(
-    `SELECT project_id::text, users, course
+    `SELECT project_id::text, users, course, COALESCE(deleted, FALSE) AS deleted
        FROM projects
       WHERE project_id = ANY($1::uuid[])`,
     [projectIds],
@@ -194,16 +225,26 @@ export async function ensureCourseManagerAccessLocal({
       results.push({
         project_id,
         added_account_ids: [],
-        error: "project not found",
+        error: PROJECT_NOT_CHECKED,
+        reason: "unchecked",
       });
       continue;
     }
-    const error = validateCourseLink({
+    if (row.deleted) {
+      results.push({
+        project_id,
+        added_account_ids: [],
+        error: "project is deleted",
+        reason: "deleted",
+      });
+      continue;
+    }
+    const problem = validateCourseLink({
       course: row.course,
       course_project_id,
     });
-    if (error) {
-      results.push({ project_id, added_account_ids: [], error });
+    if (problem) {
+      results.push({ project_id, added_account_ids: [], ...problem });
       continue;
     }
 
@@ -224,11 +265,21 @@ export async function ensureCourseManagerAccessLocal({
         actor_account_id: account_id ?? null,
         via: "course-manager-access",
       });
-      await addManagersToProject({
+      const added = await addManagersToProject({
         client,
         project_id,
         manager_account_ids: toAdd,
       });
+      if (!added) {
+        await client.query("ROLLBACK");
+        results.push({
+          project_id,
+          added_account_ids: [],
+          error: PROJECT_NOT_CHECKED,
+          reason: "unchecked",
+        });
+        continue;
+      }
       await client.query("COMMIT");
       await publishProjectAccountFeedEventsBestEffort({ project_id });
       await syncProjectUsersBestEffort(project_id);
@@ -244,5 +295,5 @@ export async function ensureCourseManagerAccessLocal({
       client.release();
     }
   }
-  return results;
+  return forGivenIds(results);
 }

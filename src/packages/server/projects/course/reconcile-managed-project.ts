@@ -25,6 +25,7 @@ import {
 } from "@cocalc/server/projects/collaborators";
 import { normalizeCoursePath } from "@cocalc/util/course-path";
 import { isValidUUID } from "@cocalc/util/misc";
+import { belongsToOtherCourse, linkedCourseProjectId } from "./course-link";
 import {
   PROJECT_MEMBERSHIP_AUDIT_RETENTION,
   PROJECT_MEMBERSHIP_REMOVED_EVENT,
@@ -207,11 +208,25 @@ function validateCourseManagedProjectRequest(
   };
 }
 
+// A student who was removed from a copied course file, while their project is
+// still the original course's: this course has nothing to do with that project.
+function isRemovedStudentOfOtherCourse(
+  request: ProjectReconcileCourseManagedProjectRequest,
+  course: ProjectRow["course"],
+): boolean {
+  return (
+    request.type === "student" &&
+    request.student_deleted === true &&
+    belongsToOtherCourse(course, request.course_project_id)
+  );
+}
+
 function planCourseManagedProjectReconciliation(
   request: ProjectReconcileCourseManagedProjectRequest,
   row: ProjectRow,
 ): CourseManagedProjectPlan {
-  const { account_id, course_project_id, type } = request;
+  const { account_id, type } = request;
+  const course_project_id = request.course_project_id.toLowerCase();
   const { desiredAccountIds, managerAccountIds, requestedDesiredAccountIds } =
     validateCourseManagedProjectRequest(request);
   let course = {
@@ -221,15 +236,14 @@ function planCourseManagedProjectReconciliation(
   };
   const users = { ...(row.users ?? {}) };
   const currentCourse = row.course;
-  const currentCourseProjectId = `${currentCourse?.project_id ?? ""}`;
-  if (currentCourseProjectId && currentCourseProjectId !== course_project_id) {
+  if (belongsToOtherCourse(currentCourse, course_project_id)) {
     throw new Error("project belongs to a different course project");
   }
   const knownManagerOwnsProject = managerAccountIds.some((id) => {
     const group = users[id]?.group;
     return group === "owner" || group === "collaborator";
   });
-  if (!currentCourseProjectId && !knownManagerOwnsProject) {
+  if (!linkedCourseProjectId(currentCourse) && !knownManagerOwnsProject) {
     throw new Error(
       "cannot repair course metadata because no current course manager has project access",
     );
@@ -388,6 +402,7 @@ export function courseManagedProjectNeedsReconcile(
   request: ProjectReconcileCourseManagedProjectRequest,
   state: ProjectCourseManagedProjectState,
 ): boolean {
+  if (isRemovedStudentOfOtherCourse(request, state.course)) return false;
   if (request.send_email_invite) return true;
   try {
     const plan = planCourseManagedProjectReconciliation(request, state);
@@ -458,6 +473,10 @@ export async function reconcileCourseManagedProjectLocal(
     const row = rows[0];
     if (!row) {
       throw new Error(`project ${project_id} not found on its owning bay`);
+    }
+    if (isRemovedStudentOfOtherCourse(request, row.course)) {
+      await client.query("ROLLBACK");
+      return { project_id };
     }
     const plan = planCourseManagedProjectReconciliation(request, row);
     previousCourse = row.course ?? null;

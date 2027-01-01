@@ -3509,6 +3509,152 @@ describe("course manager access across bays", () => {
   });
 });
 
+describe("course projects on a bay that doesn't answer", () => {
+  // The teacher and the course are on the seed, the student and their project
+  // on the attached bay. While that bay is frozen, nothing on the seed can
+  // tell whether the project exists.
+  const course_path = "multibay-silent.course";
+  const missing = randomUUID();
+  let teacher;
+  let student;
+  let deleted; // a soft-deleted project of the course
+  let unrelated; // a project of the student that isn't part of the course
+
+  const ensure = async (project_ids) =>
+    await teacher.client.call("projects.ensureCourseManagerAccess", {
+      course_project_id: teacher.project,
+      project_ids,
+    });
+
+  const reconfigure = async () =>
+    await teacher.client.call("projects.reconfigureCourseProjects", {
+      course_project_id: teacher.project,
+      course_path,
+      settings: {
+        title: "Silent bay",
+        description: "",
+        allow_collabs: false,
+        datastore: true,
+        invite: {
+          subject: "Course invitation",
+          message: "Please join",
+          email_html: "<p>Please join</p>",
+        },
+      },
+      students: [
+        {
+          student_id: "student",
+          name: "Student",
+          account_id: student.account_id,
+          project_id: student.project,
+        },
+      ],
+    });
+
+  // Projects of the course, and its configure runs, on the course's bay.
+  const onSeed = async () =>
+    await runInBay(
+      cluster,
+      SEED,
+      `const getPool = require("@cocalc/database/pool").default;
+       const projects = await getPool().query(
+         "SELECT COUNT(*)::INT AS n FROM projects WHERE course->>'project_id'=$1",
+         [${JSON.stringify(teacher.project)}]);
+       const runs = await getPool().query(
+         "SELECT COUNT(*)::INT AS n FROM long_running_operations WHERE scope_id=$1 AND kind='course-reconfigure-projects'",
+         [${JSON.stringify(teacher.project)}]);
+       return { projects: projects.rows[0].n, runs: runs.rows[0].n };`,
+    );
+
+  it("sets up the course and its projects", async () => {
+    teacher = await createAccount(cluster, {
+      home_bay_id: SEED,
+      name: "silent-teacher",
+    });
+    teacher.client = await client(teacher);
+    teacher.project = await createProject(teacher.client, "course");
+    student = await createAccount(cluster, {
+      home_bay_id: ATTACHED,
+      name: "silent-student",
+    });
+    student.client = await client(student);
+    student.project = await createProject(student.client, "student");
+    deleted = await createProject(student.client, "deleted");
+    unrelated = await createProject(student.client, "unrelated");
+    // Link the projects to the course, as the course tooling does.
+    await runInBay(
+      cluster,
+      ATTACHED,
+      `const getPool = require("@cocalc/database/pool").default;
+       await getPool().query(
+         "UPDATE projects SET course=$2::jsonb WHERE project_id=ANY($1::uuid[])",
+         [${JSON.stringify([student.project, deleted])}, JSON.stringify({ project_id: ${JSON.stringify(teacher.project)}, path: ${JSON.stringify(course_path)}, type: "student" })]);
+       await getPool().query(
+         "UPDATE projects SET deleted=TRUE WHERE project_id=$1",
+         [${JSON.stringify(deleted)}]);`,
+    );
+    assert.equal(await owningBay(student.project), ATTACHED);
+  });
+
+  it("says that a project couldn't be checked, and starts no configure run", async () => {
+    let access;
+    let error;
+    cluster.signal(ATTACHED, "SIGSTOP");
+    try {
+      access = await ensure([student.project, missing]);
+      await reconfigure().catch((err) => (error = err));
+    } finally {
+      cluster.signal(ATTACHED, "SIGCONT");
+    }
+    assert.deepEqual(
+      access.map((result) => result.reason),
+      ["unchecked", "unchecked"],
+      JSON.stringify(access),
+    );
+    assert.match(`${error}`, /couldn't be checked, so nothing was changed/);
+    assert.deepEqual(await onSeed(), { projects: 0, runs: 0 });
+  });
+
+  it("tells missing, deleted and inaccessible projects apart once the bay answers", async () => {
+    const results = await eventually(
+      async () => {
+        const rows = await ensure([
+          student.project,
+          missing,
+          deleted,
+          unrelated,
+        ]);
+        return rows.every((row) => row.reason !== "unchecked") && rows;
+      },
+      { timeoutMs: 120_000, what: "the attached bay to answer again" },
+    );
+    const [existing, gone, softDeleted, other] = results;
+    assert.equal(existing.error, undefined, JSON.stringify(existing));
+    assert.equal(gone.reason, "not-found", JSON.stringify(gone));
+    assert.equal(softDeleted.reason, "deleted", JSON.stringify(softDeleted));
+    assert.ok(other.error, "an error for a project outside the course");
+    assert.equal(other.reason, undefined, JSON.stringify(other));
+  });
+
+  it("configures the same project once the bay answers", async () => {
+    const { op_id } = await reconfigure();
+    const op = await eventually(
+      async () => {
+        const seen = await teacher.client.call(
+          "projects.getCourseReconfigureOperation",
+          { course_project_id: teacher.project, op_id },
+        );
+        return ["succeeded", "failed"].includes(seen?.status) && seen;
+      },
+      { timeoutMs: 60_000, what: "the reconfiguration to finish" },
+    );
+    assert.equal(op.status, "succeeded", JSON.stringify(op.result));
+    assert.equal(op.result.items[0].project_id, student.project);
+    assert.notEqual(op.result.items[0].created, true);
+    assert.deepEqual(await onSeed(), { projects: 0, runs: 1 });
+  });
+});
+
 describe("course collections across bays", () => {
   // bob's project, on the attached bay, is the course; alice, a collaborator
   // homed on the seed, schedules a collection of a student project. The

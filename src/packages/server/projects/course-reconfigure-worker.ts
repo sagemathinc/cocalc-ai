@@ -24,7 +24,11 @@ import { mapParallelLimit } from "@cocalc/util/async-utils";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import { getClusterAccountById } from "@cocalc/server/inter-bay/accounts";
-import { resolveProjectBay } from "@cocalc/server/inter-bay/directory";
+import {
+  PROJECT_NOT_CHECKED,
+  resolveProjectBay,
+  resolveProjectBayStrict,
+} from "@cocalc/server/inter-bay/directory";
 import {
   claimLroOps,
   getLro,
@@ -381,11 +385,17 @@ function buildReconcileRequest({
   };
 }
 
+// The bay of each project that exists. `unchecked` are those that weren't
+// found while some bay didn't answer: they may exist, so they must not be
+// created or taken for gone. That doesn't matter for `newIds`, which this
+// operation allocated itself and creates on this bay.
 async function resolveCourseManagedProjectBays(
   projectIds: string[],
-): Promise<Map<string, string>> {
+  newIds: Set<string>,
+): Promise<{ projectBays: Map<string, string>; unchecked: Set<string> }> {
   const ids = [...new Set(projectIds)];
-  if (ids.length === 0) return new Map();
+  const unchecked = new Set<string>();
+  if (ids.length === 0) return { projectBays: new Map(), unchecked };
   const localBayId = getConfiguredBayId();
   const { rows } = await getPool().query<{
     project_id: string;
@@ -401,11 +411,24 @@ async function resolveCourseManagedProjectBays(
   const missing = ids.filter((project_id) => !result.has(project_id));
   await Promise.all(
     missing.map(async (project_id) => {
-      const ownership = await resolveProjectBay(project_id);
-      if (ownership) result.set(project_id, ownership.bay_id);
+      if (newIds.has(project_id)) {
+        const ownership = await resolveProjectBay(project_id);
+        if (ownership) result.set(project_id, ownership.bay_id);
+        return;
+      }
+      try {
+        const ownership = await resolveProjectBayStrict(project_id);
+        if (ownership) result.set(project_id, ownership.bay_id);
+      } catch (err) {
+        logger.warn("unable to check a course project", {
+          project_id,
+          err: `${err}`,
+        });
+        unchecked.add(project_id);
+      }
     }),
   );
-  return result;
+  return { projectBays: result, unchecked };
 }
 
 async function getCourseManagedProjectStatesByBay(
@@ -547,10 +570,13 @@ function buildInitialResults(
     ["nbgrader", input.settings.nbgrader_project_id],
   ] as const;
   const studentProjectIds = new Set(
-    input.students.map((student) => student.project_id),
+    input.students.map((student) => student.project_id.toLowerCase()),
   );
-  for (const [type, project_id] of extras) {
-    if (!project_id || project_id === input.course_project_id) continue;
+  for (const [type, extra_project_id] of extras) {
+    const project_id = extra_project_id?.toLowerCase();
+    if (!project_id || project_id === input.course_project_id.toLowerCase()) {
+      continue;
+    }
     if (studentProjectIds.has(project_id)) continue;
     const key = `${type}:${project_id}`;
     results.push(
@@ -629,9 +655,21 @@ async function handleCourseReconfigureOpUnlocked(
       result.error = `${err}`;
     }
   }
-  const projectBays = await resolveCourseManagedProjectBays(
+  const { projectBays, unchecked } = await resolveCourseManagedProjectBays(
     [...requestsByKey.values()].map(({ project_id }) => project_id),
+    new Set(
+      input.students
+        .filter((student) => student.create)
+        .map((student) => student.project_id),
+    ),
   );
+  for (const result of results) {
+    const request = requestsByKey.get(result.key);
+    if (!request || !unchecked.has(request.project_id)) continue;
+    requestsByKey.delete(result.key);
+    result.status = "failed";
+    result.error = PROJECT_NOT_CHECKED;
+  }
   const projectStates = await getCourseManagedProjectStatesByBay(projectBays);
   for (const result of results) {
     const request = requestsByKey.get(result.key);

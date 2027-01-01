@@ -434,6 +434,7 @@ import {
   resolveHostBayAcrossCluster,
   resolveHostBayDirect,
   resolveProjectBayAcrossCluster,
+  resolveProjectBayAcrossClusterStrict,
   resolveProjectBayDirect,
 } from "@cocalc/server/inter-bay/directory";
 import {
@@ -1114,6 +1115,9 @@ async function startDirectoryService(): Promise<void> {
   const impl: InterBayDirectoryApi = {
     resolveProjectBay: async ({ project_id }) =>
       await resolveProjectBayDirect(`${project_id ?? ""}`),
+    resolveProjectBayStrict: async () => {
+      throw new Error("strict project directory is global-only");
+    },
     resolveHostBay: async ({ host_id, include_deleted }) =>
       await resolveHostBayDirect(`${host_id ?? ""}`, {
         include_deleted: !!include_deleted,
@@ -1148,6 +1152,8 @@ async function startDirectoryService(): Promise<void> {
       impl: {
         resolveProjectBay: async ({ project_id }) =>
           await resolveProjectBayAcrossCluster(`${project_id ?? ""}`),
+        resolveProjectBayStrict: async ({ project_id }) =>
+          await resolveProjectBayAcrossClusterStrict(`${project_id ?? ""}`),
         resolveHostBay: async ({ host_id, include_deleted }) =>
           await resolveHostBayAcrossCluster(`${host_id ?? ""}`, {
             include_deleted: !!include_deleted,
