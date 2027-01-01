@@ -14,6 +14,7 @@ import { markdown_to_html } from "@cocalc/frontend/markdown";
 import { setProjectRootfsImage } from "@cocalc/frontend/rootfs/manifest";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type {
+  CourseManagerAccessResult,
   CourseReconfigureItemResult,
   CourseReconfigureRequest,
   ProjectCollabInviteRow,
@@ -47,6 +48,11 @@ import {
 export const MAX_PARALLEL_TASKS = 5;
 
 const MAX_LISTED_FAILURES = 20;
+
+// Without the "Error: " in front, for use inside a sentence.
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : `${err}`;
+}
 
 export const RESEND_INVITE_BEFORE = days_ago(RESEND_INVITE_INTERVAL_DAYS);
 
@@ -131,23 +137,44 @@ export class StudentProjectsActions {
     }
   };
 
-  // True if the hub is certain that nobody can use this project, because it
-  // doesn't exist or is deleted.  Throws if the hub couldn't be asked or
-  // couldn't check.  False says nothing about our own access to the project.
-  private course_project_is_gone = async (
-    project_id: string,
-  ): Promise<boolean> => {
+  // Which of these projects the hub is certain that nobody can use, because
+  // they don't exist or are deleted.  Throws, saying which project it is about,
+  // unless there is a clear answer for every one of them: an error without such
+  // a reason says nothing about who can use the project.
+  private find_gone_projects = async (
+    projects: { project_id: string; label: string }[],
+  ): Promise<Set<string>> => {
+    const gone = new Set<string>();
+    if (projects.length === 0) return gone;
     const store = this.get_store();
-    const [result] =
-      await webapp_client.project_collaborators.ensure_course_manager_access({
-        course_project_id: store.get("course_project_id"),
-        course_path: store.get("course_filename"),
-        project_ids: [project_id],
-      });
-    if (result == null || result.reason === "unchecked") {
-      throw Error(result?.error ?? "project was not checked");
+    let results: CourseManagerAccessResult[];
+    try {
+      results =
+        await webapp_client.project_collaborators.ensure_course_manager_access({
+          course_project_id: store.get("course_project_id"),
+          course_path: store.get("course_filename"),
+          project_ids: projects.map(({ project_id }) => project_id),
+        });
+    } catch (err) {
+      const labels = projects.map(({ label }) => label).join(" and ");
+      throw Error(`${labels} couldn't be checked; try again (${err})`);
     }
-    return result.reason === "not-found" || result.reason === "deleted";
+    for (const { project_id, label } of projects) {
+      const result = results?.find(
+        (result) => result.project_id === project_id,
+      );
+      if (result == null || result.reason === "unchecked") {
+        throw Error(`${label} couldn't be checked; try again`);
+      }
+      if (result.reason === "not-found" || result.reason === "deleted") {
+        gone.add(project_id);
+      } else if (result.error || result.reason) {
+        throw Error(
+          `${label} can't be used by this course: ${result.error ?? result.reason}`,
+        );
+      }
+    }
+    return gone;
   };
 
   get_student_project_rootfs = async (): Promise<
@@ -1511,43 +1538,65 @@ export class StudentProjectsActions {
     const account_id = student.get("account_id");
     const project_id = student.get("project_id");
     const projects = redux.getActions("projects");
+    const own = project_id
+      ? { project_id, label: "the student's project" }
+      : undefined;
+    const shared =
+      account_id && shared_id
+        ? { project_id: shared_id, label: "the shared project" }
+        : undefined;
     // A course copied from another site can list projects that don't exist
     // here.  Nobody can use those, or deleted ones, so there is nothing to
     // remove.  Anything else that goes wrong throws, and then the student must
-    // stay in the course, since they may still be in the project.
-    if (project_id && !(await this.course_project_is_gone(project_id))) {
-      const invites = await this.get_course_invites({
-        student_id: student.get("student_id"),
-        student_project_id: project_id,
-        email_address: student.get("email_address"),
-        status: "pending",
-      });
-      await awaitMap(invites, MAX_PARALLEL_TASKS, async (invite) => {
-        await webapp_client.project_collaborators.respond_invite({
-          invite_id: invite.invite_id,
-          project_id,
-          action: "revoke",
-        });
-      });
-      if (account_id) {
-        // remove them from their project
-        await projects.remove_collaborator(project_id, account_id, {
-          throw_error: true,
-        });
-      }
+    // stay in the course, since they may still be in a project.  Check both
+    // projects before changing anything in either.
+    let gone: Set<string>;
+    try {
+      gone = await this.find_gone_projects(
+        [own, shared].filter((project) => project != null),
+      );
+    } catch (err) {
+      throw Error(
+        `${errorText(err)}. The student is still in the course, and was not removed from any project.`,
+      );
     }
-    if (account_id && shared_id) {
-      // remove them from shared project
+    const change = async (label: string, f: () => Promise<void>) => {
       try {
-        await projects.remove_collaborator(shared_id, account_id, {
+        await f();
+      } catch (err) {
+        throw Error(
+          `removing the student from ${label} failed: ${errorText(err)}. The student is still listed in the course, but earlier changes may have been made: their invitation may be revoked, and they may be removed from another project. Try again.`,
+        );
+      }
+    };
+    if (own != null && !gone.has(own.project_id)) {
+      await change(own.label, async () => {
+        const invites = await this.get_course_invites({
+          student_id: student.get("student_id"),
+          student_project_id: own.project_id,
+          email_address: student.get("email_address"),
+          status: "pending",
+        });
+        await awaitMap(invites, MAX_PARALLEL_TASKS, async (invite) => {
+          await webapp_client.project_collaborators.respond_invite({
+            invite_id: invite.invite_id,
+            project_id: own.project_id,
+            action: "revoke",
+          });
+        });
+        if (account_id) {
+          await projects.remove_collaborator(own.project_id, account_id, {
+            throw_error: true,
+          });
+        }
+      });
+    }
+    if (shared != null && account_id && !gone.has(shared.project_id)) {
+      await change(shared.label, async () => {
+        await projects.remove_collaborator(shared.project_id, account_id, {
           throw_error: true,
         });
-      } catch (err) {
-        const gone = await this.course_project_is_gone(shared_id).catch(
-          () => false,
-        );
-        if (!gone) throw err;
-      }
+      });
     }
   };
 }

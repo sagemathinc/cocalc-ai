@@ -109,7 +109,7 @@ describe("StudentProjectsActions.removeFromAllStudentProjects", () => {
     expect(ensureCourseManagerAccessMock).toHaveBeenCalledWith({
       course_path: "class.course",
       course_project_id: "course-project",
-      project_ids: ["student-project"],
+      project_ids: ["student-project", "shared-project"],
     });
     expect(listInvitesMock).toHaveBeenCalledWith({
       direction: "outbound",

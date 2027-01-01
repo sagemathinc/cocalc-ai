@@ -68,6 +68,15 @@ import { StudentProjectsActions } from "./actions";
 
 const REFUSED = "user must be a collaborator on project";
 
+const pendingInvite = {
+  invite_id: "invite",
+  project_id: "p1",
+  status: "pending",
+  invite_source: "email",
+  scope: "course_student",
+  context: { student_id: "s1" },
+};
+
 // Reasons by project id, as the hub gives them.
 let reasons: Record<string, "not-found" | "deleted" | "unchecked">;
 let refused: Set<string>;
@@ -196,14 +205,24 @@ describe("removing a student from a course", () => {
     expect(course.errors()).toEqual([]);
   });
 
-  it.each(["p1", "shared"])(
-    "keeps them in the roster, with one message, if the removal from %s is refused",
-    async (project_id) => {
+  it.each([
+    ["p1", "the student's project", ["p1"]],
+    ["shared", "the shared project", ["p1", "shared"]],
+  ])(
+    "keeps them in the roster, and says what happened, if the removal from %s is refused",
+    async (project_id, label, tried) => {
       refused.add(project_id);
       const course = setup({ s1: { project_id: "p1" } });
       await course.students.delete_student("s1");
+      expect(remove.mock.calls.map(([opts]) => opts.project_id)).toEqual(tried);
       expect(course.removedFromRoster()).toEqual([]);
-      expect(course.errors()).toEqual([expect.stringContaining(REFUSED)]);
+      expect(course.errors()).toHaveLength(1);
+      const [error] = course.errors();
+      expect(error).toContain(
+        `removing the student from ${label} failed: ${REFUSED}`,
+      );
+      expect(error).toContain("still listed in the course");
+      expect(error).toContain("earlier changes may have been made");
       expect(alertMessage).not.toHaveBeenCalled();
     },
   );
@@ -221,20 +240,102 @@ describe("removing a student from a course", () => {
     expect(alertMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps them in the roster if the check times out, although all else would work", async () => {
-    ensureAccess.mockRejectedValue(Error("timeout"));
-    const course = setup({ s1: { project_id: "p1" } });
-    await course.students.delete_student("s1");
-    expect(course.removedFromRoster()).toEqual([]);
-    expect(course.errors()).toEqual([expect.stringContaining("timeout")]);
+  // All later calls would work here, and there is an invite to revoke.
+  describe.each([
+    ["p1", "the student's project"],
+    ["shared", "the shared project"],
+  ])("without a clear answer about %s", (project_id, label) => {
+    const error = (error: string, reason?: string) => () => [
+      { project_id, added_account_ids: [], error, reason },
+    ];
+    it.each<[string, () => any, string]>([
+      ["it's unchecked", error("x", "unchecked"), "couldn't be checked"],
+      [
+        "it belongs to another course",
+        error("project belongs to a different course project"),
+        "belongs to a different course project",
+      ],
+      [
+        "an old hub didn't find it",
+        error("project not found"),
+        "project not found",
+      ],
+      [
+        "an old hub didn't check it",
+        error("project was not checked"),
+        "project was not checked",
+      ],
+      ["the reason is unknown", error("x", "something-new"), "can't be used"],
+      ["there is no answer for it", () => [], "couldn't be checked"],
+      [
+        "the answer is for another project",
+        () => [{ project_id: "other", added_account_ids: [] }],
+        "couldn't be checked",
+      ],
+      [
+        "the check times out",
+        () => {
+          throw Error("timeout");
+        },
+        "couldn't be checked; try again (Error: timeout)",
+      ],
+    ])(
+      "revokes and removes nothing, and keeps them in the roster: %s",
+      async (_, answer, message) => {
+        listInvites.mockResolvedValue([pendingInvite]);
+        ensureAccess.mockImplementation(async ({ project_ids }) => [
+          ...project_ids
+            .filter((id: string) => id !== project_id)
+            .map((id: string) => ({ project_id: id, added_account_ids: [] })),
+          ...answer(),
+        ]);
+        const course = setup({ s1: { project_id: "p1" } });
+        await course.students.delete_student("s1");
+        expect(respondInvite).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        expect(course.removedFromRoster()).toEqual([]);
+        expect(course.errors()).toEqual([expect.stringContaining(message)]);
+        expect(course.errors()[0]).toContain(label);
+        expect(course.errors()[0]).toContain("not removed from any project");
+      },
+    );
   });
 
-  it("keeps them in the roster if the project couldn't be checked", async () => {
-    reasons.p1 = "unchecked";
+  it("revokes the invite of a student who never accepted it", async () => {
+    listInvites.mockResolvedValue([pendingInvite]);
     const course = setup({ s1: { project_id: "p1" } });
     await course.students.delete_student("s1");
-    expect(course.removedFromRoster()).toEqual([]);
-    expect(course.errors()).toHaveLength(1);
+    expect(respondInvite.mock.calls).toEqual([
+      [{ invite_id: "invite", project_id: "p1", action: "revoke" }],
+    ]);
+    expect(course.removedFromRoster()).toEqual(["s1"]);
+    expect(course.errors()).toEqual([]);
+  });
+
+  it("counts as done when the hub removed them, but the list of projects doesn't catch up", async () => {
+    asyncQuery.mockResolvedValue({
+      query: {
+        account_project_index: [
+          { users_summary: { "s1-account": { group: "collaborator" } } },
+        ],
+      },
+    });
+    jest.useFakeTimers();
+    try {
+      const course = setup({ s1: { project_id: "p1" } });
+      const done = course.students.delete_student("s1");
+      await jest.advanceTimersByTimeAsync(60_000);
+      await done;
+      expect(remove.mock.calls.map(([opts]) => opts.project_id)).toEqual([
+        "p1",
+        "shared",
+      ]);
+      expect(course.removedFromRoster()).toEqual(["s1"]);
+      expect(course.errors()).toEqual([]);
+      expect(alertMessage).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it.each(["not-found", "deleted"] as const)(
@@ -259,17 +360,9 @@ describe("removing a student from a course", () => {
     refused.add("shared");
     const course = setup({ s1: { project_id: "p1" } });
     await course.students.delete_student("s1");
+    expect(remove.mock.calls.map(([opts]) => opts.project_id)).toEqual(["p1"]);
     expect(course.removedFromRoster()).toEqual(["s1"]);
     expect(course.errors()).toEqual([]);
-  });
-
-  it("keeps them in the roster if the shared project couldn't be checked", async () => {
-    reasons.shared = "unchecked";
-    refused.add("shared");
-    const course = setup({ s1: { project_id: "p1" } });
-    await course.students.delete_student("s1");
-    expect(course.removedFromRoster()).toEqual([]);
-    expect(course.errors()).toEqual([expect.stringContaining(REFUSED)]);
   });
 });
 
