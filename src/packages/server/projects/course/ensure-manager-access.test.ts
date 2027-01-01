@@ -47,7 +47,7 @@ describe("course manager access to projects that can't be used", () => {
   async function project({
     course = course_project_id,
     deleted,
-  }: { course?: string; deleted?: boolean } = {}) {
+  }: { course?: string | null; deleted?: boolean } = {}) {
     const project_id = uuid();
     await getPool().query(
       `INSERT INTO projects(project_id,users,course,deleted)
@@ -55,7 +55,10 @@ describe("course manager access to projects that can't be used", () => {
       [
         project_id,
         JSON.stringify({ [owner]: { group: "owner" } }),
-        JSON.stringify({ type: "student", project_id: course }),
+        JSON.stringify({
+          type: "student",
+          ...(course == null ? undefined : { project_id: course }),
+        }),
         deleted ?? null,
       ],
     );
@@ -160,9 +163,28 @@ describe("course manager access to projects that can't be used", () => {
     expect(await usersOf(project_id)).toEqual([owner]);
   });
 
-  it("gives an error but no reason for another course's project", async () => {
-    const result = await ensure(await project({ course: uuid() }));
-    expect(result.error).toContain("different course");
-    expect(result.reason).toBeUndefined();
+  it("says that a project belongs to another course, and adds nobody to it", async () => {
+    const project_id = await project({ course: uuid() });
+    expect(await ensure(project_id)).toEqual({
+      project_id,
+      added_account_ids: [],
+      error: "project belongs to a different course project",
+      reason: "other-course",
+    });
+    expect(await usersOf(project_id)).toEqual([owner]);
   });
+
+  it.each([
+    ["no project id", null],
+    ["an invalid project id", "not-an-id"],
+  ])(
+    "doesn't take a course link with %s for another course's",
+    async (_, course) => {
+      const project_id = await project({ course });
+      const result = await ensure(project_id);
+      expect(result.error).toContain("not marked as belonging to a course");
+      expect(result.reason).toBeUndefined();
+      expect(await usersOf(project_id)).toEqual([owner]);
+    },
+  );
 });

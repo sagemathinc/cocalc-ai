@@ -13,6 +13,7 @@ import { publishProjectAccountFeedEventsBestEffort } from "@cocalc/server/accoun
 import { PROJECT_NOT_CHECKED } from "@cocalc/server/inter-bay/directory";
 import { syncProjectUsersOnHost } from "@cocalc/server/project-host/control";
 import { isValidUUID } from "@cocalc/util/misc";
+import { belongsToOtherCourse, linkedCourseProjectId } from "./course-link";
 import { setProjectMembershipAuditContext } from "@cocalc/database/postgres/schema/project-membership-audit";
 
 const logger = getLogger("projects:course:ensure-manager-access");
@@ -84,18 +85,21 @@ function validateCourseLink({
 }: {
   course: ProjectRow["course"];
   course_project_id: string;
-}): string | undefined {
-  if (course == null || typeof course !== "object") {
-    return "project is not marked as belonging to a course";
+}): Pick<CourseManagerAccessResult, "error" | "reason"> | undefined {
+  if (linkedCourseProjectId(course) == null) {
+    return {
+      error:
+        "project is not marked as belonging to a course. Run 'Reconfigure all Projects', then try again.",
+    };
   }
-  if (
-    `${course.project_id ?? ""}`.toLowerCase() !==
-    course_project_id.toLowerCase()
-  ) {
-    return "project belongs to a different course project";
+  if (belongsToOtherCourse(course, course_project_id)) {
+    return {
+      error: "project belongs to a different course project",
+      reason: "other-course",
+    };
   }
-  if (course.type != null && !COURSE_PROJECT_TYPES.has(`${course.type}`)) {
-    return "project is not a managed course project";
+  if (course?.type != null && !COURSE_PROJECT_TYPES.has(`${course.type}`)) {
+    return { error: "project is not a managed course project" };
   }
   return;
 }
@@ -235,12 +239,12 @@ export async function ensureCourseManagerAccessLocal({
       });
       continue;
     }
-    const error = validateCourseLink({
+    const problem = validateCourseLink({
       course: row.course,
       course_project_id,
     });
-    if (error) {
-      results.push({ project_id, added_account_ids: [], error });
+    if (problem) {
+      results.push({ project_id, added_account_ids: [], ...problem });
       continue;
     }
 
