@@ -93,6 +93,7 @@ describe("StudentsActions.add_students", () => {
       set_activity: () => 1,
       set_error: jest.fn(),
       replace_error: jest.fn(),
+      is_error_shown: () => false,
       redux: reduxWithCourseManagers(),
       student_projects: {
         configure_all_projects: configureAllProjects,
@@ -145,6 +146,7 @@ describe("StudentsActions.add_students", () => {
       set_activity: () => 1,
       set_error: jest.fn(),
       replace_error: jest.fn(),
+      is_error_shown: () => false,
       redux: reduxWithCourseManagers(),
       student_projects: {
         configure_all_projects: jest.fn(async () => undefined),
@@ -273,9 +275,13 @@ describe("StudentsActions.add_students", () => {
       });
     });
     const courseActions = {
-      get_store: () => ({ get_student: () => student }),
+      get_store: () => ({
+        get_student_name: () => "A Student",
+        get_student: () => student,
+      }),
       set,
       replace_error: jest.fn(),
+      is_error_shown: () => false,
       student_projects: { removeFromAllStudentProjects },
     };
     const actions = new StudentsActions(courseActions as any);
@@ -298,6 +304,7 @@ describe("StudentsActions.add_students", () => {
       }),
       set,
       replace_error: setError,
+      is_error_shown: () => false,
       student_projects: {
         removeFromAllStudentProjects: jest.fn(async () => {
           throw cleanupError;
@@ -334,6 +341,7 @@ describe("StudentsActions.add_students", () => {
       }),
       set,
       replace_error: jest.fn(),
+      is_error_shown: () => false,
       student_projects: {
         configure_all_projects: configureAllProjects,
         removeFromAllStudentProjects,
@@ -369,6 +377,7 @@ describe("StudentsActions.add_students", () => {
       }),
       set,
       replace_error: setError,
+      is_error_shown: () => false,
       student_projects: {
         configure_all_projects: jest.fn(async () => undefined),
         removeFromAllStudentProjects: jest.fn(async () => {
@@ -408,6 +417,7 @@ describe("StudentsActions.add_students", () => {
       }),
       set,
       replace_error: setError,
+      is_error_shown: () => false,
       student_projects: {
         configure_all_projects: configureAllProjects,
         removeFromAllStudentProjects: jest.fn(async (student) => {

@@ -30,49 +30,69 @@ import { Map as iMap } from "immutable";
 
 const STUDENT_STATUS_UPDATE_MS = 60 * 1000;
 const MANAGER_EMAIL_CHECK_BATCH_SIZE = 40;
+const MAX_LISTED_NAMES = 20;
+
+type NamedRemoval = StudentRemoval & { name: string };
+
+interface RemovalFailure {
+  name: string;
+  error: string;
+  deleted: boolean; // off the list before
+}
+
+// "A, B and C", or the first ones "and N more".
+function listNames(removals: NamedRemoval[]): string {
+  const names = removals
+    .map(({ name }) => name)
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, MAX_LISTED_NAMES);
+  const more = removals.length - names.length;
+  const last = more > 0 ? `${more} more` : names.pop();
+  return names.length > 0 ? `${names.join(", ")} and ${last}` : `${last}`;
+}
 
 // What the instructor must know after removing students who still have a
 // project: because they own it, or because it belongs to another course, as
 // after copying a course file.  Undefined if there is nothing to say.
 function removalNotice(
-  removals: StudentRemoval[],
+  removals: NamedRemoval[],
   someFailed: boolean,
 ): string | undefined {
-  const owners = removals.filter(({ own }) => own === "owner").length;
-  const sharedOwners = removals.filter(
-    ({ shared }) => shared === "owner",
-  ).length;
-  const own = removals.filter(({ own }) => own === "other-course");
-  const shared = removals.some(({ shared }) => shared === "other-course");
+  const owners = removals.filter(({ own }) => own === "owner");
+  const sharedOwners = removals.filter(({ shared }) => shared === "owner");
+  const otherCourse = removals.filter(({ own }) => own === "other-course");
   const notice: string[] = [];
-  if (owners > 0) {
+  if (owners.length > 0) {
     notice.push(
-      owners === 1
-        ? "This student owns their project. The student was removed from this course's list, but still owns that project and can use it."
-        : `${owners} students own their projects. They were removed from this course's list, but still own those projects and can use them.`,
+      owners.length === 1
+        ? `${listNames(owners)} owns their project. They were removed from this course's list, but still own that project and can use it.`
+        : `These students own their projects: ${listNames(owners)}. They were removed from this course's list, but still own those projects and can use them.`,
     );
   }
-  if (sharedOwners > 0) {
+  if (sharedOwners.length > 0) {
     notice.push(
-      `${sharedOwners === 1 ? "A student who owns" : `${sharedOwners} students who own`} this course's shared project can't be removed from it, and can still use it.`,
+      `${listNames(sharedOwners)} ${sharedOwners.length === 1 ? "owns" : "own"} this course's shared project. They can't be removed from it, and can still use it.`,
     );
   }
-  if (own.length > 0) {
+  if (otherCourse.length > 0) {
     notice.push(
-      own.length === 1
-        ? "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project."
-        : `The projects of ${own.length} students belong to another course. They were removed from this course's list. Nothing was changed in those projects.`,
+      otherCourse.length === 1
+        ? `The project of ${listNames(otherCourse)} belongs to another course. They were removed from this course's list. Nothing was changed in that project.`
+        : `The projects of these students belong to another course: ${listNames(otherCourse)}. They were removed from this course's list. Nothing was changed in those projects.`,
     );
     if (removals.some(({ shared }) => shared === "removed")) {
-      // somebody whose removal failed may still be in it
+      const removed =
+        "students who were removed from this course's list were also removed from its shared project, if they had access to it.";
       notice.push(
-        someFailed || sharedOwners > 0
-          ? "The other students who were removed from this course's list were also removed from its shared project, if they had access to it."
-          : "Students with access to this course's shared project were removed from it.",
+        sharedOwners.length > 0
+          ? `Apart from those who own it, the ${removed}`
+          : someFailed // and may still be in it
+            ? `The ${removed}`
+            : "Students with access to this course's shared project were removed from it.",
       );
     }
   }
-  if (shared) {
+  if (removals.some(({ shared }) => shared === "other-course")) {
     notice.push(
       "The shared project belongs to another course. Nobody was removed from it.",
     );
@@ -90,8 +110,8 @@ export class StudentsActions {
   private course_actions: CourseActions;
   private updateInterval?;
   private acceptedInviteAccountsRepaired = false;
-  // by student_id, with the student's name in front
-  private removalFailures = new Map<string, string>();
+  // What the error about them says, by student_id.
+  private removalFailures = new Map<string, RemovalFailure>();
 
   constructor(course_actions: CourseActions) {
     this.course_actions = course_actions;
@@ -251,6 +271,8 @@ export class StudentsActions {
     // We always remove any deleted student from all student projects and the
     // shared project when they are deleted, since this best aligns with
     // user expectations.  We do this, even if "allow collaborators" is enabled.
+    // Take the name now: the page can be closed before this is done.
+    const name = store.get_student_name(student_id);
     let removal: StudentRemoval;
     try {
       removal =
@@ -258,37 +280,59 @@ export class StudentsActions {
           student,
         );
     } catch (err) {
-      this.addRemovalFailure(student_id, err);
-      this.showRemovalFailures();
+      const failure = {
+        name,
+        error: errorText(err),
+        deleted: !!student.get("deleted"),
+      };
+      this.showRemovalFailures(store, [], [[student_id, failure]]);
       return;
     }
     this.doDeleteStudent(student, noTrash);
-    this.removalFailures.delete(student_id);
-    this.showRemovalFailures();
-    this.showRemovalNotice([removal]);
+    this.showRemovalFailures(store, [student_id], []);
+    this.showRemovalNotice([{ ...removal, name }]);
   }
 
-  private addRemovalFailure = (student_id: string, err: unknown): void => {
-    const name = this.get_store().get_student_name(student_id);
-    this.removalFailures.set(student_id, `${name}: ${errorText(err)}`);
-  };
-
-  // One error for all students who couldn't be removed.  Somebody who was
-  // removed since then is no longer in it, and it goes when nobody is left.
-  private showRemovalFailures = (): void => {
-    const failures = [...this.removalFailures.values()];
-    const n = failures.length;
+  // One error for all students who couldn't be removed.  It loses those who are
+  // removed later, here or elsewhere, and goes when nobody is left.  Once the
+  // instructor has closed it, the failures in it don't come back.
+  private showRemovalFailures = (
+    store: CourseStore,
+    removed: string[],
+    failed: [string, RemovalFailure][],
+  ): void => {
+    const failures = this.removalFailures;
+    if (!this.course_actions.is_error_shown("remove-students")) {
+      failures.clear();
+    }
+    for (const [student_id, { deleted }] of [...failures]) {
+      // What the error says is only true while this is as it was.
+      const student = store.get_student(student_id);
+      if (student == null || !!student.get("deleted") !== deleted) {
+        failures.delete(student_id);
+      }
+    }
+    for (const student_id of removed) {
+      failures.delete(student_id);
+    }
+    for (const [student_id, failure] of failed) {
+      failures.set(student_id, failure);
+    }
+    const n = failures.size;
+    const listed = [...failures.values()]
+      .map(({ name, error }) => `${name}: ${error}`)
+      .join("; ");
     this.course_actions.replace_error(
       "remove-students",
       n === 0
         ? ""
-        : `Error deleting ${n} student${n === 1 ? "" : "s"} - ${failures.join("; ")}`,
+        : `Error deleting ${n} student${n === 1 ? "" : "s"} - ${listed}`,
     );
   };
 
   // Stays until it is closed.
   private showRemovalNotice = (
-    removals: StudentRemoval[],
+    removals: NamedRemoval[],
     someFailed = false,
   ): void => {
     const message = removalNotice(removals, someFailed);
@@ -313,35 +357,47 @@ export class StudentsActions {
   deleteAllStudents = async (noTrash = false): Promise<void> => {
     const store = this.get_store();
     const students = store.get_students().valueSeq().toArray();
-    let failed = false;
-    const removals: StudentRemoval[] = [];
-    let deleted = 0;
+    // Take the names now: the page can be closed before this is done.
+    const names = new Map<string, string>(
+      students.map((student) => {
+        const student_id = student.get("student_id");
+        return [student_id, store.get_student_name(student_id)];
+      }),
+    );
+    const failures: [string, RemovalFailure][] = [];
+    const removals: NamedRemoval[] = [];
+    const deleted: string[] = [];
     await map(
       students,
       store.get_copy_parallel(),
       async (student: StudentRecord) => {
+        const student_id = student.get("student_id");
+        const name = names.get(student_id)!;
         try {
           const removal =
             await this.course_actions.student_projects.removeFromAllStudentProjects(
               student,
             );
           this.doDeleteStudent(student, noTrash, false);
-          deleted += 1;
-          this.removalFailures.delete(student.get("student_id"));
+          deleted.push(student_id);
           // Somebody who was removed from the list before is no news.
           if (noTrash || !student.get("deleted")) {
-            removals.push(removal);
+            removals.push({ ...removal, name });
           }
         } catch (err) {
-          failed = true;
-          this.addRemovalFailure(student.get("student_id"), err);
+          failures.push([
+            student_id,
+            { name, error: errorText(err), deleted: !!student.get("deleted") },
+          ]);
         }
       },
     );
-    this.showRemovalFailures();
-    if (deleted > 0) {
+    if (deleted.length > 0) {
       this.course_actions.commit();
-      this.showRemovalNotice(removals, failed);
+    }
+    this.showRemovalFailures(store, deleted, failures);
+    if (deleted.length > 0) {
+      this.showRemovalNotice(removals, failures.length > 0);
       await delay(1); // so store is updated, since it is used by configure
       await this.course_actions.student_projects.configure_all_projects();
     }

@@ -1589,7 +1589,7 @@ export class StudentProjectsActions {
     } catch (err) {
       throw Error(
         deleted
-          ? `${errorText(err)}. The student is no longer in the course, and nothing was changed.`
+          ? `${errorText(err)}. The student is no longer in the course, and was not removed from any project.`
           : `${errorText(err)}. The student is still in the course, and was not removed from any project.`,
       );
     }
