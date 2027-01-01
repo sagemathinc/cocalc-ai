@@ -95,7 +95,9 @@ jest.mock("@cocalc/frontend/project_store", () => ({
 }));
 
 jest.mock("@cocalc/frontend/projects/select-project", () => ({
-  SelectProject: () => <div>Select project</div>,
+  SelectProject: ({ onChange }) => (
+    <button onClick={() => onChange("project-2")}>Select project</button>
+  ),
 }));
 
 jest.mock("../directory-selector", () => ({
@@ -333,4 +335,55 @@ describe("ActionBox copy", () => {
       }),
     );
   });
+
+  it("shows that copying to another project overwrites, and can turn it off", async () => {
+    const copyPathBetweenProjects = jest.fn();
+    const copyActions = {
+      ...actions,
+      save_all_files: jest.fn(async () => {}),
+      copyPaths: jest.fn(),
+      copyPathBetweenProjects,
+    } as any;
+    const { unmount } = renderCopy(copyActions);
+    expect(overwriteBox()).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /Copy 1 Item/i }));
+    await waitFor(() =>
+      expect(copyPathBetweenProjects.mock.calls[0][0].options.force).toBe(true),
+    );
+    unmount();
+
+    renderCopy(copyActions);
+    fireEvent.click(overwriteBox());
+    expect(overwriteBox()).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /Copy 1 Item/i }));
+    await waitFor(() =>
+      expect(copyPathBetweenProjects.mock.calls[1][0].options.force).toBe(
+        false,
+      ),
+    );
+  });
 });
+
+function overwriteBox() {
+  return screen.getByRole("checkbox", { name: /Overwrite existing files/i });
+}
+
+function renderCopy(copyActions) {
+  const result = render(
+    <IntlProvider locale="en">
+      <ActionBox
+        display="modal"
+        file_action="copy"
+        checked_files={ImmutableSet(["/home/user/source/test.ipynb"])}
+        current_path="/home/user/source"
+        project_id="project-1"
+        actions={copyActions}
+      />
+    </IntlProvider>,
+  );
+  const other = screen.queryByRole("button", { name: /different project/i });
+  if (other) fireEvent.click(other);
+  fireEvent.click(screen.getByRole("button", { name: "Select project" }));
+  fireEvent.click(screen.getByRole("button", { name: "Choose target" }));
+  return result;
+}
