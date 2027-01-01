@@ -258,6 +258,15 @@ describe("course reconfiguration LRO admission", () => {
     expect(student.project_id).not.toBe(STUDENT_PROJECT_ID);
   });
 
+  it("keeps a student's project whose id is in capital letters", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const { reconfigureCourseProjects } = await import("./projects");
+    await reconfigureCourseProjects(request(id.toUpperCase()));
+    expect(
+      createLroDetailedMock.mock.calls[0][0].input.students[0],
+    ).toMatchObject({ project_id: id, create: false });
+  });
+
   it("starts nothing when a student's project couldn't be checked", async () => {
     // left out of the result: some bay didn't answer
     resolveProjectBaysMock.mockResolvedValue(new Map());

@@ -23,6 +23,9 @@ export const PROJECT_NOT_CHECKED = "project couldn't be checked; try again";
 const LOCAL_EPOCH = 0;
 const DIRECTORY_FALLBACK_TIMEOUT_MS = 2_000;
 const DIRECTORY_BATCH_FALLBACK_CONCURRENCY = 20;
+// For a whole strict batch: browsers give up on a hub call after 15 s, and
+// then don't get to read which projects couldn't be checked.
+const DIRECTORY_STRICT_BATCH_LIMIT_MS = 10_000;
 
 export async function resolveProjectBay(
   project_id: string,
@@ -81,7 +84,10 @@ export async function resolveProjectBayDirect(
  * result, so the caller can tell "unresolved" from "unknown".
  *
  * With strict, a project that wasn't found while some bay didn't answer is
- * left out in the same way; null means that no bay has it.
+ * left out in the same way; null means that no bay has it. Without a deadline
+ * of its own, the lookup as a whole then gets DIRECTORY_STRICT_BATCH_LIMIT_MS.
+ *
+ * The result has the ids as they were given, whatever their case.
  */
 export async function resolveProjectBays(
   project_ids: string[],
@@ -90,6 +96,9 @@ export async function resolveProjectBays(
   const uniqueProjectIds = Array.from(new Set(project_ids));
   if (uniqueProjectIds.length === 0) {
     return new Map();
+  }
+  if (strict) {
+    deadline ??= Date.now() + DIRECTORY_STRICT_BATCH_LIMIT_MS;
   }
   const defaultBayId = getConfiguredBayId();
   const { rows } = await getPool().query<{
@@ -104,11 +113,15 @@ export async function resolveProjectBays(
     `,
     [uniqueProjectIds, defaultBayId],
   );
+  // The database writes ids in lower case.
+  const localBayIds = new Map(
+    rows.map((row) => [row.project_id, `${row.bay_id ?? ""}`.trim()]),
+  );
   const result = new Map<string, BayOwnership | null>();
-  for (const row of rows) {
-    const bay_id = `${row.bay_id ?? ""}`.trim();
+  for (const project_id of uniqueProjectIds) {
+    const bay_id = localBayIds.get(project_id.toLowerCase());
     if (bay_id) {
-      result.set(row.project_id, { bay_id, epoch: LOCAL_EPOCH });
+      result.set(project_id, { bay_id, epoch: LOCAL_EPOCH });
     }
   }
   const missing = uniqueProjectIds.filter(
@@ -117,20 +130,6 @@ export async function resolveProjectBays(
   // As resolveProjectBay: only ask the directory about projects not found
   // here, so a bay with no fabric credential can still resolve its own.
   if (missing.length === 0) {
-    return result;
-  }
-  if (strict) {
-    await mapParallelLimit(
-      missing,
-      async (project_id) => {
-        try {
-          result.set(project_id, await resolveProjectBayStrict(project_id));
-        } catch {
-          // Not certain: left out.
-        }
-      },
-      DIRECTORY_BATCH_FALLBACK_CONCURRENCY,
-    );
     return result;
   }
   if (deadline == null) {
@@ -164,13 +163,13 @@ export async function resolveProjectBays(
       const timeout = deadline - Date.now();
       if (timeout <= 0) return;
       try {
-        const ownership = await createInterBayDirectoryClient({
-          client,
-          timeout,
-        }).resolveProjectBay({ project_id });
+        const directory = createInterBayDirectoryClient({ client, timeout });
+        const ownership = strict
+          ? await directory.resolveProjectBayStrict({ project_id })
+          : await directory.resolveProjectBay({ project_id });
         result.set(project_id, ownership ?? null);
       } catch {
-        // Unresolved in time: left out.
+        // Unresolved in time, or (strict) not certain: left out.
       }
     },
     DIRECTORY_BATCH_FALLBACK_CONCURRENCY,

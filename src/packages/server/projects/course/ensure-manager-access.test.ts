@@ -3,8 +3,9 @@
  *  License: MS-RSL – see LICENSE.md for details
  */
 
-// What the course page is told about a student project it can't use: only
-// "not-found" and "deleted" mean that nobody can use it.
+// What the course page is told about a student project it can't use. "deleted"
+// means that nobody can use it. Only the directory can say "not-found": a
+// project that it places on this bay and that isn't here may have moved.
 
 import { after, before, getPool } from "@cocalc/server/test";
 import { uuid } from "@cocalc/util/misc";
@@ -18,6 +19,19 @@ jest.mock("@cocalc/server/account/project-feed", () => ({
   __esModule: true,
   publishProjectAccountFeedEventsBestEffort: jest.fn(async () => undefined),
 }));
+
+let beforeWrite: ((db: any) => Promise<unknown>) | undefined;
+jest.mock("@cocalc/database/postgres/project-rehome-fence", () => ({
+  __esModule: true,
+  ...jest.requireActual("@cocalc/database/postgres/project-rehome-fence"),
+  assertProjectNotRehoming: jest.fn(async ({ db }) => {
+    await beforeWrite?.(db);
+  }),
+}));
+
+afterEach(() => {
+  beforeWrite = undefined;
+});
 
 beforeAll(async () => {
   await before({ noConat: true });
@@ -48,15 +62,31 @@ describe("course manager access to projects that can't be used", () => {
     return project_id;
   }
 
-  async function ensure(project_id: string) {
-    const [result] = await ensureCourseManagerAccessLocal({
+  async function ensureAll(
+    project_ids: string[],
+    opts: { course_project_id?: string; manager_account_ids?: string[] } = {},
+  ) {
+    return await ensureCourseManagerAccessLocal({
       account_id: manager,
       course_project_id,
-      project_ids: [project_id],
+      project_ids,
       manager_account_ids: [manager],
       trustedCourseAccess: true,
+      ...opts,
     });
+  }
+
+  async function ensure(project_id: string) {
+    const [result] = await ensureAll([project_id]);
     return result;
+  }
+
+  async function usersOf(project_id: string) {
+    const { rows } = await getPool().query(
+      "SELECT users FROM projects WHERE project_id=$1",
+      [project_id],
+    );
+    return Object.keys(rows[0].users).sort();
   }
 
   it("gives no reason for a project that exists", async () => {
@@ -73,8 +103,50 @@ describe("course manager access to projects that can't be used", () => {
     expect(result.error).toBeUndefined();
   });
 
-  it("says that a project doesn't exist", async () => {
-    expect(await ensure(uuid())).toMatchObject({ reason: "not-found" });
+  it("finds a project by its id in capital letters too, and answers under each id as it was given", async () => {
+    const project_id = await project();
+    const capitals = project_id.toUpperCase();
+    expect(await ensureAll([capitals, project_id])).toEqual([
+      { project_id: capitals, added_account_ids: [manager] },
+      { project_id, added_account_ids: [manager] },
+    ]);
+    expect(await usersOf(project_id)).toEqual([owner, manager].sort());
+  });
+
+  it("also takes the course's and the managers' ids in capital letters", async () => {
+    const project_id = await project();
+    expect(
+      await ensureAll([project_id], {
+        course_project_id: course_project_id.toUpperCase(),
+        manager_account_ids: [manager.toUpperCase()],
+      }),
+    ).toEqual([{ project_id, added_account_ids: [manager] }]);
+    expect(await usersOf(project_id)).toEqual([owner, manager].sort());
+  });
+
+  it("says that a project that isn't here couldn't be checked, not that it doesn't exist", async () => {
+    const project_id = uuid();
+    expect(await ensure(project_id)).toEqual({
+      project_id,
+      added_account_ids: [],
+      error: "project couldn't be checked; try again",
+      reason: "unchecked",
+    });
+  });
+
+  it("adds nobody to a project that is deleted just before the write", async () => {
+    const project_id = await project();
+    beforeWrite = async (db) =>
+      await db.query("UPDATE projects SET deleted=TRUE WHERE project_id=$1", [
+        project_id,
+      ]);
+    expect(await ensure(project_id)).toEqual({
+      project_id,
+      added_account_ids: [],
+      error: "project couldn't be checked; try again",
+      reason: "unchecked",
+    });
+    expect(await usersOf(project_id)).toEqual([owner]);
   });
 
   it("says that a project is deleted, and adds nobody to it", async () => {
@@ -85,11 +157,7 @@ describe("course manager access to projects that can't be used", () => {
       error: "project is deleted",
       reason: "deleted",
     });
-    const { rows } = await getPool().query(
-      "SELECT users FROM projects WHERE project_id=$1",
-      [project_id],
-    );
-    expect(Object.keys(rows[0].users)).toEqual([owner]);
+    expect(await usersOf(project_id)).toEqual([owner]);
   });
 
   it("gives an error but no reason for another course's project", async () => {
