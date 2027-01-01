@@ -92,6 +92,7 @@ describe("StudentsActions.add_students", () => {
       set: jest.fn(),
       set_activity: () => 1,
       set_error: jest.fn(),
+      replace_error: jest.fn(),
       redux: reduxWithCourseManagers(),
       student_projects: {
         configure_all_projects: configureAllProjects,
@@ -143,6 +144,7 @@ describe("StudentsActions.add_students", () => {
       set: jest.fn(),
       set_activity: () => 1,
       set_error: jest.fn(),
+      replace_error: jest.fn(),
       redux: reduxWithCourseManagers(),
       student_projects: {
         configure_all_projects: jest.fn(async () => undefined),
@@ -273,6 +275,7 @@ describe("StudentsActions.add_students", () => {
     const courseActions = {
       get_store: () => ({ get_student: () => student }),
       set,
+      replace_error: jest.fn(),
       student_projects: { removeFromAllStudentProjects },
     };
     const actions = new StudentsActions(courseActions as any);
@@ -289,9 +292,12 @@ describe("StudentsActions.add_students", () => {
     const set = jest.fn();
     const setError = jest.fn();
     const courseActions = {
-      get_store: () => ({ get_student: () => student }),
+      get_store: () => ({
+        get_student: () => student,
+        get_student_name: (student_id) => student_id,
+      }),
       set,
-      set_error: setError,
+      replace_error: setError,
       student_projects: {
         removeFromAllStudentProjects: jest.fn(async () => {
           throw cleanupError;
@@ -303,7 +309,8 @@ describe("StudentsActions.add_students", () => {
     await expect(actions.delete_student("student-1")).resolves.toBeUndefined();
     expect(set).not.toHaveBeenCalled();
     expect(setError).toHaveBeenCalledWith(
-      "Error deleting student - Error: invite cleanup failed",
+      "remove-students",
+      "Error deleting 1 student - student-1: invite cleanup failed",
     );
   });
 
@@ -319,13 +326,14 @@ describe("StudentsActions.add_students", () => {
     const courseActions = {
       commit,
       get_store: () => ({
+        get_student_name: (student_id) => student_id,
         get_copy_parallel: () => 2,
         get_students: () => ({
           valueSeq: () => ({ toArray: () => students }),
         }),
       }),
       set,
-      set_error: jest.fn(),
+      replace_error: jest.fn(),
       student_projects: {
         configure_all_projects: configureAllProjects,
         removeFromAllStudentProjects,
@@ -353,13 +361,14 @@ describe("StudentsActions.add_students", () => {
     const courseActions = {
       commit,
       get_store: () => ({
+        get_student_name: (student_id) => student_id,
         get_copy_parallel: () => 1,
         get_students: () => ({
           valueSeq: () => ({ toArray: () => students }),
         }),
       }),
       set,
-      set_error: setError,
+      replace_error: setError,
       student_projects: {
         configure_all_projects: jest.fn(async () => undefined),
         removeFromAllStudentProjects: jest.fn(async () => {
@@ -374,7 +383,8 @@ describe("StudentsActions.add_students", () => {
     expect(set).not.toHaveBeenCalled();
     expect(commit).not.toHaveBeenCalled();
     expect(setError).toHaveBeenCalledWith(
-      "Error deleting 1 student - student-1: Error: invite cleanup failed",
+      "remove-students",
+      "Error deleting 1 student - student-1: invite cleanup failed",
     );
   });
 
@@ -390,13 +400,14 @@ describe("StudentsActions.add_students", () => {
     const courseActions = {
       commit,
       get_store: () => ({
+        get_student_name: (student_id) => student_id,
         get_copy_parallel: () => 2,
         get_students: () => ({
           valueSeq: () => ({ toArray: () => students }),
         }),
       }),
       set,
-      set_error: setError,
+      replace_error: setError,
       student_projects: {
         configure_all_projects: configureAllProjects,
         removeFromAllStudentProjects: jest.fn(async (student) => {
@@ -426,7 +437,8 @@ describe("StudentsActions.add_students", () => {
     expect(commit).toHaveBeenCalledTimes(1);
     expect(configureAllProjects).toHaveBeenCalledTimes(1);
     expect(setError).toHaveBeenCalledWith(
-      "Error deleting 1 student - student-2: Error: invite cleanup failed",
+      "remove-students",
+      "Error deleting 1 student - student-2: invite cleanup failed",
     );
   });
 
