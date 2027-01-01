@@ -274,6 +274,49 @@ describe("inter-bay directory", () => {
     ).resolves.toEqual(new Map([["proj-2", null]]));
   });
 
+  it("with strict, stops after one limit for all projects and leaves out the rest", async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    let now = 1_000_000;
+    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const timeouts: number[] = [];
+      requestMock.mockImplementation(async (_subject, _mesg, { timeout }) => {
+        timeouts.push(timeout);
+        now += 100;
+        throw new Error("timeout");
+      });
+      const ids = Array.from({ length: 1000 }, (_, i) => `proj-${i}`);
+      const { resolveProjectBays } = await import("./directory");
+      await expect(resolveProjectBays(ids, { strict: true })).resolves.toEqual(
+        new Map(),
+      );
+      // 10 s in all, and no lookup may go on longer than that
+      expect(timeouts.length).toBeLessThan(150);
+      expect(Math.max(...timeouts)).toBeLessThanOrEqual(10_000);
+      expect(now).toBeLessThan(1_000_000 + 15_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("finds a project here by its id in either case, under the id as it was given", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    queryMock.mockResolvedValue({
+      rows: [{ project_id: id, bay_id: "bay-0" }],
+    });
+    const { resolveProjectBays } = await import("./directory");
+    const here = { bay_id: "bay-0", epoch: 0 };
+    await expect(
+      resolveProjectBays([id.toUpperCase(), id], { strict: true }),
+    ).resolves.toEqual(
+      new Map([
+        [id.toUpperCase(), here],
+        [id, here],
+      ]),
+    );
+    expect(requestMock).not.toHaveBeenCalled();
+  });
+
   it("falls back across configured bays for host resolution", async () => {
     queryMock.mockResolvedValue({ rows: [] });
     directoryResolveHostBayMock.mockResolvedValueOnce({

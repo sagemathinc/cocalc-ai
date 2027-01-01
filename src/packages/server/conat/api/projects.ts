@@ -1039,7 +1039,11 @@ async function reconfigureCourseProjectsLocal({
     if (student.deleted && !suppliedProjectId && !recoveredProjectId) {
       throw new Error(`deleted student ${student_id} has no project`);
     }
-    const project_id = suppliedProjectId || recoveredProjectId || randomUUID();
+    const project_id = (
+      suppliedProjectId ||
+      recoveredProjectId ||
+      randomUUID()
+    ).toLowerCase();
     if (!isValidUUID(project_id)) {
       throw new Error(`invalid project_id for student ${student_id}`);
     }
@@ -4281,7 +4285,8 @@ export async function ensureCourseManagerAccess({
       resultsByProjectId.get(project_id) ?? {
         project_id,
         added_account_ids: [],
-        error: "project was not checked",
+        error: PROJECT_NOT_CHECKED,
+        reason: "unchecked",
       },
   );
 }

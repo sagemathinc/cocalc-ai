@@ -833,6 +833,51 @@ describe("projects.copyPathBetweenProjects", () => {
     );
   });
 
+  it("answers under each id as it was given, whatever its case", async () => {
+    const MISSING = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const HERE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    resolveProjectBaysMock = jest.fn(
+      async (ids: string[]) =>
+        new Map(
+          ids.map((id) => [
+            id,
+            id.toLowerCase() === MISSING ? null : { bay_id: "local-bay" },
+          ]),
+        ),
+    );
+    const { ensureCourseManagerAccess } = await import("./projects");
+    const results = await ensureCourseManagerAccess({
+      account_id: "acct-1",
+      course_project_id: COURSE_PROJECT_ID,
+      project_ids: [MISSING.toUpperCase(), MISSING, HERE.toUpperCase(), HERE],
+    });
+    expect(
+      results.map(({ project_id, reason }) => [project_id, reason]),
+    ).toEqual([
+      [MISSING.toUpperCase(), "not-found"],
+      [MISSING, "not-found"],
+      [HERE.toUpperCase(), undefined],
+      [HERE, undefined],
+    ]);
+  });
+
+  it("says that a project is unchecked when its bay leaves it out of the answer", async () => {
+    ensureCourseManagerAccessLocalMock = jest.fn(async () => []);
+    resolveProjectBaysMock = jest.fn(
+      async () => new Map([[STUDENT_PROJECT_ID, { bay_id: "local-bay" }]]),
+    );
+    const { ensureCourseManagerAccess } = await import("./projects");
+    await expect(
+      ensureCourseManagerAccess({
+        account_id: "acct-1",
+        course_project_id: COURSE_PROJECT_ID,
+        project_ids: [STUDENT_PROJECT_ID],
+      }),
+    ).resolves.toMatchObject([
+      { project_id: STUDENT_PROJECT_ID, reason: "unchecked" },
+    ]);
+  });
+
   it("vouches for the course's managers to a student project's bay as itself", async () => {
     resolveProjectBaysMock = jest.fn(
       async (projectIds: string[]) =>
