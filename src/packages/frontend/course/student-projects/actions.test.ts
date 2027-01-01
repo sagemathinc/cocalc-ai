@@ -153,6 +153,81 @@ describe("StudentProjectsActions.removeFromAllStudentProjects", () => {
     expect(respondInviteMock).not.toHaveBeenCalled();
     expect(removeCollaboratorMock).toHaveBeenCalledTimes(2);
   });
+
+  const studentOfMissingProject = iMap({
+    account_id: "missing-account",
+    project_id: "missing-project",
+    student_id: "student-1",
+  });
+
+  function missing(...ids: string[]) {
+    ensureCourseManagerAccessMock = jest.fn(async ({ project_ids }) =>
+      project_ids.map((project_id) => ({
+        project_id,
+        added_account_ids: [],
+        ...(ids.includes(project_id) ? { error: "project not found" } : {}),
+      })),
+    );
+    // what the hub answers about a project it doesn't have
+    listInvitesMock = jest.fn(async () => {
+      throw Error("user must be a collaborator on project");
+    });
+    removeCollaboratorMock = jest.fn(async (project_id) => {
+      if (ids.includes(project_id)) {
+        throw Error("user must be a collaborator on project");
+      }
+    });
+  }
+
+  it("removes a student whose project doesn't exist", async () => {
+    missing("missing-project");
+    const actions = createActions();
+
+    await actions.removeFromAllStudentProjects(studentOfMissingProject as any);
+
+    expect(listInvitesMock).not.toHaveBeenCalled();
+    // still removed from the shared project, which exists
+    expect(removeCollaboratorMock.mock.calls).toEqual([
+      ["shared-project", "missing-account"],
+    ]);
+    expect((actions as any).course_actions.set_error).not.toHaveBeenCalled();
+  });
+
+  it("removes a student when the shared project doesn't exist either", async () => {
+    missing("missing-project", "shared-project");
+    const actions = createActions();
+
+    await actions.removeFromAllStudentProjects(studentOfMissingProject as any);
+
+    expect((actions as any).course_actions.set_error).not.toHaveBeenCalled();
+  });
+
+  it("does not remove a student from a project that exists but can't be changed", async () => {
+    missing();
+    const actions = createActions();
+    await expect(
+      actions.removeFromAllStudentProjects(studentOfMissingProject as any),
+    ).rejects.toThrow("user must be a collaborator");
+
+    listInvitesMock = jest.fn(async () => []);
+    removeCollaboratorMock = jest.fn(async (project_id) => {
+      if (project_id === "shared-project") throw Error("not allowed");
+    });
+    await expect(
+      actions.removeFromAllStudentProjects(studentOfMissingProject as any),
+    ).rejects.toThrow("not allowed");
+  });
+
+  it("does not take a failed check for a missing project", async () => {
+    missing();
+    ensureCourseManagerAccessMock = jest.fn(async () => {
+      throw Error("timeout");
+    });
+    const actions = createActions();
+    await expect(
+      actions.removeFromAllStudentProjects(studentOfMissingProject as any),
+    ).rejects.toThrow("user must be a collaborator");
+  });
 });
 
 describe("StudentProjectsActions.deleteAllStudentProjects", () => {
