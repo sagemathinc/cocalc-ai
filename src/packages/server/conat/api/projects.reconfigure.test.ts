@@ -267,6 +267,98 @@ describe("course reconfiguration LRO admission", () => {
     ).toMatchObject({ project_id: id, create: false });
   });
 
+  describe("with ids in capital or mixed letters", () => {
+    const COURSE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const STUDENT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const SHARED = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const capitals = (id: string) => id.toUpperCase();
+    const mixed = (id: string) =>
+      id.slice(0, 18).toUpperCase() + id.slice(18).toLowerCase();
+
+    function courseRequest(settings: object, course_project_id = COURSE) {
+      const opts: any = request(STUDENT);
+      opts.course_project_id = course_project_id;
+      Object.assign(opts.settings, settings);
+      return opts;
+    }
+
+    it.each([
+      ["capital", capitals],
+      ["mixed", mixed],
+    ])(
+      "stores the course's, shared and nbgrader ids in small letters (%s)",
+      async (_, write) => {
+        const { reconfigureCourseProjects, getCourseReconfigureOperation } =
+          await import("./projects");
+        await reconfigureCourseProjects(
+          courseRequest(
+            {
+              shared_project_id: write(SHARED),
+              nbgrader_project_id: write(COURSE),
+            },
+            write(COURSE),
+          ),
+        );
+        const { scope_id, input } = createLroDetailedMock.mock.calls[0][0];
+        expect(scope_id).toBe(COURSE);
+        expect(input).toMatchObject({
+          course_project_id: COURSE,
+          settings: { shared_project_id: SHARED, nbgrader_project_id: COURSE },
+        });
+        // and the operation is found again under the id as it was given
+        const { getLro } = await import("@cocalc/server/lro/lro-db");
+        (getLro as jest.Mock).mockResolvedValue({
+          op_id: "op-1",
+          kind: "course-reconfigure-projects",
+          scope_type: "project",
+          scope_id,
+        });
+        await expect(
+          getCourseReconfigureOperation({
+            account_id: ACCOUNT_ID,
+            course_project_id: write(COURSE),
+            op_id: "op-1",
+          }),
+        ).resolves.toMatchObject({ op_id: "op-1" });
+      },
+    );
+
+    it.each([
+      ["capital", capitals],
+      ["mixed", mixed],
+    ])(
+      "refuses a student's project as the shared project (%s)",
+      async (_, write) => {
+        const { reconfigureCourseProjects } = await import("./projects");
+        await expect(
+          reconfigureCourseProjects(
+            courseRequest({ shared_project_id: write(STUDENT) }),
+          ),
+        ).rejects.toThrow("shared project cannot also be a student project");
+        expect(createLroDetailedMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["capital", capitals],
+      ["mixed", mixed],
+    ])(
+      "refuses one project as shared and nbgrader project (%s)",
+      async (_, write) => {
+        const { reconfigureCourseProjects } = await import("./projects");
+        await expect(
+          reconfigureCourseProjects(
+            courseRequest({
+              shared_project_id: SHARED,
+              nbgrader_project_id: write(SHARED),
+            }),
+          ),
+        ).rejects.toThrow("shared and nbgrader projects must be different");
+        expect(createLroDetailedMock).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it("starts nothing when a student's project couldn't be checked", async () => {
     // left out of the result: some bay didn't answer
     resolveProjectBaysMock.mockResolvedValue(new Map());

@@ -670,6 +670,83 @@ describe("course managed project reconciliation", () => {
     });
   });
 
+  describe("whose project it is", () => {
+    const ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const OTHER_COURSE = "88888888-8888-4888-8888-888888888888";
+    const ownerOnly = { [OWNER]: { group: "owner" as const } };
+    const NO_ACCESS = "no current course manager has project access";
+
+    async function reconcile(
+      project_id: string | undefined,
+      {
+        users,
+        course_project_id = ID,
+      }: { users?: object; course_project_id?: string } = {},
+    ) {
+      const state = matchingState({
+        course: {
+          type: "student",
+          path: "classes/main.course",
+          datastore: false,
+          ...(project_id == null ? undefined : { project_id }),
+        },
+        ...(users ? { users } : undefined),
+      });
+      queryMock = jest.fn(async (sql: string) =>
+        sql.includes("SELECT users, course")
+          ? { rows: [state] }
+          : { rows: [], rowCount: 1 },
+      );
+      const { reconcileCourseManagedProjectLocal } =
+        await import("./reconcile-managed-project");
+      await reconcileCourseManagedProjectLocal(request({ course_project_id }));
+    }
+    const writtenCourse = () => {
+      const call = queryMock.mock.calls.find(([sql]) =>
+        /^\s*UPDATE projects\b/.test(`${sql}`),
+      );
+      return JSON.stringify(call?.[1] ?? null);
+    };
+
+    describe.each([
+      ["no link", undefined],
+      ["a broken link", "not-an-id"],
+    ])("with %s", (_, link) => {
+      it("takes the project for the course's if a current manager has access", async () => {
+        await reconcile(link);
+        expect(writtenCourse()).toContain(ID);
+      });
+
+      it("refuses the project if no current manager has access", async () => {
+        await expect(reconcile(link, { users: ownerOnly })).rejects.toThrow(
+          NO_ACCESS,
+        );
+        expect(queryMock).toHaveBeenCalledWith("ROLLBACK");
+      });
+    });
+
+    it.each([
+      ["the link", ID.toUpperCase(), ID],
+      ["the course's id", ID, ID.toUpperCase()],
+    ])(
+      "is the course's own if only the letters of %s are capitals",
+      async (_, link, course_project_id) => {
+        // also without any manager in it
+        await reconcile(link, { users: ownerOnly, course_project_id });
+        const written = writtenCourse();
+        expect(written).toContain("collaborator");
+        expect(written).not.toContain(ID.toUpperCase());
+      },
+    );
+
+    it("is refused if the link names another course, also if a manager has access", async () => {
+      await expect(reconcile(OTHER_COURSE)).rejects.toThrow(
+        "different course project",
+      );
+      expect(writtenCourse()).toBe("null");
+    });
+  });
+
   function boundStudentState(users?: Record<string, unknown>) {
     return matchingState({
       ...(users ? { users } : {}),
