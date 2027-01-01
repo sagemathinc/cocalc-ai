@@ -3237,6 +3237,36 @@ describe("course reconfiguration with students on the other bay", () => {
        return rows.map((row) => row.project_id);`,
     );
 
+  // Everything a run could change: the course's projects on both bays and the
+  // invitations to them.
+  const courseState = async () => {
+    const state = {};
+    for (const bay_id of [SEED, ATTACHED]) {
+      state[bay_id] = await runInBay(
+        cluster,
+        bay_id,
+        `const getPool = require("@cocalc/database/pool").default;
+         const projects = await getPool().query(
+           "SELECT project_id, title, description, users, course, deleted FROM projects WHERE course->>'project_id'=$1 AND COALESCE(owning_bay_id, $2)=$2 ORDER BY project_id",
+           [${JSON.stringify(teacher.project)}, ${JSON.stringify(bay_id)}]);
+         const invites = await getPool().query(
+           "SELECT invite_id, project_id, invitee_account_id, status FROM project_collab_invites WHERE project_id=ANY($1::uuid[]) ORDER BY invite_id",
+           [projects.rows.map((row) => row.project_id)]);
+         return { projects: projects.rows, invites: invites.rows };`,
+      );
+    }
+    return state;
+  };
+
+  // The open invitations to the new project, as the student sees them.
+  const inbox = async () =>
+    (
+      await remote.client.call("projects.listCollabInvites", {
+        direction: "inbound",
+        status: "pending",
+      })
+    ).filter((row) => row.project_id === remote.project);
+
   const reconfigure = async () => {
     const { op_id } = await teacher.client.call(
       "projects.reconfigureCourseProjects",
@@ -3322,26 +3352,8 @@ describe("course reconfiguration with students on the other bay", () => {
     assert.equal(items.remote.created, true);
     remote.project = items.remote.project_id;
     assert.equal(await owningBay(remote.project), ATTACHED);
-    // The student is invited, not added. They find the invitation on their own
-    // bay, and see the project once they accept it.
-    const inbound = await eventually(
-      async () =>
-        (
-          await remote.client.call("projects.listCollabInvites", {
-            direction: "inbound",
-            status: "pending",
-          })
-        ).find((row) => row.project_id === remote.project),
-      { what: "the course invitation in the student's inbox" },
-    );
-    await remote.client.call("projects.respondCollabInvite", {
-      invite_id: inbound.invite_id,
-      project_id: remote.project,
-      action: "accept",
-    });
-    await eventually(async () => await listed(remote.client, remote.project), {
-      what: "the student to see their new project",
-    });
+    // The course saves the new project's id. The missing student has none.
+    students[0].project_id = remote.project;
   });
 
   it("keeps the student project that is on the other bay", async () => {
@@ -3351,21 +3363,74 @@ describe("course reconfiguration with students on the other bay", () => {
     assert.deepEqual(await courseProjects(SEED), [settled.project]);
   });
 
-  it("creates nothing for an account that exists on no bay, however often it runs", async () => {
+  it("creates nothing for an account that exists on no bay", async () => {
     assert.equal(items.missing.status, "failed");
     assert.match(items.missing.error, /does not exist on this site/);
     assert.deepEqual(await courseProjects(ATTACHED), [remote.project]);
+  });
 
-    // The course saved the new project's id; the missing student has none.
-    students[0].project_id = remote.project;
-    const { op, items: again } = await reconfigure();
+  // No run creates a project, and the missing student is the only failure.
+  const assertNothingCreated = async ({ op, items }) => {
     assert.equal(op.status, "failed");
-    assert.equal(again.remote.status, "done", JSON.stringify(again.remote));
-    assert.equal(again.remote.project_id, remote.project);
-    assert.equal(again.settled.status, "done", JSON.stringify(again.settled));
-    assert.equal(again.missing.status, "failed");
+    assert.equal(items.missing.status, "failed");
+    assert.match(items.missing.error, /does not exist on this site/);
+    for (const [id, project_id] of [
+      ["remote", remote.project],
+      ["settled", settled.project],
+    ]) {
+      assert.equal(items[id].status, "done", JSON.stringify(items[id]));
+      assert.equal(items[id].project_id, project_id);
+      assert.notEqual(items[id].created, true);
+    }
     assert.deepEqual(await courseProjects(ATTACHED), [remote.project]);
     assert.deepEqual(await courseProjects(SEED), [settled.project]);
+  };
+
+  it("leaves one invitation after a second run, which the student accepts", async () => {
+    // The student is invited, not added. They find the invitation on their own
+    // bay, and see the project once they accept it.
+    const [invited] = await eventually(
+      async () => {
+        const rows = await inbox();
+        return rows.length > 0 && rows;
+      },
+      { what: "the course invitation in the student's inbox" },
+    );
+    await assertNothingCreated(await reconfigure());
+    assert.deepEqual(
+      (await inbox()).map((row) => row.invite_id),
+      [invited.invite_id],
+    );
+    assert.deepEqual(
+      (await courseState())[ATTACHED].invites.map((row) => [
+        row.invite_id,
+        row.status,
+      ]),
+      [[invited.invite_id, "pending"]],
+    );
+
+    await remote.client.call("projects.respondCollabInvite", {
+      invite_id: invited.invite_id,
+      project_id: remote.project,
+      action: "accept",
+    });
+    await eventually(async () => await listed(remote.client, remote.project), {
+      what: "the student to see their new project",
+    });
+    await eventually(async () => (await inbox()).length === 0, {
+      what: "the accepted invitation to leave the student's inbox",
+    });
+  });
+
+  it("changes nothing in a third run, after the student accepted", async () => {
+    const before = await courseState();
+    const project = before[ATTACHED].projects.find(
+      (row) => row.project_id === remote.project,
+    );
+    assert.equal(project.users[remote.account_id]?.group, "collaborator");
+    await assertNothingCreated(await reconfigure());
+    assert.deepEqual(await courseState(), before);
+    assert.deepEqual(await inbox(), []);
   });
 });
 
