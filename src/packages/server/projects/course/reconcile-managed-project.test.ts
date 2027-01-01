@@ -600,6 +600,76 @@ describe("course managed project reconciliation", () => {
     expect(users[EXTRA]).toBeUndefined();
   });
 
+  describe("a project of another course", () => {
+    const OTHER_COURSE = "88888888-8888-4888-8888-888888888888";
+    const otherCourseState = () =>
+      matchingState({
+        course: {
+          type: "student",
+          project_id: OTHER_COURSE,
+          path: "classes/main.course",
+          datastore: false,
+        },
+      });
+    const removed = { desired_account_ids: [], student_deleted: true };
+    const writes = () =>
+      queryMock.mock.calls
+        .map(([sql]) => `${sql}`)
+        .filter((sql) => /^\s*(UPDATE|INSERT|DELETE)\b/.test(sql));
+
+    beforeEach(() => {
+      queryMock = jest.fn(async (sql: string) =>
+        sql.includes("SELECT users, course")
+          ? { rows: [otherCourseState()] }
+          : { rows: [] },
+      );
+    });
+
+    it("is done, with nothing written, for a student removed from this course", async () => {
+      const {
+        courseManagedProjectNeedsReconcile,
+        reconcileCourseManagedProjectLocal,
+      } = await import("./reconcile-managed-project");
+      expect(
+        courseManagedProjectNeedsReconcile(
+          request(removed),
+          otherCourseState(),
+        ),
+      ).toBe(false);
+      // also when the project's state couldn't be read beforehand
+      await expect(
+        reconcileCourseManagedProjectLocal(request(removed)),
+      ).resolves.toEqual({ project_id: PROJECT });
+      expect(writes()).toEqual([]);
+      expect(inviteCollaboratorMock).not.toHaveBeenCalled();
+      expect(inviteCollaboratorWithoutAccountMock).not.toHaveBeenCalled();
+      expect(appendProjectOutboxEventForProjectMock).not.toHaveBeenCalled();
+      expect(syncProjectUsersOnHostMock).not.toHaveBeenCalled();
+    });
+
+    it("is still an error for an active student", async () => {
+      const {
+        courseManagedProjectNeedsReconcile,
+        reconcileCourseManagedProjectLocal,
+      } = await import("./reconcile-managed-project");
+      expect(
+        courseManagedProjectNeedsReconcile(request(), otherCourseState()),
+      ).toBe(true);
+      await expect(
+        reconcileCourseManagedProjectLocal(request()),
+      ).rejects.toThrow("different course project");
+      expect(writes()).toEqual([]);
+    });
+
+    it("still needs the removal of a student removed from its own course", async () => {
+      const { courseManagedProjectNeedsReconcile } =
+        await import("./reconcile-managed-project");
+      expect(
+        courseManagedProjectNeedsReconcile(request(removed), matchingState()),
+      ).toBe(true);
+    });
+  });
+
   function boundStudentState(users?: Record<string, unknown>) {
     return matchingState({
       ...(users ? { users } : {}),

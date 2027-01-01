@@ -588,12 +588,13 @@ export interface CourseManagerAccessResult {
   project_id: string;
   added_account_ids: string[];
   error?: string;
-  // Why there is no usable project, when that is certain:
+  // Why this course can't use the project, when that is certain:
   //   "not-found": every bay answered, and none has the project
   //   "deleted": the project is (soft-)deleted
   //   "unchecked": not found, but some bay didn't answer, so it may exist
+  //   "other-course": the project's course link names another course's project
   // Any other error, such as no access, has no reason.
-  reason?: "not-found" | "deleted" | "unchecked";
+  reason?: "not-found" | "deleted" | "unchecked" | "other-course";
 }
 
 export interface ProjectCollabInviteBlockRow {
