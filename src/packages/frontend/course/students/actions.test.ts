@@ -259,6 +259,7 @@ describe("StudentsActions.add_students", () => {
     const events: string[] = [];
     const removeFromAllStudentProjects = jest.fn(async () => {
       events.push("cleanup");
+      return {};
     });
     const set = jest.fn((record) => {
       events.push("delete");
@@ -311,7 +312,7 @@ describe("StudentsActions.add_students", () => {
       iMap({ student_id: "student-1" }),
       iMap({ student_id: "student-2" }),
     ];
-    const removeFromAllStudentProjects = jest.fn(async () => undefined);
+    const removeFromAllStudentProjects = jest.fn(async () => ({}));
     const configureAllProjects = jest.fn(async () => undefined);
     const set = jest.fn();
     const commit = jest.fn();
@@ -402,6 +403,7 @@ describe("StudentsActions.add_students", () => {
           if (student.get("student_id") === "student-2") {
             throw new Error("invite cleanup failed");
           }
+          return {};
         }),
       },
     };

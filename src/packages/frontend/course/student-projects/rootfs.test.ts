@@ -3,6 +3,7 @@
  *  License: MS-RSL - see LICENSE.md for details
  */
 
+import { Map as iMap } from "immutable";
 import { redux } from "@cocalc/frontend/app-framework";
 import { setProjectRootfsImage } from "@cocalc/frontend/rootfs/manifest";
 import { StudentProjectsActions } from "./actions";
@@ -32,6 +33,8 @@ describe("StudentProjectsActions.set_all_student_project_rootfs", () => {
       }),
       get_student_project_ids: () => ["student-project-id"],
       get_shared_project_id: () => "shared-project-id",
+      get_student_project_host_id: () => undefined,
+      get_students: () => iMap(),
     };
     const courseActions = {
       get_store: () => store,
@@ -40,9 +43,6 @@ describe("StudentProjectsActions.set_all_student_project_rootfs", () => {
       set_error: jest.fn(),
     };
     const actions = new StudentProjectsActions(courseActions as any);
-    jest
-      .spyOn(actions, "set_all_student_project_course_info")
-      .mockResolvedValue();
 
     await actions.set_all_student_project_rootfs();
 

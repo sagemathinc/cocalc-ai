@@ -3712,12 +3712,18 @@ export class ProjectsActions extends Actions<ProjectsState> {
   /*
    * Collaborators
    */
+  // An error is shown in a popup, unless throw_error is set: then it is thrown
+  // instead, for callers that must not go on as if the user were removed.  Once
+  // the hub has removed the user, nothing is thrown, even if our list of
+  // projects doesn't catch up in time.
   public async remove_collaborator(
     project_id: string,
     account_id: string,
+    { throw_error = false }: { throw_error?: boolean } = {},
   ): Promise<void> {
     await ensureProjectReduxRuntime();
     const removed_name = redux.getStore("users").get_name(account_id);
+    let removed = false;
     try {
       try {
         await this.redux
@@ -3731,11 +3737,13 @@ export class ProjectsActions extends Actions<ProjectsState> {
         consumer: "projects",
         id: `project:${project_id}:user:${account_id}:remove`,
         name: "project.users.remove",
-        write: () =>
-          webapp_client.project_collaborators.remove({
+        write: async () => {
+          await webapp_client.project_collaborators.remove({
             project_id,
             account_id,
-          }),
+          });
+          removed = true;
+        },
         matchesProjection: () =>
           this.projectedProjectUserMatches({
             project_id,
@@ -3750,6 +3758,14 @@ export class ProjectsActions extends Actions<ProjectsState> {
           }),
       });
     } catch (err) {
+      if (throw_error) {
+        if (!removed) throw err;
+        logger.warn("removed a collaborator, but the list is behind", {
+          project_id,
+          err: `${err}`,
+        });
+        return;
+      }
       const message = `Error removing ${removed_name} from project ${project_id} -- ${err}`;
       alert_message({ type: "error", message });
     }

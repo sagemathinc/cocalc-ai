@@ -14,6 +14,7 @@ import { markdown_to_html } from "@cocalc/frontend/markdown";
 import { setProjectRootfsImage } from "@cocalc/frontend/rootfs/manifest";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import type {
+  CourseManagerAccessResult,
   CourseReconfigureItemResult,
   CourseReconfigureRequest,
   ProjectCollabInviteRow,
@@ -45,6 +46,22 @@ import {
 // Project starts can mount RootFS overlays and update host/control-plane state.
 // Keep course-wide start/stop fanout conservative for single-host Star installs.
 export const MAX_PARALLEL_TASKS = 5;
+
+const MAX_LISTED_FAILURES = 20;
+
+// Without the "Error: " in front or a period at the end, for use in a sentence.
+function errorText(err: unknown): string {
+  return (err instanceof Error ? err.message : `${err}`).replace(/\.$/, "");
+}
+
+// What removing a student from the course did about a project: removed them
+// from it, or nothing, because nobody can use it or it's another course's.
+type RemovalOutcome = "removed" | "gone" | "other-course";
+
+export interface StudentRemoval {
+  own?: RemovalOutcome;
+  shared?: RemovalOutcome;
+}
 
 export const RESEND_INVITE_BEFORE = days_ago(RESEND_INVITE_INTERVAL_DAYS);
 
@@ -127,6 +144,49 @@ export class StudentProjectsActions {
         );
       }
     }
+  };
+
+  // Which of these projects this course must leave alone: those that the hub is
+  // certain nobody can use, because they don't exist or are deleted, and those
+  // of another course.  Throws, saying which project it is about, unless there
+  // is a clear answer for every one of them: an error without such a reason
+  // says nothing about who can use the project.
+  private find_projects_to_skip = async (
+    projects: { project_id: string; label: string }[],
+  ): Promise<Map<string, "gone" | "other-course">> => {
+    const skip = new Map<string, "gone" | "other-course">();
+    if (projects.length === 0) return skip;
+    const store = this.get_store();
+    let results: CourseManagerAccessResult[];
+    try {
+      results =
+        await webapp_client.project_collaborators.ensure_course_manager_access({
+          course_project_id: store.get("course_project_id"),
+          course_path: store.get("course_filename"),
+          project_ids: projects.map(({ project_id }) => project_id),
+        });
+    } catch (err) {
+      const labels = projects.map(({ label }) => label).join(" and ");
+      throw Error(`${labels} couldn't be checked; try again (${err})`);
+    }
+    for (const { project_id, label } of projects) {
+      const result = results?.find(
+        (result) => result.project_id === project_id,
+      );
+      if (result == null || result.reason === "unchecked") {
+        throw Error(`${label} couldn't be checked; try again`);
+      }
+      if (result.reason === "not-found" || result.reason === "deleted") {
+        skip.set(project_id, "gone");
+      } else if (result.reason === "other-course") {
+        skip.set(project_id, "other-course");
+      } else if (result.error || result.reason) {
+        throw Error(
+          `${label} can't be used by this course: ${result.error ?? result.reason}`,
+        );
+      }
+    }
+    return skip;
   };
 
   get_student_project_rootfs = async (): Promise<
@@ -716,10 +776,28 @@ export class StudentProjectsActions {
   };
 
   set_all_student_project_course_info = async (): Promise<void> => {
+    if (this.get_store() == null) return;
+    const failures = await this.update_course_info({
+      courseRootfs: await this.get_student_project_rootfs(),
+    });
+    if (failures.size > 0) {
+      throw Error(this.describe_failures(failures));
+    }
+  };
+
+  // Update the course info of the students' projects, or of those among them
+  // in project_ids.  One that fails doesn't keep the others from being updated;
+  // returns what went wrong, by project id.
+  private update_course_info = async ({
+    courseRootfs,
+    project_ids,
+  }: {
+    courseRootfs?: { image: string; image_id?: string };
+    project_ids?: Set<string>;
+  }): Promise<Map<string, unknown>> => {
     const store = this.get_store();
-    if (store == null) return;
-    const courseRootfs = await this.get_student_project_rootfs();
     const courseHostId = store.get_student_project_host_id();
+    const failures = new Map<string, unknown>();
     const id = this.course_actions.set_activity({
       desc: "Updating project course info...",
     });
@@ -727,16 +805,35 @@ export class StudentProjectsActions {
       for (const student of store.get_students().valueSeq().toArray()) {
         const student_project_id = student.get("project_id");
         if (student_project_id == null) continue;
-        await this.set_student_project_course_info({
-          student_id: student.get("student_id"),
-          student_project_id,
-          courseRootfs,
-          courseHostId,
-        });
+        if (project_ids != null && !project_ids.has(student_project_id)) {
+          continue;
+        }
+        try {
+          await this.set_student_project_course_info({
+            student_id: student.get("student_id"),
+            student_project_id,
+            courseRootfs,
+            courseHostId,
+          });
+        } catch (err) {
+          failures.set(student_project_id, err);
+        }
       }
     } finally {
       this.course_actions.set_activity({ id });
     }
+    return failures;
+  };
+
+  private describe_failures = (failures: Map<string, unknown>): string => {
+    const listed = [...failures]
+      .slice(0, MAX_LISTED_FAILURES)
+      .map(
+        ([project_id, err]) =>
+          `${this.course_project_label(project_id)}: ${err}`,
+      );
+    const more = failures.size - listed.length;
+    return listed.join("; ") + (more > 0 ? `; and ${more} more` : "");
   };
 
   private configure_project = async (props: {
@@ -819,6 +916,10 @@ export class StudentProjectsActions {
     const overallId = this.course_actions.set_activity({
       desc: `Changing RootFS image for ${project_ids.length} course projects...`,
     });
+    // One project that can't be changed (e.g., it doesn't exist) must not keep
+    // the others from being changed.
+    const failures = new Map<string, unknown>();
+    const changed = new Set<string>();
     try {
       let i = 0;
       for (const project_id of project_ids) {
@@ -836,12 +937,26 @@ export class StudentProjectsActions {
           if (redux.getStore("projects").get_state(project_id) === "running") {
             await projectsActions.restart_project(project_id);
           }
+          changed.add(project_id);
+        } catch (err) {
+          failures.set(project_id, err);
         } finally {
           this.course_actions.set_activity({ id: activityId });
         }
         await delay(0);
       }
-      await this.set_all_student_project_course_info();
+      const courseInfoFailures = await this.update_course_info({
+        courseRootfs,
+        project_ids: changed,
+      });
+      for (const [project_id, err] of courseInfoFailures) {
+        failures.set(project_id, err);
+      }
+      if (failures.size > 0) {
+        throw Error(
+          `${failures.size} of ${project_ids.length} projects failed: ${this.describe_failures(failures)}`,
+        );
+      }
     } catch (err) {
       this.course_actions.set_error(
         `Error changing course project RootFS images - ${err}`,
@@ -850,6 +965,21 @@ export class StudentProjectsActions {
     } finally {
       this.course_actions.set_activity({ id: overallId });
     }
+  };
+
+  // How to call a course project in a message to the instructor.
+  private course_project_label = (project_id: string): string => {
+    const store = this.get_store();
+    if (project_id === store.get_shared_project_id()) {
+      return "shared project";
+    }
+    const student = store
+      .get_students()
+      .valueSeq()
+      .find((student) => student.get("project_id") === project_id);
+    return student == null
+      ? project_id
+      : store.get_student_name(student.get("student_id"));
   };
 
   private delete_student_project = async (
@@ -1410,48 +1540,84 @@ export class StudentProjectsActions {
     }
   };
 
-  removeFromAllStudentProjects = async (student: StudentRecord) => {
+  removeFromAllStudentProjects = async (
+    student: StudentRecord,
+  ): Promise<StudentRemoval> => {
     /*
     - Remove student from their project
     - Remove student from shared project
     - Revoke any outstanding course invite
+
+    A project of another course is left alone; the caller must tell the user.
     */
     const shared_id = this.get_store()?.get_shared_project_id();
     const account_id = student.get("account_id");
     const project_id = student.get("project_id");
-    if (project_id) {
-      await this.ensure_course_manager_access({
-        project_ids: [project_id],
-        quiet: false,
+    const projects = redux.getActions("projects");
+    const own = project_id
+      ? { project_id, label: "the student's project" }
+      : undefined;
+    const shared =
+      account_id && shared_id
+        ? { project_id: shared_id, label: "the shared project" }
+        : undefined;
+    // A course copied from another site can list projects that don't exist
+    // here.  Nobody can use those, or deleted ones, so there is nothing to
+    // remove.  One copied on this site lists the original course's projects,
+    // which aren't ours to change.  Anything else that goes wrong throws, and then the student must
+    // stay in the course, since they may still be in a project.  Check both
+    // projects before changing anything in either.
+    let skip: Map<string, "gone" | "other-course">;
+    try {
+      skip = await this.find_projects_to_skip(
+        [own, shared].filter((project) => project != null),
+      );
+    } catch (err) {
+      throw Error(
+        `${errorText(err)}. The student is still in the course, and was not removed from any project.`,
+      );
+    }
+    const change = async (label: string, f: () => Promise<void>) => {
+      try {
+        await f();
+      } catch (err) {
+        throw Error(
+          `removing the student from ${label} failed: ${errorText(err)}. The student is still listed in the course, but earlier changes may have been made: their invitation may be revoked, and they may be removed from another project. Try again.`,
+        );
+      }
+    };
+    if (own != null && !skip.has(own.project_id)) {
+      await change(own.label, async () => {
+        const invites = await this.get_course_invites({
+          student_id: student.get("student_id"),
+          student_project_id: own.project_id,
+          email_address: student.get("email_address"),
+          status: "pending",
+        });
+        await awaitMap(invites, MAX_PARALLEL_TASKS, async (invite) => {
+          await webapp_client.project_collaborators.respond_invite({
+            invite_id: invite.invite_id,
+            project_id: own.project_id,
+            action: "revoke",
+          });
+        });
+        if (account_id) {
+          await projects.remove_collaborator(own.project_id, account_id, {
+            throw_error: true,
+          });
+        }
       });
-      const invites = await this.get_course_invites({
-        student_id: student.get("student_id"),
-        student_project_id: project_id,
-        email_address: student.get("email_address"),
-        status: "pending",
-      });
-      await awaitMap(invites, MAX_PARALLEL_TASKS, async (invite) => {
-        await webapp_client.project_collaborators.respond_invite({
-          invite_id: invite.invite_id,
-          project_id,
-          action: "revoke",
+    }
+    if (shared != null && account_id && !skip.has(shared.project_id)) {
+      await change(shared.label, async () => {
+        await projects.remove_collaborator(shared.project_id, account_id, {
+          throw_error: true,
         });
       });
     }
-    if (account_id) {
-      if (project_id) {
-        // remove them from their project
-        await redux
-          .getActions("projects")
-          .remove_collaborator(project_id, account_id);
-      }
-
-      if (shared_id) {
-        // remove them from shared project
-        await redux
-          .getActions("projects")
-          .remove_collaborator(shared_id, account_id);
-      }
-    }
+    return {
+      own: own && (skip.get(own.project_id) ?? "removed"),
+      shared: shared && (skip.get(shared.project_id) ?? "removed"),
+    };
   };
 }

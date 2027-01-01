@@ -8,6 +8,7 @@ Actions specific to manipulating the students in a course
 */
 
 import { delay, map } from "awaiting";
+import { alert_message } from "@cocalc/frontend/alerts";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
 import { callback2 } from "@cocalc/util/async-utils";
 import {
@@ -23,11 +24,39 @@ import {
 import { reuseInFlight } from "@cocalc/util/reuse-in-flight";
 import { CourseActions } from "../actions";
 import { CourseStore, StudentRecord } from "../store";
+import type { StudentRemoval } from "../student-projects/actions";
 import type { SyncDBRecordStudent } from "../types";
 import { Map as iMap } from "immutable";
 
 const STUDENT_STATUS_UPDATE_MS = 60 * 1000;
 const MANAGER_EMAIL_CHECK_BATCH_SIZE = 40;
+
+// What the instructor must know after removing students whose projects belong
+// to another course, as after copying a course file; undefined if there is
+// nothing to say.
+function otherCourseNotice(removals: StudentRemoval[]): string | undefined {
+  const own = removals.filter(({ own }) => own === "other-course");
+  const shared = removals.some(({ shared }) => shared === "other-course");
+  const notice: string[] = [];
+  if (own.length > 0) {
+    notice.push(
+      own.length === 1
+        ? "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project."
+        : `The projects of ${own.length} students belong to another course. They were removed from this course's list. Nothing was changed in those projects.`,
+    );
+    if (removals.some(({ shared }) => shared === "removed")) {
+      notice.push(
+        "Students with access to this course's shared project were removed from it.",
+      );
+    }
+  }
+  if (shared) {
+    notice.push(
+      "The shared project belongs to another course. Nobody was removed from it.",
+    );
+  }
+  return notice.length > 0 ? notice.join(" ") : undefined;
+}
 
 type NewStudent = {
   account_id?: string;
@@ -198,16 +227,27 @@ export class StudentsActions {
     // We always remove any deleted student from all student projects and the
     // shared project when they are deleted, since this best aligns with
     // user expectations.  We do this, even if "allow collaborators" is enabled.
+    let removal: StudentRemoval;
     try {
-      await this.course_actions.student_projects.removeFromAllStudentProjects(
-        student,
-      );
+      removal =
+        await this.course_actions.student_projects.removeFromAllStudentProjects(
+          student,
+        );
     } catch (err) {
       this.course_actions.set_error(`Error deleting student - ${err}`);
       return;
     }
     this.doDeleteStudent(student, noTrash);
+    this.showOtherCourseNotice([removal]);
   }
+
+  // Stays until it is closed.
+  private showOtherCourseNotice = (removals: StudentRemoval[]): void => {
+    const message = otherCourseNotice(removals);
+    if (message) {
+      alert_message({ type: "info", message, block: true });
+    }
+  };
 
   undelete_student = async (student_id: string): Promise<void> => {
     this.course_actions.set({
@@ -225,17 +265,23 @@ export class StudentsActions {
     const store = this.get_store();
     const students = store.get_students().valueSeq().toArray();
     const failures: string[] = [];
+    const removals: StudentRemoval[] = [];
     let deleted = 0;
     await map(
       students,
       store.get_copy_parallel(),
       async (student: StudentRecord) => {
         try {
-          await this.course_actions.student_projects.removeFromAllStudentProjects(
-            student,
-          );
+          const removal =
+            await this.course_actions.student_projects.removeFromAllStudentProjects(
+              student,
+            );
           this.doDeleteStudent(student, noTrash, false);
           deleted += 1;
+          // Somebody who was removed from the list before is no news.
+          if (noTrash || !student.get("deleted")) {
+            removals.push(removal);
+          }
         } catch (err) {
           failures.push(`${student.get("student_id")}: ${err}`);
         }
@@ -243,6 +289,7 @@ export class StudentsActions {
     );
     if (deleted > 0) {
       this.course_actions.commit();
+      this.showOtherCourseNotice(removals);
       await delay(1); // so store is updated, since it is used by configure
       await this.course_actions.student_projects.configure_all_projects();
     }
