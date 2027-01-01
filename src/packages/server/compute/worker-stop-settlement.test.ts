@@ -370,6 +370,7 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 const RUNNING_USD = 2;
 const rate = (hourly: string) => ({
   hourly_cost_usd: hourly,
@@ -393,11 +394,16 @@ afterAll(async () => {
     await after();
   }
 });
+const month = (at: number) => new Date(at).getUTCMonth();
 // the run (from `opened`) and its stop, long enough ago for the retries
 let opened: number;
 let stoppedAt: number;
 beforeEach(async () => {
   opened = Date.now() - 6 * HOUR;
+  // The postpaid lane begins a new charge with each month (UTC), and metering
+  // begins anew with it: all of a test is in one month. (A test about the end of a
+  // month sets its own dates.)
+  while (month(opened - HOUR) !== month(opened + 5 * DAY)) opened -= DAY;
   stoppedAt = opened + HOUR;
   instance = "running";
   lastStopAt = new Date(opened - HOUR).toISOString(); // (an earlier run's)
@@ -1785,6 +1791,31 @@ it("on the postpaid lane, a stop settled in the next month ends the running char
   await work(vm, "reconcile", stoppedAt + 48 * HOUR);
   expect(await ledger(vm)).toEqual(charged(stoppedAt));
 });
+
+it.each(["account-postpaid", "account-prepaid"] as const)(
+  "%s: a run over the end of a month is two charges on the postpaid lane, and one on the prepaid",
+  async (funding_mode) => {
+    const turn = Date.parse("2026-12-01T00:00:00Z");
+    opened = turn - HOUR;
+    stoppedAt = turn + 2 * HOUR;
+    const vm = await runningVm("gcp", { funding_mode });
+    await work(vm, "stop", stoppedAt);
+    expect(await ledger(vm)).toEqual(
+      funding_mode === "account-prepaid"
+        ? charged(stoppedAt)
+        : [
+            { state: "running", from: opened, to: turn, cost: RUNNING_USD },
+            {
+              state: "running",
+              from: turn,
+              to: stoppedAt,
+              cost: 2 * RUNNING_USD,
+            },
+            { state: "stopped", from: stoppedAt, to: null },
+          ],
+    );
+  },
+);
 
 async function usage(vm: ComputeVmRow) {
   const { rows } = await getPool().query(
@@ -4189,7 +4220,6 @@ it("only an owed stop makes a stopped Nebius VM that is billed as stopped be rec
 });
 
 describe("a deleted VM whose billing was not closed", () => {
-  const DAY = 24 * HOUR;
   let deletedAt: number;
   beforeEach(async () => {
     deletedAt = stoppedAt + HOUR;
@@ -4669,14 +4699,6 @@ describe("a deleted VM whose billing was not closed", () => {
       let gone: number;
       let vm: ComputeVmRow;
       beforeEach(async () => {
-        // The disk is there for days, and the postpaid lane begins a new charge with
-        // each month (UTC): all of it is in one month.
-        const month = (at: number) => new Date(at).getUTCMonth();
-        while (month(opened) !== month(opened + 4 * DAY)) {
-          opened -= DAY;
-          stoppedAt -= DAY;
-          deletedAt -= DAY;
-        }
         gone = deletedAt + 10 * MINUTE;
         vm = await runningVm("gcp", {
           funding_mode,
@@ -5518,8 +5540,8 @@ describe("a deleted VM whose billing was not closed", () => {
       async (_, fields, pays) => {
         const vm = await runningVm("gcp", { ...ready, ...fields } as any);
         await getPool().query(
-          "UPDATE compute_vms SET home_volume_id=$2, expires_at=NOW() - interval '1 day' WHERE id=$1",
-          [vm.id, randomUUID()],
+          "UPDATE compute_vms SET home_volume_id=$2, expires_at=$3 WHERE id=$1",
+          [vm.id, randomUUID(), new Date(deletedAt - DAY)],
         );
         stopFails = "a secret address";
         await expect(work(vm, "reconcile", deletedAt)).rejects.toThrow();
