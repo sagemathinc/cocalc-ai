@@ -131,6 +131,11 @@ export class StudentsActions {
     return store;
   }
 
+  // The course was closed, and maybe opened again: that has another document,
+  // while course_actions.is_closed and get_store find the new store by name.
+  private isDocumentClosed = (): boolean =>
+    this.course_actions.syncdb?.get_state() === "closed";
+
   public async add_students(students: NewStudent[]): Promise<void> {
     await this.course_actions.syncdb.wait_until_ready();
     await this.assertStudentsAreNotCourseManagers(students);
@@ -285,9 +290,12 @@ export class StudentsActions {
         error: errorText(err),
         deleted: !!student.get("deleted"),
       };
+      if (this.isDocumentClosed()) return;
       this.showRemovalFailures(store, [], [[student_id, failure]]);
       return;
     }
+    // Nothing can be taken off its list then, so don't say that it was.
+    if (this.isDocumentClosed()) return;
     this.doDeleteStudent(student, noTrash);
     this.showRemovalFailures(store, [student_id], []);
     this.showRemovalNotice([{ ...removal, name }]);
@@ -392,6 +400,8 @@ export class StudentsActions {
         }
       },
     );
+    // As in delete_student.
+    if (this.isDocumentClosed()) return;
     if (deleted.length > 0) {
       this.course_actions.commit();
     }
@@ -399,6 +409,7 @@ export class StudentsActions {
     if (deleted.length > 0) {
       this.showRemovalNotice(removals, failures.length > 0);
       await delay(1); // so store is updated, since it is used by configure
+      if (this.isDocumentClosed()) return;
       await this.course_actions.student_projects.configure_all_projects();
     }
   };
