@@ -41,6 +41,7 @@ describe("StudentProjectsActions.set_all_student_project_rootfs", () => {
       is_closed: () => false,
       set_activity: jest.fn(() => "activity-id"),
       set_error: jest.fn(),
+      replace_error: jest.fn(),
     };
     const actions = new StudentProjectsActions(courseActions as any);
 

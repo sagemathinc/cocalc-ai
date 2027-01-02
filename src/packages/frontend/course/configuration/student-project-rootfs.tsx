@@ -182,6 +182,9 @@ export function StudentProjectRootfsConfig({ actions, name, settings }: Props) {
               existingCourseProjectCount === 1 ? "" : "s"
             }.`,
           );
+        } catch {
+          // The course page shows the error. Close this dialog, which would
+          // cover it.
         } finally {
           setApplying(false);
         }

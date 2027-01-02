@@ -23,6 +23,7 @@ import type {
   ProjectCollaboratorInviteUsage,
   ProjectCollaboratorRow,
   ProjectInviteEmailBlockedReason,
+  RemoveCollaboratorResult,
 } from "@cocalc/conat/hub/api/projects";
 import type { ProjectViewerReadPolicy } from "@cocalc/util/project-access";
 
@@ -101,7 +102,7 @@ export class ProjectCollaborators {
   public async remove(opts: {
     project_id: string;
     account_id: string;
-  }): Promise<any> {
+  }): Promise<RemoveCollaboratorResult | undefined> {
     return await this.conat.hub.projects.removeCollaborator({
       opts,
     });

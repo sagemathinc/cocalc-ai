@@ -14,6 +14,7 @@ import type { PostgreSQL } from "../types";
 import {
   addUserToProject as addUserToProjectDirect,
   removeCollaboratorFromProject as removeCollaboratorFromProjectDirect,
+  removeCollaboratorWithOutcome,
   removeUserFromProject as removeUserFromProjectDirect,
 } from "./collaborators";
 
@@ -189,5 +190,24 @@ describe("collaborator query methods", () => {
     expect(publishProjectFeedMock).toHaveBeenNthCalledWith(2, { project_id });
     expect(publishProjectFeedMock).toHaveBeenNthCalledWith(3, { project_id });
     expect(publishProjectFeedMock).toHaveBeenNthCalledWith(4, { project_id });
+  });
+
+  it("tells a removed collaborator, an owner and somebody absent apart", async () => {
+    const [project_id, owner, member] = [uuid(), uuid(), uuid()];
+    await insertProject(project_id, {
+      [owner]: { group: "owner" },
+      [member]: { group: "collaborator" },
+    });
+    const outcome = (account_id: string) =>
+      removeCollaboratorWithOutcome(database, { project_id, account_id });
+    expect(await outcome(owner)).toBe("owner");
+    expect(await outcome(member)).toBe("removed");
+    expect(await outcome(member)).toBe("absent");
+    expect(
+      await removeCollaboratorFromProjectDirect(database, {
+        project_id,
+        account_id: owner,
+      }),
+    ).toBe(false);
   });
 });

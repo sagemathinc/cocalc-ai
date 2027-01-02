@@ -433,6 +433,17 @@ export interface PostgreSQLMethods extends EventEmitter {
     cb: CB<boolean>;
   }): void;
 
+  remove_collaborator_with_outcome(opts: {
+    account_id: string;
+    project_id: string;
+    audit?: {
+      actor_account_id?: string | null;
+      via: string;
+      invite_creator_account_id?: string | null;
+    };
+    cb: CB<"removed" | "owner" | "absent">;
+  }): void;
+
   remove_user_from_project(opts: {
     account_id: string;
     project_id: string;

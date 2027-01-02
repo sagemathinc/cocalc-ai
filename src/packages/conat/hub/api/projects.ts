@@ -584,6 +584,12 @@ export interface CourseStudentInviteAccountRepairRow extends CourseStudentInvite
   invite_id: string;
 }
 
+// What removing a collaborator returns if nobody was removed for a reason that
+// the caller should tell the user.  An older hub never says so.
+export interface RemoveCollaboratorResult {
+  not_removed: "owner";
+}
+
 export interface CourseManagerAccessResult {
   project_id: string;
   added_account_ids: string[];
@@ -1890,7 +1896,7 @@ export interface Projects {
       account_id;
       project_id;
     };
-  }) => Promise<void>;
+  }) => Promise<RemoveCollaboratorResult | undefined>;
 
   setProjectUserRole: ({
     account_id,

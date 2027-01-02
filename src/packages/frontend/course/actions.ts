@@ -50,6 +50,7 @@ export class CourseActions extends Actions<CourseState> {
   private state: "init" | "ready" | "closed" = "init";
   private pendingSyncdbMutations: Array<(syncdb: SyncDB) => void> = [];
   private syncdbMutationDrain?: Promise<void>;
+  private errorsBySubject = new Map<string, string>();
 
   constructor(name, redux) {
     super(name, redux);
@@ -358,6 +359,37 @@ export class CourseActions extends Actions<CourseState> {
       error = error.trim();
     }
     this.setState({ error });
+  };
+
+  private shown_error = (): string | undefined =>
+    // undefined if the page was closed
+    this.redux.getStore<CourseState, CourseStore>(this.name)?.get("error");
+
+  // False once the user has closed the error that replace_error showed.
+  is_error_shown = (about: string): boolean => {
+    const error = this.errorsBySubject.get(about);
+    return !!error && !!this.shown_error()?.includes(error);
+  };
+
+  // Like set_error, but replaces the previous error about the same subject, if
+  // it's still shown.  Use error="" when that problem is solved.
+  replace_error = (about: string, error: string): void => {
+    const previous = this.errorsBySubject.get(about);
+    const shown = this.shown_error();
+    if (error) {
+      this.errorsBySubject.set(about, error);
+    } else {
+      this.errorsBySubject.delete(about);
+    }
+    if (previous && shown?.includes(previous)) {
+      this.setState({
+        error: shown
+          .replace(previous, () => "")
+          .replace(/\s*\n\s*\n/g, " \n") // the gap it leaves
+          .trim(),
+      });
+    }
+    if (error) this.set_error(error);
   };
 
   // ACTIVITY ACTIONS

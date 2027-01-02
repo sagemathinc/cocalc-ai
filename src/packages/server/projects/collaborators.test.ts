@@ -257,7 +257,7 @@ describe("project collaborators local bay access", () => {
   const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
   const TARGET_ACCOUNT_ID = "33333333-3333-4333-8333-333333333333";
   const COURSE_PROJECT_ID = "44444444-4444-4444-8444-444444444444";
-  const removeCollaboratorFromProject = jest.fn(async () => true);
+  const removeCollaboratorFromProject = jest.fn(async () => "removed");
   const addUserToProject = jest.fn(async () => undefined);
   const whenSentProjectInvite = jest.fn(async () => 0);
   const claimProjectInviteSend = jest.fn(async () => true);
@@ -366,7 +366,7 @@ describe("project collaborators local bay access", () => {
     );
     appendProjectLogRowBestEffortMock = jest.fn(async () => true);
     removeCollaboratorFromProject.mockClear();
-    removeCollaboratorFromProject.mockImplementation(async () => true);
+    removeCollaboratorFromProject.mockImplementation(async () => "removed");
     centralLogMock.mockClear();
     addUserToProject.mockClear();
     whenSentProjectInvite.mockClear();
@@ -375,7 +375,7 @@ describe("project collaborators local bay access", () => {
     sentProjectInvite.mockClear();
     getServerSettingsCached.mockClear();
     dbMock = jest.fn(() => ({
-      remove_collaborator_from_project: removeCollaboratorFromProject,
+      remove_collaborator_with_outcome: removeCollaboratorFromProject,
       add_user_to_project: addUserToProject,
       when_sent_project_invite: whenSentProjectInvite,
       claim_project_invite_send: claimProjectInviteSend,
@@ -541,7 +541,7 @@ describe("project collaborators local bay access", () => {
   });
 
   it("does not log a removal when nothing was removed", async () => {
-    removeCollaboratorFromProject.mockImplementation(async () => false);
+    removeCollaboratorFromProject.mockImplementation(async () => "absent");
     const { removeCollaborator } = await import("./collaborators");
     await removeCollaborator({
       account_id: ACCOUNT_ID,

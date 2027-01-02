@@ -39,6 +39,16 @@ describe("alert_message", () => {
     expect(notificationOpen).toHaveBeenCalledTimes(1);
   });
 
+  it("shows an identical alert again if asked to", async () => {
+    const { alert_message } = await import("./alerts");
+    const alert = { type: "default", message: "One was removed." } as const;
+
+    alert_message({ ...alert, repeat: true });
+    alert_message({ ...alert, repeat: true });
+
+    expect(notificationOpen).toHaveBeenCalledTimes(2);
+  });
+
   it("still forwards distinct alerts separately", async () => {
     const { alert_message } = await import("./alerts");
 
