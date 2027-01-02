@@ -590,7 +590,9 @@ async function searchDirectoryAccounts({
       for (const term of terms) {
         const value = `${term ?? ""}`.trim().toLowerCase();
         if (!value) continue;
-        params.push(`${value}%`);
+        // (admins search for any part, as in the local accounts table; otherwise
+        // they'd miss accounts of the other bays)
+        params.push(admin ? `%${value}%` : `${value}%`);
         const param = `$${idx++}`;
         const columns = [
           `lower(display_name::text) LIKE ${param}`,

@@ -269,6 +269,22 @@ describe("accounts.cluster-directory", () => {
     });
   });
 
+  it("lets only admins search the directory for any part of a name or email", async () => {
+    const { searchClusterAccountsDirect } = await import("./cluster-directory");
+    for (const [admin, pattern] of [
+      [true, "%rofess%"],
+      [false, "rofess%"],
+    ] as const) {
+      queryMock.mockClear();
+      await searchClusterAccountsDirect({ query: "rofess", admin });
+      const searches = queryMock.mock.calls.filter(([sql]) =>
+        /FROM cluster_account_directory[^]*LIKE \$3/.test(sql),
+      );
+      expect(searches).toHaveLength(1);
+      expect(searches[0][1]).toEqual([expect.any(Number), "bay-0", pattern]);
+    }
+  });
+
   it("filters domain searches by locally owned, verified account emails", async () => {
     queryMock = jest.fn(async (sql: string) => {
       if (sql.includes("information_schema.columns")) {
