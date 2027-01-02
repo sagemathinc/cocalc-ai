@@ -1653,7 +1653,7 @@ export class ProjectsActions extends Actions<ProjectsState> {
     }
     const projectedUser =
       resp?.query?.account_project_index?.[0]?.users_summary?.[
-        target_account_id
+        target_account_id.toLowerCase() // as in the database
       ];
     if (expected == null) {
       return projectedUser == null;
@@ -3720,10 +3720,13 @@ export class ProjectsActions extends Actions<ProjectsState> {
     project_id: string,
     account_id: string,
     { throw_error = false }: { throw_error?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<"owner" | undefined> {
+    // Returns "owner" if they own the project, since the hub never removes an
+    // owner.
     await ensureProjectReduxRuntime();
     const removed_name = redux.getStore("users").get_name(account_id);
     let removed = false;
+    let isOwner = false;
     try {
       try {
         await this.redux
@@ -3738,10 +3741,15 @@ export class ProjectsActions extends Actions<ProjectsState> {
         id: `project:${project_id}:user:${account_id}:remove`,
         name: "project.users.remove",
         write: async () => {
-          await webapp_client.project_collaborators.remove({
+          const result = await webapp_client.project_collaborators.remove({
             project_id,
             account_id,
           });
+          if (result?.not_removed === "owner") {
+            isOwner = true;
+            // don't wait for them to disappear from the list
+            throw Error("the owner of a project can't be removed from it");
+          }
           removed = true;
         },
         matchesProjection: () =>
@@ -3759,6 +3767,7 @@ export class ProjectsActions extends Actions<ProjectsState> {
       });
     } catch (err) {
       if (throw_error) {
+        if (isOwner) return "owner";
         if (!removed) throw err;
         logger.warn("removed a collaborator, but the list is behind", {
           project_id,

@@ -62,6 +62,7 @@ import { fromJS, Map as iMap } from "immutable";
 import { redux } from "@cocalc/frontend/app-framework";
 import { ProjectsActions } from "@cocalc/frontend/projects/actions";
 import { store as projectsStore } from "@cocalc/frontend/projects/store";
+import { CourseActions } from "../actions";
 import { StudentsActions } from "../students/actions";
 import { CourseStore } from "../store";
 import { StudentProjectsActions } from "./actions";
@@ -83,6 +84,8 @@ let reasons: Record<
   "not-found" | "deleted" | "unchecked" | "other-course"
 >;
 let refused: Set<string>;
+// project ids that the student who is removed owns
+let owned: Set<string>;
 let currentCourse: any;
 
 function setup(
@@ -103,7 +106,7 @@ function setup(
     ),
   );
   const store = new CourseStore("course-test", redux as any);
-  const state = iMap<string, any>({
+  let state = iMap<string, any>({
     course_project_id: "course",
     course_filename: "a.course",
     students: roster,
@@ -120,13 +123,36 @@ function setup(
     .spyOn(store, "getIn")
     .mockImplementation(((path: string[], dflt: any) =>
       state.getIn(path, dflt)) as any);
+  // The real ones, since it matters what the page still shows.
+  const { set_error, replace_error, is_error_shown } = new CourseActions(
+    "course-test",
+    {
+      getStore: () => store,
+      _set_state: (change) => {
+        state = state.merge(change["course-test"]);
+      },
+    } as any,
+  );
+  let closed = false;
+  const takeOffList = (student_id: string) => {
+    state = state.setIn(["students", student_id, "deleted"], true);
+  };
   const courseActions: any = {
-    get_store: () => store,
-    is_closed: () => false,
-    set: jest.fn(),
+    get_store: () => {
+      if (closed) throw Error("store is null");
+      return store;
+    },
+    is_closed: () => closed,
+    set: jest.fn((record) => {
+      if (record.table === "students" && record.deleted) {
+        takeOffList(record.student_id);
+      }
+    }),
     commit: jest.fn(),
     set_activity: jest.fn(() => 1),
-    set_error: jest.fn(),
+    set_error,
+    replace_error,
+    is_error_shown,
   };
   courseActions.resolve = ({ student_id }: { student_id: string }) => ({
     store,
@@ -143,13 +169,19 @@ function setup(
         .map(([record]: any[]) => record)
         .filter((record: any) => record.deleted)
         .map((record: any) => record.student_id),
-    errors: () => courseActions.set_error.mock.calls.map(([err]: any[]) => err),
+    // what the page shows in the end
+    errors: () => (state.get("error") ?? "").split("\n").filter((err) => err),
+    closeErrors: () => set_error(""),
+    closePage: () => (closed = true),
+    committed: () => courseActions.commit.mock.calls.length > 0,
+    takeOffList,
   };
 }
 
 beforeEach(() => {
   reasons = {};
   refused = new Set();
+  owned = new Set();
   projectMap = iMap({ p1: iMap(), p2: iMap(), p3: iMap(), shared: iMap() });
   for (const mock of [ensureAccess, listInvites, respondInvite, remove]) {
     mock.mockReset();
@@ -170,7 +202,10 @@ beforeEach(() => {
   const refuse = async ({ project_id }: { project_id: string }) => {
     if (refused.has(project_id)) throw Error(REFUSED);
   };
-  remove.mockImplementation(refuse);
+  remove.mockImplementation(async (opts) => {
+    await refuse(opts);
+    if (owned.has(opts.project_id)) return { not_removed: "owner" };
+  });
   setRootfs.mockImplementation(refuse);
   asyncQuery.mockResolvedValue({
     query: { account_project_index: [{ users_summary: {} }] },
@@ -239,7 +274,9 @@ describe("removing a student from a course", () => {
     });
     await course.students.deleteAllStudents();
     expect(course.removedFromRoster().sort()).toEqual(["s1", "s3"]);
-    expect(course.errors()).toEqual([expect.stringContaining("s2")]);
+    expect(course.errors()).toEqual([
+      expect.stringContaining("Error deleting 1 student - Student S2: "),
+    ]);
     expect(alertMessage).not.toHaveBeenCalled();
   });
 
@@ -287,7 +324,7 @@ describe("removing a student from a course", () => {
         () => {
           throw Error("timeout");
         },
-        "couldn't be checked; try again (Error: timeout)",
+        "couldn't be checked; try again (timeout)",
       ],
     ])(
       "revokes and removes nothing, and keeps them in the roster: %s",
@@ -400,8 +437,9 @@ describe("removing students whose projects belong to another course", () => {
       {
         type: "info",
         block: true,
+        repeat: true,
         message:
-          "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project. The shared project belongs to another course. Nobody was removed from it.",
+          "The project of Student S1 belongs to another course. They were removed from this course's list. Nothing was changed in that project. The shared project belongs to another course. Nobody was removed from it.",
       },
     ]);
   });
@@ -413,7 +451,7 @@ describe("removing students whose projects belong to another course", () => {
     expect(changed()).toEqual(["shared"]);
     expect(course.removedFromRoster()).toEqual(["s1"]);
     expect(notices().map(({ message }) => message)).toEqual([
-      "This student's project belongs to another course. The student was removed from this course's list. Nothing was changed in that project. Students with access to this course's shared project were removed from it.",
+      "The project of Student S1 belongs to another course. They were removed from this course's list. Nothing was changed in that project. Students with access to this course's shared project were removed from it.",
     ]);
   });
 
@@ -434,7 +472,7 @@ describe("removing students whose projects belong to another course", () => {
     expect(course.removedFromRoster().sort()).toEqual(["s1", "s2"]);
     expect(course.errors()).toEqual([]);
     expect(notices().map(({ message }) => message)).toEqual([
-      "The projects of 2 students belong to another course. They were removed from this course's list. Nothing was changed in those projects. Students with access to this course's shared project were removed from it.",
+      "The projects of these students belong to another course: Student S1 and Student S2. They were removed from this course's list. Nothing was changed in those projects. Students with access to this course's shared project were removed from it.",
     ]);
   });
 
@@ -484,10 +522,266 @@ describe("removing students whose projects belong to another course", () => {
       {
         type: "info",
         block: true,
+        repeat: true,
         message:
-          "The projects of 2 students belong to another course. They were removed from this course's list. Nothing was changed in those projects. The shared project belongs to another course. Nobody was removed from it.",
+          "The projects of these students belong to another course: Student S1 and Student S2. They were removed from this course's list. Nothing was changed in those projects. The shared project belongs to another course. Nobody was removed from it.",
       },
     ]);
+  });
+});
+
+describe("removing students who own their projects", () => {
+  const messages = () => alertMessage.mock.calls.map(([opts]) => opts.message);
+
+  // The list of projects still has the owner, and always will.
+  beforeEach(() => {
+    asyncQuery.mockResolvedValue({
+      query: {
+        account_project_index: [
+          { users_summary: { "s1-account": { group: "owner" } } },
+        ],
+      },
+    });
+    remove.mockImplementation(async ({ project_id }) => {
+      if (owned.has(project_id)) return { not_removed: "owner" };
+    });
+  });
+
+  it("takes the student off the list, and says at once that they still own the project", async () => {
+    owned.add("p1");
+    reasons.shared = "not-found";
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(course.removedFromRoster()).toEqual(["s1"]);
+    expect(course.errors()).toEqual([]);
+    expect(alertMessage.mock.calls).toEqual([
+      [
+        {
+          type: "info",
+          block: true,
+          repeat: true,
+          message:
+            "Student S1 owns their project. They were removed from this course's list, but still own that project and can use it.",
+        },
+      ],
+    ]);
+  });
+
+  it("gives one notice for several, which doesn't count the others", async () => {
+    owned.add("p1").add("p2");
+    reasons.shared = "not-found";
+    asyncQuery.mockResolvedValue({
+      query: { account_project_index: [{ users_summary: {} }] },
+    });
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+      s3: { project_id: "p3" },
+    });
+    await course.students.deleteAllStudents();
+    expect(course.removedFromRoster().sort()).toEqual(["s1", "s2", "s3"]);
+    expect(messages()).toEqual([
+      "These students own their projects: Student S1 and Student S2. They were removed from this course's list, but still own those projects and can use them.",
+    ]);
+  });
+
+  it("says so for the shared project too", async () => {
+    owned.add("shared");
+    asyncQuery.mockResolvedValue({
+      query: { account_project_index: [{ users_summary: {} }] },
+    });
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(course.removedFromRoster()).toEqual(["s1"]);
+    expect(messages()).toEqual([
+      "Student S1 owns this course's shared project. They can't be removed from it, and can still use it.",
+    ]);
+  });
+
+  it("is true for an owner of the shared project beside a student of another course", async () => {
+    owned.add("shared");
+    reasons.p2 = "other-course";
+    remove.mockImplementation(async ({ project_id, account_id }) => {
+      if (project_id === "shared" && account_id === "s1-account") {
+        return { not_removed: "owner" };
+      }
+    });
+    asyncQuery.mockResolvedValue({
+      query: { account_project_index: [{ users_summary: {} }] },
+    });
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+    });
+    await course.students.deleteAllStudents();
+    expect(messages()).toEqual([
+      "Student S1 owns this course's shared project. They can't be removed from it, and can still use it. The project of Student S2 belongs to another course. They were removed from this course's list. Nothing was changed in that project. Apart from those who own it, the students who were removed from this course's list were also removed from its shared project, if they had access to it.",
+    ]);
+  });
+
+  it("names at most 20 students", async () => {
+    reasons.shared = "not-found";
+    asyncQuery.mockResolvedValue({
+      query: { account_project_index: [{ users_summary: {} }] },
+    });
+    const students = {};
+    for (let i = 1; i <= 23; i++) {
+      students[`s${i}`] = { project_id: `q${i}` };
+      owned.add(`q${i}`);
+      projectMap = projectMap.set(`q${i}`, iMap());
+    }
+    const course = setup(students);
+    await course.students.deleteAllStudents();
+    const [message] = messages();
+    expect(message.match(/Student S\d+/g)).toHaveLength(20);
+    expect(message).toContain(" and 3 more. They were removed");
+  });
+
+  it("finds them in the list of projects by an id in capital letters too", async () => {
+    setup({ s1: { project_id: "p1" } });
+    const actions: any = redux.getActions("projects");
+    for (const target_account_id of ["s1-account", "S1-ACCOUNT"]) {
+      expect(
+        await actions.projectedProjectUserMatches({
+          project_id: "p1",
+          target_account_id,
+          expected: null, // gone from the list
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("shows a clear error at once to the other callers", async () => {
+    owned.add("p1");
+    setup({ s1: { project_id: "p1" } });
+    await redux.getActions("projects").remove_collaborator("p1", "s1-account");
+    expect(messages()).toEqual([
+      expect.stringContaining("the owner of a project can't be removed"),
+    ]);
+  });
+});
+
+describe("the error about students who couldn't be removed", () => {
+  const technical = ` - callHub: subject='hub.account.x.api', name='projects.removeCollaborator', code='unknown'`;
+
+  it("has no technical details", async () => {
+    remove.mockRejectedValue(Error(REFUSED + technical));
+    const course = setup({ s1: { project_id: "p1" } });
+    await course.students.delete_student("s1");
+    expect(course.errors()).toEqual([expect.stringContaining(REFUSED)]);
+    expect(course.errors()[0]).toContain("still listed in the course");
+    expect(course.errors()[0]).not.toContain("callHub");
+  });
+
+  it("names only those who are left, and goes with the last one", async () => {
+    refused.add("p1").add("p2");
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+    });
+    await course.students.deleteAllStudents();
+    expect(course.errors()).toEqual([
+      expect.stringMatching(/^Error deleting 2 students - .*S1: .*S2: /),
+    ]);
+    refused.delete("p1");
+    await course.students.delete_student("s1");
+    expect(course.errors()).toEqual([
+      expect.stringContaining("Error deleting 1 student - Student S2: "),
+    ]);
+    refused.delete("p2");
+    await course.students.delete_student("s2");
+    expect(course.errors()).toEqual([]);
+  });
+
+  it("doesn't say that somebody is in the course who was off the list before", async () => {
+    reasons.p1 = "unchecked";
+    refused.add("p2");
+    const course = setup({
+      s1: { project_id: "p1", deleted: true },
+      s2: { project_id: "p2", deleted: true },
+    });
+    await course.students.deleteAllStudents();
+    const [error] = course.errors();
+    expect(error).toContain(
+      "no longer in the course, and was not removed from any project",
+    );
+    expect(error).toContain("no longer listed in the course");
+    expect(error).not.toContain("still");
+  });
+
+  it("isn't contradicted by the notice about the shared project", async () => {
+    reasons.p1 = "other-course";
+    refused.add("p2");
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+    });
+    await course.students.deleteAllStudents();
+    expect(course.errors()).toEqual([expect.stringContaining("S2")]);
+    expect(alertMessage.mock.calls.map(([{ message }]) => message)).toEqual([
+      "The project of Student S1 belongs to another course. They were removed from this course's list. Nothing was changed in that project. The students who were removed from this course's list were also removed from its shared project, if they had access to it.",
+    ]);
+  });
+
+  it("doesn't come back after it was closed, when another removal works", async () => {
+    refused.add("p1");
+    const course = setup({
+      s1: { project_id: "p1" },
+      s3: { project_id: "p3" },
+    });
+    await course.students.delete_student("s1");
+    expect(course.errors()).toHaveLength(1);
+    course.closeErrors();
+    await course.students.delete_student("s3");
+    expect(course.removedFromRoster()).toEqual(["s3"]);
+    expect(course.errors()).toEqual([]);
+  });
+
+  it("names only the new failure after it was closed", async () => {
+    refused.add("p1").add("p2");
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+    });
+    await course.students.delete_student("s1");
+    course.closeErrors();
+    await course.students.delete_student("s2");
+    expect(course.errors()).toEqual([
+      expect.stringContaining("Error deleting 1 student - Student S2: "),
+    ]);
+  });
+
+  it("doesn't name somebody who was removed elsewhere since then", async () => {
+    refused.add("p1").add("p2");
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+      s3: { project_id: "p3" },
+    });
+    await course.students.delete_student("s1");
+    await course.students.delete_student("s2");
+    course.takeOffList("s1"); // by another teacher
+    await course.students.delete_student("s3");
+    expect(course.errors()).toEqual([
+      expect.stringContaining("Error deleting 1 student - Student S2: "),
+    ]);
+  });
+
+  it("doesn't keep 'Delete all' from going on when the page was closed", async () => {
+    const course = setup({
+      s1: { project_id: "p1" },
+      s2: { project_id: "p2" },
+    });
+    course.projects.configure_all_projects = jest.fn();
+    remove.mockImplementation(async ({ project_id }) => {
+      if (project_id === "p1") {
+        course.closePage();
+        throw Error(REFUSED);
+      }
+    });
+    await course.students.deleteAllStudents();
+    expect(course.removedFromRoster()).toEqual(["s2"]);
+    expect(course.committed()).toBe(true);
   });
 });
 
@@ -514,7 +808,7 @@ describe("changing the image of all course projects", () => {
     ]);
     expect(updatedInfo()).toEqual(["p3"]);
     expect(course.errors()).toEqual([
-      expect.stringContaining(`Student S2: Error: ${REFUSED}`),
+      expect.stringContaining(`Student S2: ${REFUSED}`),
     ]);
   });
 
@@ -533,9 +827,7 @@ describe("changing the image of all course projects", () => {
     ).rejects.toThrow("2 of 4 projects failed");
     expect(updatedInfo()).toEqual(["p2", "p3"]);
     expect(course.errors()).toHaveLength(1);
-    expect(course.errors()[0]).toContain(`Student S1: Error: ${REFUSED}`);
-    expect(course.errors()[0]).toContain(
-      "Student S2: Error: course info refused",
-    );
+    expect(course.errors()[0]).toContain(`Student S1: ${REFUSED}`);
+    expect(course.errors()[0]).toContain("Student S2: course info refused");
   });
 });

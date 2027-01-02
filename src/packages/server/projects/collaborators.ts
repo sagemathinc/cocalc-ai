@@ -43,6 +43,7 @@ import type {
   ProjectCollabInviteRow,
   ProjectCollabInviteStatus,
   ProjectCollaboratorRow,
+  RemoveCollaboratorResult,
 } from "@cocalc/conat/hub/api/projects";
 import { add_collaborators_to_projects } from "./collab";
 import {
@@ -958,7 +959,9 @@ export async function removeCollaborator({
     account_id;
     project_id;
   };
-}): Promise<void> {
+}): Promise<RemoveCollaboratorResult | undefined> {
+  // one spelling, as in the database
+  opts = { ...opts, account_id: `${opts.account_id}`.toLowerCase() };
   if (opts.account_id === account_id) {
     if (
       (await getLocalProjectAccessStatus({
@@ -981,13 +984,16 @@ export async function removeCollaborator({
   }
   const database = db();
   // The membership audit records the removal (project_collaborator_removed).
-  await callback2(database.remove_collaborator_from_project.bind(database), {
-    ...opts,
-    audit: {
-      actor_account_id: account_id,
-      via: opts.account_id === account_id ? "self" : "collaborator",
+  const outcome = await callback2(
+    database.remove_collaborator_with_outcome.bind(database),
+    {
+      ...opts,
+      audit: {
+        actor_account_id: account_id,
+        via: opts.account_id === account_id ? "self" : "collaborator",
+      },
     },
-  });
+  );
   await cancelPendingInvitesFromRemovedCollaborator({
     inviter_account_id: opts.account_id,
     project_id: opts.project_id,
@@ -1002,6 +1008,8 @@ export async function removeCollaborator({
   await publishProjectAccountFeedEventsBestEffort({
     project_id: opts.project_id,
   });
+  // The caller must be able to say that an owner wasn't removed.
+  return outcome === "owner" ? { not_removed: "owner" } : undefined;
 }
 
 export async function setProjectUserRole({

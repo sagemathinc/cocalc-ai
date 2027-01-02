@@ -82,10 +82,20 @@ export async function removeCollaboratorFromProject(
   _db: PostgreSQL,
   opts: RemoveCollaboratorFromProjectOptions,
 ): Promise<boolean> {
+  return (await removeCollaboratorWithOutcome(_db, opts)) === "removed";
+}
+
+// The owner is never removed; "absent" means not a member.
+export type RemoveCollaboratorOutcome = "removed" | "owner" | "absent";
+
+export async function removeCollaboratorWithOutcome(
+  _db: PostgreSQL,
+  opts: RemoveCollaboratorFromProjectOptions,
+): Promise<RemoveCollaboratorOutcome> {
   // Validate inputs
   validateOpts(opts);
 
-  let removed = false;
+  let outcome: RemoveCollaboratorOutcome = "absent";
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
@@ -97,6 +107,12 @@ export async function removeCollaboratorFromProject(
       project_id: opts.project_id,
       action: "remove project collaborator",
     });
+    // Locked until the commit, so that the outcome is about this removal.
+    const { rows } = await client.query<{ group: string | null }>(
+      `SELECT users #>> ARRAY[$2::TEXT, 'group'] AS "group"
+         FROM projects WHERE project_id = $1::UUID FOR UPDATE`,
+      [opts.project_id, opts.account_id],
+    );
     const { rowCount } = await client.query(
       `UPDATE projects
           SET users = COALESCE(users, '{}'::JSONB) - $2::TEXT
@@ -104,7 +120,11 @@ export async function removeCollaboratorFromProject(
           AND users #>> ARRAY[$2::TEXT, 'group'] != $3::TEXT`,
       [opts.project_id, opts.account_id, "owner"],
     );
-    removed = (rowCount ?? 0) > 0;
+    if ((rowCount ?? 0) > 0) {
+      outcome = "removed";
+    } else if (rows[0]?.group === "owner") {
+      outcome = "owner";
+    }
     await appendProjectOutboxEventForProject({
       db: client,
       event_type: "project.membership_changed",
@@ -120,7 +140,7 @@ export async function removeCollaboratorFromProject(
   await _db.publishProjectAccountFeedEventsBestEffort?.({
     project_id: opts.project_id,
   });
-  return removed;
+  return outcome;
 }
 
 export interface RemoveUserFromProjectOptions {
