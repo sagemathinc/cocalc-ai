@@ -356,7 +356,10 @@ systemctl daemon-reload
 systemctl enable cocalc-restore-managed-ssh-keys.service
 /usr/local/sbin/cocalc-restore-managed-ssh-keys
 `,
+  // (where a socket starts sshd, as on Ubuntu 24.04, the folder that `sshd -t` asks for
+  // is only there from the first connection on)
   bootstrapSshHostIdentityScript: () => `${managedVmSshHostIdentityScript()}
+install -d -m 0755 /run/sshd
 /usr/sbin/sshd -t
 if systemctl is-active --quiet ssh.service; then
   systemctl reload ssh.service
