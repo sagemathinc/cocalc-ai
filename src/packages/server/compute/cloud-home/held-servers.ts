@@ -194,10 +194,10 @@ export async function alertHeldServers(): Promise<number> {
   return held.length;
 }
 
-/** The stops and deletes that have waited for an hour because the hub can't find out
- * whether the VM's server has its /home, or which save that came from: mostly because it
- * can't read the bucket. (A server that gives no answer is held after a while.) Once a day,
- * like those above. */
+/** The stops and deletes that wait because the hub can't find out whether the VM's server
+ * has its /home, or which save that came from: mostly because it can't read the bucket. Only
+ * if the restore has been undecided for an hour. (A server that gives no answer is held
+ * after a while.) Once a day, like those above. */
 export async function alertUndecidedStops(): Promise<number> {
   const { rows } = await getPool().query<{
     vm_id: string;

@@ -38,7 +38,8 @@ export const UNPAID_MAX_USD = 5;
 export const FIRST_TRY_MS = 10 * MINUTE;
 
 /** Who has to do something before a save is worth another try:
- * - owner: something about /home itself. Only the owner's own request tries again;
+ * - owner: something about /home itself. The owner's request tries again at once, and
+ *   the timer once an hour: it may be repaired by now, and nobody has to say so;
  * - operator: something about the volume or the tool. Nothing tries again. */
 export type SaveWaitsFor = "owner" | "operator";
 
@@ -81,15 +82,12 @@ export const saveRequested = (v: Pick<SaveState, "save_requested_at">) =>
   v.save_requested_at !== null;
 
 /** When a running VM's /home is saved next. Undefined: not until someone acts.
- * If `saveRequested`, it must be saved with the trigger "owner": the timer's doesn't try
- * what waits for the owner.
+ * If `saveRequested`, it is saved with the trigger "owner".
  * Not whether a save still runs: during a long one this time is already past. The
  * caller must see to it that there is only one. */
 export function nextSaveAt(v: SaveState): Date | undefined {
-  if (v.save_waits_for !== "operator" && saveRequested(v)) {
-    return v.save_requested_at!;
-  }
-  if (v.save_waits_for) return undefined;
+  if (v.save_waits_for === "operator") return undefined;
+  if (saveRequested(v)) return v.save_requested_at!;
   if (!v.save_failing_since) {
     // (push_started_at: also after a push that the hub couldn't confirm, or whose
     // end it never learned)
@@ -100,7 +98,9 @@ export function nextSaveAt(v: SaveState): Date | undefined {
   }
   const again = after(
     latest(v.last_push_error_at, v.push_started_at, v.last_restore_at),
-    v.attempts < RETRY_MAX_ATTEMPTS ? SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS,
+    !v.save_waits_for && v.attempts < RETRY_MAX_ATTEMPTS
+      ? SAVE_RETRY_MS
+      : SAVE_SLOW_RETRY_MS,
   );
   return latest(again, v.save_waits_until)!;
 }
@@ -333,9 +333,80 @@ export function unpaidTryTime(
   return { ms: left, extra: false };
 }
 
+/** The longest that a removal can go on, if nobody recorded its end: its hub died. */
+export const REMOVAL_MAX_MS = 2 * 60 * MINUTE;
+
+/** A timed save waits while a removal goes on, as it would be refused. But not longer than
+ * this from when that began, whatever became of it: a crash loses what isn't saved. */
+const REMOVAL_HOLDS_TIMER_MS = 30 * MINUTE;
+
+/** SQL, for a volume's row: whether its timed saves wait now. (Never by retention_run_id:
+ * that stands while the hub only looks, and for hours after a hub died.) */
+export const REMOVAL_HOLDS_TIMER = `COALESCE(retention_removal_ended IS NULL
+  AND retention_removal_began > NOW() - interval '${REMOVAL_HOLDS_TIMER_MS} milliseconds', FALSE)`;
+
+/** Whether the last push, which was refused, overlapped with a removal by the hub's own
+ * clean-up. That the volume had changed is what the server says, and its owner is root
+ * there: so what the hub has recorded decides, all of it by the database's clock. */
+export function refusedByCleanUp(
+  v: Pick<
+    CloudVolume,
+    | "push_instance"
+    | "push_started_at"
+    | "last_push_error_at"
+    | "retention_removal_began"
+    | "retention_removal_ended"
+  >,
+  instance: string,
+): boolean {
+  const began = v.retention_removal_began?.valueOf();
+  const from = v.push_started_at?.valueOf();
+  const to = v.last_push_error_at?.valueOf();
+  if (began == null || from == null || to == null) return false;
+  const ended = v.retention_removal_ended?.valueOf() ?? began + REMOVAL_MAX_MS;
+  return v.push_instance === instance && began <= to && ended >= from;
+}
+
+type UsedByTries = Pick<
+  CloudVolume,
+  "unpaid_day" | "unpaid_ms" | "unpaid_usd" | "unpaid_try_day"
+>;
+
+/** A try of a stop whose save was refusedByCleanUp: `v` with its time counted, `before` as
+ * it was when the try began.
+ * - It is none of those after which the stop is tried less often. (It stays one at least,
+ *   so the next one throws nobody out before a save has worked.)
+ * - What it used of the time that nobody pays for is given back, once for each removal: the
+ *   next one is due at once and is like that one, also if it was the day's extra try. No
+ *   more is given back than one stop may use. */
+export function giveBackTry(
+  v: UsedByTries & Pick<CloudVolume, "retention_removal_excused">,
+  before: UsedByTries & Pick<CloudVolume, "stop_attempts">,
+) {
+  const stop_attempts = Math.max(1, before.stop_attempts);
+  const sameDay = v.unpaid_day === before.unpaid_day;
+  const used_ms = v.unpaid_ms - (sameDay ? before.unpaid_ms : 0);
+  const used_usd = v.unpaid_usd - (sameDay ? before.unpaid_usd : 0);
+  const wasExtra = v.unpaid_try_day !== before.unpaid_try_day;
+  if (
+    v.retention_removal_excused ||
+    !(used_ms > 0 || used_usd > 0 || wasExtra)
+  ) {
+    return { stop_attempts };
+  }
+  return {
+    stop_attempts,
+    unpaid_ms: v.unpaid_ms - Math.min(used_ms, UNPAID_MAX_MS),
+    unpaid_usd: v.unpaid_usd - Math.min(used_usd, UNPAID_MAX_USD),
+    unpaid_try_day: before.unpaid_try_day,
+    stop_attempt_at: null,
+    retention_removal_excused: true as const,
+  };
+}
+
 /** What to do about a server that is to be deleted and whose /home isn't saved yet:
- * try to save it, stop, or wait (without a time: until a save has worked or the owner has
- * agreed). It stops only if nobody pays for it, and then what isn't saved is given up. */
+ * try to save it, stop, or wait (without a time: until an operator has repaired it, or the
+ * owner has agreed). It stops only if nobody pays for it, and then what isn't saved is given up. */
 export function finalSaveStep(
   v: SaveState &
     UnpaidTime &
@@ -352,9 +423,10 @@ export function finalSaveStep(
   // (whatever the timer's saves wait for: it may be repaired by now)
   if (!tried) return "try";
   // (unpaid it is tried again all the same: somebody may repair it in that time)
-  if (v.save_waits_for && !unpaid) return {};
+  if (v.save_waits_for === "operator" && !unpaid) return {};
   // (not v.attempts: a save that worked in between resets that)
-  const soon = unpaid || v.stop_attempts < RETRY_MAX_ATTEMPTS;
+  const soon =
+    unpaid || (!v.save_waits_for && v.stop_attempts < RETRY_MAX_ATTEMPTS);
   const at = after(tried, soon ? FINAL_SAVE_RETRY_MS : SAVE_SLOW_RETRY_MS);
   if (at.valueOf() <= now) return "try";
   return { wait_until: unpaid && at.valueOf() > end ? new Date(end) : at };

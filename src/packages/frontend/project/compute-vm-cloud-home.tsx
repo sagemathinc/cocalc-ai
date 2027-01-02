@@ -273,7 +273,7 @@ function CloudHomeProblem({
           )}
           {home.why && <>The reason: {home.why}. </>}
           {waits_for === "owner"
-            ? "This has to be fixed on the VM. After that, choose Save now."
+            ? "This has to be fixed on the VM. After that, choose Save now, or wait: CoCalc tries again once an hour."
             : waits_for === "operator"
               ? "Only CoCalc can repair this."
               : "CoCalc goes on trying."}

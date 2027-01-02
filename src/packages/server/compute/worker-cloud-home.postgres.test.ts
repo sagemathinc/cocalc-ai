@@ -24,7 +24,7 @@ import {
   loseSsh,
   expectLoss,
 } from "./cloud-home/__tests__/fake-worker";
-import { elapse, volumeOf } from "./cloud-home/__tests__/fake-vm";
+import { elapse, setVolume, volumeOf } from "./cloud-home/__tests__/fake-vm";
 import { runCloudHomeSaves } from "./cloud-home/lifecycle";
 import { requestCloudHomeSave } from "./cloud-home/status";
 import { enqueueExpiredComputeVms, updateComputeVm } from "./db";
@@ -277,6 +277,78 @@ describe("the saves while it runs", () => {
       jest.restoreAllMocks();
     }
     expect(r2.files.sort()).toEqual(["a", "b"]);
+  });
+
+  describe("while a clean-up removes something", () => {
+    const UNDER_WAY =
+      "retention_removal_began=NOW(), retention_removal_ended=NULL";
+    /** its save is due */
+    const due = async () => {
+      const vm = await running("a");
+      await elapse(vm, 24 * 60 * 60_000);
+      return vm;
+    };
+    const pushes = () => r2.runs.length;
+
+    it("a timed save waits, which is no failure, and begins right after it", async () => {
+      const vm = await due();
+      await setVolume(vm, UNDER_WAY);
+      const before = await volumeOf(vm);
+      const n = pushes();
+      await runCloudHomeSaves({ look_ms: 50 });
+      await runCloudHomeSaves({ look_ms: 50 });
+      expect(pushes()).toBe(n);
+      expect(await volumeOf(vm)).toEqual(before);
+      await setVolume(vm, "retention_removal_ended=NOW()");
+      await runCloudHomeSaves({ look_ms: 50 });
+      expect(r2.files).toEqual(["a"]);
+      expect(await volumeOf(vm)).toMatchObject({
+        save_failing_since: null,
+        last_push_error_at: null,
+        attempts: 0,
+        error: null,
+      });
+    });
+
+    it.each([
+      ["its end was never recorded", 31, true],
+      ["it goes on for long", 29, false],
+    ])("for half an hour at most: %s", async (_, minutes, saves) => {
+      const vm = await due();
+      await setVolume(
+        vm,
+        `retention_removal_began=NOW() - interval '${minutes} minutes', retention_removal_ended=NULL, retention_run_id='${randomUUID()}'`,
+      );
+      await runCloudHomeSaves({ look_ms: 50 });
+      expect(r2.files).toEqual(saves ? ["a"] : []);
+    });
+
+    it("while the hub only looks, it goes on", async () => {
+      const vm = await due();
+      await setVolume(vm, `retention_run_id='${randomUUID()}'`);
+      await runCloudHomeSaves({ look_ms: 50 });
+      expect(r2.files).toEqual(["a"]);
+    });
+
+    it("the owner's request doesn't wait", async () => {
+      const vm = await due();
+      await setVolume(vm, UNDER_WAY);
+      await requestCloudHomeSave(await read(vm));
+      await runCloudHomeSaves({ look_ms: 50 });
+      expect(r2.files).toEqual(["a"]);
+    });
+
+    it.each(["stopped", "deleted"] as const)(
+      "nor does the last save before it is %s",
+      async (end) => {
+        const vm = await due();
+        await setVolume(vm, UNDER_WAY);
+        if (end === "stopped") await ask(vm, "stopped");
+        else await updateComputeVm(vm.id, { desired_state: "deleted" });
+        await until(vm, end, end === "stopped" ? undefined : "delete");
+        expect(r2.files).toEqual(["a"]);
+      },
+    );
   });
 
   it("a stopped VM isn't saved", async () => {

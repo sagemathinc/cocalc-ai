@@ -37,6 +37,7 @@ import {
   nextSaveAt,
   SAVE_INTERVAL_MS,
   SAVE_OVERDUE_MS,
+  SAVE_RETRY_MS,
 } from "./policy";
 import { restoreCloudHome, saveCloudHome } from "./run";
 import { runCloudStorageMeter } from "./storage-meter";
@@ -831,7 +832,7 @@ describe("saving", () => {
     });
   });
 
-  test("a folder that isn't the restored one is refused, and only the owner's request tries again", async () => {
+  test("a folder that isn't the restored one is refused, until it is that one again", async () => {
     const { vm, volume, server } = await saved();
     renameSync(server.home, `${server.home}-before`);
     mkdirSync(server.home);
@@ -844,10 +845,7 @@ describe("saving", () => {
     expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "owner" });
     rmSync(server.home, { recursive: true });
     renameSync(`${server.home}-before`, server.home);
-    const before = server.commands.length;
-    expect(await saveCloudHome(server, "timer")).toEqual({ kind: "waiting" });
-    expect(server.commands).toHaveLength(before);
-    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     expect(await volumeOf(vm)).toMatchObject({ save_waits_for: null });
   });
 
@@ -894,6 +892,74 @@ describe("saving", () => {
       save_waits_for: "operator",
       head_generation: 1,
     });
+  });
+
+  test("a removal begins right before a timed save would: that waits, and nothing is counted", async () => {
+    const { vm, volume, server } = await saved();
+    await setVolume(
+      vm,
+      "retention_removal_began=NOW(), retention_removal_ended=NULL",
+    );
+    const before = await volumeOf(vm);
+    expect(await saveCloudHome(server, "timer")).toEqual({ kind: "waiting" });
+    expect(await volumeOf(vm)).toEqual(before);
+    expect(ops(volume)).toEqual(["init", "push"]);
+    for (const trigger of ["owner", "stop"] as const) {
+      expect(await saveCloudHome(server, trigger)).toEqual(SAVED);
+    }
+  });
+
+  /** A push that is refused as the volume has changed since it began. */
+  const CHANGED = { push: { exit: 3, stdout: '{"error":"stale"}' } };
+
+  test("refused, but HEAD is still the last save: an ordinary failure, tried again soon", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt", "new");
+    volume.say(CHANGED);
+    for (const trigger of ["timer", "owner", "timer"] as const) {
+      expect(await saveCloudHome(server, trigger)).toEqual({
+        kind: "failed",
+        message: expect.stringMatching(/tidied up.*saved again soon/),
+        changed_meanwhile: true,
+      });
+    }
+    const v = await volumeOf(vm);
+    expect(v).toMatchObject({ save_waits_for: null, attempts: 3 });
+    expect(cloudHomeSaveHealth(v)).toMatchObject({
+      lasting: false,
+      waits_for: null,
+    });
+    const again = nextSaveAt(v)!.valueOf() - v.last_push_error_at!.valueOf();
+    expect(again).toBe(SAVE_RETRY_MS);
+    volume.say({});
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+    expect(volume.files).toEqual(["more.txt", "notes.txt"]);
+    expect(await volumeOf(vm)).toMatchObject({ attempts: 0, error: null });
+  });
+
+  test("refused, and HEAD can't be read: tried again too, and nobody hears of another save", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt", "new");
+    volume.say(CHANGED);
+    volume.hubReads = { kind: "unknown", reason: "opening" };
+    const { message } = (await saveCloudHome(server, "timer")) as any;
+    expect(message).toMatch(/couldn't be looked at/);
+    expect(message).not.toMatch(/somewhere else/);
+    expect(await volumeOf(vm)).toMatchObject({ save_waits_for: null });
+    volume.hubReads = undefined;
+    volume.say({});
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
+  });
+
+  test("refused, and there is no save any more: a person has to look", async () => {
+    const { vm, volume, server } = await saved();
+    server.write("more.txt", "new");
+    volume.say(CHANGED);
+    volume.hubReads = { kind: "none" };
+    expect(await saveCloudHome(server, "timer")).toMatchObject({
+      kind: "failed",
+    });
+    expect(await volumeOf(vm)).toMatchObject({ save_waits_for: "operator" });
   });
 
   test("an empty folder saved over the files needs a person", async () => {
@@ -1209,7 +1275,10 @@ describe("a /home that is larger than the membership of its owner allows", () =>
     });
     const v = await volumeOf(vm);
     expect(v).toMatchObject({ save_waits_for: "owner", head_generation: 2 });
-    expect(nextSaveAt(v)).toBeUndefined();
+    // (nobody has to say that it is smaller again)
+    expect(nextSaveAt(v)).toEqual(
+      new Date(v.last_push_error_at!.valueOf() + 60 * 60_000),
+    );
     expect(cloudHomeSaveHealth(v)).toMatchObject({
       lasting: true,
       waits_for: "owner",
@@ -1220,7 +1289,7 @@ describe("a /home that is larger than the membership of its owner allows", () =>
     });
     expect(ops(volume)).toHaveLength(pushes);
     rmSync(join(server.home, "large.bin"));
-    expect(await saveCloudHome(server, "owner")).toEqual(SAVED);
+    expect(await saveCloudHome(server, "timer")).toEqual(SAVED);
     expect(await volumeOf(vm)).toMatchObject({
       save_waits_for: null,
       save_failing_since: null,

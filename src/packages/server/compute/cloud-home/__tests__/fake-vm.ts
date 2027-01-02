@@ -223,6 +223,9 @@ const mint = (async ({ permission, ttl_seconds, reason }) => {
   };
 }) as typeof mintCloudVolumeCredentials;
 
+/** its sha256 */
+export const FAKE_BUILD = "f".repeat(64);
+
 /** A new, empty disk with a shell. */
 export class FakeServer implements CloudHomeServer {
   readonly dir = makeDir();
@@ -286,6 +289,7 @@ export class FakeServer implements CloudHomeServer {
   readHead = () => this.volume.readHead();
   install = async () => {
     this.installs.push(Date.now());
+    return FAKE_BUILD;
   };
   onProgress = (progress: object) => {
     this.progress.push(progress);
@@ -462,6 +466,8 @@ export const elapse = (vm: { id: string }, ms: number) => {
     "last_push_at",
     "last_restore_at",
     "unpaid_counted_at",
+    "retention_removal_began",
+    "retention_removal_ended",
   ];
   const set = columns.map((c) => `${c} = ${c} - interval '${ms} milliseconds'`);
   return setVolume(vm, set.join(", "));

@@ -42,6 +42,7 @@ import {
   to_int,
   to_trimmed_str,
 } from "./site-defaults";
+import { CLOUD_HOME_CLEANUP } from "../consts/cloud-home-cleanup";
 import { CLOUD_HOME_OFFERED } from "../consts/cloud-home-offer";
 import { isCloudHomePrice } from "../consts/cloud-home-price";
 
@@ -302,6 +303,7 @@ export type SiteSettingsExtrasKeys =
   | "r2_bucket_prefix"
   | "managed_vm_home_offered"
   | "managed_vm_home_max_added_gb_per_day"
+  | "managed_vm_home_cleanup"
   | "managed_vm_home_r2_access_key_id"
   | "managed_vm_home_buckets"
   | "managed_vm_home_sb_cloud_sha256"
@@ -1745,6 +1747,18 @@ export const EXTRAS: SettingsExtras = {
     group: "Backups & Storage",
     subgroup: "Cloudflare R2",
     order: 67,
+    show: cloudflare_self_mode,
+    hidden: true,
+  },
+  managed_vm_home_cleanup: {
+    name: "Managed VM /home: remove replaced versions",
+    desc: "Whether the hub removes once a day what only replaced versions of a cloud /home need, except the last 3 saves: `no`, `look` (it only records what it would remove), or `yes`. What is replaced goes on being stored, and charged, until it is removed, 2 days later or more.",
+    default: "no",
+    valid: [...CLOUD_HOME_CLEANUP],
+    tags: ["Backups", "Cloudflare"],
+    group: "Backups & Storage",
+    subgroup: "Cloudflare R2",
+    order: 68,
     show: cloudflare_self_mode,
     hidden: true,
   },

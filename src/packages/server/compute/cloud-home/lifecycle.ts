@@ -346,6 +346,8 @@ async function dueSaves(): Promise<
       if (at === undefined || at > now) return [];
       if (isHeld(volume, cloudHomeInstance(vm))) return [];
       const requested = saveRequested(volume!);
+      // (it stays due: startCloudVolumeSave)
+      if (!requested && volume!.removal_holds_timer) return [];
       // While a stop waits, its tries are the saves, and another one would only be in
       // their way. But the owner may have repaired what makes them fail.
       if (volume!.stop_instance === cloudHomeInstance(vm)) {

@@ -943,6 +943,8 @@ describe("removing the objects", () => {
     for (const details of [
       { permission, reason: "refresh", ended_by: minutes(60) },
       { reason: "start", ended_by: minutes(60) },
+      // (of a clean-up, which goes on after the deletion was asked for)
+      { permission, reason: "retention", ended_by: minutes(90) },
       // (when it was to be replaced says nothing about its end)
       { permission, reason: "stop", expires_at: past, ended_by: minutes(1) },
       { permission, reason: "start", expires_at: past },

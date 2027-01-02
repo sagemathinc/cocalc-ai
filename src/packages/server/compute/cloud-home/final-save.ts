@@ -22,7 +22,9 @@ import {
   endUnpaidTime,
   FINAL_SAVE_RETRY_MS,
   finalSaveStep,
+  giveBackTry,
   lastGoodSaveAt,
+  refusedByCleanUp,
   unpaidTryTime,
 } from "./policy";
 import {
@@ -136,15 +138,26 @@ export async function finalSaveCloudHome(
       : { action: "cancelled" };
 
   const payment = async () => await findPayment(paidTimeLeft);
+  /** if the save of this try was refused because the volume had changed: as it was when
+   * the try began */
+  let tidied: CloudVolume | undefined;
   // (it reads the row also if nothing is counted: a try has changed that)
   const count = async (payment: Payment | undefined, ofThisTry = false) =>
     await update(id, instance, (v) => {
-      if (!payment || v.stop_id !== stop_id) return {};
+      if (v.stop_id !== stop_id) return {};
+      // Nothing is given up because of the hub's own clean-up.
+      const byCleanUp = (counted: Partial<CloudVolume> = {}) =>
+        ofThisTry && tidied && refusedByCleanUp(v, instance)
+          ? giveBackTry({ ...v, ...counted }, tidied)
+          : {};
+      // (its time is counted once it is known who pays)
+      if (!payment) return byCleanUp();
       const { paid, until } = payment;
       const now = Date.now();
       const begins = v.unpaid_instance !== instance || !v.unpaid_counted_at;
+      const counted = countUnpaidTime(v, { instance, paid, usd_per_hour, now });
       return {
-        ...countUnpaidTime(v, { instance, paid, usd_per_hour, now }),
+        ...counted,
         ...(paid
           ? { stop_paid_until: until < Infinity ? new Date(until) : null }
           : // Nothing is given up without a try since nobody pays: what made the
@@ -153,6 +166,7 @@ export async function finalSaveCloudHome(
             begins && !ofThisTry
             ? { stop_attempt_at: null }
             : {}),
+        ...byCleanUp(counted),
       };
     });
   if (discardAgreed(volume)) {
@@ -187,11 +201,15 @@ export async function finalSaveCloudHome(
       const left = Math.min(SAVE_TIMEOUT_MS, end - Date.now());
       return left > 0 && (await run(left));
     };
+    const before = volume;
     const save = async (trigger: "timer" | "stop") =>
-      await inTime(
-        async (ms) =>
-          (await saveCloudHome(server, trigger, ms)).kind === "saved",
-      );
+      await inTime(async (ms) => {
+        const outcome = await saveCloudHome(server, trigger, ms);
+        if (outcome.kind === "failed" && outcome.changed_meanwhile) {
+          tidied = before;
+        }
+        return outcome.kind === "saved";
+      });
     // Its user may be at work on what is wrong. So after a failed try, while the
     // server is paid, a save that throws nobody out has to work first.
     const gently = volume.stop_attempts > 0 && paid;

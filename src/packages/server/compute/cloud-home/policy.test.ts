@@ -11,8 +11,10 @@ import {
   countUnpaidTime,
   endUnpaidTime,
   finalSaveStep,
+  giveBackTry,
   lastGoodSaveAt,
   nextSaveAt,
+  refusedByCleanUp,
   saveRequested,
   SAVE_OVERDUE_MS,
   saveWaitsFor,
@@ -110,12 +112,15 @@ test("what a drive took is counted for each UTC day", () => {
   });
 });
 
-test("nothing is saved by itself while someone has to act", () => {
-  for (const save_waits_for of ["owner", "operator"] as const) {
-    expect(nextSaveAt({ ...running, attempts: 1, save_waits_for })).toBe(
-      undefined,
-    );
-  }
+test("what the owner has to repair is tried every hour, what an operator has to isn't", () => {
+  const failed = {
+    ...running,
+    attempts: 1,
+    save_failing_since: at(20),
+    last_push_error_at: at(22),
+  };
+  expect(nextSaveAt({ ...failed, save_waits_for: "owner" })).toEqual(at(82));
+  expect(nextSaveAt({ ...failed, save_waits_for: "operator" })).toBe(undefined);
 });
 
 test("who has to act after each kind of failure", () => {
@@ -278,6 +283,98 @@ describe("what the owner is told", () => {
     expect(
       lastGoodSaveAt({ last_push_at, last_restore_at, head_generation: 4 }),
     ).toEqual(at(3));
+  });
+});
+
+describe("a save that was refused because of the hub's own clean-up", () => {
+  const refused = {
+    push_instance: "vm:g1",
+    push_started_at: at(10),
+    last_push_error_at: at(20),
+    retention_removal_began: at(5),
+    retention_removal_ended: at(12),
+  };
+  test.each([
+    ["it was under way when the push began", {}, true],
+    ["it began during the push", { retention_removal_began: at(15) }, true],
+    ["it goes on", { retention_removal_ended: null }, true],
+    ["there was none", { retention_removal_began: null }, false],
+    ["it had ended before", { retention_removal_ended: at(9) }, false],
+    [
+      "it began after it",
+      { retention_removal_began: at(21), retention_removal_ended: null },
+      false,
+    ],
+    [
+      "its hub died long ago",
+      { retention_removal_began: at(-111), retention_removal_ended: null },
+      false,
+    ],
+    ["it was another server's push", { push_instance: "vm:g0" }, false],
+  ])("%s", (_, more, expected) => {
+    expect(refusedByCleanUp({ ...refused, ...more }, "vm:g1")).toBe(expected);
+  });
+
+  describe("its try", () => {
+    const DAY = "2026-01-01";
+    const before = {
+      stop_attempts: 3,
+      unpaid_day: DAY,
+      unpaid_ms: 10 * 60_000,
+      unpaid_usd: 1,
+      unpaid_try_day: null,
+    };
+    const after = (minutes: number, usd: number, more: object = {}) =>
+      giveBackTry(
+        {
+          unpaid_day: DAY,
+          unpaid_ms: minutes * 60_000,
+          unpaid_usd: usd,
+          unpaid_try_day: null,
+          retention_removal_excused: false,
+          ...more,
+        },
+        before,
+      );
+
+    test("gives back what it used, and no more than a stop may use", () => {
+      expect(after(40, 4)).toEqual({
+        stop_attempts: 3,
+        unpaid_ms: 10 * 60_000,
+        unpaid_usd: 1,
+        unpaid_try_day: null,
+        stop_attempt_at: null,
+        retention_removal_excused: true,
+      });
+      expect(after(100, 21)).toMatchObject({
+        unpaid_ms: 40 * 60_000,
+        unpaid_usd: 16,
+      });
+      // (nothing was counted on this day before it)
+      expect(after(30, 3, { unpaid_day: "2026-01-02" })).toMatchObject({
+        unpaid_ms: 0,
+        unpaid_usd: 0,
+      });
+      // or only the day's extra try
+      expect(after(10, 1, { unpaid_try_day: DAY })).toMatchObject({
+        unpaid_ms: 10 * 60_000,
+        unpaid_usd: 1,
+        unpaid_try_day: null,
+        retention_removal_excused: true,
+      });
+    });
+
+    test("is no failed one, but nothing is given back if it used nothing, or a second time", () => {
+      const only = { stop_attempts: 3 };
+      expect(after(10, 1)).toEqual(only);
+      expect(after(40, 4, { retention_removal_excused: true })).toEqual(only);
+      expect(
+        giveBackTry(
+          { ...before, retention_removal_excused: false },
+          { ...before, stop_attempts: 0 },
+        ),
+      ).toEqual({ stop_attempts: 1 });
+    });
   });
 });
 
@@ -484,12 +581,23 @@ describe("time that nobody pays for", () => {
       expect(step(tried(99), true)).toEqual({ wait_until: at(101) });
     });
 
-    test("what waits for somebody waits while it is paid, and else is tried like any other", () => {
+    test("what waits for the owner is tried every hour while it is paid, what waits for an operator isn't", () => {
+      const v = { ...tried(50), stop_attempts: 1 };
+      expect(step({ ...v, save_waits_for: "owner" }, false)).toEqual({
+        wait_until: at(110),
+      });
+      expect(step({ ...v, ...tried(40), save_waits_for: "owner" }, false)).toBe(
+        "try",
+      );
+      const operator = { ...tried(10), save_waits_for: "operator" };
+      expect(step(operator, false)).toEqual({});
+      expect(step({ ...operator, unpaid_ms: 60 * MINUTE }, false)).toEqual({});
+    });
+
+    test("what waits for somebody is tried like any other while it is unpaid", () => {
       const used = { unpaid_ms: 60 * MINUTE };
       for (const save_waits_for of ["owner", "operator"]) {
         const v = { ...tried(10), save_waits_for };
-        expect(step(v, false)).toEqual({});
-        expect(step({ ...v, ...used }, false)).toEqual({});
         expect(step(v, true)).toBe("try");
         expect(step({ ...v, ...tried(99) }, true)).toEqual({
           wait_until: at(101),

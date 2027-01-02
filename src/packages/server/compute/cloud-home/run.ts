@@ -21,6 +21,7 @@ import {
   type CloudHomeCredentialReason,
   type CloudHomeR2Parent,
 } from "./credentials";
+import { recordServerBuild } from "./build-policy";
 import {
   hubHeadRetryMayHelp,
   readCloudVolumeHeadOnHub,
@@ -89,6 +90,7 @@ import {
   getVmCloudVolume,
   homeBytesOf,
   lookAtCloudVolume,
+  otherSaveSince,
   parseCloudHomeInstance,
   recordCloudVolumeEmptied,
   recordCloudVolumeInitialized,
@@ -266,6 +268,13 @@ function checkEnd({ exit_code }: VmShellResult, timeoutMs: number) {
       );
   }
 }
+
+/** (for `explain`'s "stale", unless it was another save) */
+const CHANGED_MEANWHILE = {
+  no: "the storage was tidied up while /home was saved. It is saved again soon",
+  unknown:
+    "the storage changed while /home was saved, and couldn't be looked at. It is tried again",
+};
 
 const EMPTY = "/home is empty, and an empty /home isn't saved";
 
@@ -738,7 +747,7 @@ async function restore(
   }
 
   const { install = ensureSbCloudInstalled } = server;
-  await install(server.shell);
+  await recordServerBuild(id, instance, await install(server.shell));
 
   let head: { generation: number; snapshot: string } | undefined;
   if (volume.state === "new") {
@@ -978,9 +987,12 @@ export type SaveOutcome =
   /** The push worked, but the hub couldn't check it. Not a save, not a failure. The
    * next save, at the usual time, confirms this one too. */
   | { kind: "unconfirmed" }
-  | { kind: "failed"; message: string }
-  /** someone has to act first (save_waits_for): nothing was tried, which a final save
-   * always is. It doesn't mean that there is nothing to save */
+  /** `changed_meanwhile`: it was refused because the volume had changed, though nobody else
+   * is known to have saved */
+  | { kind: "failed"; message: string; changed_meanwhile?: true }
+  /** an operator has to act first (save_waits_for): nothing was tried, which a final save
+   * always is. Or a timed save can't begin now, and stays due (never one of a stop). It doesn't mean that there
+   * is nothing to save */
   | { kind: "waiting" }
   /** this server has nothing to save there, or no longer */
   | { kind: "not-this-server" };
@@ -1000,10 +1012,7 @@ export async function saveCloudHome(
     return { kind: "not-this-server" };
   }
   const { id, save_waits_for, save_requested_at } = volume;
-  if (
-    (save_waits_for === "operator" && trigger !== "stop") ||
-    (save_waits_for === "owner" && trigger === "timer")
-  ) {
+  if (save_waits_for === "operator" && trigger !== "stop") {
     return { kind: "waiting" };
   }
   const fail = async (
@@ -1051,8 +1060,10 @@ export async function saveCloudHome(
         );
       }
     }
-    const start = await startCloudVolumeSave(id, instance);
-    if (!start) return { kind: "not-this-server" };
+    // (not one that a stop makes before it throws anybody out)
+    const timed = trigger === "timer" && volume.stop_instance !== instance;
+    const start = await startCloudVolumeSave(id, instance, timed);
+    if (!start) return { kind: timed ? "waiting" : "not-this-server" };
     const result = await runSbCloud(
       server,
       volume,
@@ -1078,6 +1089,16 @@ export async function saveCloudHome(
     }
     if (outcome.kind !== "ok") {
       await countUnconfirmedPush(id, instance, bytes_added);
+      if (outcome.kind === "stale") {
+        const other = await otherSaveSince(start, volume, readHead);
+        if (other !== "yes") {
+          // (tried again like any failure that may pass: nothing was saved over)
+          const failed = await fail(CHANGED_MEANWHILE[other], null);
+          return failed.kind === "failed"
+            ? { ...failed, changed_meanwhile: true }
+            : failed;
+        }
+      }
       return await fail(explain(outcome), saveWaitsFor(outcome));
     }
     const files_bytes = await sizeOfHome(
