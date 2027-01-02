@@ -89,6 +89,9 @@ describe("managedVmBootstrapScript", () => {
     expect(script).toContain("/var/lib/cocalc-managed-vm/ssh-host-keys");
     expect(script).toContain("/etc/ssh/sshd_config.d/00-cocalc-host-keys.conf");
     expect(script).toContain("/usr/sbin/sshd -t");
+    expect(script).toContain(
+      "install -d -m 0755 /run/sshd\n/usr/sbin/sshd -t\n",
+    );
     expect(script.indexOf("/usr/sbin/sshd -t")).toBeLessThan(
       script.indexOf("systemctl reload ssh.service"),
     );
