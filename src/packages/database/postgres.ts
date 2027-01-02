@@ -45,6 +45,7 @@ import {
 import {
   addUserToProject,
   removeCollaboratorFromProject,
+  removeCollaboratorWithOutcome,
   removeUserFromProject,
 } from "./postgres/account/collaborators";
 import { validateOpts } from "./postgres/account/utils";
@@ -1400,6 +1401,15 @@ export class PostgreSQL extends EventEmitter implements PostgreSQLMethods {
   ) {
     return runWithCbResultValue(opts.cb, () =>
       removeCollaboratorFromProject(this, opts),
+    );
+  }
+
+  // The same, but says why nobody was removed.
+  async remove_collaborator_with_outcome(
+    opts: PgMethodOpts<"remove_collaborator_with_outcome">,
+  ) {
+    return runWithCbResultValue(opts.cb, () =>
+      removeCollaboratorWithOutcome(this, opts),
     );
   }
 

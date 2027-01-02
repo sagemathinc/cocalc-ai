@@ -10,6 +10,7 @@ Actions specific to manipulating the student projects that students have in a co
 import { delay, map as awaitMap } from "awaiting";
 import { redux } from "@cocalc/frontend/app-framework";
 import { isFreshAuthRequiredError } from "@cocalc/frontend/auth/fresh-auth";
+import { normalizeUserFacingError } from "@cocalc/frontend/components/user-facing-error";
 import { markdown_to_html } from "@cocalc/frontend/markdown";
 import { setProjectRootfsImage } from "@cocalc/frontend/rootfs/manifest";
 import { webapp_client } from "@cocalc/frontend/webapp-client";
@@ -49,14 +50,16 @@ export const MAX_PARALLEL_TASKS = 5;
 
 const MAX_LISTED_FAILURES = 20;
 
-// Without the "Error: " in front or a period at the end, for use in a sentence.
-function errorText(err: unknown): string {
-  return (err instanceof Error ? err.message : `${err}`).replace(/\.$/, "");
+// Without the "Error: " in front, the technical details of a call to the hub
+// or a period at the end, for use in a sentence.
+export function errorText(err: unknown): string {
+  return normalizeUserFacingError(err).message.replace(/\.$/, "");
 }
 
 // What removing a student from the course did about a project: removed them
-// from it, or nothing, because nobody can use it or it's another course's.
-type RemovalOutcome = "removed" | "gone" | "other-course";
+// from it, or nothing, because nobody can use it, it's another course's or the
+// student owns it.
+type RemovalOutcome = "removed" | "gone" | "other-course" | "owner";
 
 export interface StudentRemoval {
   own?: RemovalOutcome;
@@ -167,7 +170,9 @@ export class StudentProjectsActions {
         });
     } catch (err) {
       const labels = projects.map(({ label }) => label).join(" and ");
-      throw Error(`${labels} couldn't be checked; try again (${err})`);
+      throw Error(
+        `${labels} couldn't be checked; try again (${errorText(err)})`,
+      );
     }
     for (const { project_id, label } of projects) {
       const result = results?.find(
@@ -830,7 +835,7 @@ export class StudentProjectsActions {
       .slice(0, MAX_LISTED_FAILURES)
       .map(
         ([project_id, err]) =>
-          `${this.course_project_label(project_id)}: ${err}`,
+          `${this.course_project_label(project_id)}: ${errorText(err)}`,
       );
     const more = failures.size - listed.length;
     return listed.join("; ") + (more > 0 ? `; and ${more} more` : "");
@@ -899,6 +904,19 @@ export class StudentProjectsActions {
   };
 
   set_all_student_project_rootfs = async (): Promise<void> => {
+    try {
+      await this.change_rootfs_of_all_projects();
+      this.course_actions.replace_error("rootfs", "");
+    } catch (err) {
+      this.course_actions.replace_error(
+        "rootfs",
+        `Error changing course project RootFS images - ${errorText(err)}`,
+      );
+      throw err;
+    }
+  };
+
+  private change_rootfs_of_all_projects = async (): Promise<void> => {
     const store = this.get_store();
     const courseRootfs = await this.get_student_project_rootfs();
     if (!courseRootfs?.image) {
@@ -957,11 +975,6 @@ export class StudentProjectsActions {
           `${failures.size} of ${project_ids.length} projects failed: ${this.describe_failures(failures)}`,
         );
       }
-    } catch (err) {
-      this.course_actions.set_error(
-        `Error changing course project RootFS images - ${err}`,
-      );
-      throw err;
     } finally {
       this.course_actions.set_activity({ id: overallId });
     }
@@ -1564,9 +1577,10 @@ export class StudentProjectsActions {
     // A course copied from another site can list projects that don't exist
     // here.  Nobody can use those, or deleted ones, so there is nothing to
     // remove.  One copied on this site lists the original course's projects,
-    // which aren't ours to change.  Anything else that goes wrong throws, and then the student must
-    // stay in the course, since they may still be in a project.  Check both
-    // projects before changing anything in either.
+    // which aren't ours to change.  Anything else that goes wrong throws, and
+    // then the student must stay in the course, since they may still be in a
+    // project.  Check both projects before changing anything in either.
+    const deleted = !!student.get("deleted"); // off the list before
     let skip: Map<string, "gone" | "other-course">;
     try {
       skip = await this.find_projects_to_skip(
@@ -1574,20 +1588,29 @@ export class StudentProjectsActions {
       );
     } catch (err) {
       throw Error(
-        `${errorText(err)}. The student is still in the course, and was not removed from any project.`,
+        deleted
+          ? `${errorText(err)}. The student is no longer in the course, and was not removed from any project.`
+          : `${errorText(err)}. The student is still in the course, and was not removed from any project.`,
       );
     }
-    const change = async (label: string, f: () => Promise<void>) => {
+    const change = async (
+      label: string,
+      f: () => Promise<"owner" | undefined>,
+    ): Promise<RemovalOutcome> => {
       try {
-        await f();
+        return (await f()) ?? "removed";
       } catch (err) {
         throw Error(
-          `removing the student from ${label} failed: ${errorText(err)}. The student is still listed in the course, but earlier changes may have been made: their invitation may be revoked, and they may be removed from another project. Try again.`,
+          `removing the student from ${label} failed: ${errorText(err)}. The student is ${deleted ? "no longer" : "still"} listed in the course, but earlier changes may have been made: their invitation may be revoked, and they may be removed from another project. Try again.`,
         );
       }
     };
-    if (own != null && !skip.has(own.project_id)) {
-      await change(own.label, async () => {
+    const removal: StudentRemoval = {
+      own: own && skip.get(own.project_id),
+      shared: shared && skip.get(shared.project_id),
+    };
+    if (own != null && removal.own == null) {
+      removal.own = await change(own.label, async () => {
         const invites = await this.get_course_invites({
           student_id: student.get("student_id"),
           student_project_id: own.project_id,
@@ -1601,23 +1624,21 @@ export class StudentProjectsActions {
             action: "revoke",
           });
         });
-        if (account_id) {
-          await projects.remove_collaborator(own.project_id, account_id, {
-            throw_error: true,
-          });
-        }
-      });
-    }
-    if (shared != null && account_id && !skip.has(shared.project_id)) {
-      await change(shared.label, async () => {
-        await projects.remove_collaborator(shared.project_id, account_id, {
+        if (!account_id) return;
+        return await projects.remove_collaborator(own.project_id, account_id, {
           throw_error: true,
         });
       });
     }
-    return {
-      own: own && (skip.get(own.project_id) ?? "removed"),
-      shared: shared && (skip.get(shared.project_id) ?? "removed"),
-    };
+    if (shared != null && account_id && removal.shared == null) {
+      removal.shared = await change(shared.label, async () => {
+        return await projects.remove_collaborator(
+          shared.project_id,
+          account_id,
+          { throw_error: true },
+        );
+      });
+    }
+    return removal;
   };
 }

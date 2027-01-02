@@ -32,6 +32,9 @@ interface AlertMessageOptions {
   message?: ReactNode | Error;
   block?: boolean;
   timeout?: number;
+  // Show it also if the same message was just shown, e.g. since it's about
+  // somebody else.
+  repeat?: boolean;
   // Plain text to report for error tracking.  Required when `message` is a
   // react element, since that cannot be logged or deduplicated as-is.
   trackingMessage?: string;
@@ -44,6 +47,7 @@ export function alert_message(opts: AlertMessageOptions = {}) {
     message: "",
     block: undefined,
     timeout: undefined, // time in seconds
+    repeat: undefined,
     trackingMessage: undefined,
   });
 
@@ -80,7 +84,7 @@ export function alert_message(opts: AlertMessageOptions = {}) {
       : typeof trackingMessage === "string"
         ? trackingMessage
         : undefined;
-  if (dedupeKey != null) {
+  if (dedupeKey != null && !opts.repeat) {
     const hash = hash_string(dedupeKey + opts.type);
     if (last_shown[hash] >= server_seconds_ago(5)) {
       return;

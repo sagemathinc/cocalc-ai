@@ -1527,6 +1527,20 @@ describe("cross-bay collaboration", () => {
       "bob-project renamed",
     );
   });
+
+  it("tells a collaborator on the other bay that the owner wasn't removed", async () => {
+    assert.deepEqual(
+      await alice.client.call("projects.removeCollaborator", {
+        opts: { project_id: bob.project, account_id: bob.account_id },
+      }),
+      { not_removed: "owner" },
+    );
+    assert.equal(
+      (await listed(alice.client, bob.project))?.users_summary?.[bob.account_id]
+        ?.group,
+      "owner",
+    );
+  });
 });
 
 describe("project conversations with members across bays", () => {

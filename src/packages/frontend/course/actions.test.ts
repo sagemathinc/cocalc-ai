@@ -131,3 +131,36 @@ describe("CourseActions SyncDB mutations", () => {
     expect(redux._set_state).not.toHaveBeenCalled();
   });
 });
+
+describe("replacing an error that the course page shows", () => {
+  function setup() {
+    let state = Map<string, any>();
+    const actions = new CourseActions("course", {
+      getStore: () => state,
+      _set_state: (change) => {
+        state = state.merge(change.course);
+      },
+    } as any);
+    return { actions, shown: () => state.get("error") ?? "" };
+  }
+
+  it("removes only the error about the same subject", () => {
+    const { actions, shown } = setup();
+    actions.set_error("first");
+    actions.replace_error("image", "2 projects failed: $& a; b");
+    actions.set_error("last");
+    actions.replace_error("image", "1 project failed: b");
+    expect(shown()).toBe("first \nlast \n1 project failed: b");
+    actions.replace_error("image", "");
+    expect(shown()).toBe("first \nlast");
+  });
+
+  it("leaves the other errors alone when the user closed the box", () => {
+    const { actions, shown } = setup();
+    actions.replace_error("image", "failed");
+    actions.set_error("");
+    actions.set_error("another problem");
+    actions.replace_error("image", "");
+    expect(shown()).toBe("another problem");
+  });
+});
