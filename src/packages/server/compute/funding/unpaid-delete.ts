@@ -12,7 +12,8 @@
 // (closeEndedPersonalConsents), and a course's volume may have been detached from its VM by
 // then, so a person has to attach it again.
 // A VM is asked about when each try of its work begins, not again right before the provider:
-// turned off during its stop, it is still deleted.
+// turned off during its stop, it is still deleted. So is one with a cloud /home, once it is
+// ordered: that deletes /home, which can't be undone (cloud-home/deletion-request.ts).
 // What a person asked for, or a VM's own expiration, isn't concerned.
 //
 // A hub from before there was such a setting orders without this note, and may not have
@@ -26,6 +27,7 @@ import { getConfiguredClusterSeedBayId } from "@cocalc/server/cluster-config";
 import { getInterBayBridge } from "@cocalc/server/inter-bay/bridge";
 import adminAlert from "@cocalc/server/messages/admin-alert";
 import { unfunded_deletion_switch } from "@cocalc/util/db-schema/site-defaults";
+import { cloudHomeEnabled } from "../cloud-home/enabled";
 import { courseDeletionSwitch } from "../config";
 import {
   DELETE_REQUESTED,
@@ -129,8 +131,12 @@ export async function noteUnpaidDelete(
     ...order,
     was: { state, desired_state, ...(enforcement ? { enforcement } : {}) },
   };
-  // (nothing was sent yet, if it wasn't being deleted before)
-  const unsent = kind === "vm" && desired_state !== "deleted";
+  // (nothing was sent yet, if it wasn't being deleted before. But the cloud /home of a VM
+  //  is deleted with this order, so it can't be taken back)
+  const unsent =
+    kind === "vm" &&
+    desired_state !== "deleted" &&
+    !cloudHomeEnabled({ metadata: metadata ?? null });
   await writeNote(db, kind, id, note, unsent);
 }
 

@@ -854,23 +854,68 @@ goes to every bay.
 
 Every bay runs the meter every 10 minutes, and the alert as a task of its own.
 
+### Without payment
+
+If its owner's account can't pay, a VM with a cloud /home is stopped like any other, with a
+last save. From then on the volume is treated like a persistent home volume (`unpaid.ts`):
+
+- it goes on being charged, so the account's balance goes on falling;
+- its owner gets a notice 6 hours after the account couldn't pay, and two more, 7 days and 1
+  day before the date (each only if the date is further away than that at the first one).
+  They name the drive, its size and what it costs in a month;
+- the date is 30 days after the first notice, or sooner if the cost until then would be above
+  the limit for unfunded volumes, but at least 1 day. Both are the settings of home volumes;
+- at the date the VM and its /home are ordered to be deleted, in one transaction. This can't
+  be taken back, as the hub's copy of the password is erased with it: also not by turning the
+  setting off, by a payment, or because the provider refuses at first;
+- it all ends as soon as the account can pay before that, or its owner starts the VM. A later
+  time without payment begins with the first notice again.
+
+Nothing is deleted, and nobody gets a notice,
+
+- while _Delete Unfunded Disks_ (`compute_vm_unfunded_deletion`) is off: the owner is told once
+  that the drive isn't paid for, without a date, and admins every day;
+- while the size of the volume or the price isn't known, or the VM's server is
+  [held](#a-held-server) or has files that aren't saved;
+- if the account can't be looked at;
+- for a VM that a course, a sponsor or the site pays for, or did.
+  `deleteCloudHomeOfUnfundedVm` checks that once more, whoever calls it.
+
+Only a notice that can't be delivered moves the date. In the other cases the date stays, and
+once nothing prevents it any more, the next look deletes the VM and its /home, also long after
+the date. (Turned off and on again, all of it begins anew.)
+
+When a VM is deleted, its owner is told what became of the drive, by its row
+(`cloudDriveOfDeletedVm`): deleted with the VM, or kept.
+
+**The daily list for admins** (`uncharged.ts`, one message for each bay) has what is stored and
+not charged, by account, with the reason, the size and the cost in a month: volumes that are
+being deleted, that stayed after their VM was deleted, whose account is closed, that aren't
+charged for another reason, and what was added since the size that is charged today. The last
+two numbers are what was removed within a day, and what the site pays on purpose. And it has
+the volumes that are charged to an account that can't pay, with the date of their deletion.
+A volume that grew by more than the limit of a day has an alert of its own.
+
 ## Deleting a volume
 
-A volume is treated like a persistent disk. It is deleted only if its owner deletes
-the VM together with its /home, or deletes the /home that a deleted VM left, or if
-the owner's account is deleted. **Not because funding ended or is missing**, for a
-course or anyone else, and not because the system deletes the VM. The table
-refuses a deletion without a reason of these three, a time and, except for an
-account that the system deletes, a person. If disks get a rule that ends their
-storage after a time and notices, a volume needs the same rule and a reason of its
-own.
+A volume is treated like a persistent disk. It is deleted only
+
+- if its owner deletes the VM together with its /home, or deletes the /home that a deleted
+  VM left;
+- if the owner's account is deleted;
+- if the owner's account can't pay for it, after all notices ([Without
+  payment](#without-payment)).
+
+**Not because of what a course, a sponsor or the site pays or doesn't**, and not because the
+system deletes the VM for any other reason. The table refuses a deletion without a reason of
+these, a time and, except for the last two, a person.
 
 Whether /home goes with the VM is one argument of `decideCloudHomeOfDeletedVm`
 (`delete_home`). A person can only delete both together: `deleteVm` refuses without
-`delete_home`, and says that stopping the VM keeps the files. If the system deletes the VM,
-/home stays and remains its owner's. It isn't charged from then on, as nothing can attach
-it. The owner can delete it later (`deleteCloudVolumeOfDeletedVm`), once the provider has
-confirmed the VM's deletion.
+`delete_home`, and says that stopping the VM keeps the files. If the system deletes the VM for
+another reason than payment, /home stays and remains its owner's. It isn't charged from then
+on, as nothing can attach it. The owner can delete it later
+(`deleteCloudVolumeOfDeletedVm`), once the provider has confirmed the VM's deletion.
 
 1. **The request** (`deletion-request.ts`), in one transaction with the deletion of
    the VM or the account. It erases the hub's copy of the password, so the hub can't
@@ -925,9 +970,13 @@ doesn't hold up the alert. Before it is offered:
 **Before the deploy**, the schema update comes first, as always: deleting an
 account reads `compute_cloud_volumes`. (A hub whose database doesn't have the table
 yet still deletes accounts: there is no volume then.) The update adds the
-constraint `compute_cloud_volumes_deletion_request`. So before it, an operator
+constraint `compute_cloud_volumes_deletion_requested`. So before it, an operator
 confirms that no row violates it. Otherwise the schema update fails when the hub
-starts.
+starts. It replaces an earlier check with fewer reasons
+(`database/postgres/schema/cloud-volume-deletion.ts`). A hub of an earlier version that is
+started after it adds that one again: then a deletion for missing payment is refused, and
+nothing is deleted, until a hub of this version is started. If a volume is being deleted
+for that at the time, the schema update of the earlier hub fails.
 
 An upload that was cut off can leave parts in R2 that no list shows. R2 removes them
 if the bucket has a lifecycle rule that aborts unfinished uploads.

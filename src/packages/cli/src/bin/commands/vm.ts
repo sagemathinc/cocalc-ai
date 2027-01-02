@@ -493,6 +493,8 @@ export function vmDriveStatus(vm: any) {
     vm_state: vm.state,
     desired_state: vm.desired_state,
     vm_error: vm.error ?? null,
+    // (with its drive, as its account can't pay)
+    deletes_at: vm.deletes_at ?? null,
     cloud_drive: hasDrive(vm),
     status_available: !!vm.cloud_home,
     ...(vm.cloud_home ?? {}),

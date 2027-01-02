@@ -2,6 +2,7 @@ import { withAccountRehomeWriteFence } from "@cocalc/database/postgres/account-r
 import { createNotificationEventGraphInTransaction } from "@cocalc/database/postgres/notifications-core";
 import { getConfiguredBayId } from "@cocalc/server/bay-config";
 import type {
+  CloudDriveCost,
   ComputeResourceNotice,
   ComputeResourceReceipt,
 } from "@cocalc/util/compute-notifications";
@@ -24,13 +25,26 @@ const HOW_TO_PAY: { [reason in NoFundingReason]: string } = {
 
 const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 
+const driveCost = ({ gb, usd_per_month }: CloudDriveCost) =>
+  `${gb < 10 ? gb.toFixed(1) : Math.round(gb)} GB, ${
+    usd_per_month < 0.01
+      ? "less than $0.01"
+      : `about $${usd_per_month.toFixed(2)}`
+  } a month`;
+
 /** Its owner's account can't pay for it, and CoCalc keeps it until delete_at. */
 function scheduledDeletion(notice: ComputeResourceNotice, delete_at: string) {
-  const { resource_kind, resource_name } = notice;
+  const { resource_kind, resource_name, cloud_drive } = notice;
   const vm = resource_kind === "vm";
   const kind = vm ? "VM" : "home volume";
   const date = utc(delete_at);
   const pay = notice.no_funding!.map((reason) => HOW_TO_PAY[reason]);
+  if (cloud_drive) {
+    return {
+      title: `VM and its cloud drive will be deleted: ${resource_name}`,
+      body_markdown: `Your account can't pay for the cloud drive of your VM "${resource_name}" now. CoCalc keeps the VM and its drive until ${date} and then deletes both, with all files in \`/home/user\`. There is no other copy of them. Files in your CoCalc project are not deleted.\n\nTo keep them, before then ${pay.join(", and ")}. Nothing is deleted once your account can pay for it again. Until then the drive is still charged to your account: ${driveCost(cloud_drive)}. If you don't need the files, delete the VM together with its drive, and the charge ends at once. If you can't do this in time and need the data, contact support.`,
+    };
+  }
   return {
     title: `${vm ? "VM" : "Home volume"} will be deleted: ${resource_name}`,
     body_markdown: `Your account can't pay for ${vm ? "the disk of your VM" : "your home volume"} "${resource_name}" now. CoCalc keeps it until ${date} and then deletes it with everything on it. There is no automatic backup. ${
@@ -46,10 +60,17 @@ function unpaid({
   resource_kind,
   resource_name,
   no_funding,
+  cloud_drive,
 }: ComputeResourceNotice) {
   const vm = resource_kind === "vm";
   const kind = vm ? "VM" : "home volume";
   const pay = no_funding!.map((reason) => HOW_TO_PAY[reason]);
+  if (cloud_drive) {
+    return {
+      title: `The cloud drive of a VM isn't paid for: ${resource_name}`,
+      body_markdown: `Your account can't pay for the cloud drive of your VM "${resource_name}" now. It is still charged to your account: ${driveCost(cloud_drive)}.\n\nTo keep the VM and its files, ${pay.join(", and ")}. If you don't need them any more, delete the VM together with its drive: that ends the charge.`,
+    };
+  }
   return {
     title: `${vm ? "VM" : "Home volume"} isn't paid for: ${resource_name}`,
     body_markdown: `Your account can't pay for ${vm ? "the disk of your VM" : "your home volume"} "${resource_name}" now. Its storage is still charged to your account.\n\nTo keep the ${kind}, ${pay.join(", and ")}. If you don't need it any more, delete it: that ends the charge.`,
@@ -135,6 +156,17 @@ export async function receiveComputeResourceNotice(
     typeof notice.resource_name !== "string" ||
     notice.resource_name.length > 200 ||
     !Number.isFinite(Date.parse(notice.observed_at)) ||
+    (notice.cloud_drive != null &&
+      (notice.resource_kind !== "vm" ||
+        notice.recipient != null ||
+        ![notice.cloud_drive.gb, notice.cloud_drive.usd_per_month].every(
+          (n) => Number.isFinite(n) && n >= 0,
+        ))) ||
+    (notice.cloud_drive_is != null &&
+      (!["deleted", "kept"].includes(notice.cloud_drive_is) ||
+        notice.resource_kind !== "vm" ||
+        notice.action !== "delete" ||
+        !["requested", "completed"].includes(notice.phase))) ||
     (notice.resource_kind === "volume" && notice.action === "stop") ||
     (notice.reason != null &&
       notice.reason !== "no_funding" &&
@@ -196,12 +228,19 @@ export async function receiveComputeResourceNotice(
           : notice.reason === "no_funding"
             ? "Your account couldn't pay for it any more. "
             : "";
+      const { cloud_drive, cloud_drive_is } = notice;
       const detail =
         notice.action === "stop"
-          ? `Compute charges end after the provider confirms the stop. Storage can still incur charges until deletion.`
-          : notice.resource_kind === "vm"
-            ? "The VM's boot disk, installed software, and data on that disk are removed on deletion. A separate home volume has its own retention and funding policy."
-            : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
+          ? cloud_drive
+            ? `Its files in \`/home/user\` are on its cloud drive, which is still charged to your account: ${driveCost(cloud_drive)}. To end that, delete the VM together with its drive.`
+            : `Compute charges end after the provider confirms the stop. Storage can still incur charges until deletion.`
+          : cloud_drive_is === "deleted"
+            ? "Its cloud drive is deleted with it, with all files in `/home/user`."
+            : cloud_drive_is === "kept"
+              ? "Its cloud drive with the files in `/home/user` is kept, but no other VM can use it. If you need these files, or want them deleted, contact support."
+              : notice.resource_kind === "vm"
+                ? "The VM's boot disk, installed software, and data on that disk are removed on deletion. A separate home volume has its own retention and funding policy."
+                : "Data on this home volume is removed on deletion. There is no automatic VM or volume backup.";
       const summary = {
         notice_type: "billing_compute_resource_lifecycle",
         severity: "warning",

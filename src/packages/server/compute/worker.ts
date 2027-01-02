@@ -85,6 +85,12 @@ import {
   serverWasMade,
 } from "./cloud-home/lifecycle";
 import { HELD_SERVER_MESSAGE } from "./cloud-home/run";
+import { deleteCloudHomeOfUnfundedVm } from "./cloud-home/deletion-request";
+import {
+  unfundedVmDays,
+  unfundedVolumeDays,
+  unpaidStorage,
+} from "./cloud-home/unpaid";
 import { cloudHomeMaintenance } from "./cloud-home/maintenance";
 import { tellCloudHomeOwners } from "./cloud-home/notices";
 import { processVmPersonalFundingHandoffs } from "./funding/vm-personal";
@@ -258,10 +264,7 @@ import {
   selectDedicatedHostFundingLane,
 } from "@cocalc/server/project-host/admission";
 import { noFundingReasons } from "@cocalc/server/project-host/funding-policy";
-import {
-  DEDICATED_HOST_BILLING_DISK_GRACE_HOURS,
-  evaluateDedicatedHostBillingEnforcement,
-} from "@cocalc/server/project-host/spend-enforcement";
+import { evaluateDedicatedHostBillingEnforcement } from "@cocalc/server/project-host/spend-enforcement";
 import {
   appendComputeVolumeEvent,
   detachComputeVolumeFromVm,
@@ -1956,15 +1959,17 @@ async function deleteUnfundedVm(
     if (
       !row ||
       !deletable(row, await deletionSwitch(client, "account", true)) ||
-      Date.now() - looked > FUNDING_LOOK_MS
+      Date.now() - looked > FUNDING_LOOK_MS ||
+      !(await unpaidStorage(row))
     )
       return;
     const { billing } = row.metadata;
+    const idempotency_key = `billing-delete:${id}:${billing.enforcement.deletion.delete_at}`;
     const work = await enqueueComputeWork(
       {
         resource_id: id,
         action: "delete",
-        idempotency_key: `billing-delete:${id}:${billing.enforcement.deletion.delete_at}`,
+        idempotency_key,
         payload: NO_FUNDING_WORK,
       },
       { client },
@@ -1987,6 +1992,8 @@ async function deleteUnfundedVm(
       switched_on: billing.enforcement.deletion.switched_on ?? "",
       was: row,
     });
+    if (cloudHomeEnabled(row))
+      await deleteCloudHomeOfUnfundedVm(client, { vm_id: id, idempotency_key });
   });
 }
 
@@ -2177,16 +2184,19 @@ async function enforceAccountVmFunding(
       });
     return;
   }
-  // (it has no disk that costs anything, and its files stay: nothing is deleted)
-  if (cloudHomeEnabled(blocked!)) return;
+  // (nobody is told that something is deleted which mustn't be, or whose cost isn't known)
+  const storage = await unpaidStorage(blocked!);
+  if (!storage) return;
   // Only now, at the lower rate of a stopped VM, is it known that its disk
   // can't be paid: what is left of a balance can last for weeks.
-  const { unfunded_deletion: switched_on } = await getComputeVmConfig();
+  const config = await getComputeVmConfig();
+  const { unfunded_deletion: switched_on } = config;
   const advanced = await advanceUnfundedDeletion({
     kind: "vm",
     resource: vm,
     since,
-    days: DEDICATED_HOST_BILLING_DISK_GRACE_HOURS / 24,
+    days: unfundedVmDays(config, storage.cloud_drive),
+    ...storage,
     switched_on,
     reasons,
     deletion,
@@ -2195,7 +2205,7 @@ async function enforceAccountVmFunding(
   if (switched_on === null)
     void adminAlert({
       subject: `A VM is unfunded: ${vm.id}`,
-      body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) is stopped, and its owner's account can't pay for its disk since ${since}. Automatic deletion is turned off, so it is kept, at the site's risk.`,
+      body: `VM ${vm.id} ('${vm.name}', owner ${vm.owner_account_id}, ${vm.provider} ${vm.region}) is stopped, and its owner's account can't pay for its ${storage.cloud_drive ? "cloud drive" : "disk"} since ${since}. Automatic deletion is turned off, so it is kept, at the site's risk.`,
       dedupMinutes: 24 * 60,
       dedupBySubject: true,
     });
@@ -2337,14 +2347,7 @@ async function enforceAccountVolumeFunding(
     kind: "volume",
     resource: volume,
     since,
-    // (fewer if the cost reaches the limit before, but at least one)
-    days: Math.max(
-      1,
-      Math.min(
-        config.unfunded_volume_delete_days,
-        config.unfunded_volume_max_exposure_usd / (24 * hourlyCost),
-      ),
-    ),
+    days: unfundedVolumeDays(config, hourlyCost),
     switched_on: config.unfunded_deletion,
     reasons: noFundingReasons(snapshot, lane, hourlyCost),
     deletion: enforcement.deletion,

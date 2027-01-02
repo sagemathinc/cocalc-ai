@@ -53,6 +53,98 @@ describe("compute resource notices", () => {
     expect(body).not.toContain("spot price");
   });
 
+  const cloud_drive = { gb: 4.25, usd_per_month: 0.2125 };
+  const sent = () => (createGraph.mock.calls[0] as any)[0].input.payload_json;
+
+  it("says what a stopped VM's cloud drive costs", async () => {
+    await receiveComputeResourceNotice({ ...notice, cloud_drive });
+    expect(sent().body_markdown).toContain(
+      "still charged to your account: 4.3 GB, about $0.21 a month",
+    );
+    expect(sent().body_markdown).not.toContain("until deletion");
+  });
+
+  it.each(["requested", "completed"] as const)(
+    "says what became of a deleted VM's cloud drive (%s)",
+    async (phase) => {
+      const bodies: string[] = [];
+      for (const cloud_drive_is of ["deleted", "kept"] as const) {
+        createGraph.mockClear();
+        await receiveComputeResourceNotice({
+          ...notice,
+          phase,
+          action: "delete",
+          cloud_drive_is,
+        });
+        bodies.push(sent().body_markdown);
+        expect(bodies.at(-1)).not.toContain("separate home volume");
+        expect(bodies.at(-1)).not.toContain("$");
+      }
+      expect(bodies[0]).toContain("drive is deleted with it, with all files");
+      expect(bodies[1]).toContain("`/home/user` is kept");
+      expect(bodies[1]).not.toContain("with all files");
+    },
+  );
+
+  it("says once that something isn't paid for, without a date", async () => {
+    const unpaid = {
+      ...notice,
+      action: "delete" as const,
+      phase: "unpaid" as const,
+      no_funding: ["balance"] as NoFundingReason[],
+    };
+    for (const drive of [undefined, { gb: 0.01, usd_per_month: 0.0005 }]) {
+      createGraph.mockClear();
+      const receipt = await receiveComputeResourceNotice({
+        ...unpaid,
+        ...(drive ? { cloud_drive: drive } : {}),
+      });
+      expect(receipt).toEqual({ delivered_at: expect.any(String) });
+      expect(sent().delete_at).toBeUndefined();
+      expect(sent().body_markdown).toMatch(/still charged to your account/);
+      expect(sent().body_markdown).not.toMatch(/until|will be deleted/);
+      expect(sent().body_markdown.includes("less than $0.01 a month")).toBe(
+        !!drive,
+      );
+    }
+    for (const wrong of [
+      { no_funding: [] },
+      { no_funding: undefined },
+      { delete_at: "2026-12-05T12:34:56.000Z" },
+      { keep_days: 3 },
+      { action: "stop" as const },
+    ]) {
+      await expect(
+        receiveComputeResourceNotice({ ...unpaid, ...wrong }),
+      ).rejects.toThrow();
+    }
+  });
+
+  it("rejects a cloud drive without a size or a cost, or of anything but an owner's VM", async () => {
+    for (const wrong of [
+      { cloud_drive: { gb: NaN, usd_per_month: 1 } },
+      { cloud_drive: { gb: 1, usd_per_month: -1 } },
+      { cloud_drive: { gb: 1 } as any },
+      { cloud_drive_is: "kept" as const, action: "stop" as const },
+      { cloud_drive_is: "gone" as any, action: "delete" as const },
+      {
+        cloud_drive_is: "kept" as const,
+        action: "delete" as const,
+        resource_kind: "volume" as const,
+      },
+      {
+        cloud_drive,
+        resource_kind: "volume" as const,
+        action: "delete" as const,
+      },
+    ]) {
+      await expect(
+        receiveComputeResourceNotice({ ...notice, ...wrong }),
+      ).rejects.toThrow();
+    }
+    expect(createGraph).not.toHaveBeenCalled();
+  });
+
   const courseDisk = {
     ...notice,
     action: "delete" as const,

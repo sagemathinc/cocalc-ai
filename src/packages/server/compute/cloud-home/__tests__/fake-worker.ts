@@ -115,6 +115,8 @@ let buildAllowed = true;
 export const allowBuild = (value: boolean) => (buildAllowed = value);
 export const setConfigured = (value: boolean) => (configured = value);
 export const alerts: string[] = [];
+/** site settings, as the hubs have read them */
+export const mockSettings: Record<string, unknown> = {};
 export const alertTexts: string[] = [];
 let lostSsh = false;
 export const loseSsh = () => (lostSsh = true);
@@ -126,6 +128,9 @@ export const whilePlacing = (act: () => Promise<unknown>) =>
 export const unanswered = new Set<string>();
 /** by account: it can't be found out what it can pay */
 export const unknownPayers = new Set<string>();
+/** what happens after each look at what an account can pay */
+let afterLook: ((account_id: string) => Promise<unknown>) | undefined;
+export const whenLooked = (act: typeof afterLook) => (afterLook = act);
 /** a server is started, but the provider's answer is lost */
 let startAnswerLost = false;
 export const loseStartAnswer = () => (startAnswerLost = true);
@@ -378,6 +383,7 @@ jest.mock("@cocalc/database/settings/server-settings", () => {
     getServerSettings: async () => ({
       ...(await actual.getServerSettings()),
       compute_vm_course_funding_enabled: true,
+      ...mockSettings,
     }),
   };
 });
@@ -405,6 +411,7 @@ jest.mock("@cocalc/server/project-host/admission", () => ({
         });
     } finally {
       client.release();
+      await afterLook?.(account_id);
     }
   },
   assertDedicatedHostAdmissionForAccount: async () => {},
@@ -435,10 +442,12 @@ beforeEach(() => {
   duringPlacement = undefined;
   unanswered.clear();
   unknownPayers.clear();
+  afterLook = undefined;
   startAnswerLost = false;
   lostBefore = Infinity;
   steps.length = 0;
-  alerts.length = 0;
+  alerts.length = alertTexts.length = 0;
+  for (const name in mockSettings) delete mockSettings[name];
 });
 /** What a test expects to be lost; else nothing may be. */
 let expectedLoss: string[][] = [];

@@ -26,13 +26,13 @@ Table({
     pg_constraints: [
       {
         // Deleting a volume can't be undone, so the table itself wants to know
-        // who, why and when. Funding is no reason (see
-        // server/compute/cloud-home/deletion-request.ts).
-        // (A constraint is recognized by its name: rename it to change it.)
-        name: "compute_cloud_volumes_deletion_request",
+        // who, why and when (server/compute/cloud-home/deletion-request.ts).
+        // (A constraint is recognized by its name: rename it to change it, and have the
+        //  one before removed by database/postgres/schema/cloud-volume-deletion.ts.)
+        name: "compute_cloud_volumes_deletion_requested",
         type: "check",
         expression:
-          "state <> 'deleting' OR (password_encrypted IS NULL AND delete_requested_at IS NOT NULL AND delete_reason IS NOT NULL AND delete_reason IN ('vm-delete', 'volume-delete', 'account-delete') AND (delete_requested_by IS NOT NULL OR delete_reason = 'account-delete'))",
+          "state <> 'deleting' OR (password_encrypted IS NULL AND delete_requested_at IS NOT NULL AND delete_reason IS NOT NULL AND delete_reason IN ('vm-delete', 'volume-delete', 'account-delete', 'no-funding') AND (delete_requested_by IS NOT NULL OR delete_reason IN ('account-delete', 'no-funding')))",
       },
     ],
   },
@@ -89,12 +89,12 @@ Table({
     },
     delete_requested_by: {
       type: "uuid",
-      desc: "The account that decided it: the owner, or an admin deleting the account. Null only if the system deleted the account.",
+      desc: "The account that decided it: the owner, or an admin deleting the account. Null only if the system deleted the account, or for no-funding.",
     },
     delete_reason: {
       type: "string",
       pg_type: "VARCHAR(32)",
-      desc: "vm-delete, volume-delete or account-delete.",
+      desc: "vm-delete, volume-delete, account-delete or no-funding.",
     },
     cleanup_attempts: {
       type: "integer",

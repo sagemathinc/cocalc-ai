@@ -15,6 +15,7 @@
 import { v5 as uuidv5 } from "uuid";
 import { getLogger } from "@cocalc/backend/logger";
 import adminAlert from "@cocalc/server/messages/admin-alert";
+import type { CloudDriveCost } from "@cocalc/util/compute-notifications";
 import type {
   NoFundingReason,
   UnfundedDeletion,
@@ -89,6 +90,7 @@ export async function advanceUnfundedDeletion({
   days,
   switched_on,
   reasons,
+  cloud_drive,
   deletion: found,
   change,
 }: {
@@ -104,6 +106,8 @@ export async function advanceUnfundedDeletion({
   /** ComputeVmConfig.unfunded_deletion */
   switched_on: string | null;
   reasons: NoFundingReason[];
+  /** of a VM that has its /home there: it is deleted with the VM */
+  cloud_drive?: CloudDriveCost;
   deletion: UnfundedDeletion | undefined;
   /** Changes the deletion as it is stored now (on the locked row, so that no hub
    * undoes what another one has stored). Returns what is stored then: undefined if
@@ -159,6 +163,7 @@ export async function advanceUnfundedDeletion({
       resource_name: resource.name.slice(0, 200),
       action: "delete",
       no_funding: reasons,
+      ...(cloud_drive ? { cloud_drive } : {}),
       ...(switched_on === null
         ? { phase: "unpaid" }
         : {
